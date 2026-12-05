@@ -323,22 +323,29 @@ test("a binding installed at the target during retain is neither overwritten nor
   expect(installed.references).toBe(1);
   expect(inserting.references).toBe(0);
 });
-/** The private cursor, which every lowest-free scan starts from. */
-function cursor(table: DescriptorTable): number {
-  return (table as unknown as { next: number }).next;
+/** Numeric descriptor lookups per allocation for one workload, counted in a fresh process. */
+async function allocationLookups(workload: string, size: number): Promise<number> {
+  const child = Bun.spawn(
+    [process.execPath, `${import.meta.dir}/fixtures/descriptor-lookups.ts`, workload, `${size}`],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, errors, status] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect(status, errors).toBe(0);
+  return Number(output);
 }
-test("sequential dups after an exact bind each start their scan on a free descriptor", () => {
-  const table = new DescriptorTable();
-  table.addAt(1, pipeDescription(), rights);
-  const source = table.add(pipeDescription(), rights);
-  expect(source).toBe(0);
-  expect(cursor(table)).toBe(2);
-  // A cursor left on an open descriptor would make each dup rescan every earlier one.
-  for (let expected = 2; expected < 1002; expected++) {
-    expect(table.dup(source)).toBe(expected);
-    expect(cursor(table)).toBe(expected + 1);
-  }
-});
+// The sequential workload makes `size` dups after an exact bind of fd 1; the reuse workload
+// closes and dups fd 1 with fds 0 through `size` open. An allocation that rescans open
+// descriptors costs more as `size` doubles; a linear one costs the same.
+for (const workload of ["sequential", "reuse"])
+  test(`${workload} allocation lookups per call stay flat as open descriptors double`, async () => {
+    const half = await allocationLookups(workload, 500);
+    const full = await allocationLookups(workload, 1000);
+    expect(full).toBeLessThan(half + 1);
+  });
 test("dup2 replaces a target installed while the source was retained, releasing each once", () => {
   const table = new DescriptorTable();
   let onRetain = () => {};

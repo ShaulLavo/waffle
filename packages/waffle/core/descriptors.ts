@@ -199,16 +199,19 @@ export class DescriptorTable {
     let fd = this.next;
     while (mapHas(this.entries, fd) || fd === excluded) fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     this.addAt(fd, description, rights);
-    this.#advance();
+    this.#advance(fd);
     return fd;
   }
   /** The cursor is a lower bound: every descriptor below it is open. Every path that frees a slot
-   * lowers it, so after an insertion it only walks forward over the open run it rests on. That
-   * stops at a slot freed during the insertion or an excluded slot, and keeps sequential
-   * allocation linear. A failed insertion never gets here and leaves the cursor untouched. */
-  #advance(): void {
+   * lowers it, so after inserting `fd` it only walks forward over the prefix this insertion
+   * already scanned, from the cursor up to `fd`. That stops at a slot freed during the insertion
+   * or an excluded slot, keeps both sequential allocation and low-slot reuse linear, and never
+   * walks beyond `fd + 1`. A failed insertion never gets here and leaves the cursor untouched. */
+  #advance(fd: number): void {
     let next = this.next;
-    while (next < MAX_DESCRIPTOR && mapHas(this.entries, next)) next++;
+    if (next > fd) return;
+    while (next < fd && mapHas(this.entries, next)) next++;
+    if (next === fd) next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     this.next = next;
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */
