@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import { Reporter } from "../../testing/page-runner/reporter.js";
 import { heartbeatBudgetMs, record } from "../../testing/page-runner/protocol.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 /** Hang cap, not a speed check: the fixture is a fresh Bun process. */
 const fixtureCapMs = 30_000;
 /** Builds a Reporter with `page` as `window` for its construction only, the one place it reads it. */
