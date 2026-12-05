@@ -54,6 +54,8 @@ export const portablePosixModeCases = {
     "getpwuid_r 0 1",
     "getpwuid_r-name 1",
     "getpwuid_r-small ERANGE",
+    "getpwuid_r-exact 1",
+    "getpwnam_r-exact 1",
     "owner-is-caller 1 1",
   ],
 } as const;
@@ -63,6 +65,7 @@ const waffleOnlyPosixModeCases = {
     "principal uid=1000 gid=1000 name=user dir=/home/user shell=/bin/sh",
     "getpwuid-other 1",
     "getpwnam-other 1",
+    "getpwuid_r-size 27 getpwnam_r-size 27",
   ],
   "spawn-umask": [
     "parent-initial umask=0022 created=0644",

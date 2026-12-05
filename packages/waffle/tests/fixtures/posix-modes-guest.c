@@ -205,6 +205,40 @@ static void mkstemp_once_case(const char *dir) {
   close(fd);
 }
 
+// getpwnam_r for NAME, or getpwuid_r for the caller when NAME is NULL.
+static int lookup_r(const char *name, struct passwd *entry, char *buf, size_t size,
+                    struct passwd **result) {
+  if (name) return getpwnam_r(name, entry, buf, size, result);
+  return getpwuid_r(getuid(), entry, buf, size, result);
+}
+
+// TEXT is a string that starts and ends inside BUF.
+static int inside(const char *text, const char *buf, size_t size) {
+  if (text < buf || text >= buf + size) return 0;
+  return memchr(text, 0, (size_t)(buf + size - text)) != NULL;
+}
+
+static int self_contained(const struct passwd *entry, const char *buf, size_t size) {
+  return inside(entry->pw_name, buf, size) && inside(entry->pw_passwd, buf, size) &&
+         inside(entry->pw_gecos, buf, size) && inside(entry->pw_dir, buf, size) &&
+         inside(entry->pw_shell, buf, size);
+}
+
+// The smallest buffer the lookup accepts. Every smaller one must fail with ERANGE and no
+// result, and the accepted result must keep all of its strings in the buffer; otherwise 0.
+static size_t exact_size(const char *name) {
+  for (size_t size = 1; size <= 4096; size++) {
+    char *buf = malloc(size);
+    struct passwd entry, *result = NULL;
+    int error = lookup_r(name, &entry, buf, size, &result);
+    int whole = error == 0 && result == &entry && self_contained(&entry, buf, size);
+    free(buf);
+    if (error == 0) return whole ? size : 0;
+    if (error != ERANGE || result) return 0;
+  }
+  return 0;
+}
+
 static void identity_case(const char *dir) {
   printf("uid-matches-euid %d\n", getuid() == geteuid());
   printf("gid-matches-egid %d\n", getgid() == getegid());
@@ -224,6 +258,8 @@ static void identity_case(const char *dir) {
   char tiny[1];
   int small = getpwuid_r(getuid(), &entry, tiny, sizeof tiny, &result);
   printf("getpwuid_r-small %s\n", small == ERANGE && !result ? "ERANGE" : "unexpected");
+  printf("getpwuid_r-exact %d\n", exact_size(NULL) > 0);
+  printf("getpwnam_r-exact %d\n", exact_size(name) > 0);
   int fd = create(at(0, dir, "owned"), O_EXCL, 0644);
   struct stat st;
   if (fstat(fd, &st) != 0) fail("fstat owned");
@@ -237,6 +273,8 @@ static void principal_case(void) {
          pw ? pw->pw_name : "?", pw ? pw->pw_dir : "?", pw ? pw->pw_shell : "?");
   printf("getpwuid-other %d\n", getpwuid(0) == NULL);
   printf("getpwnam-other %d\n", getpwnam("root") == NULL);
+  // "user", "x", "", $HOME and "/bin/sh", each with its terminator.
+  printf("getpwuid_r-size %zu getpwnam_r-size %zu\n", exact_size(NULL), exact_size("user"));
 }
 
 static void report_umask(const char *dir, const char *label) {

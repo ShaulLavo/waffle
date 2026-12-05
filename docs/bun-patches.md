@@ -919,7 +919,7 @@ Original Waffle code:
 - `libc-bottom-half/headers/private/wasi/waffle_posix.h`: the extended filestat record and the profile hook declarations. The hooks are weak in `libc.a`, so a plain link resolves none of them and imports Preview 1 alone.
 - `libc-bottom-half/sources/waffle_modes.c`: `umask` through the umask hook; without it, `umask` returns `022` and changes nothing.
 - `libc-bottom-half/sources/waffle_chmod.c`: `fchmod` and the cwd-free `fchmodat` through the set-mode hooks; without them they fail with `ENOSYS`.
-- `libc-bottom-half/sources/waffle_identity.c`: `getuid` and friends, `getpwuid`, `getpwnam`, their `_r` variants and `getpwent` for the single virtual principal (uid and gid 1000, name `user`, home from `HOME`).
+- `libc-bottom-half/sources/waffle_identity.c`: `getuid` and friends, `getpwuid`, `getpwnam`, their `_r` variants and `getpwent` for the single virtual principal (uid and gid 1000, name `user`, home from `HOME`). The `_r` variants copy every string into the caller's buffer and return `ERANGE` when it is too small.
 - Additions to `crt/waffle-command-cwd.c`: the strong hook definitions over the `runtime_fs` [libc profile imports](host-abi.md#libc-profile-imports).
 
 `packages/waffle/tests/fixtures/posix-modes-guest.c`, its expected output and runners are original test code.

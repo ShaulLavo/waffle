@@ -162,18 +162,30 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
     });
   });
 
-  test("the profile creates temporary files 0600 and directories 0700 whatever the umask", async () => {
-    const module = await fixtureModule("posix-modes.wasm");
-    fs!.mkdirp("/private");
-    fs!.umask(0);
-    const result = runPreview1(fs!, module, ["mkstemp", "/private"]);
-    expect(result.exit).toBe(0);
-    expect(result.lines).toEqual(Array.from(portablePosixModeCases.mkstemp));
-    expect(entryModes("/private", /^(tmp|os|dir)\./)).toEqual({
-      file: [0o600, 0o600, 0o600, 0o600],
-      directory: [0o700],
-    });
-  });
+  test.each([
+    { mask: 0, file: 0o600, directory: 0o700 },
+    { mask: 0o277, file: 0o400, directory: 0o500 },
+    { mask: 0o777, file: 0, directory: 0 },
+  ])(
+    "the profile requests 0600 files and 0700 directories, narrowed by umask %#o",
+    async ({ mask, file, directory }) => {
+      const module = await fixtureModule("posix-modes.wasm");
+      const dir = `/private-${mask.toString(8)}`;
+      fs!.mkdirp(dir);
+      fs!.umask(mask);
+      const octal = (mode: number) => mode.toString(8).padStart(4, "0");
+      const lines = Array.from(portablePosixModeCases.mkstemp, (line) =>
+        line.replace(/ 0600$/, ` ${octal(file)}`).replace(/ 0700$/, ` ${octal(directory)}`),
+      );
+      const result = runPreview1(fs!, module, ["mkstemp", dir]);
+      fs!.umask(0o022);
+      expect(result).toEqual({ exit: 0, lines });
+      expect(entryModes(dir, /^(tmp|os|dir)\./)).toEqual({
+        file: [file, file, file, file],
+        directory: [directory],
+      });
+    },
+  );
 
   test("profile hooks that return ENOSYS fall back to Preview 1's private creation", async () => {
     const module = await fixtureModule("posix-modes.wasm");

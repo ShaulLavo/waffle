@@ -1536,8 +1536,9 @@ new mode is; the kernel's one open decides whether it created the file, so an en
 or disappears during the call is either opened as an existing file or replaced by the caller's.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
-directories. A program linked without the profile therefore creates private files and
-directories, which keeps the `0600` and `0700` that `mkstemp` and `mkdtemp` promise.
+directories, and the umask applies to them. A program linked without the profile therefore
+creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
+never more.
 
 The extended filestat is 80 bytes: the 64-byte Preview 1 record, then four little-endian u32
 words. Preview 1's own record and its padding are unchanged.
