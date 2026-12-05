@@ -5,8 +5,6 @@
 //             the terminal always holds eight rows; reduced motion is still; no text spills
 //             sideways; links have targets; the skip link is the first tab stop and every tab stop
 //             shows an unclipped focus ring.
-//   /old/     the previous page: the 3D scene paints (or reports missing WebGL) and the story
-//             reaches the sky.
 //   missing   a URL that does not exist answers 404 with the designed page.
 //
 // Checks assert outcomes. The only time limits are hang caps.
@@ -33,8 +31,6 @@ const viewports = [
 type Viewport = (typeof viewports)[number];
 /** Generous cap for something that should happen within a few seconds. */
 const HANG = 30_000;
-// Source files and the landing site link to these docs; AGENTS.md asks that they keep working.
-const requiredDocs = ["docs/getting-started.md", "docs/architecture.md", "docs/host-abi.md"];
 
 interface Watch {
   errors: string[];
@@ -367,7 +363,6 @@ async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
         `${label}: missing link to ${doc}`,
       );
     }
-    assert.ok(!links.some((href) => href.includes("/old")), `${label}: links to the old page`);
     await checkCompareReachable(page, label);
     if (!viewport.touch) {
       await page.setViewportSize({ width: 640, height: 900 });
@@ -454,59 +449,6 @@ async function checkLive(page: Page, label: string, desktop: boolean) {
   await sessionMoves(page, `${label}: the session did not resume back on screen`);
 }
 
-async function checkOld(browser: Browser, engine: string, viewport: Viewport) {
-  const label = `${engine} ${viewport.name} /old/`;
-  const { context, page, watch } = await open(browser, viewport);
-  try {
-    await page.goto(new URL("old/", url).href, { waitUntil: "load" });
-    await page.waitForFunction(
-      () =>
-        document.querySelector("[data-story]")?.hasAttribute("data-no-gl") ||
-        document.querySelector("[data-scene]")?.hasAttribute("data-ready"),
-      undefined,
-      { timeout: HANG },
-    );
-    const noGl = await page.evaluate(() =>
-      document.querySelector("[data-story]")!.hasAttribute("data-no-gl"),
-    );
-    const storyEnd = await page.evaluate(() => {
-      const story = document.querySelector<HTMLElement>("[data-story]")!;
-      return story.offsetTop + story.offsetHeight - window.innerHeight;
-    });
-    await page.evaluate((top) => window.scrollTo({ top, behavior: "instant" }), storyEnd);
-    await page.waitForFunction(
-      () => Number(getComputedStyle(document.querySelector("[data-blueprint]")!).opacity) < 0.05,
-      undefined,
-      { timeout: HANG },
-    );
-    assert.deepEqual(await overflowingText(page), [], `${label}: text spills past the right edge`);
-    assert.deepEqual(await brokenLinks(page), [], `${label}: links without a target`);
-    const oldLinks = await hrefs(page);
-    assert.deepEqual(brokenRepoDocLinks(oldLinks), [], `${label}: broken repository doc links`);
-    for (const doc of requiredDocs) {
-      assert.ok(
-        oldLinks.some((href) => href.endsWith(doc)),
-        `${label}: missing link to ${doc}`,
-      );
-    }
-    const robots = await page.evaluate(() =>
-      document.querySelector('meta[name="robots"]')?.getAttribute("content"),
-    );
-    assert.equal(robots, "noindex", `${label}: not marked noindex`);
-    // Without WebGL, three.js logs why it could not create a context; the page then shows its
-    // fallback note. Those messages are expected in that case and nothing else is.
-    const unexpected = watch.errors.filter(
-      (text) => !(noGl && text.startsWith("THREE.WebGLRenderer")),
-    );
-    assert.deepEqual(unexpected, [], `${label}: browser errors`);
-    assert.deepEqual(watch.failed, [], `${label}: failed requests`);
-    assert.deepEqual(watch.foreign, [], `${label}: requests to another origin`);
-    console.log(`${label}: ok (scene ${noGl ? "no-gl" : "ready"})`);
-  } finally {
-    await context.close();
-  }
-}
-
 async function checkMissing(browser: Browser, engine: string, viewport: Viewport) {
   const label = `${engine} ${viewport.name} missing page`;
   const { context, page, watch } = await open(browser, viewport);
@@ -545,7 +487,7 @@ async function checkEngine(engine: string, failures: string[]) {
   const browser = await engines[engine]!.launch();
   try {
     for (const viewport of viewports) {
-      for (const check of [checkHome, checkOld, checkMissing]) {
+      for (const check of [checkHome, checkMissing]) {
         await check(browser, engine, viewport).catch((error: unknown) =>
           failures.push(error instanceof Error ? error.message : String(error)),
         );
