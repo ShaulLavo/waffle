@@ -685,6 +685,12 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
       commandRootScript(
         handOut,
         `
+        // Each command root's exec transfer, recorded as the runtime adopts the root.
+        const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+        const transfers=[];
+        const adoptCommandRoot=broker.adoptCommandRoot.bind(broker);
+        broker.adoptCommandRoot=(root,...rest)=>(transfers.push(root.commandTransfer),adoptCommandRoot(root,...rest));
+        const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
         const before=directories();
         for (let cycle=0;cycle<4;cycle++) {
           assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
@@ -693,6 +699,9 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
         assert.equal(handedOut(),${!handsNothingOut.has(handOut)});
         assert.equal(launched,${handOut.startsWith("installProgramsLauncher") ? 4 : 0});
         assert.equal(directories(),before+${handsNothingOut.has(handOut) ? 0 : 8});
+        // Each root's exec transfer returns with its directory, or stays with it.
+        assert.equal(transfers.length,4);
+        assert.equal(transfers.filter(charged).length,${handsNothingOut.has(handOut) ? 0 : 4});
       `,
       ),
     );
@@ -929,7 +938,7 @@ function hookLessHost(adapter: string, body: string): string {
   `;
 }
 
-test("lanes an injected filesystem Worker receives keep their charges through disposal", () => {
+test("an injected filesystem Worker keeps exactly the lanes it receives through disposal", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
     import assert from "node:assert/strict";
@@ -945,7 +954,8 @@ test("lanes an injected filesystem Worker receives keep their charges through di
       const worker=new Worker(new URL(${url("../browser/fs-worker.ts")}),{type:"module"});
       const post=worker.postMessage.bind(worker);
       worker.postMessage=(message,transfer)=>{
-        if (message?.type==="attachSpawnedLane"&&!kept.includes(message.sab)) kept.push(message.sab);
+        const attach=message?.type==="attachSpawnedLane"||message?.type==="attachLane";
+        if (attach&&!kept.includes(message.sab)) kept.push(message.sab);
         return post(message,transfer);
       };
       return worker;
@@ -955,15 +965,19 @@ test("lanes an injected filesystem Worker receives keep their charges through di
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
     await runtime.filesystem.writeFile("/hello","hello");
-    for (let run=0;run<2;run++)
+    for (let run=0;run<4;run++)
       assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
     ${settled}
-    assert.ok(kept.length>=2);
+    assert.ok(kept.length>=4);
     await runtime.dispose();
     // The lanes left the runtime with its filesystem Worker: only their receipts return them.
     const holders=Reflect.get(ledger,"holders");
     const values=Reflect.get(ledger,"values");
     for (const sab of kept) assert.ok(holders.has(values.get(sab)?.id));
+    // Every other lane, such as each command root's own, never reached it and returned.
+    const keptIds=new Set(Array.from(kept,(sab)=>values.get(sab)?.id));
+    const lanes=Array.from(holders.values()).filter((holder)=>holder.label==="filesystem-root");
+    assert.deepEqual(lanes.filter((holder)=>!keptIds.has(holder.id)).map((holder)=>holder.id),[]);
   `);
 }, 30_000);
 

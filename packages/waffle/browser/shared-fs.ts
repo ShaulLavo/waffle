@@ -461,6 +461,17 @@ export class SharedFilesystem {
    * lane. From then on every lane, live or later, keeps its charge until its receipt.
    */
   private lanesHandedOut = false;
+  /**
+   * Pids with a lane posted to an embedder's kernel Worker, which keeps what it is posted: those
+   * lanes are never refunded or reused. Unlike exposure, an exec successor does not inherit it; its
+   * own lane joins once that lane is posted.
+   */
+  private readonly postedPids = new Set<number>();
+  /**
+   * The embedder supplied the kernel Worker through the runtime's `workers.fs`: every lane posted
+   * to it leaves the runtime. A `worker` source alone does not say so; tests serve our own kernel.
+   */
+  private readonly embedderKernel: boolean;
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
@@ -481,6 +492,7 @@ export class SharedFilesystem {
     options: SharedFilesystemOptions = {},
     onStartupStage?: RuntimeStartupObserver,
     reservations?: RuntimeReservations,
+    embedderKernel = false,
   ) {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
@@ -502,6 +514,7 @@ export class SharedFilesystem {
       ? (sab) => reservations.release("filesystem-root", sab)
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
+    this.embedderKernel = embedderKernel;
     this.onStateChange = options.onStateChange;
     this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";
@@ -690,6 +703,19 @@ export class SharedFilesystem {
     return identity;
   }
 
+  /**
+   * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
+   * posted, so the lane is never refunded or reused before its receipt. A lane that never reaches
+   * it, such as a command root's, the lane of an exec successor whose clone was refused, or one
+   * whose post the host refuses after disposal or a kernel failure, stays the runtime's own.
+   * Callers post in the same synchronous step, so `accepting` is exact.
+   */
+  private postingLane(identity: VfsIdentity): void {
+    if (!this.embedderKernel || !this.host.accepting) return;
+    this.reservations?.expose(identity.sab);
+    this.postedPids.add(identity.pid);
+  }
+
   /** The runtime handed its process service out: no lane is refunded before its receipt. */
   handOutLanes(): void {
     if (this.lanesHandedOut) return;
@@ -735,7 +761,8 @@ export class SharedFilesystem {
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
     const exposed = this.exposedPids.delete(identity.pid);
-    if (!unmapped || exposed || !charged) return;
+    const posted = this.postedPids.delete(identity.pid);
+    if (!unmapped || exposed || posted || !charged) return;
     const refund = () => {
       for (const lane of charged.lanes) {
         const sab = lane.deref();
@@ -761,6 +788,7 @@ export class SharedFilesystem {
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
+    this.postingLane(identity);
     void this.host
       .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
       .catch(() => {
@@ -804,6 +832,7 @@ export class SharedFilesystem {
         ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
         : [];
       attaching = true;
+      this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
@@ -864,6 +893,7 @@ export class SharedFilesystem {
     };
     try {
       attaching = true;
+      this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
@@ -918,7 +948,11 @@ export class SharedFilesystem {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
     // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
-    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) {
+    if (
+      this.lanesHandedOut ||
+      this.exposedPids.has(identity.pid) ||
+      this.postedPids.has(identity.pid)
+    ) {
       this.releaseLanes(identity);
       return;
     }
@@ -959,6 +993,7 @@ export class SharedFilesystem {
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
     const channel = new MessageChannelConstructor();
+    this.postingLane(sibling);
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
       .catch(() => {
@@ -1091,6 +1126,7 @@ export class SharedFilesystem {
     this.spareLanes.length = 0;
     this.chargedLanes.clear();
     this.exposedPids.clear();
+    this.postedPids.clear();
     try {
       this.beginRuntimeDispose();
       await this.kernelAnswer(this.disposeKernel());
