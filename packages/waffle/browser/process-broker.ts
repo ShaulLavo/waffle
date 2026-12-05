@@ -10,6 +10,7 @@ import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
+import { describeErrorCauses } from "../core/control/error-causes.ts";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
@@ -1580,9 +1581,16 @@ export class BrowserProcessBroker {
   private report(error: unknown): void {
     try {
       if (this.options.onError) this.options.onError(error);
-      else console.error("runtime: process controller failed", error);
+      else reportToConsole(error);
     } catch {
       /* Diagnostics must not interrupt consumer fencing or cleanup. */
     }
   }
+}
+
+/** The first line stays the error itself; its causes follow on their own lines. */
+function reportToConsole(error: unknown): void {
+  const causes = describeErrorCauses(error);
+  if (causes) console.error("runtime: process controller failed", error, `\n${causes}`);
+  else console.error("runtime: process controller failed", error);
 }
