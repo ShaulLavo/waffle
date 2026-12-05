@@ -1,4 +1,13 @@
-import { afterAll, afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -33,15 +42,20 @@ beforeEach(() => {
  * it ends, proven or found unprovable, and its timer would otherwise outlive the case.
  */
 const exitWaits = new Set<LifetimeAnchors>();
-const awaitExit = LifetimeAnchors.prototype.awaitExit;
-const awaitExitSpy = spyOn(LifetimeAnchors.prototype, "awaitExit").mockImplementation(function (
-  this: LifetimeAnchors,
-  ...args: Parameters<LifetimeAnchors["awaitExit"]>
-) {
-  exitWaits.add(this);
-  return awaitExit.apply(this, args);
+// Installed in beforeAll, not at load: when a name filter skips every case, Bun skips afterAll
+// too, and a spy installed at load would leak into later files.
+let awaitExitSpy: ReturnType<typeof spyOn> | undefined;
+beforeAll(() => {
+  const awaitExit = LifetimeAnchors.prototype.awaitExit;
+  awaitExitSpy = spyOn(LifetimeAnchors.prototype, "awaitExit").mockImplementation(function (
+    this: LifetimeAnchors,
+    ...args: Parameters<LifetimeAnchors["awaitExit"]>
+  ) {
+    exitWaits.add(this);
+    return awaitExit.apply(this, args);
+  });
 });
-afterAll(() => awaitExitSpy.mockRestore());
+afterAll(() => awaitExitSpy?.mockRestore());
 
 /** Exit waits that have not ended. Private on purpose: the owner exposes no recheck state. */
 const pendingExitWaits = () => Array.from(exitWaits).filter((wait) => !Reflect.get(wait, "over"));
