@@ -105,8 +105,9 @@ Matching is deliberately conservative. A pair needs the same file path, a unique
 named function with the same kind and ancestor chain, an unchanged declaration
 line mapped through the Git diff, and matched parents. Anonymous functions,
 ambiguous names and changed declaration lines remain unmatched. File renames are
-shown as additions and deletions; movement, extraction and stable symbol identity
-are not inferred. cccc does not report complete function source ranges, so the
+shown as additions and deletions. Type changes, and files removed from the index
+but recreated in the working tree, are reported as `replaced` and stay unmatched.
+Movement, extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
 section includes all functions in a changed file, including functions whose bodies
 did not change. It does not claim that every listed function was edited.
 The analyzer also omits enclosing class, impl and receiver identities; a matched

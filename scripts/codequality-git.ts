@@ -32,6 +32,13 @@ function nulRecords(text: string): string[] {
   return records;
 }
 
+// Git emits a type change (for example symlink to file) as separate deletion and addition patches.
+const trackedStatus: Record<string, ChangedFile["status"]> = {
+  A: "added",
+  D: "deleted",
+  T: "replaced",
+};
+
 function changedFiles(tracked: string, untracked: string): ChangedFile[] {
   const fields = nulRecords(tracked);
   if (fields.length % 2 !== 0) throw new Error("Incomplete git change record");
@@ -42,13 +49,12 @@ function changedFiles(tracked: string, untracked: string): ChangedFile[] {
     if (!path || !status || !["A", "D", "M", "T"].includes(status)) {
       throw new Error("Unsupported git change record; resolve conflicts before comparing");
     }
-    let kind: ChangedFile["status"] = "modified";
-    if (status === "A") kind = "added";
-    if (status === "D") kind = "deleted";
-    files.set(path, { path, status: kind });
+    files.set(path, { path, status: trackedStatus[status] ?? "modified" });
   }
   for (const path of nulRecords(untracked)) {
-    if (!files.has(path)) files.set(path, { path, status: "untracked" });
+    // A path deleted from the index and recreated in the working tree exists on both sides.
+    const status = files.get(path)?.status === "deleted" ? "replaced" : "untracked";
+    files.set(path, { path, status });
   }
   return Array.from(files.values()).sort((left, right) =>
     left.path < right.path ? -1 : Number(left.path > right.path),

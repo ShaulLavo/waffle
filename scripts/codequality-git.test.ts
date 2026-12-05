@@ -91,7 +91,7 @@ test("comparison preserves NUL-delimited paths and derives its diff from the ver
       [modified, "modified"],
       [added, "added"],
       [deleted, "deleted"],
-      [changedType, "modified"],
+      [changedType, "replaced"],
       [untracked, "untracked"],
     ]),
   );

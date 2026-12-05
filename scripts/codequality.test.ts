@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,11 +52,16 @@ function fixture(run: (root: string) => void) {
   }
 }
 
-function runCli(root: string, args: string[] = [], binary = analyzer) {
+function runCli(
+  root: string,
+  args: string[] = [],
+  binary = analyzer,
+  temporary = join(root, "temporary"),
+) {
   const result = Bun.spawnSync({
     cmd: [process.execPath, cli, "--root", root].concat(args),
     cwd: root,
-    env: Object.assign({}, process.env, { CCCC: binary, TMPDIR: join(root, "temporary") }),
+    env: Object.assign({}, process.env, { CCCC: binary, TMPDIR: temporary }),
     stdout: "pipe",
     stderr: "pipe",
     timeout: 10_000,
@@ -213,6 +219,24 @@ test("CLI compares both revisions with current configuration and removes its wor
     expect(comparison.base.summary.function_count).toBe(1);
     expect(comparison.current.summary.function_count).toBe(1);
     expect(repositoryState(root)).toEqual(before);
+  });
+});
+
+test("CLI removes its comparison worktree when TMPDIR contains a newline", () => {
+  fixture((root) => {
+    writeFileSync(join(root, "example.ts"), simpleSource);
+    const base = commitFixture(root);
+    const temporary = join(root, "temporary", "line\nbreak");
+    mkdirSync(temporary);
+
+    const result = runCli(root, ["--base", base, "--json"], analyzer, temporary);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(git(root, ["worktree", "list", "--porcelain", "-z"]).split("\0")).toContain(
+      `worktree ${root}`,
+    );
+    expect(existsSync(join(root, ".git", "worktrees"))).toBe(false);
+    expect(readdirSync(temporary)).toEqual([]);
   });
 });
 
@@ -394,6 +418,55 @@ test("CLI includes staged, unstaged and untracked source without treating moveme
       );
     }
     expect(repositoryState(root)).toEqual(before);
+  });
+});
+
+function reasons(entries: ChangeSummary["currentOnly"], path: string) {
+  return entries.filter((item) => item.entry.path === path).map((item) => item.reason);
+}
+
+test("CLI reports a symlink replaced by source as present on both sides without a line map", () => {
+  fixture((root) => {
+    writeFileSync(join(root, "target.ts"), simpleSource);
+    symlinkSync("target.ts", join(root, "linked.ts"));
+    const base = commitFixture(root);
+    rmSync(join(root, "linked.ts"));
+    writeFileSync(join(root, "linked.ts"), branchingSource);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const comparison: Comparison = JSON.parse(result.stdout);
+    const file = comparison.changes.files.find((entry) => entry.path === "linked.ts");
+    expect(file?.status).toBe("replaced");
+    expect(file?.currentFunctions).toBe(1);
+    // The analyzer does not follow the base symlink, so the new function has no counterpart.
+    expect(file?.baseMeasured).toBe(false);
+    expect(reasons(comparison.changes.currentOnly, "linked.ts")).toEqual(["no-counterpart"]);
+  });
+});
+
+test("CLI reports a file deleted from the index and recreated as replaced, not deleted", () => {
+  fixture((root) => {
+    writeFileSync(join(root, "example.ts"), simpleSource);
+    const base = commitFixture(root);
+    git(root, ["rm", "-q", "--cached", "example.ts"]);
+    writeFileSync(join(root, "example.ts"), branchingSource);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const comparison: Comparison = JSON.parse(result.stdout);
+    expect(comparison.changes.files).toContainEqual({
+      path: "example.ts",
+      status: "replaced",
+      baseMeasured: true,
+      currentMeasured: true,
+      baseFunctions: 1,
+      currentFunctions: 1,
+    });
+    expect(reasons(comparison.changes.baseOnly, "example.ts")).toEqual(["no-line-map"]);
+    expect(reasons(comparison.changes.currentOnly, "example.ts")).toEqual(["no-line-map"]);
   });
 });
 

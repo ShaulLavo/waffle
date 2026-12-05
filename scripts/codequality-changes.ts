@@ -9,7 +9,8 @@ export interface DiffHunk {
 
 export interface ChangedFile {
   path: string;
-  status: "modified" | "added" | "deleted" | "untracked";
+  /** `replaced`: present on both sides without a usable line map (type change, or deleted then recreated untracked). */
+  status: "modified" | "replaced" | "added" | "deleted" | "untracked";
   hunks?: DiffHunk[];
 }
 
@@ -258,7 +259,7 @@ export function summarizeChanges(
       baseFunctions: before.length,
       currentFunctions: after.length,
     });
-    if (file.status === "modified") {
+    if (file.status === "modified" || file.status === "replaced") {
       compareModifiedFile(before, after, file.hunks, summary);
       continue;
     }

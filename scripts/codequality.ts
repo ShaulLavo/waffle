@@ -54,8 +54,8 @@ async function scan(binary: string, directory: string, config: string) {
 
 async function removeCheckout(root: string, checkout: string, temporary: string) {
   const signal = AbortSignal.timeout(30_000);
-  const result = await command("git", ["worktree", "list", "--porcelain"], root, signal);
-  if (result.stdout.split("\n").includes(`worktree ${checkout}`)) {
+  const result = await command("git", ["worktree", "list", "--porcelain", "-z"], root, signal);
+  if (result.stdout.split("\0").includes(`worktree ${checkout}`)) {
     await command("git", ["worktree", "remove", "--force", checkout], root, signal);
   }
   // If Git cannot remove its registration, retain the path for explicit recovery.
