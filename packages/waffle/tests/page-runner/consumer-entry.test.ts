@@ -24,7 +24,12 @@ import {
 } from "@waffle-os/runtime/testing/page-runner/page";
 import { Collector, type CollectorPolicy } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
-import { serveCollector } from "../../testing/page-runner/suite-host.js";
+import {
+  runPageSuiteWith,
+  serveCollector,
+  type SuiteResult,
+} from "../../testing/page-runner/suite-host.js";
+import { SteppedHost } from "./stepped-host.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
 
 const id = "consumer: default";
@@ -423,6 +428,17 @@ test("a completed run stops its execution watchdog before slow bounded teardown"
   }));
 /** The late report the host refused, by kind. */
 type LateRejection = { kind: string; error: string };
+/** Hooks a test uses to place a clock page's steps against the host's pollers. */
+type ClockSteps = {
+  /** Resolves when the case page may jump the clock and report; a 35 ms real wait by default. */
+  ready?: () => Promise<void>;
+  /** Runs synchronously after the clock jump, before the page reports. */
+  jumped?: () => void;
+  /** Runs synchronously as each document's page starts, with the document's role. */
+  started?: (role: unknown) => void;
+  /** Runs synchronously as the host lists windows, as a document probe does first. */
+  listed?: () => void;
+};
 /**
  * A page whose result arrives after a mocked-clock delay. Its late report can race the host's
  * deadline: the host may cut the document off first and reject it with 410, which is the
@@ -445,12 +461,17 @@ class ClockDriver extends FakeDriver {
     readonly navigation: number,
     readonly resultDelay: number,
     readonly holdUntilNavigation = false,
+    readonly steps: ClockSteps = {},
   ) {
     super("pass", { list: { ids: [id] }, result: true });
   }
   override halt(): void {
     super.halt();
     this.gate?.resolve();
+  }
+  override async handles(): Promise<string[]> {
+    this.steps.listed?.();
+    return super.handles();
   }
   override async navigate(url: string, signal?: AbortSignal): Promise<void> {
     // A page holding its report sends it as the host navigates away, then the page is left.
@@ -462,6 +483,7 @@ class ClockDriver extends FakeDriver {
     return super.navigate(url, signal);
   }
   protected override async run(role: unknown, request: unknown): Promise<void> {
+    this.steps.started?.(role);
     if (role !== "case") return super.run(role, request);
     await this.send({ kind: "case-start", caseId: id });
     this.clock.now += this.navigation;
@@ -478,13 +500,14 @@ class ClockDriver extends FakeDriver {
     await this.send(body);
   }
   private async publish(generation: number): Promise<void> {
-    await Bun.sleep(35);
+    await (this.steps.ready?.() ?? Bun.sleep(35));
     if (this.gate) {
       await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
       this.clock.now += this.resultDelay;
       await this.gate.promise;
     } else {
       this.clock.now += this.resultDelay;
+      this.steps.jumped?.();
       if (generation !== this.generation) return;
       await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
     }
@@ -498,79 +521,228 @@ class ClockDriver extends FakeDriver {
   }
 }
 /**
- * Hang caps in real time, not speed checks: the mocked clock never advances on its own. When the
- * run cap fires, the run is aborted and the fake halts, so no navigation starts again. A cleanup
- * document already open is bounded by the suite's 15 s cleanup operation allowance, and driver
- * stop by `cleanupTimeoutMs`. The test timeout sits above their sum, so the test always joins
- * the run itself.
+ * Hang caps in real time, not speed checks: the mocked clock never advances on its own. A row takes
+ * about 0.15 s on an idle host and over 20 s on a heavily loaded one, so the run cap leaves room
+ * for a slow but valid cleanup. When it fires, the run is aborted and the fake halts, so no
+ * navigation starts again. A cleanup document already open is bounded by the suite's 15 s cleanup
+ * operation allowance, and driver stop by `cleanupTimeoutMs`. The test timeout sits above their
+ * sum, so the test always joins the run itself.
  */
-const clockRunCapMs = 10_000;
+const clockRunCapMs = 60_000;
 const suiteCleanupAllowanceMs = 15_000;
 const clockCleanupTimeoutMs = 1_000;
 const clockTestTimeoutMs = clockRunCapMs + suiteCleanupAllowanceMs + clockCleanupTimeoutMs + 10_000;
-for (const [navigation, resultDelay, exit, hold] of [
-  [20_000, 85_000, 0, false],
-  [20_000, 91_000, 2, false],
-  [40_000, 85_000, 2, false],
-  [40_000, 85_000, 2, true],
+type ClockDeadline = "result-timeout" | "run-timeout" | null;
+/**
+ * The failures a clock row may record: its deadline, then the host's drive ending on it. A run
+ * that cut its cleanup short also records `storage-cleanup`, `cleanup` or `interrupted`, and a
+ * host failure that names something else, such as the hang cap.
+ */
+function deadlineFailures(deadline: ClockDeadline) {
+  if (!deadline) return [];
+  return [
+    { category: deadline, detail: expect.any(String) },
+    { category: "host", detail: expect.stringContaining(deadline) },
+  ];
+}
+/** What a clock row's joined run must show. */
+function expectClockRun(
+  result: SuiteResult,
+  d: ClockDriver,
+  deadline: ClockDeadline,
+  hold: boolean,
+): void {
+  expect(result.exit).toBe(deadline ? 2 : 0);
+  const failures = result.failures.map(({ category, detail }) => ({ category, detail }));
+  expect(failures).toEqual(deadlineFailures(deadline));
+  expect(result.cleanup.session.status).toBe("confirmed");
+  expect(result.cleanup.storage.status).toBe("confirmed");
+  expect(result.cleanup.scratch.status).toBe("confirmed");
+  // Only an expired run may refuse the late report, and only as an expired document.
+  if (!deadline) expect(d.lateRejection).toBeUndefined();
+  if (d.lateRejection) expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
+  if (!hold) return;
+  expect(d.lateRejection).toEqual({
+    kind: "doc-complete",
+    error: "Error: Fake reporter rejected 410",
+  });
+  expect(d.stopCalls).toBe(1);
+}
+type ClockRow = {
+  navigation: number;
+  resultDelay: number;
+  deadline: ClockDeadline;
+  hold: boolean;
+  /** Pollers the test steps itself; the process's timers otherwise. */
+  host?: SteppedHost;
+  steps?: (clock: { now: number }) => ClockSteps;
+};
+/** Runs one clock row in `root` and checks the run it joins. */
+async function clockRow(root: string, row: ClockRow): Promise<void> {
+  const { navigation, resultDelay, deadline, hold, host, steps } = row;
+  const clock = { now: 1_000_000 };
+  const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+  const a = adapter();
+  a.resultWaitMs = 90_000;
+  a.budgets = () => ({
+    hello: 20_000,
+    heartbeat: 120_000,
+    case: 120_000,
+    group: 120_000,
+    run: 120_000,
+  });
+  const d = new ClockDriver(clock, navigation, resultDelay, hold, steps?.(clock));
+  const cancel = new AbortController();
+  let capped = false;
+  const cap = setTimeout(() => {
+    capped = true;
+    cancel.abort(new Error("Clock run hang cap"));
+    d.halt();
+  }, clockRunCapMs);
+  try {
+    const runOptions = options(root, {
+      cleanupTimeoutMs: clockCleanupTimeoutMs,
+      signal: cancel.signal,
+    });
+    const result = await (host
+      ? runPageSuiteWith(a, () => d, runOptions, host)
+      : runPageSuite(a, () => d, runOptions));
+    expectClockRun(result, d, deadline, hold);
+    // The cap only bounds a hang: a run it ended says nothing about the clock under test.
+    expect(capped).toBe(false);
+  } finally {
+    clearTimeout(cap);
+    d.halt();
+    await d.pending;
+    now.mockRestore();
+  }
+}
+for (const [navigation, resultDelay, deadline, hold] of [
+  [20_000, 85_000, null, false],
+  [20_000, 91_000, "result-timeout", false],
+  [40_000, 85_000, "run-timeout", false],
+  [40_000, 85_000, "run-timeout", true],
 ] as const) {
   const name = hold ? " with doc-complete held until cutoff" : "";
   test(
     `post-navigation result clock ${navigation} + ${resultDelay}${name} remains under absolute 120 s`,
-    () =>
-      fixture(async (root) => {
-        const clock = { now: 1_000_000 };
-        const now = spyOn(performance, "now").mockImplementation(() => clock.now);
-        const a = adapter();
-        a.resultWaitMs = 90_000;
-        a.budgets = () => ({
-          hello: 20_000,
-          heartbeat: 120_000,
-          case: 120_000,
-          group: 120_000,
-          run: 120_000,
-        });
-        const d = new ClockDriver(clock, navigation, resultDelay, hold);
-        const cancel = new AbortController();
-        const cap = setTimeout(() => {
-          cancel.abort(new Error("Clock run hang cap"));
-          d.halt();
-        }, clockRunCapMs);
-        try {
-          const result = await runPageSuite(
-            a,
-            () => d,
-            options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
-          );
-          expect(result.exit).toBe(exit);
-          // Only an expired run may refuse the late report, and only as an expired document.
-          if (exit === 0) expect(d.lateRejection).toBeUndefined();
-          if (d.lateRejection)
-            expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
-          if (hold) {
-            expect(d.lateRejection).toEqual({
-              kind: "doc-complete",
-              error: "Error: Fake reporter rejected 410",
-            });
-            expect(d.stopCalls).toBe(1);
-            expect(result.cleanup.session.status).toBe("confirmed");
-            expect(result.cleanup.storage.status).toBe("confirmed");
-            expect(result.cleanup.scratch.status).toBe("confirmed");
-          }
-          if (exit === 2)
-            expect(result.failures.some((f) => /result-timeout|run-timeout/.test(f.category))).toBe(
-              true,
-            );
-        } finally {
-          clearTimeout(cap);
-          d.halt();
-          await d.pending;
-          now.mockRestore();
-        }
-      }),
+    () => fixture((root) => clockRow(root, { navigation, resultDelay, deadline, hold })),
     clockTestTimeoutMs,
   );
 }
+type Poller = "run watchdog" | "result poll";
+/**
+ * Holds the case document's result poll as the clock jumps, then lets `first` see the passed
+ * deadlines before the other poller.
+ */
+function overlapSteps(host: SteppedHost, first: Poller): ClockSteps {
+  let probing = false;
+  const runFirst = () => {
+    host.tick();
+    host.release();
+  };
+  // The result poll decides as it resumes; the watchdog ticks once that poll probes the page.
+  const resultFirst = () => {
+    probing = true;
+    host.release();
+  };
+  const listed = () => {
+    if (!probing) return;
+    probing = false;
+    host.tick();
+  };
+  return {
+    ready: () => host.nextPoll(),
+    jumped: first === "run watchdog" ? runFirst : resultFirst,
+    listed,
+  };
+}
+/**
+ * Advances the clock past the run deadline as the cleanup document opened after a case's result
+ * expiry starts, then runs every live periodic poller. A failed run opens no other finish document.
+ */
+function cleanupSteps(host: SteppedHost) {
+  return (clock: { now: number }): ClockSteps => ({
+    ready: () => host.nextPoll(false),
+    started: (role) => {
+      if (role !== "finish") return;
+      clock.now += 10_000;
+      host.tick();
+    },
+  });
+}
+/**
+ * Both deadlines have passed when the page's late report lands, and the test steps the run's
+ * pollers in a forced order. The deadline that expired first is the run's one verdict in either
+ * order, and no later poller records another. At 40 000 + 91 000 the run deadline (1 120 000)
+ * passes before the result deadline (1 130 000); at 20 000 + 100 000 the result deadline
+ * (1 110 000) passes first.
+ */
+const overlapRows = [
+  { navigation: 40_000, resultDelay: 91_000, deadline: "run-timeout" },
+  { navigation: 20_000, resultDelay: 100_000, deadline: "result-timeout" },
+] as const;
+const pollers: readonly Poller[] = ["run watchdog", "result poll"];
+for (const { navigation, resultDelay, deadline, first } of overlapRows.flatMap((row) =>
+  pollers.map((first) => ({ ...row, first })),
+))
+  test(
+    `overlapping deadlines at ${navigation} + ${resultDelay} settle on ${deadline} when the ${first} sees them first`,
+    () => {
+      const host = new SteppedHost();
+      const steps = () => overlapSteps(host, first);
+      return fixture((root) =>
+        clockRow(root, { navigation, resultDelay, deadline, hold: false, host, steps }),
+      );
+    },
+    clockTestTimeoutMs,
+  );
+test(
+  "a result expiry's cleanup document finishes after the run deadline passes",
+  () => {
+    const host = new SteppedHost();
+    const row = { navigation: 20_000, resultDelay: 91_000, deadline: "result-timeout" } as const;
+    return fixture((root) =>
+      clockRow(root, { ...row, hold: false, host, steps: cleanupSteps(host) }),
+    );
+  },
+  clockTestTimeoutMs,
+);
+/**
+ * The run deadline passes while the case document retires: its retirement probe is the first
+ * window listing after the case navigation. The fake driver stays healthy, so the run records its
+ * own expiry and ends on its own reason, not on a lost driver.
+ */
+test("a run deadline that passes during document retirement ends the run with its own reason", () =>
+  fixture(async (root) => {
+    const clock = { now: 1_000_000 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = driver();
+    const handles = d.handles.bind(d);
+    let expired = false;
+    d.handles = async (signal?: AbortSignal) => {
+      if (d.navigations === 2 && !expired) {
+        expired = true;
+        clock.now += 10_001;
+        host.tick();
+        signal?.throwIfAborted();
+      }
+      return handles();
+    };
+    try {
+      const result = await runPageSuiteWith(adapter(), () => d, options(root), host);
+      expect(expired).toBe(true);
+      expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+        { category: "run-timeout", detail: "Absolute run deadline" },
+        { category: "host", detail: "run-timeout" },
+      ]);
+      expect(d.uncertain).toBe(false);
+      expect(d.stopCalls).toBe(1);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 
 for (const path of [
   "https://foreign/page",

@@ -6,6 +6,7 @@ import { FakeDriver } from "./fake-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import type { Driver } from "../../testing/page-runner/driver.js";
 import {
+  processSuiteHost,
   runPageSuite,
   runPageSuiteWith,
   type RunOptions,
@@ -44,6 +45,7 @@ for (const safari of [true, false]) {
       port: "ephemeral",
     };
     const pending = runPageSuiteWith(adapter, () => driver, options, {
+      ...processSuiteHost,
       timeout(ms) {
         bounds.push(ms);
         return ms === 20_000 ? setupDeadline.signal : AbortSignal.timeout(ms);
