@@ -1,4 +1,4 @@
-import type { BrowserProcessTree } from "./browser-processes.js";
+import type { BrowserProcessTree, Signalled } from "./browser-processes.js";
 
 type ResourceCloseEvent =
   | { kind: "started"; resource: { close(): Promise<void> } }
@@ -72,8 +72,8 @@ async function processListing(processes: BrowserProcessTree, pids: number[]): Pr
   }
 }
 
-/** SIGKILLs the browser's processes; a signal failure keeps the hang as its cause. */
-function killBrowser(processes: BrowserProcessTree, unsettled: Error): number[] {
+/** SIGKILLs the browser's processes; a failure keeps the hang as its cause. */
+function killBrowser(processes: BrowserProcessTree, unsettled: Error): Signalled {
   try {
     return processes.kill();
   } catch (error) {
@@ -82,16 +82,57 @@ function killBrowser(processes: BrowserProcessTree, unsettled: Error): number[] 
   }
 }
 
+/** Another SIGKILL round for a helper forked during the first one, while the group is proven. */
+function killStragglers(processes: BrowserProcessTree): Signalled | undefined {
+  try {
+    return processes.kill();
+  } catch {
+    // Once the leader is reaped a straggler can no longer be proven ours; the deadline decides.
+    return undefined;
+  }
+}
+
+/** Waits for every signalled process, and anything else left in the group, to disappear. */
+async function confirmKilled(
+  processes: BrowserProcessTree,
+  first: Signalled,
+  unsettled: Error,
+): Promise<readonly number[]> {
+  const rounds = [first];
+  const deadline = performance.now() + KILL_CONFIRM_MS;
+  const remaining = () => Array.from(new Set(rounds.flatMap((round) => round.remaining())));
+  try {
+    for (let left = remaining(); left.length; left = remaining()) {
+      if (performance.now() >= deadline)
+        throw new Error(`Process browser processes outlived SIGKILL: ${left.join(", ")}`, {
+          cause: unsettled,
+        });
+      await Bun.sleep(25);
+      const round = killStragglers(processes);
+      const signalled = new Set(rounds.flatMap((held) => held.pids));
+      if (round?.pids.some((pid) => !signalled.has(pid))) rounds.push(round);
+      else round?.release();
+    }
+    return Array.from(new Set(rounds.flatMap((round) => round.pids)));
+  } finally {
+    for (const round of rounds) round.release();
+  }
+}
+
 /**
  * A close that passed its bound is escalated as a service manager stops a unit: after the
  * graceful request times out, SIGKILL the browser's processes. The recovery is reported, not
- * hidden. A browser whose processes were never recorded, a failed signal and a process that
- * outlives SIGKILL still fail teardown.
+ * hidden. A browser whose processes were never recorded, processes that can no longer be proven
+ * the browser's, a failed signal and a process that outlives SIGKILL still fail teardown.
  */
 async function killUnsettledBrowser(
   processes: BrowserProcessTree | undefined,
   unsettled: Error,
 ): Promise<void> {
+  if (processes?.recordError !== undefined)
+    console.error(
+      `${unsettled.message}; recording its processes failed: ${String(processes.recordError)}`,
+    );
   if (!processes?.recorded) throw unsettled;
   const members = processes.members();
   if (!members.length) {
@@ -101,16 +142,7 @@ async function killUnsettledBrowser(
   console.error(
     `${unsettled.message}; its processes:\n${await processListing(processes, members)}`,
   );
-  const killed = killBrowser(processes, unsettled);
-  const deadline = performance.now() + KILL_CONFIRM_MS;
-  // Every round signals what is left, so a helper forked after the first SIGKILL stops too.
-  for (let left = killed; left.length; left = killBrowser(processes, unsettled)) {
-    if (performance.now() >= deadline)
-      throw new Error(`Process browser processes outlived SIGKILL: ${left.join(", ")}`, {
-        cause: unsettled,
-      });
-    await Bun.sleep(25);
-  }
+  const killed = await confirmKilled(processes, killBrowser(processes, unsettled), unsettled);
   const stopped = killed.length ? killed.join(", ") : "nothing; they exited during the listing";
   console.error(`Process browser resource closure recovered: SIGKILL stopped ${stopped}`);
 }

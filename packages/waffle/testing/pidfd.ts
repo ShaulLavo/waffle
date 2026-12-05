@@ -1,13 +1,16 @@
 import { dlopen, FFIType, read } from "bun:ffi";
 
 const ESRCH = 3;
+// The generic syscall table numbers these on every Linux architecture. Calling them through
+// `syscall` instead of glibc's wrappers keeps glibc older than 2.36 working.
+const SYS_PIDFD_SEND_SIGNAL = 424;
+const SYS_PIDFD_OPEN = 434;
 
 function openLibc() {
   return dlopen("libc.so.6", {
-    pidfd_open: { args: [FFIType.i32, FFIType.u32], returns: FFIType.i32 },
-    pidfd_send_signal: {
-      args: [FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32],
-      returns: FFIType.i32,
+    syscall: {
+      args: [FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64],
+      returns: FFIType.i64_fast,
     },
     close: { args: [FFIType.i32], returns: FFIType.i32 },
     __errno_location: { args: [], returns: FFIType.ptr },
@@ -35,16 +38,16 @@ export class ProcessHandle {
   ) {}
   /** Opens `pid`, or returns undefined when it no longer exists. */
   static open(pid: number): ProcessHandle | undefined {
-    const fd = symbols().pidfd_open(pid, 0);
+    const fd = Number(symbols().syscall(SYS_PIDFD_OPEN, pid, 0, 0, 0));
     return fd < 0 ? undefined : new ProcessHandle(pid, fd);
   }
-  /** Sends `signal` and returns 0, ESRCH once the process has exited, or another errno. */
+  /** Sends `signal` and returns 0, ESRCH once the process has been reaped, or another errno. */
   signal(signal: number): number {
     if (this.fd < 0) return ESRCH;
-    if (symbols().pidfd_send_signal(this.fd, signal, null, 0) === 0) return 0;
+    if (Number(symbols().syscall(SYS_PIDFD_SEND_SIGNAL, this.fd, signal, 0, 0)) === 0) return 0;
     return errno();
   }
-  /** True while the process has not exited. */
+  /** True until the process has been reaped; a zombie still counts. */
   alive(): boolean {
     return this.signal(0) !== ESRCH;
   }
