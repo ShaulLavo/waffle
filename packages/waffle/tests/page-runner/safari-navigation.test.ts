@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 
+// Tests here spy on the global `AbortSignal.timeout`, and every test's driver calls it. They stay
+// serial, so `bun test --concurrent` cannot route one test's timeouts through another's spy.
 const udid = "10128D70-92A7-4626-9CE5-1537CF27BE84";
 const target = "http://fixture/navigation";
 type Call = { method: string; path: string; body: unknown };
@@ -60,32 +62,36 @@ function navigation(call: Call): boolean {
   return call.method === "POST" && call.path.endsWith("/url");
 }
 
-test("navigation accepts a real HTTP reply after the old five-second cutoff", async () => {
-  const release = Promise.withResolvers<void>();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await control(
-    async (driver, calls) => {
-      await driver.navigate(target, AbortSignal.timeout(30_000));
-      expect(driver.uncertain).toBe(false);
-      expect(calls.filter(navigation)).toEqual([
-        { method: "POST", path: "/session/navigation-session/url", body: { url: target } },
-      ]);
-      expect((await driver.stop()).session.status).toBe("confirmed");
-    },
-    async (call) => {
-      if (!navigation(call)) return Response.json({ value: null });
-      timer = setTimeout(release.resolve, 5200);
-      await release.promise;
-      return Response.json({ value: null });
-    },
-    () => {
-      clearTimeout(timer);
-      release.resolve();
-    },
-  );
-}, 8000);
+test.serial(
+  "navigation accepts a real HTTP reply after the old five-second cutoff",
+  async () => {
+    const release = Promise.withResolvers<void>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await control(
+      async (driver, calls) => {
+        await driver.navigate(target, AbortSignal.timeout(30_000));
+        expect(driver.uncertain).toBe(false);
+        expect(calls.filter(navigation)).toEqual([
+          { method: "POST", path: "/session/navigation-session/url", body: { url: target } },
+        ]);
+        expect((await driver.stop()).session.status).toBe("confirmed");
+      },
+      async (call) => {
+        if (!navigation(call)) return Response.json({ value: null });
+        timer = setTimeout(release.resolve, 5200);
+        await release.promise;
+        return Response.json({ value: null });
+      },
+      () => {
+        clearTimeout(timer);
+        release.resolve();
+      },
+    );
+  },
+  8000,
+);
 
-test("session pageLoad keeps the original thirty-second load allowance", async () => {
+test.serial("session pageLoad keeps the original thirty-second load allowance", async () => {
   await control(async (driver, calls) => {
     expect(calls.find((call) => call.path.endsWith("/timeouts"))?.body).toEqual({
       implicit: 0,
@@ -97,52 +103,55 @@ test("session pageLoad keeps the original thirty-second load allowance", async (
 });
 
 for (const kind of ["cancellation", "deadline"] as const) {
-  test(`navigation ${kind} promptly retains uncertainty and blocks later dispatch`, async () => {
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await control(
-        async (driver, calls) => {
-          const controller = new AbortController();
-          const reason = new Error("Caller revoked navigation");
-          const signal = kind === "deadline" ? AbortSignal.timeout(100) : controller.signal;
-          const started = performance.now();
-          const pending = driver.navigate(target, signal).then(
-            () => undefined,
-            (error: unknown) => error,
-          );
-          await entered.promise;
-          if (kind === "cancellation") timer = setTimeout(() => controller.abort(reason), 10);
-          expect(await pending).toBe(signal.reason);
-          expect(signal.aborted).toBe(true);
-          expect(performance.now() - started).toBeLessThan(1000);
-          expect(driver.uncertain).toBe(true);
-          const before = calls.length;
-          await expect(driver.navigate(target, AbortSignal.timeout(1000))).rejects.toThrow(
-            "Uncertain",
-          );
-          expect(calls.length).toBe(before);
-          release.resolve();
-          expect((await driver.stop()).session.status).toBe("confirmed");
-          expect(driver.uncertain).toBe(true);
-        },
-        async (call) => {
-          if (!navigation(call)) return Response.json({ value: null });
-          entered.resolve();
-          await release.promise;
-          return Response.json({ value: null });
-        },
-        release.resolve,
-      );
-    } finally {
-      clearTimeout(timer);
-      release.resolve();
-    }
-  });
+  test.serial(
+    `navigation ${kind} promptly retains uncertainty and blocks later dispatch`,
+    async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await control(
+          async (driver, calls) => {
+            const controller = new AbortController();
+            const reason = new Error("Caller revoked navigation");
+            const signal = kind === "deadline" ? AbortSignal.timeout(100) : controller.signal;
+            const started = performance.now();
+            const pending = driver.navigate(target, signal).then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+            await entered.promise;
+            if (kind === "cancellation") timer = setTimeout(() => controller.abort(reason), 10);
+            expect(await pending).toBe(signal.reason);
+            expect(signal.aborted).toBe(true);
+            expect(performance.now() - started).toBeLessThan(1000);
+            expect(driver.uncertain).toBe(true);
+            const before = calls.length;
+            await expect(driver.navigate(target, AbortSignal.timeout(1000))).rejects.toThrow(
+              "Uncertain",
+            );
+            expect(calls.length).toBe(before);
+            release.resolve();
+            expect((await driver.stop()).session.status).toBe("confirmed");
+            expect(driver.uncertain).toBe(true);
+          },
+          async (call) => {
+            if (!navigation(call)) return Response.json({ value: null });
+            entered.resolve();
+            await release.promise;
+            return Response.json({ value: null });
+          },
+          release.resolve,
+        );
+      } finally {
+        clearTimeout(timer);
+        release.resolve();
+      }
+    },
+  );
 }
 
-test("an exhausted caller signal cannot dispatch navigation", async () => {
+test.serial("an exhausted caller signal cannot dispatch navigation", async () => {
   await control(async (driver, calls) => {
     const signal = AbortSignal.abort(new Error("Already expired"));
     const before = calls.length;
@@ -152,7 +161,7 @@ test("an exhausted caller signal cannot dispatch navigation", async () => {
   });
 });
 
-test("only navigation uses the thirty-second transport bound", async () => {
+test.serial("only navigation uses the thirty-second transport bound", async () => {
   await control(async (driver) => {
     const signal = new AbortController().signal;
     const timeout = spyOn(AbortSignal, "timeout");
@@ -179,7 +188,7 @@ test("only navigation uses the thirty-second transport bound", async () => {
 });
 
 for (const kind of ["navigation", "script"] as const) {
-  test(`${kind} transport expiry and failed deletion retain cleanup debt`, async () => {
+  test.serial(`${kind} transport expiry and failed deletion retain cleanup debt`, async () => {
     const release = Promise.withResolvers<void>();
     await control(
       async (driver, calls) => {

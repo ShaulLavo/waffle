@@ -259,8 +259,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   filesystem?: Omit<SharedFilesystemOptions, "worker">;
   readonly workers?: {
     /**
-     * The VFS kernel Worker. An embedder's own receives every process's filesystem lane, so
-     * none of those lanes is refunded before its receipt. See docs/shared-memory.md.
+     * The VFS kernel Worker. An embedder's own receives each spawned or exec'd process's
+     * filesystem lane, so the runtime then keeps every process lane charged until its receipt,
+     * including a command root's lane, which is never posted to it. Command roots' process
+     * directories and pipe registries still return. See docs/shared-memory.md.
      */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
