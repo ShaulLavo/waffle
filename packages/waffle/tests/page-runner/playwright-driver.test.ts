@@ -5,7 +5,10 @@ import { writeResult } from "../../testing/page-runner/result-file.js";
 import { swiftShaderArgs } from "../gpu-browser-qualification.js";
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
-import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import {
+  PlaywrightDriver,
+  scriptProbeLimitMs,
+} from "../../testing/page-runner/playwright-driver.js";
 import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -503,6 +506,27 @@ test.each(["confirmed", "failed"])(
     }
   },
 );
+
+for (const late of [false, true]) {
+  test(`an answer past its owner's deadline ${late ? "and the probe bound marks" : "but within the probe bound keeps"} the driver ${late ? "uncertain" : "certain"}`, async () => {
+    const raw = Promise.withResolvers<unknown>();
+    const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline");
+    Reflect.set(driver, "page", { evaluate: () => raw.promise });
+    try {
+      await expect(
+        driver.script("return true;", new AbortController().signal, performance.now() + 20),
+      ).rejects.toMatchObject({ name: "WebDriverError", code: "script timeout" });
+      expect(driver.uncertain).toBe(false);
+      if (!late) raw.resolve(JSON.stringify({ value: true }));
+      await Bun.sleep(10);
+      const settledBy = performance.now() + scriptProbeLimitMs + 2000;
+      while (driver.uncertain !== late && performance.now() < settledBy) await Bun.sleep(25);
+      expect(driver.uncertain).toBe(late);
+    } finally {
+      raw.resolve(null);
+    }
+  }, 10_000);
+}
 
 /** Runs the driver's page function in this process, standing in for the page's main world. */
 function localPage(answers: unknown[]) {

@@ -185,8 +185,14 @@ export class PlaywrightDriver implements Driver {
         this.evaluations.delete(raw);
       };
       void raw.then(settled, settled);
-      const limit = until === undefined ? scriptProbeLimitMs : until - performance.now();
-      const encoded = await bounded(raw, Math.max(1, limit), "script probe");
+      const started = performance.now();
+      const limit = until === undefined ? scriptProbeLimitMs : until - started;
+      const encoded = await bounded(raw, Math.max(1, limit), "script probe").catch(
+        (error: unknown) => {
+          if (until !== undefined && error instanceof DeadlineError) this.overrun(raw, started);
+          throw error;
+        },
+      );
       if (typeof encoded !== "string") throw new Error("Malformed script answer encoding");
       if (Buffer.byteLength(encoded, "utf8") > driverResponseLimit)
         throw new Error("WebDriver response exceeds 4 MiB UTF-8 limit");
@@ -194,10 +200,20 @@ export class PlaywrightDriver implements Driver {
       if (!record(answer)) throw new Error("Malformed script answer envelope");
       return answer.value;
     } catch (error) {
-      this.uncertain = true;
+      if (until === undefined || !(error instanceof DeadlineError)) this.uncertain = true;
       if (error instanceof DeadlineError) throw new WebDriverError("script timeout", error.message);
       throw error;
     }
+  }
+  /**
+   * An answer that misses its owner's deadline fails that operation. The session becomes uncertain
+   * only if the answer also outlives the probe bound, which is what an unresponsive page looks like.
+   */
+  private overrun(raw: Promise<unknown>, started: number): void {
+    const remaining = Math.max(1, started + scriptProbeLimitMs - performance.now());
+    bounded(raw, remaining, "script probe").catch(() => {
+      this.uncertain = true;
+    });
   }
   async press(key: HostKey, control: DriverPressControl): Promise<void> {
     try {
