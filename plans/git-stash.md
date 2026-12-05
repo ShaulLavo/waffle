@@ -18,7 +18,7 @@ Status: Approved (2026-12-05), next after [PR 998](https://github.com/ShaulLavo/
 
 `git diff` (`packages/git/src/git-diff.ts`) builds its hunks with jsdiff's `structuredPatch`. Where a diff has several equally short forms, such as an edit among repeated lines, jsdiff picks other lines as changed and as context than native's xdiff does, so the output differs from native Git's. PR 998 ports xdiff to `src/git-xdiff.ts` for `stash apply --index`.
 
-The fix moves `git diff` onto `git-xdiff.ts` and its hunk grouping, shares that grouping with `git-apply.ts`, and drops the `diff` dependency. Parity rows: Sol's repeated-line repros from PR 998 (`p q r x×8 s t u v` with line 4 replaced, and `p q r x x x y s t u v` the same way), and an edit the indent heuristic slides, each failing on `main` first. Whether the xdiff port stays depends on the owner's licence decision on PR 998.
+The fix moves `git diff` onto `git-xdiff.ts` and its hunk grouping, shares that grouping with `git-apply.ts`, and drops the `diff` dependency. Parity rows: Sol's repeated-line repros from PR 998 (`p q r x×8 s t u v` with line 4 replaced, and `p q r x x x y s t u v` the same way), and an edit the indent heuristic slides, each failing on `main` first.
 
 ## Print `apply --cached`'s whitespace warnings in `stash apply --index`
 
