@@ -176,12 +176,14 @@ describe("browser close escalation", () => {
   linuxTest(
     "a browser that exits during the listing is not signalled",
     async () => {
-      let fake: FakeBrowser | undefined;
+      // The listing needs the fake that the tree below starts.
+      const started: { fake?: FakeBrowser } = {};
       const tree = new ListingHook(async () => {
-        await fake?.stop();
+        await started.fake?.stop();
         return "listing taken after the browser exited";
       });
-      fake = new FakeBrowser(root, tree);
+      const fake = new FakeBrowser(root, tree);
+      started.fake = fake;
       try {
         await fake.ready();
         const owner = hungOwner(tree);

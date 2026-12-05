@@ -213,12 +213,16 @@ async function workerRecovery(
   await page.close();
 }
 
+async function closeBrowsers(): Promise<void> {
+  const errors = await closeBrowserResources(new Set<BrowserResourceOwner>(), browsers);
+  if (errors.length) throw new AggregateError(errors, "Browser cleanup failed");
+}
+
 try {
   await run();
 } finally {
   try {
-    const errors = await closeBrowserResources(new Set<BrowserResourceOwner>(), browsers);
-    if (errors.length) throw new AggregateError(errors, "Browser cleanup failed");
+    await closeBrowsers();
   } finally {
     try {
       await server?.stop(true);
