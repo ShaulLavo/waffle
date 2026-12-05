@@ -1340,7 +1340,7 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   browser:
     name: Browser and libc
@@ -1764,7 +1764,7 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate
@@ -1961,4 +1961,4 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           bun tools/ci-relay-oci.ts cleanup "$out"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

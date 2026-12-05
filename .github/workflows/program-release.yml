@@ -232,7 +232,7 @@ jobs:
           path: ${{ runner.temp }}/waffle-named-programs
           if-no-files-found: error
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   publish:
     name: Publish the staged program families
@@ -441,4 +441,4 @@ jobs:
             cmp "$npm_dir/$filename" "$scratch/$filename"
           done
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
