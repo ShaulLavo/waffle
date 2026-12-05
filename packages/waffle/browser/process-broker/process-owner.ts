@@ -147,6 +147,8 @@ export class ProcessOwnerHost {
   private readonly lanes = new Map<number, OwnerLaneView>();
   /** Attachments a page-held port sent, by `image:id`, for the ledger to alias. */
   private readonly sentAttachments = new Map<string, SharedArrayBuffer[]>();
+  /** Page-held images' pipe notices in send order: the join attaches these originals. */
+  private readonly sentPipes = new Map<number, unknown[]>();
   /** The producer ends of page-held images' attachment ports, closed with their image. */
   private readonly pageAttachmentPorts = new Map<number, MessagePort>();
   /** Every guest image's attachment join; see AttachmentJoins. */
@@ -163,6 +165,7 @@ export class ProcessOwnerHost {
       published: (key) => this.lanes.get(key)?.published() ?? 0,
       settlePorts: (key) => options.settlePorts?.(key),
       received: (key, id, attachment) => this.aliasAttachment(key, id, attachment),
+      pipeReceived: (key, handle) => this.originalPipe(key, handle),
       report: (error) => options.report(error),
     });
   }
@@ -385,6 +388,7 @@ export class ProcessOwnerHost {
     for (const each of keys) {
       this.pageAttachmentPorts.get(each)?.close();
       this.pageAttachmentPorts.delete(each);
+      this.sentPipes.delete(each);
     }
   }
 
@@ -489,6 +493,7 @@ export class ProcessOwnerHost {
   private releaseJoins(error: unknown): void {
     this.joins.releaseAll(error);
     this.sentAttachments.clear();
+    this.sentPipes.clear();
     this.lanes.clear();
   }
 
@@ -500,7 +505,14 @@ export class ProcessOwnerHost {
     this.pageAttachmentPorts.set(key, port);
     const send = nativePortPost ?? port.postMessage;
     port.postMessage = (message: unknown, ...args: unknown[]) => {
-      const attach = message as { type?: unknown; id?: unknown; attachment?: unknown } | null;
+      const attach = message as {
+        type?: unknown;
+        id?: unknown;
+        attachment?: unknown;
+        handle?: unknown;
+      } | null;
+      if (attach?.type === "pipe")
+        this.sentPipes.set(key, (this.sentPipes.get(key) ?? []).concat(attach.handle));
       if (attach?.type === "attach" && Number.isSafeInteger(attach.id)) {
         const buffers = Array.from(sharedSpawnBacking(attach.attachment));
         if (buffers.length)
@@ -508,6 +520,19 @@ export class ProcessOwnerHost {
       }
       return Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
     };
+  }
+
+  /**
+   * A page-held image's pipe notice arrives as a clone: attach the page's original, whose
+   * buffers carry the page's charges, in place of the clone of the same pipe.
+   */
+  private originalPipe(key: number, handle: unknown): unknown {
+    const sent = this.sentPipes.get(key);
+    const original = sent?.shift() as { readonly id?: unknown } | undefined;
+    if (sent?.length === 0) this.sentPipes.delete(key);
+    if (original?.id === undefined || original.id !== (handle as { id?: unknown } | null)?.id)
+      return handle;
+    return original;
   }
 
   private aliasAttachment(key: number, id: number, attachment: SpawnAttachment): void {

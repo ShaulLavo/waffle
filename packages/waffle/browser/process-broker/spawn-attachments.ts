@@ -20,6 +20,8 @@ export interface AttachmentJoinsHost {
   settlePorts(image: number): void;
   /** An attachment arrived on the port; the page-side sender's originals can be aliased. */
   received?(image: number, id: number, attachment: SpawnAttachment): void;
+  /** A pipe notice arrived; the handle to attach, the page-side sender's original if any. */
+  pipeReceived?(image: number, handle: unknown): unknown;
   report(error: unknown): void;
   readonly lossMs?: number;
 }
@@ -130,7 +132,10 @@ export class AttachmentJoins {
     let disposition: PipeNoticeDisposition = "rejected";
     try {
       if (this.host.rootLive(join.rootPid))
-        disposition = this.host.attachPipe(handle, join.rootPid);
+        disposition = this.host.attachPipe(
+          this.host.pipeReceived?.(join.key, handle) ?? handle,
+          join.rootPid,
+        );
     } catch {
       disposition = "rejected";
     }
