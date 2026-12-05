@@ -29,6 +29,7 @@ import {
   WAIT_WIDTH,
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
+  type GroupLifetimeAck,
   type GroupLifetimeMessage,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
@@ -38,6 +39,7 @@ import { holdLifetimeArm } from "./lifetime.js";
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
 const closePort = MessagePort.prototype.close;
+const setPortHandler = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")!.set!;
 const customSections = WebAssembly.Module.customSections;
 const moduleImports = WebAssembly.Module.imports;
 const NativeTable = WebAssembly.Table;
@@ -115,23 +117,86 @@ interface Watch {
  * thread exits: requests queued on the owner's anchors, which are the owner's proof that the
  * agent stopped writing group memory, and the exit lock, whose release is the owner's hint to
  * check that proof (group/lifetime.ts, `LifetimeAnchors`). Then reports this agent's lock
- * client id on the private port, so the owner's proof ignores other clients' requests.
+ * client id on the private port, so the owner's proof ignores other clients' requests, and
+ * resolves only once the owner acknowledged it. Without the id the owner counts every client's
+ * queued requests, which a same-origin guest can keep on the anchors indefinitely. Posting alone
+ * is not enough: Firefox routes a transferred port through its parent process, so the report can
+ * arrive after the owner released an incarnation stopped right after it started, which drops
+ * the report. An agent released before its acknowledgement never runs guest code.
  *
  * Refuses to run once the owner retired the incarnation. The owner closes it (WAIT_CLOSED)
  * before it checks the proof, and the lock manager has this agent's requests before the read
  * below, so either the read sees the close or the owner's snapshot sees the requests. The cells
  * are private to the owner and this worker, so no other script can reopen them. Also refuses,
  * with every request withdrawn, when the lock manager refused one of its anchor requests.
+ *
+ * The wait for the acknowledgement ends with the startup: it rejects with `signal`'s reason once
+ * the startup is cancelled, and refuses once the owner closed the cells, read again after the
+ * acknowledgement so one sent just before the retirement starts nothing.
  */
-export async function holdMemberLifetime(request: MemoryGroupMemberRequest): Promise<void> {
+export async function holdMemberLifetime(
+  request: MemoryGroupMemberRequest,
+  signal?: AbortSignal,
+): Promise<void> {
   const reply = new Int32ArrayConstructor(request.reply);
   const closed = () => atomicsLoad(reply, WAIT_CLOSED) !== 0;
   const client = request.lifetime ? await holdLifetimeArm(request.lifetime, closed) : undefined;
-  if (client === undefined && (request.lifetime || closed()))
-    throw new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+  if (client === undefined && (request.lifetime || closed())) throw retiredMember();
   if (client === undefined) return;
   const report: GroupLifetimeMessage = { lifetime: client };
+  const identified = acknowledged(request.port, closed, signal);
   reflectApply(postPort, request.port, [report]);
+  await identified;
+  if (closed()) throw retiredMember();
+}
+
+const retiredMember = () =>
+  new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+
+/** How often a member waiting for its acknowledgement reads its closed cell again. */
+const CLOSED_POLL_MS = 50;
+
+/**
+ * Resolves on the owner's first message on the member port, its {@link GroupLifetimeAck}.
+ * Rejects once `signal` aborts or the owner closed the cells. The owner closes its end of the port
+ * only in `release()`, after it closed the cells, so the poll also ends a wait whose port the
+ * owner let go of. Every way the owner retires an incarnation closes the cells, so the wait needs
+ * no deadline of its own.
+ */
+function acknowledged(
+  port: MessagePort,
+  closed: () => boolean,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  const end = () => {
+    clearTimeout(poll);
+    signal?.removeEventListener("abort", aborted);
+    reflectApply(setPortHandler, port, [null]);
+  };
+  const fail = (error: unknown) => {
+    end();
+    reject(error);
+  };
+  const aborted = () => fail(signal!.reason);
+  const check = () => {
+    if (closed()) return fail(retiredMember());
+    poll = setTimeout(check, CLOSED_POLL_MS);
+  };
+  if (signal?.aborted) {
+    aborted();
+    return promise;
+  }
+  signal?.addEventListener("abort", aborted, { once: true });
+  reflectApply(setPortHandler, port, [
+    (_event: MessageEvent<GroupLifetimeAck>) => {
+      end();
+      resolve();
+    },
+  ]);
+  check();
+  return promise;
 }
 
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */
