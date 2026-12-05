@@ -45,10 +45,6 @@ pull request merge base.
 
 Generated dependency/build directories are excluded. Lockfiles, licenses, benchmark
 captures, upstream patches, READMEs and agent instructions are not formatter inputs.
-The single supplied `site/src/scripts/waffle-scene.ts` is preserved verbatim and
-excluded from lint/format. Its pre-existing `@ts-nocheck` remains; Knip and duplicate
-scans still include it. This is the owner-supplied Three.js scene recorded in
-[bun-patches.md](bun-patches.md), not a general exclusion of site source.
 
 Default depth is three and modified cyclomatic complexity is thirty. Explicit
 file-specific ceilings retain measured existing depths of four/five and complexity
