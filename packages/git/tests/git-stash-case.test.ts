@@ -152,6 +152,8 @@ interface Case {
   /** The index's paths afterwards. */
   readonly index: string[];
   readonly kept: boolean;
+  /** Whether `AUTO_MERGE` is left, when the case checks it. */
+  readonly autoMerge?: boolean;
 }
 
 const addN = (dir: string, git: Git) => {
@@ -190,7 +192,46 @@ const stageNN = (dir: string, git: Git) => {
   git("add", "NN");
 };
 
+/**
+ * Commit `n`, stash a change to it and a new `m`, then replace `n` with a directory `dir` holding
+ * `x` and leave an ignored `m` where the stash adds one.
+ */
+const directoryForN = (dir: string, git: Git, name: string) => {
+  write(dir, { n: "n\n" });
+  git("add", "n");
+  git("commit", "-q", "-m", "n");
+  write(dir, { n: "n stashed\n", m: "m stashed\n" });
+  git("add", "m");
+  git("stash", "-q");
+  rmSync(join(dir, "n"));
+  write(dir, { [`${name}/x`]: "x\n", ".git/info/exclude": "m\n", m: "ignored m\n" });
+};
+
 const cases: Case[] = [
+  {
+    name: "a directory N/x where a tracked n was, with an ignored m the stash adds",
+    setup: (dir, git) => directoryForN(dir, git, "N"),
+    status: 128,
+    stderr: localChanges("n"),
+    files: { "N/x": "x\n", f: "f\n", m: "ignored m\n" },
+    index: ["f", "n"],
+    kept: true,
+    autoMerge: false,
+  },
+  {
+    name: "a directory N/x where a tracked n was, without core.fileMode",
+    setup: (dir, git) => {
+      git("config", "core.filemode", "false");
+      directoryForN(dir, git, "N");
+    },
+    argv: ["stash", "apply", "--index"],
+    status: 128,
+    stderr: `${localChanges("n")}Index was not unstashed.\n`,
+    files: { "N/x": "x\n", f: "f\n", m: "ignored m\n" },
+    index: ["f", "n"],
+    kept: true,
+    autoMerge: false,
+  },
   {
     name: "an untracked N where the stash adds n",
     setup: (dir, git) => {
@@ -517,6 +558,8 @@ for (const {
       assert.deepEqual(filesIn(dir), expected.files);
       assert.deepEqual(git("ls-files", "-z").split("\0").filter(Boolean), expected.index);
       assert.equal(git("stash", "list"), expected.kept ? stashes : "");
+      if (expected.autoMerge !== undefined)
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), expected.autoMerge);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -567,6 +610,66 @@ test("git stash pop with core.ignoreCase on a case-sensitive filesystem writes n
  * Native matches exclude patterns without case only with `core.ignoreCase` (`WM_CASEFOLD`).
  * Upstream's matcher always ignored case, so an exclude `N` hid an untracked `n`.
  */
+/**
+ * Native's `verify_uptodate` finds a directory where a tracked file was changed, whatever it
+ * holds and whatever `core.fileMode` says, and refuses before the merge writes anything. Waffle
+ * left it to the checkout, which failed after `AUTO_MERGE` was written and the ignored `m` the
+ * stash adds was removed.
+ */
+const directoryVariants = [
+  { name: "holding a file", argv: ["stash", "apply"], inside: { "n/x": "x\n" } },
+  { name: "that is empty", argv: ["stash", "apply"], inside: {} },
+  { name: "that is ignored", argv: ["stash", "apply"], inside: { "n/x": "x\n" }, exclude: "n\n" },
+  {
+    name: "holding a file",
+    argv: ["stash", "apply", "--index"],
+    inside: { "n/x": "x\n" },
+  },
+  { name: "holding a file", argv: ["stash", "pop"], inside: { "n/x": "x\n" } },
+  {
+    name: "holding a file, without core.fileMode",
+    argv: ["stash", "apply"],
+    inside: { "n/x": "x\n" },
+    fileMode: false,
+  },
+];
+
+for (const { name, argv, inside, exclude = "", fileMode = true } of directoryVariants)
+  test(`git ${argv.join(" ")} over a directory ${name} where a tracked n was matches native`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+    try {
+      const [waffle, native] = [join(root, "waffle"), join(root, "native")];
+      mkdirSync(waffle);
+      const git = nativeIn(waffle);
+      git("init", "-q", "-b", "main");
+      git("config", "core.filemode", String(fileMode));
+      write(waffle, { f: "f\n" });
+      git("add", "f");
+      git("commit", "-q", "-m", "base");
+      directoryForN(waffle, git, "n");
+      rmSync(join(waffle, "n/x"));
+      write(waffle, { ...inside, ".git/info/exclude": `m\n${exclude}` });
+      cpSync(waffle, native, { recursive: true });
+      const expected = spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
+      const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+        argv,
+        cwd: waffle,
+        env: environment,
+      });
+      const index = argv.includes("--index") ? "Index was not unstashed.\n" : "";
+      for (const { status, stderr } of [expected, actual])
+        assert.deepEqual([status, stderr], [128, `${localChanges("n")}${index}`]);
+      for (const dir of [waffle, native]) {
+        assert.deepEqual(filesIn(dir), { ...inside, f: "f\n", m: "ignored m\n" });
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false);
+        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1);
+        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 for (const ignoreCase of [false, true])
   test(`git status matches an exclude N against n as native does with core.ignoreCase=${ignoreCase}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));

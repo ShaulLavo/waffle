@@ -551,7 +551,7 @@ async function unlistedWrite(
 ) {
   const found = await unlisted(local, path, tracked);
   if (typeof found !== "object") return found;
-  if (tracked || !stashed) return undefined;
+  if (!stashed) return undefined;
   return directoryInTheWay(local.context, path, found, stashed, holding, here);
 }
 
@@ -571,8 +571,8 @@ interface LocalWork {
  * `d/n`, `Ä` for `ä`).
  *
  * - Nothing: undefined, and the path is written.
- * - A directory: its stored name, for `directoryInTheWay`. One where a tracked file was is left
- *   to the checkout.
+ * - A directory: `changed` where a tracked file was, unless the entry is a gitlink, else its
+ *   stored name, for `directoryInTheWay`.
  * - A tracked path's file: `changed` unless it holds the index entry (`verify_uptodate` after
  *   native's refresh), else `aliased`, to be removed before the checkout writes the path, as
  *   `checkout_entry` unlinks what it finds.
@@ -584,6 +584,9 @@ async function unlisted(local: LocalWork, path: string, tracked: boolean) {
   const { context, staged } = local;
   const stats = await lstatIfThere(context, path);
   if (!stats) return undefined;
+  // Native's `verify_uptodate` finds a directory where a tracked file was changed, but keeps a
+  // directory where the index has a gitlink.
+  if (tracked && stats.isDirectory()) return staged.get(path)?.mode === GITLINK ? undefined : "changed";
   if (stats.isDirectory()) return { stored: await storedPath(context, path) };
   if (tracked) return (await holdsEntry(context, path, stats, staged.get(path))) ? "aliased" : "changed";
   if (ignoresCase(context.fs) && (await caseAliasOfIndex(local, path, stats))) return undefined;
