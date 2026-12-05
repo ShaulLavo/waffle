@@ -265,19 +265,19 @@ for (const [kind, ending] of [
 for (const [source, ending] of [
   ["command", "fault"],
   ["command", "disposal"],
-  ["image port", "fault"],
-  ["image port", "disposal"],
+  ["page image", "fault"],
+  ["page image", "disposal"],
 ] as const) {
-  test(`an accepted ${source} spawn keeps its backing charged through failed ${ending}`, () => {
+  test(`an accepted ${source} spawn keeps its request area charged through failed ${ending}`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
     runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
     import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
     import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
-    import {allocateSharedControl} from ${url("../memory/control.ts")};
     import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
     import {OwnerRequestLane} from ${url("../proc/owner/lane.ts")};
+    import {encodeOwnerRequest} from ${url("../proc/owner/request-codec.ts")};
     import {collectGarbage} from ${url("./collect-garbage.ts")};
     import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
     import {defineProgramPackage,installPrograms} from ${url("../programs/index.ts")};
@@ -295,23 +295,12 @@ for (const [source, ending] of [
       if(++attempts<=2)throw new Error("owner still running");
       Worker.prototype.terminate.call(worker);
     };
+    // No control message carries a spawn: the request travels only in the image's own area.
     const nativeSend=worker.postMessage.bind(worker);
-    const backing=[];
-    // A host spawn names its pipe ends by id: the owner is handed no shared memory to keep.
-    let hostSpawns=0;
     worker.postMessage=(message, options)=>{
-      if(message.type==="spawn") {
-        hostSpawns++;
-        assert.equal(sharedIn(message.request),false,"host spawn request carries shared memory");
-      }
+      assert.notEqual(message.type,"spawn","a spawn crossed the owner's channel");
       return nativeSend(message,options);
     };
-    function sharedIn(value,seen=new Set()) {
-      if(value instanceof SharedArrayBuffer)return true;
-      if(typeof value!=="object"||value===null||seen.has(value))return false;
-      seen.add(value);
-      return Object.values(value).some((entry)=>sharedIn(entry,seen));
-    }
     let broker;
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     const runtime=createRuntime({
@@ -322,21 +311,26 @@ for (const [source, ending] of [
     const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
     const values=Reflect.get(ledger,"values");
     const holders=Reflect.get(ledger,"holders");
-    function identify(name,buffer) {
+    function charge(buffer) {
       const {id,chargedBytes}=values.get(buffer);
-      backing.push({name,id,chargedBytes,length:buffer.byteLength});
+      return {id,chargedBytes,length:buffer.byteLength};
     }
-    async function postFromPageImage(service) {
+    /** The claimed image's request area, as the page charged it. */
+    function claimedArea() {
+      const host=Reflect.get(Reflect.get(broker,"owners"),"host");
+      const lanes=Array.from(Reflect.get(host,"lanes").values());
+      const claimed=lanes.find((lane)=>Number(Atomics.load(new BigInt64Array(lane.area.lane,0,1),0)&0xffn)===2);
+      assert.ok(claimed,"the accepted request's lane");
+      return {lane:charge(claimed.area.lane),body:charge(claimed.area.body)};
+    }
+    async function publishFromPageImage(service) {
       const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
       root.data={filesystem:runtime.filesystem.createIdentity()};
       await service.adoptRuntimeRoot(root,{memory:[]});
       const owner=service.processOwner(root.pid);
-      const probe=allocateSharedControl(256);
-      identify("probe",probe);
-      const id=new OwnerRequestLane(owner.lane).publish();
-      owner.port.postMessage({id,request:{
-        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],launchData:false,worker:{probe},
-      }});
+      new OwnerRequestLane({lane:owner.lane,body:owner.body},owner.doorbell).publish(encodeOwnerRequest({
+        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],launchData:false,
+      }));
     }
     try {
       await runtime.filesystem.ready();
@@ -345,8 +339,9 @@ for (const [source, ending] of [
       const command="${source}"==="command"
         ? runtime.run("/bin/cat",[],{stdin:new Uint8Array([42])}).catch((error)=>error)
         : undefined;
-      if(!command)await postFromPageImage(service);
+      if(!command)await publishFromPageImage(service);
       await prepared.promise;
+      const area=claimedArea();
       if ("${ending}"==="fault") {
         port1.postMessage("fault");
         await broker.processFaultSettled();
@@ -358,16 +353,16 @@ for (const [source, ending] of [
       await collectGarbage();
       port1.postMessage("read");
       const access=await accessed.promise;
-      assert.equal(backing.length,command?0:1);
-      assert.equal(hostSpawns,command?1:0);
-      for (const {name,id,chargedBytes,length} of backing) {
+      for (const [name,{id,chargedBytes,length}] of Object.entries(area)) {
         assert.equal(access[name],length,name+" still mapped by the owner");
         assert.equal(holders.get(id)?.chargedBytes,chargedBytes,name+" stays charged");
       }
+      // The body region is charged at its maximum, whatever it has grown to.
+      assert.equal(area.body.chargedBytes,131072);
       port1.postMessage("release");
-      assert.ok(await collectGarbage(()=>backing.every(({id})=>!holders.has(id))));
       await runtime.dispose();
       assert.equal(attempts,3);
+      assert.ok(await collectGarbage(()=>Object.values(area).every(({id})=>!holders.has(id))));
     } finally {
       port1.close();
       Worker.prototype.terminate.call(worker);

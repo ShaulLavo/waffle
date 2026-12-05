@@ -53,6 +53,7 @@ import {
   type TerminalProcessLifetime,
 } from "../proc/terminal-lifetime.js";
 import {
+  ownerAttachmentPort,
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
@@ -740,12 +741,18 @@ export class BrowserProcessBroker {
    * A command root's pipe host. A page-hosted root has no attachment port: its pipes reach
    * the canonical attach point, and so the owner's directory, directly under its own root.
    */
+  /**
+   * A command root's pipes announce themselves on its image's attachment port, then count on
+   * its lane, as a guest's do: the owner's fence waits for a pipe a later spawn names, since
+   * a lane publication can overtake any control message.
+   */
   commandPipeHost(transport: WorkerProcessTransport): WorkerPipeHost {
     const registry = this.rootDirectories.registryFor(transport.pid);
+    const attachments = ownerAttachmentPort(this.owners.commandChannel(transport.pid));
     return this.commands.pipeHost(
       transport,
       registry,
-      (handle) => void this.pipes.attach(handle, transport.pid),
+      (handle) => attachments.postPipe(handle),
       this.options,
     );
   }
