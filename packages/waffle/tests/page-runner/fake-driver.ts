@@ -42,8 +42,8 @@ export class FakeDriver implements Driver {
     retired: false,
     controlFailure: null,
   };
-  private retirement: ReturnType<typeof setInterval> | undefined;
-  private retirementBusy = false;
+  /** Retirement polls, each bound to the document that started it. */
+  private readonly retirements = new Set<ReturnType<typeof setInterval>>();
   protected configuration: Record<string, unknown> = {};
   constructor(
     readonly mode: FakeMode,
@@ -66,7 +66,7 @@ export class FakeDriver implements Driver {
     throw new Error("Unexpected fake close");
   }
   async navigate(url: string): Promise<void> {
-    clearInterval(this.retirement);
+    this.stopRetirements();
     this.navigations++;
     this.currentURL = url;
     this.origin = new URL(url).origin;
@@ -107,31 +107,41 @@ export class FakeDriver implements Driver {
     await this.completeDocument();
   }
   protected async completeDocument(): Promise<void> {
+    const observation = this.observation;
     await this.send({ kind: "doc-complete" });
-    this.retirement = setInterval(() => {
-      void this.pollRetirement();
+    // A page the host navigated away from while its report was in flight starts nothing more.
+    if (this.observation !== observation) return;
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void this.pollRetirement(observation, () => this.endRetirement(timer)).finally(() => {
+        busy = false;
+      });
     }, 1);
+    this.retirements.add(timer);
   }
-  private async pollRetirement(): Promise<void> {
-    if (this.retirementBusy || (this.mode === "unretired" && this.configuration.role === "case"))
-      return;
-    this.retirementBusy = true;
+  private endRetirement(timer: ReturnType<typeof setInterval>): void {
+    clearInterval(timer);
+    this.retirements.delete(timer);
+  }
+  private stopRetirements(): void {
+    for (const timer of this.retirements) clearInterval(timer);
+    this.retirements.clear();
+  }
+  /** Polls the retirement of `observation`'s document and never reports into a newer one. */
+  private async pollRetirement(observation: Observation, end: () => void): Promise<void> {
+    if (this.mode === "unretired" && this.configuration.role === "case") return;
     try {
-      const url = `${this.origin}/retire?run=${String(this.configuration.run)}&doc=${this.observation.doc}`;
+      const url = `${this.origin}/retire?run=${String(this.configuration.run)}&doc=${observation.doc}`;
       const response = await fetch(url);
       const command: unknown = await response.json();
       if (!response.ok || !hostReply(command)) throw new Error("Invalid retirement reply");
-      if (command.kind === "cancelled") {
-        clearInterval(this.retirement);
-        return;
-      }
+      if (this.observation !== observation || command.kind === "cancelled") return end();
       if (!command.retire) return;
-      clearInterval(this.retirement);
+      end();
       await this.send({ kind: "retire-ready" });
-    } catch {
-    } finally {
-      this.retirementBusy = false;
-    }
+    } catch {}
   }
   private async case(_request: Record<string, unknown>): Promise<void> {
     const caseId = String(this.configuration.caseId);
@@ -183,7 +193,7 @@ export class FakeDriver implements Driver {
   }
   stop(): Promise<DriverCleanup> {
     this.stopCalls++;
-    clearInterval(this.retirement);
+    this.stopRetirements();
     if (this.mode === "hang-delete") return new Promise(() => {});
     return Promise.resolve({
       session: {
