@@ -257,10 +257,12 @@ export class BrowserRunnerLifecycle {
     this.assertLive();
     return browser;
   }
+  /** `env` adds to this process's environment for the browser, never replaces it. */
   async persistent(
     name: keyof typeof engines,
     profile: string,
     args?: readonly string[],
+    env?: Readonly<Record<string, string>>,
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
@@ -269,6 +271,7 @@ export class BrowserRunnerLifecycle {
         .launchPersistentContext(profile, {
           ...this.launchOptions(),
           ...(args === undefined ? {} : { args: Array.from(args) }),
+          ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
         })
         .catch((error: unknown) => launchFailure(name, error)),
       stopped: false,
