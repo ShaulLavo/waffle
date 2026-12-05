@@ -5,7 +5,7 @@ Install both packages, prepare the generated Node modules, then run the blocking
 ```sh
 bun install --frozen-lockfile
 bun install --cwd site --frozen-lockfile
-bun run prepare
+bun run prepare:package
 bun run quality
 ```
 
@@ -21,6 +21,9 @@ pull request merge base.
   JS/TS, including tests, workers, tooling and site scripts. Warnings and stale
   suppression comments fail the command. Unqualified browser-global `name` references
   are forbidden so a misspelled local parameter cannot silently read a worker/window name.
+- `lint:structure` runs pinned unknot with its default rules and requires zero
+  structural findings. Local `.unknot.allow` and `.unknot.json` files fail the
+  command; do not introduce exemptions or weaker configurations.
 - `format:check` runs pinned Oxfmt across owned supported formats, including Astro.
   `bun run format` applies the same configuration.
 - `check:source` rejects tracked and untracked `.js`, `.mjs` and `.cjs` files across
@@ -50,14 +53,75 @@ excluded from lint/format. Its pre-existing `@ts-nocheck` remains; Knip and dupl
 scans still include it. This is the owner-supplied Three.js scene recorded in
 [bun-patches.md](bun-patches.md), not a general exclusion of site source.
 
-Default depth is three and modified cyclomatic complexity is thirty. Explicit
-file-specific ceilings retain measured existing depths of four/five and complexity
-of 31–72 for legacy dispatchers, storage transactions and browser runners. They
-remain blocking rules, not disabled checks. New files use the defaults; new quality
-tooling has depth three, complexity fifteen and no explicit `any`. The import
-scanner, cached-read loop, missing-parent validation, root retirement and storage
-runner were flattened rather than increasing their measured ceilings. A broader
-runtime decomposition is not part of installing these gates.
+Oxlint's default depth and nested-callback limits are three, and its modified
+cyclomatic-complexity limit is thirty. The `tooling/quality*.ts` override uses depth
+three, cyclomatic complexity fifteen and no explicit `any`. These remain blocking
+rules alongside unknot's structural checks.
+
+## Cross-language complexity scorecard
+
+Install the pinned analyzer once, or use a
+[v1.9.1 prebuilt binary](https://github.com/moznion/cccc/releases/tag/v1.9.1):
+
+```sh
+cargo install cccc-cli --version 1.9.1 --locked
+```
+
+Put `cccc` on `PATH`, or set `CCCC` to its absolute executable path. The wrapper
+requires version 1.9.1. From the repository root:
+
+```sh
+bun run codequality
+bun run codequality:json
+bun run codequality --base origin/main
+```
+
+The first command prints a Markdown scorecard with aggregate cognitive and
+cyclomatic complexity and the highest-scoring functions. The JSON command retains
+the complete function report. The comparison command resolves the merge base of
+`HEAD` and `origin/main`, then measures that revision and the working tree with the
+same pinned analyzer and current configuration. Fetch the base ref before comparing
+if it is unavailable locally.
+
+The separate **Code quality report** workflow runs these checks on pull requests,
+including drafts, and on pushes to `main`. Its job summary contains the comparison;
+manual runs report the selected revision. It does not build or execute the base
+revision. `bun run test:codequality` checks the runner with actual TS, Rust and Go
+fixtures. No runtime dependency is added to published packages.
+
+`bun run codequality:json --base origin/main` emits an object with `current`,
+`base`, and `mergeBase`; without `--base`, JSON is the full cccc report directly.
+
+The analyzer is [cccc v1.9.1](https://github.com/moznion/cccc/tree/v1.9.1).
+`cccc.toml` selects TypeScript/JavaScript, Rust and Go. The current repository has
+TypeScript and Rust source; Go is ready for future owned packages. Production code,
+tests, fixtures, tooling and site scripts are included. Vendored implementations,
+provenance snapshots, upstream copies, generated source, dependencies and build
+artifacts are excluded by the configuration. The generators and owned adapters
+remain in scope. Keep these exclusions tied to source ownership, not score size.
+
+Complexity scores are report-only: a larger number does not introduce a new CI
+threshold or an exception baseline. Missing tools, invalid or truncated reports,
+reported read/parse errors and empty scans fail visibly. Existing lint, structural, type,
+duplicate and test checks still decide whether their own rules pass.
+
+cccc's directory walker can silently skip inaccessible directories. Run on a
+readable checkout; the wrapper validates the returned report, not an independent
+inventory of every expected source file. Each revision also retains its own
+ignore files, so changes to ignore rules can change the measured population.
+
+The report measures two source-level proxies, not correctness or total code
+quality. It does not provide BAML's NPath, nesting-depth or exit-count metrics.
+Rust macros are not expanded, and language constructs map differently to the
+shared scoring engine. There is no universal score that makes a function good or
+bad. The base comparison shows aggregate changes and current hotspots; it is not
+a per-function ratchet or a stable-symbol rename tracker. Changing the population
+of functions can change totals and percentiles without simplifying existing code.
+
+Read [Maintainable code](maintainable-code.md), run the scorecard before and after
+an edit, then inspect the affected code. Preserve behavior, resource lifetimes and
+browser runtime performance. Prefer a clear operation with a justified score over
+unnecessary helpers, hidden branches or extra allocations that improve a metric.
 
 ## Duplicate baseline
 
@@ -65,7 +129,8 @@ Pinned jscpd 5.4.1 scans owned TS/JS, Astro, shell and C sources with at least 1
 tokens and ten lines. Token matching uses `mild` mode. Structural function matching
 is also enabled at similarity `0.8`, with the CLI's default minimum of twenty syntax
 tree nodes. jscpd excludes test files from structural matching, but token matching
-still covers tests and fixtures. There is no Rust source in this repository.
+still covers tests and fixtures. Its configured file pattern does not include Rust;
+the separate complexity scorecard covers authored Rust source.
 
 The committed baseline uses clone fingerprints with multiplicities. Every new
 fingerprint, or additional occurrence of an existing one, fails. There is no allowed
