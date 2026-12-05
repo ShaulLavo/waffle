@@ -34,6 +34,27 @@ function runNative(name: string): { status: number | null; lines: string[] } {
 
 type RandomGet = (bytes: Uint8Array) => number;
 
+const ENOSYS = 52;
+
+/**
+ * The fixture's `runtime_proc` imports on a host with no process service: the cwd, and `ENOSYS`
+ * from the spawn and exec its spawn cases use, which these runs never reach.
+ */
+function runtimeProc(
+  module: WebAssembly.Module,
+  cwd: Uint8Array,
+  memory: () => WebAssembly.Memory,
+): Record<string, (...args: number[]) => number> {
+  const unsupported = () => -ENOSYS;
+  const names = WebAssembly.Module.imports(module).filter((entry) => entry.module === "runtime_proc");
+  const imports = Object.fromEntries(names.map((entry) => [entry.name, unsupported]));
+  imports.cwd = (ptr: number, capacity: number) => {
+    if (capacity >= cwd.length) new Uint8Array(memory().buffer, ptr >>> 0).set(cwd);
+    return cwd.length;
+  };
+  return imports;
+}
+
 /**
  * Runs one case on a Preview 1 host over the real filesystem kernel, with `random_get` scripted
  * when given. Returns the exit code and stdout lines.
@@ -52,14 +73,7 @@ function runPreview1(
     env: {},
     fs,
     preopens: { "/": "/" },
-    namespaces: {
-      runtime_proc: {
-        cwd: (ptr: number, capacity: number) => {
-          if (capacity >= cwd.length) new Uint8Array(memory!.buffer, ptr >>> 0).set(cwd);
-          return cwd.length;
-        },
-      },
-    },
+    namespaces: { runtime_proc: runtimeProc(module, cwd, () => memory!) },
     stdout: (chunk) => stdout.push(decoder.decode(chunk)),
     stderr() {},
     sleep() {},
