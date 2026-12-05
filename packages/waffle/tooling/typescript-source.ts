@@ -3,6 +3,7 @@ import { relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import ts from "typescript-api";
 import { createReadOnlyProgram } from "./private-authority-program.ts";
+import { loadTimeTestHooks } from "./load-time-test-hooks.ts";
 import { createNativeReferences } from "./private-authority-references.ts";
 
 export interface JavaScriptExceptions {
@@ -149,14 +150,23 @@ if (import.meta.main) {
     .split("\0")
     .filter(Boolean);
   const transports = new Map<string, string>();
+  const modules = new Map<string, string>();
   const urlPaths = paths
     .filter((path) => /\.tsx?$/.test(path))
     .flatMap((path) => {
       const source = readExisting(resolve(repository, path));
       if (source === undefined) return [];
       if (checkTransportSource(source, path)) transports.set(resolve(repository, path), source);
+      if (!/\.d\.ts$|[._](?:test|spec)\.tsx?$/.test(path)) modules.set(path, source);
       return fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
     });
+  const hookPaths = loadTimeTestHooks({ repository, sources: modules });
+  if (hookPaths.length) {
+    console.error(
+      `Register a test helper's hooks from a function each test file calls, not as the helper loads:\n${hookPaths.join("\n")}`,
+    );
+    process.exitCode = 1;
+  }
   const liveTransports = transportFindings(repository, transports);
   if (liveTransports.length) {
     console.error(`Use captured host transport constructors:\n${liveTransports.join("\n")}`);

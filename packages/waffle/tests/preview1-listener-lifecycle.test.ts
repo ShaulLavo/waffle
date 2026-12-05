@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { createRuntimeNetwork, type RuntimeNetwork } from "../browser/net/runtime.js";
-import { networkPeer } from "./network-worker-peer.js";
+import { networkPeers } from "./network-worker-peer.js";
 import { socketGuest, uint, type SocketGuest } from "./preview1-socket-support.js";
+
+const networkPeer = networkPeers();
 
 test("a Preview 1 listener appears in the runtime snapshot until its owner closes", async () => {
   const owner = await createRuntimeNetwork(() => {});

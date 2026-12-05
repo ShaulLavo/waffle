@@ -4,11 +4,6 @@ import { Wasi } from "../../core/wasi.js";
 import type { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { guestFunction, guestModule } from "./publication-wasm.js";
 
-const stops: (() => void)[] = [];
-afterEach(() => {
-  for (const stop of stops.splice(0).reverse()) stop();
-});
-
 /** A symbolic link at absolute `path` with `target`. */
 export function link(fs: MemFS, path: string, target: string): void {
   const resolved = fs.resolveAbsolute(path);
@@ -18,7 +13,27 @@ export function link(fs: MemFS, path: string, target: string): void {
 
 /** A started guest whose only import is `runtime_fs.<name>` over `fs`, with `/` preopened at fd 3
  * (its rights replaced by `rights` when given). Disposed after the test. */
-export function runtimeFsGuest(fs: MemFS, name: string, parameters: number, rights?: bigint) {
+/**
+ * Runtime filesystem guests for one test file. Call once at the top of the file: each guest's
+ * descriptors close after its test. Bun loads this module once per process, so a hook registered
+ * as it loads would run only in the first test file that imports it.
+ */
+export function runtimeFsGuests() {
+  const stops: (() => void)[] = [];
+  afterEach(() => {
+    for (const stop of stops.splice(0).reverse()) stop();
+  });
+  return (fs: MemFS, name: string, parameters: number, rights?: bigint) =>
+    runtimeFsGuest(stops, fs, name, parameters, rights);
+}
+
+function runtimeFsGuest(
+  stops: (() => void)[],
+  fs: MemFS,
+  name: string,
+  parameters: number,
+  rights?: bigint,
+) {
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
     args: [],

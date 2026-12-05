@@ -6,10 +6,12 @@ import {
   encode,
   handle,
   head,
-  pair,
+  loopbackFetchPairs,
   settled,
   response,
 } from "./loopback-fetch-fixture.js";
+
+const pair = loopbackFetchPairs();
 
 function compressedResponse(encoding: string, bytes: Uint8Array) {
   const headers = encode(
