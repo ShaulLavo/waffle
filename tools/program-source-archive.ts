@@ -1616,17 +1616,20 @@ function buildTransformerReceiptEntry(
  * The licence texts that `source-licenses.json` in the package lists, which the archive carries
  * under `licenses/source/`. An upstream file the build reads can hold code copied under a licence
  * that none of the shipped files does, such as isomorphic-git's copy of ZenFS's `path.join`.
+ * `fileBytes` maps the package's tracked paths to their bytes, from the checkout when the archive
+ * is built and from the archive's `repo/` tree when it is verified; each text must match its pin.
  */
-function collectSourceLicenseTexts(
-  options: BuildCorrespondingSourceOptions,
+function sourceLicenseTexts(
+  packageName: string,
+  sourceDirectory: string,
   fileBytes: ReadonlyMap<string, Buffer>,
 ): { readonly records: SourceLicenseRecord[]; readonly entries: TarEntry[] } {
-  const list = fileBytes.get(`${options.sourceDirectory}/source-licenses.json`);
+  const list = fileBytes.get(`${sourceDirectory}/source-licenses.json`);
   if (!list) return { records: [], entries: [] };
   const parsed: unknown = JSON.parse(list.toString("utf8"));
   assert.ok(
     isRecord(parsed) && Array.isArray(parsed.texts),
-    `${options.packageName}: source-licenses.json needs a texts list`,
+    `${packageName}: source-licenses.json needs a texts list`,
   );
   const records: SourceLicenseRecord[] = [];
   const entries: TarEntry[] = [];
@@ -1638,11 +1641,11 @@ function collectSourceLicenseTexts(
         typeof text.sourceUrl === "string" &&
         Array.isArray(text.spdx) &&
         text.spdx.every((id) => typeof id === "string"),
-      `${options.packageName}: invalid source-licenses.json entry`,
+      `${packageName}: invalid source-licenses.json entry`,
     );
-    const bytes = fileBytes.get(`${options.sourceDirectory}/${text.path}`);
-    assert.ok(bytes, `${options.packageName}: source licence ${text.path} is not tracked`);
-    assert.equal(sha256(bytes), text.sha256, `${options.packageName}: ${text.path} SHA-256 differs`);
+    const bytes = fileBytes.get(`${sourceDirectory}/${text.path}`);
+    assert.ok(bytes, `${packageName}: source licence ${text.path} is not tracked`);
+    assert.equal(sha256(bytes), text.sha256, `${packageName}: ${text.path} SHA-256 differs from its pin`);
     const path = `licenses/source/${basename(text.path)}`;
     records.push({
       path,
@@ -1654,6 +1657,43 @@ function collectSourceLicenseTexts(
     entries.push({ path, bytes, mode: 0o644 });
   }
   return { records, entries };
+}
+
+/**
+ * Refuse an archive whose source licence texts differ from the pins in its own
+ * `source-licenses.json`: a text the list pins must be in the archive, under `licenses/source/`
+ * and at its tracked path, with the pinned digest, and the manifest must list exactly those texts.
+ */
+function assertSourceLicenseTextsPinned(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+): void {
+  const prefix = `repo/${manifest.sourceDirectory}/`;
+  const repoFiles = new Map<string, Buffer>();
+  for (const [path, bytes] of entries)
+    if (path.startsWith(prefix)) repoFiles.set(path.slice("repo/".length), bytes);
+  const expected = sourceLicenseTexts(packageName, manifest.sourceDirectory, repoFiles);
+  assert.deepEqual(
+    manifest.sourceLicenseTexts ?? [],
+    expected.records,
+    `${packageName}: manifest.sourceLicenseTexts differs from source-licenses.json`,
+  );
+  for (const record of expected.records)
+    assertTarEntryRecord(entries, record.path, record, `${packageName} source licence`);
+}
+
+/** The licence markers in the scripts of one npm dependency archive. */
+function npmArchiveMarkers(
+  bytes: Buffer,
+  label: string,
+): { readonly path: string; readonly expression: string }[] {
+  const files = readDeterministicTarGz(bytes, label);
+  return Array.from(files).flatMap(([path, file]) =>
+    SCRIPT_FILE.test(path)
+      ? Array.from(licenseMarkers(file.toString("utf8")), (expression) => ({ path, expression }))
+      : [],
+  );
 }
 
 /**
@@ -1669,17 +1709,13 @@ function assertArchivedMarkersCovered(
   const covered = new Set(
     spdx.selectedBranches.concat((manifest.sourceLicenseTexts ?? []).flatMap((text) => text.spdx)),
   );
-  for (const dep of manifest.dependencyArchives) {
-    if (dep.ecosystem !== "npm") continue;
-    const files = readDeterministicTarGz(entries.get(dep.path)!, `${packageName} ${dep.path}`);
-    for (const [path, bytes] of files) {
-      if (!SCRIPT_FILE.test(path)) continue;
-      for (const expression of licenseMarkers(bytes.toString("utf8"))) {
-        const context = `${packageName}: ${dep.path} ${path} carries code marked ${expression}`;
-        const branches = evaluateSpdxExpression(expression, "copyleft-opt-in", context);
-        const missing = branches.selectedBranches.filter((branch) => !covered.has(branch));
-        assert.equal(missing.length, 0, `${context}, and the archive has no licence text for it`);
-      }
+  const npm = manifest.dependencyArchives.filter((dep) => dep.ecosystem === "npm");
+  for (const dep of npm) {
+    for (const marker of npmArchiveMarkers(entries.get(dep.path)!, `${packageName} ${dep.path}`)) {
+      const context = `${packageName}: ${dep.path} ${marker.path} carries code marked ${marker.expression}`;
+      const branches = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
+      const missing = branches.selectedBranches.filter((branch) => !covered.has(branch));
+      assert.equal(missing.length, 0, `${context}, and the archive has no licence text for it`);
     }
   }
 }
@@ -1747,7 +1783,7 @@ export function buildCorrespondingSourceArchive(
     tarEntries.push({ path: archivePath, bytes, mode: 0o644 });
   }
 
-  const sourceLicenses = collectSourceLicenseTexts(options, fileBytes);
+  const sourceLicenses = sourceLicenseTexts(options.packageName, options.sourceDirectory, fileBytes);
   tarEntries.push(...sourceLicenses.entries);
 
   const cargoDeps = collectCargoDependencyArchives(options);
@@ -2858,6 +2894,7 @@ function verifyParsedCorrespondingSource(
   assertBuildInputCompleteness(entries, manifest, packageName, sortedExpected);
   assertPreparedProducerCompleteness(entries, manifest, packageName, sortedExpected);
   assertLicenseAndDependencyCompleteness(entries, manifest, packageName, expectedSpdx);
+  assertSourceLicenseTextsPinned(entries, manifest, packageName);
   assertArchivedMarkersCovered(entries, manifest, expectedSpdx ?? manifest.spdx, packageName);
   if (verifyContext) {
     assertGitTreeCompleteness(entries, manifest, receipt, packageName, verifyContext);

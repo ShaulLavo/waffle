@@ -81,10 +81,12 @@ The command:
    hashes. Readback verification checks every file digest, opens every nested dependency and
    prepared `.tar.gz` to bind its package identity, seal, and checksums, binds prepared `Cargo.lock`
    files against pinned upstream archives, enforces workspace-member and pinned upstream payload
-   completeness (refusing manifest-only archives even with recomputed hashes), refuses an
-   `SPDX-License-Identifier` or `@license` marker in an archived npm script whose licence has no
-   text in the archive, and checks tracked git-tree contents when a repo root is available before
-   writing the manifest.
+   completeness (refusing manifest-only archives even with recomputed hashes), checks each
+   `licenses/source/` text against its pin in the archived `source-licenses.json`, refuses an
+   archived npm script whose comments name a licence that has no text in the archive (an
+   `SPDX-License-Identifier:` line, or an `@license` tag whose value is an SPDX expression of
+   licence ids), and checks tracked git-tree contents when a repo root is available before writing
+   the manifest.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

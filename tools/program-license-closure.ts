@@ -7,10 +7,14 @@ import {
   assertCategoryPermitted,
   assertGpl2OnlyCompatible,
   combineEffectiveSpdx,
+  COPYLEFT_SPDX_ALLOWLIST,
   evaluateSpdxExpression,
   normalizeUpstreamLicenseLabel,
+  parseSpdxExpression,
+  PERMISSIVE_SPDX_ALLOWLIST,
   type LicenseCategory,
   type LicensePolicy,
+  type SpdxNode,
 } from "./program-spdx.ts";
 
 export interface LicenseTextRecord {
@@ -1422,15 +1426,144 @@ function collectWasiLibcComponent(
   );
 }
 
-/** `SPDX-License-Identifier:` lines and `@license` tags, which code copied into a script keeps. */
-const LICENSE_MARKER =
-  /(?:SPDX-License-Identifier:|@license)[ \t]+([(A-Za-z0-9.+-][A-Za-z0-9.+()-]*(?:[ \t]+(?:AND|OR|WITH)[ \t]+[A-Za-z0-9.+()-]+)*)/g;
-/** Script files, whose copied code keeps its licence markers. */
-export const SCRIPT_FILE = /\.[cm]?js$/;
+/** Script files, whose copied code keeps its licence markers in comments. */
+export const SCRIPT_FILE = /\.[cm]?[jt]sx?$/;
 
-/** The SPDX expressions of the licence markers in `text`. */
+/** Keywords after which a `/` starts a regular expression rather than a division. */
+const REGEX_KEYWORDS = new Set([
+  "await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw",
+  "typeof", "void", "yield",
+]);
+const WORD_CHAR = /[\w$\u0080-\uffff]/;
+
+/** The index after the quoted string, template text or regular expression that opens at `start`. */
+function skipQuoted(text: string, start: number, close: string): number {
+  let index = start + 1;
+  let inClass = false;
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (ch === "\\") index += 2;
+    else if (ch === close && !inClass) return index + 1;
+    else if (ch === "\n" && close !== "`") return index;
+    else {
+      if (close === "/" && (ch === "[" || ch === "]")) inClass = ch === "[";
+      if (close === "`" && ch === "$" && text[index + 1] === "{") return index + 2;
+      index++;
+    }
+  }
+  return index;
+}
+
+/** Tokenizer state: open braces and parentheses, and whether an operand may come next. */
+interface ScanState {
+  readonly braces: boolean[];
+  readonly parens: boolean[];
+  operand: boolean;
+  word: string | undefined;
+}
+
+const CONDITION_KEYWORDS = new Set(["for", "if", "while", "with"]);
+
+/** Read the punctuator at `index` and return the index after it. */
+function scanPunctuator(text: string, index: number, state: ScanState): number {
+  const ch = text[index]!;
+  const word = state.word;
+  state.word = undefined;
+  if (/\s/.test(ch)) {
+    state.word = word;
+    return index + 1;
+  }
+  if (ch === "{" || ch === "}") {
+    if (ch === "{") state.braces.push(false);
+    else state.braces.pop();
+    state.operand = ch === "{";
+    return index + 1;
+  }
+  if (ch === "(") state.parens.push(word !== undefined && CONDITION_KEYWORDS.has(word));
+  // A `/` after `if (...)` starts a regular expression; after any other `)` it divides.
+  state.operand = ch === ")" ? (state.parens.pop() ?? false) : ch !== "]";
+  if ((ch === "+" || ch === "-") && text[index + 1] === ch) {
+    state.operand = false;
+    return index + 2;
+  }
+  return index + 1;
+}
+
+/**
+ * The comments of a JavaScript or TypeScript source, without their delimiters. It reads strings,
+ * template literals and regular expressions as tokens, so a comment marker inside one is not a
+ * comment. A `/` starts a regular expression where an operand may begin, as in a tokenizer.
+ */
+export function scriptComments(text: string): string[] {
+  const comments: string[] = [];
+  const state: ScanState = { braces: [], parens: [], operand: true, word: undefined };
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index]!;
+    const next = text[index + 1];
+    if (ch === "/" && (next === "/" || next === "*")) {
+      const close = next === "/" ? text.indexOf("\n", index) : text.indexOf("*/", index + 2);
+      const end = close < 0 ? text.length : close;
+      comments.push(text.slice(index + 2, end));
+      index = next === "/" ? end : end + 2;
+    } else if (ch === "`" || (ch === "}" && state.braces.at(-1) === true)) {
+      if (ch === "}") state.braces.pop();
+      index = skipQuoted(text, index, "`");
+      if (text.slice(index - 2, index) === "${") state.braces.push(true);
+      state.operand = text[index - 1] === "{";
+      state.word = undefined;
+    } else if (ch === "'" || ch === '"' || (ch === "/" && state.operand)) {
+      index = skipQuoted(text, index, ch);
+      state.operand = false;
+      state.word = undefined;
+    } else if (WORD_CHAR.test(ch)) {
+      const start = index;
+      while (index < text.length && WORD_CHAR.test(text[index]!)) index++;
+      state.word = text.slice(start, index);
+      state.operand = REGEX_KEYWORDS.has(state.word);
+    } else {
+      index = scanPunctuator(text, index, state);
+    }
+  }
+  return comments;
+}
+
+const SPDX_TAG = /SPDX-License-Identifier:[ \t]*([^\r\n]*)/g;
+const LICENSE_TAG = /@license\b[ \t]*([^\r\n]*)/g;
+const RECOGNIZED_IDS = new Set<string>([...PERMISSIVE_SPDX_ALLOWLIST, ...COPYLEFT_SPDX_ALLOWLIST]);
+
+/** A licence id that an `@license` notice names: one Waffle knows, a `LicenseRef-` or a versioned id. */
+function namesLicense(id: string): boolean {
+  return RECOGNIZED_IDS.has(id) || id.startsWith("LicenseRef-") || /-\d/.test(id.split(" ")[0]!);
+}
+
+/** The SPDX expression an `@license` tag holds, or nothing for a free-form notice. */
+function licenseTagExpression(value: string): string | undefined {
+  try {
+    return spdxLeaves(parseSpdxExpression(value)).every(namesLicense) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function spdxLeaves(node: SpdxNode): string[] {
+  return node.kind === "leaf" ? [node.id] : spdxLeaves(node.left).concat(spdxLeaves(node.right));
+}
+
+/**
+ * The SPDX expressions that the comments of a script declare. Each `SPDX-License-Identifier:`,
+ * compact or spaced, declares the rest of its line, which must be an SPDX expression. An
+ * `@license` tag declares the rest of its line only when that is an SPDX expression of licence
+ * ids; any other `@license` text, such as `@license React v17.0.2`, is a notice.
+ */
 export function licenseMarkers(text: string): string[] {
-  return Array.from(text.matchAll(LICENSE_MARKER), (match) => match[1]!);
+  return scriptComments(text).flatMap((comment) => {
+    const spdx = Array.from(comment.matchAll(SPDX_TAG), (match) => match[1]!.trim());
+    const tags = Array.from(comment.matchAll(LICENSE_TAG), (match) =>
+      licenseTagExpression(match[1]!.trim()),
+    );
+    return spdx.concat(tags.filter((tag) => tag !== undefined));
+  });
 }
 
 export interface EmbeddedLicenseMarker {

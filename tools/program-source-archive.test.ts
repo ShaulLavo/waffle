@@ -50,6 +50,32 @@ function git(root: string, args: string[]): string {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
 }
 
+/** Re-seal a source archive after a test edits its entries and manifest, as a forger would. */
+function resealSourceArchive(
+  entries: Map<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  receipt: CorrespondingSourceReceipt,
+): { readonly outer: Buffer; readonly receipt: CorrespondingSourceReceipt } {
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  entries.set("source-manifest.json", manifestBytes);
+  const outer = createDeterministicTarGz(
+    Array.from(entries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+  );
+  const sha = sha256(outer);
+  const filename = sourceArchiveFilename(manifest.packageName, sha);
+  return {
+    outer,
+    receipt: {
+      ...receipt,
+      filename,
+      url: `${receipt.url.slice(0, receipt.url.lastIndexOf("/") + 1)}${filename}`,
+      bytes: outer.length,
+      sha256: sha,
+      manifestSha256: sha256(manifestBytes),
+    },
+  };
+}
+
 describe("content-addressed corresponding source archive", () => {
   test("rejects a corrupt mirror and rebuilds bit-for-bit from a verified source archive", async () => {
     const repo = resolve(scratch, "fixture-repo");
@@ -438,31 +464,89 @@ describe("content-addressed corresponding source archive", () => {
         ["GPL-3.0-only", "GPL-3.0-or-later"],
       ],
     ]);
-    const unlicensed = readDeterministicTarGz(readFileSync(archivePath));
-    for (const text of verified.sourceLicenseTexts ?? []) unlicensed.delete(text.path);
-    const { sourceLicenseTexts: _dropped, ...withoutTexts } = verified;
-    const unlicensedManifest = Buffer.from(`${JSON.stringify(withoutTexts, null, 2)}\n`);
-    unlicensed.set("source-manifest.json", unlicensedManifest);
-    const unlicensedOuter = createDeterministicTarGz(
-      Array.from(unlicensed, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    // Readback binds the texts to the pins in the archived source-licenses.json, with or without
+    // a checkout: dropping GPL-3.0 alone, or replacing it with other bytes, fails even when the
+    // manifest and every outer hash are rewritten to match.
+    const checkout = { repoRoot: repository, sourceDirectory: "packages/git" };
+    const gplPath = "licenses/source/GPL-3.0.txt";
+    const withoutGpl = readDeterministicTarGz(readFileSync(archivePath));
+    withoutGpl.delete(gplPath);
+    const dropped = resealSourceArchive(withoutGpl, {
+      ...verified,
+      sourceLicenseTexts: verified.sourceLicenseTexts!.filter((text) => text.path !== gplPath),
+    }, receipt);
+    const alteredGpl = Buffer.concat([outer.get(gplPath)!, Buffer.from("\n")]);
+    const altered = resealSourceArchive(
+      readDeterministicTarGz(readFileSync(archivePath)).set(gplPath, alteredGpl),
+      {
+        ...verified,
+        sourceLicenseTexts: verified.sourceLicenseTexts!.map((text) =>
+          text.path === gplPath
+            ? { ...text, bytes: alteredGpl.length, sha256: sha256(alteredGpl) }
+            : text,
+        ),
+      },
+      receipt,
     );
-    const unlicensedSha = sha256(unlicensedOuter);
-    const unlicensedReceipt: CorrespondingSourceReceipt = {
-      ...receipt,
-      filename: sourceArchiveFilename("@waffle-os/git", unlicensedSha),
-      bytes: unlicensedOuter.length,
-      sha256: unlicensedSha,
-      manifestSha256: sha256(unlicensedManifest),
+    for (const forged of [dropped, altered]) {
+      for (const context of [undefined, checkout]) {
+        expect(() =>
+          verifyCorrespondingSourceBytes(
+            forged.outer,
+            "@waffle-os/git",
+            forged.receipt,
+            artifacts,
+            spdx,
+            context,
+          ),
+        ).toThrow(/manifest\.sourceLicenseTexts differs from source-licenses\.json/);
+      }
+    }
+
+    // Every licence marker in a comment of an archived npm script needs a licence the closure or
+    // a source licence text covers; a marker in a string, or a free-form @license notice, is not
+    // one. Each case adds one file to the archived isomorphic-git.
+    const withScripts = (files: Record<string, string>) => {
+      const nested = readDeterministicTarGz(outer.get(isomorphicGit.path)!);
+      for (const [file, text] of Object.entries(files))
+        nested.set(`isomorphic-git-1.44.5/${file}`, Buffer.from(text));
+      const repacked = createDeterministicTarGz(
+        Array.from(nested, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+      );
+      const forged = resealSourceArchive(
+        readDeterministicTarGz(readFileSync(archivePath)).set(isomorphicGit.path, repacked),
+        {
+          ...verified,
+          dependencyArchives: verified.dependencyArchives.map((item) =>
+            item.path === isomorphicGit.path
+              ? { ...item, bytes: repacked.length, sha256: sha256(repacked) }
+              : item,
+          ),
+        },
+        receipt,
+      );
+      return () =>
+        verifyCorrespondingSourceBytes(forged.outer, "@waffle-os/git", forged.receipt, artifacts, spdx);
     };
-    expect(() =>
-      verifyCorrespondingSourceBytes(
-        unlicensedOuter,
-        "@waffle-os/git",
-        unlicensedReceipt,
-        artifacts,
-        spdx,
-      ),
-    ).toThrow(/carries code marked LGPL-3\.0-or-later, and the archive has no licence text for it/);
+    const apache = "SPDX-License-Identifier: Apache-2.0";
+    const marked = {
+      "extra/spaced.cjs": `/* ${apache} */\nmodule.exports = 1;\n`,
+      "extra/spaced.mjs": `// ${apache}\nexport default 1;\n`,
+      "extra/typed.ts": `// ${apache}\nexport const one: number = 1;\n`,
+      "extra/compact.min.js": "/*!SPDX-License-Identifier:Apache-2.0*/var a=1;",
+      "extra/tagged.js": "/** @license Apache-2.0 */\nexport default 1;\n",
+    };
+    for (const [file, text] of Object.entries(marked)) {
+      expect(withScripts({ [file]: text })).toThrow(
+        new RegExp(`${file.replaceAll(".", "\\.")} carries code marked Apache-2\\.0, and the archive has no licence text for it`),
+      );
+    }
+    expect(
+      withScripts({
+        "extra/string.js": `export const marker = "${apache}";\n`,
+        "extra/notice.js": "/*! @license React v17.0.2 */\nexport default 1;\n",
+      })(),
+    ).toMatchObject({ packageName: "@waffle-os/git" });
   }, 60_000);
 
   test("real sed corresponding-source archive retains locales and vendored Cargo crates and rejects spoofed nested crates", () => {

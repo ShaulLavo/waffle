@@ -5,7 +5,9 @@ import { resolve } from "node:path";
 import {
   collectPackageSpdxClosure,
   embeddedLicenseMarkers,
+  licenseMarkers,
   resolvePackageLicensePolicy,
+  scriptComments,
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
 
@@ -367,6 +369,40 @@ describe("artifact-level SPDX license closure", () => {
       /GPL-2\.0-only cannot be combined with apache-dep \(Apache-2\.0\)/,
     );
     expect(collect("GPL-2.0-or-later").selectedBranches).toEqual(["Apache-2.0", "GPL-2.0-or-later"]);
+  });
+
+  test("licence markers come from comments only, compact or spaced, and free-form @license text is a notice", () => {
+    const marker = "SPDX-License-Identifier: Apache-2.0";
+    expect(licenseMarkers(`/* ${marker} */`)).toEqual(["Apache-2.0"]);
+    expect(licenseMarkers(`// ${marker}\nconst a = 1;`)).toEqual(["Apache-2.0"]);
+    expect(licenseMarkers("/*!SPDX-License-Identifier:Apache-2.0*/var a=1;")).toEqual(["Apache-2.0"]);
+    expect(licenseMarkers("/**\n * SPDX-License-Identifier: MIT OR Apache-2.0\n */")).toEqual([
+      "MIT OR Apache-2.0",
+    ]);
+    expect(licenseMarkers("/** @license LGPL-3.0-or-later */")).toEqual(["LGPL-3.0-or-later"]);
+    expect(licenseMarkers("/**\n * @license Apache-2.0\n * Copyright Google\n */")).toEqual([
+      "Apache-2.0",
+    ]);
+    // An SPDX marker always names an expression, so text that is not one is refused later.
+    expect(licenseMarkers(`// ${marker} and more`)).toEqual(["Apache-2.0 and more"]);
+    // Free-form notices.
+    expect(licenseMarkers("/*! @license React v17.0.2 */")).toEqual([]);
+    expect(licenseMarkers("/**\n * @license\n * Lodash <https://lodash.com/>\n */")).toEqual([]);
+    // Markers inside strings, templates and regular expressions are code, not comments.
+    expect(licenseMarkers(`export const s = "// ${marker}";`)).toEqual([]);
+    expect(licenseMarkers(`const s = '/* ${marker} */';`)).toEqual([]);
+    expect(licenseMarkers(`const t = \`\${"x"} // ${marker}\`;`)).toEqual([]);
+    expect(licenseMarkers(`const r = /\\/\\/ ${marker}/;`)).toEqual([]);
+  });
+
+  test("comments are found past strings, templates, regular expressions and divisions", () => {
+    expect(scriptComments("const t = `a ${ {b: '/*'}.b } // text ${x}`; /* one */")).toEqual([" one "]);
+    expect(scriptComments("if(a)/[\"']/.test(b);// two")).toEqual([" two"]);
+    expect(scriptComments("a = b / c / d; // three")).toEqual([" three"]);
+    expect(scriptComments("x = y++ / 2 /* four */")).toEqual([" four "]);
+    expect(scriptComments("x = (a) / 2 / (b) // five")).toEqual([" five"]);
+    expect(scriptComments("return /\\/*[\\]/]/.test(s) // six")).toEqual([" six"]);
+    expect(scriptComments("const s = 'it\\'s' // seven")).toEqual([" seven"]);
   });
 
   test("a shipped script that embeds code under a licence the closure lacks is refused", () => {
