@@ -21,7 +21,7 @@ import {
 } from "../testing/process-recycling-browser-runner-control.ts";
 import { navigateTestPage } from "../testing/browser-navigation.ts";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
-import { ProcessHandle } from "../testing/pidfd.ts";
+import { ESRCH, ProcessHandle } from "../testing/pidfd.ts";
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 const linuxTest = process.platform === "linux" ? test : test.skip;
@@ -106,6 +106,19 @@ async function confirmGone(signalled: Signalled, what: string): Promise<void> {
 
 const idle = "setInterval(() => {}, 1000)";
 
+const caught = (error: unknown): unknown => error;
+const pidOf = (handle: ProcessHandle): number => handle.pid;
+/** Signal 0 through `handle`: ESRCH once it is closed or its process was reaped. */
+const probe = (handle: ProcessHandle): number => handle.signal(0);
+
+/** `pid`'s children, from every thread's list. */
+function childrenOf(pid: number): number[] {
+  const text = readdirSync(`/proc/${pid}/task`)
+    .map((thread) => readFileSync(`/proc/${pid}/task/${thread}/children`, "utf8"))
+    .join(" ");
+  return text.split(" ").filter(Boolean).map(Number);
+}
+
 /** Holds `pid` when it is `parent`'s child, opening the pidfd before the check. */
 function childHandle(pid: number, parent: number): ProcessHandle | undefined {
   const handle = ProcessHandle.open(pid);
@@ -163,11 +176,7 @@ ${then}`;
   #holdChildren(): void {
     if (this.exited) return;
     const held = new Set(this.#helpers.map((helper) => helper.pid));
-    const text = readdirSync(`/proc/${this.leader.pid}/task`)
-      .map((thread) => readFileSync(`/proc/${this.leader.pid}/task/${thread}/children`, "utf8"))
-      .join(" ");
-    const pids = text.split(" ").filter(Boolean).map(Number);
-    for (const pid of pids.filter((child) => !held.has(child))) {
+    for (const pid of childrenOf(this.leader.pid).filter((child) => !held.has(child))) {
       const helper = childHandle(pid, this.leader.pid);
       if (helper) this.#helpers.push(helper);
     }
@@ -367,6 +376,38 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
         },
         fake.cleanups().concat(() => leader?.close()),
       );
+    },
+    SUBPROCESS_TEST_MS,
+  );
+
+  linuxTest(
+    "a member lookup that fails closes the pidfds the scan already opened",
+    async () => {
+      const second = `Bun.spawn([process.execPath, "-e", ${JSON.stringify(idle)}], { env, stdout: "ignore", stderr: "ignore" });`;
+      const fake = new FakeBrowser(root, new LaunchedBrowserProcesses(), second);
+      const opened: ProcessHandle[] = [];
+      const open = ProcessHandle.open.bind(ProcessHandle);
+      const twoHelpers = (): boolean => childrenOf(fake.leader.pid).length === 2;
+      const failing = (helper: number) => (pid: number) => {
+        if (pid !== fake.leader.pid && pid !== helper) throw new Error(`injected open failure`);
+        const handle = open(pid);
+        if (handle) opened.push(handle);
+        return handle;
+      };
+      await guarded(async () => {
+        const helper = await fake.ready();
+        await eventually(twoHelpers, "the second helper did not start");
+        const leader = await leaderAt(fake.leader.pid);
+        if (!leader) throw new Error("the fake browser does not lead its group");
+        const spy = spyOn(ProcessHandle, "open").mockImplementation(failing(helper));
+        const failure = await signalGroup(leader, "SIGKILL").catch(caught);
+        spy.mockRestore();
+        expect(String(failure)).toContain("injected open failure");
+        expect(opened.map(pidOf).toSorted()).toEqual([fake.leader.pid, helper].toSorted());
+        // A closed handle reports ESRCH; both processes are still running, unsignalled.
+        expect(opened.map(probe)).toEqual([ESRCH, ESRCH]);
+        expect([alive(fake.leader.pid), alive(helper)]).toEqual([true, true]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );

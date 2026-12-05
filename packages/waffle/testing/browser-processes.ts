@@ -173,9 +173,13 @@ async function openLeader(leader: BrowserLeader): Promise<ProcessHandle | undefi
 async function openMember(pid: number, group: number): Promise<ProcessHandle | undefined> {
   const handle = ProcessHandle.open(pid);
   if (!handle) return undefined;
-  if ((await stat(pid))?.group === group && !handle.exited()) return handle;
-  handle.close();
-  return undefined;
+  let held = false;
+  try {
+    held = (await stat(pid))?.group === group && !handle.exited();
+    return held ? handle : undefined;
+  } finally {
+    if (!held) handle.close();
+  }
 }
 
 function closeAll(handles: readonly ProcessHandle[]): void {
@@ -200,11 +204,20 @@ class SignalledGroup implements Signalled {
   }
 }
 
-/** The group's other running members, each held through a pidfd. */
+/**
+ * The group's other running members, each held through a pidfd. When one lookup fails, the
+ * handles the others opened are closed before the failure is thrown.
+ */
 async function openOthers(leader: BrowserLeader): Promise<ProcessHandle[]> {
   const pids = (await inGroup(leader.pid)).filter((pid) => pid !== leader.pid);
-  const handles = await Promise.all(pids.map((pid) => openMember(pid, leader.pid)));
-  return handles.filter((handle): handle is ProcessHandle => handle !== undefined);
+  const settled = await Promise.allSettled(pids.map((pid) => openMember(pid, leader.pid)));
+  const handles = settled
+    .map((result) => (result.status === "fulfilled" ? result.value : undefined))
+    .filter((handle): handle is ProcessHandle => handle !== undefined);
+  const failed = settled.find((result) => result.status === "rejected");
+  if (!failed) return handles;
+  closeAll(handles);
+  throw failed.reason;
 }
 
 /**
@@ -216,13 +229,19 @@ async function openOthers(leader: BrowserLeader): Promise<ProcessHandle[]> {
 async function provenGroup(leader: BrowserLeader): Promise<ProcessHandle[] | undefined> {
   const anchor = await openLeader(leader);
   if (!anchor) return undefined;
-  const others = await openOthers(leader);
-  const proven = isLeader(await stat(leader.pid), leader) && anchor.alive();
-  if (proven && !anchor.exited()) return [anchor].concat(others);
-  anchor.close();
-  if (proven) return others;
-  closeAll(others);
-  return undefined;
+  let others: ProcessHandle[] = [];
+  try {
+    others = await openOthers(leader);
+    const proven = isLeader(await stat(leader.pid), leader) && anchor.alive();
+    if (proven && !anchor.exited()) return [anchor].concat(others);
+    anchor.close();
+    if (proven) return others;
+    closeAll(others);
+    return undefined;
+  } catch (error) {
+    closeAll([anchor].concat(others));
+    throw error;
+  }
 }
 
 function unproven(leader: BrowserLeader, live: readonly number[]): Error {
