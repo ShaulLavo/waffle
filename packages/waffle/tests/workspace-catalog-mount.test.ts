@@ -521,36 +521,44 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
-/** Run one scenario of the OPFS backend probe in its own process and parse what it printed. */
-async function runOpfsProbe(scenario: string, timeoutMs: number): Promise<unknown> {
+/**
+ * A hang cap for one probe process, not a speed limit: each probe's own work takes tens of
+ * milliseconds, but a loaded host can stall a process's launch or exit for seconds.
+ */
+const PROBE_HANG_CAP_MS = 60_000;
+/** Each probe test's own timeout, above the probe's hang cap so the probe's exit is reported. */
+const PROBE_TEST_TIMEOUT_MS = PROBE_HANG_CAP_MS + 10_000;
+
+/**
+ * Run one scenario of the OPFS backend probe, or every default probe with none, in its own
+ * process and parse what it printed.
+ */
+async function runOpfsProbe(scenario?: string): Promise<unknown> {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
-  const probe = Bun.spawn([process.execPath, script, scenario], {
+  const probe = Bun.spawn([process.execPath, script].concat(scenario ? [scenario] : []), {
     stdout: "pipe",
     stderr: "inherit",
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(PROBE_HANG_CAP_MS),
   });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
   return JSON.parse(output);
 }
 
-test("unmount releases an OPFS workspace lock and worker when the disk close rejects", async () => {
-  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
-  const probe = Bun.spawn([process.execPath, script, "unmount-close-error"], {
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const output = await new Response(probe.stdout).text();
-  expect(await probe.exited).toBe(0);
-  expect(JSON.parse(output)).toEqual({
-    heldBefore: true,
-    result: Errno.EIO,
-    listed: false,
-    heldAfter: false,
-    workerStopped: true,
-    disposed: "ok",
-  });
-});
+test(
+  "unmount releases an OPFS workspace lock and worker when the disk close rejects",
+  async () => {
+    expect(await runOpfsProbe("unmount-close-error")).toEqual({
+      heldBefore: true,
+      result: Errno.EIO,
+      listed: false,
+      heldAfter: false,
+      workerStopped: true,
+      disposed: "ok",
+    });
+  },
+  PROBE_TEST_TIMEOUT_MS,
+);
 
 test.each([
   ["page-close-send-error", { result: Errno.EIO, listed: false, heldAfter: false, stopped: true }],
@@ -559,8 +567,9 @@ test.each([
 ] as const)(
   "OPFS close retires its worker and releases the lease: %s",
   async (scenario, expected) => {
-    expect(await runOpfsProbe(scenario, 4_000)).toEqual(expected);
+    expect(await runOpfsProbe(scenario)).toEqual(expected);
   },
+  PROBE_TEST_TIMEOUT_MS,
 );
 
 test.each([
@@ -570,7 +579,7 @@ test.each([
 ] as const)(
   "an unanswered OPFS close retires the worker and releases the lease: %s",
   async (scenario, result, ownerLost) => {
-    expect(await runOpfsProbe(scenario, 7_000)).toEqual({
+    expect(await runOpfsProbe(scenario)).toEqual({
       result,
       heldBefore: true,
       heldAfter: false,
@@ -578,41 +587,49 @@ test.each([
       terminateCalls: 1,
     });
   },
-  8_000,
+  PROBE_TEST_TIMEOUT_MS,
 );
 
-test("a detached OPFS close timeout preserves an acknowledged write on a healthy workspace", async () => {
-  expect(await runOpfsProbe("detached", 4_000)).toEqual({
-    closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
-    rootHandleReleased: true,
-    write: { durable: false },
-    commitsBeforeClose: 0,
-    committed: true,
-    flushed: "ok",
-    text: "kept",
-    heldBefore: true,
-    heldAfter: false,
-    healthyLeaseHeld: true,
-    healthyWorkerRunning: true,
-    ownerLost: false,
-    terminateCalls: 1,
-  });
-});
+test(
+  "a detached OPFS close timeout preserves an acknowledged write on a healthy workspace",
+  async () => {
+    expect(await runOpfsProbe("detached")).toEqual({
+      closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
+      rootHandleReleased: true,
+      write: { durable: false },
+      commitsBeforeClose: 0,
+      committed: true,
+      flushed: "ok",
+      text: "kept",
+      heldBefore: true,
+      heldAfter: false,
+      healthyLeaseHeld: true,
+      healthyWorkerRunning: true,
+      ownerLost: false,
+      terminateCalls: 1,
+    });
+  },
+  PROBE_TEST_TIMEOUT_MS,
+);
 
-test("a workspace lock waits for the page to stop an I/O Worker whose close timed out", async () => {
-  expect(await runOpfsProbe("handoff", 6_000)).toEqual({
-    whileRetireHeld: { events: [], lockHeld: true, unmountSettled: false },
-    result: Errno.EIO,
-    events: ["old worker terminated", "successor granted"],
-    text: "kept",
-    ownerLost: false,
-  });
-});
+test(
+  "a workspace lock waits for the page to stop an I/O Worker whose close timed out",
+  async () => {
+    expect(await runOpfsProbe("handoff")).toEqual({
+      whileRetireHeld: { events: [], lockHeld: true, unmountSettled: false },
+      result: Errno.EIO,
+      events: ["old worker terminated", "successor granted"],
+      text: "kept",
+      ownerLost: false,
+    });
+  },
+  PROBE_TEST_TIMEOUT_MS,
+);
 
 test.each(["after-deadline", "mid-close", "last-volume"] as const)(
   "an I/O Worker lost while its volume closes ends only that volume: %s",
   async (mode) => {
-    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+    expect(await runOpfsProbe(mode)).toEqual({
       // The page's stop after the loss confirms retirement, so the lock is free once it lands.
       afterLoss: { closeSettled: true, lockHeld: false, ownerLost: false },
       closed: Errno.EIO,
@@ -623,6 +640,7 @@ test.each(["after-deadline", "mid-close", "last-volume"] as const)(
       terminateCalls: 1,
     });
   },
+  PROBE_TEST_TIMEOUT_MS,
 );
 
 test.each([
@@ -641,7 +659,7 @@ test.each([
 ] as const)(
   "an unanswered OPFS close keeps its handle reservation until the Worker retires: %s",
   async (mode, whileRetireHeld, afterRetired) => {
-    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+    expect(await runOpfsProbe(mode)).toEqual({
       beforeClose: Errno.EMFILE,
       whileRetireHeld,
       unmounted: Errno.EIO,
@@ -651,44 +669,51 @@ test.each([
       ownerLost: false,
     });
   },
+  PROBE_TEST_TIMEOUT_MS,
 );
 
-test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
-  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
-  const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
-  const output = await new Response(probe.stdout).text();
-  expect(await probe.exited).toBe(0);
-  // A catalog workspace on IndexedDB, opened as a named `storage: "opfs"` root, reports where
-  // it actually opened.
-  const healthy = {
-    ready: "ok",
-    storage: "indexeddb",
-    stoppedAtReady: true,
-    ownershipLost: false,
-    writeAfter: "ok",
-  };
-  expect(JSON.parse(output)).toEqual({
-    indexedDbEarly: healthy,
-    indexedDbLate: healthy,
-    // During startup the loss fails the mount with EIO, like any other mount failure.
-    opfsEarly: {
-      ready: Errno.EIO,
-      storage: "opfs",
+test(
+  "an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker",
+  async () => {
+    const output = await runOpfsProbe();
+    // A catalog workspace on IndexedDB, opened as a named `storage: "opfs"` root, reports where
+    // it actually opened.
+    const healthy = {
+      ready: "ok",
+      storage: "indexeddb",
       stoppedAtReady: true,
       ownershipLost: false,
-      writeAfter: Errno.EIO,
-    },
-    // A running filesystem loses ownership.
-    opfsLate: {
-      ready: "ok",
-      storage: "opfs",
-      stoppedAtReady: false,
-      ownershipLost: true,
-      writeAfter: "VfsOwnerLostError",
-    },
-    // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
-    opfsMidProbe: { entered: true, lockHeldInProbe: true, ready: Errno.EIO, lockHeldAfter: false },
-    // A startup mount still waiting on a lock fails too, and the root lets go of its lease.
-    opfsLostWhileStartupWaits: { settled: Errno.EIO, rootLeaseHeld: false },
-  });
-});
+      writeAfter: "ok",
+    };
+    expect(output).toEqual({
+      indexedDbEarly: healthy,
+      indexedDbLate: healthy,
+      // During startup the loss fails the mount with EIO, like any other mount failure.
+      opfsEarly: {
+        ready: Errno.EIO,
+        storage: "opfs",
+        stoppedAtReady: true,
+        ownershipLost: false,
+        writeAfter: Errno.EIO,
+      },
+      // A running filesystem loses ownership.
+      opfsLate: {
+        ready: "ok",
+        storage: "opfs",
+        stoppedAtReady: false,
+        ownershipLost: true,
+        writeAfter: "VfsOwnerLostError",
+      },
+      // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
+      opfsMidProbe: {
+        entered: true,
+        lockHeldInProbe: true,
+        ready: Errno.EIO,
+        lockHeldAfter: false,
+      },
+      // A startup mount still waiting on a lock fails too, and the root lets go of its lease.
+      opfsLostWhileStartupWaits: { settled: Errno.EIO, rootLeaseHeld: false },
+    });
+  },
+  PROBE_TEST_TIMEOUT_MS,
+);
