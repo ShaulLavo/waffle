@@ -60,7 +60,7 @@ export class LifecycleBudget {
 interface LifecycleOptions {
   readonly rotationMs: number;
   readonly hashMode: boolean;
-  readonly certificate: (signal: AbortSignal, remainingMs: number) => Promise<CertificateMaterial>;
+  readonly certificate: (signal: AbortSignal) => Promise<CertificateMaterial>;
   readonly construct: (
     record: Pick<EndpointRecord, "generation" | "certificate">,
     live: () => boolean,
@@ -195,7 +195,7 @@ export class WebTransportLifecycle {
   }
   private async transition(budget: LifecycleBudget): Promise<void> {
     try {
-      const generation = this.options.certificate(budget.abort.signal, budget.remaining());
+      const generation = this.options.certificate(budget.abort.signal);
       const joined = generation.then(
         () => {
           this.generationWork = undefined;
