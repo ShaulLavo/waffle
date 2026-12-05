@@ -26,6 +26,4 @@ Approved, scheduled later: [Right-size shared-memory defaults](reservation-defau
 
 Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, compared with native Git.
 
-Approved (2026-12-05): [F_GETLK holder pid](lock-holder-pid.md), one kernel fix PR.
-
 Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adoption.md), terminal behavior from `line-discipline` and a disk image import and export tool. It also records the packet networking, Preview 2 and source-line ideas, and why `tcpip.js` was rejected.
