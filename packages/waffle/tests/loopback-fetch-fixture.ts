@@ -12,14 +12,25 @@ export const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
  * registered as it loads would run only in the first test file that imports it.
  */
 export function loopbackFetchPairs() {
-  const teardown = new Set<() => void>();
+  let scope = new TestScope();
   afterEach(() => {
-    for (const close of teardown) close();
+    scope.close();
+    scope = new TestScope();
   });
-  return (fetchRequest?: NetFetch) => pair(teardown, fetchRequest);
+  return (fetchRequest?: NetFetch) => pair(scope, fetchRequest);
+}
+/** What one test's pairs hold open. Setup still pending when its test ends opens nothing more. */
+class TestScope {
+  readonly teardown = new Set<() => void>();
+  ended = false;
+
+  close(): void {
+    this.ended = true;
+    for (const close of this.teardown) close();
+  }
 }
 function peer(
-  teardown: Set<() => void>,
+  { teardown }: TestScope,
   namespace: NetNamespace,
   fetchRequest: NetFetch = async () => {
     throw Error("Outbound denied");
@@ -121,10 +132,15 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch) {
+async function pair(scope: TestScope, fetchRequest?: NetFetch) {
   const namespace = await NetNamespace.create();
-  const server = peer(teardown, namespace);
-  const client = peer(teardown, namespace, fetchRequest);
+  if (scope.ended) {
+    namespace.dispose();
+    throw Error("The test ended before its loopback pair started");
+  }
+  const { teardown } = scope;
+  const server = peer(scope, namespace);
+  const client = peer(scope, namespace, fetchRequest);
   const closeNamespace = () => {
     teardown.delete(closeNamespace);
     namespace.dispose();
