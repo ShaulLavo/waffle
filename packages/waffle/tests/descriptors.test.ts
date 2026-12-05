@@ -224,3 +224,41 @@ test("an allocation that excludes a free descriptor leaves it to the next lowest
   expect(table.dupFrom(source, 0, false)).toBe(1);
   expect(table.dup(source)).toBe(3);
 });
+test("a failed excluded allocation leaves the cursor on the lowest free descriptor", () => {
+  const table = new DescriptorTable();
+  const source = table.add(pipeDescription(), rights);
+  const released = pipeDescription();
+  released.retain();
+  released.drop();
+  expect(() => table.add(released, rights, 1)).toThrow("open description is closed");
+  expect(table.get(1)).toBeUndefined();
+  expect(table.get(2)).toBeUndefined();
+  expect(table.dupFrom(source, 0, false)).toBe(1);
+  expect(table.dup(source)).toBe(2);
+});
+test("accessor inputs read as absent even when Object.prototype has a value", () => {
+  const calls: string[] = [];
+  const input = { rightsBase: 7n, rightsInheriting: 3n };
+  for (const key of ["preopen", "cloexec"])
+    Object.defineProperty(input, key, {
+      enumerable: true,
+      get() {
+        calls.push(key);
+        return key === "preopen" ? "/" : true;
+      },
+    });
+  Object.defineProperty(Object.prototype, "value", {
+    configurable: true,
+    writable: true,
+    value: "/",
+  });
+  try {
+    const table = new DescriptorTable();
+    const fd = table.add(pipeDescription(), input);
+    expect(table.closeOnExec(fd)).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(table.get(fd)!, "preopen")?.value).toBeUndefined();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).value;
+  }
+  expect(calls).toEqual([]);
+});

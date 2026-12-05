@@ -1,6 +1,7 @@
 import {
   arrayAppend,
   descriptor,
+  objectHasOwn,
   MapConstructor,
   mapGet,
   mapSet,
@@ -110,9 +111,12 @@ export interface DescriptorRights {
 interface Binding extends Descriptor {
   cloexec: boolean;
 }
-/** An own data property's value; never runs an inherited or own accessor. */
+/** An own data property's value; never runs an inherited or own accessor. An accessor
+ * descriptor has no own `value`, so it reads as absent rather than from the prototype chain. */
 function ownValue(object: object, key: string): unknown {
-  return descriptor(object, key)?.value;
+  const property = descriptor(object, key);
+  if (property === undefined || !objectHasOwn(property, "value")) return undefined;
+  return property.value;
 }
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
@@ -198,10 +202,11 @@ export class DescriptorTable {
       if (!mapHas(this.entries, fd)) skipped = fd;
       fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     }
-    this.next = fd;
     this.addAt(fd, description, rights);
+    // The cursor moves only once the binding exists, so a failed insertion leaves it in place.
     // An excluded slot stays free for later calls, so the cursor stays on the lowest free one.
-    if (skipped !== undefined && skipped < this.next) this.next = skipped;
+    const following = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
+    this.next = skipped !== undefined && skipped < fd ? skipped : following;
     return fd;
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */

@@ -17,6 +17,7 @@ export const objectGetPrototypeOf = Object.getPrototypeOf;
 export const reflectApply = Reflect.apply;
 const apply = reflectApply;
 export const descriptor = Object.getOwnPropertyDescriptor;
+export const objectHasOwn = Object.hasOwn;
 const prototype = objectGetPrototypeOf(Int32Array.prototype);
 const bufferGetter = descriptor(prototype, "buffer")!.get!;
 const offsetGetter = descriptor(prototype, "byteOffset")!.get!;
