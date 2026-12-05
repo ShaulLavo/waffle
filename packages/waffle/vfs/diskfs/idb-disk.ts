@@ -794,13 +794,13 @@ function requestControlRow(store: IDBObjectStore): IDBRequest {
   return store.getAll(["ctrl", "epoch"], 1);
 }
 
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
+
 /**
  * Superblock slots without a control record: every root publish runs under a claimed epoch, so
  * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
  */
-const RECORD_WITHOUT_CONTROL =
-  "IndexedDB volume has a record but no ownership control record or superblock slots";
-
 function lostControlRecord(): CorruptDiskError {
   return new CorruptDiskError(
     "CORRUPT_DISK",
