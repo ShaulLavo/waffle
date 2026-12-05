@@ -1117,20 +1117,25 @@ export class SharedFilesystem {
     this.spareLanes.length = 0;
     this.chargedLanes.clear();
     this.exposedPids.clear();
-    try {
+    const answered = this.shutdownWait(async () => {
       this.beginRuntimeDispose();
-      await this.shutdownWait(() => this.kernelAnswer(this.disposeKernel()));
+      await this.kernelAnswer(this.disposeKernel());
+    }).then(
+      () => ({ failed: false as const }),
+      (error: unknown) => ({ failed: true as const, error }),
+    );
+    const outcome = await answered;
+    // The Workers stop whatever the kernel answered; a failed stop outranks the answer.
+    try {
+      this.stopWorkers();
+    } catch (stop) {
+      throw this.unstoppedAfterDeadline(stop);
     } finally {
-      try {
-        this.stopWorkers();
-      } catch (stop) {
-        throw this.unstoppedAfterDeadline(stop);
-      } finally {
-        // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
-        this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
-        this.transitionState({ status: "disposed" });
-      }
+      // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
+      this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
+      this.transitionState({ status: "disposed" });
     }
+    if (outcome.failed) throw outcome.error;
     // A kernel failed at its deadline may have answered nothing: its loss is the result.
     if (this.shutdownExpired) throw this.shutdownExpired;
   }
