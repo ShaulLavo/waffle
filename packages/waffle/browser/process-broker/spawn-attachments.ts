@@ -5,6 +5,14 @@ import { ProcessErrno, ProcessError } from "../../proc/types.js";
 /** Only an engine that drops posted port messages reaches this; no protocol step waits on it. */
 const ATTACHMENT_LOSS_MS = 60_000;
 
+/**
+ * How long a stopping image's counted messages may take to arrive before its Worker is
+ * terminated. Firefox discards port messages a Worker posted just before terminate(), so a
+ * fenced stop waits for what the image counted. Firefox delivers them with a p99 near 3 ms
+ * (max 3.6 ms over 600 runs); Chromium's worst p99 is 17 ms while the image spins.
+ */
+export const ATTACHMENT_DRAIN_MS = 50;
+
 export interface AttachmentJoinsHost {
   /** The canonical attach of a pipe notice under the image's admitted root. */
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
@@ -14,6 +22,8 @@ export interface AttachmentJoinsHost {
   forward(image: number, seq: number, disposition: PipeNoticeDisposition): void;
   /** Pipe notices the image counted on its lane, read after its stop settled. */
   announced(image: number): number;
+  /** The latest request id the image marked as having posted its attachment. */
+  attached(image: number): number;
   /** The latest request id the image published, for the attachment window. */
   published(image: number): number;
   /** The image's `settlePorts` step: terminate a Worker that never claimed its bootstrap. */
@@ -29,6 +39,18 @@ export interface AttachmentJoinsHost {
 interface Waiting {
   resolve(attachment: SpawnAttachment): void;
   reject(error: unknown): void;
+}
+
+/** What a stopping image had counted: its drain waits for no more than this. */
+interface DrainTarget {
+  readonly attached: number;
+  readonly announced: number;
+}
+
+interface Drain {
+  readonly target: DrainTarget;
+  readonly done: () => void;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 interface Join {
@@ -47,6 +69,9 @@ interface Join {
   stopSettled: boolean;
   ownerSettled: boolean;
   deadline?: ReturnType<typeof setTimeout>;
+  drain?: Drain;
+  /** Set when the Worker ended with counted messages undelivered: what it had counted. */
+  abandoned?: DrainTarget;
 }
 
 function violation(key: number): ProcessError {
@@ -95,6 +120,7 @@ export class AttachmentJoins {
       } catch (error) {
         this.host.report(error);
       }
+      this.drained(join);
     };
   }
 
@@ -114,6 +140,8 @@ export class AttachmentJoins {
     }
     if (id <= join.portThrough) return this.violate(join);
     join.portThrough = id;
+    // Arrived after its stop's drain gave up on it: the payload was refused already.
+    if (join.abandoned && id <= join.abandoned.attached) return;
     this.host.received?.(join.key, id, message.attachment);
     const waiting = join.waiting.get(id);
     if (waiting) {
@@ -164,6 +192,7 @@ export class AttachmentJoins {
       join.stored.delete(id);
       return Promise.resolve(stored);
     }
+    if (join.abandoned && id <= join.abandoned.attached) return Promise.reject(lost());
     // The port delivered a later id first: this attachment was never sent.
     if (join.portThrough > id) {
       this.violate(join);
@@ -221,7 +250,9 @@ export class AttachmentJoins {
   /** The normal release, once the image and the owner are both done with the port. */
   private settle(join: Join): void {
     if (!join.stopSettled || !join.ownerSettled || this.joins.get(join.key) !== join) return;
-    if (join.waiting.size === 0 && join.dispatched >= this.host.announced(join.key)) {
+    const noticed =
+      join.abandoned !== undefined || join.dispatched >= this.host.announced(join.key);
+    if (join.waiting.size === 0 && noticed) {
       this.release(join);
       return;
     }
@@ -244,6 +275,7 @@ export class AttachmentJoins {
       this.host.report(settleError);
     }
     if (join.deadline !== undefined) clearTimeout(join.deadline);
+    this.endDrain(join);
     const waiting = Array.from(join.waiting.values());
     join.waiting.clear();
     join.stored.clear();
@@ -252,4 +284,68 @@ export class AttachmentJoins {
     const refusal = error ?? new ProcessError(ProcessErrno.SRCH, "attachment join is released");
     for (const entry of waiting) entry.reject(refusal);
   }
+
+  /**
+   * A stopping image's Worker is about to be terminated, and the image can no longer have a
+   * request admitted. Waits at most `capMs` for the attachments and pipe notices it had
+   * counted so far; nothing it counts later is waited for. Returns undefined, with no wait and
+   * no timer, when nothing counted is missing or `capMs` is 0. Call `terminated` after the
+   * Worker ends.
+   */
+  drain(key: number, capMs: number): Promise<void> | undefined {
+    const join = this.joins.get(key);
+    if (!join || join.state === "violated" || capMs <= 0) return undefined;
+    const target = this.counted(join);
+    if (arrived(join, target)) return undefined;
+    this.endDrain(join);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(() => this.endDrain(join), capMs);
+    join.drain = { target, done: resolve, timer };
+    return promise;
+  }
+
+  /**
+   * The image's Worker has ended, so its counts are final. Whatever it counted and the port
+   * has not delivered was lost with it: refuse at once every payload waiting on, or still to
+   * claim, such an attachment, and stop waiting for such notices.
+   */
+  terminated(key: number): void {
+    const join = this.joins.get(key);
+    if (!join || join.state === "violated") return;
+    const target = this.counted(join);
+    if (arrived(join, target)) return;
+    join.abandoned = target;
+    for (const [id, waiting] of Array.from(join.waiting)) {
+      if (id > target.attached) continue;
+      join.waiting.delete(id);
+      waiting.reject(lost());
+    }
+    this.settle(join);
+  }
+
+  /** What the image has counted so far: posted attachments and pipe notices. */
+  private counted(join: Join): DrainTarget {
+    return { attached: this.host.attached(join.key), announced: this.host.announced(join.key) };
+  }
+
+  private drained(join: Join): void {
+    if (join.drain && arrived(join, join.drain.target)) this.endDrain(join);
+  }
+
+  private endDrain(join: Join): void {
+    const drain = join.drain;
+    if (!drain) return;
+    join.drain = undefined;
+    clearTimeout(drain.timer);
+    drain.done();
+  }
+}
+
+/** Every message counted by `target` has been dispatched on the port. */
+function arrived(join: Join, target: DrainTarget): boolean {
+  return join.portThrough >= target.attached && join.dispatched >= target.announced;
+}
+
+function lost(): ProcessError {
+  return new ProcessError(ProcessErrno.SRCH, "attachment was lost when its image stopped");
 }

@@ -124,6 +124,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     rootLive: () => rootLive,
     forward: (image, seq, disposition) => send({ type: "pipe-notice", image, seq, disposition }),
     announced: (key) => lanes.get(key)?.announced() ?? 0,
+    attached: (key) => lanes.get(key)?.attached() ?? 0,
     published: (key) => lanes.get(key)?.published() ?? 0,
     settlePorts: () => {},
     report: (error) => errors.push(error),
@@ -303,6 +304,10 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     /** Whether the owner reported the root dropped. */
     rootDropped(): boolean {
       return retiredRoots.includes(1);
+    },
+    /** The image key `owner`'s channel was registered under. */
+    key(owner: WorkerProcessOwner): number {
+      return keys.get(owner)!;
     },
     /** Whether the owner reported `owner`'s image dropped. */
     dropped(owner: WorkerProcessOwner): boolean {

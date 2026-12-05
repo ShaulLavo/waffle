@@ -9,6 +9,7 @@ import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import type { AttachmentEntry, SpawnAttachment } from "../proc/owner/attachment.js";
 import {
   attachPipePublicationRegistry,
+  type PipeEndpointHandle,
   type PipePublicationRegistryHandle,
 } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -18,6 +19,7 @@ import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/ty
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessOwner,
@@ -247,6 +249,25 @@ async function expectRefused(
 const fatalSignal: Event = (f) =>
   claimOutcome(workerProcessState(f.root).signals.outcome, { kind: "signaled", code: 9 });
 const physicalStop: Event = (f) => controlStore(workerProcessState(f.root).imageAdmission, 0, -1);
+
+test("an image told to stop is refused a new attachment during its drain, which does not wait for it", async () => {
+  const f = fixture();
+  const key = f.owner.key(f.spawnChannel);
+  const slots = directorySlots(f.root.directory).length;
+  let draining: Promise<void> | undefined;
+  // The image has built its request when it is told to stop; it publishes it after.
+  const spawned = await f.spawn(() => {
+    fatalSignal(f);
+    // A notice the image counted before its stop: the drain waits for it.
+    const notice = { id: "counted" } as unknown as PipeEndpointHandle;
+    ownerAttachmentPort(f.spawnChannel).postPipe(notice);
+    draining = f.owner.joins.drain(key, 60_000);
+  });
+  expect(draining).toBeInstanceOf(Promise);
+  await draining;
+  f.owner.joins.terminated(key);
+  await expectRefused(f, spawned, slots, ProcessErrno.SRCH);
+});
 
 for (const [name, event] of [
   ["a fatal signal", fatalSignal],
