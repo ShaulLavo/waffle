@@ -2,6 +2,7 @@ import { open, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { assertRuntimeSafariPacket } from "./threads-runtime-safari-packet.js";
 import { runtimeThreadCases, type RuntimeThreadCase } from "./threads-runtime-cases.js";
+import { portArgument } from "./runner-port.js";
 
 export const runtimeSafariCases = runtimeThreadCases;
 type RuntimeCase = RuntimeThreadCase;
@@ -146,7 +147,7 @@ export async function runThreadsRuntimeSafari(options: {
 }): Promise<JsonObject> {
   const { directory, driver, port, output } = options;
   const manifest = await assertRuntimeSafariPacket(directory);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid server port");
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("invalid server port");
   if (resolve(directory) === resolve(output))
     throw new Error("results must be outside immutable packet");
   let session: string | undefined;
@@ -256,7 +257,7 @@ if (import.meta.main) {
   await runThreadsRuntimeSafari({
     directory: resolve(directory),
     driver,
-    port: Number(port),
+    port: portArgument(port, "PORT"),
     output: resolve(output),
     selected,
   });

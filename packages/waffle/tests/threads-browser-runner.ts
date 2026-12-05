@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { verifiedThreadFixture } from "../scripts/build-thread-fixture.ts";
 import { threadBrowserModes, type ThreadBrowserMode } from "./threads-browser-contract.ts";
 import { runIsolatedPages } from "./isolated-page-runner.ts";
+import { runnerPort } from "./runner-port.ts";
 
 export const threadBrowserSources = {
   "/threads-page.js": fileURLToPath(new URL("./threads-browser-page.ts", import.meta.url)),
@@ -75,11 +76,9 @@ export async function runThreadBrowsers(
 ) {
   const directory = process.env.THREAD_FIXTURE_DIR;
   const scratchRoot = process.env.PROCESS_SCRATCH_ROOT;
-  const port = Number(process.env.THREAD_BROWSER_PORT);
-  if (!directory || !scratchRoot || !Number.isInteger(port) || port < 1 || port > 65535)
-    throw new Error(
-      "set THREAD_FIXTURE_DIR, PROCESS_SCRATCH_ROOT and explicit THREAD_BROWSER_PORT",
-    );
+  const port = runnerPort("THREAD_BROWSER_PORT");
+  if (!directory || !scratchRoot)
+    throw new Error("set THREAD_FIXTURE_DIR and PROCESS_SCRATCH_ROOT");
   const wasm = verifiedThreadFixture(directory);
   const fixtureSha256 = createHash("sha256").update(wasm).digest("hex");
   await runIsolatedPages({
