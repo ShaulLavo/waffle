@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, firefox, webkit } from "playwright";
@@ -10,6 +10,7 @@ import {
   leaderAt,
   liveInGroup,
   signalGroup,
+  type BrowserLeader,
   type BrowserProcessTree,
   type Signalled,
 } from "../testing/browser-processes.ts";
@@ -38,9 +39,12 @@ function stat(pid: number): { state: string; parent: number } | undefined {
 }
 const alive = (pid: number): boolean => (stat(pid)?.state ?? "Z") !== "Z";
 
-async function eventually(condition: () => boolean, what: string): Promise<void> {
+async function eventually(
+  condition: () => boolean | Promise<boolean>,
+  what: string,
+): Promise<void> {
   const deadline = performance.now() + FIXTURE_MS;
-  while (!condition()) {
+  while (!(await condition())) {
     if (performance.now() >= deadline) throw new Error(`${what} within ${FIXTURE_MS} ms`);
     await Bun.sleep(10);
   }
@@ -68,31 +72,33 @@ async function settledWithin(operation: Promise<unknown>, what: string): Promise
   }
 }
 
+/** Runs every step even when one throws, and returns the errors in order. */
+async function runAll(steps: readonly (() => unknown)[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  return errors;
+}
+
 /** Runs `body`, then every cleanup even when one throws. The body's error wins. */
 async function guarded(
   body: () => Promise<void>,
   cleanups: readonly (() => unknown)[],
 ): Promise<void> {
-  const errors: unknown[] = [];
-  try {
-    await body();
-  } catch (error) {
-    errors.push(error);
-  }
-  for (const cleanup of cleanups) {
-    try {
-      await cleanup();
-    } catch (error) {
-      errors.push(error);
-    }
-  }
+  const errors = await runAll([body]);
+  errors.push(...(await runAll(cleanups)));
   if (errors.length) throw errors[0];
 }
 
 /** Waits for the signalled processes to exit, then releases their handles. */
 async function confirmGone(signalled: Signalled, what: string): Promise<void> {
   try {
-    await eventually(() => signalled.remaining().length === 0, what);
+    await eventually(async () => (await signalled.remaining()).length === 0, what);
   } finally {
     signalled.release();
   }
@@ -100,23 +106,37 @@ async function confirmGone(signalled: Signalled, what: string): Promise<void> {
 
 const idle = "setInterval(() => {}, 1000)";
 
+/** Holds `pid` when it is `parent`'s child, opening the pidfd before the check. */
+function childHandle(pid: number, parent: number): ProcessHandle | undefined {
+  const handle = ProcessHandle.open(pid);
+  if (handle && stat(pid)?.parent === parent && handle.alive()) return handle;
+  handle?.close();
+  return undefined;
+}
+
 /**
- * A stand-in browser: a process group leader with a helper child, like MiniBrowser's tree. The
- * leader is spawned in the constructor, and `stop()` needs nothing from `ready()`, so a test
- * that constructs it before its body can always stop it.
+ * A stand-in browser: a process group leader with an untagged helper child, like MiniBrowser's
+ * tree. The leader is spawned in the constructor. `cleanups()` stops the leader before reading
+ * its children, so it holds every helper even when `ready()` never ran, and each step runs on
+ * its own.
  */
 class FakeBrowser {
   readonly leader: ReturnType<typeof Bun.spawn>;
-  readonly #helperFile: string;
-  #helper: ProcessHandle | undefined;
+  readonly helperFile: string;
+  #helpers: ProcessHandle[] = [];
   constructor(
     root: string,
     readonly tree: LaunchedBrowserProcesses,
+    /** Leader code that runs once the helper's PID is written. */
+    then = "",
   ) {
-    this.#helperFile = join(root, "helper");
-    const script = `const helper = Bun.spawn([process.execPath, "-e", ${JSON.stringify(idle)}], { stdout: "ignore", stderr: "ignore" });
-await Bun.write(${JSON.stringify(this.#helperFile)}, String(helper.pid));
-${idle};`;
+    this.helperFile = join(root, "helper");
+    const script = `const env = { ...process.env };
+delete env.WAFFLE_BROWSER_PROCESS;
+const helper = Bun.spawn([process.execPath, "-e", ${JSON.stringify(idle)}], { env, stdout: "ignore", stderr: "ignore" });
+await Bun.write(${JSON.stringify(this.helperFile)}, String(helper.pid));
+${idle};
+${then}`;
     this.leader = Bun.spawn([process.execPath, "-e", script], {
       env: tree.options("webkit", {}).env,
       detached: true,
@@ -126,13 +146,10 @@ ${idle};`;
   }
   /** Holds the helper, records the tree as a launch does, and returns the helper's PID. */
   async ready(): Promise<number> {
-    const pid = Number(await waitForFile(this.#helperFile));
-    const helper = ProcessHandle.open(pid);
-    if (!helper || stat(pid)?.parent !== this.leader.pid || !helper.alive()) {
-      helper?.close();
-      throw new Error(`helper ${pid} is not the fake browser's child`);
-    }
-    this.#helper = helper;
+    const pid = Number(await waitForFile(this.helperFile));
+    const helper = childHandle(pid, this.leader.pid);
+    if (!helper) throw new Error(`helper ${pid} is not the fake browser's child`);
+    this.#helpers.push(helper);
     this.tree.record();
     return pid;
   }
@@ -140,20 +157,62 @@ ${idle};`;
     return this.leader.exitCode !== null || this.leader.signalCode !== null;
   }
   helperRunning(): boolean {
-    const helper = this.#helper;
-    return helper !== undefined && alive(helper.pid) && helper.alive();
+    return this.#helpers.some((helper) => !helper.exited());
   }
-  /** SIGKILLs the leader and the held helper, and waits for both, within a bound. */
-  async stop(): Promise<void> {
-    this.#helper?.signal(9);
-    this.leader.kill("SIGKILL");
-    try {
-      await eventually(() => this.exited && !this.helperRunning(), "fake browser did not stop");
-    } finally {
-      this.#helper?.close();
-      this.#helper = undefined;
+  /** Holds the leader's current children; its PID is ours until Bun reaps it. */
+  #holdChildren(): void {
+    if (this.exited) return;
+    const held = new Set(this.#helpers.map((helper) => helper.pid));
+    const text = readdirSync(`/proc/${this.leader.pid}/task`)
+      .map((thread) => readFileSync(`/proc/${this.leader.pid}/task/${thread}/children`, "utf8"))
+      .join(" ");
+    const pids = text.split(" ").filter(Boolean).map(Number);
+    for (const pid of pids.filter((child) => !held.has(child))) {
+      const helper = childHandle(pid, this.leader.pid);
+      if (helper) this.#helpers.push(helper);
     }
   }
+  #killHelpers(): void {
+    for (const helper of this.#helpers) helper.signal(9);
+  }
+  #release(): void {
+    for (const helper of this.#helpers) helper.close();
+    this.#helpers = [];
+  }
+  /** Independent cleanup steps: a stopped leader cannot start another helper meanwhile. */
+  cleanups(): (() => unknown)[] {
+    return [
+      () => this.leader.kill("SIGSTOP"),
+      () => this.#holdChildren(),
+      () => this.#killHelpers(),
+      () => this.leader.kill("SIGKILL"),
+      () => eventually(() => this.exited && !this.helperRunning(), "fake browser did not stop"),
+      () => this.#release(),
+    ];
+  }
+  async stop(): Promise<void> {
+    const errors = await runAll(this.cleanups());
+    if (errors.length) throw errors[0];
+  }
+}
+
+/** A tagged, detached stand-in for a launched browser. */
+async function standInBrowser(
+  env: Record<string, string | undefined> | undefined,
+  children: ReturnType<typeof Bun.spawn>[],
+): Promise<string> {
+  const child = Bun.spawn([process.execPath, "-e", idle], {
+    env,
+    detached: true,
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  children.push(child);
+  await eventually(() => alive(child.pid), "the stand-in browser did not start");
+  return "launched browser";
+}
+function killAll(children: readonly ReturnType<typeof Bun.spawn>[]): void {
+  for (const child of children) child.kill("SIGKILL");
 }
 
 const never = <T = void>(): Promise<T> => new Promise<T>(() => {});
@@ -167,9 +226,9 @@ function closingOwner(closed: { value: boolean }): BrowserResourceOwner {
   return { creation: Promise.resolve({ close }), stopped: false };
 }
 const noContexts = (): Set<BrowserResourceOwner> => new Set<BrowserResourceOwner>();
-const released = (pids: number[], remaining: () => number[] = () => []): Signalled => ({
+const released = (pids: number[], remaining: number[] = []): Signalled => ({
   pids,
-  remaining,
+  remaining: async () => remaining,
   release: () => {},
 });
 
@@ -202,19 +261,21 @@ describe("browser close escalation", () => {
       const fake = new FakeBrowser(root, new LaunchedBrowserProcesses());
       await guarded(async () => {
         const helper = await fake.ready();
-        expect(fake.tree.members().toSorted()).toEqual([fake.leader.pid, helper].toSorted());
+        expect((await fake.tree.members()).toSorted()).toEqual(
+          [fake.leader.pid, helper].toSorted(),
+        );
         const laterClosed = { value: false };
         const hung = hungOwner(fake.tree);
         const browsers = new Set([hung, closingOwner(laterClosed)]);
         expect(await closeBrowserResources(noContexts(), browsers, 200)).toEqual([]);
         expect([hung.stopped, laterClosed.value, browsers.size]).toEqual([true, true, 0]);
         expect(fake.helperRunning()).toBe(false);
-        expect(fake.tree.members()).toEqual([]);
+        expect(await fake.tree.members()).toEqual([]);
         const output = printed();
         expect(output).toContain("did not settle during teardown; its processes:");
         expect(output).toMatch(/PID +PPID +PGID +STAT +WCHAN/);
         expect(output).toContain("SIGKILL stopped ");
-      }, [() => fake.stop()]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );
@@ -231,7 +292,7 @@ describe("browser close escalation", () => {
         expect(failures).toEqual([]);
         expect([context.stopped, browser.stopped]).toEqual([true, true]);
         expect(printed()).toContain("its processes had already exited, so none was signalled");
-      }, [() => fake.stop()]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );
@@ -253,7 +314,7 @@ describe("browser close escalation", () => {
         expect(await closeBrowserResources(noContexts(), new Set([owner]), 200)).toEqual([]);
         expect(owner.stopped).toBe(true);
         expect(printed()).toContain("SIGKILL stopped nothing; they exited during the listing");
-      }, [() => fake.stop()]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );
@@ -274,10 +335,91 @@ describe("browser close escalation", () => {
         expect(String(failure.cause)).toContain("did not settle during teardown");
         expect(owner.stopped).toBe(false);
         expect(alive(helper)).toBe(true);
-      }, [() => fake.stop()]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );
+
+  linuxTest(
+    "a browser whose main thread exited while another thread runs is killed, not taken as exited",
+    async () => {
+      // The main thread exits only after the test recorded the tree, as a launch would.
+      const go = join(root, "go");
+      const exitMainThread = `import { dlopen, FFIType } from "bun:ffi";
+while (!(await Bun.file(${JSON.stringify(go)}).exists())) await Bun.sleep(10);
+dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void } }).symbols.pthread_exit(null);`;
+      const fake = new FakeBrowser(root, new LaunchedBrowserProcesses(), exitMainThread);
+      const leader = ProcessHandle.open(fake.leader.pid);
+      const mainThreadExited = (): boolean => stat(fake.leader.pid)?.state === "Z";
+      await guarded(
+        async () => {
+          await fake.ready();
+          await Bun.write(go, "");
+          // The main thread is a zombie while Bun's other threads keep the process running.
+          await eventually(mainThreadExited, "the main thread did not exit");
+          expect(leader?.exited()).toBe(false);
+          const owner = hungOwner(fake.tree);
+          expect(await closeBrowserResources(noContexts(), new Set([owner]), 200)).toEqual([]);
+          expect(owner.stopped).toBe(true);
+          expect(leader?.exited()).toBe(true);
+          expect(fake.helperRunning()).toBe(false);
+          expect(printed()).toContain(`SIGKILL stopped ${fake.leader.pid}`);
+        },
+        fake.cleanups().concat(() => leader?.close()),
+      );
+    },
+    SUBPROCESS_TEST_MS,
+  );
+
+  linuxTest(
+    "a fake browser whose readiness fails still has its helper stopped",
+    async () => {
+      const fake = new FakeBrowser(root, new LaunchedBrowserProcesses());
+      const helper = { pid: 0 };
+      const failure = await guarded(async () => {
+        helper.pid = Number(await waitForFile(fake.helperFile));
+        throw new Error("injected readiness failure");
+      }, fake.cleanups()).catch((error: unknown) => error);
+      expect(String(failure)).toContain("injected readiness failure");
+      expect(helper.pid).toBeGreaterThan(0);
+      expect(alive(helper.pid)).toBe(false);
+    },
+    SUBPROCESS_TEST_MS,
+  );
+
+  test("an inventory that never finishes fails teardown without a signal", async () => {
+    let killed = false;
+    const owner = hungOwner({
+      recorded: true,
+      members: never<number[]>,
+      kill: async () => {
+        killed = true;
+        return released([]);
+      },
+      describe: async () => "",
+    });
+    const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
+      (error: unknown) => error,
+    );
+    expect(String(failure)).toContain("Process browser process inventory did not finish within");
+    expect(String((failure as Error).cause)).toContain("did not settle during teardown");
+    expect([killed, owner.stopped]).toEqual([false, false]);
+  }, 15_000);
+
+  linuxTest("a recording failure keeps the launched browser and reports the error", async () => {
+    const open = spyOn(ProcessHandle, "open").mockImplementation(() => {
+      throw new Error("pidfd_open(1) failed: errno 24");
+    });
+    const children: ReturnType<typeof Bun.spawn>[] = [];
+    const launch = (options: { env?: Record<string, string | undefined> }) =>
+      standInBrowser(options.env, children);
+    await guarded(async () => {
+      const { creation, processes } = launchTracked("webkit", {}, launch);
+      expect(await creation).toBe("launched browser");
+      expect(processes.recorded).toBe(false);
+      expect(String(processes.recordError)).toContain("errno 24");
+    }, [() => open.mockRestore(), () => killAll(children)]);
+  });
 
   linuxTest(
     "a listing that never finishes does not hold back the kill",
@@ -289,7 +431,7 @@ describe("browser close escalation", () => {
         expect(await closeBrowserResources(noContexts(), new Set([owner]), 200)).toEqual([]);
         expect(fake.helperRunning()).toBe(false);
         expect(printed()).toContain("process listing did not finish within");
-      }, [() => fake.stop()]);
+      }, fake.cleanups());
     },
     SUBPROCESS_TEST_MS,
   );
@@ -336,8 +478,8 @@ describe("browser close escalation", () => {
     const owner = hungOwner({
       recorded: false,
       recordError: new Error("pidfd_open unavailable"),
-      members: () => [],
-      kill: () => released([]),
+      members: async () => [],
+      kill: async () => released([]),
       describe: async () => "",
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
@@ -350,8 +492,8 @@ describe("browser close escalation", () => {
   test("a process that outlives SIGKILL fails teardown with the hang as its cause", async () => {
     const owner = hungOwner({
       recorded: true,
-      members: () => [process.pid],
-      kill: () => released([process.pid], () => [process.pid]),
+      members: async () => [process.pid],
+      kill: async () => released([process.pid], [process.pid]),
       describe: async () => "survivor",
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
@@ -365,8 +507,8 @@ describe("browser close escalation", () => {
   test("a failed signal fails teardown with the hang as its cause", async () => {
     const owner = hungOwner({
       recorded: true,
-      members: () => [process.pid],
-      kill: () => {
+      members: async () => [process.pid],
+      kill: async () => {
         throw new Error("Cannot send SIGKILL to 1: errno 1");
       },
       describe: async () => "unsignalable",
@@ -398,12 +540,12 @@ for (const [name, engine] of [
         const context = await creation;
         await navigateTestPage(await context.newPage(), "about:blank");
         expect(processes.recorded).toBe(true);
-        expect(processes.members().length).toBeGreaterThan(1);
-        await confirmGone(processes.kill(), "browser processes outlived SIGKILL");
-        expect(processes.members()).toEqual([]);
+        expect((await processes.members()).length).toBeGreaterThan(1);
+        await confirmGone(await processes.kill(), "browser processes outlived SIGKILL");
+        expect(await processes.members()).toEqual([]);
       }, [
         // Only processes still proven to be this browser's are signalled; none remain on success.
-        () => confirmGone(processes.kill(), "browser processes outlived SIGKILL"),
+        async () => confirmGone(await processes.kill(), "browser processes outlived SIGKILL"),
         // Playwright rejects a close after the browser was killed; it must still settle.
         () =>
           settledWithin(
@@ -428,7 +570,7 @@ linuxTest.skipIf(!existsSync(webkit.executablePath()))(
     const errors = spyOn(console, "error").mockImplementation(() => {});
     const root = mkdtempSync(join(tmpdir(), "wclose-"));
     const lifecycle = new BrowserRunnerLifecycle(60_000, 1000, undefined, "caller");
-    let leader: ReturnType<typeof leaderAt>;
+    let leader: BrowserLeader | undefined;
     await guarded(async () => {
       await lifecycle.init(root);
       const before = new Set(children());
@@ -439,10 +581,10 @@ linuxTest.skipIf(!existsSync(webkit.executablePath()))(
       await navigateTestPage(await context.newPage(), "about:blank");
       const launched = children().filter((pid) => !before.has(pid));
       expect(launched).toHaveLength(1);
-      leader = leaderAt(launched[0]!);
+      leader = await leaderAt(launched[0]!);
       if (!leader) throw new Error(`${launched[0]} does not lead its own process group`);
       // A stopped MiniBrowser tree never answers Playwright's graceful close.
-      const stopped = signalGroup(leader, "SIGSTOP");
+      const stopped = await signalGroup(leader, "SIGSTOP");
       stopped.release();
       expect(stopped.pids.length).toBeGreaterThan(1);
       await lifecycle.close();
@@ -450,10 +592,11 @@ linuxTest.skipIf(!existsSync(webkit.executablePath()))(
       expect(output).toContain("did not settle during teardown; its processes:");
       expect(output).toContain("MiniBrowser");
       expect(output).toContain("SIGKILL stopped ");
-      expect(liveInGroup(leader.pid)).toEqual([]);
+      expect(await liveInGroup(leader.pid)).toEqual([]);
     }, [
       // Only processes still proven to be this browser's are signalled; none remain on success.
-      () => leader && confirmGone(signalGroup(leader, "SIGKILL"), "WebKit outlived SIGKILL"),
+      async () =>
+        leader && confirmGone(await signalGroup(leader, "SIGKILL"), "WebKit outlived SIGKILL"),
       () => settledWithin(lifecycle.close(), "runner teardown"),
       () => errors.mockRestore(),
       () => rmSync(root, { recursive: true, force: true }),

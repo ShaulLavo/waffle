@@ -1,10 +1,11 @@
-import { dlopen, FFIType, read } from "bun:ffi";
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
 
 const ESRCH = 3;
 // The generic syscall table numbers these on every Linux architecture. Calling them through
 // `syscall` instead of glibc's wrappers keeps glibc older than 2.36 working.
 const SYS_PIDFD_SEND_SIGNAL = 424;
 const SYS_PIDFD_OPEN = 434;
+const POLLIN = 1;
 
 function openLibc() {
   return dlopen("libc.so.6", {
@@ -13,6 +14,7 @@ function openLibc() {
       returns: FFIType.i64_fast,
     },
     close: { args: [FFIType.i32], returns: FFIType.i32 },
+    poll: { args: [FFIType.ptr, FFIType.u64, FFIType.i32], returns: FFIType.i32 },
     __errno_location: { args: [], returns: FFIType.ptr },
   });
 }
@@ -36,10 +38,13 @@ export class ProcessHandle {
     readonly pid: number,
     private fd: number,
   ) {}
-  /** Opens `pid`, or returns undefined when it no longer exists. */
+  /** Opens `pid`, or returns undefined when it no longer exists. Other failures throw. */
   static open(pid: number): ProcessHandle | undefined {
     const fd = Number(symbols().syscall(SYS_PIDFD_OPEN, pid, 0, 0, 0));
-    return fd < 0 ? undefined : new ProcessHandle(pid, fd);
+    if (fd >= 0) return new ProcessHandle(pid, fd);
+    const error = errno();
+    if (error === ESRCH) return undefined;
+    throw new Error(`pidfd_open(${pid}) failed: errno ${error}`);
   }
   /** Sends `signal` and returns 0, ESRCH once the process has been reaped, or another errno. */
   signal(signal: number): number {
@@ -50,6 +55,19 @@ export class ProcessHandle {
   /** True until the process has been reaped; a zombie still counts. */
   alive(): boolean {
     return this.signal(0) !== ESRCH;
+  }
+  /**
+   * True once every thread of the process has exited. A pidfd polls readable only then, so a
+   * process whose main thread exited while another thread runs has not exited, although its
+   * stat state is `Z`.
+   */
+  exited(): boolean {
+    if (this.fd < 0) return true;
+    const entry = new Int32Array([this.fd, POLLIN]);
+    const ready = symbols().poll(ptr(entry), 1, 0);
+    if (ready < 0) throw new Error(`poll on the pidfd of ${this.pid} failed: errno ${errno()}`);
+    // revents is the high half of the second word.
+    return ready > 0 && entry[1]! >>> 16 !== 0;
   }
   close(): void {
     if (this.fd < 0) return;

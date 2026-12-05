@@ -513,9 +513,12 @@ time; Playwright starts every browser that way and WebKit's network and web proc
 the group. Teardown never reads process memory: when a close passes its bound, it reopens the
 leader through a pidfd and checks its start time and group from stat, reads the group's other
 members from stat, and checks the leader again, since a group ID can be reused only after every
-member, leader included, has been reaped. It prints the members with `ps --forest` and `wchan`
-(abandoned after 2 s, so a stuck `ps` cannot delay the kill), sends SIGKILL through each
-member's pidfd, and waits up to 5 s for those processes and the group to empty. A recovered
+member, leader included, has been reaped. Stat reads run on the thread pool under a 3 s bound,
+since a read can block behind a stuck `exec`; a read that does not finish fails teardown
+without a signal. It prints the members with `ps --forest` and `wchan` (abandoned after 2 s, so
+a stuck `ps` cannot delay the kill), sends SIGKILL through each member's pidfd, and waits up to
+5 s for those processes and the group to empty. Exit is read from pidfd readiness, not the stat
+state: a process whose main thread exited while another thread runs shows `Z` but is alive. A recovered
 hang prints `Process browser resource closure recovered: SIGKILL stopped <PIDs>`. When the
 leader is gone but its group still has live processes, they cannot be proven the browser's, so
 nothing is signalled and teardown fails. So does a process that outlives SIGKILL, a failed
