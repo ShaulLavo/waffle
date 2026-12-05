@@ -189,7 +189,7 @@ export class OwnerRoots {
    * failed install returns the area.
    */
   reserveArea(pid: number, install: () => void): void {
-    if (this.areas.has(pid)) throw new ProcessError(ProcessErrno.INVAL, "root is already admitted");
+    if (this.areas.has(pid)) throw new Error(`Process ${pid} already has a controller`);
     this.areas.set(pid, this.host.allocateArea());
     try {
       install();

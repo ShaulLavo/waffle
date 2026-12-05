@@ -12,6 +12,8 @@ const boundaries: Readonly<Record<string, string>> = {
     "Captured native primitive; runtime callers must supply an allocation authority.",
   "proc/pipe/control.ts":
     "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
+  "proc/owner/lane.ts":
+    "The page charges every image's request area through its allocator. Standalone areas use these native fallbacks.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
   "vfs/transport/supervisor.ts":
