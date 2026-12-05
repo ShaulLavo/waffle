@@ -1,11 +1,11 @@
 import { checkGuestImage } from "./guest-admission.js";
-import {
+import type {
+  MemberLease,
+  MemoryGroupHandle,
+  MemoryGroupSnapshot,
   MemoryGroups,
-  type MemberLease,
-  type MemoryGroupHandle,
-  type MemoryGroupSnapshot,
 } from "../../group/state.js";
-import { requireGroupPlan } from "../../link/issuance.js";
+import { issuedGroupState, requireGroupPlan } from "../../link/issuance.js";
 import type { SharedLinkPlan } from "../../link/image.js";
 import type { Headroom } from "../../memory/reservations.js";
 import { controlLoad } from "../../proc/control.js";
@@ -165,7 +165,9 @@ export class GroupMembership {
     join: MemoryGroupLaunch,
     headroom: Headroom | null = null,
   ): MemberLease {
-    const groups = (this.groups ??= new MemoryGroups(
+    // Every admission path passed `requireGroupPlan`, whose preparation loaded group state.
+    const GroupState = issuedGroupState();
+    const groups = (this.groups ??= new GroupState(
       this.options.memoryGroups,
       this.options.reservations.groups,
       this.options.reservations.sizing,
