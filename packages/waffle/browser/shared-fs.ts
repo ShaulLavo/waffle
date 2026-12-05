@@ -1,6 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
 import { RECHECK_MS } from "../core/lifetime.js";
+import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -166,11 +167,6 @@ export class FilesystemStartupStopError extends AggregateError {
 }
 
 /**
- * A stop from an event or a settled startup, where nothing can report a throw. One that fails
- * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
- * reports that failure.
- */
-/**
  * How long a caller of `dispose()` waits for the kernel's exit proof once its stop is requested.
  * It bounds only that caller's wait, measured in elapsed time because it limits how long an
  * active page asks its caller to wait: the proof is still checked afterwards, a late proof
@@ -178,6 +174,11 @@ export class FilesystemStartupStopError extends AggregateError {
  */
 const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
 
+/**
+ * A stop from an event or a settled startup, where nothing can report a throw. One that fails
+ * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
+ * reports that failure.
+ */
 function attemptStop(stop: () => void | Promise<void>): void {
   try {
     void stop()?.catch(() => {});
@@ -481,9 +482,11 @@ export class SharedFilesystem {
   private kernelStopped = false;
   /** The kernel's exit proof, once its stop is requested; it alone finishes the stop. */
   private kernelExit?: Promise<void>;
-  private readonly kernelStopRequested = Promise.withResolvers<void>();
-  /** The promise callers share while waiting on each disposal; see `boundedByKernelExit`. */
-  private readonly boundedWaits = new WeakMap<Promise<unknown>, Promise<unknown>>();
+  /** Bounds each caller's wait on the kernel's exit proof; see `boundedByKernelExit`. */
+  private readonly exitDeadline = new ExitDeadline(
+    KERNEL_EXIT_WAIT_MS,
+    "Kernel Worker exit is unproven",
+  );
   private readonly kernelRetirement = Promise.withResolvers<void>();
   /**
    * The kernel refused startup. The host client is fenced with the startup error: nothing the
@@ -1091,30 +1094,12 @@ export class SharedFilesystem {
 
   /**
    * `pending`, or a rejection once the kernel's exit has been unproven for `KERNEL_EXIT_WAIT_MS`
-   * since the later of its stop request and the first call. Charges, the page guard and the wait
-   * itself stay as they are: only the callers stop waiting. Calls share one promise until that
-   * rejection; a call after it waits again with a fresh bound.
+   * since the later of its stop request and the wait's first call. Charges, the page guard and
+   * `pending` itself stay as they are: only the callers stop waiting. Calls share one promise
+   * until that rejection; a call after it waits again with a fresh bound.
    */
   boundedByKernelExit<T>(pending: Promise<T>): Promise<T> {
-    const shared = this.boundedWaits.get(pending);
-    if (shared) return shared as Promise<T>;
-    const overdue = Promise.withResolvers<never>();
-    void this.kernelStopRequested.promise.then(() => {
-      const exit = this.kernelExit;
-      if (!exit || this.kernelStopped) return;
-      const timer = setTimeout(
-        () => overdue.reject(new Error("Kernel Worker exit is unproven")),
-        KERNEL_EXIT_WAIT_MS,
-      );
-      const clear = () => clearTimeout(timer);
-      exit.then(clear, clear);
-    });
-    const bounded = Promise.race([pending, overdue.promise]);
-    this.boundedWaits.set(pending, bounded);
-    overdue.promise.catch(() => {
-      if (this.boundedWaits.get(pending) === bounded) this.boundedWaits.delete(pending);
-    });
-    return bounded;
+    return this.exitDeadline.wait(pending);
   }
 
   private async performDispose(): Promise<void> {
@@ -1192,7 +1177,10 @@ export class SharedFilesystem {
     };
     if (!proof) return stopped();
     this.kernelExit = proof.then(stopped);
-    this.kernelStopRequested.resolve();
+    const deadline = this.exitDeadline;
+    deadline.start();
+    const settled = () => deadline.settled();
+    this.kernelExit.then(settled, settled);
     return this.kernelExit;
   }
 
