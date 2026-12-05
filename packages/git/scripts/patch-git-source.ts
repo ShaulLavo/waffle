@@ -980,6 +980,16 @@ const configEvent = (config, sectionPath) => {
   return headerEntry
 };
 
+// Waffle: whether a parsed line is a header or a variable of the section \`sectionPath\` names.
+// A line's path is its section's, and a variable's adds its name, so most lines fail the prefix
+// test without building a string.
+const inSection = (config, sectionPath) => {
+  const path = config.path;
+  if (typeof path !== 'string' || !path.startsWith(sectionPath)) return false
+  if (path.length === sectionPath.length) return config.isSection === true
+  return config.name != null && path === \`\${sectionPath}.\${config.name.toLowerCase()}\`
+};
+
 // Waffle: native maybe_remove_section (config.c). When the variable at \`index\` is its
 // section's only one and no comment is in or next to the section, unsetting it removes the
 // section: the entries [begin, end), from just after the variable or other section before it,
@@ -1301,7 +1311,10 @@ const extractSectionLine = line => {
         // Waffle: a header line keeps its header when its variable goes.
         const config = this.parsedConfig[configIndex];
         if (emptied) {
-          this.parsedConfig.splice(emptied[0], emptied[1] - emptied[0]);
+          // Waffle: native keeps the byte order mark that starts the file, and its line.
+          const bom = emptied[0] === 0 && this.parsedConfig[0].line?.startsWith('\uFEFF');
+          const kept = bom ? [{ line: '\uFEFF' }] : [];
+          this.parsedConfig.splice(emptied[0], emptied[1] - emptied[0], ...kept);
         } else if (config.isSection) {
           this.parsedConfig[configIndex] = Object.assign({}, config, {
             name: null,
@@ -1315,15 +1328,21 @@ const extractSectionLine = line => {
       }`,
   },
   {
+    // Upstream found the section's first header and put a new variable right below it, so
+    // `checkout` wrote `merge` before `remote` to keep native's order. Native
+    // `git_config_set_multivar_in_file` puts it after the last header or variable of the
+    // section's last occurrence, above the comments and blank lines that follow, so the one scan
+    // looks for that line from the end: a header line, whether or not it also holds a variable,
+    // or a variable. Writing in native's order also loses what native loses: after a final
+    // `name = End\\`, the first new header continues that value.
     pristine: `        const sectionIndex = this.parsedConfig.findIndex(
           config => config.path === sectionPath
         );`,
-    patched: `        // Waffle: a header line, whether or not it also holds a variable.
-        const sectionIndex = this.parsedConfig.findIndex(
-          config =>
-            config.isSection &&
-            getPath(config.section, config.subsection, null) === sectionPath
-        );`,
+    patched: `        // Waffle: the section's last line, where native Git adds a variable.
+        let sectionIndex = this.parsedConfig.length - 1;
+        while (sectionIndex >= 0 && !inSection(this.parsedConfig[sectionIndex], sectionPath)) {
+          sectionIndex--;
+        }`,
   },
   {
     pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
@@ -1422,23 +1441,6 @@ const extractSectionLine = line => {
     patched: `            // Waffle: the header of a section this change adds.
             const newSection = {
               isSection: true,`,
-  },
-  {
-    // Upstream put a new variable first in its section's first occurrence, so `checkout` wrote
-    // `merge` before `remote` to keep native's order. Native `git_config_set_multivar_in_file`
-    // puts it after the last header or variable of the section's last occurrence, above the
-    // comments and blank lines that follow. Writing in native's order also loses what native
-    // loses: after a final `name = End\\`, the first new header continues that value.
-    pristine: `            // Reuse existing section
-            this.parsedConfig.splice(sectionIndex + 1, 0, newConfig);`,
-    patched: `            // Waffle: after the section's last header or variable, as native Git adds it.
-            const lastIndex = findLastIndex(
-              this.parsedConfig,
-              config =>
-                (config.isSection || config.name != null) &&
-                getPath(config.section, config.subsection, null) === sectionPath
-            );
-            this.parsedConfig.splice(lastIndex + 1, 0, newConfig);`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so

@@ -39,7 +39,7 @@
       "Pass the resolved gitdir to statusMatrix's ignore check",
       "End every config line with LF, so the final newline is not an empty line of the last section, except an unchanged last line that had none",
       "Add a new config variable after the last header or variable of its section's last occurrence, as native Git does",
-      "Read the config as written so far before a change that follows a value the file ends inside, mark a section header set adds as a header, add an appended value where a new variable goes, remove a section its last variable leaves empty as native maybe_remove_section does, and have checkout with a remote set remote, remove the old merge and add the new one as native install_branch_config does, leaving a variable with several values",
+      "Read the config as written so far before a change that follows a value the file ends inside, mark a section header set adds as a header, add an appended value where a new variable goes, remove a section its last variable leaves empty as native maybe_remove_section does, keeping a byte order mark that starts the file, and have checkout with a remote set remote, remove the old merge and add the new one as native install_branch_config does, leaving a variable with several values",
       "Escape quotes and backslashes in config subsection names in every header written",
       "Read config values with U+2028 or U+2029 up to the end of the line",
       "Trim config lines of ASCII whitespace only, skipping a leading UTF-8 BOM",

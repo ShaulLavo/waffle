@@ -276,6 +276,21 @@ for (const [label, text] of [
       sideSection(text),
     ));
 
+/** A section removed from the top keeps the byte order mark before it, and its newline. */
+for (const [label, text] of [
+  ["alone", "[s]\n\tm = 1\n"],
+  ["before another section", "[s]\n\tm = 1\n[t]\n\tx = 1\n"],
+  ["after a blank line", "\n[s]\n\tm = 1\n"],
+  ["on its header's line", "[s] m = 1\n[t]\n\tx = 1\n"],
+  ["with another variable", "[s]\n\tm = 1\n\tn = 2\n"],
+] as const)
+  test(`library unset after a byte order mark of a variable ${label} matches native`, () =>
+    compareLibrary(
+      ["config", "--unset", "s.m"],
+      (dir) => isomorphic.setConfig({ fs: nodeGitFilesystem, dir, path: "s.m", value: undefined }),
+      (dir) => writeFileSync(join(dir, ".git/config"), `\uFEFF${text}`),
+    ));
+
 /** `git config --add` against `setConfig` with `append`: below the section's last line. */
 for (const [label, text] of [
   ["below the section's other variable", "[s]\n\tm = 1\n\tk = 2\n[t]\n\tx = 1\n"],
