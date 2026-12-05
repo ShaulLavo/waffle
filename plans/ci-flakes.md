@@ -608,3 +608,45 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 `serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
+
+## Native relay start with every released UDP port taken, 2026-12-05
+
+`packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
+UDP port is taken, and frees its socket", timed out at Bun's 5,000 ms default during a full
+`bun run test` on a host whose load average had been near 170 minutes earlier. Bun then printed
+`killed 1 dangling process`, and the relay never logged its `webtransport-endpoint` serving line.
+
+Fixed. The relay runs in the test's own process, so its only child during start was the `openssl
+req` that `createCertificate` spawned for each rotating certificate; that child was still alive
+at the timeout. The certificate is now made in process: WebCrypto generates and signs with the
+P-256 key, and `webtransport-certificate.ts` encodes the X.509v3 certificate as DER, about 0.2 ms
+each. QUIC's certificate parser refuses a version 3 certificate with no extensions block, so the
+certificate carries `basicConstraints` (not a CA). The relay no longer needs OpenSSL or
+`WAFFLE_RELAY_TMPDIR` at runtime.
+
+The flake did not reproduce on main: 3 instrumented full suites passed, with `openssl` exiting in
+4 to 6 ms, and the file passed under `stress-ng --cpu 56` and `--cpu 112`. The new check in
+`packages/waffle-relay/tests/webtransport-certificate.test.ts` creates a certificate with `PATH`
+naming only an empty directory; on main it fails with `Executable not found in $PATH: "openssl"`.
+
+## Network growth `buffer` control under a 2 GiB memory limit, 2026-12-05
+
+`packages/waffle/tests/network-growth.test.ts`, "buffer all 136 slabs preserve fragmented full
+queues and reuse", fails whenever the test process tree is limited to 2 GiB with no swap, and
+passes with 8 GiB and in an unlimited full `bun run test`. The control grows to 8,730 pages (about
+546 MiB of guest memory) and needs more than 2 GiB in total.
+
+```sh
+cd packages/waffle
+systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 -p OOMPolicy=kill \
+  bun test tests/network-growth.test.ts -t "buffer all 136"
+```
+
+With this command the kernel kills the whole scope and the command exits 137. When the 2 GiB
+limit applied to a job tree around the test, the owned child alone was killed instead: it exited
+137 after 4 to 14 s and the cgroup recorded `oom_kill 1`, in 11 of 11 runs, 10 of them together
+with `network-relay-runner.test.ts` and 1 alone, so it is not a test order effect. Without
+`OOMPolicy=kill` the run either lost the whole scope or stalled under reclaim until killed. With
+`MemoryMax=8G` the test passes. Next step:
+measure the control's peak RSS, then make the control fit a stated budget or document the memory
+the file needs; the test's assertions stay.

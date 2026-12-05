@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { parseOperatorCertificate } from "../src/webtransport-certificate.js";
+import { createHash, createPrivateKey, X509Certificate } from "node:crypto";
+import { createCertificate, parseOperatorCertificate } from "../src/webtransport-certificate.js";
 
 function certificateFixture(
   commonName = "relay.example",
@@ -83,4 +84,38 @@ test("operator certificate accepts IPv4 IP SAN and DNS SAN controls", () => {
   const fixture = certificateFixture();
   expect(parseOperatorCertificate(fixture, "127.0.0.1").cert).toBe(fixture.cert);
   expect(parseOperatorCertificate(fixture, "relay.example").cert).toBe(fixture.cert);
+});
+
+/** Runs `create` with `PATH` naming only an empty directory, so no `openssl` is reachable. */
+async function withoutPrograms<T>(create: () => Promise<T>): Promise<T> {
+  const path = process.env.PATH;
+  const empty = mkdtempSync(join(process.env.WAFFLE_RELAY_TMPDIR ?? tmpdir(), "wt-no-programs-"));
+  process.env.PATH = empty;
+  try {
+    return await create();
+  } finally {
+    process.env.PATH = path;
+    rmSync(empty, { force: true, recursive: true });
+  }
+}
+
+test("rotating certificates are created in process, without an openssl program", async () => {
+  const now = Date.parse("2026-12-05T11:40:00.250Z");
+  const material = await withoutPrograms(() => createCertificate(undefined, now));
+  const certificate = new X509Certificate(material.cert);
+  expect(certificate.subject).toBe("CN=waffle-relay");
+  expect(certificate.publicKey.asymmetricKeyDetails).toEqual({ namedCurve: "prime256v1" });
+  expect(certificate.ca).toBe(false);
+  expect(certificate.verify(certificate.publicKey)).toBe(true);
+  expect(certificate.checkPrivateKey(createPrivateKey(material.key))).toBe(true);
+  expect(material.starts).toBe(Date.parse("2026-12-05T11:40:00Z"));
+  expect(material.expires - material.starts).toBe(13 * 86_400_000);
+  const digest = createHash("sha256").update(certificate.raw).digest("base64url");
+  expect(material.hash).toEqual({ algorithm: "sha-256", value: digest });
+});
+
+test("a rotating certificate that ends after 2049 carries a GeneralizedTime expiry", async () => {
+  const material = await createCertificate(undefined, Date.parse("2049-12-25T00:00:00Z"));
+  expect(new Date(material.starts).toISOString()).toBe("2049-12-25T00:00:00.000Z");
+  expect(new Date(material.expires).toISOString()).toBe("2050-01-07T00:00:00.000Z");
 });
