@@ -238,6 +238,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
     );
     for (const name of ["browser-command.ts", "browser-supervisor.ts"])
       await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name));
+    await copyFile(join(import.meta.dir, "../testing/pidfd.ts"), join(root, "testing/pidfd.ts"));
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry);
     for (const runner of runners
       .concat(chromiumOnly, [notification, assetRecovery, notificationFairness])

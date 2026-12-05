@@ -1,4 +1,4 @@
-import { describeProcesses, type BrowserProcessTree } from "./browser-processes.js";
+import type { BrowserProcessTree } from "./browser-processes.js";
 
 type ResourceCloseEvent =
   | { kind: "started"; resource: { close(): Promise<void> } }
@@ -50,10 +50,43 @@ async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Pr
   }
 }
 
+/** How long the process listing may take before the kill goes ahead without it. */
+const LISTING_MS = 3000;
+
+/** The browser's process listing, or a note saying why there is none. It never blocks the kill. */
+async function processListing(processes: BrowserProcessTree, pids: number[]): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<string>((resolve) => {
+    timer = setTimeout(
+      () => resolve(`process listing did not finish within ${LISTING_MS} ms`),
+      LISTING_MS,
+    );
+  });
+  const listing = Promise.resolve()
+    .then(() => processes.describe(pids))
+    .catch((error: unknown) => `process listing failed: ${String(error)}`);
+  try {
+    return await Promise.race([listing, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** SIGKILLs the browser's processes; a signal failure keeps the hang as its cause. */
+function killBrowser(processes: BrowserProcessTree, unsettled: Error): number[] {
+  try {
+    return processes.kill();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Process browser SIGKILL failed: ${reason}`, { cause: unsettled });
+  }
+}
+
 /**
  * A close that passed its bound is escalated as a service manager stops a unit: after the
- * graceful request times out, SIGKILL the browser's process group. The recovery is reported,
- * not hidden, and a process that outlives SIGKILL still fails teardown.
+ * graceful request times out, SIGKILL the browser's processes. The recovery is reported, not
+ * hidden. A browser whose processes were never recorded, a failed signal and a process that
+ * outlives SIGKILL still fail teardown.
  */
 async function killUnsettledBrowser(
   processes: BrowserProcessTree | undefined,
@@ -61,19 +94,25 @@ async function killUnsettledBrowser(
 ): Promise<void> {
   if (!processes?.recorded) throw unsettled;
   const members = processes.members();
-  console.error(`${unsettled.message}; its processes:\n${describeProcesses(members)}`);
-  processes.kill();
+  if (!members.length) {
+    console.error(`${unsettled.message}; its processes had already exited, so none was signalled`);
+    return;
+  }
+  console.error(
+    `${unsettled.message}; its processes:\n${await processListing(processes, members)}`,
+  );
+  const killed = killBrowser(processes, unsettled);
   const deadline = performance.now() + KILL_CONFIRM_MS;
-  for (let left = processes.members(); left.length; left = processes.members()) {
+  // Every round signals what is left, so a helper forked after the first SIGKILL stops too.
+  for (let left = killed; left.length; left = killBrowser(processes, unsettled)) {
     if (performance.now() >= deadline)
       throw new Error(`Process browser processes outlived SIGKILL: ${left.join(", ")}`, {
         cause: unsettled,
       });
     await Bun.sleep(25);
   }
-  console.error(
-    `Process browser resource closure recovered: SIGKILL stopped ${members.join(", ") || "no live processes"}`,
-  );
+  const stopped = killed.length ? killed.join(", ") : "nothing; they exited during the listing";
+  console.error(`Process browser resource closure recovered: SIGKILL stopped ${stopped}`);
 }
 
 function notifyClose(observer: ResourceCloseObserver, event: ResourceCloseEvent): void {

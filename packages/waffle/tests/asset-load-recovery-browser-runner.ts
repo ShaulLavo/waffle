@@ -4,6 +4,11 @@ import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { chromium, type Browser, type Page } from "playwright";
+import { launchTracked } from "../testing/browser-processes.ts";
+import {
+  closeBrowserResources,
+  type BrowserResourceOwner,
+} from "../testing/process-recycling-browser-runner-control.ts";
 import { navigateTestPage } from "../testing/browser-navigation.ts";
 import type {} from "./fixtures/asset-load-recovery-page.ts";
 import { untilObserved, waitForPageCondition } from "../testing/page-wait.js";
@@ -11,7 +16,7 @@ import { untilObserved, waitForPageCondition } from "../testing/page-wait.js";
 const scratch = await mkdtemp(
   join(process.env.PROCESS_SCRATCH_ROOT ?? tmpdir(), "waffle-asset-recovery-"),
 );
-let browser: Browser | undefined;
+const browsers = new Set<BrowserResourceOwner>();
 let server: ReturnType<typeof Bun.serve> | undefined;
 let removed = false;
 const missing: string[] = [];
@@ -100,7 +105,11 @@ async function run(): Promise<void> {
       return new Response(file, { status: (await file.exists()) ? 200 : 404, headers });
     },
   });
-  browser = await chromium.launch({ headless: true });
+  const { creation, processes } = launchTracked("chromium", { headless: true }, (options) =>
+    chromium.launch(options),
+  );
+  browsers.add({ creation, processes, stopped: false });
+  const browser = await creation;
   const context = await browser.newContext();
   const page = await context.newPage();
   page.setDefaultTimeout(60_000);
@@ -208,7 +217,8 @@ try {
   await run();
 } finally {
   try {
-    await browser?.close();
+    const errors = await closeBrowserResources(new Set<BrowserResourceOwner>(), browsers);
+    if (errors.length) throw new AggregateError(errors, "Browser cleanup failed");
   } finally {
     try {
       await server?.stop(true);
