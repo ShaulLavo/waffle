@@ -3,7 +3,13 @@ import type { FileSystem } from "../core/filesystem.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHTS_ALL, RIGHTS_SET_MODE } from "../core/rights.js";
+import {
+  RIGHT_FD_FILESTAT_SET_SIZE,
+  RIGHT_FD_READ,
+  RIGHT_FD_WRITE,
+  RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+} from "../core/rights.js";
 
 // Waffle's libc profile imports (docs/host-abi.md): creation with a mode, the process umask and
 // the extended filestat.
@@ -35,6 +41,7 @@ const profileModule = guestModule("runtime_fs", [
 ]);
 const statModule = guestModule("wasi_snapshot_preview1", [
   { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
+  { name: "fd_filestat_set_size", parameters: ["i32", "i64"] },
 ]);
 
 interface ExtStat {
@@ -110,7 +117,26 @@ function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
   };
   const setPathMode = (dirfd: number, name: string, mode: number) =>
     call("path_filestat_set_mode")(dirfd, PATH, path(name), FOLLOW, mode);
-  return { fs, host, umask, openMode, mkdirMode, pathExt, fdExt, preview1Padding, setPathMode };
+  const setSize = (fd: number, size: bigint) =>
+    guestFunction(stats, "fd_filestat_set_size")(fd, size);
+  /** Writes through the descriptor's own open file. */
+  const write = (fd: number, text: string) => {
+    const resource = host.wasi.descriptors.get(fd)!.resource as { handle: number };
+    return fs.write(resource.handle, [new TextEncoder().encode(text)], 0);
+  };
+  return {
+    fs,
+    host,
+    umask,
+    openMode,
+    mkdirMode,
+    pathExt,
+    fdExt,
+    preview1Padding,
+    setPathMode,
+    setSize,
+    write,
+  };
 }
 
 test("runtime_fs.umask exchanges the process's one live mask", () => {
@@ -187,6 +213,27 @@ test("a creating open that races a create and unlink gets the kernel's one answe
   // A rival file that stays is an existing file: the same open is refused and leaves it alone.
   expect(openMode(3, "race", O_CREAT, 0o444, RIGHT_FD_WRITE).errno).toBe(EACCES);
   expect(new TextDecoder().decode(fs.readFile("/race"))).toBe("mine");
+});
+
+test("a writable descriptor may resize its file whatever the file's mode", () => {
+  const { fs, umask, openMode, setPathMode, setSize, write } = profileHost();
+  umask(0o022);
+  const rights = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE;
+  // A new read-only file: its creating open holds write access.
+  const created = openMode(3, "created", O_CREAT | O_EXCL, 0o444, rights);
+  expect(created.errno).toBe(0);
+  expect(write(created.fd, "seven b")).toBe(7);
+  expect(setSize(created.fd, 1n)).toBe(0);
+  expect(fs.readFile("/created")?.length).toBe(1);
+  // A file made read-only after a write open.
+  const opened = openMode(3, "changed", O_CREAT | O_EXCL, 0o644, rights);
+  expect(write(opened.fd, "seven b")).toBe(7);
+  expect(setPathMode(3, "changed", 0o444)).toBe(0);
+  expect(setSize(opened.fd, 2n)).toBe(0);
+  expect(fs.readFile("/changed")?.length).toBe(2);
+  // A new write open is still refused for both.
+  expect(openMode(3, "created", 0, 0, rights).errno).toBe(EACCES);
+  expect(openMode(3, "changed", 0, 0, rights).errno).toBe(EACCES);
 });
 
 test("creation through a dangling link gives the target the requested mode", () => {

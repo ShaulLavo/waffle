@@ -666,12 +666,11 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (this.unopenedErrno(handle) === 60) return 60;
-    const perms = this.permissions(handle);
-    if (perms && (perms.accessSupported & 2) !== 0 && (perms.access & 2) === 0) return 2;
     if (!truncate) {
       const current = this.stat(handle).size;
       if (size <= current) return 0;
     }
+    // An open description carries its own access: the kernel decides from it, not from the mode.
     if (rec.kind === "open") {
       const reply = this.client.invokeSync(
         VfsOpcode.FTRUNCATE,
@@ -682,6 +681,8 @@ export class VfsWasiFileSystem implements FileSystem {
       );
       return posixToWasiErrno(reply.errno);
     }
+    const perms = this.permissions(handle);
+    if (perms && (perms.accessSupported & 2) !== 0 && (perms.access & 2) === 0) return 2;
     const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
     const reply = this.client.invokeSync(
       VfsOpcode.TRUNCATE_AT,
@@ -865,6 +866,7 @@ export class VfsWasiFileSystem implements FileSystem {
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
       (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
+      (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0) |
       (intent?.sync ? OpenFlagBit.SYNC : 0) |
       (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);

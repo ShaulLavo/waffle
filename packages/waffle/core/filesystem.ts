@@ -77,9 +77,13 @@ export interface RetainIntent {
   readonly sync?: boolean;
   readonly nonblock?: boolean;
 }
-/** How `create` opens a file. `truncate` empties a file that already existed; a new one is empty. */
+/**
+ * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.
+ * `follow: false` refuses a symbolic link at the final component, as `O_NOFOLLOW` does.
+ */
 export interface CreateIntent extends RetainIntent {
   readonly truncate?: boolean;
+  readonly follow?: boolean;
 }
 export interface DirectoryEntry {
   name: string;
