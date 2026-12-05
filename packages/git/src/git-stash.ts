@@ -461,6 +461,24 @@ function overwritten(paths: readonly string[]) {
   return new GitFailure(`local changes would be overwritten: ${paths.join(" ")}`, 1);
 }
 
+/**
+ * The paths whose index entry differs from HEAD's. Upstream's status lists no gitlink, so the
+ * index's gitlinks are compared with HEAD's entries here.
+ */
+async function stagedPaths(
+  context: GitContext,
+  head: string,
+  rows: readonly git.StatusRow[],
+  indexed: ReadonlyMap<string, TreeFile>,
+) {
+  const staged = rows.filter(([, inHead, , stage]) => inHead !== stage).map(([path]) => path);
+  const links = Array.from(indexed).filter(([, { mode }]) => mode === GITLINK);
+  if (!links.length) return staged;
+  const committed = await treeFiles(context, head, links.map(([path]) => path));
+  const moved = links.filter(([path, entry]) => !sameFile(committed.get(path), entry));
+  return staged.concat(moved.map(([path]) => path));
+}
+
 /** A path whose index entry differs from HEAD's: either side is missing where it has none. */
 interface Staged {
   readonly path: string;
@@ -470,8 +488,8 @@ interface Staged {
 
 /**
  * The index entries that differ from HEAD's, as native's diff of HEAD's tree with the index finds
- * them: by mode as well as object, so a staged `chmod +x` is one, and a gitlink, which upstream's
- * status never lists, is compared too. The index is read as it is, writing no tree object.
+ * them for `--index`'s reset: by mode as well as object, so a staged `chmod +x` is one, and a
+ * gitlink is compared too. The index is read as it is, writing no tree object.
  */
 async function stagedEntries(context: GitContext, head: string): Promise<Staged[]> {
   return git.walk({
@@ -486,14 +504,6 @@ async function stagedEntries(context: GitContext, head: string): Promise<Staged[
 }
 
 /**
- * A staged change of only a regular file's mode. Native's merge takes it apart from the stash's
- * content, so it needs no real merge (see `mergeModes`).
- */
-function modeOnly({ head, index }: Staged) {
-  return regular(head) && regular(index) && head.oid === index.oid;
-}
-
-/**
  * Native `stash apply --index` first applies the stash's index changes with `git apply --cached`,
  * which fails with exit 128 before anything changes, the index included. `check_patch` reads each
  * path's index entry first and reports every refusal: a path the stash's index changes or deletes
@@ -503,7 +513,10 @@ function modeOnly({ head, index }: Staged) {
  * the index has a directory, or the reverse, naming the first such file. Returns the warnings.
  */
 function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: readonly StashChange[]) {
-  const patched = changed.filter(({ base, index }) => !sameFile(base, index));
+  // Native's patch lists the paths in the index's byte order, `d.b` before `d/a`.
+  const patched = changed
+    .filter(({ base, index }) => !sameFile(base, index))
+    .sort((a, b) => byteOrder(a.path, b.path));
   const checks = patched.map((change) => cachedCheck(change, indexed.get(change.path)));
   const messages = checks.map(({ message }) => message).join("");
   if (checks.some(({ refused }) => refused))
@@ -524,7 +537,7 @@ function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: re
 const INDEX_CONFLICTS = "error: conflicts in index. Try without --index.\n";
 
 /** Native `apply --cached`'s check of one path the stash's index changes against its index entry. */
-function cachedCheck({ path, base, index }: StashChange, staged: TreeFile | undefined) {
+function cachedCheck({ path, base }: StashChange, staged: TreeFile | undefined) {
   const refusal = (reason: string) => ({ refused: true, message: `error: ${path}: ${reason}\n` });
   if (!base) return staged ? refusal("already exists in index") : { refused: false, message: "" };
   if (!staged) return refusal("does not exist in index");
@@ -908,15 +921,19 @@ async function resetToHead(context: GitContext, staged: readonly Staged[]) {
   return `error: Your local changes to the following files would be overwritten by merge:\n  ${paths.join(" ")}\n`;
 }
 
-/** The files `commit` has, by path. */
-async function treeFiles(context: GitContext, commit: string) {
+/** The files `commit` has, by path: all of them, or only those at `paths`. */
+async function treeFiles(context: GitContext, commit: string, paths?: readonly string[]) {
+  const wanted = paths && new Set(paths);
+  const holding = paths && directories(paths);
   const files = new Map<string, TreeFile>();
   await git.walk({
     ...context,
     trees: [git.TREE({ ref: commit })],
     map: async (path, [entry]) => {
-      if (path === "." || !entry || (await entry.type()) === "tree") return true;
-      files.set(path, { mode: await entry.mode(), oid: await entry.oid() });
+      if (path === "." || !entry) return true;
+      if ((await entry.type()) === "tree") return !holding || holding.has(path) ? true : null;
+      if (!wanted || wanted.has(path))
+        files.set(path, { mode: await entry.mode(), oid: await entry.oid() });
       return true;
     },
   });
@@ -1070,14 +1087,14 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     restoreIndex &&
     stashIndex !== (await treeOf(context, base)) &&
     stashIndex !== (await writeTree(context, indexed));
-  const staged = await stagedEntries(context, base);
   const warnings = ownIndex ? requireIndexApplies(indexed, changes) : "";
   if (warnings) await warn(context, warnings);
-  if (!ownIndex) requireBaseIndex(staged.filter((entry) => !modeOnly(entry)).map(({ path }) => path), changes);
+  // A staged change of only a path's mode is no conflict: `mergeModes` merges it.
+  if (!ownIndex) requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
   const merged = ownIndex ? { writes, remoded: [] } : mergeModes(writes, indexed);
   const obstacles = await classifyWrites(context, rows, merged.writes);
   requireRemovable(obstacles);
-  const refused = ownIndex ? await resetToHead(context, staged) : undefined;
+  const refused = ownIndex ? await resetToHead(context, await stagedEntries(context, base)) : undefined;
   if (refused) throw await fail(refused);
   // Native's `merge_ort_nonrecursive` stops when the stash's work-tree tree is its base's: it
   // prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path. The trees

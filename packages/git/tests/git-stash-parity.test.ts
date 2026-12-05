@@ -78,15 +78,18 @@ function worktreeEntry(dir: string, path: string): string[] {
 }
 
 /**
- * The line-ending warnings, and the conversion refusal without its `fatal:` or `git:` prefix.
- * Other messages differ in wording and are not compared.
+ * The warnings, `--index`'s `apply --cached` refusals in order, and the conversion refusal without
+ * its `fatal:` or `git:` prefix. Other messages differ in wording and are not compared.
  */
-function conversionMessages(stderr: string) {
+function comparedMessages(stderr: string) {
   return stderr.split("\n").flatMap((line) => {
-    if (line.startsWith("warning: ")) return [line];
+    if (line.startsWith("warning: ") || CACHED_REFUSAL.test(line)) return [line];
     return line.includes(" would be replaced by ") ? [line.slice(line.indexOf(": ") + 2)] : [];
   });
 }
+
+const CACHED_REFUSAL =
+  /^error: (?:.+: (?:wrong type|does not exist in index|already exists in index)|conflicts in index\. Try without --index\.)$/u;
 
 /** What a command left behind, read by native Git and from the work tree. */
 function state(dir: string, exit: number | null, stderr: string) {
@@ -94,7 +97,7 @@ function state(dir: string, exit: number | null, stderr: string) {
     spawnSync("git", args, { cwd: dir, env: environment, encoding: "utf8" }).stdout;
   return {
     exit,
-    messages: conversionMessages(stderr),
+    messages: comparedMessages(stderr),
     worktree: worktree(dir),
     index: read("ls-files", "--stage"),
     stash: read("rev-parse", "-q", "--verify", "stash@{0}^{tree}"),
@@ -341,6 +344,21 @@ const cases: Record<string, Case> = {
       git("add", "f");
       git("stash", "-q");
       git("rm", "-q", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  // Native's patch, and so its refusals, list `d.b` before `d/a`, in the index's byte order.
+  "stash pop --index refuses staged deletions in the order of native's patch": {
+    setup(git, dir) {
+      base(git, dir, () => {
+        write(dir, "d.b", "b\n");
+        write(dir, "d/a", "a\n");
+      });
+      write(dir, "d.b", "b\nstaged\n");
+      write(dir, "d/a", "a\nstaged\n");
+      git("add", "d.b", "d/a");
+      git("stash", "-q");
+      git("rm", "-q", "d.b", "d/a");
     },
     argv: ["stash", "pop", "--index"],
   },
