@@ -200,7 +200,7 @@ describe("owner request area", () => {
     expect(errno(() => guest.publish(new Uint8Array(OWNER_BODY_MAX_BYTES + 1)))).toBe(
       ProcessErrno.TOOBIG,
     );
-    expect(new Uint8Array(shared.lane)).toEqual(before);
+    expect(Array.from(new Uint8Array(shared.lane))).toEqual(Array.from(before));
   });
 
   test("a declared length larger than the region is refused before any decode", () => {

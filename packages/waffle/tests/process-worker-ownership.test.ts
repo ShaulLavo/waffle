@@ -97,39 +97,59 @@ function expectErrno(operation: () => unknown, errno: number): void {
   }
   expect(error).toMatchObject({ name: "ProcessError", errno });
 }
+/**
+ * A fake description token. It is plain data, as every "plain" wire resource must be: its
+ * shared cells stay in this realm, under `ref`, where the in-process owner and page find them.
+ */
 interface Token {
-  state: SharedArrayBuffer;
-  lifetime: SharedArrayBuffer;
+  ref: number;
   pid: number;
   /** Opaque to the process owner, which retains only real pipe and PTY tokens. */
   kind: "fake";
   resource: "pipe" | "directory";
 }
+interface TokenCells {
+  state: SharedArrayBuffer;
+  lifetime: SharedArrayBuffer;
+}
 function fakeCodec() {
   const states = new WeakMap<Resource, SharedArrayBuffer>();
-  const release = (token: Token) => {
-    if (controlCas(new Int32Array(token.lifetime), 0, 0, 1) !== 0) return;
-    const state = new Int32Array(token.state);
-    Atomics.sub(state, 0, 1);
-    Atomics.add(state, 1, 1);
+  const cells = new Map<number, TokenCells>();
+  const token = (state: SharedArrayBuffer, pid: number, resource: Token["resource"]): Token => {
+    const ref = cells.size + 1;
+    cells.set(ref, { state, lifetime: new SharedArrayBuffer(4) });
+    return { ref, pid, kind: "fake", resource };
   };
-  const resource = (token: Token): Resource => {
-    const value: Resource =
-      token.resource === "directory"
+  const cellsOf = (value: Token) => {
+    const found = cells.get(value.ref);
+    if (!found) throw new Error("unknown fake token");
+    return found;
+  };
+  const release = (value: Token) => {
+    const { state, lifetime } = cellsOf(value);
+    if (controlCas(new Int32Array(lifetime), 0, 0, 1) !== 0) return;
+    const counts = new Int32Array(state);
+    Atomics.sub(counts, 0, 1);
+    Atomics.add(counts, 1, 1);
+  };
+  const resource = (value: Token): Resource => {
+    const { state } = cellsOf(value);
+    const opened: Resource =
+      value.resource === "directory"
         ? { kind: "directory", handle: 42 }
         : {
             kind: "pipe",
             read: () => 0,
             write: (chunks) => chunks.reduce((n, chunk) => n + chunk.length, 0),
             readiness: () => ({ readable: true, writable: true, hangup: false }),
-            forProcess: () => value as Stream,
+            forProcess: () => opened as Stream,
             revoke: () => {
-              Atomics.add(new Int32Array(token.state), 2, 1);
+              Atomics.add(new Int32Array(state), 2, 1);
             },
-            close: () => release(token),
+            close: () => release(value),
           };
-    states.set(value, token.state);
-    return value;
+    states.set(opened, state);
+    return opened;
   };
   const codec: WorkerDescriptorCodec = {
     export(source: Descriptor, pid: number) {
@@ -138,17 +158,11 @@ function fakeCodec() {
       if (source.resource.kind !== "pipe" && source.resource.kind !== "directory")
         throw new Error("unsupported test resource");
       Atomics.add(new Int32Array(state), 0, 1);
-      return {
-        state,
-        pid,
-        lifetime: new SharedArrayBuffer(4),
-        kind: "fake",
-        resource: source.resource.kind,
-      } satisfies Token;
+      return token(state, pid, source.resource.kind);
     },
     import(value) {
-      const token = value as Token;
-      return new OpenDescription(resource(token), () => release(token));
+      const imported = value as Token;
+      return new OpenDescription(resource(imported), () => release(imported));
     },
     discard(value) {
       release(value as Token);
@@ -159,14 +173,8 @@ function fakeCodec() {
     source(descriptors: DescriptorTable, kind: Token["resource"] = "pipe") {
       const state = new SharedArrayBuffer(12);
       controlStore(new Int32Array(state), 0, 1);
-      const token: Token = {
-        state,
-        lifetime: new SharedArrayBuffer(4),
-        pid: 1,
-        kind: "fake",
-        resource: kind,
-      };
-      const fd = descriptors.open(resource(token), 127n, 63n, () => release(token));
+      const opened = token(state, 1, kind);
+      const fd = descriptors.open(resource(opened), 127n, 63n, () => release(opened));
       return { fd, counts: new Int32Array(state) };
     },
   };
@@ -891,36 +899,32 @@ test("an admitted independent child survives its parent's exit before lazy activ
   expect(counts[0]).toBe(0);
 });
 
-test("replayed and unpublished owner requests claim nothing and cannot replace the first child", async () => {
+test("replayed and forged owner requests cannot replace the first child", async () => {
   const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const channel = f.channel(f.transport);
-  const sent: unknown[] = [];
-  const client = new WorkerProcessClient({
-    ...f.root.options,
-    processOwner: {
-      ...channel,
-      port: {
-        postMessage(message: unknown) {
-          sent.push(structuredClone(message));
-          channel.port.postMessage(message);
-        },
-      },
-    },
-  });
+  const client = new WorkerProcessClient({ ...f.root.options, processOwner: channel });
   const pid = client.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
   await f.supervisor.start(pid);
-  // A replay of the completed request and a request id the guest never published both find
-  // no pending lane word, so the owner reads neither body.
-  channel.port.postMessage(sent[0]);
-  channel.port.postMessage({ ...(sent[0] as object), id: 99 });
-  await f.flush();
-  expect(f.owner.payloads.size).toBe(1);
+  // The lane is the guest's own memory: it can mark the completed request pending again, or
+  // name an id it never published. Each is served as one more request from that guest, as a
+  // fresh publication would be; neither may replace the first child or its descriptors.
+  const state = new BigInt64Array(channel.lane, 0, 1);
+  const first = Number(Atomics.load(state, 0) >> 8n);
+  for (const id of [first, 99]) {
+    Atomics.store(state, 0, (BigInt(id) << 8n) | 1n);
+    Atomics.add(new Int32Array(channel.doorbell), 0, 1);
+    Atomics.notify(new Int32Array(channel.doorbell), 0);
+    await f.flush();
+  }
   expect(f.broker.get(pid)).toBeDefined();
-  expect(directorySlots(f.transport.directory)).toHaveLength(2);
   expect(counts[0]).toBe(1);
+  const children = Array.from(f.owner.payloads.keys());
+  expect(children).toHaveLength(3);
+  expect(new Set(children).size).toBe(3);
+  expect(children[0]).toBe(pid);
 });
 
 test("an ordinary exit with a signal-shaped code remains ordinary after a late kill", async () => {

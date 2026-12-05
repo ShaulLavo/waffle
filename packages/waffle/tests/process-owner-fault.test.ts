@@ -22,6 +22,7 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type OwnerSpawnPlan,
+  type WorkerProcessOwner,
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import {

@@ -60,6 +60,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     parentCaller: template.caller,
     stamp: takeDirectoryStampUnit(transport.directory),
     attachment: false,
+    sourceImage: 1,
+    id: 1,
   };
   // The owner's reply reached the embedder before the payload reached the page.
   const admitted = receipts.admitted(transport.pid).then(
