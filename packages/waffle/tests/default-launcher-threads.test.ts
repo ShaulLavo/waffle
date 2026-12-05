@@ -5,7 +5,7 @@ import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
 
-const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null };
+const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const;
 const threaded = () =>
   guestModule({
     imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }],
