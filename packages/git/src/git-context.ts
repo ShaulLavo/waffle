@@ -194,6 +194,11 @@ export async function pathspec(context: GitContext, path: string): Promise<strin
   return relative;
 }
 
+/** Git's `tolower`, which changes only ASCII letters, as `core.ignoreCase` folds names. */
+export function asciiLower(text: string) {
+  return text.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
 export function selected(path: string, specs: readonly string[]) {
   return (
     specs.length === 0 ||

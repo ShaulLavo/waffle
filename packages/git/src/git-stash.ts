@@ -3,6 +3,7 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
+  asciiLower,
   GitFailure,
   identity,
   options,
@@ -136,11 +137,13 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   // A work-tree mode that differs from the index lists the file as modified, from the same stats.
+  const unreadable: Unreadable[] = [];
   const rows = await git.statusMatrix({
     ...context,
     refresh: false,
     modeChanges: true,
     nested: true,
+    unreadable: (path, error) => void unreadable.push([path, error]),
   });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
@@ -154,7 +157,15 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   requireNewPaths(context, files);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
+  // Native checks the index against HEAD before the work tree, and only that check is quiet.
+  if (unreadable.length && (await stagesChanges(context, head)))
+    throw cannotProcess(unreadable, failure);
+  await warnUnreadable(context, unreadable);
   if (!untracked.length && (await unchanged(context, head, tracked))) return;
+  if (unreadable.length) {
+    await warnUnreadable(context, unreadable);
+    throw cannotProcess(unreadable, failure);
+  }
   const saved = includeUntracked ? rows : tracked;
   await requireSameKindsInWorktree(context, saved.filter((row) => row.some((status) => status !== 1)));
   const branch = (await git.currentBranch(context)) ?? "(no branch)";
@@ -166,16 +177,20 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
   const savedUntracked = includeUntracked ? untracked : undefined;
-  const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
+  const listed = listedUnderOtherCase(rows);
+  const oid = await snapshot(context, head, tracked, listed, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
   } catch {
     // Native `do_store_stash` reports its own error quietly; the push says only this.
     throw new GitFailure("Cannot save the current status\n", failure, true);
   }
-  await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
+  // Native runs `git clean` before `git reset --hard`. Removing the untracked files after the
+  // reset would unlink a tracked file it had just restored wherever a case-insensitive
+  // filesystem finds it under an untracked name.
   for (const path of files) await context.fs.promises.unlink(`${context.dir}/${path}`);
   await removeEmptiedDirectories(context, files);
+  await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
   await recordOrigHead(context, head);
@@ -193,6 +208,8 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
+  /** Whether the walk listed a path that may be this one under other case; see `foundByName`. */
+  listed: (path: string) => boolean,
   /**
    * The untracked rows, with `-u`; even none give the stash its third parent. A repository's
    * row, `sub/`, is only reported, as native's `update-index` ignores it.
@@ -231,8 +248,12 @@ async function snapshot(
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
-    if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0 && !untouched([inHead, status, stage])) {
+    // Native's `update-index` reads each path by name, which a case-insensitive filesystem
+    // finds under the name it stores, such as HEAD's `N` stored as an untracked `n`.
+    const alias = inHead !== 0 && listed(filepath);
+    const gone = status === 0 && !(alias && (await foundByName(context, filepath)));
+    if (gone && inHead !== 0) work.delete(filepath);
+    else if (!gone && !untouched([inHead, status, stage])) {
       // Native converts the file, which `core.safecrlf` may refuse or warn about, then adds it.
       const refused = "Cannot save the current worktree state";
       const blob = await savedBlob(context, filepath, staged.get(filepath), refused, failure);
@@ -265,6 +286,41 @@ async function indexEntries(context: GitContext) {
     },
   );
   return entries;
+}
+
+/** A tracked path that `lstat` failed on for another reason than its absence, with the error. */
+type Unreadable = readonly [path: string, error: unknown];
+
+/**
+ * Native `stash push` reports tracked files that `lstat` failed on `perror` style while it
+ * checks the work tree for changes (`check_changes_tracked_files`), which it skips when the index
+ * differs from HEAD, and again while it saves the work tree.
+ */
+async function warnUnreadable(context: GitContext, unreadable: readonly Unreadable[]) {
+  if (!unreadable.length) return;
+  await warn(context, unreadable.map(([path, error]) => `${path}: ${strerror(error)}\n`).join(""));
+}
+
+/** Native's `update-index` failure on the first tracked file `lstat` failed on. */
+function cannotProcess(unreadable: readonly Unreadable[], failure: number) {
+  const [path, error] = unreadable[0]!;
+  return new GitFailure(
+    `error: lstat("${path}"): ${strerror(error)}\nfatal: Unable to process path ${path}\n` +
+      "Cannot save the current worktree state\n",
+    failure,
+    true,
+  );
+}
+
+/** Whether the index differs from HEAD's tree in any path, oid or mode. */
+async function stagesChanges(context: GitContext, head: string) {
+  const staged = await indexEntries(context);
+  const committed = await treeFiles(context, head);
+  if (staged.size !== committed.size) return true;
+  return Array.from(staged).some(([path, { mode, oid }]) => {
+    const file = committed.get(path);
+    return file?.mode !== mode || file.oid !== oid;
+  });
 }
 
 /**
@@ -777,10 +833,6 @@ async function caseAliasOfIndex(local: LocalWork, path: string, stats: GitStat) 
   return found;
 }
 
-function asciiLower(path: string) {
-  return path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
-}
-
 function sameInode(found: GitStat | undefined, stats: GitStat) {
   return found?.ino === stats.ino && found.dev === stats.dev;
 }
@@ -898,6 +950,32 @@ async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
   if (head === 0 && work !== 0) return "untracked";
   if (work !== 0) return "unsafe";
   return (await unlisted(local, dir, head !== 0)) === "untracked" ? "untracked" : "unsafe";
+}
+
+/**
+ * Whether the walk listed a work-tree path other than `path` that matches it without case, the
+ * only way `foundByName` can find a path the walk listed as gone. A deleted file costs no lstat.
+ * The rows are folded once, when a deletion first asks.
+ */
+function listedUnderOtherCase(rows: readonly git.StatusRow[]) {
+  let folded: Set<string> | undefined;
+  const fold = (path: string) => path.toLowerCase();
+  return (path: string) => {
+    folded ??= new Set(rows.filter(([, , work]) => work !== 0).map(([listed]) => fold(listed)));
+    return folded.has(fold(path));
+  };
+}
+
+/**
+ * Whether `lstat` finds `path` by its own name, as native's `update-index` looks for it, though
+ * the work-tree walk listed it as gone: a case-insensitive filesystem finds HEAD's `N` stored
+ * as `n`. Each leading directory is checked first, so the lookup never goes through a symbolic
+ * link; native refuses a path beyond one.
+ */
+async function foundByName(context: GitContext, path: string) {
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+    if (!(await lstatIfThere(context, path.slice(0, end)))?.isDirectory()) return false;
+  return (await lstatIfThere(context, path)) !== undefined;
 }
 
 /** The work-tree entry at `path`, not followed; only a missing one is undefined. */

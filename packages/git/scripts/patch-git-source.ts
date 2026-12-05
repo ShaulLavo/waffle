@@ -739,11 +739,15 @@ function parseBuffer(buffer) {
   Object.defineProperty(o, GitWalkSymbol, {
     value: function ({ fs, dir, gitdir, cache }) {
       return new GitWalkerFs({ fs, dir, gitdir, cache, refresh })`,
-    patched: `function WORKDIR({ refresh = true, nested = false } = {}) {
+    patched: `function WORKDIR({ refresh = true, nested = false, held } = {}) {
   const o = Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
     value: function ({ fs, dir, gitdir, cache }) {
-      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
+      // Waffle: \`held\` keeps the walker, which statusMatrix asks for a staged file its
+      // listing lacks; see _byName.
+      const walker = new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested });
+      if (held) held.walker = walker;
+      return walker`,
   },
   {
     pristine: `class GitWalkerFs {
@@ -770,6 +774,15 @@ class GitWalkerFs {
     // The command's hooks, and core.ignoreCase once the root is read; see _treatDirectory.
     this._hooks = nested ? fs._original_unwrapped_fs?.waffleCommand : undefined;
     this._folds = false;
+    // Each directory's listing, as a set and in lower case once _looksUp asks, the directories
+    // a lookup by name has started in, and those whose lookup failed for another reason than a
+    // missing file; see _looksUp.
+    this._names = new Map();
+    this._listed = new Map();
+    this._lowered = new Map();
+    this._probed = new Set();
+    this._unsearchable = new Set();
+    this._leading = new Map();
     this.fs = fs;`,
   },
   {
@@ -805,14 +818,164 @@ class GitWalkerFs {
     return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const gitlinks = new Set();
       const directories = new Set();
+      // With core.ignoreCase, the index's files by folded path; see _aliasesIndex.
+      const files = fold ? new Set() : undefined;
       for (const [name, entry] of index.entriesMap) {
         const path = key(name);
         const gitlink = entry.mode === 0o160000;
         if (gitlink) gitlinks.add(path);
+        else if (files) files.add(path);
         addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
       }
-      return { gitlinks, directories, key }
+      return { gitlinks, directories, key, files }
     })
+  }
+
+  // Waffle: whether statusMatrix looks up a staged file the listing lacks by its own name, as
+  // native lstats every index entry (\`check_removed\`). The walk already listed its directory:
+  // one that lists anything is searchable, or the walk's own lstat of those entries fails, so
+  // only a name the listing has under other case is looked up. A directory that lists nothing,
+  // or was not listed, has its first such file looked up, to learn whether it can be searched.
+  // Synchronous, so a file it skips costs the walk no lstat and no promise.
+  _looksUp(filepath) {
+    const end = filepath.lastIndexOf('/');
+    const parent = end < 0 ? '.' : filepath.slice(0, end);
+    // A listed directory lacks the name itself, so only the name can be listed under other case.
+    if (this._names.get(parent)?.length) {
+      return this._folded(parent).has(filepath.slice(end + 1).toLowerCase())
+    }
+    // The nearest directory above it that the walk listed lacks the next component, so the file
+    // is gone unless that component is listed under other case, or the directory lists nothing
+    // and may not be searchable.
+    const above = this._listedAbove(parent);
+    if (this._names.get(above)?.length || this._probed.has(above)) return this._mayAlias(filepath)
+    this._probed.add(above);
+    return true
+  }
+
+  // Waffle: \`directory\` or the nearest directory above it that the walk listed.
+  _listedAbove(directory) {
+    let at = directory;
+    while (at !== '.' && !this._names.has(at)) {
+      const end = at.lastIndexOf('/');
+      at = end < 0 ? '.' : at.slice(0, end);
+    }
+    return at
+  }
+
+  // Waffle: the work-tree entry of a staged file the listing lacks, found by its own name, which
+  // a case-insensitive filesystem finds under the name it stores: HEAD's \`N\` stored as \`n\`, or
+  // a file under \`D/\` stored in \`d/\`. Like native, a leading symbolic link makes it gone. An
+  // error other than a missing file marks its directory for _dropUnreadable.
+  async _byName(filepath) {
+    let stats;
+    try {
+      stats = await this.fs.lstat(join(this.dir, filepath));
+    } catch {
+      // Without the command's hooks, as in a library call, the path counts as missing.
+      const end = filepath.lastIndexOf('/');
+      const parent = end < 0 ? '.' : filepath.slice(0, end);
+      if (this._hooks) this._unsearchable.add(this._listedAbove(parent));
+      return null
+    }
+    if (!stats) return null
+    for (let at = filepath.indexOf('/'); at > 0; at = filepath.indexOf('/', at + 1)) {
+      if (!(await this._leadsTo(filepath.slice(0, at)))) return null
+    }
+    return new this.ConstructEntry(filepath)
+  }
+
+  // Waffle: the rows, after each staged file missing from a directory whose lookup by name
+  // failed is looked up again. One that fails for another reason than a missing file (upstream's
+  // lstat gives null for ENOENT and ENOTDIR, native's \`is_missing_file_error\`) has no work-tree
+  // side, as native's \`run_diff_files\` reports it and moves on: its row keeps its staged change,
+  // with the work tree taken as matching the index, and an unchanged one is dropped. \`report\`,
+  // or else the command's hook, which prints \`perror\` style, is told each failure in index
+  // order, by bytes, where the walk puts \`D/f\` before \`D.note/f\`. Other files skipped the
+  // lookup, so this runs only after the walk.
+  async _dropUnreadable(rows, report = (path, error) => this._hooks.unreadable(path, error)) {
+    if (!this._unsearchable.size) return rows
+    const kept = [];
+    const unreadable = [];
+    for (const row of rows) {
+      const error = await this._unreadable(row);
+      if (error) unreadable.push([row[0], error]);
+      if (!error) kept.push(row);
+      else if (row[3] !== 1) kept.push([row[0], row[1], 2, 2]);
+    }
+    unreadable.sort(([left], [right]) => compareStrings(left, right));
+    for (const [filepath, error] of unreadable) await report(filepath, error);
+    return kept
+  }
+
+  // Waffle: whether \`filepath\` is below a directory whose lookup by name failed.
+  _below(filepath) {
+    if (this._unsearchable.has('.')) return true
+    for (let end = filepath.indexOf('/'); end > 0; end = filepath.indexOf('/', end + 1)) {
+      if (this._unsearchable.has(filepath.slice(0, end))) return true
+    }
+    return false
+  }
+
+  // Waffle: the error a staged file missing from an unsearchable directory fails with, if any.
+  async _unreadable([filepath, , workdir, stage]) {
+    if (workdir !== 0 || stage === 0) return undefined
+    if (!this._below(filepath)) return undefined
+    return this.fs.lstat(join(this.dir, filepath)).then(() => undefined, error => error)
+  }
+
+  // Waffle: whether the first component of \`filepath\` that its directory does not list is
+  // listed there under other case. A directory the walk did not list may hold anything.
+  _mayAlias(filepath) {
+    let start = 0;
+    for (let end = filepath.indexOf('/'); ; end = filepath.indexOf('/', start)) {
+      const directory = start ? filepath.slice(0, start - 1) : '.';
+      const names = this._names.get(directory);
+      const name = filepath.slice(start, end < 0 ? undefined : end);
+      if (!names) return true
+      if (!this._exact(directory).has(name)) return this._folded(directory).has(name.toLowerCase())
+      if (end < 0) return false
+      start = end + 1;
+    }
+  }
+
+  // Waffle: a listed directory's names, as listed and in lower case, each built once per walk
+  // when a lookup first asks, so each check is one set lookup.
+  _exact(directory) {
+    let exact = this._listed.get(directory);
+    if (exact) return exact
+    exact = new Set(this._names.get(directory));
+    this._listed.set(directory, exact);
+    return exact
+  }
+
+  _folded(directory) {
+    let folded = this._lowered.get(directory);
+    if (folded) return folded
+    folded = new Set(this._names.get(directory).map(name => name.toLowerCase()));
+    this._lowered.set(directory, folded);
+    return folded
+  }
+
+  // Waffle: whether \`path\` is a directory, not a link to one, cached for the walk.
+  _leadsTo(path) {
+    let found = this._leading.get(path);
+    if (found) return found
+    found = this.fs.lstat(join(this.dir, path)).then(
+      stats => !!stats && stats.isDirectory(),
+      () => false
+    );
+    this._leading.set(path, found);
+    return found
+  }
+
+  // Waffle: with core.ignoreCase, whether an untracked file is an index entry's under other
+  // ASCII case, which native's untracked walk skips (\`index_file_exists\` with \`ignore_case\`);
+  // the entry's own row finds the file through _byName.
+  async _aliasesIndex(entry) {
+    const { files, key } = await this._index(true);
+    if (!files.has(key(entry._fullpath))) return false
+    return (await entry.type()) !== 'tree'
   }
 
   // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
@@ -900,15 +1063,29 @@ class GitWalkerFs {
 `,
     patched: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
+    // Waffle: kept for _byName.
+    this._names.set(filepath, names);
     // Waffle: see _treatDirectory, which only these directories need.
     const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
     if (this.nested && treat) await this._treatDirectory(entry, names);
 `,
   },
   {
-    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
+    pristine: `    return await _walk({
+      fs,
+      cache,
+      dir,
+      gitdir: updatedGitdir,
+      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
       map: async function (filepath, [head, workdir, stage]) {`,
-    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
+    patched: `    // Waffle: the work-tree walker, which map asks for a staged file it did not list.
+    const workdirWalk = {};
+    const rows = await _walk({
+      fs,
+      cache,
+      dir,
+      gitdir: updatedGitdir,
+      trees: [TREE({ ref }), WORKDIR({ refresh, nested, held: workdirWalk }), STAGE()],
       // Waffle: map may give two rows, a tracked path's and the repository's now at it, as an
       // array of rows rather than one row, which starts with its path.
       reduce: async (parent, children) => {
@@ -920,7 +1097,22 @@ class GitWalkerFs {
       },
       map: async function (filepath, [head, workdir, stage]) {
         // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
-        if (!head && !stage && workdir?._inside) return null`,
+        if (!head && !stage && workdir?._inside) return null
+        // Waffle: with core.ignoreCase, an index entry's file listed under another ASCII case;
+        // see GitWalkerFs#_aliasesIndex.
+        const folds = !head && !stage && workdir?._walker._folds;
+        if (folds && (await workdir._walker._aliasesIndex(workdir))) return null`,
+    core: true,
+  },
+  {
+    pristine: `    })
+  } catch (err) {
+    err.caller = 'git.statusMatrix';`,
+    patched: `    });
+    // Waffle: see GitWalkerFs#_dropUnreadable.
+    return await workdirWalk.walker._dropUnreadable(rows, unreadable)
+  } catch (err) {
+    err.caller = 'git.statusMatrix';`,
     core: true,
   },
   {
@@ -944,7 +1136,7 @@ class GitWalkerFs {
         const nested = walker && (await walker._nestedRow(filepath, head, stage, shouldIgnore));
         if (nested && nested.alone) return nested.row
 
-        const [headType, workdirType, stageType] = await Promise.all([`,
+        let [headType, workdirType, stageType] = await Promise.all([`,
     core: true,
   },
   {
@@ -952,7 +1144,12 @@ class GitWalkerFs {
     // walk never enters one, the walk lists only what HEAD has under it, as under a repository
     // the index has nothing under. Its own row and HEAD's rows are as before.
     pristine: `        const isBlob = [headType, workdirType, stageType].includes('blob');`,
-    patched: `        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
+    patched: `        // Waffle: a staged file the work-tree listing lacks; see GitWalkerFs#_byName.
+        if (!workdir && stageType === 'blob' && workdirWalk.walker._looksUp(filepath)) {
+          workdir = await workdirWalk.walker._byName(filepath);
+          workdirType = workdir ? await workdir.type() : undefined;
+        }
+        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
         if (stageType === 'commit' && workdir) workdir._walker._enclose(filepath);
         const isBlob = [headType, workdirType, stageType].includes('blob');`,
     core: true,
@@ -2546,6 +2743,28 @@ const fileDirectoryHunks: SourceHunk[] = [
  */
 const checkoutParityHunks: SourceHunk[] = [
   {
+    // Native checkout_entry unlinks the old file before it writes the new one, so a hard link to
+    // it keeps its bytes, and a case-insensitive filesystem stores the name the index spells.
+    // Upstream wrote over the file in place unless its mode changed.
+    pristine: `                  if (chmod) {
+                    // Note: the mode option of fs.write only works when creating files,
+                    // not updating them. Since the \`fs\` plugin doesn't expose \`chmod\` this
+                    // is our only option.
+                    await fs.rm(filepath);
+                  }`,
+    patched: `                  // Waffle: unlink first, as native checkout_entry does, whatever the mode.
+                  await fs.rm(filepath);`,
+    core: true,
+  },
+  {
+    pristine: `    if (chmod) {
+      await fs.rm(filepath);
+    }`,
+    patched: `    // Waffle: unlink first, as native checkout_entry does, whatever the mode.
+    await fs.rm(filepath);`,
+    core: true,
+  },
+  {
     // Upstream decoded the target as UTF-8 and called symlink over whatever was there, so a
     // retargeted link failed with EEXIST and a raw target was written changed.
     pristine: `  async writelink(filename, buffer) {
@@ -2785,6 +3004,9 @@ const checkoutParityHunks: SourceHunk[] = [
   // Waffle: list a repository inside the work tree as one untracked entry, \`sub/\`, as
   // native lists untracked entries; see GitWalkerFs#readdir.
   nested = false,
+  // Waffle: told each file a lookup by name could not lstat, in place of the command's hook;
+  // see GitWalkerFs#_dropUnreadable.
+  unreadable,
 }) {`,
     core: true,
   },

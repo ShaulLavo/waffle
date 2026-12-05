@@ -3,6 +3,7 @@ import type { GitFilesystem, GitInvocation } from "./git-types";
 import {
   absolute,
   advice,
+  asciiLower,
   arity,
   directoryOperands,
   findGitdir,
@@ -19,10 +20,10 @@ import {
 } from "./git-context";
 import { gitBranch, gitCheckout, gitCommit, gitLog, gitSwitch } from "./git-history";
 import { gitDiff } from "./git-diff";
-import { gitMerge } from "./git-merge";
+import { gitMerge, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
-import { checkConversions, commandFilesystem } from "./git-convert";
+import { checkConversions, commandFilesystem, ignoresCase } from "./git-convert";
 import {
   conflictStatus,
   gitlink,
@@ -68,7 +69,13 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     const dir = await git.findRoot({ fs, filepath: cwd });
     const gitdir = await findGitdir(fs, dir);
     const context = {
-      fs: await commandFilesystem({ fs, dir, gitdir, warn: (message) => warning(invocation, message) }),
+      fs: await commandFilesystem({
+        fs,
+        dir,
+        gitdir,
+        warn: (message) => warning(invocation, message),
+        unreadable: (path, error) => stderrLine(invocation, `${path}: ${strerror(error)}`),
+      }),
       dir,
       gitdir,
       invocation: { ...invocation, cwd },
@@ -87,7 +94,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
 
 /** One `warning:` line on the command's stderr, as native `warning()` prints it. */
 async function warning(invocation: GitInvocation, message: string) {
-  await invocation.stderr(new TextEncoder().encode(`warning: ${message}\n`));
+  await stderrLine(invocation, `warning: ${message}`);
+}
+
+async function stderrLine(invocation: GitInvocation, line: string) {
+  await invocation.stderr(new TextEncoder().encode(`${line}\n`));
 }
 
 /** Upstream gathers errors from parallel writes into one; report a refused name directly. */
@@ -361,6 +372,11 @@ async function ignoredOperand(
   if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
   const missing = new GitFailure(`pathspec '${spec}' did not match any files`);
   if (!(await present(context, spec))) throw missing;
+  // With core.ignoreCase, native matches the operand against index names exactly, so the work
+  // tree's spelling of an index entry stages nothing, but it exists, so it is no error either.
+  const folded = asciiLower(spec);
+  if (ignoresCase(context.fs) && rows.some(([path]) => selected(asciiLower(path), [folded])))
+    return false;
   // Native's walk never enters an embedded repository (`sub/`), so a path inside it is neither
   // matched nor ignored, but it exists, so naming it is no error either.
   if (rows.some(([path]) => path.endsWith("/") && spec.startsWith(path))) return false;
