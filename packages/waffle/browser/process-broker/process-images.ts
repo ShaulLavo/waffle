@@ -873,7 +873,9 @@ export class ProcessImages {
         // Imported page/worker descriptions share one close-once lifetime. Keep an independent
         // diagnostic capability through worker cleanup; bootstrap closes it at executable entry
         // so it cannot postpone ordinary guest fd2 closure or EOF.
-        child.startupStderr = this.owners.pipes.attach(stderr.handle()).duplicate(stderr);
+        child.startupStderr = this.owners.pipes
+          .attach(stderr.handle(), state.rootPid)
+          .duplicate(stderr);
         context.registerRevocation(() => child.startupStderr!.close());
       }
       const notification = options.notificationWorker ?? this.options.notificationWorker;
@@ -943,10 +945,16 @@ export class ProcessImages {
         this.disposeNotifications(child);
         request.filesystem.port.close();
         processOwner?.port.close();
+        processOwner?.attachments.close();
         this.disposeNetwork(child);
       },
     });
     return { terminate: () => this.stopWorker(child) };
+  }
+  /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
+  settleOwnerPorts(key: number): void {
+    for (const child of this.children.values())
+      if (child.ownerImage === key) this.settlePorts(child);
   }
   /** The image's own owner port: closed to new claims once the image is revoked. */
   private registerOwnerImage(

@@ -24,6 +24,7 @@ import type { RootProcessOptions } from "../proc/supervisor.js";
 import type { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
@@ -50,7 +51,14 @@ import {
   outcomeWord,
   readOutcome,
 } from "../proc/outcome.js";
-import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
+import {
+  PipeEndpoint,
+  PipeErrno,
+  PipePublicationRegistry,
+  pipeSharedHandle,
+  SharedPipe,
+  type PipeReservation,
+} from "../proc/pipes.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 
@@ -182,10 +190,7 @@ function pipeClientFixture(identities: ProcessIdentityAllocator) {
   root.data = { filesystem: createFilesystemIdentity() };
   const messages: WorkerProcessMessage[] = [],
     descriptors = new DescriptorTable();
-  const host = new WorkerPipeHost({
-    transport: root,
-    postMessage: (message) => messages.push(message),
-  });
+  const host = new WorkerPipeHost({ transport: root });
   const client = new WorkerProcessClient({
     transport: root,
     descriptors,
@@ -588,13 +593,12 @@ test("disposal settles every consumer stop before disposing fenced relays and re
     root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: registry.handle() };
     return { root, registry };
   });
-  const publications: Promise<void>[] = [];
+  // An embedder's root posts its pipe notices on its owner channel's attachment port.
   const host = new WorkerPipeHost({
     transport: roots[0]!.root,
     registry: roots[0]!.registry,
-    postMessage: (message) => {
-      publications.push(broker.runtimeMessage(message, workerProcessState(roots[0]!.root).pid));
-    },
+    notice: (handle) =>
+      ownerAttachmentPort(broker.processOwner(roots[0]!.root.pid)).postPipe(handle),
   });
   const pipes = Reflect.get(broker, "pipes") as WorkerPipeBroker;
   const disposePipes = pipes.dispose.bind(pipes);
@@ -623,8 +627,7 @@ test("disposal settles every consumer stop before disposing fenced relays and re
       },
     });
     endpoints = host.createPipe();
-    await Promise.all(publications);
-    expect(pipes.size).toBe(1);
+    await until(() => pipes.size === 1);
     disposal = broker.dispose().then(
       () => undefined,
       (error) => error,
@@ -690,13 +693,10 @@ test("a rejected filesystem fence does not stop consumers or force relay disposa
   const registry = chargedRegistry(reservations);
   registry.registerProcess(root.pid);
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: registry.handle() };
-  const publications: Promise<void>[] = [];
   const host = new WorkerPipeHost({
     transport: root,
     registry,
-    postMessage: (message) => {
-      publications.push(broker.runtimeMessage(message, workerProcessState(root).pid));
-    },
+    notice: (handle) => ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle),
   });
   const pipes = Reflect.get(broker, "pipes") as WorkerPipeBroker,
     disposePipes = pipes.dispose.bind(pipes);
@@ -714,7 +714,7 @@ test("a rejected filesystem fence does not stop consumers or force relay disposa
       },
     });
     endpoints = host.createPipe();
-    await Promise.all(publications);
+    await until(() => pipes.size === 1);
     disposal = broker.dispose().then(
       () => undefined,
       (error) => error,
@@ -1849,9 +1849,10 @@ for (const activation of ["lazy", "eager"] as const)
               pipeRegistry: ConstructorParameters<typeof WorkerPipeHost>[0]["registry"];
             }
           ).pipeRegistry,
-          postMessage(message) {
-            messages.push(structuredClone(message));
-          },
+          notice: (handle) =>
+            ownerAttachmentPort(processOwner ?? broker.processOwner(transport.pid)).postPipe(
+              handle,
+            ),
           pipe: { capacity: 8, maxWriters: 8, maxReaders: 8 },
         });
         const client = new WorkerProcessClient({
@@ -1899,12 +1900,20 @@ for (const activation of ["lazy", "eager"] as const)
           parent.client.spawnAsync(parentPid, spawn("descendant", parent.client.job, 1)),
         );
         const payload = processOwner.workers.at(-1)!.payloads.get(childPid)!;
-        const inherited = payload.transport.resources[0] as {
-          endpoint: import("../proc/pipes.js").PipeEndpointHandle;
+        const { reservation } = payload.transport.resources[0] as {
+          reservation: PipeReservation;
         };
-        const control = new Int32Array(inherited.endpoint.buffer, 0, 6),
+        const readerHandle = reader.handle();
+        const shared = new SharedPipe(pipeSharedHandle(readerHandle));
+        const held = () =>
+          shared.holds(
+            reservation.pid,
+            reservation.mode,
+            reservation.slot,
+            reservation.incarnation,
+          );
+        const control = new Int32Array(readerHandle.buffer, 0, 6),
           generation = controlLoad(control, 5);
-        const lifetime = new Int32Array(inherited.endpoint.lifetime);
         const parentWorker = workers.get(parentPid)!;
         if (exitAt === "before-launch") {
           await processOwner.deliver();
@@ -1932,7 +1941,7 @@ for (const activation of ["lazy", "eager"] as const)
         expect(reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
         expect(reader.readiness().hangup).toBe(false);
         expect(controlLoad(control, 5)).toBe(generation);
-        expect(controlLoad(lifetime, 0)).toBe(0);
+        expect(held()).toBe(true);
         expect(contexts.has(childPid)).toBe(false);
         await bounded(moduleRequested);
         releaseModule();
@@ -1950,7 +1959,7 @@ for (const activation of ["lazy", "eager"] as const)
         expect(reader.tryRead([bytes])).toBe(1);
         expect(bytes[0]).toBe(68);
         expect(reader.tryRead([bytes])).toBe(0);
-        expect(controlLoad(lifetime, 0)).toBe(1);
+        expect(held()).toBe(false);
         expect(controlLoad(control, 5)).toBe(generation);
         expect(diagnostics).toEqual([]);
       } finally {
@@ -2796,10 +2805,7 @@ for (const activation of ["lazy", "eager"] as const)
       ) => {
         const descriptors = new DescriptorTable();
         tables.push(descriptors);
-        const host = new WorkerPipeHost({
-          transport,
-          postMessage: (message) => messages.push(message),
-        });
+        const host = new WorkerPipeHost({ transport });
         const client = new WorkerProcessClient({
           transport,
           descriptors,
@@ -3061,7 +3067,7 @@ async function admissionFixture(
     registry: (
       root.data as { pipeRegistry: ConstructorParameters<typeof WorkerPipeHost>[0]["registry"] }
     ).pipeRegistry,
-    postMessage: (message) => messages.push(message),
+    notice: (handle) => ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle),
   });
   const codec = host.codec();
   const client = new WorkerProcessClient({
@@ -3073,6 +3079,7 @@ async function admissionFixture(
   });
   const pair = host.createPipe();
   const reader = (owned.reader = pair[0]);
+  const shared = new SharedPipe(pipeSharedHandle(pair[1].handle()));
   const writerFd = descriptors.open(pair[1], 127n, 63n);
   // The owner commits the child; its launch payload waits between the owner and the page.
   owner.hold();
@@ -3088,9 +3095,12 @@ async function admissionFixture(
   );
   descriptors.close(writerFd);
   const payload = owner.workers.at(-1)!.payloads.get(pid)!;
-  const token = payload.transport
-    .resources[0] as import("../proc/worker-pipes.js").WorkerPipeDescriptorToken;
-  const lifetime = new Int32Array(token.endpoint.lifetime);
+  const { reservation } = payload.transport.resources[0] as { reservation: PipeReservation };
+  // 1 once the child's reserved writer, bound or not, no longer holds its ring.
+  const released = () =>
+    shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation)
+      ? 0
+      : 1;
   const state = workerProcessState(payload.transport);
   const group = findDirectoryJob(payload.transport.directory, state.job)!;
   return {
@@ -3100,7 +3110,7 @@ async function admissionFixture(
     client,
     payload,
     reader,
-    lifetime,
+    released,
     state,
     group,
     contexts,
@@ -3135,7 +3145,7 @@ function admissionObservation(fixture: Awaited<ReturnType<typeof admissionFixtur
   return {
     confirmed: controlLoad(fixture.state.confirmed, 0),
     pending: controlLoad(fixture.group.pending),
-    closed: controlLoad(fixture.lifetime, 0),
+    closed: fixture.released(),
     readiness: fixture.reader.readiness(),
     outcome: readOutcome(fixture.state.signals.outcome),
     launches: fixture.contexts.length,
@@ -3227,7 +3237,7 @@ test("disposal drains a receipt in progress without launching", async () => {
   const disposal = fixture.broker.dispose();
   attached.resolve();
   await bounded(disposal);
-  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
+  expect(fixture.released()).toBe(1);
   expect(controlLoad(fixture.group.pending)).toBe(0);
   expect(fixture.contexts).toHaveLength(0);
   expect(Array.from(fixture.table.values())).toHaveLength(0);
@@ -3259,7 +3269,7 @@ test("disposal waits for a refused receipt's filesystem quiescence", async () =>
     disposed = true;
   });
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
+  expect(fixture.released()).toBe(1);
   expect(controlLoad(fixture.group.pending)).toBe(1);
   expect(disposed).toBe(false);
   expect(fixture.contexts).toHaveLength(0);
@@ -3267,7 +3277,7 @@ test("disposal waits for a refused receipt's filesystem quiescence", async () =>
   await bounded(disposal);
   await bounded(delivered);
   expect(controlLoad(fixture.group.pending)).toBe(0);
-  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
+  expect(fixture.released()).toBe(1);
 });
 
 test("admission review r1: a refused receipt waits for an acquired controller and its separate filesystem fence", async () => {

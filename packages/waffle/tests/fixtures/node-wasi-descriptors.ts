@@ -52,12 +52,9 @@ function fixture(root: string) {
   const broker = new WorkerPipeBroker();
   const host = new WorkerPipeHost({
     transport,
-    postMessage(message) {
-      messages.push(message);
-      if (message.operation !== "pipe") return;
-      if (!isPipeEndpointHandle(message.handle))
-        throw new TypeError("invalid pipe endpoint handle");
-      broker.attach(message.handle);
+    notice(handle) {
+      if (!isPipeEndpointHandle(handle)) throw new TypeError("invalid pipe endpoint handle");
+      broker.attach(handle);
     },
   });
   const descriptors = new DescriptorTable();

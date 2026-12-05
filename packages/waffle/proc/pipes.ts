@@ -116,6 +116,23 @@ export interface PipeEndpointHandle extends BootstrapClaimed {
   registry?: PipePublicationRegistryHandle;
 }
 
+/**
+ * One reference a spawn reserved on the child's ring before the child has a lifetime cell.
+ * Plain data, so it crosses realms; whoever holds it consumes it once, by bind or release.
+ */
+export interface PipeReservation {
+  readonly pipeId: string;
+  readonly pid: number;
+  readonly mode: PipeMode;
+  readonly slot: number;
+  readonly incarnation: number;
+}
+/** What every endpoint of one pipe shares: enough to reserve, bind and release its ends. */
+export type PipeSharedHandle = Pick<
+  PipeEndpointHandle,
+  "id" | "buffer" | "capacity" | "maxWriters" | "maxReaders" | "wake" | "registry"
+>;
+
 const INFLIGHT = 1 << 30;
 const RELAY_SELECTION = 1n << 62n;
 const RELAY_HIGH = 1 << 30;
@@ -470,7 +487,15 @@ class PipeState {
     atomicsStore(this.control, 0, 1);
     this.signal();
   }
+  /** A reference for `pid`'s end with its lifetime cell: a reservation bound at once. */
   retain(pid: number, mode: PipeMode, fdflags?: SharedArrayBuffer): PipeEndpoint {
+    this.checkProcess(pid);
+    // Allocate before acquiring a ring reference, so failed allocation owns no endpoint.
+    const flags = fdflags ?? this.allocateShared(4);
+    const lifetime = this.allocateShared(4);
+    return this.bind(this.reserve(pid, mode), lifetime, flags);
+  }
+  private checkProcess(pid: number): void {
     if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || this.closed)
       throw new Error("invalid pipe process");
     if (
@@ -479,22 +504,90 @@ class PipeState {
       ringSome(this.readers, (ring) => ring.owner === pid && ring.references < 0)
     )
       throw new Error("pipe process is revoked");
-    // Allocate before acquiring a ring reference, so failed allocation owns no endpoint.
-    const flags = fdflags ?? this.allocateShared(4);
-    const lifetime = this.allocateShared(4);
+  }
+  /**
+   * One more reference on `pid`'s ring for `mode`, with no lifetime cell yet. The token is
+   * consumed exactly once, by `bind` or by `release`.
+   */
+  reserve(pid: number, mode: PipeMode): PipeReservation {
+    this.checkProcess(pid);
     enterPipeReservation(this.bootstrap);
     try {
-      return this.retainSlot(pid, mode, lifetime, flags);
+      return this.reserveSlot(pid, mode);
     } finally {
       clearPipeReservation(this.bootstrap);
     }
   }
-  private retainSlot(
-    pid: number,
-    mode: PipeMode,
+  /** The endpoint that owns `reservation`'s reference; its close releases the reference. */
+  bind(
+    reservation: PipeReservation,
     lifetime: SharedArrayBuffer,
-    flags: SharedArrayBuffer,
+    fdflags: SharedArrayBuffer,
   ): PipeEndpoint {
+    const { pid, mode, slot, incarnation } = this.checkedReservation(reservation);
+    return new PipeEndpoint(this, pid, mode, slot, incarnation, lifetime, fdflags);
+  }
+  /** Drop an unbound reservation's reference. */
+  release(reservation: PipeReservation): void {
+    const { mode, slot, incarnation } = this.checkedReservation(reservation);
+    this.releaseSlot(mode, slot, incarnation);
+  }
+  /**
+   * Whether `pid` holds ring `slot` of `mode` at `incarnation`: a process-level hold of that
+   * end, not any one open description of it.
+   */
+  holds(pid: number, mode: PipeMode, slot: number, incarnation: number): boolean {
+    const ring = (mode === "write" ? this.writers : this.readers)[slot];
+    return (
+      ring !== undefined &&
+      !this.disposed &&
+      ring.owner === pid &&
+      ring.incarnation === incarnation &&
+      ring.references > 0 &&
+      !this.registry?.isRevoked(pid)
+    );
+  }
+  private checkedReservation(reservation: PipeReservation): PipeReservation {
+    const rings = reservation.mode === "write" ? this.writers : this.readers;
+    if (
+      reservation.pipeId !== this.id ||
+      (reservation.mode !== "read" && reservation.mode !== "write") ||
+      !Number.isInteger(reservation.slot) ||
+      reservation.slot < 0 ||
+      reservation.slot >= rings.length
+    )
+      throw new RangeError("invalid pipe reservation");
+    return reservation;
+  }
+  /** Release one reference on a ring, freezing the ring when it was the last. */
+  releaseSlot(mode: PipeMode, slot: number, incarnation: number): void {
+    const ring = (mode === "write" ? this.writers : this.readers)[slot]!;
+    if (ring.enter(incarnation)) {
+      try {
+        this.dropReference(ring, mode);
+      } finally {
+        ring.leave();
+      }
+    }
+    this.settle();
+    this.signal();
+  }
+  private dropReference(ring: Ring, mode: PipeMode): void {
+    for (;;) {
+      const refs = ring.references;
+      if (refs <= 0) return;
+      if (atomicsCompareExchange(ring.refs, 0, refs, refs - 1) !== refs) continue;
+      if (refs === 1) this.freezeRing(ring, mode);
+      return;
+    }
+  }
+  private freezeRing(ring: Ring, mode: PipeMode): void {
+    ring.freezeWriter();
+    if (mode !== "read") return;
+    ring.freezeReader();
+    if (!this.relay) ringForEach(this.writers, (source) => source.freezeReader());
+  }
+  private reserveSlot(pid: number, mode: PipeMode): PipeReservation {
     const rings = mode === "write" ? this.writers : this.readers;
     // Deterministic probing makes simultaneous reservation of the SAME pid contend on the
     // same slot. Negative owner is an unpublished reservation, never a live writer/reader.
@@ -530,7 +623,6 @@ class PipeState {
         PipeErrno.NFILE,
         `pipe ${mode} process limit reached: ${rings.length} slots are ${mode === "read" ? "live, unread, busy" : "live, busy"} or incarnation-exhausted`,
       );
-    const endpoint = new PipeEndpoint(this, pid, mode, selected, incarnation, lifetime, flags);
     try {
       // Both sides publish identity before checking the other side. Concurrent first reader
       // and writer reservations cannot both miss registering the direct consumer's lease.
@@ -541,9 +633,9 @@ class PipeState {
       }
       if (mode === "read") this.bindReader(pid);
       this.signal();
-      return endpoint;
+      return { pipeId: this.id, pid, mode, slot: selected, incarnation };
     } catch (error) {
-      endpoint.close();
+      this.releaseSlot(mode, selected, incarnation);
       throw error;
     }
   }
@@ -778,30 +870,7 @@ export class PipeEndpoint implements Stream {
   }
   close(): void {
     if (atomicsCompareExchange(this.lifetime, 0, 0, 1) !== 0) return;
-    if (this.ring.enter(this.incarnation)) {
-      try {
-        this.releaseReference();
-      } finally {
-        this.ring.leave();
-      }
-    }
-    this.state.settle();
-    this.state.signal();
-  }
-  private releaseReference(): void {
-    for (;;) {
-      const refs = this.ring.references;
-      if (refs <= 0) return;
-      if (atomicsCompareExchange(this.ring.refs, 0, refs, refs - 1) !== refs) continue;
-      if (refs === 1) this.freeze();
-      return;
-    }
-  }
-  private freeze(): void {
-    this.ring.freezeWriter();
-    if (this.mode !== "read") return;
-    this.ring.freezeReader();
-    if (!this.state.relay) ringForEach(this.state.writers, (source) => source.freezeReader());
+    this.state.releaseSlot(this.mode, this.slot, this.incarnation);
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
     if (this.mode !== "write" || !this.live) return -PipeErrno.BADF;
@@ -1265,6 +1334,55 @@ export class PipeController {
     this.state.signal();
     this.reportClosed();
   }
+}
+
+/**
+ * One pipe's shared state without an endpoint or a relay: what the process owner and the
+ * page's receipt use to reserve, verify, bind and release a child's ends. It never disposes.
+ */
+export class SharedPipe {
+  private readonly state: PipeState;
+  constructor(handle: PipeSharedHandle, options: Pick<PipeOptions, "allocateShared"> = {}) {
+    this.state = new PipeState(handle, options.allocateShared);
+  }
+  get id(): string {
+    return this.state.id;
+  }
+  get closed(): boolean {
+    return this.state.closed;
+  }
+  ringCount(mode: PipeMode): number {
+    return mode === "write" ? this.state.maxWriters : this.state.maxReaders;
+  }
+  reserve(pid: number, mode: PipeMode): PipeReservation {
+    return this.state.reserve(pid, mode);
+  }
+  bind(
+    reservation: PipeReservation,
+    lifetime: SharedArrayBuffer,
+    fdflags: SharedArrayBuffer,
+  ): PipeEndpoint {
+    return this.state.bind(reservation, lifetime, fdflags);
+  }
+  release(reservation: PipeReservation): void {
+    this.state.release(reservation);
+  }
+  holds(pid: number, mode: PipeMode, slot: number, incarnation: number): boolean {
+    return this.state.holds(pid, mode, slot, incarnation);
+  }
+}
+
+/** The shared part of an endpoint handle: no process, slot, lifetime or bootstrap claim. */
+export function pipeSharedHandle(handle: PipeEndpointHandle): PipeSharedHandle {
+  return {
+    id: handle.id,
+    buffer: handle.buffer,
+    capacity: handle.capacity,
+    maxWriters: handle.maxWriters,
+    maxReaders: handle.maxReaders,
+    wake: handle.wake,
+    ...(handle.registry ? { registry: handle.registry } : {}),
+  };
 }
 
 export function attachPipeEndpoint(

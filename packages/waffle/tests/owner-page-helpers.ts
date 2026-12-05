@@ -1,3 +1,10 @@
+import {
+  PipeEndpoint,
+  pipeSharedHandle,
+  SharedPipe,
+  type PipeEndpointHandle,
+  type PipeReservation,
+} from "../proc/pipes.js";
 import type { BrowserProcessBroker } from "../browser/process-broker.js";
 import { RollbackError } from "../browser/rollback-error.js";
 import type {
@@ -241,10 +248,21 @@ export class InProcessOwnerWorker {
     this.onerror?.({ message, preventDefault() {} } as ErrorEvent);
   }
 
+  /**
+   * The owner's channel is FIFO: an image's later disposition or settlement never overtakes
+   * a launch payload from that image still held in flight.
+   */
+  private ordersAfterHeld(message: OwnerPageMessage): boolean {
+    if (message.type !== "refused" && message.type !== "image-settled") return false;
+    return this.held!.some(
+      (held) => held.type === "launch" && held.payload.sourceImage === message.key,
+    );
+  }
+
   private toPage(message: OwnerPageMessage): void {
     if (message.type === "launch")
       this.payloads.set(message.payload.transport.pid, message.payload);
-    if (this.held && message.type === "launch") {
+    if (this.held && (message.type === "launch" || this.ordersAfterHeld(message))) {
       this.held.push(message);
       return;
     }
@@ -295,6 +313,7 @@ export function guestChannel(
 ): WorkerProcessOwner {
   const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
   const { port1, port2 } = new MessageChannel();
+  const attachments = new MessageChannel();
   owner.handle({
     type: "image",
     key: nextGuestImage++,
@@ -310,5 +329,22 @@ export function guestChannel(
     lane,
     port: port2,
   });
-  return { port: port1, lane, fault: owner.fault };
+  return { port: port1, lane, fault: owner.fault, attachments: attachments.port2 };
+}
+
+/**
+ * Whether the child's pipe end at `index` in an owner payload no longer holds its ring. The
+ * owner commits raw reservations; the page binds each to a fresh lifetime at receipt, so the
+ * ring hold, not a lifetime cell, is what survives from commit to the child's close.
+ */
+export function payloadPipeReleased(
+  payload: OwnerLaunchPayload,
+  pipe: PipeEndpoint | PipeEndpointHandle,
+  index = 0,
+): () => boolean {
+  const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation };
+  const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe;
+  const shared = new SharedPipe(pipeSharedHandle(handle));
+  return () =>
+    !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation);
 }

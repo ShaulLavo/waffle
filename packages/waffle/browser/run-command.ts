@@ -255,11 +255,11 @@ class Command {
 
   private async spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Promise<Leader> {
     let writer: PipeEndpoint | undefined;
-    // Only pipe notices travel as messages; the spawn itself is an owner request.
+    // The spawn itself is an owner request; the client's notices still travel as messages.
     const post = (message: WorkerProcessMessage) => {
       void owner.runtimeMessage(message, root.pid).catch((error) => this.failIO(error));
     };
-    const pipes = owner.commandPipeHost(root, post);
+    const pipes = owner.commandPipeHost(root);
     const stdin = this.options.stdin;
     let pid: number;
     try {

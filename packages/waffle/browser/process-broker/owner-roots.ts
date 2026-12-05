@@ -1,13 +1,20 @@
 import { bytes } from "../../memory/reservations.js";
-import type { OwnerSpawnRequest } from "../../proc/owner/spawn.js";
+import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { PipeEndpointHandle, PipeReservation } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import {
+  workerProcessState,
+  type OwnerSpawnPlan,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
+import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
+import type { SpawnAttachment } from "../../proc/owner/attachment.js";
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
@@ -16,7 +23,13 @@ export interface OwnerRootsHost {
   /** True once the page registered `pid`. */
   registered(pid: number): boolean;
   executableName(parentPid: number, executable: string): string;
-  discard(token: unknown): void;
+  /** The page's canonical pipe attach point, under the root `rootPid`. */
+  attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
+  /** The child's endpoint for an owner reservation; `release` drops an unbound one. */
+  bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
+  releasePipe(reservation: PipeReservation): void;
+  /** The image's `settlePorts` step, by owner image key. */
+  settlePorts(key: number): void;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -60,7 +73,9 @@ export class OwnerRoots {
       executableName: (parentPid, executable) => broker.executableName(parentPid, executable),
       remembers: (parentPid) => this.roots.has(parentPid),
       registered: (pid) => broker.registered(pid),
-      discard: (token) => broker.discard(token),
+      join: (payload) => this.join(payload),
+      bindPipe: (reservation, fdflags) => broker.bindPipe(reservation, fdflags),
+      releasePipe: (reservation) => broker.releasePipe(reservation),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -83,8 +98,42 @@ export class OwnerRoots {
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       launch: (payload) => this.receipts.receive(payload),
+      attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
+      rootLive: (rootPid) => this.roots.has(rootPid),
+      settlePorts: (key) => broker.settlePorts(key),
+      report: (error) => broker.report(error),
       fault: (error, fence) => this.enterFault(error, fence),
     });
+  }
+
+  /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
+  rootKey(rootPid: number): number | undefined {
+    return this.roots.get(rootPid)?.key;
+  }
+
+  private attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition {
+    return this.broker.attachPipe(handle as PipeEndpointHandle, rootPid).closed
+      ? "closed"
+      : "accepted";
+  }
+
+  /**
+   * A launch payload's attachment: from the image's join, or for a host spawn from the page
+   * itself. Rejects when the page refuses the payload as a start failure.
+   */
+  private join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
+    if (payload.id === undefined) {
+      const attachment = this.hostAttachment(payload);
+      if (payload.attachment && !attachment)
+        return Promise.reject(new ProcessError(ProcessErrno.INVAL, "host spawn has no attachment"));
+      return Promise.resolve(attachment);
+    }
+    return this.host.joins.payload(payload.sourceImage!, payload.id, payload.attachment);
+  }
+
+  private hostAttachment(payload: OwnerLaunchPayload): SpawnAttachment | undefined {
+    const id = payload.hostRequest;
+    return id === undefined ? undefined : this.host.takeHostAttachment(id);
   }
 
   dispose(teardown: () => Promise<void>): Promise<void> {
@@ -135,7 +184,7 @@ export class OwnerRoots {
     return image.channel;
   }
 
-  commandSpawn(pid: number, request: OwnerSpawnRequest): Promise<number> {
+  commandSpawn(pid: number, request: OwnerSpawnPlan): Promise<number> {
     const image = this.images.get(pid);
     if (!image)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));

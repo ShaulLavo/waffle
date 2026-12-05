@@ -1,15 +1,23 @@
 import type { CallerContext } from "../../vfs/types.js";
 import { wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
-import { attachPipePublicationRegistry, type PipePublicationRegistryHandle } from "../pipes.js";
-import { ProcessErrno } from "../types.js";
+import {
+  attachPipePublicationRegistry,
+  type PipePublicationRegistryHandle,
+  type PipeSharedHandle,
+} from "../pipes.js";
+import { spawnError } from "../start-failure.js";
+import { ProcessErrno, ProcessError } from "../types.js";
+import { requestNeedsAttachment } from "./attachment.js";
 import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
 import { OwnerLaneView } from "./lane.js";
-import { sharedSpawnBacking, type OwnerSpawnSource } from "./backing.js";
+import { OwnerPipeDirectory } from "./pipe-directory.js";
+import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
 import {
   serveSpawn,
   type OwnerImage,
   type OwnerLaunchPayload,
+  type OwnerRequestSource,
   type OwnerRoot,
   type OwnerSpawnStep,
 } from "./spawn.js";
@@ -29,6 +37,20 @@ export type OwnerControlMessage =
       readonly vfsAllocator: SharedArrayBuffer;
     }
   | { readonly type: "release-root"; readonly key: number }
+  /** The page's canonical attach point created a controller for this pipe under `root`. */
+  | { readonly type: "pipe-register"; readonly root: number; readonly pipe: PipeSharedHandle }
+  /** The page's canonical attach point retired this pipe. */
+  | { readonly type: "pipe-retire"; readonly root: number; readonly id: string }
+  /**
+   * The page dispatched the image's `seq`th pipe notice and gave it a terminal disposition.
+   * Any register or retire it caused precedes it on this channel.
+   */
+  | {
+      readonly type: "pipe-notice";
+      readonly image: number;
+      readonly seq: number;
+      readonly disposition: PipeNoticeDisposition;
+    }
   | {
       readonly type: "image";
       readonly key: number;
@@ -51,16 +73,22 @@ export type OwnerControlMessage =
       readonly id: number;
       readonly image: number;
       readonly request: unknown;
-      readonly backing?: readonly SharedArrayBuffer[];
     };
+
+/** accepted: registered, or already registered; closed: registered and retired at once. */
+export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
 
 /** Owner to page. */
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
-  | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
-  /** The owner dropped a retired image and finished every accepted turn using it. */
-  | { readonly type: "image-retired"; readonly key: number }
+  /** The image's request `id` was claimed and refused: it commits no launch payload. */
+  | { readonly type: "refused"; readonly key: number; readonly id: number }
+  /**
+   * The owner dropped a retired image and finished every accepted turn using it. Every
+   * disposition (launch payload or refusal) for that image precedes it.
+   */
+  | { readonly type: "image-settled"; readonly key: number }
   /**
    * The owner dropped a released root, and no work it accepted for any of that root's images
    * can still touch the root's buffers.
@@ -74,7 +102,6 @@ export type OwnerPageMessage =
 export interface OwnerImageMessage {
   readonly id: number;
   readonly request: unknown;
-  readonly backing?: readonly SharedArrayBuffer[];
 }
 
 export interface OwnerPage {
@@ -94,6 +121,9 @@ export class ProcessOwnerService {
   private readonly inflight = new Map<number, Set<Promise<unknown>>>();
   /** Released roots whose receipt waits until the final image finishes retirement. */
   private readonly releasedRoots = new Set<number>();
+  /** Pipe notices the page dispatched, per registered image; deleted with its retirement. */
+  private readonly received = new Map<number, number>();
+  private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false;
@@ -103,7 +133,14 @@ export class ProcessOwnerService {
     private readonly page: OwnerPage,
     private readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void,
     private readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void,
-  ) {}
+    fenceRecheckMs?: number,
+  ) {
+    this.fence = new NamedPipeFence({
+      received: (key) => this.received.get(key),
+      faulted: () => this.faulted,
+      ...(fenceRecheckMs === undefined ? {} : { recheckMs: fenceRecheckMs }),
+    });
+  }
 
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
@@ -124,6 +161,7 @@ export class ProcessOwnerService {
           identities: new ProcessIdentityAllocator(message.identity),
           pipes: attachPipePublicationRegistry(message.pipeRegistry),
           pipeRegistry: message.pipeRegistry,
+          pipeDirectory: new OwnerPipeDirectory(),
           vfsAllocator: message.vfsAllocator,
         });
         return;
@@ -136,9 +174,28 @@ export class ProcessOwnerService {
       case "retire-image":
         this.retire(message.key);
         return;
+      case "pipe-register":
+        this.roots.get(message.root)?.pipeDirectory.register(message.pipe);
+        this.fence.changed();
+        return;
+      case "pipe-retire":
+        this.roots.get(message.root)?.pipeDirectory.retire(message.id);
+        this.fence.changed();
+        return;
+      case "pipe-notice":
+        this.noticeReceived(message.image, message.seq);
+        return;
       case "spawn":
         void this.hostSpawn(message);
     }
+  }
+
+  /** Sequence state exists only while the image is registered; a late forward never recreates it. */
+  private noticeReceived(key: number, seq: number): void {
+    const received = this.received.get(key);
+    if (received === undefined || !(seq > received)) return;
+    this.received.set(key, seq);
+    this.fence.changed();
   }
 
   private register(message: Extract<OwnerControlMessage, { type: "image" }>): void {
@@ -161,6 +218,7 @@ export class ProcessOwnerService {
       retired: false,
     };
     this.images.set(message.key, image);
+    this.received.set(message.key, 0);
     if (message.port)
       message.port.onmessage = (event: MessageEvent) =>
         this.serve(image, event.data as OwnerImageMessage);
@@ -168,13 +226,7 @@ export class ProcessOwnerService {
 
   private serve(image: OwnerImage, message: OwnerImageMessage): void {
     if (image.retired) return;
-    const request = this.imageRequest(image, message);
-    this.track(image.key, request);
-    if (Array.isArray(message?.backing)) {
-      void request.then(() => {
-        this.page.postMessage({ type: "image-spawn-complete", key: image.key, id: message.id });
-      }, reportError);
-    }
+    this.track(image.key, this.imageRequest(image, message));
   }
 
   private track(key: number, request: Promise<unknown>): void {
@@ -190,6 +242,7 @@ export class ProcessOwnerService {
    * so nothing here still holds the root's buffers, and the work they accepted has finished.
    */
   private releaseRoot(key: number): void {
+    this.roots.get(key)?.pipeDirectory.clear();
     this.roots.delete(key);
     this.releasedRoots.add(key);
     this.rootUnreferenced(key);
@@ -215,11 +268,14 @@ export class ProcessOwnerService {
       image.retired = true;
       image.port?.close();
     }
+    // Ends the image's claimed fences: their sequence state goes with the image.
+    this.received.delete(key);
+    this.fence.changed();
     const requests = Array.from(this.inflight.get(key) ?? []);
     void Promise.allSettled(requests).then(() => {
       this.images.delete(key);
       this.inflight.delete(key);
-      if (!this.faulted) this.page.postMessage({ type: "image-retired", key });
+      if (!this.faulted) this.page.postMessage({ type: "image-settled", key });
       if (image) this.rootUnreferenced(image.root.key);
     });
   }
@@ -228,14 +284,37 @@ export class ProcessOwnerService {
     if (this.faulted || image.retired || !image.lane || !this.live(image.root)) return;
     // Bind the body to the exact pending request; a cancelled or stale id claims nothing.
     if (!message || typeof message !== "object" || !image.lane.claim(message.id)) return;
-    const result = await this.spawn(
-      image,
-      message.request,
-      { id: message.id, image: image.key },
-      message.backing,
-    );
-    image.lane.complete(message.id, result);
+    const id = message.id;
+    let result: number;
+    try {
+      result = await this.claimedSpawn(image, image.lane, id, message.request);
+    } catch (error) {
+      // A fault ends the turn with no disposition: the page drops the dead owner's messages.
+      if (error instanceof OwnerFaulted) return;
+      result = -spawnError(error).errno;
+    }
+    if (this.faulted) return;
+    // Every claimed request gets one disposition before DONE: a payload, or this refusal.
+    if (result < 0) this.page.postMessage({ type: "refused", key: image.key, id });
+    image.lane.complete(id, result);
     wakeDirectory(image.handle.directory);
+  }
+
+  /**
+   * Before turn P: a request whose launch attachment was not posted first is refused, then
+   * the fence waits for the registration of any pipe it names that the owner lacks.
+   */
+  private async claimedSpawn(
+    image: OwnerImage,
+    lane: OwnerLaneView,
+    id: number,
+    request: unknown,
+  ): Promise<number> {
+    if (needsAttachment(request) && lane.attached() !== id)
+      throw new ProcessError(ProcessErrno.INVAL, "spawn attachment was not posted");
+    const named = namedPipeIds(request);
+    if (named.length) await this.fence.wait(image, lane, named);
+    return this.spawn(image, request, { id });
   }
 
   private async hostSpawn(message: Extract<OwnerControlMessage, { type: "spawn" }>): Promise<void> {
@@ -244,31 +323,24 @@ export class ProcessOwnerService {
       this.page.postMessage({ type: "spawn-reply", id: message.id, result: -ProcessErrno.SRCH });
       return;
     }
-    const pending = this.spawn(image, message.request, { id: message.id }, message.backing);
+    const pending = this.spawn(image, message.request, { hostRequest: message.id });
     this.track(image.key, pending);
     const result = await pending;
     if (!this.faulted) this.page.postMessage({ type: "spawn-reply", id: message.id, result });
   }
 
-  private spawn(
-    image: OwnerImage,
-    request: unknown,
-    source: OwnerSpawnSource,
-    backing?: readonly SharedArrayBuffer[],
-  ): Promise<number> {
-    return serveSpawn(image, request, {
-      ...(this.kernel ? { kernel: this.kernel } : {}),
-      launch: (payload) => {
-        if (!Array.isArray(backing) || !backing.length) return this.launch(payload);
-        const forwarded = sharedSpawnBacking(payload);
-        const aliases = backing.flatMap((buffer, index) =>
-          forwarded.has(buffer) ? [{ index, buffer }] : [],
-        );
-        this.launch({ ...payload, forwardedBacking: { source, aliases } });
+  private spawn(image: OwnerImage, request: unknown, source: OwnerRequestSource): Promise<number> {
+    return serveSpawn(
+      image,
+      request,
+      {
+        ...(this.kernel ? { kernel: this.kernel } : {}),
+        launch: (payload) => this.launch(payload),
+        report: (error) => reportError(error),
+        ...(this.barrier ? { barrier: this.barrier } : {}),
       },
-      report: (error) => reportError(error),
-      ...(this.barrier ? { barrier: this.barrier } : {}),
-    });
+      source,
+    );
   }
 
   /** A failed post faults the owner and unwinds the turn: nothing after it may run. */
@@ -277,6 +349,7 @@ export class ProcessOwnerService {
       this.page.postMessage({ type: "launch", payload });
     } catch (error) {
       this.faulted = true;
+      this.fence.changed();
       this.reportFault(error);
       throw error;
     }
@@ -308,5 +381,15 @@ export class ProcessOwnerService {
 function reportError(error: unknown): void {
   queueMicrotask(() => {
     throw error;
+  });
+}
+
+/** Whether a request as sent needs an attachment. A malformed body is refused later, by P. */
+function needsAttachment(request: unknown): boolean {
+  const body = request as { resources?: unknown; launchData?: unknown } | null;
+  if (!body || typeof body !== "object" || !Array.isArray(body.resources)) return false;
+  return requestNeedsAttachment({
+    resources: body.resources,
+    launchData: body.launchData === true,
   });
 }

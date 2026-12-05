@@ -56,6 +56,7 @@ import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
+  type OwnerSpawnPlan,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
@@ -68,7 +69,6 @@ import type { OperationDiagnostics } from "./operations/types.js";
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots } from "./process-broker/owner-roots.js";
-import type { OwnerSpawnRequest } from "../proc/owner/spawn.js";
 
 export type {
   RootDescendantPreparation,
@@ -188,6 +188,16 @@ export class BrowserProcessBroker {
       // Shell pipelines relay one write per reader request; a clamped timer would pace
       // each of those writes at 4 ms.
       relayYield: yieldTask,
+      forward: {
+        register: (rootPid, pipe) =>
+          this.forwardPipe(rootPid, (root) => {
+            this.owners.host.pipeRegistered(root, pipe);
+          }),
+        retire: (rootPid, id) =>
+          this.forwardPipe(rootPid, (root) => {
+            this.owners.host.pipeRetired(root, id);
+          }),
+      },
     });
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
@@ -197,7 +207,10 @@ export class BrowserProcessBroker {
       suspended: () => this.suspended,
       registered: (pid) => this.transport.get(pid) !== undefined,
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
-      discard: (token) => this.descriptors.discard().discard(token),
+      attachPipe: (handle, rootPid) => this.pipes.attach(handle, rootPid),
+      bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
+      releasePipe: (reservation) => this.pipes.release(reservation),
+      settlePorts: (key) => this.images.settleOwnerPorts(key),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();
@@ -212,8 +225,6 @@ export class BrowserProcessBroker {
       onTransportChanged: (pid) => this.images.transportChanged(pid),
       codec: (transport) => this.descriptors.forProcess(transport),
       discard: (token) => this.descriptors.discard().discard(token),
-      onPipe: (handle) =>
-        this.pipes.attach(handle as import("../proc/pipes.js").PipeEndpointHandle),
       pumpPipes: () => this.pipes.pump(),
       onError: (error) => this.report(error),
       onAdmission: options.onProcessAdmission,
@@ -704,7 +715,7 @@ export class BrowserProcessBroker {
    * A command root's host spawn, served by the process owner. The caller keeps the source
    * descriptors alive until this settles.
    */
-  commandSpawn(root: WorkerProcessTransport, request: OwnerSpawnRequest): Promise<number> {
+  commandSpawn(root: WorkerProcessTransport, request: OwnerSpawnPlan): Promise<number> {
     if (!this.commands.rootFor(root.pid))
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
     return this.owners.commandSpawn(root.pid, request);
@@ -713,12 +724,23 @@ export class BrowserProcessBroker {
   admitted(pid: number): Promise<void> {
     return this.owners.receipts.admitted(pid);
   }
-  commandPipeHost(
-    transport: WorkerProcessTransport,
-    postMessage: (message: WorkerProcessMessage) => void,
-  ): WorkerPipeHost {
+  /**
+   * A command root's pipe host. A page-hosted root has no attachment port: its pipes reach
+   * the canonical attach point, and so the owner's directory, directly under its own root.
+   */
+  commandPipeHost(transport: WorkerProcessTransport): WorkerPipeHost {
     const registry = this.rootDirectories.registryFor(transport.pid);
-    return this.commands.pipeHost(transport, registry, postMessage, this.options);
+    return this.commands.pipeHost(
+      transport,
+      registry,
+      (handle) => void this.pipes.attach(handle, transport.pid),
+      this.options,
+    );
+  }
+  /** A canonical attach under a root the owner serves reaches its directory. */
+  private forwardPipe(rootPid: number, post: (root: number) => void): void {
+    const root = this.owners.rootKey(rootPid);
+    if (root !== undefined) post(root);
   }
   stopCommandRoot(root: WorkerProcessTransport): void {
     this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));
@@ -952,7 +974,7 @@ export class BrowserProcessBroker {
     }
     await this.transport.handle(message, senderPid);
     this.retireRoots();
-    if (message.operation !== "pipe") this.watch();
+    this.watch();
   }
   rejectRuntimeMessage(message: WorkerProcessMessage, senderPid?: number): void {
     this.admission.rejectRuntimeMessage(message, senderPid);

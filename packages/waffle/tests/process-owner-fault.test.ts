@@ -1,3 +1,4 @@
+import { OWNER_LANE_BYTES } from "../proc/owner/lane.js";
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
@@ -10,7 +11,7 @@ import { directoryAdmissionVersion, idleDirectoryAdmission } from "../proc/direc
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
-import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -19,6 +20,7 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
+  type OwnerSpawnPlan,
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import {
@@ -42,12 +44,14 @@ import {
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
 /** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */
-const vfsRequest = {
-  ...request,
-  bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
-  resources: [{ kind: "filesystem", resource: "file", kernelFd: 4 }],
-  cells: [],
-} as unknown as OwnerSpawnRequest;
+const vfsRequest = (plan: OwnerSpawnPlan): OwnerSpawnPlan => ({
+  request: {
+    ...plan.request,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "vfs", resource: "file", kernelFd: 4 }],
+  },
+  attachment: { entries: [{ kind: "vfs" }] },
+});
 
 /** Outcomes, not durations: the cap only turns a hang into a failure. */
 async function settles<T>(promise: Promise<T>, what: string): Promise<T> {
@@ -198,8 +202,8 @@ async function fixture(options: FixtureOptions = {}) {
     launched,
     exited,
     /** A host spawn from the command root, as `runCommand` sends it. */
-    spawn: async (input?: OwnerSpawnRequest) =>
-      broker.commandSpawn(root, input ?? host.ownerRequest(root.pid, request)),
+    spawn: async (shape: (plan: OwnerSpawnPlan) => OwnerSpawnPlan = (plan) => plan) =>
+      broker.commandSpawn(root, shape(host.ownerRequest(root.pid, request))),
     worker: () => owner.workers[0]!,
     async close() {
       descriptors.dispose();
@@ -857,7 +861,7 @@ for (const phase of ["direct", "startup"] as const) {
         ).toThrow();
         await collectGarbage();
         expect(reservations.snapshot().reservedBytes).toBe(
-          before + (delivery === "uncertain" ? 16 : 0),
+          before + (delivery === "uncertain" ? OWNER_LANE_BYTES : 0),
         );
         if (phase === "direct" && delivery === "rejected") {
           expect(host.failed).toBeUndefined();
