@@ -224,7 +224,7 @@ The steps, in order:
 | `start-posted`        | The start request and its ports were posted to the Worker.                                                  |
 | `worker-started`      | The page received the Worker's first message. Bootstrap posts one on entry.                                 |
 | `runtime-loaded`      | Bootstrap loaded the process client modules.                                                                |
-| `group-joined`        | Bootstrap attached the memory group member and took its exit lock, or had no group.                         |
+| `group-joined`        | Bootstrap attached the memory group member and took its lifetime locks, or had no group.                         |
 | `modules-loaded`      | Bootstrap loaded the process host modules.                                                                  |
 | `installing-bindings` | The worker is entering installation of inherited descriptors.                                               |
 | `bindings-installed`  | The worker finished installing inherited descriptors.                                                       |
