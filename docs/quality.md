@@ -109,7 +109,11 @@ matched (or at the top level), and each is placed by its declaration line:
 - Inside a changed hunk, it pairs only when it and its counterpart are the only
   function of that kind and name in that hunk on each side (`same-diff-hunk`), as
   when a signature is edited in place. A function removed in one hunk never pairs
-  with one added in another.
+  with one added in another. Methods, constructors, getters and setters never pair
+  this way, because cccc omits the class, object or impl that owns them.
+
+A pair nested inside a `same-diff-hunk` pair is marked "enclosing pair by hunk" in
+the matched table, since its parent's continuity rests on that weaker evidence.
 
 Anything else stays unmatched with a reason: `no-counterpart` (nothing of that kind
 and name in the same place on the other side), `ambiguous-name` or `anonymous`

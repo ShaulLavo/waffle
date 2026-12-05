@@ -29,9 +29,12 @@ export interface FunctionMatch {
   /**
    * `unchanged-declaration-line`: same kind and name under matched parents, declared on a line the
    * diff leaves unchanged. `same-diff-hunk`: both declarations sit in the same changed hunk under
-   * matched parents, and each is the only function of that kind and name there.
+   * matched parents, and each is the only function of that kind and name there. Members never pair
+   * by hunk because cccc omits the class or impl that owns them.
    */
   evidence: "unchanged-declaration-line" | "same-diff-hunk";
+  /** An enclosing pair matched by `same-diff-hunk`, so this pair inherits that weaker evidence. */
+  withinHunkMatch: boolean;
 }
 
 export type UnmatchedReason =
@@ -104,19 +107,57 @@ export function parseDiffHunks(text: string): DiffHunk[] {
   return hunks;
 }
 
-function unchangedLine(line: number, hunks: readonly DiffHunk[]): number | undefined {
-  let delta = 0;
-  for (const hunk of hunks) {
-    if (hunk.oldCount === 0) {
-      // An insertion follows oldStart; the line at that boundary has not moved.
-      if (line <= hunk.oldStart) return line + delta;
-    } else {
-      if (line < hunk.oldStart) return line + delta;
-      if (line < hunk.oldStart + hunk.oldCount) return undefined;
-    }
-    delta += hunk.newCount - hunk.oldCount;
+interface LineRange {
+  start: number;
+  count: number;
+}
+
+/** Index of the first range that does not end before the line; ranges are ordered and disjoint. */
+function firstUnpassed(line: number, ranges: readonly LineRange[]): number {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const { start, count } = ranges[middle]!;
+    // An empty range sits after line `start`; that boundary line has not moved.
+    const after = start + Math.max(count, 1);
+    if (after <= line) low = middle + 1;
+    else high = middle;
   }
-  return line + delta;
+  return low;
+}
+
+/** Locates declaration lines against one file's ordered hunks in logarithmic time. */
+class LineMap {
+  private readonly base: LineRange[];
+  private readonly current: LineRange[];
+  /** Line shift accumulated before each hunk, plus the total after the last. */
+  private readonly shifts: number[] = [0];
+
+  constructor(hunks: readonly DiffHunk[]) {
+    this.base = hunks.map((hunk) => ({ start: hunk.oldStart, count: hunk.oldCount }));
+    this.current = hunks.map((hunk) => ({ start: hunk.newStart, count: hunk.newCount }));
+    for (const hunk of hunks) {
+      this.shifts.push(this.shifts.at(-1)! + hunk.newCount - hunk.oldCount);
+    }
+  }
+
+  /** The current line of an unchanged base line, or undefined inside a changed hunk. */
+  unchanged(line: number): number | undefined {
+    if (LineMap.hunkIn(line, this.base) !== undefined) return undefined;
+    return line + this.shifts[firstUnpassed(line, this.base)]!;
+  }
+
+  hunk(line: number, side: "base" | "current"): number | undefined {
+    return LineMap.hunkIn(line, side === "base" ? this.base : this.current);
+  }
+
+  private static hunkIn(line: number, ranges: readonly LineRange[]): number | undefined {
+    const index = firstUnpassed(line, ranges);
+    const range = ranges[index];
+    if (range === undefined || range.count === 0 || line < range.start) return undefined;
+    return index;
+  }
 }
 
 type FunctionIndex = Map<string, FunctionEntry[]>;
@@ -141,16 +182,6 @@ function isAnonymous(name: string): boolean {
 
 function nameKey(entry: FunctionEntry): string {
   return JSON.stringify([entry.kind, entry.name]);
-}
-
-/** Index of the hunk whose old (base) or new (current) range holds the line. */
-function hunkAt(line: number, hunks: readonly DiffHunk[], side: "old" | "new"): number | undefined {
-  const index = hunks.findIndex((hunk) => {
-    const start = side === "old" ? hunk.oldStart : hunk.newStart;
-    const count = side === "old" ? hunk.oldCount : hunk.newCount;
-    return line >= start && line < start + count;
-  });
-  return index === -1 ? undefined : index;
 }
 
 type Children = Map<FunctionEntry | undefined, FunctionEntry[]>;
@@ -181,6 +212,9 @@ interface Place {
  * Where a declaration sits relative to the diff: on an unchanged line (keyed by its current line
  * number), or inside a changed hunk.
  */
+/** cccc reports these without their owning class, object or impl, so a hunk cannot vouch for them. */
+const unownedMembers = new Set(["method", "constructor", "getter", "setter"]);
+
 function place(line: number | undefined, hunk: number | undefined): Place {
   if (line !== undefined) return { key: `line:${line}`, evidence: "unchanged-declaration-line" };
   return { key: `hunk:${hunk}`, evidence: "same-diff-hunk" };
@@ -190,6 +224,16 @@ interface Bucket {
   base: FunctionEntry[];
   current: FunctionEntry[];
   evidence: FunctionMatch["evidence"];
+}
+
+/**
+ * An unchanged line holds the same text, so its functions pair in source order. A changed hunk
+ * pairs only a lone function on each side, and never an unowned member.
+ */
+function pairs({ base, current, evidence }: Bucket): boolean {
+  if (evidence === "unchanged-declaration-line") return base.length === current.length;
+  if (unownedMembers.has(base[0]?.kind ?? "")) return false;
+  return base.length === 1 && current.length === 1;
 }
 
 class FileMatcher {
@@ -202,14 +246,18 @@ class FileMatcher {
   constructor(
     before: readonly FunctionEntry[],
     after: readonly FunctionEntry[],
-    private readonly hunks: readonly DiffHunk[],
+    private readonly lines: LineMap,
   ) {
     this.base = childrenOf(before);
     this.current = childrenOf(after);
   }
 
   /** Match siblings under an already-matched pair of parents, then descend into each pair. */
-  matchChildren(baseParent?: FunctionEntry, currentParent?: FunctionEntry): void {
+  matchChildren(
+    baseParent?: FunctionEntry,
+    currentParent?: FunctionEntry,
+    withinHunk = false,
+  ): void {
     const buckets = new Map<string, Bucket>();
     const bucket = (entry: FunctionEntry, { key, evidence }: Place) => {
       const id = JSON.stringify([entry.kind, entry.name, key]);
@@ -218,25 +266,21 @@ class FileMatcher {
       return found;
     };
     for (const entry of this.base.get(baseParent) ?? []) {
-      const line = unchangedLine(entry.line, this.hunks);
-      bucket(entry, place(line, hunkAt(entry.line, this.hunks, "old"))).base.push(entry);
+      const line = this.lines.unchanged(entry.line);
+      bucket(entry, place(line, this.lines.hunk(entry.line, "base"))).base.push(entry);
     }
     for (const entry of this.current.get(currentParent) ?? []) {
-      const hunk = hunkAt(entry.line, this.hunks, "new");
+      const hunk = this.lines.hunk(entry.line, "current");
       bucket(entry, place(hunk === undefined ? entry.line : undefined, hunk)).current.push(entry);
     }
-    for (const found of buckets.values()) this.settle(found);
+    for (const found of buckets.values()) this.settle(found, withinHunk);
   }
 
-  private settle({ base, current, evidence }: Bucket): void {
-    // An unchanged line holds the same text, so its functions pair in source order. A changed
-    // hunk pairs only a lone function on each side.
-    const pairs =
-      evidence === "unchanged-declaration-line"
-        ? base.length === current.length
-        : base.length === 1 && current.length === 1;
-    if (pairs) {
-      base.forEach((before, index) => this.pair(before, current[index]!, evidence));
+  private settle({ base, current, evidence }: Bucket, withinHunk: boolean): void {
+    if (pairs({ base, current, evidence })) {
+      base.forEach((before, index) =>
+        this.pair({ before, after: current[index]!, evidence, withinHunkMatch: withinHunk }),
+      );
       return;
     }
     const reason = (entry: FunctionEntry, others: readonly FunctionEntry[]): UnmatchedReason => {
@@ -247,9 +291,10 @@ class FileMatcher {
     for (const entry of current) this.unmatchedCurrent(entry, reason(entry, base));
   }
 
-  private pair(before: FunctionEntry, after: FunctionEntry, evidence: Bucket["evidence"]): void {
-    this.matched.push({ before, after, evidence });
-    this.matchChildren(before, after);
+  private pair(match: FunctionMatch): void {
+    this.matched.push(match);
+    const withinHunk = match.withinHunkMatch || match.evidence === "same-diff-hunk";
+    this.matchChildren(match.before, match.after, withinHunk);
   }
 
   private unmatchedBase(entry: FunctionEntry, reason: UnmatchedReason): void {
@@ -302,7 +347,7 @@ function compareModifiedFile(
     reportWithoutLineMap(before, after, summary);
     return;
   }
-  const matcher = new FileMatcher(before, after, hunks);
+  const matcher = new FileMatcher(before, after, new LineMap(hunks));
   matcher.matchChildren();
   summary.matched.push(...inSourceOrder(before, matcher.matched, (match) => match.before));
   summary.baseOnly.push(...inSourceOrder(before, matcher.baseOnly, (item) => item.entry));

@@ -455,7 +455,34 @@ test("CLI keeps real additions and removals apart when Git preserves only a decl
         "}",
       ),
     );
+    // Git puts the removed and the added constructor in one hunk; cccc omits both classes.
+    writeFileSync(
+      join(root, "adjacent.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = "";',
+        "  constructor(path: string) {",
+        "    if (path) this.path = path;",
+        "  } }",
+        "export class SocketWriter {",
+        "  port = 0;",
+        "}",
+      ),
+    );
     const base = commitFixture(root);
+    writeFileSync(
+      join(root, "adjacent.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = ""; }',
+        "export class SocketWriter extends EventTarget {",
+        "  constructor(port: number) {",
+        "    super();",
+        "  }",
+        "  port = 0;",
+        "}",
+      ),
+    );
     writeFileSync(
       join(root, "classes.ts"),
       lines(
@@ -505,10 +532,12 @@ test("CLI keeps real additions and removals apart when Git preserves only a decl
       ["scopes.ts", "parent", 1, 1],
     ]);
     expect(rows(changes.baseOnly)).toEqual([
+      ["adjacent.ts", "constructor", 3, "ambiguous-name"],
       ["classes.ts", "constructor", 2, "no-counterpart"],
       ["scopes.ts", "evaluate", 2, "no-counterpart"],
     ]);
     expect(rows(changes.currentOnly)).toEqual([
+      ["adjacent.ts", "constructor", 4, "ambiguous-name"],
       ["classes.ts", "constructor", 8, "no-counterpart"],
       ["scopes.ts", "sibling", 2, "no-counterpart"],
       ["scopes.ts", "evaluate", 3, "unmatched-parent"],

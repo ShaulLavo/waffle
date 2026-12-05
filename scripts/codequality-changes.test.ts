@@ -266,19 +266,31 @@ test("several same-named declarations in one changed hunk stay ambiguous instead
   const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@\n@@ -10 +10 @@"));
   expect(
     summary.matched.map(({ before, evidence }) => [before.name, before.line, evidence]),
-  ).toEqual([
-    ["over", 1, "unchanged-declaration-line"],
-    ["run", 10, "same-diff-hunk"],
-  ]);
+  ).toEqual([["over", 1, "unchanged-declaration-line"]]);
+  // cccc omits the owning class, so even a lone method in a changed hunk is not paired.
   expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
     ["over", 2, "ambiguous-name"],
     ["over", 3, "ambiguous-name"],
+    ["run", 10, "ambiguous-name"],
     ["run", 20, "no-counterpart"],
   ]);
   expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
     ["over", 2, "ambiguous-name"],
     ["over", 3, "ambiguous-name"],
+    ["run", 10, "ambiguous-name"],
   ]);
+});
+
+test("members never pair by hunk because their owning class is unknown", () => {
+  for (const kind of ["method", "constructor", "getter", "setter"]) {
+    const member = (line: number, cognitive: number) => fn(kind, line, cognitive, { kind });
+    const base = report(file("src/main.ts", [member(2, 1), fn("helper", 3, 1)]));
+    const current = report(file("src/main.ts", [member(3, 0), fn("helper", 2, 4)]));
+    const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@"));
+    expect(summary.matched.map(({ before }) => before.name)).toEqual(["helper"]);
+    expect(summary.baseOnly.map(({ reason }) => reason)).toEqual(["ambiguous-name"]);
+    expect(summary.currentOnly.map(({ reason }) => reason)).toEqual(["ambiguous-name"]);
+  }
 });
 
 test("same-named object-literal members under one parent pair by declaration line", () => {
@@ -379,7 +391,50 @@ test("a changed declaration still anchors its children, including an anonymous w
     ["<anonymous>", 9, "unchanged-declaration-line"],
     ["fallback", 10, "unchanged-declaration-line"],
   ]);
+  // Descendants keep their own evidence but carry the weaker evidence of the enclosing pair.
+  expect(summary.matched.map(({ withinHunkMatch }) => withinHunkMatch)).toEqual([
+    false,
+    true,
+    true,
+  ]);
   expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("line mapping agrees with a direct walk of the hunks at every boundary", () => {
+  const hunks =
+    "@@ -0,0 +1,2 @@\n@@ -3,2 +5 @@\n@@ -7,0 +9,3 @@\n@@ -9 +12,0 @@\n@@ -12,2 +15,2 @@";
+  const parsed = parseDiffHunks(hunks);
+  const expected = (line: number): number | undefined => {
+    let delta = 0;
+    for (const hunk of parsed) {
+      const end = hunk.oldStart + hunk.oldCount;
+      if (hunk.oldCount === 0 ? line <= hunk.oldStart : line < hunk.oldStart) return line + delta;
+      if (line < end) return undefined;
+      delta += hunk.newCount - hunk.oldCount;
+    }
+    return line + delta;
+  };
+  const lines = Array.from({ length: 16 }, (_, index) => index + 1);
+  const base = report(
+    file(
+      "src/main.ts",
+      lines.map((line) => fn(`f${line}`, line)),
+    ),
+  );
+  const mapped = lines.flatMap((line) => {
+    const target = expected(line);
+    return target === undefined ? [] : [fn(`f${line}`, target)];
+  });
+  const summary = summarizeChanges(base, report(file("src/main.ts", mapped)), changed(hunks));
+  expect(summary.matched.map(({ before, after }) => [before.line, after.line])).toEqual(
+    lines.flatMap((line) => {
+      const target = expected(line);
+      return target === undefined ? [] : [[line, target]];
+    }),
+  );
+  expect(summary.baseOnly.map(({ entry }) => entry.line)).toEqual(
+    lines.filter((line) => expected(line) === undefined),
+  );
 });
 
 test("anonymous callbacks in a changed hunk pair only when each side has one", () => {
