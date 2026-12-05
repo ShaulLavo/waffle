@@ -5,7 +5,12 @@ import type { ProcessImages } from "../browser/process-broker/process-images.js"
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
+import {
+  bytes,
+  declareSharedMemoryPlatform,
+  SharedMemoryLedger,
+  type SharedMemoryPlatform,
+} from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
@@ -69,6 +74,23 @@ function observeExitHint(prefix: string) {
       locks.request = request;
     },
   };
+}
+
+/**
+ * A runtime whose `workers.fs` fixture stands in for the kernel Worker the runtime starts by
+ * itself: the fixture runs the real kernel, so its lanes went only to the runtime's own Worker.
+ * An embedder's `workers.fs` hands every lane out (#982); `embedder` keeps that rule.
+ */
+function runtimeWithKernel(worker: Worker, platform: SharedMemoryPlatform, embedder = false) {
+  const options = { sharedMemory: platform, workers: { fs: () => worker } };
+  if (embedder) return createRuntime(options);
+  const handOut = SharedFilesystem.prototype.handOutLanes;
+  SharedFilesystem.prototype.handOutLanes = () => {};
+  try {
+    return createRuntime(options);
+  } finally {
+    SharedFilesystem.prototype.handOutLanes = handOut;
+  }
 }
 
 /** @browserEntry Observe command-root charges and image holds during the owner's stop. */
@@ -186,12 +208,15 @@ export async function ownerExit({
   }
 }
 
-/** @browserEntry Observe a lane charge and page guard during the kernel's stop. */
-export async function kernelExit(forgedHint = false) {
+/**
+ * @browserEntry Observe a lane charge and page guard during the kernel's stop. With `embedder`,
+ * the proven exit finishes disposal but returns no lane the embedder's Worker received.
+ */
+export async function kernelExit({ forgedHint = false, embedder = false } = {}) {
   const { platform, charged } = boundedLedger();
   const hint = forgedHint ? observeExitHint("waffle-vfs-kernel-exit-") : undefined;
   const worker = new Worker("/busy-exit-fs-worker.js", { type: "module" });
-  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
+  const runtime = runtimeWithKernel(worker, platform, embedder);
   await runtime.filesystem.ready();
   const command = await commandOwners.get(runtime)!();
   const create = SharedFilesystem.prototype.createPrivateIdentity;
@@ -241,8 +266,14 @@ export async function kernelExit(forgedHint = false) {
     if (hint) stop();
     Atomics.store(words, 1, 1);
     await disposed;
-    if (!fs.stopped || charged(lane.sab) || Reflect.get(globalThis, guard) === owner)
-      throw new Error("Proven kernel exit did not finish disposal and return the lane");
+    if (!fs.stopped || Reflect.get(globalThis, guard) === owner)
+      throw new Error("Proven kernel exit did not finish disposal");
+    if (charged(lane.sab) !== embedder)
+      throw new Error(
+        embedder
+          ? "Proven kernel exit returned a lane the embedder's Worker received"
+          : "Proven kernel exit did not return the lane",
+      );
     return observed;
   } finally {
     hint?.restore();
@@ -303,7 +334,7 @@ export async function kernelStartupWithoutHandshake() {
 export async function kernelExitWithoutProof() {
   const { platform, ledger } = boundedLedger();
   const worker = new Worker("/fs-worker.js", { type: "module" });
-  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
+  const runtime = runtimeWithKernel(worker, platform);
   await runtime.filesystem.ready();
   const locks = navigator.locks;
   const query = locks.query;

@@ -78,7 +78,8 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
       await fixture.ownerStartupWithQueuedBacking(),
       await fixture.ownerExit({ lateRefund: true }),
       await fixture.ownerExit({ forgedHint: true }),
-      await fixture.kernelExit(true),
+      await fixture.kernelExit({ forgedHint: true }),
+      await fixture.kernelExit({ embedder: true }),
       await fixture.kernelStartupWithoutHandshake(),
       fixture.kernelStartupWithoutExitProof(),
     ];
@@ -92,6 +93,7 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "owner refunds after runtime disposal",
     "forged owner exit hint",
     "forged kernel exit hint",
+    "embedder kernel keeps its lanes",
     "cancel kernel admission",
     "kernel startup without exit proof",
     "kernel exit proof deadline",
