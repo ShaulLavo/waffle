@@ -16,12 +16,7 @@ import {
   objectKeys,
   wasmModuleImports,
 } from "../proc/intrinsics.ts";
-import {
-  encodeFilestat,
-  encodeFilestatExt,
-  FILESTAT_BYTES,
-  FILESTAT_EXT_BYTES,
-} from "../core/wasi/filestat.ts";
+import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
 import type { GuestSpan, ThreadOperation } from "./protocol.ts";
@@ -38,7 +33,6 @@ const bigint = BigInt;
 const EFAULT = 21;
 const EINVAL = 28;
 const EIO = 29;
-const ENOTSUP = 58;
 type GuestFunction = (...args: never[]) => number | void;
 export interface GuestImportOptions {
   readonly memory: WebAssembly.Memory;
@@ -208,33 +202,16 @@ function seek(
     8,
   );
 }
-function stat(
-  options: GuestImportOptions,
-  memory: GuestMemory,
-  fd: number,
-  out: number,
-  ext: boolean,
-): number {
-  const size = ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES;
-  memory.span(out, size);
+function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
+  memory.span(out, FILESTAT_BYTES);
   const result = options.lane.call({ kind: "stat", fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
   const value = result.value;
   if (typeof value === "number" || "filetype" in value) return EIO;
-  memory.span(out, size);
-  const encode = ext ? encodeFilestatExt : encodeFilestat;
-  if ("stream" in value) encode(memory, out >>> 0, null, value.stream);
-  else encode(memory, out >>> 0, value, 0);
-  return 0;
-}
-function umask(options: GuestImportOptions, memory: GuestMemory, mask: number, out: number) {
-  memory.span(out, 4);
-  const result = options.lane.call({ kind: "umask", mask: (mask >>> 0) & 0o777 });
-  options.lane.check();
-  if (result.kind === "error") return result.errno;
-  if (typeof result.value !== "number") return EIO;
-  memory.u32(out, result.value);
+  memory.span(out, FILESTAT_BYTES);
+  if ("stream" in value) encodeFilestat(memory, out >>> 0, null, value.stream);
+  else encodeFilestat(memory, out >>> 0, value, 0);
   return 0;
 }
 function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
@@ -268,25 +245,6 @@ function random(memory: GuestMemory, pointer: number, length: number): number {
   }
   return 0;
 }
-/**
- * The `runtime_fs` imports of Waffle's libc profile. A thread has descriptors but no path
- * operations, so the path calls and mode changes report ENOTSUP.
- */
-function filesystemImports(options: GuestImportOptions): Record<string, GuestFunction> {
-  const memory = new GuestMemory(options.memory);
-  const run = (action: () => number) => guarded(options.lane, action);
-  const unsupported = () => ENOTSUP;
-  return {
-    fd_filestat_get_ext: (fd: number, out: number) =>
-      run(() => stat(options, memory, fd, out, true)),
-    umask: (mask: number, out: number) => run(() => umask(options, memory, mask, out)),
-    path_filestat_get_ext: unsupported,
-    path_open_mode: unsupported,
-    path_create_directory_mode: unsupported,
-    fd_filestat_set_mode: unsupported,
-    path_filestat_set_mode: unsupported,
-  };
-}
 function wasiImports(options: GuestImportOptions): Record<string, GuestFunction> {
   const memory = new GuestMemory(options.memory);
   const args = strings(options.args);
@@ -318,7 +276,7 @@ function wasiImports(options: GuestImportOptions): Record<string, GuestFunction>
     fd_tell: (fd: number, out: number) =>
       run(() => numeric(options, memory, { kind: "tell", fd: fd >>> 0 }, out, 8)),
     fd_fdstat_get: (fd: number, out: number) => run(() => fdstat(options, memory, fd, out)),
-    fd_filestat_get: (fd: number, out: number) => run(() => stat(options, memory, fd, out, false)),
+    fd_filestat_get: (fd: number, out: number) => run(() => stat(options, memory, fd, out)),
     fd_close: (fd: number) =>
       run(() => {
         const result = options.lane.call({ kind: "close", fd: fd >>> 0 });
@@ -332,7 +290,6 @@ export function guestImports(
   options: GuestImportOptions,
 ): WebAssembly.Imports {
   const wasi = wasiImports(options);
-  const filesystem = filesystemImports(options);
   const spawn = (startArg: number): number => {
     const result = options.lane.call({ kind: "spawn", startArg: startArg >>> 0 });
     if (result.kind === "error") return -result.errno;
@@ -345,7 +302,7 @@ export function guestImports(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const namespace = (imports[entry.module] ??= objectCreate(null));
-    namespace[entry.name] = importValue(entry, options, wasi, filesystem, spawn);
+    namespace[entry.name] = importValue(entry, options, wasi, spawn);
   }
   return imports;
 }
@@ -353,7 +310,6 @@ function importValue(
   entry: WebAssembly.ModuleImportDescriptor,
   options: GuestImportOptions,
   wasi: Record<string, GuestFunction>,
-  filesystem: Record<string, GuestFunction>,
   spawn: (startArg: number) => number,
 ): WebAssembly.ImportValue {
   if (entry.kind === "memory" && entry.module === "env" && entry.name === "memory")
@@ -362,8 +318,6 @@ function importValue(
     throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);
   if (entry.module === "wasi_snapshot_preview1" && objectHasOwn(wasi, entry.name))
     return wasi[entry.name]!;
-  if (entry.module === "runtime_fs" && objectHasOwn(filesystem, entry.name))
-    return filesystem[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
   if (entry.module === "runtime_proc" && entry.name === "exec") return () => -58;
   if (entry.module === "runtime_proc" && objectHasOwn(options.interrupt, entry.name))

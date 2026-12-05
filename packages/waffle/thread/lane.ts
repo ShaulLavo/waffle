@@ -39,10 +39,8 @@ const safeInteger = Number.isSafeInteger;
 const number = Number;
 const bigint = BigInt;
 const MAX_SEQUENCE = 0x7fffffff;
-// A stat reply has three 64-bit times at bytes 48, 56 and 64, then the owner uid and gid.
-export const THREAD_LANE_BYTES = 80;
-const STAT_UID_WORD = 18;
-const STAT_GID_WORD = 19;
+// A stat reply ends with three 64-bit times at bytes 48, 56 and 64.
+export const THREAD_LANE_BYTES = 72;
 export const THREAD_GUEST_CONTROL_LAYOUT = {
   waits: WAIT_REGISTRATION_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT,
   signal: THREAD_TERMINAL_SIGNAL_BYTES,
@@ -161,18 +159,8 @@ function parseRequest(value: unknown): ThreadRequest | undefined {
       return { kind: "spawn", startArg: value.startArg };
     return;
   }
-  if (value.kind === "umask") {
-    if ("mask" in value && unsigned(value.mask) && value.mask <= 0o777)
-      return { kind: "umask", mask: value.mask };
-    return;
-  }
   if (!("fd" in value) || !unsigned(value.fd)) return;
-  return parseDescriptorOperation(value, value.fd);
-}
-function parseDescriptorOperation(
-  value: object & { kind: unknown },
-  fd: number,
-): ThreadOperation | undefined {
+  const fd = value.fd;
   if (
     value.kind === "tell" ||
     value.kind === "stat" ||
@@ -239,9 +227,6 @@ function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): 
   dataViewSetBigUint64(view, 48, stat.atime, true);
   dataViewSetBigUint64(view, 56, stat.mtime, true);
   dataViewSetBigUint64(view, 64, stat.ctime, true);
-  const owned = stat.uid !== undefined && stat.gid !== undefined;
-  atomicsStore(words, STAT_UID_WORD, owned ? stat.uid! : -1);
-  atomicsStore(words, STAT_GID_WORD, owned ? stat.gid! : -1);
 }
 function storeNumber(view: DataView, offset: number, value: number): void {
   if (!safeInteger(value) || value < 0) throw new RangeError("invalid thread service result");
@@ -270,8 +255,6 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
   const kind = kinds[atomicsLoad(words, 4)];
   if (!kind) throw new Error("invalid thread stat reply");
   const mode = atomicsLoad(words, 5);
-  const uid = atomicsLoad(words, STAT_UID_WORD);
-  const gid = atomicsLoad(words, STAT_GID_WORD);
   return {
     kind: "ok",
     value: {
@@ -283,7 +266,6 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
       mtime: dataViewGetBigUint64(view, 56, true),
       ctime: dataViewGetBigUint64(view, 64, true),
       ...(mode === -1 ? {} : { mode }),
-      ...(uid === -1 ? {} : { uid: uid >>> 0, gid: gid >>> 0 }),
     },
   };
 }

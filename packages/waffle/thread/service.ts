@@ -114,7 +114,6 @@ export class ThreadService {
     if (this.phase !== "open") return Promise.resolve({ kind: "error", errno: 11 });
     this.admit(call);
     const tid = call.thread.tid;
-    if (request.kind === "umask") return this.umask(tid, request.mask);
     const pin = this.options.descriptors.get(request.fd);
     if (!pin) return Promise.resolve({ kind: "error", errno: 8 });
     if (request.kind === "fdstat")
@@ -463,16 +462,6 @@ export class ThreadService {
     const value = await this.request(operation, "stat", [resource.handle]);
     this.live();
     return { kind: "ok", value };
-  }
-
-  /** POSIX `umask` on the process's one live mask, which this thread shares with its siblings. */
-  private async umask(tid: number, mask: number): Promise<ThreadResult> {
-    const client = this.threadClients.get(tid)?.client ?? this.options.filesystem.client;
-    try {
-      return { kind: "ok", value: await client.umask(mask) };
-    } catch (error) {
-      return this.ioError(error);
-    }
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {

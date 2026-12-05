@@ -8,8 +8,7 @@ export type GuestSpan = Readonly<{ address: number; length: number }>;
 export type ThreadOperation =
   | { kind: "read" | "write"; fd: number; spans: readonly GuestSpan[]; position?: number }
   | { kind: "seek"; fd: number; offset: number; whence: "set" | "current" | "end" }
-  | { kind: "tell" | "stat" | "fdstat" | "close"; fd: number }
-  | { kind: "umask"; mask: number };
+  | { kind: "tell" | "stat" | "fdstat" | "close"; fd: number };
 export interface ThreadDescriptorStat {
   readonly filetype: number;
   readonly flags: number;
