@@ -180,8 +180,13 @@ export async function stagePaths(
     async (index) => {
       const stored = await storeBlobs(context, files, tracked, autocrlf);
       await beforeCreated();
-      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
-        index.insert(blob);
+      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf))) {
+        // Native `add_to_index` passes `ADD_CACHE_OK_TO_REPLACE`: the entry replaces the
+        // same-stage entries it conflicts with as a file or a directory. Upstream's declared
+        // `insert` type predates the patched `replace` option.
+        const entry = { ...blob, replace: true };
+        index.insert(entry);
+      }
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
     },
   );

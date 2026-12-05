@@ -1365,7 +1365,7 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    if (this.suspended) return;
+    if (this.suspended) return this.owners.host.retryStop();
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
@@ -1475,89 +1475,81 @@ export class BrowserProcessBroker {
       }
     }
   }
+  get ownerStopFailure() {
+    return this.owners.host.stopFailure;
+  }
   dispose(): Promise<void> {
-    if (this.disposing) return this.disposing;
-    let resolve!: () => void, reject!: (error: unknown) => void;
-    const disposal = (this.disposing = new Promise<void>((accept, fail) => {
-      resolve = accept;
-      reject = fail;
-    }));
-    // Revocation callbacks may synchronously dispose their owner again.
-    try {
-      this.suspend();
-    } catch (error) {
-      reject(error);
-      return disposal;
-    }
-    void (async () => {
-      if (this.activation) {
-        try {
-          await this.activation;
-        } catch (error) {
-          this.report(error);
-        }
-        this.supervisor?.dispose();
-      }
-      await Promise.allSettled(this.diagnostics.drains());
-      await Promise.all(this.preparations.settlements());
-      await this.owners.receipts.fence();
-      await this.quiesce();
-      // A controller stop may release a physical handle, but cannot consume authority
-      // before a pending launcher acquires it. Then settle both stops before retirement.
-      await Promise.all(
-        Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
-          this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
-        ),
-      );
-      const physicalHandles = this.supervisor?.retireFencedProcesses();
-      // Suspension freezes every owned pipe cursor; the filesystem fence above is still
-      // mandatory. Attempt and settle every physical stop even if another consumer fails.
-      const failedControllers = new Set<ProcessController>();
-      const stops = this.images.stopAll().concat(
-        Array.from(this.controllers, ([pid, controller]) =>
-          this.stopDisposalController(pid, controller, failedControllers),
-        ),
-        Array.from(this.retainedRootStops, ([pid, controller]) =>
-          this.stopDisposalController(pid, controller, failedControllers),
-        ),
-        Array.from(this.controllerStops?.values() ?? [], (stopping) => stopping.pending),
-        Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
-          this.images.launches().map((launch) => launch.pending?.settled ?? Promise.resolve()),
-        ),
-      );
-      if (physicalHandles) stops.push(physicalHandles);
-      const errors: unknown[] = [];
-      for (const result of await Promise.allSettled(stops))
-        if (result.status === "rejected") errors.push(result.reason);
+    // OwnerRoots publishes the shared disposal promise before running synchronous revocations.
+    return this.owners.dispose(() => (this.disposing ??= this.disposeProcesses()));
+  }
+  private async disposeProcesses(): Promise<void> {
+    if (!this.suspended) this.suspend();
+    if (this.activation) {
       try {
-        this.pipes.dispose();
+        await this.activation;
       } catch (error) {
-        errors.push(error);
+        this.report(error);
       }
-      for (const pid of Array.from(this.images.stops())) {
-        try {
-          await this.finalizeProcess(pid);
-        } catch (error) {
-          if (!errors.includes(error)) errors.push(error);
-        }
+      this.supervisor?.dispose();
+    }
+    await Promise.allSettled(this.diagnostics.drains());
+    await Promise.all(this.preparations.settlements());
+    await this.owners.receipts.fence();
+    await this.quiesce();
+    // A controller stop may release a physical handle, but cannot consume authority
+    // before a pending launcher acquires it. Then settle both stops before retirement.
+    await Promise.all(
+      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
+        this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
+      ),
+    );
+    const physicalHandles = this.supervisor?.retireFencedProcesses();
+    // Suspension freezes every owned pipe cursor; the filesystem fence above is still
+    // mandatory. Attempt and settle every physical stop even if another consumer fails.
+    const failedControllers = new Set<ProcessController>();
+    const stops = this.images.stopAll().concat(
+      Array.from(this.controllers, ([pid, controller]) =>
+        this.stopDisposalController(pid, controller, failedControllers),
+      ),
+      Array.from(this.retainedRootStops, ([pid, controller]) =>
+        this.stopDisposalController(pid, controller, failedControllers),
+      ),
+      Array.from(this.controllerStops?.values() ?? [], (stopping) => stopping.pending),
+      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
+        this.images.launches().map((launch) => launch.pending?.settled ?? Promise.resolve()),
+      ),
+    );
+    if (physicalHandles) stops.push(physicalHandles);
+    const errors: unknown[] = [];
+    for (const result of await Promise.allSettled(stops))
+      if (result.status === "rejected") errors.push(result.reason);
+    try {
+      this.pipes.dispose();
+    } catch (error) {
+      errors.push(error);
+    }
+    for (const pid of Array.from(this.images.stops())) {
+      try {
+        await this.finalizeProcess(pid);
+      } catch (error) {
+        if (!errors.includes(error)) errors.push(error);
       }
-      for (const owner of Array.from(this.observationOwners.values())) {
-        const failures = await owner.stopAll();
-        for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
-      }
-      this.retireDisposedControllers(failedControllers, errors);
-      const unsettled = this.membership.unsettled();
-      if (unsettled)
-        errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
-      if (errors.length) {
-        const failure = new AggregateError(errors, "Process broker cleanup failed");
-        this.retirementGate.reject(failure);
-        throw failure;
-      }
-      this.retirementGate.resolve();
-      this.clearDisposedState();
-    })().then(resolve, reject);
-    return disposal;
+    }
+    for (const owner of Array.from(this.observationOwners.values())) {
+      const failures = await owner.stopAll();
+      for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
+    }
+    this.retireDisposedControllers(failedControllers, errors);
+    const unsettled = this.membership.unsettled();
+    if (unsettled)
+      errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
+    if (errors.length) {
+      const failure = new AggregateError(errors, "Process broker cleanup failed");
+      this.retirementGate.reject(failure);
+      throw failure;
+    }
+    this.retirementGate.resolve();
+    this.clearDisposedState();
   }
   private clearDisposedState(): void {
     this.rootDirectories.clear();

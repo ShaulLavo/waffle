@@ -1077,7 +1077,9 @@ test("untracked-only stash preserves nested bytes, entries and colliding caller 
   await assert.rejects(fs.stat(`${root}/nested`), { code: "ENOENT" });
   await fs.mkdir(`${root}/nested`);
   await fs.writeFile(`${root}/nested/loose`, "caller owns this");
-  assert.equal((await command(["stash", "pop", "--index"])).status, 1);
+  // As native's restore does, the pop leaves the caller's file, fails with exit 128 and keeps
+  // the stash.
+  assert.equal((await command(["stash", "pop", "--index"])).status, 128);
   assert.equal(await fs.readFile(`${root}/nested/loose`, "utf8"), "caller owns this");
   assert.equal((await ok("stash", "list", "--format=%gs")).stdout, "On main: first\n");
   await fs.unlink(`${root}/nested/loose`);

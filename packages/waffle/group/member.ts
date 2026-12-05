@@ -29,9 +29,11 @@ import {
   WAIT_WIDTH,
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
+  type GroupLifetimeMessage,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
+import { holdLifetimeArm } from "./lifetime.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
@@ -109,24 +111,27 @@ interface Watch {
 }
 
 /**
- * Takes this incarnation's exit lock before any guest code runs and holds it until the thread
- * exits, which is the owner's proof that the agent stopped writing group memory. The owner
- * takes the lock when it retires an incarnation, so an agent that arrives later refuses to run.
+ * Takes this incarnation's lifetime locks before any guest code runs and holds them until the
+ * thread exits: requests queued on the owner's anchors, which are the owner's proof that the
+ * agent stopped writing group memory, and the exit lock, whose release is the owner's hint to
+ * check that proof (group/lifetime.ts, `LifetimeAnchors`). Then reports this agent's lock
+ * client id on the private port, so the owner's proof ignores other clients' requests.
+ *
+ * Refuses to run once the owner retired the incarnation. The owner closes it (WAIT_CLOSED)
+ * before it checks the proof, and the lock manager has this agent's requests before the read
+ * below, so either the read sees the close or the owner's snapshot sees the requests. The cells
+ * are private to the owner and this worker, so no other script can reopen them. Also refuses,
+ * with every request withdrawn, when the lock manager refused one of its anchor requests.
  */
-export function holdExitLock(name: string | undefined): Promise<void> {
-  if (name === undefined) return Promise.resolve();
-  const held = Promise.withResolvers<void>();
-  navigator.locks
-    .request(name, { ifAvailable: true }, (lock) => {
-      if (!lock) {
-        held.reject(new ProcessError(GroupErrno.SRCH, "memory group member was already retired"));
-        return undefined;
-      }
-      held.resolve();
-      return new Promise<never>(() => {});
-    })
-    .catch(held.reject);
-  return held.promise;
+export async function holdMemberLifetime(request: MemoryGroupMemberRequest): Promise<void> {
+  const reply = new Int32ArrayConstructor(request.reply);
+  const closed = () => atomicsLoad(reply, WAIT_CLOSED) !== 0;
+  const client = request.lifetime ? await holdLifetimeArm(request.lifetime, closed) : undefined;
+  if (client === undefined && (request.lifetime || closed()))
+    throw new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+  if (client === undefined) return;
+  const report: GroupLifetimeMessage = { lifetime: client };
+  reflectApply(postPort, request.port, [report]);
 }
 
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */
