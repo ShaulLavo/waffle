@@ -1288,7 +1288,7 @@ export interface SourceNpmPackage extends ResolvedNpmPackage {
 
 /**
  * The npm packages a package's corresponding source holds. A package installed for the package
- * is archived whole. Of a bundled package, only what the build reads is: its manifest, licence
+ * is archived whole. Of a bundled package, only what the build reads is: its manifests, licence
  * files and the files the bundles read, so unused builds such as an upstream UMD bundle and its
  * source map stay out. A package the build copied into the package's own `.build` directory,
  * such as a patched copy, is replaced by the installed package it was made from, with the files
@@ -1323,8 +1323,12 @@ export function resolveSourceNpmPackages(
 }
 
 function withSourceFiles(pkg: ResolvedNpmPackage, read: Iterable<string>): SourceNpmPackage {
-  const files = new Set(read);
-  files.add("package.json");
+  // A bundler reads every package.json on the way to a file, for its module type and
+  // `sideEffects`, though its inputs list none of them.
+  const manifests = regularFiles(pkg.directory).filter(
+    (file) => posix.basename(file) === "package.json",
+  );
+  const files = new Set(Array.from(read).concat(manifests));
   for (const file of pkg.licenseFiles) files.add(posix.basename(file));
   for (const file of files)
     assert.ok(
