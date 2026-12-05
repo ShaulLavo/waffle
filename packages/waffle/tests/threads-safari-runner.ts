@@ -141,8 +141,8 @@ if (import.meta.main) {
   const directory = process.argv[2];
   const driver = process.argv[3];
   const port = Number(process.argv[4]);
-  if (!directory || !driver || !Number.isInteger(port) || port < 1 || port > 65535)
-    throw new Error("usage: runner.mjs PACKET DRIVER_URL EXPLICIT_PORT");
+  if (!directory || !driver || !Number.isInteger(port) || port < 0 || port > 65535)
+    throw new Error("usage: runner.mjs PACKET DRIVER_URL PORT (0 picks a free one)");
   console.log(
     JSON.stringify(
       await runThreadsSafari(resolve(directory), driver, port, threadBrowserModes(process.argv[5])),

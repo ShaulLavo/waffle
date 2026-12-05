@@ -146,7 +146,7 @@ export async function runThreadsRuntimeSafari(options: {
 }): Promise<JsonObject> {
   const { directory, driver, port, output } = options;
   const manifest = await assertRuntimeSafariPacket(directory);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid server port");
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("invalid server port");
   if (resolve(directory) === resolve(output))
     throw new Error("results must be outside immutable packet");
   let session: string | undefined;
