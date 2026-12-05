@@ -461,6 +461,8 @@ export class SharedFilesystem {
    * lane. From then on every lane, live or later, keeps its charge until its receipt.
    */
   private lanesHandedOut = false;
+  /** The embedder supplied the kernel Worker: every lane posted to it leaves the runtime. */
+  private readonly embedderKernel: boolean;
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
@@ -500,6 +502,7 @@ export class SharedFilesystem {
       ? (sab) => reservations.release("filesystem-root", sab)
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
+    this.embedderKernel = options.worker !== undefined;
     this.onStateChange = options.onStateChange;
     this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";
@@ -689,6 +692,17 @@ export class SharedFilesystem {
     return identity;
   }
 
+  /**
+   * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
+   * posted, so the lane and its process's later lanes are never refunded before their receipts. A
+   * lane that never reaches it, such as a command root's, stays the runtime's own.
+   */
+  private postingLane(identity: VfsIdentity): void {
+    if (!this.embedderKernel) return;
+    this.reservations?.expose(identity.sab);
+    this.exposeProcess(identity.pid);
+  }
+
   /** The runtime handed its process service out: no lane is refunded before its receipt. */
   handOutLanes(): void {
     if (this.lanesHandedOut) return;
@@ -760,6 +774,7 @@ export class SharedFilesystem {
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
+    this.postingLane(identity);
     void this.host
       .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
       .catch(() => {
@@ -803,6 +818,7 @@ export class SharedFilesystem {
         ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
         : [];
       attaching = true;
+      this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
@@ -863,6 +879,7 @@ export class SharedFilesystem {
     };
     try {
       attaching = true;
+      this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
@@ -958,6 +975,7 @@ export class SharedFilesystem {
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
     const channel = new MessageChannelConstructor();
+    this.postingLane(sibling);
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
       .catch(() => {
