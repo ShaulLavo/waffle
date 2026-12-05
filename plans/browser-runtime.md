@@ -46,6 +46,32 @@ a logical outcome immediately; physical termination follows filesystem quiescenc
 cleanup. Disposal fences admitted consumers before closing the filesystem worker and releases the
 stable duplicate-bundle ownership guard last.
 
+### A filesystem disposal whose kernel never answers
+
+Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after
+#990. Found in review of #990 (2026-12-05).
+
+`SharedFilesystem` disposal waits for the kernel's answer to its shutdown request before it
+stops the Workers (`performDispose` and `kernelAnswer` in `browser/shared-fs.ts`). A kernel that
+finished but whose reply never arrives leaves disposal waiting for good, so a stop that failed
+before it is never retried and the runtime keeps its charges and page guard. This reaches
+`runtime.dispose()` after a failed startup and a runtime construction that could not stop its
+filesystem Worker. Ownership must not be released before the stop is proven, so the fix is a
+lost-reply deadline after which disposal terminates and retries the stop anyway, not an earlier
+release. It covers `runtime.dispose()` and construction rollback alike. Decide the deadline with
+the kernel's own takeover and shutdown deadlines.
+
+### Disposal after a startup aborted by its ownership signal
+
+Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after the
+lost-reply disposal fix. Found in review of #990 (2026-12-05); it reproduces on `main`.
+
+A `workspaceOwnership.signal` that is already aborted stops the filesystem's Workers and frees the
+page correctly, but a later `runtime.dispose()` rejects with `EBADF`: disposal drains a host client
+that the aborted startup already closed (`SharedFilesystem.drainForDisposal` in `browser/shared-fs.ts`).
+Disposal after an aborted startup must settle cleanly. The fix PR adds a regression test that fails
+on `main`.
+
 ### Codec-construction failure ownership
 
 Status: **Merged in [PR41](https://github.com/ShaulLavo/waffle/pull/41)**. Reproduced on 2026-10-21 against main
