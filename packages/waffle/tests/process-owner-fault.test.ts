@@ -266,6 +266,33 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
   }
 });
 
+test("a fault between turns P and C revokes and collects the child P enrolled", async () => {
+  const park = parkAt("prepared");
+  const f = await fixture({ barrier: park.barrier });
+  try {
+    const registry = (
+      Reflect.get(f.broker, "rootDirectories") as {
+        registryFor(pid: number): PipePublicationRegistry | undefined;
+      }
+    ).registryFor(f.root.pid)!;
+    const before = registry.enrolledPids();
+    const spawn = f.spawn();
+    void spawn.catch(() => {});
+    await until(() => park.reached.includes("prepared"), "the prepare turn");
+    // P enrolled the child; C never published its row, and no receipt names it.
+    const enrolled = registry.enrolledPids().filter((pid) => !before.includes(pid));
+    expect(enrolled).toHaveLength(1);
+    const child = enrolled[0]!;
+    expect(registry.isRevoked(child)).toBe(false);
+    f.worker().fail("terminated between P and C");
+    await expectTornDown(f, spawn);
+    await until(() => !registry.enrolledPids().includes(child), "the enrollment sweep");
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
 test("a failed owner stop still rejects pending spawns and fences kernel admission", async () => {
   const park = parkAt("prepared");
   const f = await fixture({ barrier: park.barrier });
