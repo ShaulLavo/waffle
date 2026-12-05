@@ -6,6 +6,11 @@ import { test } from "node:test";
 
 const root = resolve(import.meta.dirname, "..");
 import { sourceLock as lock } from "./source-lock.ts";
+import { awkWasiCompileArgs } from "./build-awk.ts";
+import {
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 
 test("awk source receipt is pinned to the authoritative archive", () => {
   assert.equal(lock.upstream.revision, "5739fd79bcfc75ba7526773d0cf634521f8aca3c");
@@ -38,11 +43,31 @@ test("WASI adaptation is an explicit patch", () => {
 test("WASI build retains real setjmp and uses the shared verifier before name stripping", () => {
   const build = readFileSync(resolve(root, "scripts/build-awk.ts"), "utf8");
   assert.ok(build.includes("wasiBuildConfiguration(familyRecipe, { commandCwd: true })"));
-  // The shared recipe's compile and link flags carry exnref setjmp and libsetjmp.
-  assert.ok(build.includes("config.cFlags"));
-  assert.ok(build.includes("config.cLinkFlags"));
   assert.ok(build.includes('verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" })'));
   assert.ok(
     build.includes('stageProgram(guest, output, { sdk: config.sdk, commandCwd: "shared" })'),
   );
+});
+
+test("WASI compile and link arguments carry the shared exnref setjmp flags", () => {
+  const args = awkWasiCompileArgs(
+    {
+      sysroot: "/sysroot",
+      cFlags: expectedSjljCompileFlags,
+      cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"].concat(expectedSjljLinkFlags),
+    },
+    "/src",
+    "/out/awk.wasm",
+  );
+  const firstSource = args.indexOf("main.c");
+  const compile = args.indexOf(expectedSjljCompileFlags[0]);
+  assert.ok(compile >= 0 && compile < firstSource);
+  assert.deepEqual(args.slice(compile, compile + expectedSjljCompileFlags.length), [
+    ...expectedSjljCompileFlags,
+  ]);
+  assert.deepEqual(args.slice(-expectedSjljLinkFlags.length - 1), [
+    ...expectedSjljLinkFlags,
+    "-lm",
+  ]);
+  assert.ok(args.includes("/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"));
 });

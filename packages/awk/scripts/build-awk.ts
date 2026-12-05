@@ -85,25 +85,30 @@ function buildNative(source: string): void {
   );
 }
 
+/** One clang invocation compiles and links every awk source into the WASI guest. */
+export function awkWasiCompileArgs(
+  config: Pick<ReturnType<typeof wasiBuildConfiguration>, "sysroot" | "cFlags" | "cLinkFlags">,
+  source: string,
+  guest: string,
+): string[] {
+  return [
+    "--target=wasm32-wasip1",
+    `--sysroot=${config.sysroot}`,
+    "-Oz",
+    `-ffile-prefix-map=${source}=onetrue-awk`,
+    "-Wl,--max-memory=268435456",
+    "-o",
+    guest,
+  ].concat(config.cFlags, files, config.cLinkFlags, ["-lm"]);
+}
+
 function buildWasi(source: string): string {
   const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
   const [command, args] = wasiSysrootCommand(familyRecipe);
   run(command, args, familyRecipe.root);
   const guest = resolve(releaseDirectory, "awk.wasm");
   mkdirSync(dirname(guest), { recursive: true });
-  run(
-    config.linker,
-    [
-      "--target=wasm32-wasip1",
-      `--sysroot=${config.sysroot}`,
-      "-Oz",
-      `-ffile-prefix-map=${source}=onetrue-awk`,
-      "-Wl,--max-memory=268435456",
-      "-o",
-      guest,
-    ].concat(config.cFlags, files, config.cLinkFlags, ["-lm"]),
-    source,
-  );
+  run(config.linker, awkWasiCompileArgs(config, source, guest), source);
   verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });
   return guest;
 }

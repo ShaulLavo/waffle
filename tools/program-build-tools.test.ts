@@ -6,10 +6,9 @@ import {
   wasiBuildConfiguration,
   wasiBuildEnvironment,
   wasiLibcPatchPaths,
-  wasiSjljCompileFlags,
-  wasiSjljLinkFlags,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
+import { expectedSjljCompileFlags, expectedSjljLinkFlags } from "./wasi-sjlj-flags-fixture.ts";
 
 function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
   const parent = resolve(import.meta.dirname, "../.build");
@@ -69,7 +68,13 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
       `link-arg=--sysroot=${config.sysroot}`,
       "-C",
       "link-arg=-Wl,--max-memory=268435456",
-    ].concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`])));
+      "-C",
+      "link-arg=-Wl,-mllvm,-wasm-enable-sjlj",
+      "-C",
+      "link-arg=-Wl,-mllvm,-wasm-use-legacy-eh=false",
+      "-C",
+      "link-arg=-lsetjmp",
+    ]);
     assert.equal(result.RUSTFLAGS, undefined);
     assert.equal(result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS, undefined);
     assert.equal(result.CC_wasm32_wasip1, result.CARGO_TARGET_WASM32_WASIP1_LINKER);
@@ -78,7 +83,7 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
       `--target=wasm32-wasip1 --sysroot=${config.sysroot} ` +
         "-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false",
     );
-    assert.deepEqual(config.cFlags, [...wasiSjljCompileFlags]);
+    assert.deepEqual(config.cFlags, [...expectedSjljCompileFlags]);
     wasiBuildEnvironment(recipe, ".build/another-guest");
     assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\n");
     assert.match(
@@ -111,12 +116,12 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
     const stock = wasiBuildConfiguration(recipe);
     const shared = wasiBuildConfiguration(recipe, { commandCwd: true });
     assert.equal(stock.sysroot, shared.sysroot);
-    assert.deepEqual(stock.cLinkFlags, [...wasiSjljLinkFlags]);
-    assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject].concat(wasiSjljLinkFlags));
+    assert.deepEqual(stock.cLinkFlags, [...expectedSjljLinkFlags]);
+    assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject].concat(expectedSjljLinkFlags));
     assert.ok(!stock.rustflags.includes(`link-arg=${stock.commandCwdObject}`));
     assert.ok(shared.rustflags.includes(`link-arg=${shared.commandCwdObject}`));
     // Cargo's final link runs LTO code generation and pulls libsetjmp.
-    for (const flag of wasiSjljLinkFlags) {
+    for (const flag of expectedSjljLinkFlags) {
       assert.ok(stock.rustflags.includes(`link-arg=${flag}`), flag);
     }
     const env = wasiBuildEnvironment(recipe, ".build/guest", { commandCwd: true });

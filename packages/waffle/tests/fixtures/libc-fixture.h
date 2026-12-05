@@ -17,6 +17,8 @@ static void say(const char *format, ...) {
   va_start(args, format);
   int length = vsnprintf(line, sizeof line, format, args);
   va_end(args);
+  if (length < 0 || length >= (int)sizeof line)
+    _exit(91);
   int written = 0;
   while (written < length) {
     ssize_t result = write(1, line + written, (size_t)(length - written));

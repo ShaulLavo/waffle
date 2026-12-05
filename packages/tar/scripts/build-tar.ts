@@ -289,6 +289,54 @@ export function wasiCMakeConfiguration(options: {
   return { cFlags, linkerFlags, cmakeArgs };
 }
 
+type WasiCompileConfiguration = Pick<
+  ReturnType<typeof wasiBuildConfiguration>,
+  "sysroot" | "sdk" | "linker" | "cFlags"
+>;
+
+/** CMake arguments for the WASI zlib that libarchive links. */
+export function wasiZlibCMakeArgs(config: WasiCompileConfiguration): string[] {
+  const baseCFlags = [
+    `--target=${wasiTarget}`,
+    `--sysroot=${config.sysroot}`,
+    "-Oz",
+    `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
+    `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
+  ]
+    .concat(config.cFlags)
+    .join(" ");
+  return [
+    "-DCMAKE_BUILD_TYPE=MinSizeRel",
+    "-DCMAKE_SYSTEM_NAME=Generic",
+    "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
+    "-DCMAKE_C_COMPILER_WORKS=1",
+    `-DCMAKE_C_COMPILER=${config.linker}`,
+    `-DCMAKE_AR=${resolve(config.sdk, "bin/llvm-ar")}`,
+    `-DCMAKE_RANLIB=${resolve(config.sdk, "bin/llvm-ranlib")}`,
+    `-DCMAKE_C_FLAGS=${baseCFlags}`,
+  ];
+}
+
+/** Compiler arguments for the WASI capability shim object. */
+export function wasiShimCompileArgs(
+  config: WasiCompileConfiguration,
+  shimObject: string,
+): string[] {
+  return [
+    `--target=${wasiTarget}`,
+    `--sysroot=${config.sysroot}`,
+    "-Oz",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
+    "-c",
+    shimSourcePath,
+    "-o",
+    shimObject,
+  ].concat(config.cFlags);
+}
+
 function buildZlib(
   buildDir: string,
   extraArgs: readonly string[],
@@ -387,48 +435,10 @@ export async function buildWasi(): Promise<{
   mkdirSync(scratch, { recursive: true });
   const work = mkdtempSync(resolve(scratch, "waffle-tar-wasi-"));
   try {
-    const baseCFlags = [
-      `--target=${wasiTarget}`,
-      `--sysroot=${config.sysroot}`,
-      "-Oz",
-      `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
-      `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-    ]
-      .concat(config.cFlags)
-      .join(" ");
-    const zlib = buildZlib(
-      resolve(work, "zlib"),
-      [
-        "-DCMAKE_BUILD_TYPE=MinSizeRel",
-        "-DCMAKE_SYSTEM_NAME=Generic",
-        "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
-        "-DCMAKE_C_COMPILER_WORKS=1",
-        `-DCMAKE_C_COMPILER=${config.linker}`,
-        `-DCMAKE_AR=${resolve(config.sdk, "bin/llvm-ar")}`,
-        `-DCMAKE_RANLIB=${resolve(config.sdk, "bin/llvm-ranlib")}`,
-        `-DCMAKE_C_FLAGS=${baseCFlags}`,
-      ],
-      work,
-    );
+    const zlib = buildZlib(resolve(work, "zlib"), wasiZlibCMakeArgs(config), work);
 
     const shimObject = resolve(work, "waffle_wasi_shim.o");
-    run(
-      config.linker,
-      [
-        `--target=${wasiTarget}`,
-        `--sysroot=${config.sysroot}`,
-        "-Oz",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-        "-c",
-        shimSourcePath,
-        "-o",
-        shimObject,
-      ].concat(config.cFlags),
-      work,
-    );
+    run(config.linker, wasiShimCompileArgs(config, shimObject), work);
 
     const wasmCfg = wasiCMakeConfiguration({
       linker: config.linker,

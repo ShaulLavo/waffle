@@ -10,9 +10,14 @@ import {
   sourceIdentity,
   startupInventoryRouteId,
   wasiCMakeConfiguration,
+  wasiShimCompileArgs,
+  wasiZlibCMakeArgs,
 } from "../scripts/build-tar.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
-import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts";
+import {
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const read = (name: string) => readFileSync(resolve(packageRoot, name), "utf8");
@@ -49,11 +54,11 @@ test("WASI CMake build disables external libraries, links shared command-cwd, an
     zlibIncludeDir: "/zlib/include",
     zlibLibrary: "/zlib/libz.a",
     shimObject: "/work/waffle_wasi_shim.o",
-    cFlags: wasiSjljCompileFlags,
-    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"].concat(wasiSjljLinkFlags),
+    cFlags: expectedSjljCompileFlags,
+    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"].concat(expectedSjljLinkFlags),
   });
-  assert.ok(cfg.cFlags.endsWith(wasiSjljCompileFlags.join(" ")));
-  assert.ok(cfg.linkerFlags.includes(wasiSjljLinkFlags.join(" ")));
+  assert.ok(cfg.cFlags.endsWith(expectedSjljCompileFlags.join(" ")));
+  assert.ok(cfg.linkerFlags.includes(expectedSjljLinkFlags.join(" ")));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZLIB=ON"));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_BZip2=OFF"));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_LZMA=OFF"));
@@ -67,6 +72,26 @@ test("WASI CMake build disables external libraries, links shared command-cwd, an
   assert.match(cfg.linkerFlags, /-Wl,--wrap=chmod/);
   assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmod/);
   assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmodat/);
+});
+
+test("WASI zlib and capability shim compiles carry the shared exnref setjmp flags", () => {
+  const config = {
+    linker: "/sdk/bin/clang",
+    sdk: "/sdk",
+    sysroot: "/sysroot",
+    cFlags: expectedSjljCompileFlags,
+  };
+  const zlibArgs = wasiZlibCMakeArgs(config);
+  const zlibCFlags = zlibArgs.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
+  assert.ok(zlibCFlags?.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), zlibCFlags);
+  assert.ok(zlibArgs.includes("-DCMAKE_C_COMPILER=/sdk/bin/clang"));
+  const shimArgs = wasiShimCompileArgs(config, "/work/shim.o");
+  assert.deepEqual(shimArgs.slice(-expectedSjljCompileFlags.length), [...expectedSjljCompileFlags]);
+  assert.ok(shimArgs.includes("--sysroot=/sysroot"));
+  assert.deepEqual(shimArgs.slice(shimArgs.indexOf("-o"), shimArgs.indexOf("-o") + 2), [
+    "-o",
+    "/work/shim.o",
+  ]);
 });
 
 test("WASI patch and capability shim stay narrow and avoid per-program cwd overrides", () => {

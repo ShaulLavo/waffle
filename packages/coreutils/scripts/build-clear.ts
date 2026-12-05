@@ -421,6 +421,62 @@ export async function ensureNativeClearOracle(root = oracleRoot()): Promise<Nati
   return verifyNativeClearOracle(root);
 }
 
+export interface ClearBuildPaths {
+  readonly source: string;
+  readonly work: string;
+  readonly oracleBinDir: string;
+}
+
+/** The compiler and configure environment the ncurses WASI build runs under. */
+export function clearWasiEnvironment(
+  config: Pick<
+    ReturnType<typeof wasiBuildConfiguration>,
+    "sysroot" | "sdk" | "linker" | "cFlags" | "cLinkFlags"
+  >,
+  paths: ClearBuildPaths,
+): NodeJS.ProcessEnv {
+  const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
+  const ldflags = [
+    targetFlags,
+    "--no-wasm-opt",
+    "-Wl,--max-memory=268435456",
+    "-lwasi-emulated-signal",
+    "-lwasi-emulated-getpid",
+  ]
+    .concat(config.cLinkFlags)
+    .join(" ");
+  return {
+    PATH: `${paths.oracleBinDir}:${process.env.PATH ?? ""}`,
+    LC_ALL: "C",
+    LANG: "C",
+    TZ: "UTC0",
+    TERMINFO: "",
+    TERMINFO_DIRS: "",
+    BUILD_CC: process.env.CC ?? "cc",
+    CC: config.linker,
+    AR: resolve(config.sdk, "bin/llvm-ar"),
+    RANLIB: resolve(config.sdk, "bin/llvm-ranlib"),
+    NM: resolve(config.sdk, "bin/llvm-nm"),
+    CFLAGS: [
+      targetFlags,
+      `-I${compatDirectory}`,
+      "-Oz",
+      "-D_WASI_EMULATED_SIGNAL",
+      "-D_WASI_EMULATED_GETPID",
+      `-ffile-prefix-map=${paths.source}=ncurses-6.6`,
+    ]
+      .concat(config.cFlags)
+      .join(" "),
+    CPPFLAGS: `-I${compatDirectory}`,
+    LDFLAGS: ldflags,
+    MAKEFLAGS: "",
+    TMPDIR: paths.work,
+    ac_cv_header_termios_h: "yes",
+    ac_cv_func_tcgetattr: "yes",
+    ac_cv_func_tcsetattr: "yes",
+  };
+}
+
 export interface ClearBuildOptions {
   readonly verifier?: typeof verifyWasiGuest;
   readonly sysrootCommand?: typeof wasiSysrootCommand;
@@ -451,46 +507,9 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
     });
     mkdirSync(build, { recursive: true });
 
-    const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
-    const ldflags = [
-      targetFlags,
-      "--no-wasm-opt",
-      "-Wl,--max-memory=268435456",
-      "-lwasi-emulated-signal",
-      "-lwasi-emulated-getpid",
-    ]
-      .concat(config.cLinkFlags)
-      .join(" ");
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      PATH: `${oracle.binDir}:${process.env.PATH ?? ""}`,
-      LC_ALL: "C",
-      LANG: "C",
-      TZ: "UTC0",
-      TERMINFO: "",
-      TERMINFO_DIRS: "",
-      BUILD_CC: process.env.CC ?? "cc",
-      CC: config.linker,
-      AR: resolve(config.sdk, "bin/llvm-ar"),
-      RANLIB: resolve(config.sdk, "bin/llvm-ranlib"),
-      NM: resolve(config.sdk, "bin/llvm-nm"),
-      CFLAGS: [
-        targetFlags,
-        `-I${compatDirectory}`,
-        "-Oz",
-        "-D_WASI_EMULATED_SIGNAL",
-        "-D_WASI_EMULATED_GETPID",
-        `-ffile-prefix-map=${source}=ncurses-6.6`,
-      ]
-        .concat(config.cFlags)
-        .join(" "),
-      CPPFLAGS: `-I${compatDirectory}`,
-      LDFLAGS: ldflags,
-      MAKEFLAGS: "",
-      TMPDIR: work,
-      ac_cv_header_termios_h: "yes",
-      ac_cv_func_tcgetattr: "yes",
-      ac_cv_func_tcsetattr: "yes",
+      ...clearWasiEnvironment(config, { source, work, oracleBinDir: oracle.binDir }),
     };
 
     const fallbacks = clearSourceLock.upstream.fallbacks.join(",");

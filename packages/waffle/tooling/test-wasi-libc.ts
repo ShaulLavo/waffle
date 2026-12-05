@@ -11,12 +11,18 @@ import {
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import {
+  stageProgram,
+  verifyWasiGuest,
+  wasiSjljCompileFlags,
+  wasiSjljLinkFlags,
+} from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
+import { rewriteInterrupts } from "../interrupt/rewriter.ts";
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
@@ -79,6 +85,8 @@ function assertCompleted(result: OwnedResult): void {
 }
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
 const nativeComparedFixtures = ["libc-posix-wiring"] as const;
+// Built by proveSplitLtoSjlj from one -flto object, then compared with native like the rest.
+const sjljFixture = "libc-sjlj";
 
 const preopenVariants = [
   ["patched", false],
@@ -170,6 +178,7 @@ async function buildFixtures(): Promise<void> {
   await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
   await buildNativeComparedFixtures(sysroot, commandCwdObject);
+  await proveSplitLtoSjlj(sysroot);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -293,10 +302,98 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
   }
 }
 
+/** Reads an unsigned LEB128 at `offset`; returns the value and the offset after it. */
+function readLeb(bytes: Uint8Array, offset: number): [number, number] {
+  let value = 0;
+  let shift = 0;
+  let cursor = offset;
+  while (bytes[cursor] >= 0x80) {
+    value += (bytes[cursor] & 0x7f) * 2 ** shift;
+    shift += 7;
+    cursor++;
+  }
+  return [value + bytes[cursor] * 2 ** shift, cursor + 1];
+}
+
+/** Whether a module defines tags (section 13) or imports one: exnref setjmp throws a tag. */
+function hasExceptionTag(bytes: Uint8Array): boolean {
+  const imported = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
+    (entry) => String(entry.kind) === "tag",
+  );
+  if (imported) return true;
+  let offset = 8;
+  while (offset < bytes.length) {
+    const id = bytes[offset];
+    if (id === 13) return true;
+    const [size, body] = readLeb(bytes, offset + 1);
+    offset = body + size;
+  }
+  return false;
+}
+
+/**
+ * Compiles setjmp code as one -flto object and links it with the shared recipe's flags, so the
+ * longjmp code is generated at link time. Waffle's rewriter refuses legacy exception handling,
+ * and the control link without the link-time exnref option proves that this check notices.
+ */
+async function proveSplitLtoSjlj(sysroot: string): Promise<void> {
+  const clang = join(sdk, "bin/clang");
+  const target = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`, "-O2", "-flto"];
+  const source = join(repo, `tests/fixtures/${sjljFixture}.c`);
+  const object = join(root, `${sjljFixture}.o`);
+  await run(
+    [clang].concat(target, ["-Wall", "-Werror", "-c"], wasiSjljCompileFlags, [
+      source,
+      "-o",
+      object,
+    ]),
+  );
+  const link = (flags: readonly string[], output: string) =>
+    run([clang].concat(target, ["-Wl,--max-memory=268435456", object], flags, ["-o", output]));
+
+  const guest = join(root, `${sjljFixture}.wasm`);
+  await link(wasiSjljLinkFlags, guest);
+  const bytes = readFileSync(guest);
+  assert.ok(hasExceptionTag(bytes), "the -flto setjmp guest has no exception tag");
+  rewriteInterrupts(bytes);
+  // A second engine runs the exnref longjmp round trip before the browser runs.
+  const wasmtime = await capture([
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    "run",
+    "-W",
+    "exceptions=y",
+    guest,
+  ]);
+  assertCompleted(wasmtime);
+  assert.equal(
+    wasmtime.stdout,
+    readFileSync(join(repo, `tests/fixtures/${sjljFixture}.expected`), "utf8"),
+  );
+
+  const legacy = join(root, `${sjljFixture}-legacy.wasm`);
+  const withoutExnref = wasiSjljLinkFlags.filter(
+    (flag) => flag !== "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+  );
+  assert.equal(withoutExnref.length, wasiSjljLinkFlags.length - 1);
+  await link(withoutExnref, legacy);
+  assert.throws(() => rewriteInterrupts(readFileSync(legacy)), /legacy EH/);
+
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    source,
+    "-o",
+    join(root, `${sjljFixture}-native`),
+  ]);
+}
+
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedFixtures(): Promise<void> {
-  for (const name of nativeComparedFixtures) {
+  const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
+  for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
     const cwd = mkdtempSync(join(root, `${name}-native-`));
     const native = spawnSync(join(fixtures, `${name}-native`), {
@@ -312,7 +409,7 @@ async function runNativeComparedFixtures(): Promise<void> {
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
       ["--fixture", "libc-process"],
-      nativeComparedFixtures.flatMap((name) => ["--fixture", name]),
+      compared.flatMap((name) => ["--fixture", name]),
       ["chromium", "firefox", "webkit"],
     ),
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
@@ -415,7 +512,11 @@ const fixtureNames = [
   "libc-process.wasm",
   "libc-process-native",
   "libc-cloexec-stock.wasm",
-].concat(nativeComparedFixtures.flatMap((name) => [`${name}.wasm`, `${name}-native`]));
+].concat(
+  (nativeComparedFixtures as readonly string[])
+    .concat([sjljFixture])
+    .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
+);
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
   if (fixtures === root) await buildFixtures();

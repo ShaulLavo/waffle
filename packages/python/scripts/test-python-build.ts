@@ -1,5 +1,8 @@
 import { validateProgramDerivation } from "../../../tools/program-derivation.ts";
-import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts";
+import {
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -154,8 +157,8 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
   const toolchain = {
     sdk: "/sdk34",
     sysroot: "/patched-sysroot",
-    cFlags: wasiSjljCompileFlags,
-    cLinkFlags: [commandCwdObject].concat(wasiSjljLinkFlags),
+    cFlags: expectedSjljCompileFlags,
+    cLinkFlags: [commandCwdObject].concat(expectedSjljLinkFlags),
   };
   const recipe = pythonBuildRecipe(toolchain, {
     PATH: "/tools",
@@ -192,7 +195,7 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
     ]);
     assert.ok(step.args[2]?.includes(commandHarness));
     const optimized = "--target=wasm32-wasip1 --sysroot=/patched-sysroot -Oz -flto";
-    assert.equal(step.env.CFLAGS, `${optimized} ${wasiSjljCompileFlags.join(" ")}`);
+    assert.equal(step.env.CFLAGS, `${optimized} ${expectedSjljCompileFlags.join(" ")}`);
     assert.equal(step.env.CPPFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot");
     // LTO generates code at the final link, so the link carries the backend SjLj flags.
     assert.equal(

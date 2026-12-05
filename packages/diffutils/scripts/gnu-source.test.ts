@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts";
+import {
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 import { buildDiffutils, packageRoot } from "./build-diffutils.ts";
 import { sourceLock } from "./build-config.ts";
 import { diffutils } from "../src/index.ts";
@@ -64,8 +67,8 @@ test("build recipe compiles only optimized diff and cmp guests", async () => {
         sysroot: "/sysroot",
         linker: "/clang",
         commandCwdObject,
-        cFlags: wasiSjljCompileFlags,
-        cLinkFlags: [commandCwdObject].concat(wasiSjljLinkFlags),
+        cFlags: expectedSjljCompileFlags,
+        cLinkFlags: [commandCwdObject].concat(expectedSjljLinkFlags),
         rustflags: [],
         identity: "test",
       };
@@ -79,8 +82,8 @@ test("build recipe compiles only optimized diff and cmp guests", async () => {
   assert.ok(configure.args.includes("--disable-nls"));
   assert.match(configure.env.CFLAGS ?? "", /-Oz/);
   assert.ok((configure.env.LDFLAGS ?? "").includes(commandCwdObject));
-  assert.ok((configure.env.CFLAGS ?? "").includes(wasiSjljCompileFlags.join(" ")));
-  assert.ok((configure.env.LDFLAGS ?? "").includes(wasiSjljLinkFlags.join(" ")));
+  assert.ok((configure.env.CFLAGS ?? "").includes(expectedSjljCompileFlags.join(" ")));
+  assert.ok((configure.env.LDFLAGS ?? "").includes(expectedSjljLinkFlags.join(" ")));
   assert.equal(configure.env.INHERITED, "yes");
   const targets = invocations[2];
   assert.ok(targets);
