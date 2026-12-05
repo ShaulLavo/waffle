@@ -95,8 +95,13 @@ export class LaneSupervisor {
     if (this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
     }
-    // Registering a lane id again re-attaches the same lane, so it takes no new budget slot.
-    if (!this.lanes.has(laneId) && this.lanes.size >= this.maxLanes) {
+    const registered = this.lanes.get(laneId);
+    // Registering the same lane again re-attaches it and takes no new budget slot; another
+    // lane under a registered id belongs to someone else and is refused, leaving it untouched.
+    if (registered && registered.sab !== sab) {
+      throw new VfsErrnoError(Errno.EEXIST, `Lane ${laneId} is already registered`);
+    }
+    if (!registered && this.lanes.size >= this.maxLanes) {
       throw new VfsErrnoError(Errno.ENOMEM, `RPC lane budget exhausted (${this.maxLanes} lanes)`);
     }
     if (laneId >= this.nextLaneId) this.nextLaneId = laneId + 1;

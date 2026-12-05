@@ -234,6 +234,24 @@ for (const useWaitAsyncDoorbell of [true, false]) {
   });
 }
 
+test("a different lane under a registered lane id is refused and the registered lane keeps serving", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+  const supervisor = new LaneSupervisor({ maxLanes: 2, ownerEpoch: 3 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: false });
+  const { guest, laneId } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+  try {
+    expect(() =>
+      supervisor.registerExternalLane(laneId, new SharedArrayBuffer(LANE_TOTAL_BYTES)),
+    ).toThrow(expect.objectContaining({ errno: Errno.EEXIST }));
+    await guest.mkdir("/kept", 0o755);
+    expect((await guest.stat("/kept")).kind).toBe("directory");
+  } finally {
+    guest.close();
+    dispatcher.detachLane(laneId);
+  }
+});
+
 describe("VFS Phase 1 Transport & Ownership", () => {
   test("68 KiB lane budget, coalesced doorbell, multi-frame >64 KiB readv/writev, and fused readFile", async () => {
     const engine = new VfsEngine();
