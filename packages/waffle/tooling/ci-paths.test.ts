@@ -1090,6 +1090,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
 
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
+import "../../../tools/ci-cache-save.test.ts";
 
 test("relay-server checks, builds the candidate image once and runs the rows on it, only when its inputs change", () => {
   if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
