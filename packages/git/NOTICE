@@ -8,6 +8,12 @@ This package is licensed under the GNU General Public License, version 2 only
 Git is a separate program from the Waffle runtime. Waffle's MIT runtime runs it as a
 process and never imports this package's source.
 
+The in-page installGit() API in src/git.ts is different: it loads
+dist/git-command.js into the embedding page and calls it there, so that page runs
+GPL-2.0-only code in its own JavaScript realm. installGitProgram() from
+src/program.ts installs dist/git-cli.js on the runtime's filesystem as a separate
+program instead.
+
 dist/git-command.js and dist/git-cli.js are built from src/ and the patched
 isomorphic-git that scripts/patch-git-source.ts produces. Notices for the npm
 packages they bundle follow this notice in dist/git.NOTICES.txt.
