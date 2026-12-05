@@ -7,7 +7,7 @@
   "main": "./worker.ts",
   "routes": [
     { "pattern": "waffleos.dev", "custom_domain": true },
-    // Every other waffleos.dev name; worker.ts passes on names that have their own Worker.
+    // Names no app serves; an app on a subdomain owns a more specific route that wins.
     { "pattern": "*.waffleos.dev/*", "zone_name": "waffleos.dev" },
   ],
   "assets": {
