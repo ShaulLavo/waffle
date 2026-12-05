@@ -194,10 +194,12 @@ async function buildFixtures(): Promise<void> {
   }
 }
 
-/** The POSIX process fixture for Waffle and natively, plus the stock-WASI close-on-exec control. */
+/** The POSIX process fixture for Waffle and natively, plus the stock-WASI control. */
 async function buildProcessFixtures(sysroot: string): Promise<void> {
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
+  const locksObject = join(sysroot, "lib/wasm32-wasip1/waffle-locks.o");
   assert.ok(existsSync(processObject), `Missing process surface object: ${processObject}`);
+  assert.ok(existsSync(locksObject), `Missing advisory lock object: ${locksObject}`);
   const wasm = [
     join(sdk, "bin/clang"),
     "--target=wasm32-wasip1",
@@ -212,6 +214,7 @@ async function buildProcessFixtures(sysroot: string): Promise<void> {
       "-D_WASI_EMULATED_SIGNAL",
       join(repo, "tests/fixtures/libc-process.c"),
       processObject,
+      locksObject,
       "-o",
       join(root, "libc-process.wasm"),
     ]),
@@ -243,7 +246,9 @@ async function runProcessFixtures(): Promise<void> {
   assert.equal(native.stdout, expected);
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
-    WebAssembly.Module.imports(stock).filter((entry) => entry.module === "runtime_proc"),
+    WebAssembly.Module.imports(stock).filter(
+      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+    ),
     [],
   );
   const control = await capture([
@@ -254,7 +259,10 @@ async function runProcessFixtures(): Promise<void> {
     join(fixtures, "libc-cloexec-stock.wasm"),
   ]);
   assertCompleted(control);
-  assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
+  assert.equal(
+    control.stdout,
+    "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\nF_SETLK: -1 ENOTSUP\nflock: -1 ENOTSUP\n",
+  );
 }
 
 async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
@@ -407,7 +415,6 @@ const fixtureNames = [
   "libc-process.wasm",
   "libc-process-native",
   "libc-cloexec-stock.wasm",
-];
 ].concat(nativeComparedFixtures.flatMap((name) => [`${name}.wasm`, `${name}-native`]));
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);

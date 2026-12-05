@@ -1,14 +1,16 @@
 diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
-index fce2ac5..cf3818f 100644
+index fce2ac5..40a2aeb 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
-@@ -185,6 +185,14 @@ if (WASI STREQUAL "p3")
+@@ -185,6 +185,16 @@ if (WASI STREQUAL "p3")
    )
  endif()
  
 +# Waffle: the group database and ownership calls for its single principal.
 +if (WASI STREQUAL "p1")
 +  list(APPEND bottom_half_sources
++    sources/__waffle_locks_default.c
++    sources/flock.c
 +    sources/waffle_chown.c
 +    sources/waffle_group.c
 +  )
@@ -17,6 +19,58 @@ index fce2ac5..cf3818f 100644
  if (HAVE_WASM_LIBCALL_THREAD_CONTEXT)
    list(APPEND bottom_half_sources sources/__wasm_task_hook.S
      sources/wasip3_tls.c)
+@@ -263,7 +273,17 @@ if (WASI STREQUAL "p1")
+     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_OBJECTS:waffle-process> ${crt_sysroot}/waffle-process.o
+     DEPENDS waffle-process $<TARGET_OBJECTS:waffle-process>
+   )
+-  set(waffle_startup_objects ${crt_sysroot}/waffle-command-cwd.o ${crt_sysroot}/waffle-process.o)
++  add_library(waffle-locks OBJECT sources/waffle-locks.c)
++  target_link_libraries(waffle-locks PRIVATE musl-top-half-interface)
++  set_pic(waffle-locks)
++  target_compile_options(waffle-locks PRIVATE -fvisibility=default -fno-lto)
++  target_include_directories(waffle-locks PRIVATE headers/private)
++  add_custom_command(
++    OUTPUT ${crt_sysroot}/waffle-locks.o
++    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_OBJECTS:waffle-locks> ${crt_sysroot}/waffle-locks.o
++    DEPENDS waffle-locks $<TARGET_OBJECTS:waffle-locks>
++  )
++  set(waffle_startup_objects ${crt_sysroot}/waffle-command-cwd.o ${crt_sysroot}/waffle-process.o ${crt_sysroot}/waffle-locks.o)
+ else()
+   set(waffle_startup_objects)
+   if (WASI STREQUAL "p2")
+diff --git c/libc-bottom-half/cloudlibc/src/libc/fcntl/fcntl.c i/libc-bottom-half/cloudlibc/src/libc/fcntl/fcntl.c
+index 5b6956c..82adc26 100644
+--- c/libc-bottom-half/cloudlibc/src/libc/fcntl/fcntl.c
++++ i/libc-bottom-half/cloudlibc/src/libc/fcntl/fcntl.c
+@@ -8,6 +8,7 @@
+ #include <stdarg.h>
+ 
+ #ifdef __wasip1__
++#include <wasi/waffle_locks.h>
+ #include <wasi/waffle_process.h>
+ #endif
+ 
+@@ -131,10 +132,19 @@ int fcntl(int fildes, int cmd, ...) {
+ #endif
+     case F_GETLK:
+     case F_SETLK:
+-    case F_SETLKW:
++    case F_SETLKW: {
++#ifdef __wasip1__
++      va_list ap;
++      va_start(ap, cmd);
++      struct flock *lock = va_arg(ap, struct flock *);
++      va_end(ap);
++      return __waffle_fd_lock(fildes, cmd, lock);
++#else
+       // POSIX advisory record locking is not supported by WASI.
+       errno = ENOTSUP;
+       return -1;
++#endif
++    }
+     default:
+       errno = EINVAL;
+       return -1;
 diff --git c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 index 8fc9cdc..4e0d3ea 100644
 --- c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
@@ -32,6 +86,139 @@ index 8fc9cdc..4e0d3ea 100644
    switch (oflag & O_ACCMODE) {
      case O_RDONLY:
      case O_RDWR:
+diff --git c/libc-bottom-half/headers/private/wasi/waffle_locks.h i/libc-bottom-half/headers/private/wasi/waffle_locks.h
+new file mode 100644
+index 0000000..c61d5f0
+--- /dev/null
++++ i/libc-bottom-half/headers/private/wasi/waffle_locks.h
+@@ -0,0 +1,14 @@
++#ifndef __wasi_waffle_locks_h
++#define __wasi_waffle_locks_h
++
++#include <fcntl.h>
++
++// Advisory locks that need Waffle's kernel. libc.a keeps stock WASI behaviour
++// (ENOTSUP) as weak defaults; waffle-locks.o replaces them.
++
++// fcntl F_GETLK, F_SETLK or F_SETLKW. Returns 0, or -1 with errno set.
++int __waffle_fd_lock(int fd, int cmd, struct flock *lock);
++// flock(2). Returns 0, or -1 with errno set.
++int __waffle_flock(int fd, int operation);
++
++#endif
+diff --git c/libc-bottom-half/sources/__waffle_locks_default.c i/libc-bottom-half/sources/__waffle_locks_default.c
+new file mode 100644
+index 0000000..4fd42c3
+--- /dev/null
++++ i/libc-bottom-half/sources/__waffle_locks_default.c
+@@ -0,0 +1,23 @@
++#include <errno.h>
++#include <fcntl.h>
++#include <wasi/api.h>
++#include <wasi/waffle_locks.h>
++#if defined(__wasip1__)
++// Stock WASI has no advisory locks. As upstream wasi-libc does for fcntl,
++// report ENOTSUP without importing runtime_fs.
++__attribute__((__weak__)) int __waffle_fd_lock(int fd, int cmd,
++                                               struct flock *lock) {
++  (void)fd;
++  (void)cmd;
++  (void)lock;
++  errno = ENOTSUP;
++  return -1;
++}
++
++__attribute__((__weak__)) int __waffle_flock(int fd, int operation) {
++  (void)fd;
++  (void)operation;
++  errno = ENOTSUP;
++  return -1;
++}
++#endif
+diff --git c/libc-bottom-half/sources/flock.c i/libc-bottom-half/sources/flock.c
+new file mode 100644
+index 0000000..6586b0e
+--- /dev/null
++++ i/libc-bottom-half/sources/flock.c
+@@ -0,0 +1,4 @@
++#include <sys/file.h>
++#include <wasi/waffle_locks.h>
++
++int flock(int fd, int operation) { return __waffle_flock(fd, operation); }
+diff --git c/libc-bottom-half/sources/waffle-locks.c i/libc-bottom-half/sources/waffle-locks.c
+new file mode 100644
+index 0000000..8573065
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle-locks.c
+@@ -0,0 +1,68 @@
++// Waffle's advisory locks over the runtime_fs kernel imports. Linking
++// waffle-locks.o replaces libc.a's ENOTSUP defaults for fcntl's F_GETLK,
++// F_SETLK and F_SETLKW and for flock.
++#include <wasi/api.h>
++#if !defined(__wasip1__)
++#error "waffle-locks.c is only built for WASI preview 1"
++#endif
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <unistd.h>
++#include <wasi/waffle_locks.h>
++
++#define RUNTIME_FS(name)                                                       \
++  __attribute__((import_module("runtime_fs"), import_name(name)))
++
++RUNTIME_FS("fd_lock") extern int32_t
++    __waffle_rf_fd_lock(uint32_t fd, uint32_t cmd, uint32_t type,
++                        uint32_t whence, int64_t start, int64_t len,
++                        void *conflict);
++RUNTIME_FS("fd_flock") extern int32_t __waffle_rf_fd_flock(uint32_t fd,
++                                                           uint32_t operation);
++
++// The record runtime_fs.fd_lock writes for F_GETLK (docs/host-abi.md,
++// "Byte-range locks"). Its type is F_UNLCK when nothing conflicts.
++struct lock_conflict {
++  uint32_t type;
++  int32_t pid;
++  int64_t start;
++  int64_t len;
++};
++
++_Static_assert(F_SETLK == F_GETLK + 1 && F_SETLKW == F_GETLK + 2,
++               "runtime_fs numbers F_GETLK, F_SETLK and F_SETLKW 0, 1 and 2");
++
++static int fail(int32_t error) {
++  errno = error;
++  return -1;
++}
++
++int __waffle_fd_lock(int fd, int cmd, struct flock *lock) {
++  if (fd < 0)
++    return fail(EBADF);
++  struct lock_conflict conflict = {0};
++  int32_t error = __waffle_rf_fd_lock(
++      (uint32_t)fd, (uint32_t)(cmd - F_GETLK), (uint32_t)lock->l_type,
++      (uint32_t)lock->l_whence, lock->l_start, lock->l_len, &conflict);
++  if (error != 0)
++    return fail(error);
++  if (cmd != F_GETLK)
++    return 0;
++  // As on Linux, a free range changes only l_type.
++  lock->l_type = (short)conflict.type;
++  if (conflict.type == F_UNLCK)
++    return 0;
++  lock->l_whence = SEEK_SET;
++  lock->l_start = conflict.start;
++  lock->l_len = conflict.len;
++  lock->l_pid = conflict.pid;
++  return 0;
++}
++
++int __waffle_flock(int fd, int operation) {
++  if (fd < 0)
++    return fail(EBADF);
++  int32_t error = __waffle_rf_fd_flock((uint32_t)fd, (uint32_t)operation);
++  return error == 0 ? 0 : fail(error);
++}
 diff --git c/libc-bottom-half/sources/waffle_chown.c i/libc-bottom-half/sources/waffle_chown.c
 new file mode 100644
 index 0000000..8cd95c0

@@ -17,6 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "libc-fixture.h"
+
 #ifdef __wasi__
 #include <wasi/api.h>
 // Waffle's single principal. Natively the test runs as whoever runs it.
@@ -26,23 +28,6 @@ static uid_t principal_uid(void) { return 1000; }
 static gid_t principal_gid(void) { return getgid(); }
 static uid_t principal_uid(void) { return getuid(); }
 #endif
-
-static void say(const char *format, ...) {
-  char line[512];
-  va_list args;
-  va_start(args, format);
-  int length = vsnprintf(line, sizeof line, format, args);
-  va_end(args);
-  if (length > 0 && write(1, line, (size_t)length) != length)
-    _exit(90);
-}
-
-static void check(int ok, const char *what) {
-  if (ok)
-    return;
-  say("FAILED %s (errno %d)\n", what, errno);
-  exit(1);
-}
 
 static const char *error_name(int error) {
   switch (error) {
