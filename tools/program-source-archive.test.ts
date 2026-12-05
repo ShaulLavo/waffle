@@ -344,8 +344,9 @@ describe("content-addressed corresponding source archive", () => {
     const npmArchives = verified.dependencyArchives.filter((item) => item.ecosystem === "npm");
     expect(npmArchives.length).toBe(40);
 
-    // Of a bundled package, the archive holds only what the build reads: not isomorphic-git's
-    // UMD bundle or source maps, whose code includes clean-git-ref and crc-32.
+    // Of a bundled package, the archive holds only what the build reads, its manifests among
+    // them: not isomorphic-git's UMD bundle or source maps, whose code includes clean-git-ref
+    // and crc-32.
     const outer = readDeterministicTarGz(readFileSync(archivePath));
     const isomorphicGit = npmArchives.find((item) => item.name === "isomorphic-git")!;
     expect(
@@ -353,6 +354,8 @@ describe("content-addressed corresponding source archive", () => {
     ).toEqual(
       [
         "LICENSE.md",
+        "http/node/package.json",
+        "http/web/package.json",
         "index.cjs",
         "index.js",
         "managers/index.cjs",
