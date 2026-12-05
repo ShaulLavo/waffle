@@ -3,7 +3,6 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
-  exists,
   GitFailure,
   identity,
   options,
@@ -13,7 +12,7 @@ import {
 } from "./git-context";
 import { trustsExecutableBit, trustsSymlinks } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
-import { errorCode, removeBranchState } from "./git-merge";
+import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
   deleteHeldRef,
@@ -387,7 +386,7 @@ interface StashChange {
  * popped stash is dropped. Refused before anything is written.
  */
 async function stashChanges(context: GitContext, commits: readonly string[]) {
-  const loose: (TreeFile & { readonly path: string })[] = [];
+  const loose: LooseFile[] = [];
   const changes: StashChange[] = await git.walk({
     ...context,
     trees: commits.map((ref) => git.TREE({ ref })),
@@ -819,21 +818,13 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const stashed = [base, oid, index].concat(untracked ? [untracked] : []);
   const { changes, loose } = await stashChanges(context, stashed);
   const rows = await git.statusMatrix({ ...context, refresh: false });
-  for (const { path } of loose) {
-    if (await exists(context.fs, `${context.dir}/${path}`))
-      throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
-  }
   // Native restores the untracked files after its merge, whether or not the merge failed.
-  const restoreUntracked = async () => {
-    for (const file of loose) await writeFile(context, file);
-  };
+  const restoreUntracked = () => restoreFiles(context, loose);
   // The merge writes only the paths whose work-tree file the stash changes.
   const writes = changes.filter(({ base: before, work }) => !sameFile(before, work));
   const note = restoreIndex ? "Index was not unstashed.\n" : "";
-  const fail = async (message: string) => {
-    await restoreUntracked();
-    return new GitFailure(`${message}${note}`, 128, true);
-  };
+  const fail = async (message: string) =>
+    new GitFailure(`${message}${note}${await restoreUntracked()}`, 128, true);
   const stashIndex = await treeOf(context, index);
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
@@ -848,8 +839,35 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   requireRemovable(obstacles);
   const refused = ownIndex ? await resetToHead(context, rows) : undefined;
   if (refused) throw await fail(refused);
-  // The reset changed the index, which the local-change check reads.
-  const overwritten = overwriteRefusals(ownIndex ? await classifyWrites(context, rows, writes) : obstacles);
+  // Native's `merge_ort_nonrecursive` stops when the stash's work-tree tree is its base's: it
+  // prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path. The trees
+  // are compared by ID, so one that differs only by an empty subtree, which no path shows, still
+  // goes through the merge.
+  if ((await treeOf(context, oid)) === (await treeOf(context, base)))
+    await output(context, "Already up to date.\n");
+  else {
+    // The reset changed the index, which the local-change check reads.
+    const current = ownIndex ? await classifyWrites(context, rows, writes) : obstacles;
+    await mergeWorktree(context, oid, rows, writes, overwriteRefusals(current), fail);
+  }
+  await restage(context, changes, restoreIndex);
+  const restored = await restoreUntracked();
+  if (restored) throw new GitFailure(restored, 128, true);
+}
+
+/**
+ * Native's merge of the stash's work tree at `writes`: refuse local work it would overwrite
+ * (`overwritten`, native's messages), record `AUTO_MERGE`, then write the paths. `fail` restores
+ * the untracked files and returns the apply's error.
+ */
+async function mergeWorktree(
+  context: GitContext,
+  oid: string,
+  rows: readonly git.StatusRow[],
+  writes: readonly StashChange[],
+  overwritten: string | undefined,
+  fail: (message: string) => Promise<GitFailure>,
+) {
   if (overwritten) throw await fail(overwritten);
   const result = await autoMergeTree(context, writes);
   // Native's merge records its result as `AUTO_MERGE` before the index is written, and a ref it
@@ -862,24 +880,123 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     throw await fail(`error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\n`);
   }
   await writeWorktree(context, oid, writes, rows);
-  await restage(context, changes, restoreIndex);
-  await restoreUntracked();
 }
 
 /**
- * Write a file from a tree where the work tree has nothing, as upstream's checkout writes it: a
- * symbolic link as a link, its target's bytes kept, and an executable file with its executable
- * bit, which the creating write sets. With `core.symlinks` false a link is written as a regular
- * file holding its target, as native's checkout writes it.
+ * Restore the stash's untracked files as native does, with `checkout-index --all` from an index
+ * of the untracked commit: in the index's byte order, and never through a link. A file whose
+ * leading directory is a link or a file stops the restore, after the files before it; anything
+ * already at a file's own path, a dangling link included, is left with `already exists, no
+ * checkout`, and the rest are restored. Either fails the apply with exit 128. An error reading
+ * or writing the work tree, such as EIO, stops the restore after the messages collected before
+ * it. Each file keeps its mode: an executable stays executable and a link is a link, or with
+ * `core.symlinks` false a regular file holding its target. Returns native's messages, or nothing
+ * when every file was restored.
  */
-async function writeFile(context: GitContext, { path, mode, oid }: TreeFile & { readonly path: string }) {
-  const files = new FileSystem(context.fs);
-  const full = `${context.dir}/${path}`;
+async function restoreFiles(context: GitContext, loose: LooseFile[]) {
+  const failed = "error: could not restore untracked files from stash\n";
+  // Leading directories seen to be directories in this pass, each checked once.
+  const directories = new Set<string>();
+  let kept = "";
+  for (const file of loose.sort((a, b) => byteOrder(a.path, b.path))) {
+    const outcome = await restoreFile(context, file, directories).catch(stopped);
+    if (outcome instanceof RestoreFailure) return `${kept}${outcome.message}${failed}`;
+    if (outcome) kept += outcome;
+  }
+  return kept && `${kept}${failed}`;
+}
+
+/** A work-tree error that stops the untracked restore, with its message. */
+class RestoreFailure extends Error {}
+
+function stopped(error: unknown) {
+  if (error instanceof RestoreFailure) return error;
+  throw error;
+}
+
+/**
+ * Restore one untracked file. Returns the line for a file already there; throws a
+ * `RestoreFailure` for a blocked leading directory or a work-tree error.
+ */
+async function restoreFile(context: GitContext, file: LooseFile, directories: Set<string>) {
+  const { path } = file;
+  const blocked = await blockingDirectory(context, path, directories);
+  if (blocked !== undefined)
+    throw new RestoreFailure(`fatal: cannot create directory at '${blocked}': File exists\n`);
+  if (await worktreeEntry(context, path)) return `${path} already exists, no checkout\n`;
+  await createDirectories(context, path, directories);
+  await createFile(context, file).catch((error: unknown) => {
+    throw new RestoreFailure(`error: unable to create file ${path}: ${strerror(error)}\n`);
+  });
+  return "";
+}
+
+type LooseFile = TreeFile & { readonly path: string };
+
+/**
+ * Create a restored file exclusively, as native's `checkout-index` opens it, so a file that
+ * appeared after the check, or one the check could not see, is never overwritten. It is written
+ * as upstream's checkout writes it: a link as a link, its target's bytes kept, and an executable
+ * with its executable bit, which the creating write sets. With `core.symlinks` false a link is a
+ * regular file holding its target, as native's checkout writes it.
+ */
+async function createFile(context: GitContext, { path, mode, oid }: LooseFile) {
   const { blob } = await git.readBlob({ ...context, oid });
-  if (mode !== 0o120000 || !trustsSymlinks(context.fs))
-    return files.write(full, blob, mode === 0o100755 ? { mode: 0o777 } : {});
-  await files.mkdir(full.slice(0, full.lastIndexOf("/")));
-  await context.fs.promises.symlink(blob, full);
+  const full = `${context.dir}/${path}`;
+  if (mode === 0o120000 && trustsSymlinks(context.fs)) return context.fs.promises.symlink(blob, full);
+  const exclusive = mode === 0o100755 ? { flag: "wx", mode: 0o777 } : { flag: "wx" };
+  return new FileSystem(context.fs).write(full, blob, exclusive);
+}
+
+/**
+ * Create the leading directories of `path` that `blockingDirectory` found missing, as native's
+ * `create_directories` does: a directory it cannot create stops the restore with
+ * `cannot create directory at '<dir>'` and the error. Each goes through upstream's `mkdir`, which
+ * retries the transient ENOENT a backend may report just after the parent was created.
+ */
+async function createDirectories(context: GitContext, path: string, directories: Set<string>) {
+  const files = new FileSystem(context.fs);
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    await files.mkdir(`${context.dir}/${directory}`).catch((error: unknown) => {
+      throw new RestoreFailure(`fatal: cannot create directory at '${directory}': ${strerror(error)}\n`);
+    });
+    directories.add(directory);
+  }
+}
+
+/** The first leading directory of `path` that is a link or a file, skipping `directories`. */
+async function blockingDirectory(context: GitContext, path: string, directories: Set<string>) {
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    const stats = await worktreeEntry(context, directory);
+    // A missing directory is created with the file, and so is everything below it.
+    if (!stats) return undefined;
+    if (!stats.isDirectory()) return directory;
+    directories.add(directory);
+  }
+  return undefined;
+}
+
+function leadingDirectories(path: string) {
+  const found: string[] = [];
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) found.push(path.slice(0, end));
+  return found;
+}
+
+/**
+ * The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing.
+ * A path below a directory that may not be searched (EACCES) is missing too, as native's check
+ * finds it, so creating it reports the error. Another error, such as EIO, stops the restore.
+ */
+async function worktreeEntry(context: GitContext, path: string) {
+  try {
+    return await context.fs.promises.lstat(`${context.dir}/${path}`);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") return undefined;
+    throw new RestoreFailure(`error: unable to stat '${path}': ${strerror(error)}\n`);
+  }
 }
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */

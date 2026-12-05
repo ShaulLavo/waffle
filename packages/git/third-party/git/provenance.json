@@ -70,7 +70,10 @@
       "Stop isDescendent at a commit listed in .git/shallow before comparing its parents, as native grafts it",
       "Check pack indexes as native add_packed_git, open_pack_index and load_idx do: skip an index without a regular pack, one that cannot be opened, or one load_idx refuses in every packed lookup, and refuse a version 1 index beside its pack with the code UnsupportedPackIndex",
       "Export packIndexObjects, an index's sorted object IDs through the command's pack index cache, or null for an index without its pack",
-      "Keep a read commit's object bytes in readCommit and log results"
+      "Keep a read commit's object bytes in readCommit and log results",
+      "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only in checkout, merge, merge --abort, reset -- <path> and Waffle's add staging, whose native counterparts pass ADD_CACHE_OK_TO_REPLACE",
+      "Hold one index.lock in the library stash apply from before it reads the stash trees through its one index write, apply every index change in memory and check work-tree obstructions across every pass before it changes the work tree, and plan each pass from the stash trees without the ignore rules",
+      "Hold index.lock in library cherry-pick from its local-changes check through its branch update and index write"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },
