@@ -257,6 +257,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   hostIdentity?: RuntimeHostIdentity;
   filesystem?: Omit<SharedFilesystemOptions, "worker">;
   readonly workers?: {
+    /**
+     * The VFS kernel Worker. An embedder's own receives every process's filesystem lane, so
+     * none of those lanes is refunded before its receipt. See docs/shared-memory.md.
+     */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
     readonly notification?: WorkerSource;
@@ -552,6 +556,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const { processHost } = options;
   const preview1Worker = options.workers?.preview1;
   const processOwnerWorker = options.workers?.processOwner;
+  const filesystemWorker = options.workers?.fs;
   if (owners[ownerKey] !== undefined) throw new Error("A live page runtime already owns this page");
   const token: { display?: Promise<RuntimeDisplayOwner | undefined>; disposal?: Promise<void> } =
     {};
@@ -585,7 +590,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ...(options.mounts ? { mounts: options.mounts } : {}),
       ...(options.filesystemBudget ? { filesystemBudget: options.filesystemBudget } : {}),
       ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
-      worker: options.workers?.fs,
+      worker: filesystemWorker,
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
@@ -653,8 +658,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
    */
   let processesHandedOut =
     processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
-  // Embedder code can reach every process's lanes too: none is refunded before its receipt.
-  if (processesHandedOut) filesystem.handOutLanes();
+  // Embedder code can reach every process's lanes too: none is refunded before its receipt. An
+  // embedder filesystem Worker is the kernel every lane attaches to, so it receives all of them.
+  if (processesHandedOut || filesystemWorker !== undefined) filesystem.handOutLanes();
   /** One-way: from here every live and later command root's buffers and lanes stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;

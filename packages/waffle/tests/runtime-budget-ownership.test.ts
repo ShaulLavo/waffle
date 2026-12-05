@@ -907,6 +907,44 @@ function hookLessHost(adapter: string, body: string): string {
   `;
 }
 
+test("lanes an injected filesystem Worker receives keep their charges through disposal", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    // An embedder's filesystem Worker: it keeps every lane the page attaches to it.
+    const kept=[];
+    const fsWorker=()=>{
+      const worker=new Worker(new URL(${url("../browser/fs-worker.ts")}),{type:"module"});
+      const post=worker.postMessage.bind(worker);
+      worker.postMessage=(message,transfer)=>{
+        if (message?.type==="attachSpawnedLane"&&!kept.includes(message.sab)) kept.push(message.sab);
+        return post(message,transfer);
+      };
+      return worker;
+    };
+    const runtime=createRuntime({sharedMemory:platform,workers:{fs:fsWorker}});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    for (let run=0;run<2;run++)
+      assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    ${settled}
+    assert.ok(kept.length>=2);
+    await runtime.dispose();
+    // The lanes left the runtime with its filesystem Worker: only their receipts return them.
+    const holders=Reflect.get(ledger,"holders");
+    const values=Reflect.get(ledger,"values");
+    for (const sab of kept) assert.ok(holders.has(values.get(sab)?.id));
+  `);
+}, 30_000);
+
 test("a lane an injected processHost handed out keeps its charge through disposal", () => {
   runScript(
     hookLessHost(
