@@ -694,8 +694,9 @@ export class SharedFilesystem {
   /** An aborted startup disposes the filesystem, cancelling a waiting workspace lock. */
   private abandonStartupOn(signal: AbortSignal): void {
     const abandon = () => {
-      // A disposal already under way abandoned the startup itself: its outcome stands.
-      if (this._state.status !== "opening" || this.disposal) return;
+      // A disposal already under way, from the moment its shutdown began, abandoned the startup
+      // itself: its outcome stands.
+      if (this._state.status !== "opening" || this.shuttingDown || this.disposal) return;
       // Settle the startup with the signal's reason now: the kernel's answer may still arrive first.
       this.abandonment = { reason: signal.reason };
       this.abandonStartup(signal.reason);

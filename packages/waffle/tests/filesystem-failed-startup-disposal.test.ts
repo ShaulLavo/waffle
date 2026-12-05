@@ -669,7 +669,7 @@ test("an abort that arrives while disposal calls the kernel joins that disposal"
     override postMessage(message: KernelWorkerRequest): void {
       if (message.type === "init") return;
       super.postMessage(message);
-      if (message.type === "cancelLockWaits")
+      if (message.type === "endParkedWaits")
         controller.abort(new Error("aborted during disposal"));
     }
     override terminate(): void {
@@ -685,9 +685,9 @@ test("an abort that arrives while disposal calls the kernel joins that disposal"
   });
   const ready = rejection(runtime.filesystem.ready());
   const disposing = settled(runtime.dispose());
-  // One disposal: one lock cancellation, and no stop before the kernel answers its shutdown.
+  // One disposal: one request ending parked waits, and no stop before the kernel answers its shutdown.
   expect(await Promise.race([disposing, Bun.sleep(200).then(() => hung)])).toBe(hung);
-  expect(kernel.requests.filter((type) => type === "cancelLockWaits")).toHaveLength(1);
+  expect(kernel.requests.filter((type) => type === "endParkedWaits")).toHaveLength(1);
   expect(stops).toBe(0);
   kernel.release("dispose");
   expect(await disposing).toBe("resolved");
