@@ -82,6 +82,8 @@ export class HostDrive {
     private readonly configurePeer?: (state: DocumentState, lookupToken: string) => void,
     private readonly assets?: AssetOwner,
     private readonly observation?: DriverObservation,
+    /** Ends the run at its absolute deadline, aborting `signal`. */
+    private readonly expireRun?: () => void,
   ) {
     this.body.signal.addEventListener("abort", () => this.beginTeardown(), { once: true });
     void observation?.failure.then((error) => this.fault(new ObservationFailure(error.message)));
@@ -639,6 +641,8 @@ try {
     this.signal.addEventListener("abort", stop, { once: true });
     const monitor = setInterval(() => {
       const overdue = this.collector.deadline(this.budgets, this.started);
+      // The run deadline is the run's to record; its abort stops the body.
+      if (overdue === "run-timeout" && this.expireRun) return this.expireRun();
       if (overdue && !this.livenessProbe) {
         const state = this.collector.overdueDocument(this.budgets) ?? this.state;
         this.collector.fail(overdue, "Host case infrastructure deadline", state);

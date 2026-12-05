@@ -613,10 +613,15 @@ export async function runPageSuite<R>(
   process.on("SIGTERM", interrupted);
   options.signal?.addEventListener("abort", interrupted, { once: true });
   if (options.signal?.aborted) interrupted();
-  const checkDeadline = () => {
-    if (signal.aborted || performance.now() - started < budgets.run) return;
+  // The one path that ends the run at its absolute deadline: whichever check sees the deadline
+  // first, the failure is recorded once and the run aborts before any cleanup begins.
+  const expireRun = () => {
+    if (signal.aborted) return;
     collector.fail("run-timeout", "Absolute run deadline");
     controller.abort("run-timeout");
+  };
+  const checkDeadline = () => {
+    if (performance.now() - started >= budgets.run) expireRun();
   };
   const signal = controller.signal;
   const checkExecution = () => {
@@ -631,6 +636,7 @@ export async function runPageSuite<R>(
     cleanupOnly = false,
   ): Promise<void> {
     const operationSignal = cleanupOnly ? AbortSignal.timeout(15_000) : signal;
+    const runExpiry = cleanupOnly ? undefined : expireRun;
     let priorFailures = cleanupOnly ? collector.failures.length : 0;
     if (!driver || !fixture || driver.uncertain)
       throw new Error("Driver unavailable or command completion uncertain");
@@ -728,6 +734,7 @@ export async function runPageSuite<R>(
             },
             fixture.assetOwner,
             observation,
+            runExpiry,
           )
         : undefined;
       if (host) hostCases.push(host);
@@ -741,6 +748,7 @@ export async function runPageSuite<R>(
           budgets,
           started,
           operationSignal,
+          { expireRun: runExpiry },
         );
         await host.admit();
         await host.drive(item.drive);
@@ -755,8 +763,7 @@ export async function runPageSuite<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        priorFailures,
-        teardown.deadline,
+        { priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
       );
       if (host?.uncontainedPageWork()) throw new Error("Uncontained page task or teardown");
       if (collector.reply(false, state).kind === "cancelled")
@@ -770,8 +777,7 @@ export async function runPageSuite<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        priorFailures,
-        teardown.deadline,
+        { priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
       );
       await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures);
       operationSignal.throwIfAborted();
@@ -1008,6 +1014,12 @@ function overdueCategory(category: string, overdue: string): string {
   if (category !== "responsive") return category;
   return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
+type AwaitLimits = {
+  priorFailures?: number;
+  resultDeadline?: number;
+  /** Ends the run at its absolute deadline; `signal` must abort with it. Absent for cleanup. */
+  expireRun?: () => void;
+};
 async function awaitState(
   state: DocumentState,
   done: () => boolean,
@@ -1016,8 +1028,7 @@ async function awaitState(
   budgets: Budgets,
   started: number,
   signal: AbortSignal,
-  priorFailures = 0,
-  resultDeadline?: number,
+  { priorFailures = 0, resultDeadline, expireRun }: AwaitLimits = {},
 ): Promise<void> {
   for (;;) {
     signal.throwIfAborted();
@@ -1025,6 +1036,11 @@ async function awaitState(
       resultDeadline !== undefined && (state.terminalAt ?? performance.now()) >= resultDeadline;
     if (!resultOverdue && done()) return;
     const overdue = resultOverdue ? "result-timeout" : collector.deadline(budgets, started);
+    // The run deadline is the run's to record, not this document's.
+    if (overdue === "run-timeout" && expireRun) {
+      expireRun();
+      signal.throwIfAborted();
+    }
     if (overdue) {
       const category = await probeDocument(state, driver, signal);
       collector.fail(overdueCategory(category, overdue), overdue, state);

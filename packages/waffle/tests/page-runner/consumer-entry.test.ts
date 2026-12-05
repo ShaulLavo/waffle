@@ -445,6 +445,8 @@ class ClockDriver extends FakeDriver {
     readonly navigation: number,
     readonly resultDelay: number,
     readonly holdUntilNavigation = false,
+    /** Real time the page takes before it reports, which sets where the clock jump lands. */
+    readonly publishDelayMs = 35,
   ) {
     super("pass", { list: { ids: [id] }, result: true });
   }
@@ -478,7 +480,7 @@ class ClockDriver extends FakeDriver {
     await this.send(body);
   }
   private async publish(generation: number): Promise<void> {
-    await Bun.sleep(35);
+    await Bun.sleep(this.publishDelayMs);
     if (this.gate) {
       await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
       this.clock.now += this.resultDelay;
@@ -545,6 +547,51 @@ function expectClockRun(
   });
   expect(d.stopCalls).toBe(1);
 }
+type ClockRow = {
+  navigation: number;
+  resultDelay: number;
+  deadline: ClockDeadline;
+  hold: boolean;
+  publishDelayMs?: number;
+};
+/** Runs one clock row in `root` and checks the run it joins. */
+async function clockRow(root: string, row: ClockRow): Promise<void> {
+  const { navigation, resultDelay, deadline, hold, publishDelayMs } = row;
+  const clock = { now: 1_000_000 };
+  const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+  const a = adapter();
+  a.resultWaitMs = 90_000;
+  a.budgets = () => ({
+    hello: 20_000,
+    heartbeat: 120_000,
+    case: 120_000,
+    group: 120_000,
+    run: 120_000,
+  });
+  const d = new ClockDriver(clock, navigation, resultDelay, hold, publishDelayMs);
+  const cancel = new AbortController();
+  let capped = false;
+  const cap = setTimeout(() => {
+    capped = true;
+    cancel.abort(new Error("Clock run hang cap"));
+    d.halt();
+  }, clockRunCapMs);
+  try {
+    const result = await runPageSuite(
+      a,
+      () => d,
+      options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
+    );
+    expectClockRun(result, d, deadline, hold);
+    // The cap only bounds a hang: a run it ended says nothing about the clock under test.
+    expect(capped).toBe(false);
+  } finally {
+    clearTimeout(cap);
+    d.halt();
+    await d.pending;
+    now.mockRestore();
+  }
+}
 for (const [navigation, resultDelay, deadline, hold] of [
   [20_000, 85_000, null, false],
   [20_000, 91_000, "result-timeout", false],
@@ -554,46 +601,31 @@ for (const [navigation, resultDelay, deadline, hold] of [
   const name = hold ? " with doc-complete held until cutoff" : "";
   test(
     `post-navigation result clock ${navigation} + ${resultDelay}${name} remains under absolute 120 s`,
-    () =>
-      fixture(async (root) => {
-        const clock = { now: 1_000_000 };
-        const now = spyOn(performance, "now").mockImplementation(() => clock.now);
-        const a = adapter();
-        a.resultWaitMs = 90_000;
-        a.budgets = () => ({
-          hello: 20_000,
-          heartbeat: 120_000,
-          case: 120_000,
-          group: 120_000,
-          run: 120_000,
-        });
-        const d = new ClockDriver(clock, navigation, resultDelay, hold);
-        const cancel = new AbortController();
-        let capped = false;
-        const cap = setTimeout(() => {
-          capped = true;
-          cancel.abort(new Error("Clock run hang cap"));
-          d.halt();
-        }, clockRunCapMs);
-        try {
-          const result = await runPageSuite(
-            a,
-            () => d,
-            options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
-          );
-          expectClockRun(result, d, deadline, hold);
-          // The cap only bounds a hang: a run it ended says nothing about the clock under test.
-          expect(capped).toBe(false);
-        } finally {
-          clearTimeout(cap);
-          d.halt();
-          await d.pending;
-          now.mockRestore();
-        }
-      }),
+    () => fixture((root) => clockRow(root, { navigation, resultDelay, deadline, hold })),
     clockTestTimeoutMs,
   );
 }
+/**
+ * The run watchdog and the document wait each poll every 25 ms, so which one sees the absolute
+ * deadline first depends on where the clock jump lands, and that differs between hosts. Stepping
+ * the page's report delay 1 ms at a time across one period reaches both orders on any host. Either
+ * way the run records its deadline once, before cleanup.
+ */
+for (const publishDelayMs of Array.from({ length: 26 }, (_, step) => 36 + step))
+  test(
+    `the absolute run deadline is recorded once after a ${publishDelayMs} ms report`,
+    () =>
+      fixture((root) =>
+        clockRow(root, {
+          navigation: 40_000,
+          resultDelay: 85_000,
+          deadline: "run-timeout",
+          hold: false,
+          publishDelayMs,
+        }),
+      ),
+    clockTestTimeoutMs,
+  );
 
 for (const path of [
   "https://foreign/page",
