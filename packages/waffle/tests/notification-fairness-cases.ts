@@ -198,12 +198,10 @@ async function relayTraffic(
       values,
     );
     const guest = reparkingGuest(state, () => void parker.park());
-    // The park and the probe travel on different channels: probe until the park has landed.
-    let before = await probe(worker, notices, "idle-before");
-    for (let attempt = 0; attempt < 100 && before.registrations !== 3; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      before = await probe(worker, notices, "idle-before");
-    }
+    // The relay answers a sync on the guest's own port after every earlier park on it.
+    channel.port2.postMessage({ type: "probe-sync" });
+    await notices.wait("synced");
+    const before = await probe(worker, notices, "idle-before");
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
     const quiet = await notices.wait("timer");
@@ -214,9 +212,13 @@ async function relayTraffic(
     check(quiet.timers === 0 && Atomics.load(state, 0) === 0, "idle relay polled or published");
     const initialSources = values();
     second = await secondGuest(worker, sources);
-    await start();
-    const initialOps = Atomics.load(progress, 3);
     const sequence = Atomics.load(state, 0);
+    // Hold the relay's source-wait completions, so a wake is in flight while traffic and both
+    // probes make progress. Neither may stand in for the relay's publication.
+    await probe(worker, notices, "hold");
+    await start();
+    await notices.wait("held");
+    const initialOps = Atomics.load(progress, 3);
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
     worker.postMessage({ probe: "control" });
@@ -224,8 +226,12 @@ async function relayTraffic(
     const control = await notices.wait("control");
     const controlMs = performance.now() - controlStart;
     const timer = await notices.wait("timer");
-    check(Atomics.load(progress, 3) > initialOps, "traffic did not remain active during probes");
-    check(Atomics.load(state, 0) !== sequence, "actual relay did not forward sustained traffic");
+    await moved(progress, 3, initialOps, "traffic did not remain active during probes");
+    check(Atomics.load(state, 0) === sequence, "relay published without a source completion");
+    const released = await probe(worker, notices, "release");
+    check(Number(released.released) > 0, "relay held no source completion");
+    // Traffic keeps running until the released completion wakes the parked guest.
+    await moved(state, 0, sequence, "actual relay did not forward sustained traffic");
     check(
       sources.every(
         (cells, index) => Atomics.load(cells, index === 0 ? 3 : 0) !== initialSources[index],
@@ -258,6 +264,7 @@ async function relayTraffic(
       controlMs,
       disposeMs,
       timer,
+      released: released.released,
       idle: quiet,
       coverage,
     };
@@ -358,19 +365,36 @@ function probe(worker: Worker, notices: Notices, name: string) {
   return notices.wait(name);
 }
 
-/** Parks once, then again after each publication, until the fence closes. */
+/** Parks once, then again only after a publication, until the fence closes. Like a blocked
+ * guest, it never replaces a park whose wake is still in flight. */
 function reparkingGuest(state: Int32Array, park: () => void) {
   const loop = async () => {
     while (!Atomics.load(state, 1)) {
       const sequence = Atomics.load(state, 0);
       park();
-      // Timed, because this page loop is not the relay under test and WebKit can lose
-      // untimed async wakes; a repeated park on unchanged values registers nothing new.
-      const waiting = Atomics.waitAsync(state, 0, sequence, 50);
-      if (waiting.async) await waiting.value;
+      await publishedOrFenced(state, sequence);
     }
   };
   return { stopped: loop() };
+}
+
+async function publishedOrFenced(state: Int32Array, sequence: number): Promise<void> {
+  while (Atomics.load(state, 0) === sequence && !Atomics.load(state, 1)) {
+    // Timed, because this page loop is not the relay under test and WebKit can lose untimed
+    // async wakes; it rechecks without parking again.
+    const waiting = Atomics.waitAsync(state, 0, sequence, 50);
+    if (waiting.async) await waiting.value;
+  }
+}
+
+/** Waits for `cells[index]` to move past `seen`. Timed rechecks cover WebKit's lost async
+ * wakes; the attempt count only bounds a hang. */
+async function moved(cells: Int32Array, index: number, seen: number, message: string) {
+  for (let attempt = 0; attempt < 100 && Atomics.load(cells, index) === seen; attempt++) {
+    const waiting = Atomics.waitAsync(cells, index, seen, 100);
+    if (waiting.async) await waiting.value;
+  }
+  check(Atomics.load(cells, index) !== seen, message);
 }
 
 async function deadlineFairness(urls: FairnessUrls) {
