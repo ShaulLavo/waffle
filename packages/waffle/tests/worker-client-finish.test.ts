@@ -8,7 +8,9 @@ import {
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";
-import { ProcessErrno, ProcessError } from "../proc/types.js";
+import { ExitCompletionError, ProcessErrno, ProcessError } from "../proc/types.js";
+import { ProcessABI } from "../proc/abi.js";
+import { TestVfs } from "./vfs-test-fs.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
@@ -498,9 +500,43 @@ test("a throwing revocation hook and a throwing exit notice both propagate", () 
     } catch (error) {
       thrown = error;
     }
-    expect(thrown).toBeInstanceOf(AggregateError);
-    expect((thrown as AggregateError).errors).toEqual([revocation, notice]);
+    expect(thrown).toBeInstanceOf(ExitCompletionError);
+    expect((thrown as ExitCompletionError).errors).toEqual([revocation, notice]);
+    expect((thrown as ExitCompletionError).notice).toBe(notice);
   } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("ABI default_signal returns the exit notice's errno when the hook and the notice both fail", () => {
+  const f = childClient(
+    (message) => {
+      if (message.operation === "exit") throw new ProcessError(ProcessErrno.SRCH, "notice failed");
+    },
+    () => {
+      throw new ProcessError(ProcessErrno.BADF, "revocation failed");
+    },
+  );
+  const fs = new TestVfs();
+  try {
+    const abi = new ProcessABI({
+      processIdentity: f.client.processIdentity,
+      memory: new WebAssembly.Memory({ initial: 1 }),
+      descriptors: f.descriptors,
+      fs,
+      pid: f.client.pid,
+      service: f.client,
+      signals: f.client.signals,
+      wake: f.client.wake,
+    });
+    expect(abi.imports.default_signal!(15)).toBe(-ProcessErrno.SRCH);
+    expect(readOutcome(f.state.signals.outcome)).toEqual({
+      kind: "signaled",
+      code: 15,
+      status: 143,
+    });
+  } finally {
+    fs.close();
     f.descriptors.dispose();
   }
 });

@@ -84,6 +84,7 @@ import {
 } from "./outcome.js";
 import { defaultSignalTerminates, requestSignal, type SignalTransport } from "./signals.js";
 import {
+  ExitCompletionError,
   ProcessErrno,
   ProcessError,
   checkedSignal,
@@ -1181,10 +1182,7 @@ export class WorkerProcessClient {
     try {
       this.announceExit();
     } catch (error) {
-      throw new AggregateError(
-        [revocation.error, error],
-        "process revocation and exit notice both failed",
-      );
+      throw new ExitCompletionError(revocation.error, error);
     }
     throw revocation.error;
   }
