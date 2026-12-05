@@ -638,6 +638,43 @@ const cases: readonly Case[] = [
     argv: ["add", "-A"],
   },
   {
+    // `core.preferSymlinkRefs` writes HEAD so; Git 2.56 warns that the setting is going away.
+    name: "add stages a nested HEAD that links to a packed branch",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      git("-C", "sub", "pack-refs", "--all");
+      rmSync(join(dir, "sub/.git/HEAD"));
+      symlinkSync("refs/heads/main", join(dir, "sub/.git/HEAD"));
+      base(git);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add refuses a nested HEAD whose loose branch cannot be read",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      git("-C", "sub", "pack-refs", "--all", "--no-prune");
+      chmodSync(join(dir, "sub/.git/refs/heads/main"), 0);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add refuses a nested HEAD whose loose branch is a dangling link",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      git("-C", "sub", "pack-refs", "--all");
+      symlinkSync("missing", join(dir, "sub/.git/refs/heads/main"));
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status sorts a file beside a directory by its full name",
+    setup: (_git, dir) => {
+      for (const path of ["a/b", "a.c", "a0"]) write(dir, path, `${path}\n`);
+    },
+    argv: status,
+  },
+  {
     name: "status sorts a nested repository by its name with the slash",
     setup: (git, dir) => (nested(git, dir), write(dir, "sub.z", "z\n"), write(dir, "sub0", "0\n")),
     argv: status,
@@ -704,3 +741,83 @@ test("stash push -u leaves a nested repository's .GIT with core.ignoreCase", asy
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * With `core.ignoreCase`, the index's gitlink `sub` names the directory now spelled `SUB`, with
+ * or without a repository in it. Native Git 2.56's results, recorded on an ext4 casefold
+ * directory: one gitlink at `sub`, which `add -A` keeps and `stash push -u` saves, and the
+ * directory's files left as they were. Native also prints the gitlink's own `A` status line, which
+ * Waffle does not print for any staged gitlink yet.
+ */
+async function renamedGitlink(argv: readonly string[], repository: boolean) {
+  const root = mkdtempSync(join(tmpdir(), "waffle-git-nested-case-"));
+  const dir = join(root, "repo");
+  mkdirSync(dir);
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  git("config", "core.ignorecase", "true");
+  base(git);
+  committed(git, "sub");
+  execFileSync("git", ["add", "sub"], { cwd: dir, env: environment, stdio: "ignore" });
+  if (!repository) rmSync(join(dir, "sub/.git"), { recursive: true });
+  write(dir, "sub/t", "t\n");
+  write(dir, "sub/deep/child", "c\n");
+  write(dir, "y", "y\n");
+  renameSync(join(dir, "sub"), join(dir, "SUB"));
+  const run = await captureGit((invocation) => runGit(caseInsensitive(dir), invocation), {
+    argv,
+    cwd: dir,
+    env: environment,
+  });
+  return { root, dir, git, run };
+}
+
+const gitlinkFiles = ["deep", "deep/child", "t"];
+
+for (const repository of [true, false]) {
+  const spelled = repository ? "a repository" : "a directory";
+
+  test(`status lists no files of ${spelled} staged as sub and spelled SUB`, async () => {
+    const { root, run } = await renamedGitlink(status, repository);
+    try {
+      assert.equal(run.status, 0);
+      assert.doesNotMatch(run.stdout, /SUB/u);
+      assert.match(run.stdout, /^\?\? y$/mu);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`add -A keeps one gitlink for ${spelled} staged as sub and spelled SUB`, async () => {
+    const { root, git, run } = await renamedGitlink(["add", "-A"], repository);
+    try {
+      assert.equal(run.status, 0);
+      assert.equal(
+        git("ls-files", "--stage"),
+        "160000 a6ec5a0462712bab8149e51bb001872a0b14ef11 0\tsub\n" +
+          "100644 975fbec8256d3e8a3797e7a3611380f27c49f4ac 0\ty\n",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`stash push -u leaves ${spelled} staged as sub and spelled SUB`, async () => {
+    const { root, dir, git, run } = await renamedGitlink(["stash", "push", "-u"], repository);
+    try {
+      assert.equal(run.status, 0);
+      assert.equal(git("ls-files", "--stage"), "");
+      const gitlink = "160000 commit a6ec5a0462712bab8149e51bb001872a0b14ef11\tsub\n";
+      assert.equal(git("ls-tree", "-r", "stash@{0}"), gitlink);
+      assert.equal(git("ls-tree", "-r", "stash@{0}^2"), gitlink);
+      assert.equal(git("ls-tree", "-r", "--name-only", "stash@{0}^3"), "y\n");
+      const files = readdirSync(join(dir, "SUB"), { recursive: true }).map(String);
+      assert.deepEqual(
+        files.filter((path) => !path.startsWith(".git")).sort(),
+        gitlinkFiles,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

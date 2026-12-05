@@ -288,15 +288,23 @@ async function listIgnored(context: GitContext, paths: readonly string[]) {
   await context.invocation.stderr(new TextEncoder().encode(text));
 }
 
-const encoder = new TextEncoder();
-
-/** Compare two names by their UTF-8 bytes, as native's `strcmp` orders them. */
+/**
+ * Compare two names by their UTF-8 bytes, as native's `strcmp` orders them, without encoding
+ * them: UTF-8 orders code points, and UTF-16 code units do too once a surrogate, which only a
+ * code point above U+FFFF has, ranks above every other unit.
+ */
 function byteOrder(a: string, b: string) {
-  const left = encoder.encode(a);
-  const right = encoder.encode(b);
-  const at = left.findIndex((byte, index) => byte !== right[index]);
-  if (at >= 0 && at < right.length) return left[at]! - right[at]!;
-  return left.length - right.length;
+  const end = Math.min(a.length, b.length);
+  let at = 0;
+  while (at < end && a.charCodeAt(at) === b.charCodeAt(at)) at++;
+  if (at === end) return a.length - b.length;
+  return codePointRank(a.charCodeAt(at)) - codePointRank(b.charCodeAt(at));
+}
+
+function codePointRank(unit: number) {
+  if (unit >= 0xe000) return unit - 0x800;
+  if (unit >= 0xd800) return unit + 0x2000;
+  return unit;
 }
 
 /**
@@ -355,11 +363,31 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   const exact = directoryOperands(parsed.paths, specs);
   await requireSafeNames(context);
   const rows = await git.statusMatrix({ ...context, nested: true });
-  // Native sorts by full name in bytes, a repository's with its slash: `sub.z` before `sub/`.
-  const selected = rows.filter(([path]) => selectedRow(path, specs, exact));
-  const sorted = selected.sort(([left], [right]) => byteOrder(left, right));
-  await output(context, porcelain(sorted, await conflictStatus(context)));
+  const selected = specs.length ? rows.filter(([path]) => selectedRow(path, specs, exact)) : rows;
+  await output(context, porcelain(byFullName(selected), await conflictStatus(context)));
 }
+
+/**
+ * Native sorts by full name in bytes, a repository's with its slash: `a.c` and `sub.z` before
+ * `a/b` and `sub/`. The walk orders each directory's names, so the rows are usually in order
+ * already, which one pass confirms more cheaply than a sort.
+ */
+function byFullName(rows: git.StatusRow[]) {
+  for (let at = 1; at < rows.length; at++) {
+    if (!inOrder(rows[at - 1]![0], rows[at]![0])) return rows.sort(([a], [b]) => byteOrder(a, b));
+  }
+  return rows;
+}
+
+/**
+ * Whether `a` sorts before `b` in bytes. Their UTF-16 units order as UTF-8's bytes unless the
+ * first that differ are a surrogate and one at U+E000 or above, which only such a `b` can hold.
+ */
+function inOrder(a: string, b: string) {
+  return a < b && (!aboveSurrogates.test(b) || byteOrder(a, b) < 0);
+}
+
+const aboveSurrogates = /[\ue000-\uffff]/;
 
 async function gitConfig(context: GitContext, args: readonly string[]) {
   const { paths } = options(args, ["--local"]);

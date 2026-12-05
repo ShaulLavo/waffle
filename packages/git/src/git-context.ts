@@ -433,15 +433,10 @@ export function porcelain(
   conflicts: ReadonlyMap<string, string> = new Map(),
 ) {
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
-  // A repository at a path the index has a file for is that file changed in type, and native
-  // `index_name_is_other` keeps it out of the untracked list.
-  const indexed = new Set(tracked.filter(([, , , stage]) => stage !== 0).map(([path]) => path));
-  const replaced = (path: string) => path.endsWith("/") && indexed.has(path.slice(0, -1));
+  const changedType = replacedFiles(rows, tracked);
+  const replaced = (path: string) => path.endsWith("/") && changedType.has(path.slice(0, -1));
   const untracked = rows.filter(
     ([path, head, , stage]) => head === 0 && stage === 0 && !replaced(path),
-  );
-  const changedType = new Set(
-    rows.filter(([path]) => replaced(path)).map(([path]) => path.slice(0, -1)),
   );
   return tracked
     .concat(untracked)
@@ -451,6 +446,18 @@ export function porcelain(
         : statusLine(row, changedType.has(row[0])),
     )
     .join("");
+}
+
+/**
+ * The files a repository replaced: a repository at a path the index has a file for is that file
+ * changed in type, and native `index_name_is_other` keeps it out of the untracked list.
+ */
+function replacedFiles(rows: readonly git.StatusRow[], tracked: readonly git.StatusRow[]) {
+  const repositories = rows.filter(([path]) => path.endsWith("/"));
+  if (!repositories.length) return new Set<string>();
+  const indexed = new Set(tracked.filter(([, , , stage]) => stage !== 0).map(([path]) => path));
+  const names = repositories.map(([path]) => path.slice(0, -1));
+  return new Set(names.filter((name) => indexed.has(name)));
 }
 
 function quote(path: string): string {

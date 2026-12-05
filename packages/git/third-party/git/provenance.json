@@ -35,7 +35,7 @@
       "Compare an index with an all-zero trailer by the SHA-1 of its bytes before replacing it",
       "Write loose objects to a temporary file renamed into place, claimed by an empty exclusive create with up to 16384 names and held for signal cleanup through writeBlob's cache before its bytes are written",
       "Skip .git entries and the metadata directory in the work-tree walker",
-      "When statusMatrix is asked to, never enter a directory the index has a gitlink for, and list a directory holding its own repository, whose .git it finds under any case with core.ignoreCase, with no index entries or gitlink for it, as one untracked row, walking only what HEAD has inside it, read as a directory by the ignore check and beside the tracked rows at its path",
+      "When statusMatrix is asked to, never enter a directory the index has a gitlink for, under any case with core.ignoreCase, and list a directory holding its own repository, whose .git it finds under any case with core.ignoreCase, with no index entries or gitlink for it, as one untracked row, walking only what HEAD has inside it, read as a directory by the ignore check and beside the tracked rows at its path",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
       "Escape quotes and backslashes in config subsection names in every header written",

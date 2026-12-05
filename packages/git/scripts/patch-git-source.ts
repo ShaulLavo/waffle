@@ -750,9 +750,23 @@ function parseBuffer(buffer) {
     this.fs = fs;`,
     patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
     // Waffle: list a repository inside the work tree as one entry; see readdir. The set holds
-    // the directories inside such repositories that the walk entered.
+    // the directories inside such repositories that the walk entered, once there are any.
     this.nested = nested ? new Set() : undefined;
+    this._enclosed = false;
     this.fs = fs;`,
+  },
+  {
+    // The marks readdir sets, declared with the others so every entry keeps one shape.
+    pristine: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;`,
+    patched: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;
+        // Waffle: set by GitWalkerFs#readdir.
+        this._inside = false;
+        this._nested = false;
+        this._walker = walker;`,
   },
   {
     pristine: `  async readdir(entry) {
@@ -760,13 +774,20 @@ function parseBuffer(buffer) {
     const filepath = entry._fullpath;
 `,
     patched: `  // Waffle: the index's gitlinks and the directories it has entries under, a gitlink's
-  // included, read once per walk, with core.ignoreCase.
-  async _index() {
+  // included, read once per walk, lowercased with core.ignoreCase. Only a directory that lists
+  // .git, or any directory with core.ignoreCase, needs them.
+  _index(fold) {
+    this._indexed ??= this._readIndex(fold);
+    return this._indexed
+  }
+
+  _readIndex(fold) {
     const { fs, gitdir, cache } = this;
-    this._indexed ??= GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+    return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const gitlinks = new Set();
       const directories = new Set();
-      for (const [path, entry] of index.entriesMap) {
+      for (const [name, entry] of index.entriesMap) {
+        const path = fold ? name.toLowerCase() : name;
         if (entry.mode === 0o160000) {
           gitlinks.add(path);
           directories.add(path);
@@ -777,41 +798,51 @@ function parseBuffer(buffer) {
           end = path.lastIndexOf('/', end - 1);
         }
       }
-      const config = await GitConfigManager.get({ fs, gitdir });
-      return { gitlinks, directories, ignoreCase: await config.get('core.ignorecase') }
-    });
-    return this._indexed
+      return { gitlinks, directories, key: fold ? path => path.toLowerCase() : path => path }
+    })
   }
 
   // Waffle: whether a listing has .git, under any case with core.ignoreCase.
-  async _listsGit(names) {
+  _listsGit(names, fold) {
     if (names.includes('.git')) return true
-    if (!(await this._index()).ignoreCase) return false
-    return names.some(name => name.toLowerCase() === '.git')
+    return fold && names.some(name => name.length === 4 && name.toLowerCase() === '.git')
   }
 
   // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
   async _nestedEntry(entry, hooks) {
     const filepath = entry._fullpath;
-    if ((await this._index()).directories.has(filepath)) return
+    const { directories, key } = await this._index(hooks.ignoreCase);
+    if (directories.has(key(filepath))) return
     if (!(await hooks.nestedRepository(join(this.dir, filepath)))) return
     entry._nested = true;
+    this._enclose(filepath);
+  }
+
+  // Waffle: a directory whose entries statusMatrix lists only where HEAD has them.
+  _enclose(filepath) {
+    if (!this.nested) return
     this.nested.add(filepath);
+    this._enclosed = true;
   }
 
   async readdir(entry) {
     const filepath = entry._fullpath;
-    // Waffle: an entry inside a repository the work tree holds, which statusMatrix lists only
-    // where HEAD has it.
-    const parent = filepath.includes('/') ? filepath.slice(0, filepath.lastIndexOf('/')) : '.';
-    if (this.nested?.has(parent)) entry._inside = true;
+    // Waffle: an entry inside a repository the work tree holds or under a gitlink, which
+    // statusMatrix lists only where HEAD has it.
+    const slash = this._enclosed ? filepath.lastIndexOf('/') : 0;
+    if (slash > 0 && this.nested.has(filepath.slice(0, slash))) entry._inside = true;
     if ((await entry.type()) !== 'tree') return null
     // Waffle: native treat_directory. A directory the index has a gitlink for is that one
-    // entry, whose files are never listed; one the index has nothing under that holds a
-    // repository of its own (the nestedRepository hook) is one untracked entry.
-    const gitlink = this.nested && (await this._index()).gitlinks.has(filepath);
+    // entry, whose files are listed only where HEAD has them: statusMatrix marks it from the
+    // staged entry, and with core.ignoreCase a spelling the index does not have is found here.
+    // One the index has nothing under that holds a repository of its own (the
+    // nestedRepository hook) is one untracked entry.
+    if (entry._inside) this._enclose(filepath);
     const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
-    if (entry._inside) this.nested.add(filepath);
+    if (this.nested && filepath !== '.' && hooks?.ignoreCase) {
+      const { gitlinks, key } = await this._index(true);
+      if (gitlinks.has(key(filepath))) this._enclose(filepath);
+    }
 `,
   },
   {
@@ -822,23 +853,24 @@ function parseBuffer(buffer) {
 `,
     patched: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
-    // Waffle: see the treat_directory note above. A gitlink's directory is still read, as
-    // checkout's walk reads it, so stash push refuses a name it cannot read before it writes.
-    if (gitlink) return []
-    // Native stats \`.git\`, which a case-insensitive filesystem finds under any case.
+    // Waffle: see the treat_directory note above. Native stats \`.git\`, which a
+    // case-insensitive filesystem finds under any case.
     const candidate = this.nested && !entry._inside && filepath !== '.' && hooks;
-    if (candidate && (await this._listsGit(names))) await this._nestedEntry(entry, hooks);
+    if (candidate && this._listsGit(names, hooks.ignoreCase)) await this._nestedEntry(entry, hooks);
 `,
   },
   {
     pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
       map: async function (filepath, [head, workdir, stage]) {`,
     patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
-      // Waffle: a row may stand for two, a tracked path and the repository now at it.
+      // Waffle: map may give two rows, a tracked path's and the repository's now at it, as an
+      // array of rows rather than one row, which starts with its path.
       reduce: async (parent, children) => {
-        const rows = children.flat();
+        const rows = flat(children);
         if (parent === undefined) return rows
-        return (parent.waffleRows ?? [parent]).concat(rows)
+        if (typeof parent[0] === 'string') rows.unshift(parent);
+        else rows.unshift(...parent);
+        return rows
       },
       map: async function (filepath, [head, workdir, stage]) {
         // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
@@ -863,20 +895,33 @@ function parseBuffer(buffer) {
 
         // Waffle: a repository inside the work tree; see GitWalkerFs#readdir. Ignore rules hide
         // its row as they hide an untracked directory, whatever HEAD has under it.
-        const stagedLink = workdir?._nested && stage && (await stage.type()) === 'commit';
-        const ignoredRepository = async () =>
-          !shouldIgnore &&
-          (await GitIgnoreManager.isIgnored({
-            fs,
-            dir,
-            gitdir: updatedGitdir,
-            filepath: \`\${filepath}/\`,
-          }));
-        const listed = workdir?._nested && !stagedLink && !(await ignoredRepository());
-        const nested = listed ? [\`\${filepath}/\`, 0, 2, 0] : undefined;
-        if (nested && !stage && (!head || (await head.type()) !== 'blob')) return nested
+        let nested;
+        if (workdir && workdir._nested) {
+          const stagedLink = stage && (await stage.type()) === 'commit';
+          const ignored =
+            stagedLink ||
+            (!shouldIgnore &&
+              (await GitIgnoreManager.isIgnored({
+                fs,
+                dir,
+                gitdir: updatedGitdir,
+                filepath: \`\${filepath}/\`,
+              })));
+          if (!ignored) nested = [\`\${filepath}/\`, 0, 2, 0];
+          if (nested && !stage && (!head || (await head.type()) !== 'blob')) return nested
+        }
 
         const [headType, workdirType, stageType] = await Promise.all([`,
+    core: true,
+  },
+  {
+    // A gitlink's directory is a submodule's work tree. With \`nested\`, as native's untracked
+    // walk never enters one, the walk lists only what HEAD has under it, as under a repository
+    // the index has nothing under. Its own row and HEAD's rows are as before.
+    pristine: `        const isBlob = [headType, workdirType, stageType].includes('blob');`,
+    patched: `        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
+        if (stageType === 'commit' && workdir) workdir._walker._enclose(filepath);
+        const isBlob = [headType, workdirType, stageType].includes('blob');`,
     core: true,
   },
   {
@@ -884,7 +929,7 @@ function parseBuffer(buffer) {
         return [filepath, ...result]`,
     patched: `        result.shift(); // remove leading undefined entry
         // Waffle: a file HEAD or the index has where a repository now is keeps its own row.
-        if (nested) return { waffleRows: [[filepath, ...result], nested] }
+        if (nested) return [[filepath, ...result], nested]
         return [filepath, ...result]`,
     core: true,
   },

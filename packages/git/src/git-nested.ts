@@ -1,4 +1,4 @@
-import { checkRefnameFormat } from "#isomorphic-git";
+import { checkRefnameFormat, readLooseRef } from "#isomorphic-git";
 import { searchable } from "./git-context";
 import type { GitFilesystem } from "./git-types";
 
@@ -33,9 +33,8 @@ export async function nestedRepository(fs: GitFilesystem, path: string, gitdir: 
 export async function nestedHead(fs: GitFilesystem, path: string) {
   const found = await nestedGitdir(fs, path);
   if (!found || found.unreadable) return undefined;
-  const head = await readText(fs, `${found.gitdir}/HEAD`);
-  if (head === undefined) return undefined;
-  const oid = await resolveContents(fs, found.gitdir, head);
+  // A ref native cannot read, such as one without read permission, resolves to nothing.
+  const oid = await resolveHead(fs, found.gitdir).catch(() => undefined);
   if (oid === undefined || /^0{40}$/u.test(oid)) return undefined;
   return oid;
 }
@@ -56,35 +55,36 @@ function looseObjectId(contents: string) {
 }
 
 /**
- * Native `refs_resolve_ref_unsafe` from a ref's contents: an object ID, or `ref:` and a name
- * whose loose file `files_ref_path` places, else its `packed-refs` line in the common
- * directory, followed, at most five reads from `HEAD`.
+ * Native `refs_resolve_ref_unsafe` for `HEAD`: each ref read loose where `files_ref_path` places
+ * it, with `files_read_raw_ref` (`readLooseRef`: a link to a name under `refs/` is a symbolic
+ * ref, and only a missing file or a directory falls back), else from the common directory's
+ * `packed-refs`, and followed, at most five reads.
  */
-async function resolveContents(fs: GitFilesystem, gitdir: string, head: string) {
+async function resolveHead(fs: GitFilesystem, gitdir: string) {
   const common = await commonDir(fs, gitdir);
-  let contents = head;
-  for (let reads = 1; contents.startsWith("ref:"); reads++) {
+  let contents = await readLooseRef(fs.promises, gitdir, "HEAD");
+  for (let reads = 1; contents?.startsWith("ref:"); reads++) {
     const ref = symbolicTarget(contents);
     if (ref === undefined || reads === 5) return undefined;
-    const loose = await readText(fs, refPath(gitdir, common, ref));
-    if (loose === undefined) return packedRef(fs, common, ref);
-    contents = loose;
+    const [base, name] = refPath(gitdir, common, ref);
+    contents = await readLooseRef(fs.promises, base, name);
+    if (contents === undefined) return packedRef(fs, common, ref);
   }
-  return looseObjectId(contents);
+  return contents === undefined ? undefined : looseObjectId(contents);
 }
 
 /**
- * Native `files_ref_path`: a worktree's own refs (`refs/worktree/`, `refs/bisect/`,
- * `refs/rewritten/` and root refs such as `ORIG_HEAD`) in its gitdir, another worktree's under
- * `worktrees/<name>/`, the main worktree's under `main-worktree/`, every other ref in the common
- * directory.
+ * Native `files_ref_path`, as the directory and the name below it: a worktree's own refs
+ * (`refs/worktree/`, `refs/bisect/`, `refs/rewritten/` and root refs such as `ORIG_HEAD`) in its
+ * gitdir, another worktree's under `worktrees/<name>/`, the main worktree's under
+ * `main-worktree/`, every other ref in the common directory.
  */
-function refPath(gitdir: string, common: string, ref: string) {
+function refPath(gitdir: string, common: string, ref: string): readonly [string, string] {
   const other = /^worktrees\/([^/]+)\/(.*)$/su.exec(ref);
-  if (other && worktreeRef(other[2]!)) return `${common}/worktrees/${other[1]}/${other[2]}`;
+  if (other && worktreeRef(other[2]!)) return [`${common}/worktrees/${other[1]}`, other[2]!];
   const main = /^main-worktree\/(.*)$/su.exec(ref);
-  if (main && worktreeRef(main[1]!)) return `${common}/${main[1]}`;
-  return worktreeRef(ref) ? `${gitdir}/${ref}` : `${common}/${ref}`;
+  if (main && worktreeRef(main[1]!)) return [common, main[1]!];
+  return [worktreeRef(ref) ? gitdir : common, ref];
 }
 
 /** Native `is_current_worktree_ref`. */
