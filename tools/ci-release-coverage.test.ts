@@ -269,11 +269,47 @@ function npmClosureFixture(cwd: string) {
 function traceTail(cwd: string): string {
   const trace = join(cwd, "release-trace.log");
   try {
-    return readFileSync(trace, "utf8").split("\n").slice(-80).join("\n");
+    return (
+      readFileSync(trace, "utf8").trimEnd().split("\n").slice(-80).join("\n") ||
+      "(trace unavailable)"
+    );
   } catch {
     return "(trace unavailable)";
   }
 }
+
+function processSnapshot(rootPid: number): string {
+  let ps;
+  try {
+    ps = Bun.spawnSync(["ps", "-ww", "-eo", "pid,ppid,pgid,stat,etime,command"], {
+      timeout: 250,
+      killSignal: "SIGKILL",
+    });
+  } catch (error) {
+    return `process snapshot failed: ${error}`;
+  }
+  if (!ps.success) return `process snapshot failed (ps: ${ps.signalCode ?? ps.exitCode})`;
+  const [header, ...rows] = ps.stdout.toString().trimEnd().split("\n");
+  const processes = rows.map((line) => {
+    const [pid, ppid] = line.trim().split(/\s+/, 2);
+    return { pid: Number(pid), ppid: Number(ppid), line };
+  });
+  const children = new Map<number, number[]>();
+  for (const { pid, ppid } of processes) {
+    const siblings = children.get(ppid);
+    if (siblings) siblings.push(pid);
+    else children.set(ppid, [pid]);
+  }
+  const pids = new Set([rootPid]);
+  for (const pid of pids) {
+    for (const child of children.get(pid) ?? []) pids.add(child);
+  }
+  const owned = processes.filter(({ pid }) => pids.has(pid));
+  if (!owned.length) return "(release shell and descendants absent from process snapshot)";
+  return [header].concat(owned.map(({ line }) => line)).join("\n");
+}
+
+class ReleaseShellTimeoutError extends Error {}
 
 async function releaseShell(
   command: string[],
@@ -287,28 +323,22 @@ set -x
 `;
   let state = "(process state unavailable)";
   const script = join(options.cwd, "release-step.sh");
+  const trace = join(options.cwd, "release-trace.log");
+  writeFileSync(trace, "");
   writeFileSync(script, prefix + command[2]);
   const child = startOwned(["bash", script], {
     cwd: options.cwd,
-    env: { ...env, RELEASE_TRACE: join(options.cwd, "release-trace.log") },
+    env: { ...env, RELEASE_TRACE: trace, TMPDIR: options.cwd },
     output: "pipe",
     timeoutMs: options.timeoutMs ?? 20_000,
     onDeadline: () => {
-      try {
-        const ps = Bun.spawnSync(["ps", "-eo", "pid,ppid,pgid,stat,etime,cmd"]);
-        const rows = ps.stdout.toString().split("\n");
-        state = rows
-          .filter((line, index) => index === 0 || Number(line.trim().split(/\s+/)[2]) === child.pid)
-          .join("\n");
-      } catch (error) {
-        state = `process snapshot failed: ${error}`;
-      }
+      state = processSnapshot(child.pid);
     },
   });
   const result = await child.result;
   if (result.timedOut)
-    throw new Error(
-      `Release shell timed out.\nProcess state:\n${state}\nTrace tail:\n${traceTail(options.cwd)}\n${result.stderr}`,
+    throw new ReleaseShellTimeoutError(
+      `Release shell timed out.\nProcess state:\n${state}\nTrace tail:\n${traceTail(options.cwd)}\nStderr:\n${result.stderr}`,
     );
   return result;
 }
@@ -319,19 +349,25 @@ test("release shell reports startup stalls and retires descendants", async () =>
     const pidFile = join(cwd, "child.pid");
     let failure = "";
     try {
-      await releaseShell(["bash", "-c", `sleep 300 & echo $! > "${pidFile}"; wait`], {
-        cwd,
-        env: { ...process.env, BASH_ENV: "/nonexistent" },
-        timeoutMs: 500,
-      });
+      await releaseShell(
+        ["bash", "-c", `sleep 300 & printf '%s %s\\n' "$$" "$!" > "${pidFile}"; wait`],
+        {
+          cwd,
+          env: { ...process.env, BASH_ENV: "/nonexistent" },
+          timeoutMs: 500,
+        },
+      );
     } catch (error) {
       failure = String(error);
     }
-    expect(failure).toContain("Trace tail:");
-    expect(failure).toContain("sleep 300");
-    expect(failure).toContain("Process state:");
-    const pid = Number(readFileSync(pidFile, "utf8"));
+    const [shellPid, pid] = readFileSync(pidFile, "utf8").trim().split(" ").map(Number);
+    if (!shellPid || !pid) throw new Error("Missing release fixture PIDs");
     expect(() => process.kill(pid, 0)).toThrow();
+    const [state, trace] = failure.split("\nProcess state:\n")[1]?.split("\nTrace tail:\n") ?? [];
+    expect(state ?? "").toMatch(new RegExp(`^\\s*${pid}\\s+${shellPid}\\s+.* sleep 300$`, "m"));
+    expect(trace?.split("\nStderr:\n")[0] ?? "").toMatch(
+      /^\++ \d+\.\d+ .*\/release-step\.sh:\d+: sleep 300$/m,
+    );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -437,10 +473,8 @@ gh() {
     expect(tampered.exitCode).not.toBe(0);
     expect(tampered.stderr).toContain("Existing uploaded source asset differs");
   } catch (error) {
-    throw new Error(
-      `Release test failed.\nProcess state: shell already retired unless shown below.\nTrace tail:\n${traceTail(cwd)}`,
-      { cause: error },
-    );
+    if (error instanceof ReleaseShellTimeoutError) throw error;
+    throw new Error(`Release test failed.\nTrace tail:\n${traceTail(cwd)}`, { cause: error });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -562,10 +596,8 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     for (const file of [npm.archive, npm.receipt, "SHA256SUMS"])
       expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${npm.directory}/${file}`);
   } catch (error) {
-    throw new Error(
-      `Release test failed.\nProcess state: shell already retired unless shown below.\nTrace tail:\n${traceTail(cwd)}`,
-      { cause: error },
-    );
+    if (error instanceof ReleaseShellTimeoutError) throw error;
+    throw new Error(`Release test failed.\nTrace tail:\n${traceTail(cwd)}`, { cause: error });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
