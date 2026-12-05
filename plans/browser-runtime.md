@@ -63,8 +63,8 @@ the kernel's own takeover and shutdown deadlines.
 
 ### Disposal after a startup aborted by its ownership signal
 
-Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after the
-lost-reply disposal fix. Found in review of #990 (2026-12-05); it reproduces on `main`.
+Status: **Merged in [#1004](https://github.com/ShaulLavo/waffle/pull/1004)**: `drainForDisposal`
+returns once the filesystem's own disposal began. Found in review of #990 (2026-12-05).
 
 A `workspaceOwnership.signal` that is already aborted stops the filesystem's Workers and frees the
 page correctly, but a later `runtime.dispose()` rejects with `EBADF`: disposal drains a host client
