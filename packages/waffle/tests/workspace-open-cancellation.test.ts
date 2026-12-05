@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -11,6 +11,9 @@ import {
 import { createBrowserWorkspacesApi, type WorkspaceSession } from "../workspaces.js";
 import { FakeLocks, installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 /*
  * Each case holds one step of open() and aborts inside it. The open must reject with EINTR while

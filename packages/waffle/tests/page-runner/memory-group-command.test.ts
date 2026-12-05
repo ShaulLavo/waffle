@@ -8,6 +8,15 @@ import { checkedMemoryGroupControl } from "./memory-group-controls-runner.js";
 import { FakeDriver, type FakeCommand } from "./fake-driver.js";
 import { runPageSuite } from "../../testing/page-runner/suite-host.js";
 import { retireCommandGroup } from "../../scripts/owned-command.js";
+import { CHILD_LIMIT_MS, testCap } from "../subprocess-caps.ts";
+
+/**
+ * A hang cap, not a speed check: the fake compiler is a shell process a loaded host can take
+ * seconds to start, so the guard only catches one that never starts. Every test runs at most one
+ * child at a time, and the compiler's start guard is the longest child limit.
+ */
+const compilerStartCapMs = 30_000;
+setDefaultTimeout(testCap(1, compilerStartCapMs));
 
 const disposal = "memory group members | guard: A live page runtime already owns this page";
 const ids = memoryGroupAdapter.inventory().map((entry) => entry.id);
@@ -113,6 +122,7 @@ async function invoke(resultPath: string, root: string): Promise<number> {
         PROCESS_SCRATCH_ROOT: "",
         STORAGE_SCRATCH_ROOT: root,
       },
+      timeout: CHILD_LIMIT_MS,
       stdout: "ignore",
       stderr: "ignore",
     },
@@ -125,24 +135,29 @@ async function invoke(resultPath: string, root: string): Promise<number> {
   }
 }
 
-test("ios-safari branches before original fixture and desktop allocation", async () => {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cli-"));
+// Runs the browser runner twice, one after the other.
+test(
+  "ios-safari branches before original fixture and desktop allocation",
+  async () => {
+    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cli-"));
 
-  try {
-    const resultPath = join(root, "result.json");
-    expect(await invoke(resultPath, root)).toBe(3);
-    expect(await Bun.file(resultPath).json()).toEqual({
-      suite: "memory-group",
-      exit: 3,
-      precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
-    });
-    expect(await readdir(root)).toEqual(["result.json"]);
-    expect(await invoke(join(resultPath, "cannot-create.json"), root)).toBe(2);
-    expect(await readdir(root)).toEqual(["result.json"]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+    try {
+      const resultPath = join(root, "result.json");
+      expect(await invoke(resultPath, root)).toBe(3);
+      expect(await Bun.file(resultPath).json()).toEqual({
+        suite: "memory-group",
+        exit: 3,
+        precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
+      });
+      expect(await readdir(root)).toEqual(["result.json"]);
+      expect(await invoke(join(resultPath, "cannot-create.json"), root)).toBe(2);
+      expect(await readdir(root)).toEqual(["result.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  testCap(2),
+);
 
 test("browser control checker rejects a disposal-only fake result as full coverage", async () => {
   const result = await host({ result: { disposal } });
@@ -161,13 +176,6 @@ async function retireTestProducer(parentFile: string): Promise<void> {
   const pid = Number(await Bun.file(parentFile).text());
   if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) await retireCommandGroup(pid);
 }
-
-/**
- * A hang cap, not a speed check: the fake compiler is a shell process a loaded host can take
- * seconds to start, so the guard only catches one that never starts.
- */
-const compilerStartCapMs = 30_000;
-setDefaultTimeout(60_000);
 
 /** Cancels the fixture's compile once the fake compiler starts, `startDelay` seconds in. */
 async function cancelFixtureCompile(startDelay: number): Promise<void> {
