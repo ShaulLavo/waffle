@@ -1416,7 +1416,17 @@ test("broker disposal tells the held lanes about every transport it drops", asyn
   expect(changed).toContain(image.pid);
 });
 
-test("broker disposal drops every transport and unsubscribes when a listener throws", async () => {
+/** Every error inside `error`, through nested AggregateErrors. */
+function failuresIn(error: unknown): unknown[] {
+  if (!(error instanceof AggregateError)) return [error];
+  return error.errors.flatMap((inner: unknown) => failuresIn(inner));
+}
+
+/**
+ * An adopted root and an unreaped child, both holding transports, with the worker broker's
+ * transport listener and, optionally, its pump and the supervisor's disposal made to throw.
+ */
+async function failingDisposal(options: { pump?: boolean; supervisor?: boolean } = {}) {
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations);
   const reap = Promise.withResolvers<void>();
@@ -1424,31 +1434,64 @@ test("broker disposal drops every transport and unsubscribes when a listener thr
   f.supervisor.kill(image.pid, 9);
   image.unwound();
   await until(() => !f.workers.includes(image.worker), "image stop");
-  // The adopted root and the unreaped child both hold transports.
   expect(admitted(f, f.root.pid)).toBeDefined();
   expect(admitted(f, image.pid)).toBeDefined();
-  const transports = Reflect.get(f.broker, "transport") as object;
-  const options = Reflect.get(transports, "options") as { onTransportChanged(pid: number): void };
-  const onTransportChanged = options.onTransportChanged;
-  const failure = new Error("listener failed");
+  const transports = Reflect.get(f.broker, "transport") as {
+    pump(): void;
+    dropTransport(pid: number): void;
+  };
+  const listener = Reflect.get(transports, "options") as { onTransportChanged(pid: number): void };
+  const onTransportChanged = listener.onTransportChanged;
+  const listenerFailure = new Error("listener failed");
   let thrown = false;
-  options.onTransportChanged = (pid) => {
+  listener.onTransportChanged = (pid) => {
     if (!thrown) {
       thrown = true;
-      throw failure;
+      throw listenerFailure;
     }
     onTransportChanged(pid);
   };
+  // As a collected child's transport is dropped by the pump disposal runs first.
+  if (options.pump) transports.pump = () => transports.dropTransport(image.pid);
+  const supervisorFailure = new Error("supervisor listener failed");
+  const supervisor = Reflect.get(f.broker, "supervisor") as { dispose(): void };
+  const disposeSupervisor = supervisor.dispose.bind(supervisor);
+  // A supervisor disposes once: a listener failing during it throws only from the first call.
+  if (options.supervisor)
+    supervisor.dispose = () => {
+      supervisor.dispose = disposeSupervisor;
+      disposeSupervisor();
+      throw supervisorFailure;
+    };
   const first = await f.broker.dispose().then(
     () => undefined,
     (error: unknown) => error,
   );
   await f.broker.dispose().catch(() => {});
   expect(thrown).toBe(true);
-  expect(first).toBe(failure);
+  // Disposal finished every step: both transports dropped, unsubscribed, pipes disposed.
   expect(admitted(f, f.root.pid)).toBeUndefined();
   expect(admitted(f, image.pid)).toBeUndefined();
   expect(Reflect.get(transports, "stopListening")).toBeUndefined();
+  expect(Reflect.get(Reflect.get(f.broker, "pipes"), "disposed")).toBe(true);
+  return { failures: failuresIn(first), listenerFailure, supervisorFailure };
+}
+
+test("broker disposal finishes its teardown when a transport listener throws", async () => {
+  const { failures, listenerFailure } = await failingDisposal();
+  expect(failures).toEqual([listenerFailure]);
+});
+
+test("broker disposal reports both a transport listener's and the supervisor's failure", async () => {
+  const { failures, listenerFailure, supervisorFailure } = await failingDisposal({
+    supervisor: true,
+  });
+  expect(failures).toEqual([listenerFailure, supervisorFailure]);
+});
+
+test("broker disposal finishes its teardown when a transport its pump drops throws", async () => {
+  const { failures, listenerFailure } = await failingDisposal({ pump: true });
+  expect(failures).toEqual([listenerFailure]);
 });
 
 test("a lane handed out through the broker's transportFor stays charged after a refusal", async () => {

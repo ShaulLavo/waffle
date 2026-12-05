@@ -73,6 +73,24 @@ function observeSharedOutcome(
   if (signal) supervisor.observeSignal(pid, signal);
 }
 
+/** Run every teardown step whatever the others throw, and return what they threw, in order. */
+export function attemptEach(steps: readonly (() => unknown)[]): unknown[] {
+  const failures: unknown[] = [];
+  for (const step of steps)
+    try {
+      step();
+    } catch (error) {
+      failures.push(error);
+    }
+  return failures;
+}
+
+/** Throw a single failure as it is, and several as one AggregateError. */
+export function throwFailures(failures: readonly unknown[], message: string): void {
+  if (failures.length > 1) throw new AggregateError(failures, message);
+  if (failures.length) throw failures[0];
+}
+
 export interface WorkerProcessBrokerOptions {
   /** Reuse the host's supervisor and executable registry, including its legacy Bun children. */
   supervisor(): Promise<ProcessSupervisor>;
@@ -1039,7 +1057,8 @@ export class WorkerProcessBroker {
         if (!(error instanceof ProcessError)) throw error;
       }
     }
-    this.pump();
+    // A listener that throws while the pump drops a transport still leaves the rest of disposal.
+    const failures = attemptEach([() => this.pump()]);
     for (const [pid, transport] of this.transports) {
       if (transport.resources.length === 0) {
         wakeWorkerProcess(transport);
@@ -1059,21 +1078,14 @@ export class WorkerProcessBroker {
     this.execOwners.clear();
     // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it. A
     // listener that throws still leaves every transport dropped and the broker unsubscribed.
-    const failures: unknown[] = [];
-    for (const pid of Array.from(this.transports.keys())) {
-      try {
-        this.dropTransport(pid);
-      } catch (error) {
-        failures.push(error);
-      }
-    }
+    const dropped = attemptEach(
+      Array.from(this.transports.keys(), (pid) => () => this.dropTransport(pid)),
+    );
     this.directories.clear();
     this.failedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1)
-      throw new AggregateError(failures, "Process transport listeners failed during disposal");
+    throwFailures(failures.concat(dropped), "Process transport listeners failed during disposal");
   }
   private trace(
     transport: WorkerProcessTransport,

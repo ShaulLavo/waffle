@@ -47,7 +47,7 @@ import {
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { WorkerProcessBroker } from "../proc/worker-broker.js";
+import { attemptEach, throwFailures, WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
@@ -1405,11 +1405,9 @@ export class BrowserProcessBroker {
       } catch (error) {
         this.fences.set(pid, Promise.reject(error));
       }
-    try {
-      this.transport.dispose();
-    } finally {
-      this.supervisor?.dispose();
-    }
+    // Both run whatever the other throws; disposal reports every failure after its full teardown.
+    const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()];
+    throwFailures(attemptEach(steps), "Process broker suspension failed");
   }
   async quiesce(): Promise<void> {
     await this.transport.settled();
@@ -1488,7 +1486,7 @@ export class BrowserProcessBroker {
     return this.owners.dispose(() => (this.disposing ??= this.disposeProcesses()));
   }
   private async disposeProcesses(): Promise<void> {
-    if (!this.suspended) this.suspend();
+    const errors = attemptEach([() => this.suspended || this.suspend()]);
     if (this.activation) {
       try {
         await this.activation;
@@ -1525,7 +1523,6 @@ export class BrowserProcessBroker {
       ),
     );
     if (physicalHandles) stops.push(physicalHandles);
-    const errors: unknown[] = [];
     for (const result of await Promise.allSettled(stops))
       if (result.status === "rejected") errors.push(result.reason);
     try {
