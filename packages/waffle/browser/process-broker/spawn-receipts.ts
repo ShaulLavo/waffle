@@ -31,6 +31,8 @@ export interface SpawnReceiptsHost {
   discard(token: unknown): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** True once `transportFor` handed `transport` out of the page. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   report(error: unknown): void;
 }
 
@@ -150,8 +152,9 @@ export class SpawnReceipts {
           filesystem: filesystem.identity,
         };
         // A refusal may have published the transport before its attach settled, and
-        // `transportFor` may already have handed it out without this lane.
-        if (this.host.registered(payload.transport.pid))
+        // `transportFor` may already have handed it out without this lane. A transport only
+        // published, never handed out, keeps its lane private: it returns once the transport goes.
+        if (this.host.handedOut(payload.transport))
           this.host.filesystem.exposeProcess?.(filesystem.identity.pid);
       },
       (error: unknown) => {

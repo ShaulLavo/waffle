@@ -1416,6 +1416,41 @@ test("broker disposal tells the held lanes about every transport it drops", asyn
   expect(changed).toContain(image.pid);
 });
 
+test("broker disposal drops every transport and unsubscribes when a listener throws", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const reap = Promise.withResolvers<void>();
+  const image = await f.source(reap.promise);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await until(() => !f.workers.includes(image.worker), "image stop");
+  // The adopted root and the unreaped child both hold transports.
+  expect(admitted(f, f.root.pid)).toBeDefined();
+  expect(admitted(f, image.pid)).toBeDefined();
+  const transports = Reflect.get(f.broker, "transport") as object;
+  const options = Reflect.get(transports, "options") as { onTransportChanged(pid: number): void };
+  const onTransportChanged = options.onTransportChanged;
+  const failure = new Error("listener failed");
+  let thrown = false;
+  options.onTransportChanged = (pid) => {
+    if (!thrown) {
+      thrown = true;
+      throw failure;
+    }
+    onTransportChanged(pid);
+  };
+  const first = await f.broker.dispose().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  await f.broker.dispose().catch(() => {});
+  expect(thrown).toBe(true);
+  expect(first).toBe(failure);
+  expect(admitted(f, f.root.pid)).toBeUndefined();
+  expect(admitted(f, image.pid)).toBeUndefined();
+  expect(Reflect.get(transports, "stopListening")).toBeUndefined();
+});
+
 test("a lane handed out through the broker's transportFor stays charged after a refusal", async () => {
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations);

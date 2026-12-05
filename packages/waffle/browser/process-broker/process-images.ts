@@ -256,12 +256,22 @@ export class ProcessImages {
     private readonly host: ImageHost,
   ) {}
 
+  /** Transports `handOut` gave away: a lane attached to one later has left the runtime too. */
+  readonly #handedOut = new WeakSet<WorkerProcessTransport>();
+
   /** `pid`'s admitted transport, handed out: its lanes, and an exec successor's, stay charged. */
   handOut(pid: number): WorkerProcessTransport | undefined {
     const transport = this.owners.transport.get(pid);
-    const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
+    if (!transport) return undefined;
+    this.#handedOut.add(transport);
+    const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
     if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
     return transport;
+  }
+
+  /** True once `transportFor` handed `transport` out. */
+  handedOut(transport: WorkerProcessTransport): boolean {
+    return this.#handedOut.has(transport);
   }
 
   readonly #heldLanes = new HeldLanes(

@@ -98,6 +98,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     registered: () => false,
     discard: (token) => options.discard?.(token),
     rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => errors.push(error),
   });
   /** Image keys the owner reported dropped, and each channel's key. */

@@ -199,6 +199,7 @@ export class BrowserProcessBroker {
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       discard: (token) => this.descriptors.discard().discard(token),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
+      handedOut: (transport) => this.images.handedOut(transport),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();
@@ -1404,8 +1405,11 @@ export class BrowserProcessBroker {
       } catch (error) {
         this.fences.set(pid, Promise.reject(error));
       }
-    this.transport.dispose();
-    this.supervisor?.dispose();
+    try {
+      this.transport.dispose();
+    } finally {
+      this.supervisor?.dispose();
+    }
   }
   async quiesce(): Promise<void> {
     await this.transport.settled();

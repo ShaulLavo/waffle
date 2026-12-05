@@ -1057,12 +1057,23 @@ export class WorkerProcessBroker {
     }
     this.rejectedCleanup.clear();
     this.execOwners.clear();
-    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it.
-    for (const pid of Array.from(this.transports.keys())) this.dropTransport(pid);
+    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it. A
+    // listener that throws still leaves every transport dropped and the broker unsubscribed.
+    const failures: unknown[] = [];
+    for (const pid of Array.from(this.transports.keys())) {
+      try {
+        this.dropTransport(pid);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
     this.directories.clear();
     this.failedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Process transport listeners failed during disposal");
   }
   private trace(
     transport: WorkerProcessTransport,

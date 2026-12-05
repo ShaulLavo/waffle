@@ -19,6 +19,8 @@ export interface OwnerRootsHost {
   discard(token: unknown): void;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** See `SpawnReceiptsHost.handedOut`. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -64,6 +66,7 @@ export class OwnerRoots {
       registered: (pid) => broker.registered(pid),
       discard: (token) => broker.discard(token),
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
+      handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;

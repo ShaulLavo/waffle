@@ -976,6 +976,43 @@ test("a filesystem adapter that refunds inside its attach rollback cannot refund
   );
 }, 30_000);
 
+test("a refused spawn's lane returns once its transport drops when nothing handed it out", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    // The page refuses every spawned child before its filesystem attach settles, so the refusal
+    // publishes each child's transport first. Nothing hands a transport out.
+    const broker=(await commandOwners.get(runtime)()).broker;
+    Reflect.get(broker,"options").onError=()=>{};
+    Reflect.get(Reflect.get(broker,"transport"),"options").beforeAdmit=()=>{throw new Error("admission refused")};
+    const lanes=()=>Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root").length;
+    ${settled}
+    const counts=[];
+    for (let run=0;run<5;run++) {
+      await runtime.run("/usr/bin/cat",["/hello"]).catch(()=>{});
+      ${settled}
+      counts.push(lanes());
+    }
+    // Each refused child's lane returns once its transport drops: the charges do not grow.
+    const deadline=Date.now()+15_000;
+    while (lanes()>counts[0]&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
+    assert.ok(lanes()<=counts[0],JSON.stringify(counts.concat(lanes())));
+    assert.equal(Reflect.get(broker,"options").processesPrivate?.(),true);
+    await runtime.dispose();
+  `);
+}, 30_000);
+
 test("an embedder launch that throws keeps the lane it was handed", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
