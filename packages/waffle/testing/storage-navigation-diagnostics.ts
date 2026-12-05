@@ -23,6 +23,22 @@ export type NavigationServerEvent =
 /** The newest browser log bytes a case keeps: a crash report or backtrace fits, a chatty run does not. */
 const browserLogLimit = 64 * 1024;
 
+/** A kept browser log line's bytes, with the newline that joins it into the report. */
+function storedBytes(line: string): number {
+  return Buffer.byteLength(line) + 1;
+}
+
+/** `text`, or its last `limit` UTF-8 bytes, marked as cut, when it is longer. */
+function newestBytes(text: string, limit: number): string {
+  const bytes = Buffer.from(text);
+  if (bytes.byteLength <= limit) return text;
+  const marker = "[cut] ";
+  let start = bytes.byteLength - (limit - marker.length);
+  // Start on a character: skip UTF-8 continuation bytes (0b10xxxxxx).
+  while ((bytes[start]! & 0xc0) === 0x80) start++;
+  return marker + bytes.subarray(start).toString();
+}
+
 export class NavigationDiagnostics {
   private events: string[] = [];
   private capacity = 96;
@@ -34,14 +50,16 @@ export class NavigationDiagnostics {
 
   /**
    * Keep a browser log line, such as the browser's native stderr or its exit report, verbatim
-   * apart from color codes. Only the newest `browserLogLimit` bytes stay.
+   * apart from color codes. Only the newest `browserLogLimit` bytes stay, counted as stored with
+   * their newline; a single longer line keeps its last bytes.
    */
   browserLog(line: string): void {
     const clean = stripVTControlCharacters(line).trimEnd();
-    this.browserLines.push(`+${Date.now() - this.started}ms ${clean}`);
-    this.browserBytes += Buffer.byteLength(clean) + 1;
-    while (this.browserBytes > browserLogLimit && this.browserLines.length > 1) {
-      this.browserBytes -= Buffer.byteLength(this.browserLines.shift()!) + 1;
+    const stored = newestBytes(`+${Date.now() - this.started}ms ${clean}`, browserLogLimit - 1);
+    this.browserLines.push(stored);
+    this.browserBytes += storedBytes(stored);
+    while (this.browserBytes > browserLogLimit) {
+      this.browserBytes -= storedBytes(this.browserLines.shift()!);
       this.browserDropped++;
     }
   }

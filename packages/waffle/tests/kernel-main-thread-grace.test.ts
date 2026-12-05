@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import { mainThreadGrace } from "../vfs/worker/main-thread-grace.js";
 import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
 
 // The kernel's dispose and failed-init replies let its owner stop the Worker. Each waits for a
 // main-thread round trip first, so WebKit has finished delivering every IndexedDB reply the
-// kernel observed (vfs/worker/main-thread-grace.ts).
+// kernel observed (vfs/worker/main-thread-grace.ts). The wait is bounded.
 
 const restores: (() => void)[] = [];
 
@@ -12,40 +13,44 @@ afterEach(() => {
   for (const restore of restores.splice(0).reverse()) restore();
 });
 
-/** A `navigator.locks` whose `query()` answers only when the test says so. */
-function heldQueries() {
-  const pending: (() => void)[] = [];
-  const locks = {
-    query: () => {
-      const { promise, resolve } = Promise.withResolvers<{ held: []; pending: [] }>();
-      pending.push(() => resolve({ held: [], pending: [] }));
-      return promise;
-    },
-  };
+function installNavigator(value: object): void {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    writable: true,
-    value: { locks },
-  });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value });
   restores.push(() => {
     if (previous) Object.defineProperty(globalThis, "navigator", previous);
     else Reflect.deleteProperty(globalThis, "navigator");
+  });
+}
+
+/** A `navigator.locks` whose `query()` answers only when the test says so, logging both. */
+function heldQueries(log: string[]) {
+  const pending: (() => void)[] = [];
+  installNavigator({
+    locks: {
+      query: () => {
+        log.push("query");
+        const { promise, resolve } = Promise.withResolvers<{ held: []; pending: [] }>();
+        pending.push(() => resolve({ held: [], pending: [] }));
+        return promise;
+      },
+    },
   });
   return {
     get waiting() {
       return pending.length;
     },
     answer: () => {
+      log.push("answered");
       for (const resolve of pending.splice(0)) resolve();
     },
   };
 }
 
-/** Run `request` and report its reply once the kernel hands it to the owner. */
-function deliveredReply(host: VfsKernelWorkerHost, request: KernelWorkerRequest) {
+/** Run `request`; its reply is logged when the kernel hands it to the owner. */
+function deliveredReply(host: VfsKernelWorkerHost, request: KernelWorkerRequest, log: string[]) {
   let reply: KernelWorkerResponse | undefined;
   const done = host.handleRequest(request, 0, async (handled) => {
+    log.push(`reply ${request.type}`);
     reply = handled.response;
   });
   return { done, reply: () => reply };
@@ -59,52 +64,63 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
-test("a dispose reply waits for the main thread's answer, and other replies do not", async () => {
-  const queries = heldQueries();
+test("a dispose reply goes out only after the main thread's answer; init's does not wait", async () => {
+  const log: string[] = [];
+  const queries = heldQueries(log);
   const host = new VfsKernelWorkerHost();
-  const init = deliveredReply(host, {
-    id: 1,
-    type: "init",
-    config: { mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }] },
-  });
+  const init = deliveredReply(
+    host,
+    { id: 1, type: "init", config: { mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }] } },
+    log,
+  );
   await init.done;
   expect(init.reply()?.ok).toBe(true);
-  expect(queries.waiting).toBe(0);
 
-  const dispose = deliveredReply(host, { id: 2, type: "dispose" });
+  const dispose = deliveredReply(host, { id: 2, type: "dispose" }, log);
   await until(() => queries.waiting === 1, "the dispose grace query");
-  await Bun.sleep(20);
-  expect(dispose.reply()).toBeUndefined();
   queries.answer();
   await dispose.done;
   expect(dispose.reply()).toEqual({ id: 2, ok: true });
+  expect(log).toEqual(["reply init", "query", "answered", "reply dispose"]);
 }, 30_000);
 
-test("a failed init reply waits for the main thread's answer", async () => {
-  const queries = heldQueries();
+test("a failed init reply goes out only after the main thread's answer", async () => {
+  const log: string[] = [];
+  const queries = heldQueries(log);
   const host = new VfsKernelWorkerHost();
-  const init = deliveredReply(host, {
-    id: 1,
-    type: "init",
-    config: { mounts: [{ at: "/", type: "no-such-filesystem" }] },
-  } as unknown as KernelWorkerRequest);
+  const init = deliveredReply(
+    host,
+    {
+      id: 1,
+      type: "init",
+      config: { mounts: [{ at: "/", type: "no-such-filesystem" }] },
+    } as unknown as KernelWorkerRequest,
+    log,
+  );
   await until(() => queries.waiting === 1, "the failed init grace query");
-  await Bun.sleep(20);
-  expect(init.reply()).toBeUndefined();
   queries.answer();
   await init.done;
   expect(init.reply()?.ok).toBe(false);
+  expect(log).toEqual(["query", "answered", "reply init"]);
 }, 30_000);
 
-test("a dispose reply needs no grace where the scope has no Web Locks", async () => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: {} });
-  restores.push(() => {
-    if (previous) Object.defineProperty(globalThis, "navigator", previous);
-    else Reflect.deleteProperty(globalThis, "navigator");
-  });
+test("a query that never answers delays a dispose reply by the bound, unordered", async () => {
+  const log: string[] = [];
+  heldQueries(log);
   const host = new VfsKernelWorkerHost();
-  const dispose = deliveredReply(host, { id: 1, type: "dispose" });
+  const dispose = deliveredReply(host, { id: 1, type: "dispose" }, log);
   await dispose.done;
   expect(dispose.reply()).toEqual({ id: 1, ok: true });
+  expect(log).toEqual(["query", "reply dispose"]);
+}, 30_000);
+
+test("the grace reports whether the main thread answered", async () => {
+  installNavigator({});
+  expect(await mainThreadGrace()).toBe(false);
+  installNavigator({ locks: { query: () => Promise.reject(new Error("refused")) } });
+  expect(await mainThreadGrace()).toBe(false);
+  installNavigator({ locks: { query: () => new Promise(() => {}) } });
+  expect(await mainThreadGrace(10)).toBe(false);
+  installNavigator({ locks: { query: async () => ({ held: [], pending: [] }) } });
+  expect(await mainThreadGrace()).toBe(true);
 }, 30_000);

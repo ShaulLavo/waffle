@@ -224,13 +224,18 @@ from the file and function strings each `WTFCrashWithInfo` call passes, and from
 `IDBConnectionProxy`'s member offsets. WebKit reports the crash only after the core dump is
 written, 85 to 190 s later with the large Wasm reservations, so the page looks hung until then.
 
-**Fix.** Before the kernel sends the reply that lets its owner stop it (`dispose`, or a failed
-`init`), it waits for one main-thread round trip (`vfs/worker/main-thread-grace.ts`,
-`navigator.locks.query()`, which WebKit answers through the main thread). The main thread runs
-one task at a time, so every IndexedDB reply the kernel has already observed has then finished
-its delivery there, the same guarantee as an RCU grace period. The workspace catalog read now
-settles on its transaction's `complete`, so its commit is observed too.
-`tests/kernel-main-thread-grace.test.ts` holds that both replies wait for the round trip.
+**Fix.** Before the kernel sends a message that lets its owner stop it, it waits for one
+main-thread round trip (`vfs/worker/main-thread-grace.ts`, `navigator.locks.query()`, which WebKit
+answers through the main thread). Those messages are the `dispose` reply, a failed `init` reply,
+and the `owner-lost` notification after a cooperative takeover, which follows that takeover's
+receipts. The main thread runs one task at a time, so an answered round trip proves that every
+IndexedDB reply the kernel had already observed has finished its delivery there, the same
+guarantee as an RCU grace period. It says nothing about replies the kernel has not observed
+yet. The wait is bounded at 1 s. A scope without Web Locks, a rejected query, or one still
+unanswered by then lets the message go out with no ordering guarantee at all, so a stuck lock
+manager can't hold disposal. The workspace catalog read now settles on its transaction's
+`complete`, so its commit is observed too. `tests/kernel-main-thread-grace.test.ts` and the
+takeover case in `tests/vfs-owner-review-regressions.test.ts` hold the ordering.
 
 **Evidence.** WebKit 2370 with the runner, WebKit and `stress-ng --cpu 8` pinned to 4 CPUs:
 
@@ -252,9 +257,14 @@ taskset -c 0-3 env STORAGE_TEST_FILTER="IndexedDB independent workspaces" STORAG
 kill %1
 ```
 
-Not covered: an IndexedDB request the kernel stopped waiting for (a cancelled open) can still
-be answered while its Worker is torn down. That needs a disposal during an abandoned startup
-racing a reply, and it ends once Playwright ships a WebKit with 324808@main.
+The runs above exercise disposal only: the two case families named there. The failed-`init` and
+takeover paths are covered by unit tests, not by loaded browser runs.
+
+Not covered: replies the kernel stops waiting for before they arrive can still be answered while
+its Worker is torn down. One case is an open cancelled by a disposal during an abandoned startup.
+Another is a failed IndexedDB operation: `runTx` (`vfs/diskfs/idb-disk.ts`) settles on the
+transaction's `error` event, before WebKit delivers the abort that follows. Each needs a teardown
+racing that reply. Both go away once Playwright ships a WebKit with 324808@main.
 
 ## Known cleanup limit
 

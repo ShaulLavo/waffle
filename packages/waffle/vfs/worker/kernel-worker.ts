@@ -961,7 +961,12 @@ export class VfsKernelWorkerHost {
         this.dispatcher.sealAdmission(false);
       },
       closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
-      reportLost: (message) => this.reportOwnerLost(message),
+      // The page stops this Worker on hearing of the loss: the main thread first finishes
+      // delivering every storage reply the closing disks observed.
+      reportLost: async (message) => {
+        await mainThreadGrace();
+        this.reportOwnerLost(message);
+      },
     });
   }
 

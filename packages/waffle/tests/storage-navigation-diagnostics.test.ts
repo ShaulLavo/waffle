@@ -56,6 +56,39 @@ test("a case keeps the newest browser log bytes and reports them after its event
   expect(Buffer.byteLength(kept)).toBeLessThan(66 * 1024);
 });
 
+/** The browser log lines a report keeps, with the newline that joins each. */
+function keptBrowserBytes(report: string): number {
+  const lines = report.slice(report.indexOf("Browser log (pw:browser)")).split("\n").slice(1);
+  return lines
+    .filter((line) => !/^\d+ earlier browser log line\(s\) dropped$/.test(line))
+    .reduce((total, line) => total + Buffer.byteLength(line) + 1, 0);
+}
+
+test("the browser log keeps at most its cap of stored bytes, however many lines arrive", () => {
+  const diagnostics = new NavigationDiagnostics();
+  const payload = "y".repeat(1000);
+  for (let index = 0; index < 500; index++)
+    diagnostics.browserLog(`pw:browser [pid=7][err] ${index} ${payload}`);
+  const kept = keptBrowserBytes(diagnostics.report("webkit indexeddb: chatty case"));
+  expect(kept).toBeLessThanOrEqual(64 * 1024);
+  // Eviction counts what it stored: it never frees more than it removes.
+  expect(kept).toBeGreaterThan(62 * 1024);
+});
+
+test("a single browser log line longer than the cap keeps its newest bytes", () => {
+  const diagnostics = new NavigationDiagnostics();
+  diagnostics.browserLog("pw:browser [pid=7][err] EARLIER");
+  // Multi-byte characters, so the cut must land on a character boundary.
+  diagnostics.browserLog(`pw:browser [pid=7][err] HEAD ${"é€".repeat(30_000)} TAIL`);
+  const report = diagnostics.report("webkit indexeddb: huge line");
+  expect(report).not.toContain("EARLIER");
+  expect(report).not.toContain("HEAD");
+  expect(report).toContain(" TAIL");
+  expect(report).toContain("[cut] ");
+  expect(report).not.toContain("\uFFFD");
+  expect(keptBrowserBytes(report)).toBeLessThanOrEqual(64 * 1024);
+});
+
 test("the browser log forwarder hands Playwright's pw:browser lines to its sink until restored", () => {
   const { debug } = createRequire(import.meta.resolve("playwright"))(
     "playwright-core/lib/utilsBundle",
