@@ -83,8 +83,10 @@ request asks again. Without a handler, a takeover releases at once. Give `reques
 `timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
 
 When a runtime's disposal begins, it first asks its filesystem kernel to end every wait that only
-another owner or a change could end: waits for another owner's workspace lock, a startup's
-included, which fail `ECANCELED`, and watch reads, which end. From then on the kernel may go
+another owner, a change or the page could end. Waits for another owner's workspace lock, a
+startup's included, fail `ECANCELED`. File lock waits, a guest's `flock` or `fcntl` included, fail
+`EINTR`, and so does any later one that would block. Watch reads end, and a watch opened later ends
+at once. A takeover request the page's release handler has not decided is declined. From then on the kernel may go
 `filesystem.shutdownTimeoutMs` (default 10,000 ms) without answering while any request waits on it,
 final flush included; each answer restarts that time. Waits on guest code, such as an open
 filesystem section, never count. A kernel still silent then, or one that cannot be sent that first

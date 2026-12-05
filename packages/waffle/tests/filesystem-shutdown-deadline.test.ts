@@ -3,6 +3,7 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { workspaceLockName } from "../vfs/diskfs/workspace-lock.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { createRuntime } from "../index.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { Errno } from "../vfs/errno.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { pageReport } from "./fixtures/page-process.js";
@@ -54,9 +55,8 @@ function deadlineRuntime(onDispose?: (dispose: () => Promise<void>) => Promise<v
   });
 }
 
-/** A runtime over a healthy kernel that records its shutdown request and its stop. */
-function recordedRuntime(filesystem: { storage?: "memory" | "indexeddb"; name?: string } = {}) {
-  const events: string[] = [];
+/** A healthy in-realm kernel that records its shutdown request, its watch reads and its stop. */
+function recordingKernel(events: string[]): () => Worker {
   const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
   class Recording extends Kernel {
     override postMessage(message: KernelWorkerRequest): void {
@@ -65,9 +65,15 @@ function recordedRuntime(filesystem: { storage?: "memory" | "indexeddb"; name?: 
       super.postMessage(message);
     }
   }
+  return () => new Recording() as unknown as Worker;
+}
+
+/** A runtime over a healthy kernel that records its shutdown request and its stop. */
+function recordedRuntime(filesystem: { storage?: "memory" | "indexeddb"; name?: string } = {}) {
+  const events: string[] = [];
   const runtime = createRuntime({
     filesystem: { storage: "memory", ...filesystem, shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Recording() as unknown as Worker },
+    workers: { fs: recordingKernel(events) },
   });
   return { runtime, events };
 }
@@ -246,7 +252,7 @@ test("a startup waiting on another owner's workspace lock is cancelled, never fa
   expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
 });
 
-test("a kernel that cannot be asked to end its parked waits is failed, so disposal never waits on them", async () => {
+test("a kernel that cannot be asked to end its parked waits is failed, and disposal reports it", async () => {
   await otherOwnerHolds("queued");
   let refusing = false;
   const refused: string[] = [];
@@ -278,12 +284,90 @@ test("a kernel that cannot be asked to end its parked waits is failed, so dispos
   // From here on the kernel cannot be sent anything, the request that ends its parked waits first.
   refusing = true;
   const disposal = outcome(runtime.dispose());
-  // The other owner never lets go: disposal must not wait for it. The loss is the state's report.
-  expect(await disposal).toBe("resolved");
+  // The other owner never lets go: disposal must not wait for it, and the final sync never ran.
+  const loss = await disposal;
+  expect(loss).toMatchObject({ code: "OWNER_LOST" });
+  expect(String(loss)).toMatch(/writes it had not synced may be lost/);
   expect(refused[0]).toBe("endParkedWaits");
   expect(await mount).toMatchObject({ code: "OWNER_LOST" });
   expect(runtime.filesystem.state).toMatchObject({ status: "disposed" });
   expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
+});
+
+// A file lock wait waits on another holder, not the kernel: disposal fails it EINTR, as Linux does
+// for a process being torn down, whether it blocked before disposal or tries to after.
+test.each(["before disposal", "from a disposal hook"])(
+  "a file lock wait started %s fails EINTR and never stops the healthy kernel",
+  async (when) => {
+    const { runtime, events } = recordedRuntime();
+    await runtime.filesystem.ready();
+    const root = await runtime.filesystem.root("/");
+    const holder = await root.open("locked", { access: "readwrite", create: true });
+    await holder.lock({ style: "flock", type: "exclusive" });
+    const waiter = await root.open("locked", { access: "readwrite" });
+    const wait = () => outcome(waiter.lock({ style: "flock", type: "exclusive", wait: true }));
+    let blocked = when === "before disposal" ? wait() : undefined;
+    // A later request's answer shows the kernel took up the lock request.
+    await runtime.filesystem.stat("/");
+    runtime.onDispose(async () => {
+      blocked ??= wait();
+      await pastDeadline();
+      events.push("hook");
+    });
+    expect(await outcome(runtime.dispose())).toBe("resolved");
+    expect(await blocked).toMatchObject({ errno: Errno.EINTR });
+    expect(events).toEqual(["hook", "shutdown", "stop"]);
+  },
+);
+
+test("an undecided takeover consent is declined at disposal and never spends the deadline", async () => {
+  installFakeBrowserStorage();
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "consent" });
+  const events: string[] = [];
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<"release">();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    filesystem: { shutdownTimeoutMs: DEADLINE_MS },
+    workspaceOwnership: {
+      // The page never decides while disposal runs; its late answer changes nothing.
+      onReleaseRequest: () => {
+        asked.resolve();
+        return answer.promise;
+      },
+      releaseTimeoutMs: DEADLINE_MS * 100,
+    },
+    workers: { fs: recordingKernel(events) },
+  });
+  restores.push(() => answer.resolve("release"));
+  await runtime.filesystem.ready();
+  await runtime.filesystem.writeFile("/kept.txt", "kept");
+  const takeover = outcome(api.requestTakeover(id));
+  await asked.promise;
+  expect(await outcome(runtime.dispose())).toBe("resolved");
+  expect(events).toEqual(["shutdown", "stop"]);
+  answer.resolve("release");
+  expect(await takeover).toBe("resolved");
+  // The final sync ran: a successor reads what the runtime wrote.
+  const session = await api.open(id, { writable: false });
+  expect(new TextDecoder().decode((await session.filesystem.readFile("kept.txt")).bytes)).toBe(
+    "kept",
+  );
+  await session.close();
+});
+
+test("a watch first read from a disposal hook ends, never failing on a released handle", async () => {
+  const { runtime, events } = recordedRuntime();
+  await runtime.filesystem.ready();
+  const root = await runtime.filesystem.root("/");
+  let read: Promise<unknown> | undefined;
+  runtime.onDispose(() => {
+    read = root.watch()[Symbol.asyncIterator]().next();
+  });
+  expect(await outcome(runtime.dispose())).toBe("resolved");
+  expect(await read).toEqual({ done: true, value: undefined });
+  expect(events).toEqual(["shutdown", "stop"]);
 });
 
 // Without the deadline each of these waits on the kernel for good and keeps the page.

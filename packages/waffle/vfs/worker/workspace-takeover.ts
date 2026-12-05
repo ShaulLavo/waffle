@@ -74,12 +74,15 @@ export class WorkspaceTakeover {
   private retirement: Retirement | undefined;
   private closing = false;
   private readonly coordinator: TakeoverCoordinator;
+  /** Rejects once disposal ends every consent still waiting on the page. */
+  private readonly consentEnded = Promise.withResolvers<never>();
 
   private constructor(
     private readonly kernel: RetiringKernel,
     private readonly channel: CoordinationChannel,
   ) {
     this.coordinator = new TakeoverCoordinator(channel);
+    this.consentEnded.promise.catch(() => {});
     this.coordinator.registerOwner({
       ownerId: crypto.randomUUID(),
       ownsVolume: (workspace) => this.owns(workspace),
@@ -96,6 +99,18 @@ export class WorkspaceTakeover {
   /** Resolves once the retirement under way, if any, has replied and reported any loss. */
   async settled(): Promise<void> {
     await this.retirement?.settled;
+  }
+
+  /**
+   * Disposal began: join no later request, and decline a consent the page has not decided, so no
+   * wait on the page's answer outlasts it. A retirement already committed to release goes on and
+   * replies to its requests.
+   */
+  endConsent(): void {
+    this.closing = true;
+    this.consentEnded.reject(
+      new TakeoverDeclinedError("declined", "The runtime is being disposed"),
+    );
   }
 
   /**
@@ -165,10 +180,13 @@ export class WorkspaceTakeover {
    */
   private async consent(): Promise<readonly MountedDiskHandle[]> {
     const expiresAt = this.kernel.releaseDeadline();
+    const ended = this.consentEnded.promise;
     try {
-      await this.kernel.holdMounts(expiresAt);
+      await Promise.race([this.kernel.holdMounts(expiresAt), ended]);
       const owned = this.kernel.ownedDisks();
-      if (expiresAt !== undefined) await this.kernel.askRelease(workspacesOf(owned), expiresAt);
+      if (expiresAt !== undefined) {
+        await Promise.race([this.kernel.askRelease(workspacesOf(owned), expiresAt), ended]);
+      }
       return owned;
     } catch (error) {
       this.kernel.resume();

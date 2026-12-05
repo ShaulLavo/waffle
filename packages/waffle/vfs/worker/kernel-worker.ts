@@ -257,13 +257,19 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * The page is disposing: end what never ends by itself. A waiting or later workspace lock fails
-   * instead of waiting, and every watch ends, settling each parked watch read; a later watch ends
-   * at once. From then on every request this kernel holds is its own bounded work.
+   * The page is disposing: end every wait that only another owner, a change or the page could end.
+   * A waiting or later workspace lock fails ECANCELED instead of waiting. A blocked or later file
+   * lock wait, the page's or a guest's, fails EINTR. A takeover consent the page has not decided is
+   * declined, and no later takeover request is joined. Every watch ends, settling each parked watch
+   * read, and a later watch ends at once. From then on every request this kernel holds is its own
+   * bounded work. Guest pipe, terminal and socket waits end with their lanes, which the page
+   * detaches when disposal suspends its processes.
    */
   private async endParkedWaits(): Promise<void> {
     this.parkedWaitsEnded = true;
     this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
+    this.engine.locks.interruptWaits();
+    this.takeover?.endConsent();
     for (const { controller } of this.hostWatches.values()) controller.abort();
     this.hostWatches.clear();
     await this.remote.endWatches();
@@ -944,7 +950,7 @@ export class VfsKernelWorkerHost {
    * kernel answers none: a mount finishing during disposal starts no responder.
    */
   private serveTakeover(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.parkedWaitsEnded) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
       // A runtime still starting cannot checkpoint through its filesystem: it is not asked.

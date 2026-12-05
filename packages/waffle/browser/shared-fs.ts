@@ -132,7 +132,8 @@ export interface SharedFilesystemOptions {
   /** Aggregate memory budget shared by every tmpfs mount. */
   readonly filesystemBudget?: FilesystemRuntimeOptions["filesystemBudget"];
   /**
-   * Once disposal has ended the kernel's lock waits and watch reads, how long the kernel may go
+   * Once disposal has ended the kernel's parked waits (workspace and file locks, watch reads,
+   * undecided takeover consent), how long the kernel may go
    * without answering while a request waits on it, final sync included, before its Worker is
    * stopped (default 10,000 ms, at most 2,147,483,647). Each answer restarts it; waits on guest
    * code never count. Writes the kernel had not synced may be lost.
@@ -502,8 +503,11 @@ export class SharedFilesystem {
   private shuttingDown = false;
   /** Armed while a request waits on the kernel during disposal; each answer restarts it. */
   private shutdownDeadline: ReturnType<typeof setTimeout> | undefined;
-  /** The kernel ran past its shutdown deadline and was failed: disposal reports this. */
-  private shutdownExpired: VfsOwnerLostError | undefined;
+  /**
+   * Disposal itself failed the kernel as lost: it ran past its deadline, or it could not be asked
+   * to end its parked waits. Disposal reports this, since the final sync may never have run.
+   */
+  private shutdownLoss: VfsOwnerLostError | undefined;
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -1159,27 +1163,29 @@ export class SharedFilesystem {
     try {
       this.stopWorkers();
     } catch (stop) {
-      throw this.unstoppedAfterDeadline(stop);
+      throw this.unstoppedAfterLoss(stop);
     } finally {
       // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
       this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
       this.transitionState({ status: "disposed" });
     }
     if (outcome.failed) throw outcome.error;
-    // A kernel failed at its deadline may have answered nothing: its loss is the result.
-    if (this.shutdownExpired) throw this.shutdownExpired;
+    // A kernel disposal failed may have answered nothing: its loss is the result.
+    if (this.shutdownLoss) throw this.shutdownLoss;
   }
 
   /**
-   * Disposal began. First the kernel is asked to end every wait that only another owner or a
-   * change could end: workspace lock waits, a startup's included, and watch reads. After that,
+   * Disposal began. First the kernel is asked to end every wait that only another owner, a change
+   * or the page could end: workspace and file lock waits, a startup's included, watch reads and an
+   * undecided takeover consent. After that,
    * everything that waits on the kernel is its own bounded work: requests already in flight, lane
    * releases, the drain, and the shutdown with its final sync. `shutdownTimeoutMs` then bounds how
    * long the kernel may go without answering while any request waits on it; every answer restarts
    * it, and nothing runs it while no request waits, so guest code, such as an open filesystem
    * section, a consumer's stop or an `onDispose` hook, never spends it. A kernel still silent at
    * the deadline, or one that cannot even be asked to end its waits, is failed as lost: every wait
-   * on it rejects with that loss, its lanes wake, and its Workers are stopped.
+   * on it rejects with that loss, its lanes wake, its Workers are stopped, and disposal reports it,
+   * since its final sync may never have run.
    */
   beginShutdown(): void {
     if (this.shuttingDown) return;
@@ -1191,27 +1197,31 @@ export class SharedFilesystem {
       if (awaiting > 0) this.armShutdownDeadline();
     };
     if (host.awaiting > 0) this.armShutdownDeadline();
-    void host.endParkedWaits().catch(() => {});
+    try {
+      void host.endParkedWaits().catch(() => {});
+    } catch (lost) {
+      this.shutdownLoss = lost as VfsOwnerLostError;
+    }
   }
 
   private armShutdownDeadline(): void {
     if (this.shutdownDeadline !== undefined || this.kernelStopped || this.ownershipLost) return;
     this.shutdownDeadline = setTimeout(() => {
       this.shutdownDeadline = undefined;
-      this.shutdownExpired = new VfsOwnerLostError(
+      this.shutdownLoss = new VfsOwnerLostError(
         `VFS kernel answered nothing for ${this.shutdownTimeoutMs} ms while disposal waited on it, ` +
           "so the page stops it; writes it had not synced may be lost",
       );
-      this.host.fail(this.shutdownExpired);
+      this.host.fail(this.shutdownLoss);
     }, this.shutdownTimeoutMs);
   }
 
-  /** A stop that failed after the deadline reports the kernel's loss beside its own failure. */
-  private unstoppedAfterDeadline(stop: unknown): unknown {
-    if (!this.shutdownExpired) return stop;
+  /** A stop that failed after disposal failed the kernel reports that loss beside its own failure. */
+  private unstoppedAfterLoss(stop: unknown): unknown {
+    if (!this.shutdownLoss) return stop;
     return new AggregateError(
-      [this.shutdownExpired, stop],
-      "VFS kernel missed its shutdown deadline and could not be stopped; the page stays reserved",
+      [this.shutdownLoss, stop],
+      "VFS kernel was failed as lost during disposal and could not be stopped; the page stays reserved",
     );
   }
 

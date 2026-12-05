@@ -153,10 +153,17 @@ export class RemoteObjectTable {
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);
     if (method === "watch" && encoded.kind === "remote") {
+      if (this.watchesEnded) return this.endedWatch(encoded.ref.handle, result as object);
       this.watches.add(encoded.ref.handle);
-      if (this.watchesEnded) await this.closeWatches();
     }
     return encoded;
+  }
+
+  /** A watch opened once watches ended is closed and answered as no watch: the page's iterator ends. */
+  private async endedWatch(handle: number, watch: object): Promise<RemoteValue> {
+    this.release(handle);
+    await closeRemote(watch).catch(() => {});
+    return { kind: "value", value: undefined };
   }
 
   private resolveArg(arg: unknown): unknown {

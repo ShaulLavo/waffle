@@ -555,17 +555,20 @@ export class VfsWorkerHostClient {
   }
 
   /**
-   * Ask the kernel to end every parked wait: workspace lock waits and watch reads. A kernel that
-   * cannot be asked would hold them for good, so a failed send fails it as lost.
+   * Ask the kernel to end every parked wait: workspace and file lock waits, watch reads and
+   * undecided takeover consent. A kernel that cannot be asked would hold them for good, so a
+   * failed send fails it as lost and throws that loss.
    */
   endParkedWaits(): Promise<void> {
     try {
       return this.send({ type: "endParkedWaits" }) as Promise<void>;
     } catch {
-      this.fail(
-        new VfsOwnerLostError("VFS Kernel Worker could not be asked to end its parked waits"),
+      const lost = new VfsOwnerLostError(
+        "VFS Kernel Worker could not be asked to end its parked waits, so the page stops it; " +
+          "writes it had not synced may be lost",
       );
-      return Promise.reject(this.fatal);
+      this.fail(lost);
+      throw lost;
     }
   }
 
@@ -763,21 +766,25 @@ export class VfsWorkerHostClient {
     const signal = name === "watch" ? options.signal : undefined;
     const sent =
       name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
-    let opened: Promise<number> | undefined;
+    // A kernel that ended its watches answers a later watch with no iterator: it ends at once.
+    let opened: Promise<number | undefined> | undefined;
     const open = () => {
-      opened ??= this.callRemote(handle, name, sent).then((it) => this.handleOf(it));
+      opened ??= this.callRemote(handle, name, sent).then((it) =>
+        it === undefined ? undefined : this.handleOf(it),
+      );
       return opened;
     };
     const finish = async () => {
       const it = await open();
-      await this.callRemote(it, "return", []).catch(() => {});
+      if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
       return { done: true as const, value: undefined };
     };
     signal?.addEventListener("abort", () => void finish(), { once: true });
     const iterator = {
       next: async () => {
-        if (signal?.aborted) return finish();
-        return this.callRemote(await open(), "next", []);
+        const it = signal?.aborted ? undefined : await open();
+        if (it === undefined) return finish();
+        return this.callRemote(it, "next", []);
       },
       return: finish,
       [Symbol.asyncIterator]: () => iterator,
