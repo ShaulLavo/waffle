@@ -66,6 +66,9 @@ export interface FileStat {
   ctime: FileTime;
   /** Absent means unsupported, not mode zero. */
   mode?: number;
+  /** The inode's owner. Absent when the filesystem records no ownership. */
+  uid?: number;
+  gid?: number;
   /** True only for procfs's own `/proc/self` symlink, never a user symlink. */
   readonly procSelf?: true;
 }
@@ -194,6 +197,9 @@ export interface FileSystem {
   permissions?(handle: FileHandle): FilePermissions | undefined;
   /** Change an inode's permission bits. Zero on success, positive WASI errno on failure. */
   setMode?(handle: FileHandle, mode: number): number;
+  /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.
+   * Absent means the filesystem keeps no mask. */
+  umask?(mask: number): number;
   /** Bytes transferred, or negative WASI errno; errors must not advance the open offset. */
   read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number;
   /** Bytes transferred, or negative WASI errno; partial success returns its byte count. */
@@ -218,12 +224,15 @@ export interface FileSystem {
   /** Atomically create at parent/name; exclusive rejects existing entries. Nonexclusive file
    * creation returns the current entry, even if it appeared after resolve. A file opened this way
    * takes `intent`'s access and flags (read-write without one), since its later retain only
-   * counts a reference. */
+   * counts a reference. `mode` is the permission bits the caller asked for; the filesystem
+   * applies the process umask when it creates the entry. Without one, a file asks 0666 and a
+   * directory 0777, as Preview 1 creation carries no mode. */
   create(
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive?: boolean,
     intent?: RetainIntent,
+    mode?: number,
   ): FileHandle | { error: number };
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };
   unbindSocket(binding: SocketBinding, name: string, lease: number, unlink: boolean): number;

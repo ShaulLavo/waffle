@@ -209,7 +209,14 @@ export class KernelProcessTable {
     }
     this.assertUnusedPid(pid);
     const parent = this.processes.get(ppid);
-    return this.createStaged({ pid, ppid, caller, ...this.membership(parent) });
+    // The child starts with its parent's live mask, as a fork child does.
+    const umask = parent?.caller.umask ?? caller.umask;
+    return this.createStaged({
+      pid,
+      ppid,
+      caller: { ...caller, umask },
+      ...this.membership(parent),
+    });
   }
 
   /**
@@ -286,9 +293,24 @@ export class KernelProcessTable {
     return proc;
   }
 
+  /**
+   * Replace a process's credentials. The file-creation mask is process state, not a
+   * credential, so it keeps the process's live value.
+   */
   setCaller(pid: number, caller: CallerContext): void {
     const proc = this.requireProcess(pid);
-    proc.caller = cloneCaller(caller, pid);
+    proc.caller = { ...cloneCaller(caller, pid), umask: proc.caller.umask };
+  }
+
+  /**
+   * POSIX `umask`: the one live file-creation mask of a process, shared by its threads, applied
+   * by every create, inherited by a spawned child and kept by exec. Returns the previous mask.
+   */
+  exchangeUmask(pid: number, mask: number): number {
+    const proc = this.requireProcess(pid);
+    const previous = proc.caller.umask;
+    proc.caller = { ...proc.caller, umask: mask & 0o777 };
+    return previous;
   }
 
   /**

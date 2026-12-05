@@ -70,19 +70,6 @@ Embedders with a real root cwd must pass it at root creation. Children snapshot
 This is a bootstrap query seam. The consuming guest must initialize its real libc
 cwd before running application code; this import alone does not initialize it.
 
-### Initial process umask
-
-`runtime_proc.umask() -> i32` returns the caller's initial file-creation mask, an integer
-from `0` to `0777`. A dead, disposed, collected or foreign worker-process caller returns
-`-ESRCH` (`-71`).
-
-Like the cwd, the kernel keeps only the initial value. A root starts with `022`. Spawn and
-exec requests may carry `"umask": N`, an integer from `0` to `0777`; anything else returns
-`-EINVAL`. A spawn that omits it inherits the caller's initial umask, and an exec that omits
-it keeps the image's. The live mask belongs to the guest's libc, which reads this import once
-at startup, so a libc spawn wrapper passes its live `umask()` in each request, as it passes
-its current directory.
-
 ### PID
 
 `runtime_proc.getpid: () -> i32` returns the caller's execution handle E. Waits,
@@ -356,7 +343,7 @@ Cancellation and process death do not publish a late completion.
 ## Process image replacement
 
 `runtime_proc.exec(ptr: i32, len: i32) -> i32` replaces the calling process's
-executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, umask?, fds }`, with
+executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
 list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
@@ -1430,8 +1417,8 @@ Missing paths return `ENOENT`, errno 44; denied ancestor search returns `EACCES`
 A target with no read/write grants still has queryable metadata and returns zero with clear
 access bits. Missing descriptor rights return `ENOTCAPABLE`, errno 76, not inode denial.
 Unsupported adapter metadata returns `ENOTSUP`, errno 58. Invalid pointers return `EFAULT`,
-errno 21. Errors leave the output unchanged. This import does not perform open-based inference
-or fetch payloads.
+errno 21. Errors leave the output unchanged. This import does not extend or reinterpret the
+standard 64-byte Preview1 filestat record, perform open-based inference, or fetch payloads.
 
 ## Inode mode mutation
 
@@ -1472,28 +1459,50 @@ returns `EFAULT`, errno 21. An invalid pathname returns `EINVAL`, errno 28. Unkn
 an unfollowed final symlink, a target of an unsupported kind, or a filesystem adapter without mode
 mutation support returns `ENOTSUP`, errno 58.
 
-## Modes in Preview 1 filestat
+## Libc profile imports
 
-`fd_filestat_get` and `path_filestat_get` also report the inode's permission bits, so `stat`,
-`lstat` and `fstat` see real modes without another import or round trip. The 64-byte record has
-four bytes of padding after the one-byte filetype, at offset 20. Waffle writes a little-endian
-u32 there:
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
+inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
+alone.
 
-| Bits    | Meaning                                         |
-| ------- | ----------------------------------------------- |
-| 31      | Set when the word carries a mode                |
-| 0 to 11 | Permission, set-id and sticky bits (`07777`)    |
-| others  | Zero                                            |
+```text
+runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
+runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
+  rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
+runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
+runtime_fs.fd_filestat_get_ext(fd: u32, buf_ptr: u32) -> errno
+runtime_fs.path_filestat_get_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
+  buf_ptr: u32) -> errno
+```
 
-A node with no stored mode, such as a pipe or socket, gets zero. Stock hosts leave the padding
-alone, so a guest that zeroes the record before the call reads zero there and keeps its default
-modes; Waffle's patched libc does this. When the marker is set, the libc also reports the
-virtual principal (uid and gid 1000, see [inode policy](permissions.md)) as the owner.
+The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
+and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the
+mask. A spawned child starts with its parent's mask at the moment of the spawn, and exec keeps
+it, including after a failed exec. A root process starts with `022`.
 
-Preview 1 `path_open` with `O_CREAT` and `path_create_directory` create files `0644` and
-directories `0755`, as Wasmtime and Node do under umask `022`. A guest that wants another mode
-creates exclusively and then calls `runtime_fs.fd_filestat_set_mode` or
-`runtime_fs.path_filestat_set_mode`.
+`path_open_mode` and `path_create_directory_mode` are Preview 1's `path_open` and
+`path_create_directory` with a requested mode. The kernel creates the inode with
+`mode & 07777 & ~umask` in the same operation, so no observer sees another mode and no second
+call needs the set-mode right. An existing file keeps its mode. A creation through a dangling
+final symbolic link gives the target the requested mode. Preview 1's own `path_open` and
+`path_create_directory` request `0666` for files and `0777` for directories, so under the default
+umask they create `0644` and `0755`, as Wasmtime and Node do.
+
+The extended filestat is 80 bytes: the 64-byte Preview 1 record, then four little-endian u32
+words. Preview 1's own record and its padding are unchanged.
+
+| Offset | Field    | Meaning                                              |
+| ------ | -------- | ---------------------------------------------------- |
+| 0      | filestat | The Preview 1 record                                 |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set |
+| 68     | mode     | Permission, set-id and sticky bits (`07777`)         |
+| 72     | uid      | The inode's owner                                    |
+| 76     | gid      | The inode's group                                    |
+
+A descriptor with no inode, such as a pipe, terminal stream or socket, reports flags zero and
+zero words. The rights, lookup flags and errors are those of `fd_filestat_get` and
+`path_filestat_get`.
 
 ## Canonical path query
 

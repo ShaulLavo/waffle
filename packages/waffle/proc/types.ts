@@ -127,28 +127,12 @@ export function checkedProcessCwd(value: unknown): string {
     throw new ProcessError(ProcessErrno.INVAL, "invalid process cwd");
   return value;
 }
-/** A root's file-creation mask, as on Linux. */
-export const DEFAULT_PROCESS_UMASK = 0o022;
-/** A spawn or exec `umask`: an integer permission mask from 0 to 0o777. */
-export function checkedProcessUmask(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0o777)
-    throw new ProcessError(ProcessErrno.INVAL, "invalid process umask");
-  return value;
-}
-/** The request's own `umask`, or the caller's when the request omits it. */
-export function requestedUmask(request: object, inherited: number): number {
-  return objectHasOwn(request, "umask")
-    ? checkedProcessUmask((request as { readonly umask?: unknown }).umask)
-    : inherited;
-}
 export interface SpawnRequest {
   processKind?: ProcessKind;
   executable: string;
   argv: string[];
   env: Record<string, string>;
   cwd: string;
-  /** Initial file-creation mask. Omit to inherit the caller's initial mask. */
-  umask?: number;
   /** 0 creates a foreground job, -1 a background job; positive ids join a job. */
   job: number;
   /** New jobs only; omission preserves independent foreground/background jobs. */

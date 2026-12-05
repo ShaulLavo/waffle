@@ -1118,7 +1118,7 @@ jobs:
           path: |
             packages/tar/.build
             packages/tar/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/wasi/**', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-
       - name: Build and verify tar
         if: steps.select.outputs.tar == 'true'

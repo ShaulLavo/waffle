@@ -125,11 +125,12 @@ export interface VfsWasiFileSystemOptions {
  * genuine kernel OFDs promoted on `retain()`/`create()`.
  */
 /**
- * Preview 1 creation carries no mode. New entries get the modes Wasmtime and Node give them under
- * the usual 022 umask; libc applies any other requested mode with `runtime_fs` (docs/host-abi.md).
+ * Preview 1 creation carries no mode, so it asks what POSIX `creat` and `mkdir -p` ask. The kernel
+ * applies the process umask, so the usual 022 gives the 0644 and 0755 other Preview 1 hosts give.
+ * `runtime_fs.path_open_mode` and `path_create_directory_mode` ask another mode (docs/host-abi.md).
  */
-const PREVIEW1_FILE_MODE = 0o644;
-const PREVIEW1_DIRECTORY_MODE = 0o755;
+const PREVIEW1_FILE_MODE = 0o666;
+const PREVIEW1_DIRECTORY_MODE = 0o777;
 
 export class VfsWasiFileSystem implements FileSystem {
   readonly locks: FileLockSystem;
@@ -543,6 +544,10 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
+  umask(mask: number): number {
+    return this.client.umaskSync(mask);
+  }
+
   private unsupportedMode(handle: FileHandle, mode: number): number {
     if ((mode & 0o6000) !== 0) return 58;
     if ((mode & 0o1000) === 0) return 0;
@@ -791,6 +796,7 @@ export class VfsWasiFileSystem implements FileSystem {
     kind: "file" | "directory" | "socket",
     exclusive = false,
     intent?: RetainIntent,
+    mode?: number,
   ): FileHandle | { error: number } {
     if (!canonical(path.name)) return { error: 28 };
     // Like mknod(S_IFSOCK): only an exclusive create names a socket, and an existing entry is EEXIST.
@@ -802,7 +808,7 @@ export class VfsWasiFileSystem implements FileSystem {
         VfsOpcode.MKDIR_AT,
         loc.rooted ? StatFlagBit.ROOTED : 0,
         BigInt(loc.dirFd),
-        BigInt(PREVIEW1_DIRECTORY_MODE),
+        BigInt((mode ?? PREVIEW1_DIRECTORY_MODE) & 0o7777),
         0n,
         encodePathBytes(loc.relPath),
       );
@@ -864,7 +870,7 @@ export class VfsWasiFileSystem implements FileSystem {
       VfsOpcode.OPENAT,
       flags,
       BigInt(loc.dirFd),
-      BigInt(PREVIEW1_FILE_MODE),
+      BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777),
       0n,
       encodePathBytes(loc.relPath),
     );

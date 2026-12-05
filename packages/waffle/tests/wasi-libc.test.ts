@@ -388,15 +388,9 @@ async function loadLibcFixtureBytes(file: string): Promise<Uint8Array<ArrayBuffe
   return new Uint8Array(await Bun.file(join(fixtures!, file)).arrayBuffer());
 }
 
-const validCwd = (mem: WebAssembly.Memory, ptr: number, cap: number) => {
-  if (cap >= 1) new Uint8Array(mem.buffer, ptr, 1)[0] = 0x2f;
-  return 1;
-};
-
 function runBadCwdStartupCase(
   module: WebAssembly.Module,
   handler: (mem: WebAssembly.Memory, ptr: number, cap: number) => number,
-  umask: () => number = () => 0o022,
 ): { exit: number; stdout: string } {
   const stdout: string[] = [];
   let instanceMemory: WebAssembly.Memory | undefined;
@@ -408,7 +402,6 @@ function runBadCwdStartupCase(
     namespaces: {
       runtime_proc: {
         cwd: (ptr: number, cap: number) => handler(instanceMemory!, ptr >>> 0, cap >>> 0),
-        umask,
       },
     },
     stdout(chunk) {
@@ -490,11 +483,6 @@ async function assertInvalidCwdExitsBeforeConstructors(entry: CommandCwdGuestSpe
     expect(result.exit, `${entry.label}: ${bad.label}`).toBe(71);
     expect(result.stdout, `${entry.label}: ${bad.label}`).toBe("");
   }
-  for (const umask of [-1, 0o1000, -71]) {
-    const result = runBadCwdStartupCase(module, validCwd, () => umask);
-    expect(result.exit, `${entry.label}: umask ${umask}`).toBe(71);
-    expect(result.stdout, `${entry.label}: umask ${umask}`).toBe("");
-  }
 }
 
 describe.skipIf(!fixtures)(
@@ -521,7 +509,7 @@ describe.skipIf(!fixtures)(
     }
 
     for (const entry of commandCwdGuests) {
-      test(`${entry.label} startup exits EX_OSERR before constructors on invalid runtime_proc.cwd or umask`, () =>
+      test(`${entry.label} startup exits EX_OSERR before constructors on invalid runtime_proc.cwd`, () =>
         assertInvalidCwdExitsBeforeConstructors(entry));
     }
 

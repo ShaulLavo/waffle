@@ -155,6 +155,26 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "posix-modes-native"),
   ]);
+  // The same source linked without the Waffle profile stays stock Preview 1.
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-DPOSIX_MODES_PLAIN",
+    "-Wl,--max-memory=268435456",
+    posixModes,
+    "-o",
+    join(root, "posix-modes-plain.wasm"),
+  ]);
+  verifyWasiGuest(join(root, "posix-modes.wasm"), { sdk, commandCwd: "shared" });
+  verifyWasiGuest(join(root, "posix-modes-plain.wasm"), { sdk, commandCwd: "none" });
+  assert.throws(
+    () => verifyWasiGuest(join(root, "posix-modes.wasm"), { sdk, commandCwd: "none" }),
+    /must not import runtime_(proc|fs)\./,
+  );
   await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([

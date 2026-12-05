@@ -2,6 +2,9 @@
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
 // per check. The chmod, umask, mkstemp and identity cases print the same lines
 // natively on Linux under umask 022; principal and spawn-umask are Waffle-only.
+// mkstemp-once makes one temporary file, for hosts that script random_get.
+// Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
+// `plain` case on stock Preview 1 hosts.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +21,25 @@ static char path_buffer[4][512];
 static const char *at(int slot, const char *dir, const char *name) {
   snprintf(path_buffer[slot], sizeof path_buffer[slot], "%s/%s", dir, name);
   return path_buffer[slot];
+}
+
+static const char *error_name(int error) {
+  switch (error) {
+  case ENOTSUP:
+    return "ENOTSUP";
+  case ENOSYS:
+    return "ENOSYS";
+  case ENOENT:
+    return "ENOENT";
+  case EEXIST:
+    return "EEXIST";
+  case EINVAL:
+    return "EINVAL";
+  case EIO:
+    return "EIO";
+  default:
+    return strerror(error);
+  }
 }
 
 static void fail(const char *what) {
@@ -74,9 +96,9 @@ static void chmod_case(const char *dir) {
   if (chmod(link, 0600) != 0) fail("chmod through link");
   mode_line("chmod-follows-link", file);
   int refused = fchmodat(AT_FDCWD, link, 0644, AT_SYMLINK_NOFOLLOW);
-  printf("fchmodat-nofollow-link %d %s\n", refused, refused == 0 ? "ok" : errno == ENOTSUP ? "ENOTSUP" : strerror(errno));
+  printf("fchmodat-nofollow-link %d %s\n", refused, refused == 0 ? "ok" : error_name(errno));
   int missing = chmod(at(3, dir, "missing"), 0600);
-  printf("chmod-missing %d %s\n", missing, errno == ENOENT ? "ENOENT" : strerror(errno));
+  printf("chmod-missing %d %s\n", missing, error_name(errno));
   close(parent);
 }
 
@@ -100,6 +122,11 @@ static void umask_case(const char *dir) {
   if (mkdirat(parent, "dat027", 0750) != 0) fail("mkdirat");
   mode_line("mkdirat-0750-umask-027", at(0, dir, "dat027"));
   close(parent);
+  // O_CREAT through a dangling symbolic link creates its target with the mode.
+  if (symlink("dangle-target", at(0, dir, "dangle")) != 0) fail("symlink dangling");
+  fd = create(path_buffer[0], 0, 0666);
+  close(fd);
+  mode_line("open-dangling-link-target-0666-umask-027", at(0, dir, "dangle-target"));
   // O_CREAT on an existing file leaves its mode alone.
   fd = create(at(0, dir, "u027-0666"), 0, 0600);
   fd_mode_line("open-existing-keeps", fd);
@@ -111,6 +138,11 @@ static void umask_case(const char *dir) {
   if (mkdir(at(0, dir, "d000"), 0777) != 0) fail("mkdir 000");
   mode_line("mkdir-0777-umask-000", path_buffer[0]);
   umask(077);
+  fd = create(at(0, dir, "u077-0666"), O_EXCL, 0666);
+  fd_mode_line("open-0666-umask-077", fd);
+  close(fd);
+  if (mkdir(at(0, dir, "d077"), 0666) != 0) fail("mkdir 077");
+  mode_line("mkdir-0666-umask-077", path_buffer[0]);
   FILE *file = fopen(at(0, dir, "fopen077"), "w");
   if (!file) fail("fopen");
   fclose(file);
@@ -156,7 +188,21 @@ static void mkstemp_case(const char *dir) {
   mode_line("mkdtemp", temp_dir);
   char bad[] = "no-placeholder";
   int invalid = mkstemp(bad);
-  printf("mkstemp-invalid %d %s\n", invalid, errno == EINVAL ? "EINVAL" : strerror(errno));
+  printf("mkstemp-invalid %d %s\n", invalid, error_name(errno));
+}
+
+// One mkstemp in DIR. Prints the file's name, or the error and the restored template.
+static void mkstemp_once_case(const char *dir) {
+  char name[512];
+  snprintf(name, sizeof name, "%s/once.XXXXXX", dir);
+  int fd = mkstemp(name);
+  const char *base = strrchr(name, '/') + 1;
+  if (fd < 0) {
+    printf("mkstemp-once -1 %s %s\n", error_name(errno), base);
+    return;
+  }
+  printf("mkstemp-once %s\n", base);
+  close(fd);
 }
 
 static void identity_case(const char *dir) {
@@ -203,7 +249,28 @@ static void report_umask(const char *dir, const char *label) {
   printf("%s umask=%04o created=%04o\n", label, (unsigned)mask, (unsigned)(st.st_mode & 07777));
 }
 
-#ifdef __wasi__
+// A program linked without Waffle's profile keeps stock Preview 1: no modes to
+// change, a fixed 022 umask, and the host's default creation modes.
+static void plain_case(const char *dir) {
+  int fd = create(at(0, dir, "plain"), O_EXCL, 0600);
+  int changed = fchmod(fd, 0640);
+  printf("plain-fchmod %d %s\n", changed, error_name(errno));
+  close(fd);
+  changed = chmod(path_buffer[0], 0640);
+  printf("plain-chmod %d %s\n", changed, error_name(errno));
+  printf("plain-umask %04o %04o\n", (unsigned)umask(077), (unsigned)umask(022));
+  struct stat st;
+  if (stat(path_buffer[0], &st) != 0) fail("plain stat");
+  printf("plain-stat regular=%d\n", S_ISREG(st.st_mode));
+  if (mkdir(at(0, dir, "plain-dir"), 0700) != 0) fail("plain mkdir");
+  char name[512];
+  snprintf(name, sizeof name, "%s/plain.XXXXXX", dir);
+  fd = mkstemp(name);
+  printf("plain-mkstemp %d\n", fd >= 0);
+  printf("plain-uid %u\n", (unsigned)getuid());
+}
+
+#if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
 __attribute__((import_module("runtime_proc"), import_name("spawn")))
 extern int32_t waffle_spawn(const char *json, uint32_t length);
 __attribute__((import_module("runtime_proc"), import_name("job_of")))
@@ -213,26 +280,24 @@ extern int32_t waffle_wait_job(int32_t job, int32_t flags, uint64_t *out);
 __attribute__((import_module("runtime_proc"), import_name("exec")))
 extern int32_t waffle_exec(const char *json, uint32_t length);
 
-// A request running this program as `report-umask DIR LABEL [THEN NEXT]`, sharing stdout.
-// A negative `mask` leaves `umask` out of the request. Exec requests carry no job and list
-// the root preopen, which exec otherwise closes.
-static int reporter_request(char *json, size_t size, const char *self, const char *dir,
-                            const char *label, const char *then, int mask, int spawn) {
-  char umask_field[32] = "";
-  if (mask >= 0) snprintf(umask_field, sizeof umask_field, "\"umask\":%d,", mask);
+// A request running this program as `report-umask DIR LABEL [MASK THEN NEXT]`, sharing
+// stdout. Requests carry no umask: a child starts with its parent's live mask. Exec requests
+// carry no job and list the root preopen, which exec otherwise closes.
+static int reporter_request(char *json, size_t size, const char *executable, const char *self,
+                            const char *dir, const char *label, const char *then, int spawn) {
   return snprintf(json, size,
                   "{\"executable\":\"%s\",\"argv\":[\"%s\",\"report-umask\",\"%s\",\"%s\"%s],"
-                  "\"env\":{},\"cwd\":\"/\",%s%s"
+                  "\"env\":{},\"cwd\":\"/\",%s"
                   "\"fds\":[{\"child\":1,\"parent\":1},{\"child\":2,\"parent\":2}%s]}",
-                  self, self, dir, label, then, umask_field, spawn ? "\"job\":-1," : "",
+                  executable, self, dir, label, then, spawn ? "\"job\":-1," : "",
                   spawn ? "" : ",{\"child\":3,\"parent\":3}");
 }
 
-// Spawns a reporter and waits for it. `then` adds `,"spawn","LABEL"` or `,"exec","LABEL"`.
-static void spawn_reporter(const char *self, const char *dir, const char *label, const char *then,
-                           int mask) {
+// Spawns a reporter and waits for it. `then` adds `,"MASK","spawn","LABEL"` or the exec form.
+static void spawn_reporter(const char *self, const char *dir, const char *label,
+                           const char *then) {
   char json[1536];
-  int length = reporter_request(json, sizeof json, self, dir, label, then, mask, 1);
+  int length = reporter_request(json, sizeof json, self, self, dir, label, then, 1);
   fflush(stdout);
   int32_t pid = waffle_spawn(json, (uint32_t)length);
   if (pid <= 0) {
@@ -249,26 +314,35 @@ static void spawn_reporter(const char *self, const char *dir, const char *label,
   }
 }
 
-// A libc spawn wrapper passes the live umask, as it passes the current directory. A request
-// that omits it inherits the caller's initial umask, and exec keeps the image's.
+// The filesystem kernel keeps one live umask per process. A spawned child starts with its
+// parent's live mask, exec keeps it, and a failed exec leaves it alone.
 static void spawn_umask_case(const char *self, const char *dir) {
   report_umask(dir, "parent-initial");
-  mode_t previous = umask(027);
-  spawn_reporter(self, dir, "child-omits-umask", "", -1);
-  spawn_reporter(self, dir, "child-live-027", "", 027);
-  spawn_reporter(self, dir, "child-077", ",\"spawn\",\"grandchild-inherits-077\"", 077);
-  spawn_reporter(self, dir, "exec-source-077", ",\"exec\",\"exec-keeps-077\"", 077);
-  umask(previous);
+  umask(027);
+  spawn_reporter(self, dir, "child-inherits-027", "");
+  spawn_reporter(self, dir, "child-before-077", ",\"077\",\"spawn\",\"grandchild-inherits-077\"");
+  spawn_reporter(self, dir, "exec-source-before-007", ",\"007\",\"exec\",\"exec-keeps-007\"");
+  umask(037);
+  char json[1536];
+  int length =
+      reporter_request(json, sizeof json, "/bin/missing", self, dir, "never", "", 0);
+  fflush(stdout);
+  int32_t failed = waffle_exec(json, (uint32_t)length);
+  printf("failed-exec %d\n", failed < 0);
+  report_umask(dir, "after-failed-exec");
 }
 
-// After reporting, spawn or exec this program as one more reporter that omits `umask`.
-static void report_then(const char *self, const char *dir, const char *then, const char *label) {
+// After reporting, set the umask to MASK (octal), then spawn or exec this program as one more
+// reporter.
+static void report_then(const char *self, const char *dir, const char *mask, const char *then,
+                        const char *label) {
+  umask((mode_t)strtoul(mask, NULL, 8));
   if (strcmp(then, "spawn") == 0) {
-    spawn_reporter(self, dir, label, "", -1);
+    spawn_reporter(self, dir, label, "");
     return;
   }
   char json[1536];
-  int length = reporter_request(json, sizeof json, self, dir, label, "", -1, 0);
+  int length = reporter_request(json, sizeof json, self, self, dir, label, "", 0);
   fflush(stdout);
   int32_t result = waffle_exec(json, (uint32_t)length);
   printf("FAIL exec %d\n", result);
@@ -287,11 +361,13 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "mkstemp") == 0) mkstemp_case(dir);
   else if (strcmp(mode, "identity") == 0) identity_case(dir);
   else if (strcmp(mode, "principal") == 0) principal_case();
+  else if (strcmp(mode, "mkstemp-once") == 0) mkstemp_once_case(dir);
+  else if (strcmp(mode, "plain") == 0) plain_case(dir);
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
-#ifdef __wasi__
-  else if (strcmp(mode, "report-umask") == 0 && argc == 6) {
+#if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
+  else if (strcmp(mode, "report-umask") == 0 && argc == 7) {
     report_umask(dir, argv[3]);
-    report_then(argv[0], dir, argv[4], argv[5]);
+    report_then(argv[0], dir, argv[4], argv[5], argv[6]);
   } else if (strcmp(mode, "spawn-umask") == 0) spawn_umask_case(argv[0], dir);
 #endif
   else {

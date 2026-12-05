@@ -60,8 +60,6 @@ import {
   checkedCgroup,
   ownCgroup,
   checkedProcessCwd,
-  DEFAULT_PROCESS_UMASK,
-  requestedUmask,
   snapshotSpawnWorker,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
@@ -132,8 +130,7 @@ function validFd(fd: number): boolean {
 function snapshot(
   spec: SpawnRequest,
   selection: Pick<SpawnRequest, "job" | "jobLifetime">,
-  inheritedUmask: number,
-): Readonly<SpawnRequest> & { readonly umask: number } {
+): Readonly<SpawnRequest> {
   // Own all mutable request data before returning to the guest's synchronous spawn call.
   return {
     executable: spec.executable,
@@ -141,7 +138,6 @@ function snapshot(
     argv: spec.argv.slice(),
     env: { ...spec.env },
     cwd: checkedProcessCwd(spec.cwd),
-    umask: requestedUmask(spec, inheritedUmask),
     job: selection.job,
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
@@ -269,9 +265,6 @@ export class ProcessSupervisor {
 
   cwd(pid: number): string {
     return this.accessOwner(pid).image.cwd;
-  }
-  umask(pid: number): number {
-    return this.accessOwner(pid).image.umask;
   }
   private accessOwner(pid: number): ProcessRecord {
     const record = this.table.get(pid);
@@ -612,13 +605,7 @@ export class ProcessSupervisor {
         processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
         job: job.id,
         cgroup: undefined,
-        image: createProcessImage(
-          1,
-          cwd,
-          DEFAULT_PROCESS_UMASK,
-          options.descriptors ?? new DescriptorTable(),
-          null,
-        ),
+        image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
         interrupt,
         requestedSignal,
         signalState,
@@ -702,11 +689,9 @@ export class ProcessSupervisor {
       requestedSignal = signalWord(reservation.requestedSignal),
       outcome = outcomeWord(reservation.outcome),
       signalState = createSignalState(reservation.signalState);
-    // Accepted transfers whose parent was collected carry the umask their sender resolved.
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
-      parentImage?.umask ?? DEFAULT_PROCESS_UMASK,
     );
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
@@ -739,14 +724,7 @@ export class ProcessSupervisor {
           processIdentity,
           job,
           cgroup,
-          image: createProcessImage(
-            1,
-            request.cwd,
-            request.umask,
-            descriptors,
-            request,
-            revocations,
-          ),
+          image: createProcessImage(1, request.cwd, descriptors, request, revocations),
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
           interrupt,
@@ -1066,11 +1044,7 @@ export class ProcessSupervisor {
     let transferred = false;
     const replacement: ProcessReplacement = {
       image,
-      request: snapshot(
-        { ...staged.request, job: record.job },
-        { job: record.job },
-        record.image.umask,
-      ),
+      request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
       descriptors: staged.descriptors,
       state: { phase: "resolving" },
       complete: staged.complete,
@@ -1187,7 +1161,6 @@ export class ProcessSupervisor {
       const successor = createProcessImage(
         image.generation + 1,
         replacement.request.cwd,
-        replacement.request.umask,
         replacement.descriptors,
         replacement.request,
       );

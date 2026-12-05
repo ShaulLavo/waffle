@@ -143,11 +143,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     buildRoute: "packages/tar/scripts/build-tar.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
-    sourceFiles: [
-      "packages/tar/patches/wasi.patch",
-      "packages/tar/wasi/waffle_wasi_shim.c",
-      "packages/tar/wasi/waffle_wasi_shim.h",
-    ],
+    sourceFiles: ["packages/tar/patches/wasi.patch"],
     note: "Upstream libarchive 3.8.11 (bsdtar) + zlib 1.4 C command linked against patched sysroot + waffle-command-cwd.o with no per-program cwd hook.",
   },
 

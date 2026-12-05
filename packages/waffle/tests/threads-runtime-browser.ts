@@ -559,7 +559,7 @@ export async function runThreadsRuntime(
       const sizes = controlDebts.map((holder) => holder.declaredBytes).sort((a, b) => a - b);
       const debtSizes = sizes.join(",");
       check(
-        debtSizes === "88,88" || debtSizes === "4,88,88",
+        debtSizes === "96,96" || debtSizes === "4,96,96",
         `unexpected descriptor control debt: ${sizes}`,
       );
     }

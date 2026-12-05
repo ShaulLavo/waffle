@@ -5,12 +5,7 @@ import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vf
 import { ProcessABI } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
-import {
-  checkedProcessCwd,
-  checkedProcessUmask,
-  DEFAULT_PROCESS_UMASK,
-  type SpawnRequest,
-} from "../proc/types.js";
+import { checkedProcessCwd, type SpawnRequest } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createOwnerHarness } from "./owner-harness.js";
@@ -59,9 +54,6 @@ function fixture(cwd = "/tmp/spec") {
 }
 function request(cwd: string): SpawnRequest {
   return { executable: "fixture", argv: [], env: { PWD: "/different" }, cwd, job: 0, fds: [] };
-}
-function umaskRequest(umask?: number): SpawnRequest {
-  return { ...request("/"), ...(umask === undefined ? {} : { umask }) };
 }
 test("cwd reports exact UTF-8 root/child snapshots without reading PWD", () => {
   const f = fixture("/tmp/日本/🧇//./spec");
@@ -244,112 +236,6 @@ test("browser root adoption preserves explicit cwd across lazy activation", asyn
   const pid = broker.reserveRoot(nativeRoot);
   nativeRoot.cwd = "/changed";
   expect(supervisor.cwd(pid)).toBe("/external/root");
-});
-
-test("a root starts with umask 022 and runtime_proc.umask reports it", () => {
-  const f = fixture();
-  expect(DEFAULT_PROCESS_UMASK).toBe(0o022);
-  expect(f.supervisor.umask(f.pid)).toBe(0o022);
-  expect(f.abi().imports.umask!()).toBe(0o022);
-});
-
-test("a spawned child takes the requested umask, or inherits its parent's initial one", () => {
-  const f = fixture();
-  const spec = umaskRequest(0o077);
-  const strict = f.supervisor.reserveSpawn(f.pid, spec);
-  spec.umask = 0o000;
-  expect(f.supervisor.umask(strict)).toBe(0o077);
-  expect(f.abi(strict).imports.umask!()).toBe(0o077);
-  const inherited = f.supervisor.reserveSpawn(strict, umaskRequest());
-  expect(f.supervisor.umask(inherited)).toBe(0o077);
-  const open = f.supervisor.reserveSpawn(strict, umaskRequest(0));
-  expect(f.supervisor.umask(open)).toBe(0);
-  expect(f.supervisor.umask(f.pid)).toBe(0o022);
-});
-
-for (const umask of [-1, 0o1000, 1.5, "18", null, Number.NaN])
-  test(`invalid process umask is rejected before admission: ${String(umask)}`, () => {
-    expect(() => checkedProcessUmask(umask)).toThrow(/invalid process umask/);
-    const f = fixture();
-    expect(() =>
-      f.supervisor.reserveSpawn(f.pid, { ...umaskRequest(), umask: umask as number }),
-    ).toThrow();
-  });
-
-test("spawn JSON validates umask and leaves no child behind", () => {
-  const f = fixture();
-  const spawn = (fields: string) => {
-    const json = encoder.encode(
-      `{"executable":"fixture","argv":[],"env":{},"cwd":"/","job":0,"fds":[]${fields}}`,
-    );
-    new Uint8Array(f.memory.buffer).set(json, 1024);
-    return f.abi().imports.spawn!(1024, json.length);
-  };
-  for (const bad of [
-    ',"umask":512',
-    ',"umask":-1',
-    ',"umask":"18"',
-    ',"umask":1.5',
-    ',"umask":null',
-  ])
-    expect(spawn(bad)).toBe(-28);
-  const child = spawn(',"umask":63');
-  expect(child).toBeGreaterThan(0);
-  expect(f.supervisor.umask(child)).toBe(0o077);
-  const inherited = spawn("");
-  expect(f.supervisor.umask(inherited)).toBe(0o022);
-});
-
-test("a worker client snapshots its child's umask and reports its own", async () => {
-  const { supervisor } = fixture();
-  const transport = createWorkerProcessTransport({ pid: 100, job: 100 });
-  expect(transport.umask).toBe(0o022);
-  const state = workerProcessState(transport);
-  supervisor.createRoot({
-    pid: state.pid,
-    job: state.job,
-    observation: transport,
-    ...state.signals,
-  });
-  const descriptors = new DescriptorTable();
-  cleanups.push(() => descriptors.dispose());
-  const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
-  broker.adoptRoot(transport);
-  cleanups.push(() => broker.dispose());
-  const owner = createOwnerHarness({ broker, root: transport });
-  cleanups.push(() => owner.dispose());
-  const client = new WorkerProcessClient({
-    transport,
-    descriptors,
-    codec,
-    postMessage() {},
-    processOwner: owner.channel(transport),
-  });
-  expect(client.umask(client.pid)).toBe(0o022);
-  const spec = umaskRequest(0o027);
-  const pending = client.spawnAsync(client.pid, spec);
-  spec.umask = 0;
-  const pid = await pending;
-  await owner.admitted(pid);
-  const notice = owner.payloads.get(pid)!;
-  expect(notice.transport.umask).toBe(0o027);
-  await supervisor.start(pid);
-  expect(supervisor.umask(pid)).toBe(0o027);
-  const child = new WorkerProcessClient({
-    transport: notice.transport,
-    descriptors,
-    codec,
-    postMessage() {},
-  });
-  expect(child.umask(pid)).toBe(0o027);
-  const inherited = await client.spawnAsync(client.pid, umaskRequest());
-  await owner.admitted(inherited);
-  expect(owner.payloads.get(inherited)!.transport.umask).toBe(0o022);
-  supervisor.exit(pid, 0);
-  await supervisor.waitForExit(client.pid, pid);
-  supervisor.reap(client.pid, pid);
-  client.exit({ kind: "exited", code: 0 });
-  expect(() => client.umask(client.pid)).toThrow(/exited/);
 });
 
 function testFilesystem(): TestVfs {

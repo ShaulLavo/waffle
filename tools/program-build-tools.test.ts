@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
+  verifyStandaloneWasiModule,
+  waffleLibcProfileImports,
   wasiBuildConfiguration,
   wasiBuildEnvironment,
   type WasiBuildRecipe,
@@ -132,4 +134,38 @@ test("a stock or mismatched SDK is rejected before preparing any guest", () => {
     writeFileSync(resolve(root, "sdk/VERSION"), "33.0\nwasi-libc: other\n");
     assert.throws(() => wasiBuildConfiguration(recipe), /wasi-sdk 34.0/);
   });
+});
+
+/** A module importing one `(i32, i32) -> i32` function. */
+function importingModule(module: string, name: string): Uint8Array {
+  const text = new TextEncoder();
+  const moduleBytes = Array.from(text.encode(module));
+  const nameBytes = Array.from(text.encode(name));
+  const imports = [1, moduleBytes.length]
+    .concat(moduleBytes, [nameBytes.length], nameBytes, [0, 0]);
+  return new Uint8Array(
+    [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, imports.length]
+      .concat(imports),
+  );
+}
+
+test("a stock link may import no runtime_fs import of Waffle's libc profile", () => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-profile-imports-"));
+  try {
+    for (const name of waffleLibcProfileImports) {
+      const path = resolve(root, `${name}.wasm`);
+      writeFileSync(path, importingModule("runtime_fs", name));
+      assert.throws(
+        () => verifyStandaloneWasiModule(path),
+        new RegExp(`must not import runtime_fs\\.${name};`),
+      );
+    }
+    const other = resolve(root, "other.wasm");
+    writeFileSync(other, importingModule("runtime_fs", "path_open_cooperative"));
+    verifyStandaloneWasiModule(other);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

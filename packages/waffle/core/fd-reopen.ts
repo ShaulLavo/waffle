@@ -130,11 +130,11 @@ export function openInode(
   base: bigint,
   inheriting: bigint,
   stat: FileStat = fs.stat(handle),
+  created = false,
 ): number {
   if (stat.kind === "socket") return -60;
-  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
-  const permissions = fs.permissions?.(handle);
-  if (permissions && permissions.accessSupported & access & ~permissions.access) return -2;
+  // The open that creates a file gets the access it asked for, whatever mode the file has.
+  if (!created && deniesAccess(fs, handle, base)) return -2;
   if (oflags & 2 && kind !== "directory") return -54;
   if (oflags & 8) {
     if (kind === "directory") return -31;
@@ -147,6 +147,14 @@ export function openInode(
       ? ({ kind, handle } as const)
       : { kind, handle, offset: 0, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
+}
+
+function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
+  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
+  const permissions = fs.permissions?.(handle);
+  return (
+    permissions !== undefined && (permissions.accessSupported & access & ~permissions.access) !== 0
+  );
 }
 
 /** These names are process-local WASI paths, never entries in the shared filesystem. */

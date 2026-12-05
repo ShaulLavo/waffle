@@ -3,6 +3,23 @@ import { parseArgs } from "node:util";
 import { WASI } from "node:wasi";
 
 const EFAULT = 21;
+const ENOSYS = 52;
+const unsupported = () => ENOSYS;
+
+/**
+ * The `runtime_fs` imports of Waffle's libc profile (`waffle-command-cwd.o`) for a stock host,
+ * which keeps no modes, owners or umask. Each reports `ENOSYS`, and libc falls back to plain
+ * Preview 1: the host's default creation modes, no ownership, and a fixed `022` umask.
+ */
+export const stockRuntimeFs = {
+  umask: unsupported,
+  path_open_mode: unsupported,
+  path_create_directory_mode: unsupported,
+  fd_filestat_get_ext: unsupported,
+  path_filestat_get_ext: unsupported,
+  fd_filestat_set_mode: unsupported,
+  path_filestat_set_mode: unsupported,
+};
 
 export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) {
   if (!cwd.startsWith("/") || cwd.includes("\0") || !cwd.isWellFormed())
@@ -18,27 +35,6 @@ export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) 
   };
 }
 
-/** The initial umask a stock host reports to Waffle's shared command startup. */
-export const COMMAND_UMASK = 0o022;
-const ENOTSUP = 58;
-
-/**
- * The `runtime_proc` imports Waffle's shared command startup (`waffle-command-cwd.o`) reads:
- * the initial working directory and the initial umask.
- */
-export function commandRuntimeProc(memory: () => WebAssembly.Memory, cwd: string) {
-  return { cwd: commandCwdImport(memory, cwd), umask: () => COMMAND_UMASK };
-}
-
-/**
- * Mode-change imports for stock hosts without file modes. Creation keeps the host's default
- * mode, and `chmod` fails with `ENOTSUP`.
- */
-export const unsupportedRuntimeFsModes = {
-  fd_filestat_set_mode: () => ENOTSUP,
-  path_filestat_set_mode: () => ENOTSUP,
-};
-
 interface WasiCommandOptions {
   readonly cwd: string;
   readonly args: string[];
@@ -50,14 +46,14 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
   const { args, env, preopens, cwd } = options;
   const wasi = new WASI({ version: "preview1", args, env, preopens, returnOnExit: true });
   let memory: WebAssembly.Memory | undefined;
-  const runtimeProc = commandRuntimeProc(() => {
+  const cwdImport = commandCwdImport(() => {
     if (!memory) throw new Error("WASI command memory is required before cwd");
     return memory;
   }, cwd);
   const instance = new WebAssembly.Instance(module, {
     ...wasi.getImportObject(),
-    runtime_proc: runtimeProc,
-    runtime_fs: unsupportedRuntimeFsModes,
+    runtime_proc: { cwd: cwdImport },
+    runtime_fs: stockRuntimeFs,
   });
   if (!(instance.exports.memory instanceof WebAssembly.Memory))
     throw new Error("Expected a WASI command exporting memory");

@@ -340,6 +340,7 @@ export function pathOpenCooperative(
     rightsInheriting,
     fdflags,
     out,
+    undefined,
     expected === -1n ? null : Number(expected),
   );
 }
@@ -355,6 +356,7 @@ export function pathOpen(
   rightsInheriting: bigint,
   fdflags: number,
   fdOut: number,
+  mode?: number,
   expectedAlias?: number | null,
 ): number {
   const dir = state.descriptors.get(fd);
@@ -416,6 +418,7 @@ export function pathOpen(
     fdflags,
     fdOut,
     alias,
+    mode,
   );
 }
 
@@ -480,6 +483,7 @@ function openResolvedPath(
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
+  mode?: number,
 ): number {
   if (typeof alias === "number") return alias;
   if (alias !== undefined && !("resolved" in alias)) {
@@ -519,18 +523,27 @@ function openResolvedPath(
   }
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+  let created = false;
   if (node === undefined) {
     // Create exclusively first: success proves this open made the file, and POSIX
     // truncates only a file that already existed. On any failure (a competing creator
     // won, or a service refused the probe), create as before, truncate included.
-    let result = state.opts.fs.create(path, "file", true, retainIntent(rightsBase, fdflags, false));
-    if (typeof result === "number") oflags &= ~O_TRUNC;
+    let result = state.opts.fs.create(
+      path,
+      "file",
+      true,
+      retainIntent(rightsBase, fdflags, false),
+      mode,
+    );
+    created = typeof result === "number";
+    if (created) oflags &= ~O_TRUNC;
     else if (!(oflags & O_EXCL))
       result = state.opts.fs.create(
         path,
         "file",
         false,
         retainIntent(rightsBase, fdflags, (oflags & O_TRUNC) !== 0),
+        mode,
       );
     if (typeof result !== "number") return result.error;
     node = result;
@@ -548,6 +561,7 @@ function openResolvedPath(
       rightsBase,
       rightsInheriting,
       stat,
+      created,
     ),
     fdOut,
   );

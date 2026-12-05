@@ -10,7 +10,7 @@ test("the persistent interrupt revision pins the exact admission implementation"
     { revision: INTERRUPT_REWRITER_REVISION, hash },
     "Bump INTERRUPT_REWRITER_REVISION and update its pinned hash after any rewriter edit",
   ).toEqual({
-    revision: 12,
-    hash: "ae06515e01c74b9644e2c053b60a0a1202a2418bc69539bc14025b34fb67029e",
+    revision: 11,
+    hash: "f7926a8ee80238455b654df17d4312bb77cf20d90a27ca26e04cd99938f81267",
   });
 });

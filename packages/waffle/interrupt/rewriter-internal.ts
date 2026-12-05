@@ -1,5 +1,5 @@
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 12;
+export const INTERRUPT_REWRITER_REVISION = 11;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -43,7 +43,6 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["process_id", { params: [], results: [0x7f] }],
   ["parent_process_id", { params: [], results: [0x7f] }],
   ["cwd", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["umask", { params: [], results: [0x7f] }],
   ["access_start", { params: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["access_take", { params: [0x7f], results: [0x7f] }],
   ["access_cancel", { params: [0x7f], results: [0x7f] }],

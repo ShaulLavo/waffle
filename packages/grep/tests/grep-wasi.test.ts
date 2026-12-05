@@ -1112,7 +1112,6 @@ function runDirectGrepWithFaultyStdin(
           new Uint8Array(memory.buffer)[ptr >>> 0] = 0x2f;
           return 1;
         },
-        umask: () => 0o022,
       },
     },
     stdout: (chunk) => stdoutChunks.push(chunk.slice()),

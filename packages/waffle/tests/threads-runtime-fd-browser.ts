@@ -261,6 +261,7 @@ export class RuntimeDescriptorCase {
       (event): event is Extract<FdServiceEvent, { kind: "fd-completed" }> =>
         event.kind === "fd-completed" &&
         event.request.kind === kind &&
+        "fd" in event.request &&
         event.request.fd === fd &&
         (address === undefined ||
           ("spans" in event.request && event.request.spans[0]?.address === address)),

@@ -61,7 +61,6 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
-  checkedProcessUmask,
   checkedCgroup,
   ownCgroup,
   snapshotLogicalProcessIdentity,
@@ -85,8 +84,6 @@ export interface ProcessService {
   /** Directory services notify signals and cleanup-confirmed child/job readiness here. */
   readonly wake?: Int32Array;
   cwd(pid: number): string;
-  /** The caller's initial file-creation mask, fixed by its spawn or latest exec. */
-  umask(pid: number): number;
   spawn(parentPid: number, request: SpawnRequest): number;
   /**
    * A spawn served by the process owner: publish the request and return its ticket. The
@@ -265,7 +262,6 @@ export class ProcessABI {
       process_id: () => processIdentity.pid,
       parent_process_id: () => processIdentity.parentPid,
       cwd: (ptr, capacity) => this.result(() => this.cwd(ptr!, capacity!)),
-      umask: () => this.result(() => options.service.umask(options.pid)),
       access_start: (ptr, length, cwdPtr, cwdLength, mode) =>
         this.result(() => this.accessStart(ptr!, length!, cwdPtr!, cwdLength!, mode!)),
       access_take: (request) =>
@@ -495,7 +491,6 @@ export class ProcessABI {
     }
     checkedJobLifetime(object.job!, object.jobLifetime);
     checkedProcessCwd(object.cwd);
-    if (objectHasOwn(object, "umask")) checkedProcessUmask(object.umask);
     checkedProcessKind(object.processKind);
     checkedCgroup(ownCgroup(object));
     return object as SpawnRequest;
@@ -518,7 +513,6 @@ export class ProcessABI {
         argv: parsed.argv,
         env: parsed.env,
         cwd: parsed.cwd,
-        ...(objectHasOwn(parsed, "umask") ? { umask: parsed.umask! } : {}),
         fds: parsed.fds,
       };
       if (!this.options.service.exec)

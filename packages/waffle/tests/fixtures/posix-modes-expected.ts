@@ -24,10 +24,13 @@ export const portablePosixModeCases = {
     "mkdir-0777-umask-027 0750",
     "openat-0600-umask-027 0600",
     "mkdirat-0750-umask-027 0750",
+    "open-dangling-link-target-0666-umask-027 0640",
     "open-existing-keeps 0640",
     "umask-previous 0027",
     "open-0666-umask-000 0666",
     "mkdir-0777-umask-000 0777",
+    "open-0666-umask-077 0600",
+    "mkdir-0666-umask-077 0600",
     "fopen-umask-077 0600",
     "creat-0644-umask-077 0600",
     "open-0666-umask-022 0644",
@@ -63,14 +66,25 @@ const waffleOnlyPosixModeCases = {
   ],
   "spawn-umask": [
     "parent-initial umask=0022 created=0644",
-    "child-omits-umask umask=0022 created=0644",
-    "child-live-027 umask=0027 created=0640",
-    "child-077 umask=0077 created=0600",
+    "child-inherits-027 umask=0027 created=0640",
+    "child-before-077 umask=0027 created=0640",
     "grandchild-inherits-077 umask=0077 created=0600",
-    "exec-source-077 umask=0077 created=0600",
-    "exec-keeps-077 umask=0077 created=0600",
+    "exec-source-before-007 umask=0027 created=0640",
+    "exec-keeps-007 umask=0007 created=0660",
+    "failed-exec 1",
+    "after-failed-exec umask=0037 created=0640",
   ],
 } as const;
+
+/** The `plain` case of the program built without Waffle's libc profile, on a stock host. */
+export const plainPosixModeLines = [
+  "plain-fchmod -1 ENOSYS",
+  "plain-chmod -1 ENOSYS",
+  "plain-umask 0022 0022",
+  "plain-stat regular=1",
+  "plain-mkstemp 1",
+  "plain-uid 1000",
+] as const;
 
 export type PosixModeCase =
   | keyof typeof portablePosixModeCases

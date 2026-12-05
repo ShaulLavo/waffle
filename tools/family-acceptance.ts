@@ -87,6 +87,8 @@ export interface FamilyAcceptanceSession {
   outputBytes(): { stdout: number; stderr: number };
   resetOutput(): void;
   waitForOutput(text: string): Promise<void>;
+  /** POSIX `umask` of the session's root process, which each program it spawns inherits. */
+  umask(mask: number): number;
   dispose(): Promise<void>;
 }
 
@@ -234,8 +236,18 @@ class Session implements FamilyAcceptanceSession {
     readonly descriptors: DescriptorTable,
     private readonly output: Output,
     private readonly files: FilesystemClient | undefined,
+    private readonly rootFilesystem: ReturnType<Runtime["filesystem"]["createIdentity"]>,
   ) {
     this.filesystem = runtime.filesystem;
+  }
+
+  umask(mask: number): number {
+    const client = new FilesystemClient(this.runtime.filesystem.connect(this.rootFilesystem));
+    try {
+      return client.umask(mask);
+    } finally {
+      client.dispose();
+    }
   }
 
   private async flush() {
@@ -458,6 +470,7 @@ async function createSession(
       descriptors,
       output,
       files,
+      rootFilesystem,
     );
   } catch (error) {
     descriptors.dispose();

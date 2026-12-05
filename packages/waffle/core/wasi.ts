@@ -49,6 +49,13 @@ import {
   type Stream,
 } from "./descriptors.js";
 import { memoryViews } from "./memory-views.js";
+import {
+  encodeFilestat,
+  encodeFilestatExt,
+  FILESTAT_BYTES,
+  FILESTAT_EXT_BYTES,
+  viewWriter,
+} from "./wasi/filestat.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
@@ -76,15 +83,12 @@ import {
   ENOTSUP,
   ESPIPE,
   FT_CHAR,
-  FILESTAT_MODE_OFFSET,
-  FILESTAT_MODE_PRESENT,
   FT_DIR,
   FT_FILE,
   FT_SOCKET,
   RIGHTS_TTY,
   SUCCESS,
   encoder,
-  filetype,
   followsFinal,
   getRandomValues,
   isSupportedClock,
@@ -356,6 +360,45 @@ export class Wasi {
       fd_reopen_alias: reopenAlias.bind(null, state),
       path_permissions_get: pathPermissions.bind(null, state),
       path_filestat_set_mode: pathSetMode.bind(null, state),
+      path_filestat_get_ext: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
+        this.pathFilestat(fd, flags, ptr, len, buf, true),
+      fd_filestat_get_ext: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
+        this.fdFilestat(resource, ptr, true),
+      ),
+      path_open_mode: (
+        fd: number,
+        dirflags: number,
+        ptr: number,
+        len: number,
+        oflags: number,
+        rightsBase: bigint,
+        rightsInheriting: bigint,
+        fdflags: number,
+        mode: number,
+        fdOut: number,
+      ) =>
+        pathOpen(
+          state,
+          fd,
+          dirflags,
+          ptr,
+          len,
+          oflags,
+          rightsBase,
+          rightsInheriting,
+          fdflags,
+          fdOut,
+          (mode >>> 0) & 0o7777,
+        ),
+      path_create_directory_mode: (fd: number, ptr: number, len: number, mode: number) =>
+        this.createDirectory(fd, ptr, len, (mode >>> 0) & 0o7777),
+      umask: (mask: number, previousOut: number) => {
+        if (!this.opts.fs.umask) return ENOTSUP;
+        previousOut >>>= 0;
+        if (previousOut + 4 > this.bytes().length) return EFAULT;
+        this.view().setUint32(previousOut, this.opts.fs.umask((mask >>> 0) & 0o777), true);
+        return SUCCESS;
+      },
       fd_filestat_set_mode: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_MODE,
         (resource, mode: number) => {
@@ -549,21 +592,64 @@ export class Wasi {
     releaseUninheritedPosixLocks(this.state, keptFds);
   }
 
-  private writeFilestat(ptr: number, node: FileStat | null, streamType = FT_CHAR): void {
-    const view = this.view();
-    view.setBigUint64(ptr, 0n, true); // dev
-    view.setBigUint64(ptr + 8, BigInt(node?.ino ?? 0), true);
-    view.setUint8(ptr + 16, node ? filetype(node.kind) : streamType);
-    view.setUint32(
-      ptr + FILESTAT_MODE_OFFSET,
-      node?.mode === undefined ? 0 : FILESTAT_MODE_PRESENT | (node.mode & 0o7777),
-      true,
-    );
-    view.setBigUint64(ptr + 24, BigInt(node?.nlink ?? 1), true); // nlink
-    view.setBigUint64(ptr + 32, BigInt(node?.size ?? 0), true);
-    view.setBigUint64(ptr + 40, node?.atime ?? 0n, true);
-    view.setBigUint64(ptr + 48, node?.mtime ?? 0n, true);
-    view.setBigUint64(ptr + 56, node?.ctime ?? 0n, true);
+  /** Preview 1 or extended filestat of a descriptor (docs/host-abi.md). */
+  private fdFilestat(resource: Resource, ptr: number, ext: boolean): number {
+    ptr >>>= 0;
+    if (ptr + (ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES) > this.bytes().length) return EFAULT;
+    const encode = ext ? encodeFilestatExt : encodeFilestat;
+    if (resource.kind === "device" && resource.virtualFile) {
+      encode(viewWriter(this.view()), ptr, this.virtualMachineIdStat(), FT_CHAR);
+      return SUCCESS;
+    }
+    let streamType = FT_CHAR;
+    if (resource.kind === "pipe") streamType = 0;
+    else if (resource.kind === "socket") streamType = FT_SOCKET;
+    const node =
+      resource.kind === "file" || resource.kind === "directory"
+        ? this.opts.fs.stat(resource.handle)
+        : null;
+    encode(viewWriter(this.view()), ptr, node, streamType);
+    return SUCCESS;
+  }
+
+  /** Preview 1 or extended filestat of a path beneath a directory descriptor. */
+  private pathFilestat(
+    fd: number,
+    flags: number,
+    ptr: number,
+    len: number,
+    buf: number,
+    ext: boolean,
+  ): number {
+    const entry = this.descriptors.get(fd);
+    if (!entry) return EBADF;
+    if (entry.resource.kind !== "directory") return ENOTDIR;
+    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+    buf >>>= 0;
+    if (buf + (ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES) > this.bytes().length) return EFAULT;
+    const encode = ext ? encodeFilestatExt : encodeFilestat;
+    const name = wasiReadPathname(this.state, ptr, len);
+    const follow = followsFinal(lookupFlags(flags), name);
+    const path = this.opts.fs.resolve(entry.resource.handle, name, follow, wasiRooted(this.state));
+    if (typeof path === "number" || path.node === undefined) {
+      if (typeof path === "number" && path !== ENOENT) return path;
+      const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
+      if (typeof virtual === "number") return virtual;
+      if (virtual !== "machine-id") return ENOENT;
+      encode(viewWriter(this.view()), buf, this.virtualMachineIdStat(), FT_CHAR);
+      return SUCCESS;
+    }
+    encode(viewWriter(this.view()), buf, this.opts.fs.stat(path.node), FT_CHAR);
+    return SUCCESS;
+  }
+
+  /** Create a directory asking `mode`, or Preview 1's default without one. */
+  private createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
+    const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
+    if (typeof path === "number") return path;
+    if (path.node !== undefined) return EEXIST;
+    const result = this.opts.fs.create(path, "directory", false, undefined, mode);
+    return typeof result === "number" ? SUCCESS : result.error;
   }
 
   private setTimes(handle: FileHandle, atim: bigint, mtim: bigint, flags: number): number {
@@ -752,23 +838,9 @@ export class Wasi {
         entry.rightsInheriting = inheriting;
         return SUCCESS;
       },
-      fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) => {
-        if (resource.kind === "device" && resource.virtualFile) {
-          this.writeFilestat(ptr, this.virtualMachineIdStat());
-          return SUCCESS;
-        }
-        let streamType = FT_CHAR;
-        if (resource.kind === "pipe") streamType = 0;
-        else if (resource.kind === "socket") streamType = FT_SOCKET;
-        this.writeFilestat(
-          ptr,
-          resource.kind === "file" || resource.kind === "directory"
-            ? this.opts.fs.stat(resource.handle)
-            : null,
-          streamType,
-        );
-        return SUCCESS;
-      }),
+      fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
+        this.fdFilestat(resource, ptr, false),
+      ),
       fd_filestat_set_size: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_SIZE,
         (resource, size: bigint) => {
@@ -944,39 +1016,10 @@ export class Wasi {
         },
       ),
 
-      path_create_directory: (fd: number, ptr: number, len: number) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
-        if (typeof path === "number") return path;
-        if (path.node !== undefined) return EEXIST;
-        const result = this.opts.fs.create(path, "directory");
-        return typeof result === "number" ? SUCCESS : result.error;
-      },
-      path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) => {
-        const entry = this.descriptors.get(fd);
-        if (!entry) return EBADF;
-        if (entry.resource.kind !== "directory") return ENOTDIR;
-        if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-        buf >>>= 0;
-        if (buf + 64 > this.bytes().length) return EFAULT;
-        const name = wasiReadPathname(this.state, ptr, len);
-        const follow = followsFinal(lookupFlags(flags), name);
-        const path = this.opts.fs.resolve(
-          entry.resource.handle,
-          name,
-          follow,
-          wasiRooted(this.state),
-        );
-        if (typeof path === "number" || path.node === undefined) {
-          if (typeof path === "number" && path !== ENOENT) return path;
-          const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
-          if (typeof virtual === "number") return virtual;
-          if (virtual !== "machine-id") return ENOENT;
-          this.writeFilestat(buf, this.virtualMachineIdStat());
-          return SUCCESS;
-        }
-        this.writeFilestat(buf, this.opts.fs.stat(path.node));
-        return SUCCESS;
-      },
+      path_create_directory: (fd: number, ptr: number, len: number) =>
+        this.createDirectory(fd, ptr, len),
+      path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
+        this.pathFilestat(fd, flags, ptr, len, buf, false),
       path_filestat_set_times: (
         fd: number,
         flags: number,
