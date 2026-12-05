@@ -15,6 +15,8 @@ import type { GitFilesystem } from "./git-types";
 interface GitCommandHooks {
   toGit(path: string, bytes: Uint8Array, write: Write): Promise<Uint8Array>;
   readonly fileMode: boolean;
+  /** Whether a link is checked out as a link (`core.symlinks`). */
+  readonly symlinks: boolean;
   /** Run `core.safecrlf`'s check for one work-tree file, as storing it would. */
   check(path: string): Promise<void>;
   /** The index the command's preflight read: each path's stage-0 object, else stage 2. */
@@ -46,6 +48,7 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   };
   const waffleCommand: GitCommandHooks = {
     fileMode: settings.fileMode,
+    symlinks: settings.symlinks,
     index,
     toGit: convert,
     async check(path) {
@@ -89,6 +92,11 @@ export function trustsExecutableBit(fs: GitFilesystem) {
   return (fs as CommandFilesystem).waffleCommand?.fileMode !== false;
 }
 
+/** Whether a link is checked out as a link (`core.symlinks`), as the command started with it. */
+export function trustsSymlinks(fs: GitFilesystem) {
+  return (fs as CommandFilesystem).waffleCommand?.symlinks !== false;
+}
+
 /** Give the command's conversion the index its preflight read, for `has_crlf_in_index`. */
 export function recordIndex(fs: GitFilesystem, entries: ReadonlyMap<string, string>) {
   (fs as CommandFilesystem).waffleCommand?.index.record(entries);
@@ -116,22 +124,24 @@ interface CoreSettings {
   safecrlf: SafeCrlf;
   eol: Eol;
   fileMode: boolean;
+  symlinks: boolean;
 }
 
 /**
  * Native `git_default_core_config` (environment.c, Git v2.56.0) reads each assignment as the
  * config file lists it, so a bad value fails the command even when a later line replaces it. A
- * key written without `=` is true for the three booleans, as `git_config_bool` reads NULL, and
+ * key written without `=` is true for the four booleans, as `git_config_bool` reads NULL, and
  * leaves `core.eol` unset.
  */
 function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
-  const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true };
+  const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true, symlinks: true };
   for (const { path, value } of entries) {
     if (value === undefined || value === null) continue;
     if (path === "core.autocrlf") settings.autocrlf = parseAutocrlf(value);
     else if (path === "core.safecrlf") settings.safecrlf = parseSafecrlf(value);
     else if (path === "core.eol") settings.eol = parseEol(value);
     else if (path === "core.filemode") settings.fileMode = bool("core.filemode", value);
+    else if (path === "core.symlinks") settings.symlinks = bool("core.symlinks", value);
   }
   return settings;
 }

@@ -42,6 +42,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     remembers: () => false,
     registered: (pid) => open && registered.has(pid),
     discard() {},
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => void errors.push(error),
   });
   const transport = createWorkerProcessTransport({ pid: 2 });
