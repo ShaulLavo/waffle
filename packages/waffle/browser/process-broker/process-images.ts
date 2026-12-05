@@ -86,6 +86,7 @@ import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
   ProcessController,
+  StagedSuccessor,
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./contracts.js";
@@ -255,6 +256,24 @@ export class ProcessImages {
     private readonly host: ImageHost,
   ) {}
 
+  /** Transports `handOut` gave away: a lane attached to one later has left the runtime too. */
+  readonly #handedOut = new WeakSet<WorkerProcessTransport>();
+
+  /** `pid`'s admitted transport, handed out: its lanes, and an exec successor's, stay charged. */
+  handOut(pid: number): WorkerProcessTransport | undefined {
+    const transport = this.owners.transport.get(pid);
+    if (!transport) return undefined;
+    this.#handedOut.add(transport);
+    const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
+    if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
+    return transport;
+  }
+
+  /** True once `transportFor` handed `transport` out. */
+  handedOut(transport: WorkerProcessTransport): boolean {
+    return this.#handedOut.has(transport);
+  }
+
   readonly #heldLanes = new HeldLanes(
     (pid) =>
       (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
@@ -267,20 +286,27 @@ export class ProcessImages {
     this.#heldLanes.stopped(pid, identity, unmapped);
   }
 
+  /**
+   * Undo a refused child's attach. A lane its admitted transport still serves may be handed out
+   * through `transportFor`, so it never joins the spare pool: it returns once that transport goes.
+   */
+  async rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void> {
+    const served = this.#heldLanes.serves(pid, staged.identity);
+    await staged.rollback(!served);
+    if (served) this.lanesStopped(pid, staged.identity, true);
+  }
+
   readonly #directories = new MappedDirectories();
 
   /**
    * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
    * `runtime.run` minted them, so they return once the process owner dropped the root, every
    * image of its tree physically stopped, run-command let go of it, and no embedder code could
-   * have reached them. Until
-   * then only weak references wait here, so a proof that never comes leaves them to receipts.
+   * have reached them. Until then only weak references wait here, so a proof that never comes
+   * leaves them to receipts.
    */
-  rootRetired(
-    root: WorkerProcessTransport | undefined,
-    command: boolean,
-    ownerDropped: Promise<boolean>,
-  ): void {
+  rootRetired(pid: number, command: boolean, ownerDropped: Promise<boolean>): void {
+    const root = this.owners.rootDirectories.transportFor(pid);
     if (!root) return;
     if (!command) {
       this.#directories.forget(workerProcessDirectoryId(root));

@@ -18,7 +18,7 @@ interface GitCommandHooks {
   readonly fileMode: boolean;
   /** Whether a link is checked out as a link (`core.symlinks`). */
   readonly symlinks: boolean;
-  /** Whether names match under any case (`core.ignoreCase`). */
+  /** Whether work-tree names match without case (`core.ignoreCase`). */
   readonly ignoreCase: boolean;
   /** Run `core.safecrlf`'s check for one work-tree file, as storing it would. */
   check(path: string): Promise<void>;
@@ -113,6 +113,11 @@ export function trustsSymlinks(fs: GitFilesystem) {
   return (fs as CommandFilesystem).waffleCommand?.symlinks !== false;
 }
 
+/** Whether work-tree names match without case (`core.ignoreCase`), parsed when first asked. */
+export function ignoresCase(fs: GitFilesystem) {
+  return (fs as CommandFilesystem).waffleCommand?.ignoreCase === true;
+}
+
 /** Give the command's conversion the index its preflight read, for `has_crlf_in_index`. */
 export function recordIndex(fs: GitFilesystem, entries: ReadonlyMap<string, string>) {
   (fs as CommandFilesystem).waffleCommand?.index.record(entries);
@@ -146,8 +151,8 @@ interface CoreSettings {
 /**
  * Native `git_default_core_config` (environment.c, Git v2.56.0) reads each assignment as the
  * config file lists it, so a bad value fails the command even when a later line replaces it. A
- * key written without `=` is true for the four booleans, as `git_config_bool` reads NULL, and
- * leaves `core.eol` unset.
+ * key written without `=` is true for the four booleans, as for `core.ignoreCase`, as
+ * `git_config_bool` reads NULL, and leaves `core.eol` unset.
  */
 function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
   const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true, symlinks: true };

@@ -1100,6 +1100,25 @@ exports.packIndexObjects = packIndexObjects;`,
     core: true,
   },
   {
+    // node-ignore matches without case by default, so an exclude `N` ignored an untracked `n`
+    // whatever `core.ignoreCase` said. Native matches exclude patterns without case only with
+    // `core.ignoreCase` (dir.c, `WM_CASEFOLD` when `ignore_case`).
+    pristine: `    let ignoredStatus = false;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore();`,
+    patched: `    let ignoredStatus = false;
+    // Waffle: patterns match without case only with core.ignoreCase, as in native Git. The
+    // command parses it as native does, when first asked.
+    const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+    const ignorecase = waffleCommand
+      ? waffleCommand.ignoreCase
+      : (await (await GitConfigManager.get({ fs, gitdir })).get('core.ignorecase')) === true;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore({ ignorecase });`,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     // Every header Waffle writes goes through \`sectionHeader\`.

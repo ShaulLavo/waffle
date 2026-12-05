@@ -7,7 +7,7 @@ import {
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
-import { preview1Launch, preview1Workers } from "./programs/preview1.js";
+import { preview1Workers } from "./programs/preview1.js";
 
 export type { WorkerSource } from "./browser/worker/source.js";
 export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -62,9 +62,6 @@ import type {
   BrowserProcessBrokerOptions,
 } from "./browser/process-broker.js";
 export type { WorkerMemoryObservation } from "./browser/process-broker.js";
-import type { WorkerLaunchOptions } from "./browser/process-broker/contracts.js";
-import type { RuntimeWorkerRequest } from "./browser/worker.js";
-import type { WorkerProcessTransport } from "./proc/worker-client.js";
 import type { OperationDiagnostics } from "./browser/operations/types.js";
 export type {
   OperationDiagnostics,
@@ -149,6 +146,7 @@ export type RuntimeFilesystem = Omit<
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
+  | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "drainForDisposal"
@@ -258,6 +256,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   hostIdentity?: RuntimeHostIdentity;
   filesystem?: Omit<SharedFilesystemOptions, "worker">;
   readonly workers?: {
+    /**
+     * The VFS kernel Worker. An embedder's own receives every process's filesystem lane, so
+     * none of those lanes is refunded before its receipt. See docs/shared-memory.md.
+     */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
     readonly notification?: WorkerSource;
@@ -553,6 +555,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const { processHost } = options;
   const preview1Worker = options.workers?.preview1;
   const processOwnerWorker = options.workers?.processOwner;
+  const filesystemWorker = options.workers?.fs;
   if (owners[ownerKey] !== undefined) throw new Error("A live page runtime already owns this page");
   const token: { display?: Promise<RuntimeDisplayOwner | undefined>; disposal?: Promise<void> } =
     {};
@@ -586,7 +589,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ...(options.mounts ? { mounts: options.mounts } : {}),
       ...(options.filesystemBudget ? { filesystemBudget: options.filesystemBudget } : {}),
       ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
-      worker: options.workers?.fs,
+      worker: filesystemWorker,
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
@@ -638,10 +641,14 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
    */
   let processesHandedOut =
     processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
-  /** One-way: from here every live and later command root's buffers stay charged. */
+  // Embedder code can reach every process's lanes too: none is refunded before its receipt. An
+  // embedder filesystem Worker is the kernel every lane attaches to, so it receives all of them.
+  if (processesHandedOut || filesystemWorker !== undefined) filesystem.handOutLanes();
+  /** One-way: from here every live and later command root's buffers and lanes stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;
     processesHandedOut = true;
+    filesystem.handOutLanes();
     host?.exposeCommandRoots();
   };
   let commandOwner: CommandOwner | undefined;
@@ -848,6 +855,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
           exitSpawned: (pid) => filesystem.exitSpawned(pid),
+          exposeProcess: (pid) => filesystem.exposeProcess(pid),
           bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
           fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
         },
@@ -905,44 +913,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           }
           return borrowed;
         };
-        const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
-          const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
-            ?.filesystem;
-          if (lanes) filesystem.exposeProcess(lanes.pid);
-        };
+        // Every caller but the runtime's own Preview 1 launcher holds a handed-out service, and the
+        // hand-out latch already keeps every lane its transports and launches carry charged.
         service = borrow<ProcessService>(
           owner,
           processCapabilities,
           assertLive,
-          new Map<PropertyKey, unknown>([
-            ["ready", ready],
-            // A public handle carries the process's lanes beyond the runtime.
-            [
-              "transportFor",
-              (pid: number) => {
-                const transport = owner.transportFor(pid);
-                exposeLanes(transport);
-                return transport;
-              },
-            ],
-            [
-              "launchWorker",
-              (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
-                // An embedder's own Worker script receives the lanes and may pass them on;
-                // only the runtime's Preview 1 Worker is known to keep them.
-                if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
-                return owner.launchWorker(context, options);
-              },
-            ],
-            [
-              "networkPathScope",
-              (context: ProcessContext, directory: number) => {
-                const scope = owner.networkPathScope(context, directory);
-                filesystem.exposeProcess(scope.filesystem.pid);
-                return scope;
-              },
-            ],
-          ]),
+          new Map<PropertyKey, unknown>([["ready", ready]]),
         );
         commandOwner = {
           broker: owner,
