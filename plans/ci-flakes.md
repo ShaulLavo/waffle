@@ -723,10 +723,12 @@ next test starts from the real globals.
 
 Why it was slow (fixed): the fake guest Worker never reported exit, so each physical stop waited
 the full 1 s guest-unwind cap (`STOP_UNWIND_MS`). 33 of the file's 78 tests paid it, often next to
-a 2 s `until` cap, and the file took 34.6 s idle. A real guest polls its outcome word and, once the
-stop has published one (normally SIGKILL), posts its exit. The fixture's fake guest now does the
-same from another task, reading its own outcome word, and reports nothing when no outcome was
-published. A test checks both cases, so a lost publication fails it. Seven tests opt out with
+a 2 s `until` cap, and the file took 34.6 s idle. A real guest captures its outcome word when it
+claims its bootstrap, polls it, and posts its exit once the stop has published an outcome (normally
+SIGKILL). The fixture's fake guest now does the same: it captures the word when it claims its
+bootstrap, and it reports from its own task only when the stop published an outcome. A fake that
+never claimed its bootstrap holds no word and never reports, so a direct stop can still retire it
+without joining its filesystem sections; a test covers that. A test checks both cases, so a lost publication fails it. Seven tests opt out with
 `unwinds: false` and keep covering the bounded wait: the five `stopTimed` tests and the two
 fenced-stop tests for never-reported successors. The "never reports exit" test now holds the unwind
 timer and expires it itself instead of measuring elapsed time. The file takes about 4 s idle.

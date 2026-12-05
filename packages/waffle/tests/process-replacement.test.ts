@@ -32,7 +32,7 @@ import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
-import { readOutcome } from "../proc/outcome.js";
+import { readOutcome, type OutcomeWord } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
   setSignalDisposition,
@@ -170,6 +170,8 @@ async function fixture(
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
+    /** The outcome word the guest captured when it claimed its bootstrap, as a real guest does. */
+    outcome?: OutcomeWord;
     stops = 0;
     constructor() {
       options.construct?.();
@@ -177,7 +179,10 @@ async function fixture(
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
-      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.runtimeProcess);
+      if (!(options.claims?.(workers.indexOf(this)) ?? true)) return;
+      claimBootstrap(value.runtimeProcess);
+      if (value.runtimeProcess)
+        this.outcome = workerProcessState(value.runtimeProcess).signals.outcome;
     }
     terminate() {
       this.stops++;
@@ -460,7 +465,12 @@ async function fixture(
  */
 function unwindOnStop(
   broker: BrowserProcessBroker,
-  workers: readonly { request?: RuntimeWorkerRequest; stops: number; emit(data: unknown): void }[],
+  workers: readonly {
+    request?: RuntimeWorkerRequest;
+    outcome?: OutcomeWord;
+    stops: number;
+    emit(data: unknown): void;
+  }[],
 ): void {
   const signals: { signalStop(pid: number): void } = Reflect.get(broker, "signals");
   const signalStop = signals.signalStop.bind(signals);
@@ -469,20 +479,26 @@ function unwindOnStop(
     const guest = workers.findLast(
       (worker) => worker.request?.runtimeProcess?.pid === pid && worker.stops === 0,
     );
-    if (!guest) return;
-    const outcome = guestOutcome(guest.request!.runtimeProcess!);
+    if (!guest?.outcome) return;
+    const outcome = publishedOutcome(guest.outcome);
     if (!outcome) return;
     const signal = outcome.kind === "signaled" ? outcome.code : undefined;
-    setTimeout(() => guest.emit({ type: "exit", code: outcome.status, signal }));
+    // The report arrives from the guest's own task, never on the broker's stack.
+    setTimeout(() => {
+      if (guest.stops === 0) guest.emit({ type: "exit", code: outcome.status, signal });
+    });
   };
 }
 
-/** The guest's own outcome word, as it reads it through its transport; null once collected. */
-function guestOutcome(transport: WorkerProcessTransport) {
+/**
+ * The outcome a started guest sees in the word it captured when it claimed its bootstrap. A guest
+ * that never claimed it never started and holds no word: looking the word up instead would claim
+ * the bootstrap the broker may be retiring. Null once the incarnation was collected.
+ */
+function publishedOutcome(word: OutcomeWord) {
   try {
-    return readOutcome(workerProcessState(transport).signals.outcome);
+    return readOutcome(word);
   } catch (error) {
-    // A reaped incarnation already ended its guest; there is nothing left to report.
     if (error instanceof ProcessError) return null;
     throw error;
   }
@@ -2372,10 +2388,7 @@ async function stopTimed(options: { shared?: boolean; stop?: () => void; unwinds
     },
   });
   const worker = f.workers.at(-1)!;
-  const stop = () => {
-    const start = performance.now();
-    return Promise.resolve(handles.at(-1)!.terminate()).then(() => performance.now() - start);
-  };
+  const stop = () => Promise.resolve(handles.at(-1)!.terminate());
   return { f, worker, stop };
 }
 
@@ -2530,6 +2543,34 @@ for (const publication of ["published", "disabled"] as const)
     }
   });
 
+// A direct stop of a successor that never claimed its bootstrap retires the image without joining
+// its filesystem sections. The fake guest must not claim the bootstrap on the broker's stack
+// while it checks for an outcome to report.
+test("a direct stop of an unstarted successor retires it without joining its sections", async () => {
+  let joined = false;
+  let successor: { request: RuntimeWorkerRequest } | undefined;
+  const handles: import("../proc/types.js").ProcessHandle[] = [];
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joined = true;
+    },
+    wrap: (handle) => {
+      handles.push(handle);
+      return handle;
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers.at(-1)!;
+    await handles.at(-1)!.terminate();
+    expect(f.workers.at(-1)!.stops).toBe(1);
+    expect(joined).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
 // Bun abandons a timed-out test without running its `finally`. The first test below leaves its
 // fixture and timer spy in place the same way; the second must still start from the real globals.
 const realWorker = globalThis.Worker;
@@ -2581,7 +2622,9 @@ test("a physical stop selects SIGKILL before its quiesce fence revokes the proce
 /**
  * Counts the broker's unwind waits: setTimeout calls with STOP_UNWIND_MS (1000). With `hold`, an
  * unwind timer is kept until `expire()` instead of being scheduled, so a test decides when the
- * wait runs out. The spy is restored even if the test is abandoned.
+ * wait runs out. `restore()` expires any timer still held, so a stop the test gave up on still
+ * ends and closing its fixture does not wait on it. The spy is restored even if the test is
+ * abandoned.
  */
 function unwindTimers(options: { hold?: boolean } = {}) {
   const schedule = globalThis.setTimeout;
@@ -2593,17 +2636,19 @@ function unwindTimers(options: { hold?: boolean } = {}) {
       held.push(callback);
       return schedule(() => {}, 0);
     }) as typeof setTimeout);
+  const expire = () => {
+    for (const callback of held.splice(0)) callback();
+  };
   const restore = () => {
     abandoned.delete(restore);
     spy.mockRestore();
+    expire();
   };
   abandoned.add(restore);
   return {
     count: () => spy.mock.calls.filter((call) => call[1] === 1000).length,
     held: () => held.length,
-    expire: () => {
-      for (const callback of held.splice(0)) callback();
-    },
+    expire,
     restore,
   };
 }
