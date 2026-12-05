@@ -66,15 +66,6 @@ function addWakeListener(
   };
 }
 
-/** A job's failed physical stops, carried as the cause so reports say what went wrong. */
-function retirementFailure(failures: readonly unknown[]): ProcessError {
-  const cause =
-    failures.length === 1
-      ? failures[0]
-      : new AggregateError(failures, `${failures.length} physical stops failed`);
-  return new ProcessError(29, "process physical retirement failed", { cause });
-}
-
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
 export class ProcessRetirement {
   private readonly listeners = new Set<(event: ChildExitEvent) => void>();
@@ -128,17 +119,19 @@ export class ProcessRetirement {
     const consumers = this.consumers.get(jobId);
     if (!consumers) return true;
     let complete = true;
-    const failures: unknown[] = [];
     for (const record of consumers) {
       if (record.image.request === null)
         throw new ProcessError(
           ProcessErrno.NOTSUP,
           "external root has no supervised physical-stop handle",
         );
-      if (record.retirement?.kind === "failed") failures.push(record.retirement.error);
+      // The first failed stop decides the errno, as before; its error rides along as the cause.
+      if (record.retirement?.kind === "failed")
+        throw new ProcessError(29, "process physical retirement failed", {
+          cause: record.retirement.error,
+        });
       if (!record.retirement) complete = false;
     }
-    if (failures.length) throw retirementFailure(failures);
     return complete;
   }
   /** A guest wait can consume its job while its physical stops remain in this owner. */

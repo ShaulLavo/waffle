@@ -507,6 +507,35 @@ test("external roots cannot promise physical retirement or enter caller-fatal jo
   expect(() => s.jobCleanupReady(root, job)).toThrow(/external root/);
   expect(s.waitJob(root, job)).toMatchObject({ kind: "exited", code: 0 });
 });
+// The shared broker publishes a job's retirement status from ProcessError.errno, so the first
+// failed stop must keep errno 29 even when an external root joins the job after it.
+test("a failed stop keeps its errno and cause ahead of a later external root", async () => {
+  const failure = new Error("worker refused termination");
+  const { supervisor: s, root } = fixture({
+    launch: () => ({
+      terminate() {
+        throw failure;
+      },
+    }),
+    onError: () => {},
+  });
+  const child = s.reserveSpawn(root, spec());
+  const job = s.jobOf(child);
+  await s.start(child);
+  const external = s.createRoot({ job });
+  s.exit(child, 0);
+  s.exit(external, 0);
+  await turn();
+  await turn();
+  let thrown: unknown;
+  try {
+    s.jobCleanupReady(root, job);
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown).toMatchObject({ errno: 29, message: "process physical retirement failed" });
+  expect((thrown as Error).cause).toBe(failure);
+});
 test("CLEANUP reacquires growing guest memory before consuming the job", async () => {
   const { supervisor: s, root } = fixture();
   const pid = s.reserveSpawn(root, spec());

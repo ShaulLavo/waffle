@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { describeErrorCauses } from "../core/control/error-causes.ts";
+import { expect, spyOn, test } from "bun:test";
+import { describeErrorCauses, reportWithCauses } from "../core/control/error-causes.ts";
 import { ProcessError } from "../core/control/errors.ts";
 
 test("an error without causes adds no lines", () => {
@@ -27,4 +27,81 @@ test("a cause cycle stops after one lap", () => {
   expect(describeErrorCauses(first)).toBe(
     ["  caused by Error: second", "    caused by Error: first"].join("\n"),
   );
+});
+
+test("a flat aggregate of 100,000 members lists a bounded number and counts the rest", () => {
+  const members = Array.from({ length: 100_000 }, (_, index) => `stop ${index}`);
+  const lines = describeErrorCauses(new AggregateError(members, "cleanup failed")).split("\n");
+  expect(lines.length).toBe(33);
+  expect(lines[31]).toBe("  - stop 31");
+  expect(lines[32]).toBe("  ... at least 99968 more causes or members not shown");
+});
+
+test("a cause a million characters long is cut and says how much was left out", () => {
+  const cause = "x".repeat(1_000_000);
+  const text = describeErrorCauses(new Error("stop failed", { cause }));
+  expect(text.length).toBeLessThan(600);
+  expect(text.endsWith(`... (${1_000_000 - 512} more characters)`)).toBe(true);
+});
+
+test("a cause with no string form is described instead of throwing", () => {
+  const error = new ProcessError(29, "process physical retirement failed", {
+    cause: Object.create(null),
+  });
+  expect(describeErrorCauses(error)).toBe("  caused by [object without a string form]");
+});
+
+test("URL credentials, queries and fragments in causes are never printed", () => {
+  const signed =
+    "https://agent:hunter2@stop.example/v1/stop?X-Amz-Signature=tok3n-secret&id=9#frag-secret";
+  const stop = new TypeError(`stop request to ${signed} failed`);
+  const text = describeErrorCauses(new Error("retirement failed", { cause: stop }));
+  expect(text).toBe(
+    "  caused by TypeError: stop request to https://[redacted]@stop.example/v1/stop?[redacted]#[redacted] failed",
+  );
+  for (const secret of ["hunter2", "tok3n-secret", "frag-secret", "agent"])
+    expect(text).not.toContain(secret);
+});
+
+test("the console report is one call whose first line is the plain report", () => {
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const error = new ProcessError(29, "process physical retirement failed", {
+      cause: new Error("worker refused termination"),
+    });
+    reportWithCauses("runtime: process controller failed", error);
+    expect(spy.mock.calls).toEqual([
+      [
+        [
+          "runtime: process controller failed ProcessError: process physical retirement failed",
+          "  caused by Error: worker refused termination",
+        ].join("\n"),
+      ],
+    ]);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("a report keeps its console call when a cause cannot be read", () => {
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const error = new Error("controller failed");
+    Object.defineProperty(error, "cause", {
+      get() {
+        throw new Error("hostile getter");
+      },
+    });
+    const opaque = new ProcessError(29, "retirement failed", { cause: Object.create(null) });
+    reportWithCauses("runtime: process controller failed", error);
+    reportWithCauses("runtime: process controller failed", opaque);
+    expect(spy.mock.calls).toEqual([
+      ["runtime: process controller failed", error],
+      [
+        "runtime: process controller failed ProcessError: retirement failed\n  caused by [object without a string form]",
+      ],
+    ]);
+  } finally {
+    spy.mockRestore();
+  }
 });
