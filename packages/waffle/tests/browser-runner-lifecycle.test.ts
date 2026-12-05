@@ -316,6 +316,8 @@ test("a removal that outlives its timeout still holds back the next removal", as
 
 /** The tail of each child stream a failed start reports. */
 const START_OUTPUT_TAIL = 4096;
+/** The line a signal fixture prints once its lifecycle is set up. */
+const READY_LINE = "ready";
 
 interface StartingChild {
   readonly stdout: ReadableStream<Uint8Array>;
@@ -323,34 +325,189 @@ interface StartingChild {
   readonly exited: Promise<number>;
 }
 
-/**
- * Resolves once the child prints "ready". A child whose stdout ends first failed to start:
- * reject with its exit code and output tails, so the failure shows the cause.
- */
-async function childReady(child: StartingChild): Promise<void> {
-  const decoder = new TextDecoder();
-  let stdout = "";
-  for await (const chunk of child.stdout) {
-    stdout += decoder.decode(chunk, { stream: true });
-    if (stdout.includes("ready")) return;
+/** Decodes one child stream and keeps only its last START_OUTPUT_TAIL characters. */
+class StreamTail {
+  readonly #decoder = new TextDecoder();
+  text = "";
+
+  /** Decodes `chunk`, or flushes the decoder at EOF, and returns the decoded text. */
+  push(chunk?: Uint8Array): string {
+    const decoded = chunk ? this.#decoder.decode(chunk, { stream: true }) : this.#decoder.decode();
+    const kept = decoded.length >= START_OUTPUT_TAIL ? decoded : this.text + decoded;
+    this.text = kept.slice(-START_OUTPUT_TAIL);
+    return decoded;
   }
-  const stderr = await new Response(child.stderr).text();
-  throw new Error(
-    `child exited ${await child.exited} before printing "ready"\n` +
-      `stdout: ${stdout.slice(-START_OUTPUT_TAIL)}\nstderr: ${stderr.slice(-START_OUTPUT_TAIL)}`,
-  );
 }
 
-test("a child that fails before ready reports its stderr", async () => {
-  const child = Bun.spawn([process.execPath, "--eval", 'import "./missing-signal-fixture.ts";'], {
-    cwd: tmpdir(),
+/** Finds a complete stdout line equal to READY_LINE, however the line is split across chunks. */
+class ReadyLine {
+  #partial = "";
+  /** The current line is already longer than the marker, so it cannot match. */
+  #overlong = false;
+
+  /** Feeds decoded text; true when it completes a line equal to the marker. */
+  feed(text: string): boolean {
+    const segments = text.split("\n");
+    const rest = segments.pop() ?? "";
+    let found = false;
+    for (const segment of segments) found = this.#complete(segment) || found;
+    this.#extend(rest);
+    return found;
+  }
+
+  #complete(segment: string): boolean {
+    const line = this.#partial + segment;
+    const match = !this.#overlong && line.replace(/\r$/, "") === READY_LINE;
+    this.#partial = "";
+    this.#overlong = false;
+    return match;
+  }
+
+  #extend(segment: string): void {
+    if (this.#overlong) return;
+    this.#partial += segment;
+    if (this.#partial.length <= READY_LINE.length + 1) return;
+    this.#partial = "";
+    this.#overlong = true;
+  }
+}
+
+interface WatchedChild {
+  /** Resolves on the ready line; rejects with the exit code and both tails if the child ends first. */
+  readonly ready: Promise<void>;
+  /** Resolves with the exit code once the child has exited and both streams reached EOF. */
+  readonly done: Promise<number>;
+  readonly stdout: StreamTail;
+  readonly stderr: StreamTail;
+}
+
+async function drain(
+  stream: ReadableStream<Uint8Array>,
+  tail: StreamTail,
+  onText: (text: string) => void,
+): Promise<void> {
+  for await (const chunk of stream) onText(tail.push(chunk));
+  onText(tail.push());
+}
+
+/**
+ * Reads both of a child's streams to EOF from spawn, so neither pipe closes while the child runs,
+ * and reports the child ready when it prints the ready line.
+ */
+function watchChild(child: StartingChild): WatchedChild {
+  const stdout = new StreamTail();
+  const stderr = new StreamTail();
+  const marker = new ReadyLine();
+  const signalled = Promise.withResolvers<void>();
+  const done = Promise.all([
+    drain(child.stdout, stdout, (text) => {
+      if (marker.feed(text)) signalled.resolve();
+    }),
+    drain(child.stderr, stderr, () => {}),
+    child.exited,
+  ]).then(([, , code]) => code);
+  const failed = done.then((code) => {
+    throw new Error(
+      `child exited ${code} before printing a "${READY_LINE}" line\n` +
+        `stdout: ${stdout.text}\nstderr: ${stderr.text}`,
+    );
+  });
+  return { ready: Promise.race([signalled.promise, failed]), done, stdout, stderr };
+}
+
+/** Spawns `bun --eval script` under the child cap, with every stream piped. */
+function spawnEval(script: string, cwd?: string) {
+  return Bun.spawn([process.execPath, "--eval", script], {
+    cwd,
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
+    timeout: CHILD_LIMIT_MS,
+    killSignal: "SIGKILL",
   });
+}
+
+async function startFailure(watch: WatchedChild): Promise<string> {
+  const error = await watch.ready.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  if (!(error instanceof Error)) throw new Error("child reported ready");
+  return error.message;
+}
+
+test("the ready line matches only as a whole line, across chunks", () => {
+  const split = new ReadyLine();
+  expect(split.feed("starting\nrea")).toBe(false);
+  expect(split.feed("dy")).toBe(false);
+  expect(split.feed("\r\n")).toBe(true);
+  for (const line of ["already initialized\n", "ready to go\n", "not ready\n"])
+    expect(new ReadyLine().feed(line)).toBe(false);
+  const long = new ReadyLine();
+  expect(long.feed("x".repeat(START_OUTPUT_TAIL * 4))).toBe(false);
+  expect(long.feed("ready\n")).toBe(false);
+  expect(long.feed("ready\n")).toBe(true);
+});
+
+test("a child that fails on import reports its exit code and stderr", async () => {
+  const child = spawnEval('import "./missing-signal-fixture.ts";', tmpdir());
+  const watch = watchChild(child);
   try {
-    await expect(childReady(child)).rejects.toThrow("missing-signal-fixture");
+    const message = await startFailure(watch);
+    expect(message).toStartWith(
+      'child exited 1 before printing a "ready" line\nstdout: \nstderr: ',
+    );
+    expect(message).toContain("missing-signal-fixture");
   } finally {
     child.kill("SIGKILL");
+    await watch.done;
+  }
+});
+
+test("a log line containing ready does not count as ready", async () => {
+  const child = spawnEval(
+    'process.stdout.write("already initialized\\n"); console.error("startup failed"); process.exit(7);',
+  );
+  const watch = watchChild(child);
+  try {
+    expect(await startFailure(watch)).toBe(
+      'child exited 7 before printing a "ready" line\nstdout: already initialized\n\nstderr: startup failed\n',
+    );
+  } finally {
+    child.kill("SIGKILL");
+    await watch.done;
+  }
+});
+
+test("a failed start reports only the last 4096 characters of each stream", async () => {
+  const child = spawnEval(
+    'process.stdout.write("o".repeat(1 << 20) + "OUT"); process.stderr.write("e".repeat(1 << 20) + "ERR"); process.exitCode = 3;',
+  );
+  const watch = watchChild(child);
+  try {
+    expect(await startFailure(watch)).toStartWith('child exited 3 before printing a "ready" line');
+    expect(watch.stdout.text).toBe("o".repeat(START_OUTPUT_TAIL - 3) + "OUT");
+    expect(watch.stderr.text).toBe("e".repeat(START_OUTPUT_TAIL - 3) + "ERR");
+  } finally {
+    child.kill("SIGKILL");
+    await watch.done;
+  }
+});
+
+test("a child can keep writing to stdout after ready", async () => {
+  const child = spawnEval(
+    'console.log("ready"); await Bun.stdin.text(); process.stdout.write("cleanup\\n");',
+  );
+  const watch = watchChild(child);
+  try {
+    await watch.ready;
+    child.stdin.end();
+    expect(await watch.done).toBe(0);
+    expect(watch.stdout.text).toBe("ready\ncleanup\n");
+    expect(watch.stderr.text).toBe("");
+  } finally {
+    child.kill("SIGKILL");
+    await watch.done;
   }
 });
 
@@ -366,12 +523,10 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
       (lifecycle as unknown as { contexts: Set<unknown> }).contexts.add({ creation: Promise.resolve({ close: () => new Promise((done) => setTimeout(done, 300)) }), stopped: false });
       console.log("ready");
       await new Promise(() => setInterval(() => {}, 1000));`;
-    const child = Bun.spawn([process.execPath, "--eval", script], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const child = spawnEval(script);
+    const watch = watchChild(child);
     try {
-      await childReady(child);
+      await watch.ready;
       child.kill(signal);
       await Bun.sleep(50);
       child.kill(signal);
@@ -382,6 +537,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
       ).toEqual([]);
     } finally {
       child.kill("SIGKILL");
+      await watch.done;
       await rm(root, { recursive: true, force: true });
     }
   });
