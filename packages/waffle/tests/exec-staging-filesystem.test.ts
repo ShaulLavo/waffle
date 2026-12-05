@@ -479,6 +479,25 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
   expect(f.diagnostics).toEqual([]);
 });
 
+test("a lane posted to a kernel served through the worker option stays the runtime's own", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const baseline = reservations.snapshot().availableBytes!;
+  let posted = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "attachSpawnedLane") posted++;
+  };
+  const image = await f.source();
+  expect(posted).toBe(1);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  await f.fs.drain();
+  await ownerLanesReturned(f);
+  // Only the runtime's own `workers.fs` makes the kernel the embedder's: this lane returns.
+  await budgetReturns(reservations, baseline);
+});
+
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
   test(`exec cycles that end ${outcome} never ratchet the budget, with finalization withheld`, async () => {
     const reservations = withheldFinalization();
