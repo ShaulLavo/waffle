@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { runIsolatedPages } from "./isolated-page-runner.js";
+import { runnerPort } from "./runner-port.js";
 import {
   prepareThreadsRuntimeSafari,
   runtimeFixture,
@@ -97,7 +98,7 @@ async function main(): Promise<void> {
     label: "threads-runtime",
     scratchRoot: process.env.PROCESS_SCRATCH_ROOT ?? "/work/tmp",
     scratchPrefix: "run-",
-    port: Number(process.env.THREAD_RUNTIME_PORT ?? 19447),
+    port: runnerPort("THREAD_RUNTIME_PORT"),
     names: command.engines,
     sources: browserRuntimeSources,
     route: (path, headers) =>
