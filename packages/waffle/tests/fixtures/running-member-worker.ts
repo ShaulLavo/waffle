@@ -1,4 +1,4 @@
-import { createGroupMember, holdExitLock } from "../../group/member.ts";
+import { createGroupMember, holdMemberLifetime } from "../../group/member.ts";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.ts";
 
 export interface RunningMemberRequest {
@@ -8,10 +8,10 @@ export interface RunningMemberRequest {
   readonly base: number;
   readonly words: number;
   readonly marker: number;
-  /** The incarnation's exit lock, held for the life of the thread. */
-  readonly lock: string;
+  /** The incarnation's member request: its lifetime locks are held for the life of the thread. */
+  readonly member: MemoryGroupMemberRequest;
   /** Park through the real member's untimed futex_wait32 on `base` instead of spinning. */
-  readonly member?: MemoryGroupMemberRequest;
+  readonly park?: boolean;
   /** The polling guest's checkpoint returns this word; the page sets it before terminate(). */
   readonly interrupt?: SharedArrayBuffer;
 }
@@ -41,10 +41,10 @@ function park(request: MemoryGroupMemberRequest, base: number): void {
   }
 }
 
-// Same order as the runtime worker: exit lock first, then guest code.
+// Same order as the runtime worker: lifetime locks first, then guest code.
 onmessage = ({ data }: MessageEvent<RunningMemberRequest>) => {
-  holdExitLock(data.lock).then(
-    () => (data.member ? park(data.member, data.base) : spin(data)),
-    (error: unknown) => postMessage({ event: `exit lock refused: ${String(error)}` }),
+  holdMemberLifetime(data.member).then(
+    () => (data.park ? park(data.member, data.base) : spin(data)),
+    (error: unknown) => postMessage({ event: `lifetime locks refused: ${String(error)}` }),
   );
 };

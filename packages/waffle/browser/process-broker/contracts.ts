@@ -35,8 +35,11 @@ export interface StagedSuccessor {
   readonly kernelFds: readonly number[];
   /** Exec committed: the successor's record becomes visible. */
   publish(): void;
-  /** Exec failed before its commit: exit the staged record and drop its lane. */
-  rollback(): Promise<void>;
+  /**
+   * Exec or spawn failed before its commit: exit the staged record and drop its lane. A lane no
+   * Worker claimed joins the spare pool unless `spare` is false.
+   */
+  rollback(spare?: boolean): Promise<void>;
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
@@ -62,6 +65,11 @@ export interface ProcessFilesystem {
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
+  /**
+   * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
+   * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.
+   */
+  exposeProcess?(pid: number): void;
   /**
    * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
    * after the bind, so the owner can settle a request the kernel will never answer.

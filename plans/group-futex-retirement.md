@@ -325,6 +325,15 @@ stop receipt. Pages then take one of two paths:
   callback as soon as the last proof retires the backing, so no `snapshot()` call is needed to
   release it. Bun has no Web Locks: there the owner issues no exit lock and keeps the old
   behavior.
+- Forged exit hints (fixed 2026-12-04). The exit-lock name is visible to every same-origin script
+  through `navigator.locks.query()`, so a guest could steal that lock and release it, and the owner
+  reused pages a live thread could still write. The grant is now only a hint. The owner also holds
+  two anchors per incarnation that the worker queues on before guest code, and the worker reports
+  its lock client id on its private port (`LifetimeAnchors`, `group/lifetime.ts`). Pages are reused
+  only once an anchor held before and after the owner's snapshot has no request of that client
+  queued on it, checked on every hint and every 2 s. A worker that starts after its incarnation
+  was closed refuses to run, so the owner no longer keeps a never-started member's exit lock, which
+  a guest could steal. Losing both anchors counts in `exitFailures` and the memory stays withheld.
 - Dead handles (fixed 2026-11-17, after bun-wasm PR 900's flake). A region whose last live
   holder, pin and publication are gone loses its handle at once (`maybeFree`), as before PR 548;
   only its memory waits for the exit proof, counted in `quarantinedBytes` until `reuse` releases

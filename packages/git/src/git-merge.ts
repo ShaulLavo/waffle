@@ -220,6 +220,7 @@ function shownPath(context: GitContext, path: string) {
 
 const STRERROR = new Map([
   ["EACCES", "Permission denied"],
+  ["EEXIST", "File exists"],
   ["EIO", "Input/output error"],
   ["EISDIR", "Is a directory"],
   ["ELOOP", "Too many levels of symbolic links"],
@@ -227,13 +228,13 @@ const STRERROR = new Map([
 ]);
 
 /** C `strerror` for the errors a read of a Git file meets. */
-function strerror(error: unknown) {
+export function strerror(error: unknown) {
   const code = errorCode(error);
   const text = typeof code === "string" ? STRERROR.get(code) : undefined;
   return text ?? (error instanceof Error ? error.message : String(error));
 }
 
-function errorCode(error: unknown) {
+export function errorCode(error: unknown) {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
@@ -454,7 +455,7 @@ function commented(text: string, comment: string) {
 const encoder = new TextEncoder();
 
 /** Compare two paths by their UTF-8 bytes, as the index orders them. */
-function byteOrder(a: string, b: string) {
+export function byteOrder(a: string, b: string) {
   const left = encoder.encode(a);
   const right = encoder.encode(b);
   const at = left.findIndex((byte, index) => byte !== right[index]);
