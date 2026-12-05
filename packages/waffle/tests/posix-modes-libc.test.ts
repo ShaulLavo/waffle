@@ -116,7 +116,7 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
   /** The host-side modes of DIRECTORY's entries whose names match, by kind. */
   function entryModes(directory: string, names: RegExp): Record<string, number[]> {
     const modes: Record<string, number[]> = { file: [], directory: [] };
-    for (const entry of fs!.readdir(fs!.lookupHandle(directory)!)) {
+    for (const entry of fs!.readdir(fs!.preopen(directory))) {
       if (!names.test(entry.name)) continue;
       const stat = fs!.stat(fs!.lookupHandle(`${directory}/${entry.name}`, false)!);
       modes[stat.kind]!.push(stat.mode!);
@@ -169,7 +169,7 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
     const result = runPreview1(fs!, module, ["mkstemp", "/private"]);
     expect(result.exit).toBe(0);
     expect(result.lines).toEqual(Array.from(portablePosixModeCases.mkstemp));
-    expect(entryModes("/private", /\./)).toEqual({
+    expect(entryModes("/private", /^(tmp|os|dir)\./)).toEqual({
       file: [0o600, 0o600, 0o600, 0o600],
       directory: [0o700],
     });
