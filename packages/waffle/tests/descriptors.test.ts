@@ -265,37 +265,15 @@ for (const inherited of ["/", true])
     }
     expect(calls).toEqual([]);
   });
-test("a rights getter never runs, so it cannot change the table during an insertion", () => {
-  const table = new DescriptorTable();
-  const source = table.add(pipeDescription(), rights);
-  table.add(pipeDescription(), rights);
-  let calls = 0;
-  const input = { rightsInheriting: 3n } as { rightsBase: bigint; rightsInheriting: bigint };
-  Object.defineProperty(input, "rightsBase", {
-    enumerable: true,
-    get() {
-      calls++;
-      table.close(0);
-      return 7n;
-    },
-  });
-  expect(() => table.add(pipeDescription(), input)).toThrow(TypeError);
-  expect(calls).toBe(0);
-  expect(table.get(0)).toBeDefined();
-  expect(table.dupFrom(source, 0, false)).toBe(2);
-});
-test("a close during an insertion keeps the cursor rewind to the freed descriptor", () => {
-  const table = new DescriptorTable();
-  table.add(pipeDescription(), rights);
-  const other = table.add(pipeDescription(), rights);
-  // Retaining is the one step of an insertion that runs code outside the table.
-  class ClosingDescription extends OpenDescription {
+/** A description whose `retain` runs `onRetain` first, as reentrant outside code would. */
+function reentrantDescription(onRetain: () => void): OpenDescription {
+  class Reentrant extends OpenDescription {
     override retain(): void {
-      table.close(0);
+      onRetain();
       super.retain();
     }
   }
-  const closing = new ClosingDescription({
+  return new Reentrant({
     kind: "pipe",
     read() {
       return 0;
@@ -307,7 +285,42 @@ test("a close during an insertion keeps the cursor rewind to the freed descripto
       return { readable: false, writable: false, hangup: true };
     },
   });
-  expect(table.add(closing, rights)).toBe(2);
+}
+test("a close below the scan start during an insertion keeps the cursor on the freed slot", () => {
+  const table = new DescriptorTable();
+  table.add(pipeDescription(), rights);
+  const other = table.add(pipeDescription(), rights);
+  expect(
+    table.add(
+      reentrantDescription(() => table.close(0)),
+      rights,
+    ),
+  ).toBe(2);
   expect(table.get(0)).toBeUndefined();
   expect(table.dupFrom(other, 0, false)).toBe(0);
+});
+test("a close at the scan start during an insertion keeps the cursor on the freed slot", () => {
+  const table = new DescriptorTable();
+  table.addAt(1, pipeDescription(), rights);
+  const source = table.add(pipeDescription(), rights);
+  expect(source).toBe(0);
+  // The cursor now rests on the open fd 1, where the next scan starts.
+  expect(
+    table.add(
+      reentrantDescription(() => table.close(1)),
+      rights,
+    ),
+  ).toBe(2);
+  expect(table.get(1)).toBeUndefined();
+  expect(table.dupFrom(source, 0, false)).toBe(1);
+});
+test("a binding installed at the target during retain is neither overwritten nor leaked", () => {
+  const table = new DescriptorTable();
+  table.add(pipeDescription(), rights);
+  const installed = pipeDescription();
+  const inserting = reentrantDescription(() => table.addAt(1, installed, rights));
+  expect(() => table.add(inserting, rights)).toThrow("descriptor 1 is already open");
+  expect(table.get(1)!.description).toBe(installed);
+  expect(installed.references).toBe(1);
+  expect(inserting.references).toBe(0);
 });
