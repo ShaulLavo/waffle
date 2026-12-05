@@ -39,6 +39,7 @@
       "Pass the resolved gitdir to statusMatrix's ignore check",
       "End every config line with LF, so the final newline is not an empty line of the last section, except an unchanged last line that had none",
       "Add a new config variable after the last header or variable of its section's last occurrence, as native Git does",
+      "Read the config as written so far before each change, and have checkout with a remote remove the old merge before adding it",
       "Escape quotes and backslashes in config subsection names in every header written",
       "Read config values with U+2028 or U+2029 up to the end of the line",
       "Trim config lines of ASCII whitespace only, skipping a leading UTF-8 BOM",

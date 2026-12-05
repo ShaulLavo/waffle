@@ -4,6 +4,7 @@ import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as isomorphic from "#isomorphic-git";
 import { runGit } from "../src/git-command.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
@@ -62,6 +63,35 @@ async function compare(argv: readonly string[], setup: (dir: string) => void) {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** Run `argv` through native Git and `call` through the patched library, and compare config. */
+async function compareLibrary(
+  argv: readonly string[],
+  call: (dir: string) => Promise<unknown>,
+  setup: (dir: string) => void,
+) {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-library-"));
+  try {
+    const source = join(scratch, "source");
+    mkdirSync(source);
+    fixture(source);
+    setup(source);
+    const [native, library] = ["native", "library"].map((name) => join(scratch, name));
+    cpSync(source, native!, { recursive: true });
+    cpSync(source, library!, { recursive: true });
+    spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
+    await call(library!);
+    const config = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
+    assert.equal(config(library!), config(native!));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** A config ending in a value that continues past its last line. */
+function continued(dir: string) {
+  appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n");
 }
 
 function track(dir: string) {
@@ -148,3 +178,40 @@ for (const [label, tail] of [
       const path = join(dir, ".git/config");
       writeFileSync(path, readFileSync(path, "utf8").replace(/\n/g, "\r\n") + tail);
     }));
+
+/** Native removes an old `merge` and adds the new one after `remote`. */
+test("guessed checkout replaces an existing merge after remote, as native Git does", () =>
+  compare(["checkout", "side"], (dir) => {
+    const branch = '[branch "side"]\n\tmerge = refs/heads/old\n\tdescription = d\n';
+    appendFileSync(join(dir, ".git/config"), branch);
+  }));
+
+/** Each queued change is a pass of its own, so the second key keeps a header after `End\`. */
+test("library addRemote after a final continued value matches native remote add", () =>
+  compareLibrary(
+    ["remote", "add", "other", "https://example.invalid/other.git"],
+    (dir) =>
+      isomorphic.addRemote({
+        fs: nodeGitFilesystem,
+        dir,
+        remote: "other",
+        url: "https://example.invalid/other.git",
+      }),
+    continued,
+  ));
+
+test("library checkout of a remote branch after a final continued value matches native", () =>
+  compareLibrary(
+    ["checkout", "-q", "side"],
+    (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
+    continued,
+  ));
+
+const oldMerge = '[branch "side"]\n\tmerge = refs/heads/old\n';
+
+test("library checkout of a remote branch replaces an existing merge as native Git does", () =>
+  compareLibrary(
+    ["checkout", "-q", "side"],
+    (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
+    (dir) => appendFileSync(join(dir, ".git/config"), oldMerge),
+  ));

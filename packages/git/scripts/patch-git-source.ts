@@ -1288,6 +1288,32 @@ const extractSectionLine = line => {
         }`,
   },
   {
+    // Library callers queue several changes on one parsed config and save once, as `addRemote`
+    // (url, then fetch) and `checkout` with a remote (remote, then merge) do. Native writes each
+    // key in a pass of its own that reads the file as the last pass left it. After a final
+    // `name = End\\`, the first new header continues that value, so native's second pass finds
+    // no section and adds a header of its own, which keeps the second key. Each change now reads
+    // the config as written so far, so a batch gives native's bytes; for any other file the
+    // read gives back the same entries.
+    pristine: `  async set(path, value, append = false) {
+`,
+    patched: `  async set(path, value, append = false) {
+    // Waffle: read the config as the changes before this one wrote it.
+    this.parsedConfig = new GitConfig(this.toString()).parsedConfig;
+`,
+  },
+  {
+    // Native \`install_branch_config\` sets \`remote\`, removes every \`merge\` and adds the new
+    // one, so an old \`merge\` goes and the new one follows \`remote\`.
+    pristine: `      await config.set(\`branch.\${ref}.remote\`, remote);
+      await config.set(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    patched: `      await config.set(\`branch.\${ref}.remote\`, remote);
+      // Waffle: the old merge goes, and the new one follows remote, as in native Git.
+      await config.set(\`branch.\${ref}.merge\`, undefined);
+      await config.set(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    core: true,
+  },
+  {
     // Upstream put a new variable first in its section's first occurrence, so `checkout` wrote
     // `merge` before `remote` to keep native's order. Native `git_config_set_multivar_in_file`
     // puts it after the last header or variable of the section's last occurrence, above the

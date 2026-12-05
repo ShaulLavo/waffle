@@ -534,9 +534,12 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
   await withIndexLock(context, async () => {
     await preflight(context, commit);
     await createAndCheckout(context, name, commit, async () => {
-      // Native `install_branch_config` writes `remote`, then `merge`, each a file rewrite.
+      // Native `install_branch_config` sets `remote`, removes `merge` and adds it again, each a
+      // file rewrite, so an old `merge` goes and the new one follows `remote`.
+      const merge = `branch.${name}.merge`;
       await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
-      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
+      await git.setConfig({ ...context, path: merge, value: undefined });
+      await git.setConfig({ ...context, path: merge, value: `refs/heads/${name}` });
     });
   });
 }
