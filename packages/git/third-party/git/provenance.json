@@ -78,7 +78,8 @@
       "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only in checkout, merge, merge --abort, reset -- <path> and Waffle's add staging, whose native counterparts pass ADD_CACHE_OK_TO_REPLACE",
       "Hold one index.lock in the library stash apply from before it reads the stash trees through its one index write, apply every index change in memory and check work-tree obstructions across every pass before it changes the work tree, and plan each pass from the stash trees without the ignore rules",
       "Hold index.lock in library cherry-pick from its local-changes check through its branch update and index write",
-      "Import src/git-ref-clean.ts and src/git-crc32.ts in place of the Apache-2.0 clean-git-ref and crc-32, and link only the dependencies the copied entries import"
+      "Import src/git-ref-clean.ts and src/git-crc32.ts in place of the Apache-2.0 clean-git-ref and crc-32, and link only the dependencies the copied entries import",
+      "Import join from src/git-path.ts in place of the path.join every entry file copies from ZenFS under LGPL-3.0-or-later, and patch models/index.cjs as models/index.js"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

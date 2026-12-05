@@ -457,9 +457,9 @@ function fixture(
   mkdirSync(root);
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, "bun.lock"), "");
-  // The copy imports these in place of isomorphic-git's clean-git-ref and crc-32.
+  // The copy imports these in place of isomorphic-git's clean-git-ref, crc-32 and ZenFS join.
   mkdirSync(join(root, "src"));
-  for (const module of ["git-ref-clean.ts", "git-crc32.ts"])
+  for (const module of ["git-ref-clean.ts", "git-crc32.ts", "git-path.ts"])
     copyFileSync(join(checkout, "src", module), join(root, "src", module));
   return { root, scratch, ...install(root, scratch, layout, options, "store") };
 }
@@ -608,10 +608,11 @@ function watchLink(root: string) {
 /** The copy carries the hunks and loads with its dependencies from the install. */
 async function assertPatched(root: string) {
   const copy = join(root, patchedPackage);
-  for (const file of ["index.js", "index.cjs", "managers/index.js", "managers/index.cjs"]) {
+  for (const file of ["index.js", "index.cjs", "managers/index.js", "managers/index.cjs"])
+    assert.match(readFileSync(join(copy, file), "utf8"), /strictGitPathDecoder/, file);
+  for (const file of packageFiles.slice(1)) {
     const text = readFileSync(join(copy, file), "utf8");
-    assert.match(text, /strictGitPathDecoder/, file);
-    assert.doesNotMatch(text, /'(?:clean-git-ref|crc-32)'/, file);
+    assert.doesNotMatch(text, /'(?:clean-git-ref|crc-32)'|zenfs|LGPL/, file);
   }
   for (const name of unimported) assert.ok(!existsSync(join(copy, "node_modules", name)), name);
   const git = await import(pathToFileURL(join(copy, "index.js")).href);

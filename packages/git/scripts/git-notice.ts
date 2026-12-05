@@ -35,11 +35,15 @@ src/program.ts installs dist/git-cli.js on the runtime's filesystem as a separat
 program instead.
 
 dist/git-command.js and dist/git-cli.js are built from src/ and the patched
-isomorphic-git that scripts/patch-git-source.ts produces. In place of
-isomorphic-git's Apache-2.0 dependencies clean-git-ref and crc-32, which cannot be
-combined with GPL-2.0-only, the patched isomorphic-git imports src/git-ref-clean.ts
-and src/git-crc32.ts. Notices for the npm packages the bundles contain follow this
-notice in dist/git.NOTICES.txt.
+isomorphic-git that scripts/patch-git-source.ts produces. None of the following can
+be combined with GPL-2.0-only, so the patched isomorphic-git imports a module of
+this package in place of each: its Apache-2.0 dependencies clean-git-ref and crc-32
+(src/git-ref-clean.ts and src/git-crc32.ts), and the path.join its entry files copy
+from ZenFS under LGPL-3.0-or-later (src/git-path.ts). The bundles contain none of
+their code. The corresponding-source archive of a release holds isomorphic-git's
+unmodified entry files, which the build reads and which still carry that copy and
+those imports. Notices for the npm packages the bundles contain follow this notice
+in dist/git.NOTICES.txt.
 
 Adapted Git source
 ------------------

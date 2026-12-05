@@ -307,12 +307,14 @@ describe("content-addressed corresponding source archive", () => {
       inBaseClosure: false,
       allowCopyleftFamilies: new Set(["git"]),
     });
-    const artifacts = ["dist/git-cli.js", "dist/git-command.d.ts", "dist/git-command.js"].map(
-      (path) => {
-        const bytes = readFileSync(resolve(gitDir, path));
-        return { path, bytes: bytes.length, sha256: sha256(bytes) };
-      },
-    );
+    const declared: string[] = JSON.parse(
+      readFileSync(resolve(gitDir, "package-artifacts.json"), "utf8"),
+    ).files;
+    const artifacts = declared.toSorted().map((path) => {
+      const bytes = readFileSync(resolve(gitDir, path));
+      return { path, bytes: bytes.length, sha256: sha256(bytes) };
+    });
+    expect(artifacts.length).toBe(4);
     const outDir = resolve(scratch, "git-source-out");
     const receipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -342,8 +344,27 @@ describe("content-addressed corresponding source archive", () => {
     const npmArchives = verified.dependencyArchives.filter((item) => item.ecosystem === "npm");
     expect(npmArchives.length).toBe(40);
 
+    // Of a bundled package, the archive holds only what the build reads: not isomorphic-git's
+    // UMD bundle or source maps, whose code includes clean-git-ref and crc-32.
+    const outer = readDeterministicTarGz(readFileSync(archivePath));
+    const isomorphicGit = npmArchives.find((item) => item.name === "isomorphic-git")!;
+    expect(
+      Array.from(readDeterministicTarGz(outer.get(isomorphicGit.path)!).keys()).sort(),
+    ).toEqual(
+      [
+        "LICENSE.md",
+        "index.cjs",
+        "index.js",
+        "managers/index.cjs",
+        "managers/index.js",
+        "models/index.cjs",
+        "models/index.js",
+        "package.json",
+      ].map((file) => `isomorphic-git-1.44.5/${file}`),
+    );
+
     // The archive holds upstream isomorphic-git, not the patched copy the bundles were built
-    // from, and its build scripts rebuild the shipped bundles from it, outside this checkout.
+    // from, and its build scripts rebuild all four shipped files from it, outside this checkout.
     reconstructFromSourceArchive(archivePath, "@waffle-os/git", receipt, artifacts, (root) => {
       const pkg = resolve(root, "repo/packages/git");
       // esbuild compiles the bundles; the archive holds sources, not the compiler.
@@ -352,6 +373,7 @@ describe("content-addressed corresponding source archive", () => {
         resolve(pkg, "node_modules/esbuild"),
       );
       execFileSync("node", ["scripts/build-git.ts"], { cwd: pkg, timeout: 120_000 });
+      execFileSync("node", ["scripts/git-notices.ts"], { cwd: pkg, timeout: 120_000 });
       return Object.fromEntries(
         artifacts.map(({ path }) => [path, readFileSync(resolve(pkg, path))]),
       );

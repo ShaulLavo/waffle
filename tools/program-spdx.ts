@@ -6,6 +6,8 @@ export type LicenseCategory = "permissive" | "copyleft";
 const PERMISSIVE_ORDER = [
   "MIT",
   "X11-distribute-modifications-variant",
+  // Published coreutils receipts label ncurses MIT-open-group; their verification still needs it.
+  "MIT-open-group",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause",

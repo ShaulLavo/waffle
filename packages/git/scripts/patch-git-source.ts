@@ -2559,7 +2559,7 @@ const checkoutParityHunks: SourceHunk[] = [
     if (this._original_unwrapped_fs?.waffleCommand?.symlinks === false) return this.write(filename, buffer)
     return this._symlink(buffer, filename)
   }`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
   },
   {
     // With core.symlinks false, \`writelink\` writes a link as a regular file, whose stats would
@@ -2609,7 +2609,7 @@ const checkoutParityHunks: SourceHunk[] = [
     const waffleCommand = this._original_unwrapped_fs.waffleCommand;
     if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
       buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
   },
   {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
@@ -2979,6 +2979,7 @@ const sources = [
   ["managers/index.js", "780a4b5ea20e2df44e5dfe5aafc694ecba01b71eb62c73275daaba22465b20fb"],
   ["managers/index.cjs", "2a282925897c59d23742b31f743735f877d00c6991348c265a9fc0c8c6c9229f"],
   ["models/index.js", "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 const mergeLabel = "ourName: abbreviateRef(ours),";
 const headLabel = 'ourName: "HEAD",';
@@ -2986,11 +2987,10 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
- * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+/** The unpatched upstream manifest (module type, `sideEffects`, dependencies), with its SHA-256
+ * digest. */
 const unchanged = [
   ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
-  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 
 /**
@@ -3258,15 +3258,42 @@ const replacedDependencies = [
   ["crc-32", "src/git-crc32.ts"],
 ] as const;
 
-/** Point `file`'s imports of the replaced dependencies at this package's modules. The copy's
- * entries sit at `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
+/**
+ * Every entry file copies `path.join` from ZenFS (LGPL-3.0-or-later), which cannot be combined
+ * with GPL-2.0-only either. The copy imports `join` from `src/git-path.ts` in its place. These
+ * mark the copied block, whose SHA-256 is checked before it is replaced.
+ */
+const copiedJoinStart = "/*!\n * This code for `path.join` is directly copied from @zenfs/core/path";
+const copiedJoinEnd = "  return normalize(joined)\n}\n";
+const copiedJoinSha256 = "23296fd8474364e03937c0c29bcf2921747ecee97d48482d631acae4245bd826";
+
+/** The path from `file` in the copy to the package root. The copy's entries sit at
+ * `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
+function packageRoot(file: string) {
+  return "../".repeat(file.split("/").length + 4);
+}
+
+/** Point `file`'s imports of the replaced dependencies at this package's modules. */
 function replaceDependencies(text: string, file: string) {
-  const root = "../".repeat(file.split("/").length + 4);
   return replacedDependencies.reduce((patched, [name, module]) => {
     const specifier = `'${name}'`;
     assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier);
-    return patched.replace(specifier, `'${root}${module}'`);
+    return patched.replace(specifier, `'${packageRoot(file)}${module}'`);
   }, text);
+}
+
+/** Replace `file`'s copy of ZenFS's `join` with an import of `src/git-path.ts`. */
+function replaceCopiedJoin(text: string, file: string) {
+  assert.equal(text.split(copiedJoinStart).length, 2, `${file}: copied path.join`);
+  const start = text.indexOf(copiedJoinStart);
+  const end = text.indexOf(copiedJoinEnd, start) + copiedJoinEnd.length;
+  assert.ok(end > start + copiedJoinEnd.length, `${file}: end of copied path.join`);
+  assert.equal(sha256(text.slice(start, end)), copiedJoinSha256, `${file}: copied path.join`);
+  const module = `${packageRoot(file)}src/git-path.ts`;
+  const binding = file.endsWith(".cjs")
+    ? `var join = require('${module}').join;\n`
+    : `import { join } from '${module}';\n`;
+  return text.slice(0, start) + binding + text.slice(end);
 }
 
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
@@ -3278,7 +3305,10 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => applyHunk(text, file, hunk), replaceDependencies(pristine, file))
+      .reduce(
+        (text, hunk) => applyHunk(text, file, hunk),
+        replaceCopiedJoin(replaceDependencies(pristine, file), file),
+      )
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)

@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { resolve } from "node:path";
 import {
   collectPackageSpdxClosure,
+  embeddedLicenseMarkers,
   resolvePackageLicensePolicy,
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
@@ -229,8 +230,14 @@ describe("artifact-level SPDX license closure", () => {
   test("real git package resolves exactly its bundled npm closure and expands overlapping direct children", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-packed");
-    mkdirSync(packed, { recursive: true });
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
     cpSync(resolve(gitDir, "LICENSE"), resolve(packed, "LICENSE"));
+    // The closure also reads the licence markers in the bundles it ships.
+    for (const bundle of ["dist/git-cli.js", "dist/git-command.js"])
+      cpSync(resolve(gitDir, bundle), resolve(packed, bundle));
+    const markers = embeddedLicenseMarkers(packed);
+    expect(markers.length).toBeGreaterThan(0);
+    expect(markers.filter((marker) => /GPL-3|Apache/.test(marker.expression))).toEqual([]);
     const manifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
       repoRoot: repository,
@@ -360,6 +367,37 @@ describe("artifact-level SPDX license closure", () => {
       /GPL-2\.0-only cannot be combined with apache-dep \(Apache-2\.0\)/,
     );
     expect(collect("GPL-2.0-or-later").selectedBranches).toEqual(["Apache-2.0", "GPL-2.0-or-later"]);
+  });
+
+  test("a shipped script that embeds code under a licence the closure lacks is refused", () => {
+    const root = resolve(scratch, "embedded-marker");
+    mkdirSync(resolve(root, "dist"), { recursive: true });
+    cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
+    const collect = (marker: string) => {
+      writeFileSync(
+        resolve(root, "dist/bundle.js"),
+        `/*!\n * Copied from elsewhere.\n * SPDX-License-Identifier: ${marker}\n */\nexport const x = 1;\n`,
+      );
+      return collectPackageSpdxClosure({
+        repoRoot: root,
+        packageName: "@waffle-os/embedded-marker",
+        packageDirectory: "embedded-marker",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest: { name: "@waffle-os/embedded-marker", version: "0.0.0", license: "GPL-2.0-only" },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(["embedded-marker"]),
+      });
+    };
+    expect(() => collect("LGPL-3.0-or-later")).toThrow(
+      /dist\/bundle\.js embeds code marked LGPL-3\.0-or-later, and no closure component declares LGPL-3\.0-or-later/,
+    );
+    expect(() => collect("MIT")).toThrow(/no closure component declares MIT/);
+    expect(collect("GPL-2.0-only").effectiveSpdx).toBe("GPL-2.0-only");
+    expect(embeddedLicenseMarkers(root)).toEqual([
+      { path: "dist/bundle.js", expression: "GPL-2.0-only" },
+    ]);
   });
 
   test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {

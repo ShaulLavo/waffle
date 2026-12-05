@@ -1175,6 +1175,20 @@ function packDirectoryDeterministic(
   return packed;
 }
 
+/** Pack the listed package-relative files of `directory` under `prefixInTar`. */
+function packFilesDeterministic(
+  directory: string,
+  prefixInTar: string,
+  files: readonly string[],
+): Buffer {
+  const entries = files.toSorted(lexCompare).map((file) => {
+    const full = resolve(directory, file);
+    const mode = (lstatSync(full).mode & 0o111) !== 0 ? 0o755 : 0o644;
+    return { path: `${prefixInTar}/${file}`, bytes: readFileSync(full), mode };
+  });
+  return createDeterministicTarGz(entries);
+}
+
 function readFullCargoMetadata(repoRoot: string, manifestPath: string): unknown {
   const key = `${resolve(repoRoot)}|full|${resolve(manifestPath)}`;
   const cached = fullCargoMetadataCache.get(key);
@@ -1486,12 +1500,14 @@ function collectNpmDependencyArchives(options: BuildCorrespondingSourceOptions):
   const entries: TarEntry[] = [];
   for (const pkg of packages) {
     const slug = npmArchiveSlug(pkg.name, pkg.version);
-    const bytes = packDirectoryDeterministic(
-      pkg.directory,
-      slug,
-      new Set([".git", "node_modules"]),
-      `npm|${resolve(pkg.directory)}|${slug}`,
-    );
+    const bytes = pkg.files
+      ? packFilesDeterministic(pkg.directory, slug, pkg.files)
+      : packDirectoryDeterministic(
+          pkg.directory,
+          slug,
+          new Set([".git", "node_modules"]),
+          `npm|${resolve(pkg.directory)}|${slug}`,
+        );
     const archivePath = `deps/npm/${slug}.tar.gz`;
     records.push({
       ecosystem: "npm",

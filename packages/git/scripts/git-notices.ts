@@ -20,12 +20,11 @@ for (const input of inputs) {
   packages.add(resolve(input.slice(0, marker + 13), packagePath));
 }
 let notices = `${await readFile("NOTICE", "utf8")}\n# Local Git dependency notices\n\nGenerated from the browser bundle by npm run notices:git.\n`;
-for (const directory of Array.from(packages).sort()) {
-  const manifest: unknown = JSON.parse(await readFile(resolve(directory, "package.json"), "utf8"));
-  assert.ok(
-    manifest && typeof manifest === "object" && "name" in manifest && "version" in manifest,
-  );
-  assert.ok(typeof manifest.name === "string" && typeof manifest.version === "string");
+// Ordered by package name and version, byte by byte, so the notices do not depend on where the
+// packages are installed.
+const identified = await Promise.all(Array.from(packages, identify));
+identified.sort((a, b) => Buffer.compare(Buffer.from(a.identity), Buffer.from(b.identity)));
+for (const { directory, manifest } of identified) {
   const files = (await readdir(directory))
     .filter((name) => /^(license|licence|copying|notice)([.-]|$)/i.test(name))
     .sort();
@@ -41,6 +40,16 @@ await writeFile("dist/git.NOTICES.txt", notices);
 console.log(
   `Git browser dependency notices: ${packages.size} packages, ${Buffer.byteLength(notices)} bytes`,
 );
+
+async function identify(directory: string) {
+  const manifest: unknown = JSON.parse(await readFile(resolve(directory, "package.json"), "utf8"));
+  assert.ok(
+    manifest && typeof manifest === "object" && "name" in manifest && "version" in manifest,
+  );
+  assert.ok(typeof manifest.name === "string" && typeof manifest.version === "string");
+  const { name, version } = manifest;
+  return { directory, manifest: { name, version }, identity: `${name}@${version}` };
+}
 
 async function embeddedNotices(directory: string, packageName: string) {
   assert.equal(packageName, "diff3", `No license found: ${packageName}`);
