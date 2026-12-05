@@ -227,6 +227,8 @@ export async function kernelExit({ forgedHint = false, embedder = false } = {}) 
   const identity = command.identity();
   SharedFilesystem.prototype.createPrivateIdentity = create;
   const fs = filesystems[0]!;
+  // The runtime marks every `workers.fs` Worker as the embedder's; this one serves our own kernel.
+  if (!embedder) Reflect.set(fs, "embedderKernel", false);
   const lane = fs.connect(identity);
   const words = new Int32Array(lane.sab, lane.sab.byteLength - 8);
   const stop = worker.terminate.bind(worker);

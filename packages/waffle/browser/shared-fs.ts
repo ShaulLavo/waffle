@@ -781,7 +781,8 @@ export class SharedFilesystem {
     const posted = this.postedPids.delete(identity.pid);
     if (!charged) return;
     const refund = () => {
-      if (unmapped && !exposed && !posted) for (const lane of charged.lanes) this.releaseLane?.(lane);
+      if (unmapped && !exposed && !posted)
+        for (const lane of charged.lanes) this.releaseLane?.(lane);
     };
     if (this.kernelStopped) return refund();
     const exited = () => this.kernelRetirement.promise.then(refund);
