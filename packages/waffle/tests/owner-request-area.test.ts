@@ -29,7 +29,8 @@ function body(overrides: Partial<OwnerRequestBody> = {}): OwnerRequestBody {
     job: 0,
     fds: [{ child: 1, parent: 4 }],
     bindings: [{ fd: 1, reference: 0, rightsBase: KNOWN_RIGHTS, rightsInheriting: 0n }],
-    resources: [{ kind: "vfs", kernelFd: 9 }],
+    resources: [{ kind: "vfs", resource: "file", kernelFd: 9 }],
+    launchData: false,
     ...overrides,
   };
 }
@@ -77,8 +78,11 @@ describe("owner request codec", () => {
           read: { kind: "pipe", pipeId: "a", mode: "read", slot: 0, incarnation: 1 },
           write: { kind: "pipe", pipeId: "b", mode: "write", slot: 1, incarnation: 2 },
         },
-        { kind: "vfs", kernelFd: 0x7fff_ffff },
+        { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
+        { kind: "machine-id-file", machineId: "abc", fdflags: 4 },
+        { kind: "plain", token: { kind: "terminal", fd: 1, name: null } },
       ],
+      launchData: true,
     });
     expect(decodeOwnerRequest(encodeOwnerRequest(request))).toEqual(request);
   });
@@ -125,7 +129,8 @@ describe("owner request codec", () => {
     expect(errno(() => encodeOwnerRequest(bad))).toBe(ProcessErrno.INVAL);
     const bytes = encodeOwnerRequest(body());
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const offset = bytes.byteLength - 4 - 1 - 4 - 16; // resources (count, vfs) then rights
+    // The resource list (count, vfs tag, kind, fd) follows the last binding's rights.
+    const offset = bytes.byteLength - 4 - 1 - 1 - 4 - 16;
     view.setBigUint64(offset, 1n << 40n, true);
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });

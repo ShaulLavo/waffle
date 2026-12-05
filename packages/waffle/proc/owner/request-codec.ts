@@ -37,14 +37,17 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 
 /** A child descriptor's source, as plain data. Shared state travels in the attachment. */
 export type OwnerWireResource =
-  | { readonly kind: "vfs"; readonly kernelFd: number }
+  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
   | OwnerWirePipe
   | {
       readonly kind: "pty";
       readonly role: "master" | "slave";
       readonly read: OwnerWirePipe;
       readonly write: OwnerWirePipe;
-    };
+    }
+  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
+  /** A description with no shared state, such as a terminal or the null device. */
+  | { readonly kind: "plain"; readonly token: unknown };
 
 export interface OwnerWirePipe {
   readonly kind: "pipe";
@@ -76,6 +79,8 @@ export interface OwnerRequestBody {
   readonly cgroup?: string;
   readonly bindings: OwnerWireBinding[];
   readonly resources: OwnerWireResource[];
+  /** The executor's launch data travels in the attachment. */
+  readonly launchData: boolean;
 }
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -85,11 +90,15 @@ const FLAG_PROCESS_KIND = 1;
 const FLAG_JOB_LIFETIME = 2;
 const FLAG_WORKER = 4;
 const FLAG_CGROUP = 8;
+const FLAG_LAUNCH_DATA = 16;
+const FLAGS = FLAG_PROCESS_KIND | FLAG_JOB_LIFETIME | FLAG_WORKER | FLAG_CGROUP | FLAG_LAUNCH_DATA;
 const FLAG_PREOPEN = 1;
 
 const RESOURCE_VFS = 1;
 const RESOURCE_PIPE = 2;
 const RESOURCE_PTY = 3;
+const RESOURCE_MACHINE_ID_FILE = 4;
+const RESOURCE_PLAIN = 5;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -300,8 +309,19 @@ function readPipe(reader: Reader): OwnerWirePipe {
 
 function writeResource(writer: Writer, resource: OwnerWireResource): void {
   if (resource.kind === "vfs") {
+    if (resource.resource !== "file" && resource.resource !== "directory") throw malformed();
     writer.u8(RESOURCE_VFS);
+    writer.u8(resource.resource === "file" ? 0 : 1);
     return writer.u32(resource.kernelFd);
+  }
+  if (resource.kind === "machine-id-file") {
+    writer.u8(RESOURCE_MACHINE_ID_FILE);
+    writer.string(resource.machineId);
+    return writer.u32(resource.fdflags);
+  }
+  if (resource.kind === "plain") {
+    writer.u8(RESOURCE_PLAIN);
+    return writeValue(writer, resource.token, 0);
   }
   if (resource.kind === "pipe") {
     writer.u8(RESOURCE_PIPE);
@@ -317,7 +337,13 @@ function writeResource(writer: Writer, resource: OwnerWireResource): void {
 
 function readResource(reader: Reader): OwnerWireResource {
   const kind = reader.u8();
-  if (kind === RESOURCE_VFS) return { kind: "vfs", kernelFd: reader.u32() };
+  if (kind === RESOURCE_VFS) {
+    const resource = readEnum(reader, "file", "directory");
+    return { kind: "vfs", resource, kernelFd: reader.u32() };
+  }
+  if (kind === RESOURCE_MACHINE_ID_FILE)
+    return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
+  if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PIPE) return readPipe(reader);
   if (kind !== RESOURCE_PTY) throw malformed();
   const role = reader.u8();
@@ -349,7 +375,8 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
     (request.processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
     (request.jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
     (request.worker === undefined ? 0 : FLAG_WORKER) |
-    (request.cgroup === undefined ? 0 : FLAG_CGROUP);
+    (request.cgroup === undefined ? 0 : FLAG_CGROUP) |
+    (request.launchData ? FLAG_LAUNCH_DATA : 0);
   writer.u32(flags);
   writer.string(request.executable);
   if (request.processKind !== undefined) writer.u8(request.processKind === "thread" ? 1 : 0);
@@ -393,8 +420,7 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   if (typedArrayByteLength(bytes) > OWNER_BODY_MAX_BYTES) throw tooBig();
   const reader = new Reader(bytes);
   const flags = reader.u32();
-  if (flags & ~(FLAG_PROCESS_KIND | FLAG_JOB_LIFETIME | FLAG_WORKER | FLAG_CGROUP))
-    throw malformed();
+  if (flags & ~FLAGS) throw malformed();
   const executable = reader.string();
   const processKind = flags & FLAG_PROCESS_KIND ? readEnum(reader, "process", "thread") : undefined;
   const argv: string[] = [];
@@ -436,6 +462,7 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
     ...(cgroup === undefined ? {} : { cgroup }),
     bindings,
     resources,
+    launchData: (flags & FLAG_LAUNCH_DATA) !== 0,
   };
 }
 
