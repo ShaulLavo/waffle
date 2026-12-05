@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
@@ -12,7 +20,12 @@ import {
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
-import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import {
+  CommandCleanupError,
+  type OwnedResult,
+  runOwned,
+  startOwned,
+} from "../scripts/owned-command.ts";
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const monorepoRoot = resolve(repo, "../..");
@@ -43,6 +56,26 @@ async function run(command: string[], env: NodeJS.ProcessEnv = process.env): Pro
     if (error instanceof CommandCleanupError) safeToRemove = false;
     throw error;
   }
+}
+/** Captured output under the same ownership: abort and deadline retire the command's whole
+ * process tree, and unconfirmed retirement keeps scratch. */
+async function capture(command: string[]): Promise<OwnedResult> {
+  try {
+    return await startOwned(command, {
+      cwd: repo,
+      signal: controller.signal,
+      output: "pipe",
+      timeoutMs: 60_000,
+      env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
+    }).result;
+  } catch (error) {
+    if (error instanceof CommandCleanupError) safeToRemove = false;
+    throw error;
+  }
+}
+function assertCompleted(result: OwnedResult): void {
+  assert.equal(result.stopped, false, `stopped before completion\n${result.stderr}`);
+  assert.equal(result.exitCode, 0, result.stderr);
 }
 const preopenVariants = [
   ["patched", false],
@@ -175,6 +208,7 @@ async function buildFixtures(): Promise<void> {
     () => verifyWasiGuest(join(root, "posix-modes.wasm"), { sdk, commandCwd: "none" }),
     /must not import runtime_(proc|fs)\./,
   );
+  await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
@@ -198,6 +232,73 @@ async function buildFixtures(): Promise<void> {
       { executable: wasmOptExecutable },
     );
   }
+}
+
+/** The POSIX process fixture for Waffle and natively, plus the stock-WASI close-on-exec control. */
+async function buildProcessFixtures(sysroot: string): Promise<void> {
+  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
+  assert.ok(existsSync(processObject), `Missing process surface object: ${processObject}`);
+  const wasm = [
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-Wl,--max-memory=268435456",
+  ];
+  await run(
+    wasm.concat([
+      "-D_WASI_EMULATED_SIGNAL",
+      join(repo, "tests/fixtures/libc-process.c"),
+      processObject,
+      "-o",
+      join(root, "libc-process.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
+      join(repo, "tests/fixtures/libc-cloexec-stock.c"),
+      "-o",
+      join(root, "libc-cloexec-stock.wasm"),
+    ]),
+  );
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    join(repo, "tests/fixtures/libc-process.c"),
+    "-o",
+    join(root, "libc-process-native"),
+  ]);
+}
+
+/** Native Linux is the oracle: the Waffle runs must print exactly what it prints. */
+async function runProcessFixtures(): Promise<void> {
+  const expected = readFileSync(join(repo, "tests/fixtures/libc-process.expected"), "utf8");
+  // The fixture forks children and a grandchild, so the owner must retire all of them.
+  const native = await capture([join(fixtures, "libc-process-native")]);
+  assertCompleted(native);
+  assert.equal(native.stdout, expected);
+  const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
+  assert.deepEqual(
+    WebAssembly.Module.imports(stock).filter((entry) => entry.module === "runtime_proc"),
+    [],
+  );
+  const control = await capture([
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    "run",
+    "--dir",
+    `${root}::/`,
+    join(fixtures, "libc-cloexec-stock.wasm"),
+  ]);
+  assertCompleted(control);
+  assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
+  await run(
+    ["bun", join(repo, "tests/libc-process-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+  );
 }
 
 async function proveCommandStaging(sysroot: string, commandCwdObject: string) {
@@ -295,6 +396,10 @@ const fixtureNames = [
   "reactor-cwd.wasm",
   "posix-modes.wasm",
   "posix-modes-native",
+  "posix-modes-plain.wasm",
+  "libc-process.wasm",
+  "libc-process-native",
+  "libc-cloexec-stock.wasm",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -315,6 +420,10 @@ try {
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
       { routeId: "waffle-proof-c-posix-modes", wasmPath: join(fixtures, "posix-modes.wasm") },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
+      {
+        routeId: "waffle-libc-cloexec-stock-control",
+        wasmPath: join(fixtures, "libc-cloexec-stock.wasm"),
+      },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
       { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
@@ -360,6 +469,11 @@ try {
     join(fixtures, "wasi-command-guest.wasm"),
     root,
   ]);
+  await runProcessFixtures();
+  await run(
+    ["bun", join(repo, "tests/posix-modes-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
+  );
   for (const guest of [
     "command-cwd-c.wasm",
     "command-cwd-c-opt.wasm",

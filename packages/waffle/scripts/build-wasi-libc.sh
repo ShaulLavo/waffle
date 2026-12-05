@@ -72,6 +72,7 @@ mkdir "$work/source"
 run tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/preopen-scan.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/command-cwd-startup.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/process-descriptors.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-modes.patch"
 run cmake -S "$work/source" -B "$work/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \

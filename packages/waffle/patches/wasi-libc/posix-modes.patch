@@ -1,11 +1,11 @@
 diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
-index c0ba026..8f1215d 100644
+index fce2ac5..2fd0d6c 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
-@@ -146,6 +146,9 @@ if (WASI STREQUAL "p1")
-     cloudlibc/src/libc/sys/socket/shutdown.c
+@@ -147,6 +147,9 @@ if (WASI STREQUAL "p1")
      sources/accept-wasip1.c
      sources/__waffle_command_cwd_default.c
+     sources/__waffle_process_default.c
 +    sources/waffle_chmod.c
 +    sources/waffle_identity.c
 +    sources/waffle_modes.c
@@ -13,10 +13,10 @@ index c0ba026..8f1215d 100644
  else()
    list(APPEND bottom_half_sources
 diff --git c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
-index e0627eb..4726838 100644
+index 8fc9cdc..34450df 100644
 --- c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 +++ i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
-@@ -30,7 +30,29 @@ static_assert(O_EXCL >> 12 == __WASI_OFLAGS_EXCL, "Value mismatch");
+@@ -33,7 +33,29 @@ static_assert(O_EXCL >> 12 == __WASI_OFLAGS_EXCL, "Value mismatch");
  static_assert(O_TRUNC >> 12 == __WASI_OFLAGS_TRUNC, "Value mismatch");
  #endif
  
@@ -46,7 +46,7 @@ index e0627eb..4726838 100644
  #if defined(__wasip1__)
    // Compute rights corresponding with the access modes provided.
    // Attempt to obtain all rights, except the ones that contradict the
-@@ -79,10 +101,17 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
+@@ -82,10 +104,17 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
    __wasi_rights_t fs_rights_base = max & fsb_cur.fs_rights_inheriting;
    __wasi_rights_t fs_rights_inheriting = fsb_cur.fs_rights_inheriting;
    __wasi_fd_t newfd;
@@ -692,7 +692,7 @@ index 0000000..701397f
 +  return 022;
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
-index 39c175b..c181387 100644
+index b74da3a..5ea8833 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
 @@ -97,10 +97,7 @@ list(REMOVE_ITEM globbed_headers
@@ -706,7 +706,7 @@ index 39c175b..c181387 100644
    musl/include/resolv.h
    musl/include/scsi/scsi.h
    musl/include/scsi/scsi_ioctl.h
-@@ -196,6 +193,13 @@ set(top_half_sources
+@@ -195,6 +192,13 @@ set(top_half_sources
    musl/src/exit/exit.c
    musl/src/exit/quick_exit.c
    musl/src/fcntl/creat.c
@@ -779,10 +779,10 @@ index 8ada6f6..ec39315 100644
  #ifdef __wasilibc_unmodified_upstream /* WASI has no fifo */
  int mkfifo(const char *, mode_t);
 diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/unistd.h
-index 55d4509..82b7891 100644
+index 21892cf..f3793d3 100644
 --- c/libc-top-half/musl/include/unistd.h
 +++ i/libc-top-half/musl/include/unistd.h
-@@ -173,11 +173,11 @@ pid_t tcgetpgrp(int);
+@@ -166,11 +166,11 @@ pid_t tcgetpgrp(int);
  int tcsetpgrp(int, pid_t);
  #endif
  
