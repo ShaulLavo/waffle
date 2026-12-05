@@ -49,6 +49,9 @@ import {
 } from "./intrinsics.ts";
 
 const HEADER_BYTES = 32;
+/** Int32 high-water marks: one past the highest process and job slot ever claimed. */
+const PROCESS_SLOTS_USED = 6;
+const JOB_SLOTS_USED = 7;
 const PROCESS_ID = 79 + START_DIAGNOSTIC_WORDS;
 const PROCESS_PARENT = PROCESS_ID + 1;
 const PROCESS_KIND = PROCESS_ID + 2;
@@ -163,9 +166,12 @@ function row(directory: SharedArrayBuffer, slot: number, job = false): BigInt64A
 /**
  * One view over a whole process or job table. Scans read each slot's words here and build a
  * row view only for the slots they act on: a view per slot costs more than the atomic reads.
+ * `used` bounds a scan by the table's high-water mark, since allocation fills the lowest free
+ * slot and raises the mark before a claimed row can be published.
  */
 interface SlotTable {
   readonly capacity: number;
+  readonly used: number;
   readonly stride: number;
   readonly words: BigInt64Array;
 }
@@ -173,11 +179,25 @@ function slotTable(directory: SharedArrayBuffer, job: boolean): SlotTable {
   const capacity = directoryCapacity(directory);
   const stride = job ? JOB_WORDS : PROCESS_WORDS;
   const start = HEADER_BYTES + (job ? capacity * PROCESS_WORDS * 8 : 0);
+  const used = atomicsLoad(slotsUsed(directory), job ? JOB_SLOTS_USED : PROCESS_SLOTS_USED);
   return {
     capacity,
+    used: used < capacity ? used : capacity,
     stride,
     words: new BigInt64ArrayConstructor(directory, start, capacity * stride),
   };
+}
+function slotsUsed(directory: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(directory, 0, HEADER_BYTES / 4);
+}
+/** Marks only grow, so a stale read bounds a scan below rows published after it began. */
+function markSlotUsed(directory: SharedArrayBuffer, job: boolean, slot: number): void {
+  const words = slotsUsed(directory);
+  const index = job ? JOB_SLOTS_USED : PROCESS_SLOTS_USED;
+  for (;;) {
+    const used = atomicsLoad(words, index);
+    if (used > slot || atomicsCompareExchange(words, index, used, slot + 1) === used) return;
+  }
 }
 function slotToken(table: SlotTable, slot: number): bigint {
   return atomicsLoad(table.words, slot * table.stride);
@@ -233,7 +253,9 @@ function allocate(
       0n,
       packedControl(id, 2),
     );
-    if (claimed === 0n) return { slot, raw: row(directory, slot, job) };
+    if (claimed !== 0n) continue;
+    markSlotUsed(directory, job, slot);
+    return { slot, raw: row(directory, slot, job) };
   }
   throw new ProcessError(
     ProcessErrno.AGAIN,
@@ -250,7 +272,7 @@ export function directoryJobs(directory: SharedArrayBuffer): number[] {
 function liveSlots(directory: SharedArrayBuffer, job: boolean): number[] {
   const table = slotTable(directory, job);
   const slots: number[] = [];
-  for (let slot = 0; slot < table.capacity; slot++)
+  for (let slot = 0; slot < table.used; slot++)
     if (identityOf(slotToken(table, slot))) arrayAppend(slots, slot);
   return slots;
 }
@@ -346,7 +368,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
 export function directoryHasProcessSibling(handle: DirectoryHandle, processPid: number): boolean {
   directoryState(handle);
   const table = slotTable(handle.directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot),
       pid = Number(token >> 32n);
     const phase = token & 0xffffffffn;
@@ -360,7 +382,7 @@ export function directoryHasProcessSibling(handle: DirectoryHandle, processPid: 
 /** Scan live identities without constructing state for unrelated process rows. */
 export function findDirectoryProcess(handle: DirectoryHandle, pid: number) {
   const table = slotTable(handle.directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
     if ((token & 0xffffffffn) !== 1n || Number(token >> 32n) !== pid) continue;
     // The caller's own physical slot must still belong to its captured incarnation.
@@ -387,7 +409,7 @@ export function* directoryProcesses(
   directory: SharedArrayBuffer,
 ): Generator<ReturnType<typeof directoryState>> {
   const table = slotTable(directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
     if (!pid) continue;
     try {
@@ -401,7 +423,7 @@ export function* directoryGroups(
   directory: SharedArrayBuffer,
 ): Generator<ReturnType<typeof directoryJob>> {
   const table = slotTable(directory, true);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const group = readDirectoryGroup(directory, table, slot);
     if (group === undefined) continue;
     try {
@@ -417,7 +439,7 @@ export function peekDirectoryProcess(
   pid: number,
 ): ReturnType<typeof directoryState> | undefined {
   const table = slotTable(directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     if (slotToken(table, slot) !== packedControl(pid, 1)) continue;
     const state = readUnsealedDirectoryProcess({ directory, slot, pid });
     if (state) return state;
@@ -434,7 +456,7 @@ function peekDirectoryProcessesByLogicalPid(
   const matches: ReturnType<typeof directoryState>[] = [];
   if (!Number.isInteger(processId) || processId <= 0 || processId > 0x7fffffff) return matches;
   const table = slotTable(directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
     if ((token & 0xffffffffn) !== 1n) continue;
     const pid = Number(token >> 32n);
@@ -536,7 +558,7 @@ export function peekDirectoryJob(
   id: number,
 ): ReturnType<typeof directoryJob> | undefined {
   const table = slotTable(directory, true);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     if (slotToken(table, slot) !== packedControl(id, 1)) continue;
     try {
       const sealed = controlLoad(cells(row(directory, slot, true), id, 4)) < 0;
@@ -553,7 +575,7 @@ export function findDirectoryJob(
 ): ReturnType<typeof directoryJob> | undefined {
   const expected = { id };
   const table = slotTable(directory, true);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const group = readDirectoryGroup(directory, table, slot, expected);
     if (group !== undefined) return group;
   }
@@ -585,7 +607,7 @@ function directoryParent(
   retiringOnly = false,
 ): number | undefined {
   const table = slotTable(directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot),
       phase = token & 0xffffffffn;
     if (Number(token >> 32n) !== pid || (phase !== 1n && phase !== 3n)) continue;
@@ -890,7 +912,7 @@ function releaseJobPending(state: ReturnType<typeof directoryState>): void {
 }
 function find(directory: SharedArrayBuffer, pid: number): DirectoryHandle | undefined {
   const table = slotTable(directory, false);
-  for (let slot = 0; slot < table.capacity; slot++)
+  for (let slot = 0; slot < table.used; slot++)
     if (identityOf(slotToken(table, slot)) === pid) return { directory, slot, pid };
   return undefined;
 }
@@ -921,7 +943,7 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
 function signalDirectoryJob(directory: SharedArrayBuffer, job: number): boolean {
   const table = slotTable(directory, false);
   let changed = false;
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
     if (!pid || slotWord(table, slot, 2, pid) !== job) continue;
     changed = signalDirectoryMember(directory, slot, pid, job) || changed;
@@ -950,11 +972,11 @@ function signalDirectoryMember(
  * caller-fatal jobs close too.
  */
 export function settleDirectoryJobLifetimes(directory: SharedArrayBuffer): void {
-  const table = slotTable(directory, true);
   let changed: boolean;
   do {
     changed = false;
-    for (let slot = 0; slot < table.capacity; slot++)
+    const table = slotTable(directory, true);
+    for (let slot = 0; slot < table.used; slot++)
       if (settlingLifetime(table, slot)) changed = settleJobLifetime(directory, slot) || changed;
   } while (changed);
 }
@@ -1051,7 +1073,7 @@ function forwardProcessChildren(
 ): boolean | { slot: number; pid: number } {
   const table = slotTable(directory, false);
   let changed = false;
-  for (let childSlot = 0; childSlot < table.capacity; childSlot++) {
+  for (let childSlot = 0; childSlot < table.used; childSlot++) {
     if (childSlot === slot) continue;
     const forwarded = forwardProcessChild(directory, table, childSlot, pid, parent);
     if (typeof forwarded !== "boolean") return forwarded;
@@ -1084,7 +1106,7 @@ function forwardProcessChild(
 }
 function forwardProcessJobs(directory: SharedArrayBuffer, pid: number, parent: number): void {
   const table = slotTable(directory, true);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const id = identityOf(slotToken(table, slot));
     if (!id || slotWord(table, slot, 6, id) !== pid) continue;
     try {
@@ -1118,7 +1140,7 @@ export function collectDirectoryProcess(handle: DirectoryHandle): ProcessExit {
 /** Recover any sealed job, including a claimant suspended before publishing lifecycle 3. */
 export function helpDirectoryJobs(directory: SharedArrayBuffer): void {
   const table = slotTable(directory, true);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot),
       phase = token & 0xffffffffn;
     if (!token || (phase !== 1n && phase !== 3n)) continue;
@@ -1157,7 +1179,7 @@ function finishDirectoryJob(directory: SharedArrayBuffer, slot: number, job: num
   if (token !== retiring) return;
   const members = new MapConstructor<number, RetiringJobMember>();
   const processes = slotTable(directory, false);
-  for (let processSlot = 0; processSlot < processes.capacity; processSlot++)
+  for (let processSlot = 0; processSlot < processes.used; processSlot++)
     freezeRetiringJobMember(directory, processes, processSlot, job, members);
   const forwarded = new MapConstructor<number, number>();
   const destination = (pid: number) => jobMemberDestination(members, forwarded, pid);
@@ -1227,9 +1249,9 @@ function forwardRetiringJobEdges(
   const processes = slotTable(directory, false);
   const jobs = slotTable(directory, true);
   let changed = false;
-  for (let slot = 0; slot < processes.capacity; slot++)
+  for (let slot = 0; slot < processes.used; slot++)
     changed = forwardOutsideProcess(directory, processes, slot, members, destination) || changed;
-  for (let slot = 0; slot < jobs.capacity; slot++)
+  for (let slot = 0; slot < jobs.used; slot++)
     changed = forwardOutsideJob(directory, jobs, slot, members, destination) || changed;
   return changed;
 }
@@ -1330,7 +1352,7 @@ export function collectDirectoryJob(
 
 function retireOrphans(handle: DirectoryHandle): void {
   const table = slotTable(handle.directory, false);
-  for (let slot = 0; slot < table.capacity; slot++) {
+  for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
     // Only a confirmed exit can be retired; skip running rows before building their state.
     if (!pid || !slotWord(table, slot, 71, pid) || !slotWord(table, slot, 72, pid)) continue;
