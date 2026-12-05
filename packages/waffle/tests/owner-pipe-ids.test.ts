@@ -37,7 +37,13 @@ const attachment = (tag: string): SpawnAttachment => ({ entries: [], data: { tag
 
 /** One image's join with a guest end that posts as the attachment port would. */
 function joinFixture(overrides: Partial<AttachmentJoinsHost> = {}) {
-  const state = { announced: 0, published: 0, rootLive: true, settled: [] as number[] };
+  const state = {
+    announced: 0,
+    attached: 0,
+    published: 0,
+    rootLive: true,
+    settled: [] as number[],
+  };
   const forwarded: Array<[number, number, string]> = [];
   const reports: unknown[] = [];
   const attached: unknown[] = [];
@@ -49,6 +55,7 @@ function joinFixture(overrides: Partial<AttachmentJoinsHost> = {}) {
     rootLive: () => state.rootLive,
     forward: (image, seq, disposition) => forwarded.push([image, seq, disposition]),
     announced: () => state.announced,
+    attached: () => state.attached,
     published: () => state.published,
     settlePorts: (key) => state.settled.push(key),
     report: (error) => reports.push(error),
@@ -229,6 +236,94 @@ test("fault or disposal refuses what waits, even a join holding only a stored at
   await expect(f.joins.payload(7, 1, true)).rejects.toMatchObject({ errno: ProcessErrno.SRCH });
   // A payload that needs no attachment still passes once the join is gone.
   expect(await f.joins.payload(7, 3, false)).toBeUndefined();
+});
+
+/** The timers `body` starts, counted by wrapping setTimeout while it runs. */
+function timersDuring<T>(body: () => T): { result: T; timers: number } {
+  const original = globalThis.setTimeout;
+  let timers = 0;
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    timers++;
+    return original(...args);
+  }) as typeof setTimeout;
+  try {
+    return { result: body(), timers };
+  } finally {
+    globalThis.setTimeout = original;
+  }
+}
+
+const join7 = (f: ReturnType<typeof joinFixture>) => Reflect.get(f.joins, "joins").get(7);
+
+test("a stop with nothing outstanding terminates at once, with no wait and no timer", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, announced: 1, published: 1 });
+  f.post({ type: "attach", id: 1, attachment: attachment("one") });
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await until(() => join7(f).dispatched === 1, "the notice");
+  const { result, timers } = timersDuring(() => f.joins.drain(7, 60_000));
+  expect(result).toBeUndefined();
+  expect(timers).toBe(0);
+  f.joins.terminated(7);
+  expect(join7(f).abandoned).toBeUndefined();
+  expect(await f.joins.payload(7, 1, true)).toEqual(attachment("one"));
+});
+
+test("an unfenced stop gets no drain, even with counted messages missing", () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, announced: 1 });
+  const { result, timers } = timersDuring(() => f.joins.drain(7, 0));
+  expect(result).toBeUndefined();
+  expect(timers).toBe(0);
+});
+
+test("a drain ends when the counted attachment and notice arrive, well before its cap", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, announced: 1, published: 1 });
+  const waiting = f.joins.payload(7, 1, true);
+  const draining = f.joins.drain(7, 60_000);
+  expect(draining).toBeInstanceOf(Promise);
+  f.post({ type: "attach", id: 1, attachment: attachment("one") });
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await draining;
+  f.joins.terminated(7);
+  expect(await waiting).toEqual(attachment("one"));
+  expect(f.forwarded).toEqual([[7, 1, "accepted"]]);
+  expect(join7(f).drain).toBeUndefined();
+});
+
+test("a drain waits only for what the image counted before it began", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, published: 1 });
+  const draining = f.joins.drain(7, 60_000)!;
+  // The stopping image counts another attachment while the drain waits; its request is
+  // refused, since a fenced image can no longer have one admitted.
+  f.state.attached = 2;
+  f.joins.refused(7, 2);
+  f.post({ type: "attach", id: 1, attachment: attachment("one") });
+  await draining;
+  expect(join7(f).portThrough).toBe(1);
+});
+
+test("a drain that runs out refuses the missing ids at once, without the loss backstop", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 2, announced: 1, published: 1 });
+  const waiting = f.joins.payload(7, 1, true).catch((error: unknown) => error);
+  await f.joins.drain(7, 5);
+  // The Worker is terminated here; then what it counted and never delivered is refused.
+  f.joins.terminated(7);
+  expect(await waiting).toMatchObject({ errno: ProcessErrno.SRCH });
+  await expect(f.joins.payload(7, 2, true)).rejects.toMatchObject({ errno: ProcessErrno.SRCH });
+  // A late delivery of a refused id is dropped, not a protocol break.
+  f.post({ type: "attach", id: 1, attachment: attachment("late") });
+  await until(() => join7(f).portThrough === 1, "the late attach");
+  expect(join7(f).state).toBe("open");
+  expect(join7(f).stored.size).toBe(0);
+  // The missing notice no longer holds the join: it releases now, not after 60 s.
+  f.joins.ownerSettled(7);
+  f.joins.stopSettled(7);
+  expect(f.joins.has(7)).toBe(false);
+  expect(f.reports).toEqual([]);
 });
 
 /** An owner image on a real directory row, with its own lane and root pipe directory. */

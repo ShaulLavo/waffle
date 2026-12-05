@@ -1,11 +1,13 @@
 import { resolve } from "node:path";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { DeliveryOptions } from "./attachment-delivery-browser.js";
+import type { DeliveryMode } from "./attachment-delivery-browser.js";
 
-// The attachment join's delivery premise (Addendum C §4.3, §4.4): messages a Worker already
-// posted on its image's attachment port reach the page although the Worker is terminated
-// right after posting, whether it is blocked in a wait or spinning.
+// A stopping image's attachment port (Addendum C §4.3, §4.4): the stop drains what the image
+// counted within a bounded cap, so each payload is delivered or refused at once, whether the
+// image is blocked in a wait or spinning; a stop with nothing outstanding costs nothing; and
+// an attachment that never arrives is refused once the cap runs out.
 const runs = Number(process.env.ATTACHMENT_DELIVERY_RUNS ?? 40);
+const modes: readonly DeliveryMode[] = ["blocked", "spinning", "delivered", "missing"];
 
 await runIsolatedPages({
   label: "attachment-delivery-browser",
@@ -20,15 +22,21 @@ await runIsolatedPages({
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
     const found: string[] = [];
-    for (const mode of ["blocked", "spinning"] as const) {
-      const options: DeliveryOptions = { runs, mode };
-      const report = await page.evaluate(async (options) => {
-        const path = "/tests.js";
-        const fixture: typeof import("./attachment-delivery-browser.js") = await import(path);
-        return fixture.deliveries(options);
-      }, options);
+    for (const mode of modes) {
+      const report = await page.evaluate(
+        async (options) => {
+          const path = "/tests.js";
+          const fixture: typeof import("./attachment-delivery-browser.js") = await import(path);
+          return fixture.deliveries(options);
+        },
+        { runs, mode },
+      );
       console.log(JSON.stringify({ engine, mode, ...report }));
-      if (report.delivered !== runs) found.push(`${mode}: ${report.failures.join("; ")}`);
+      if (report.failures.length) found.push(`${mode}: ${report.failures.join("; ")}`);
+      if (mode === "missing" && report.refused !== runs)
+        found.push(`${mode}: only ${report.refused} of ${runs} refused`);
+      if (mode === "delivered" && report.delivered !== runs)
+        found.push(`${mode}: only ${report.delivered} of ${runs} delivered`);
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
     return { engine, runs };

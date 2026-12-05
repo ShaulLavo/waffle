@@ -20,7 +20,8 @@ import {
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 import type { SpawnLane } from "./contracts.js";
-import { AttachmentJoins } from "./spawn-attachments.js";
+import type { StopDrain } from "./worker-image.js";
+import { ATTACHMENT_DRAIN_MS, AttachmentJoins } from "./spawn-attachments.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
@@ -155,6 +156,7 @@ export class ProcessOwnerHost {
       rootLive: (rootPid) => options.rootLive(rootPid),
       forward: (image, seq, disposition) => this.forwardNotice(image, seq, disposition),
       announced: (key) => this.lanes.get(key)?.announced() ?? 0,
+      attached: (key) => this.lanes.get(key)?.attached() ?? 0,
       published: (key) => this.lanes.get(key)?.published() ?? 0,
       settlePorts: (key) => options.settlePorts?.(key),
       received: (key, id, attachment) => this.aliasAttachment(key, id, attachment),
@@ -278,6 +280,18 @@ export class ProcessOwnerHost {
     const key = this.nextKey++;
     this.post(this.image(key, root, transport, filesystem));
     return key;
+  }
+
+  /**
+   * The drain before image `key`'s Worker is terminated. A fenced image, one whose outcome is
+   * published or whose admission closed, can no longer have a request admitted, so what it
+   * counted is waited for within `ATTACHMENT_DRAIN_MS`; an unfenced one gets no extra time.
+   */
+  imageDrain(key: number, fenced: () => boolean): StopDrain {
+    return {
+      drain: () => this.joins.drain(key, fenced() ? ATTACHMENT_DRAIN_MS : 0),
+      terminated: () => this.joins.terminated(key),
+    };
   }
 
   /**

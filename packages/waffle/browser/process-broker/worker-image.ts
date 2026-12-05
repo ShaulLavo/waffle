@@ -143,6 +143,7 @@ export class WorkerImage {
     replacing: boolean,
     group: MemberLease | undefined,
     signalStop: () => void,
+    attachments?: StopDrain,
   ): Promise<void> {
     const worker = this.#worker;
     if (!worker) return;
@@ -159,11 +160,14 @@ export class WorkerImage {
       const active = closePipeReservationAdmission(this.claim);
       if (active !== undefined)
         await atomicsWaitAsyncFor(this.claim, 0, active, STOP_UNWIND_MS).value;
+      const draining = attachments?.drain();
+      if (draining) await draining;
       ended = this.endWorker(worker);
     } finally {
       group?.stopRequested();
     }
     await ended;
+    attachments?.terminated();
     if (clearPipeReservation(this.claim)) this.pipes.recoverReservations(this.#reservationOwner);
     worker.onmessage = null;
     worker.onerror = null;
@@ -201,6 +205,16 @@ export class WorkerImage {
       this.#endGuest = undefined;
     });
   }
+}
+
+/**
+ * The image's attachment port around its Worker's terminate(), which in Firefox drops what
+ * the Worker posted just before it. `drain` waits, bounded, for what the image counted, or
+ * returns undefined when nothing is missing; `terminated` refuses what never arrived.
+ */
+export interface StopDrain {
+  drain(): Promise<void> | undefined;
+  terminated(): void;
 }
 
 /** Messages posted once the guest can no longer run. */

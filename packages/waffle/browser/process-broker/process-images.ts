@@ -23,7 +23,7 @@ import { SenderAdmission, senderRevoked } from "./sender-admission.js";
 import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
-import { WorkerImage } from "./worker-image.js";
+import { WorkerImage, type StopDrain } from "./worker-image.js";
 import { claimBootstrapCapabilities } from "./bootstrap-claims.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
@@ -43,7 +43,7 @@ import {
   commitDirectoryAdmission,
   isCollectedProcess,
 } from "../../proc/directory.js";
-import { controlCas } from "../../proc/control.js";
+import { controlCas, controlLoad } from "../../proc/control.js";
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
@@ -197,6 +197,8 @@ interface ImageHost {
   retireProcessOwnerImage(key: number): void;
   /** A launched image's guest stopped; `unmapped` false for a memory group member. */
   processOwnerImageStopped(key: number, unmapped: boolean): void;
+  /** What its Worker's terminate waits for on the image's attachment port. */
+  processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -1381,8 +1383,11 @@ export class ProcessImages {
     if (child.notifications) await this.stopNotifications(child, errors);
     await settleStop(
       () =>
-        child.workerImage?.terminate(!!child.replacing, child.group, () =>
-          this.host.signalStop(child.context.pid),
+        child.workerImage?.terminate(
+          !!child.replacing,
+          child.group,
+          () => this.host.signalStop(child.context.pid),
+          this.attachmentDrain(child),
         ),
       errors,
     );
@@ -1392,6 +1397,23 @@ export class ProcessImages {
     );
     await settleStop(() => child.cleanup?.(), errors);
     if (errors.length) throw new AggregateError(errors, "Child native resource stop failed");
+  }
+  /**
+   * The owner refuses the image's requests once its outcome is published, its admission is
+   * closed, or its incarnation is collected.
+   */
+  private attachmentDrain(child: RuntimeChild): StopDrain | undefined {
+    if (child.ownerImage === undefined) return undefined;
+    const fenced = () => {
+      try {
+        const admission = workerProcessState(child.transport).imageAdmission;
+        if (controlLoad(admission) !== child.generation) return true;
+        return readOutcome(child.context.outcome) !== null;
+      } catch {
+        return true; // collected
+      }
+    };
+    return this.host.processOwnerImageDrain(child.ownerImage, fenced);
   }
   private stopSafely(child: RuntimeChild): void {
     try {
