@@ -721,7 +721,9 @@ client's queued requests on the anchors, so the attacker that queues on both and
 exit unproven.
 
 Fix: the owner acknowledges the report on the port, and `holdMemberLifetime` waits for that before
-any guest code. The `queue-anchors` case now queues before the worker starts, so the page never
+any guest code. That covers every member that reached guest code; a member stopped before the
+owner read its id never ran guest code, and its exit can still wait on another client's queued
+anchor requests, which only withholds its pages longer. The `queue-anchors` case now queues before the worker starts, so the page never
 yields between "running" and the stop. With that case and main's `group/` code, Firefox failed 50
 of 60 runs under the same load, each with no client id at the stop; with the fix 0 of 120 Firefox
 and 0 of 120 Chromium runs failed. Two unit cases in `tests/memory-group-exit-lock.test.ts` fail

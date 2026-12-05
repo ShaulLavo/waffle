@@ -129,29 +129,73 @@ interface Watch {
  * below, so either the read sees the close or the owner's snapshot sees the requests. The cells
  * are private to the owner and this worker, so no other script can reopen them. Also refuses,
  * with every request withdrawn, when the lock manager refused one of its anchor requests.
+ *
+ * The wait for the acknowledgement ends with the startup: it rejects with `signal`'s reason once
+ * the startup is cancelled, and refuses once the owner closed the cells, read again after the
+ * acknowledgement so one sent just before the retirement starts nothing.
  */
-export async function holdMemberLifetime(request: MemoryGroupMemberRequest): Promise<void> {
+export async function holdMemberLifetime(
+  request: MemoryGroupMemberRequest,
+  signal?: AbortSignal,
+): Promise<void> {
   const reply = new Int32ArrayConstructor(request.reply);
   const closed = () => atomicsLoad(reply, WAIT_CLOSED) !== 0;
   const client = request.lifetime ? await holdLifetimeArm(request.lifetime, closed) : undefined;
-  if (client === undefined && (request.lifetime || closed()))
-    throw new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+  if (client === undefined && (request.lifetime || closed())) throw retiredMember();
   if (client === undefined) return;
   const report: GroupLifetimeMessage = { lifetime: client };
-  const identified = acknowledged(request.port);
+  const identified = acknowledged(request.port, closed, signal);
   reflectApply(postPort, request.port, [report]);
   await identified;
+  if (closed()) throw retiredMember();
 }
 
-/** Resolves on the owner's first message on the member port, its {@link GroupLifetimeAck}. */
-function acknowledged(port: MessagePort): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
+const retiredMember = () =>
+  new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+
+/** How often a member waiting for its acknowledgement reads its closed cell again. */
+const CLOSED_POLL_MS = 50;
+
+/**
+ * Resolves on the owner's first message on the member port, its {@link GroupLifetimeAck}.
+ * Rejects once `signal` aborts or the owner closed the cells. The owner closes its end of the port
+ * only in `release()`, after it closed the cells, so the poll also ends a wait whose port the
+ * owner let go of. Every way the owner retires an incarnation closes the cells, so the wait needs
+ * no deadline of its own.
+ */
+function acknowledged(
+  port: MessagePort,
+  closed: () => boolean,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  const end = () => {
+    clearTimeout(poll);
+    signal?.removeEventListener("abort", aborted);
+    reflectApply(setPortHandler, port, [null]);
+  };
+  const fail = (error: unknown) => {
+    end();
+    reject(error);
+  };
+  const aborted = () => fail(signal!.reason);
+  const check = () => {
+    if (closed()) return fail(retiredMember());
+    poll = setTimeout(check, CLOSED_POLL_MS);
+  };
+  if (signal?.aborted) {
+    aborted();
+    return promise;
+  }
+  signal?.addEventListener("abort", aborted, { once: true });
   reflectApply(setPortHandler, port, [
     (_event: MessageEvent<GroupLifetimeAck>) => {
-      reflectApply(setPortHandler, port, [null]);
+      end();
       resolve();
     },
   ]);
+  check();
   return promise;
 }
 

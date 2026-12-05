@@ -338,7 +338,12 @@ stop receipt. Pages then take one of two paths:
   id, and Firefox can deliver that report after the page stopped the worker, when the owner has
   already closed the port. The owner then counted every client's queued anchor requests as the
   agent's, so a guest that queued on both anchors and stayed kept the exit unproven. The worker
-  now waits for the owner's acknowledgement before guest code. Tests: `a member's agent runs guest
+  now waits for the owner's acknowledgement before guest code, so a member that reached guest code
+  always has its id known. One stopped before the owner read its id never ran guest code, but its
+  exit still counts every client's queued anchor requests and can stay unproven while another
+  script stays queued; its pages are withheld, never reused early. The wait ends when the startup
+  is cancelled or the owner closes the cells, and the cells are read again after the
+  acknowledgement. Tests: `a member's agent runs guest
   code only once the owner has its client id`, `an agent stopped before the owner read its client
   id never runs guest code`, and the `queue-anchors` browser case, which now queues before the
   worker starts.

@@ -474,21 +474,63 @@ test("a member's agent runs guest code only once the owner has its client id", a
   end();
 });
 
-test("an agent stopped before the owner read its client id never runs guest code", async () => {
-  const { groups, owner, stop, end } = group();
-  const lease = groups.admit(10, "d", owner.handle);
+/** A member whose report the owner holds back; `start` runs its agent once its report is held. */
+function unacknowledged() {
+  const fixture = group();
+  const lease = fixture.groups.admit(10, "d", fixture.owner.handle);
   const { request } = lease.launch();
-  const { held, deliver } = withholdReports(owner, lease);
-  let ran = false;
-  void locks.as("agent-late", () => holdMemberLifetime(request)).then(() => (ran = true));
-  await until(() => held.length === 1, "the report reached the owner's port");
+  const { held, deliver } = withholdReports(fixture.owner, lease);
+  const start = async (signal?: AbortSignal) => {
+    const running = locks.as("agent-late", () => holdMemberLifetime(request, signal));
+    // Observed at once, so the case's own rejection is never reported as unhandled.
+    const settled = running.then(
+      () => "ran",
+      (error: unknown) => error,
+    );
+    await until(() => held.length === 1, "the report reached the owner's port");
+    // Wrapped, or awaiting `start` would wait for the agent itself.
+    return { settled };
+  };
+  /** The agent's thread exits; its exit is proven and the group ends. */
+  const finish = async () => {
+    locks.exit("agent-late");
+    await until(() => exiting(fixture.owner) === 0, "the exit is proven");
+    fixture.end();
+  };
+  return { ...fixture, lease, held, deliver, start, finish };
+}
+
+test("an agent stopped before the owner read its client id never runs guest code", async () => {
+  const { lease, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // Release closes the cells and then the owner's end of the port, as a stopped Worker's is.
   stop(lease);
   deliver(held[0]!);
-  await settle();
-  expect(ran).toBe(false);
-  locks.exit("agent-late");
-  await until(() => exiting(owner) === 0, "the exit is proven");
-  end();
+  expect(String(await settled)).toContain("memory group member was already retired");
+  await finish();
+});
+
+test("a cancelled startup stops waiting for the owner's acknowledgement", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const cancel = new AbortController();
+  const { settled } = await start(cancel.signal);
+  const reason = new Error("startup cancelled");
+  cancel.abort(reason);
+  expect(await settled).toBe(reason);
+  stop(lease);
+  await finish();
+});
+
+test("an acknowledgement sent before the incarnation was closed starts nothing", async () => {
+  const { owner, lease, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // The broker's stop closes the cells first; the owner still answers the report it reads now.
+  lease.closeParked();
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  stop(lease);
+  await finish();
 });
 
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
