@@ -1,5 +1,5 @@
 diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
-index c0ba026..3ca8d94 100644
+index fce2ac5..685b175 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
 @@ -135,6 +135,7 @@ set(bottom_half_sources
@@ -426,10 +426,10 @@ index 0000000..bcce453
 +  __waffle_runtime_signal_mask(SIG_UNBLOCK, &abrt, 0);
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
-index 39c175b..6bb55fd 100644
+index b74da3a..409d6b4 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
-@@ -437,11 +437,22 @@ list(REMOVE_ITEM globbed_sources
+@@ -436,11 +436,22 @@ list(REMOVE_ITEM globbed_sources
    musl/src/stdio/tempnam.c
    musl/src/stdio/tmpfile.c
    musl/src/stdio/tmpnam.c
@@ -475,7 +475,7 @@ index 77e8d8c..054bb61 100644
 +#define SA_NODEFER    0x40000000
 +#define SA_RESETHAND  0x80000000
 diff --git c/libc-top-half/musl/include/signal.h i/libc-top-half/musl/include/signal.h
-index 75b5e55..10bbe90 100644
+index 9688007..a3951f0 100644
 --- c/libc-top-half/musl/include/signal.h
 +++ i/libc-top-half/musl/include/signal.h
 @@ -1,7 +1,3 @@
@@ -531,17 +531,15 @@ index 75b5e55..10bbe90 100644
  struct sigevent {
  	union sigval sigev_value;
  	int sigev_signo;
-@@ -220,9 +228,6 @@ int __libc_current_sigrtmax(void);
- #define SIGRTMAX  (__libc_current_sigrtmax())
+@@ -227,7 +235,6 @@ int __libc_current_sigrtmax(void);
  #endif
+ int kill(pid_t, int);
  
 -#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
--int kill(pid_t, int);
--
  int sigemptyset(sigset_t *);
  int sigfillset(sigset_t *);
  int sigaddset(sigset_t *, int);
-@@ -230,9 +235,15 @@ int sigdelset(sigset_t *, int);
+@@ -235,9 +242,13 @@ int sigdelset(sigset_t *, int);
  int sigismember(const sigset_t *, int);
  
  int sigprocmask(int, const sigset_t *__restrict, sigset_t *__restrict);
@@ -552,13 +550,11 @@ index 75b5e55..10bbe90 100644
 +int pthread_sigmask(int, const sigset_t *__restrict, sigset_t *__restrict);
 +
 +#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
-+int kill(pid_t, int);
-+
 +int sigsuspend(const sigset_t *);
  int sigwait(const sigset_t *__restrict, int *__restrict);
  int sigwaitinfo(const sigset_t *__restrict, siginfo_t *__restrict);
  int sigtimedwait(const sigset_t *__restrict, siginfo_t *__restrict, const struct timespec *__restrict);
-@@ -336,4 +347,3 @@ __REDIR(sigtimedwait, __sigtimedwait_time64);
+@@ -341,4 +352,3 @@ __REDIR(sigtimedwait, __sigtimedwait_time64);
  #endif
  
  #endif

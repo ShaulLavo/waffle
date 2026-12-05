@@ -138,7 +138,8 @@ export class PreparedLinkPlan {
     });
     const plan = Object.freeze(new PreparedLinkPlan(core.module, image));
     plans.set(plan, localData(image));
-    if (image.pie) issueGroupPlan(image, core.module);
+    if (image.pie)
+      issueGroupPlan(image, core.module, (await import("../group/state.js")).MemoryGroups);
     return plan;
   }
   /** Synchronous receiving-side adoption. No parsing, hashing or compilation. */

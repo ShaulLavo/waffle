@@ -23,7 +23,8 @@ jobs:
   core:
     name: Core and programs
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Hang cap, not a speed target: the full program suite takes up to ~35 minutes with warm caches.
+    timeout-minutes: 60
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
@@ -460,6 +461,10 @@ jobs:
               - "packages/waffle/tests/signal-libc.test.ts"
               - "packages/waffle/tests/signal-libc-runtime.ts"
               - "packages/waffle/tests/signal-libc-browser-runner.ts"
+              - "packages/waffle/tests/libc-process-browser.ts"
+              - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/isolated-page-runner.ts"
+              - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve selected CI checks
@@ -1443,6 +1448,10 @@ jobs:
               - "packages/waffle/tests/signal-libc.test.ts"
               - "packages/waffle/tests/signal-libc-runtime.ts"
               - "packages/waffle/tests/signal-libc-browser-runner.ts"
+              - "packages/waffle/tests/libc-process-browser.ts"
+              - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/isolated-page-runner.ts"
+              - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve browser and libc checks
@@ -1612,7 +1621,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1708,7 +1717,7 @@ jobs:
       - name: Install Playwright browsers and system dependencies
         if: steps.select.outputs.libc_or_browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
-      # Libc qualification runs its C signal guest in all three browser engines.
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: steps.select.outputs.libc == 'true'
         env:

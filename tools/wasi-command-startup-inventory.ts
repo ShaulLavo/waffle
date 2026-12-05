@@ -177,6 +177,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "Stock-WASI preopen discovery regression guest (16 MiB cap); runs on unmodified Wasmtime and Node WASI without runtime_proc.",
   },
   {
+    id: "waffle-libc-cloexec-stock-control",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["libc-cloexec-stock"],
+    buildRoute: "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
+    status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-capped",
+    reason:
+      "Patched-libc control without waffle-process.o: close-on-exec requests import no runtime_proc and run on unmodified Wasmtime.",
+  },
+  {
     id: "waffle-preview1-socket-guest",
     packageName: "waffle",
     producer: "c-fixture",
