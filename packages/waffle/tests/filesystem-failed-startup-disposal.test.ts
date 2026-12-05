@@ -737,14 +737,14 @@ test.each(["state", "stage"] as const)(
   },
 );
 
-test("a watch and a mount after an abandoned startup failed get its Error, never the signal's reason", async () => {
+test("an admitted stat and a watch opened after an abandoned startup failed get its Error, never the signal's reason", async () => {
   // `String()` of this throws: only `ready()` may ever hold it.
   const signal = AbortSignal.abort(Object.create(null));
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => unhandled.push(reason);
   process.on("unhandledRejection", onUnhandled);
   cleanup.push(() => process.off("unhandledRejection", onUnhandled));
-  const late: { watch?: { closed: Promise<void> }; mount?: Promise<unknown> } = {};
+  const late: { watch?: { closed: Promise<void> } } = {};
   const errors: unknown[] = [];
   const runtime = createRuntime({
     filesystem: { storage: "memory" },
@@ -754,19 +754,26 @@ test("a watch and a mount after an abandoned startup failed get its Error, never
       if (stage !== "failed") return;
       // Registered after the failure ended the watches that existed then.
       late.watch = runtime.filesystem.watch("/", { onError: (error) => errors.push(error) });
-      late.mount = runtime.mounts.mount({ at: "/late", type: "tmpfs", createMountPoint: true });
     },
   });
   cleanup.push(() => runtime.dispose().catch(() => {}));
+  // Admitted before the abandonment disposes the filesystem, so it waits on the startup itself.
+  const admitted = runtime.filesystem.stat("/").then(
+    () => "resolved",
+    (error: unknown) => error,
+  );
   const outcome = await runtime.filesystem.ready().then(
     () => undefined,
     (reason: unknown) => reason,
   );
   expect(outcome === signal.reason).toBe(true);
+  const state = runtime.filesystem.state;
+  const failure = state.status === "failed" ? state.error : undefined;
+  expect(failure).toBeInstanceOf(Error);
+  expect((await settled(admitted)) === failure).toBe(true);
   expect(await settled(late.watch!.closed)).toBe("resolved");
   expect(errors).toHaveLength(1);
-  expect(errors[0]).toBeInstanceOf(Error);
-  expect(await settled(late.mount!)).toBeInstanceOf(Error);
+  expect(errors[0] === failure).toBe(true);
   await Bun.sleep(0);
   expect(unhandled).toEqual([]);
 });
