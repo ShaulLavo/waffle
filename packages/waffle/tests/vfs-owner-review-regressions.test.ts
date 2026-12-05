@@ -467,6 +467,20 @@ async function ledgerRealm() {
   return { fs, fake, charges };
 }
 
+/** The owner host's kernel hooks on `fs`, with native, uncharged owner buffers. */
+function ledgerKernelHost(fs: Awaited<ReturnType<typeof ledgerRealm>>["fs"]) {
+  return {
+    kernel: {
+      open: (stopped: () => void) => fs.openSpawnLane(stopped),
+      fence: (laneId: number) => fs.fenceSpawnLane(laneId),
+      release: (laneId: number) => fs.releaseSpawnLane(laneId),
+    },
+    allocate: (length: number) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial: number, maximum: number) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+  };
+}
+
 /** A process-owner Worker that keeps nothing it is sent, so a fenced lane can be collected. */
 function forgetfulOwnerWorker() {
   const worker = {
@@ -486,14 +500,7 @@ for (const stop of ["dispose", "fault"] as const) {
     const host = new ProcessOwnerHost({
       ...pipeFreeOwnerHost,
       worker: () => worker as unknown as Worker,
-      kernel: {
-        open: (stopped) => fs.openSpawnLane(stopped),
-        fence: (laneId) => fs.fenceSpawnLane(laneId),
-        release: (laneId) => fs.releaseSpawnLane(laneId),
-      },
-      allocate: (length) => new SharedArrayBuffer(length),
-      allocateGrowable: (initial, maximum) =>
-        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+      ...ledgerKernelHost(fs),
       launch() {},
       fault: (_error, fence) => {
         fenced = fence;
@@ -545,14 +552,7 @@ test("a refused owner lane admission keeps its charge until the owner drops its 
   const host = new ProcessOwnerHost({
     ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
-    kernel: {
-      open: (stopped) => fs.openSpawnLane(stopped),
-      fence: (laneId) => fs.fenceSpawnLane(laneId),
-      release: (laneId) => fs.releaseSpawnLane(laneId),
-    },
-    allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) =>
-      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    ...ledgerKernelHost(fs),
     launch() {},
     fault() {},
   });
