@@ -191,7 +191,13 @@ export async function stagePaths(
       const blobs = await storeBlobs(context, files, createdFiles, autocrlf);
       // A file a repository replaced is removed, and its gitlink then takes the same name.
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
-      for (const blob of stored.concat(blobs, gitlinks)) index.insert(blob);
+      for (const blob of stored.concat(blobs, gitlinks)) {
+        // Native `add_to_index` passes `ADD_CACHE_OK_TO_REPLACE`: the entry replaces the
+        // same-stage entries it conflicts with as a file or a directory. Upstream's declared
+        // `insert` type predates the patched `replace` option.
+        const entry = { ...blob, replace: true };
+        index.insert(entry);
+      }
     },
   );
 }
