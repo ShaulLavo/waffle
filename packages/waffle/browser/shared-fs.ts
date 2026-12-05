@@ -462,6 +462,12 @@ export class SharedFilesystem {
    */
   private lanesHandedOut = false;
   /**
+   * Pids with a lane posted to an embedder's kernel Worker, which keeps what it is posted: those
+   * lanes are never refunded or reused. Unlike exposure, an exec successor does not inherit it; its
+   * own lane joins once that lane is posted.
+   */
+  private readonly postedPids = new Set<number>();
+  /**
    * The embedder supplied the kernel Worker through the runtime's `workers.fs`: every lane posted
    * to it leaves the runtime. A `worker` source alone does not say so; tests serve our own kernel.
    */
@@ -699,13 +705,14 @@ export class SharedFilesystem {
 
   /**
    * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
-   * posted, so the lane and its process's later lanes are never refunded before their receipts. A
-   * lane that never reaches it, such as a command root's, stays the runtime's own.
+   * posted, so the lane is never refunded or reused before its receipt. A lane that never reaches
+   * it, such as a command root's or an exec successor's whose clone was refused, stays the
+   * runtime's own.
    */
   private postingLane(identity: VfsIdentity): void {
     if (!this.embedderKernel) return;
     this.reservations?.expose(identity.sab);
-    this.exposeProcess(identity.pid);
+    this.postedPids.add(identity.pid);
   }
 
   /** The runtime handed its process service out: no lane is refunded before its receipt. */
@@ -753,7 +760,8 @@ export class SharedFilesystem {
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
     const exposed = this.exposedPids.delete(identity.pid);
-    if (!unmapped || exposed || !charged) return;
+    const posted = this.postedPids.delete(identity.pid);
+    if (!unmapped || exposed || posted || !charged) return;
     const refund = () => {
       for (const lane of charged.lanes) {
         const sab = lane.deref();
@@ -939,7 +947,11 @@ export class SharedFilesystem {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
     // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
-    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) {
+    if (
+      this.lanesHandedOut ||
+      this.exposedPids.has(identity.pid) ||
+      this.postedPids.has(identity.pid)
+    ) {
       this.releaseLanes(identity);
       return;
     }
@@ -1113,6 +1125,7 @@ export class SharedFilesystem {
     this.spareLanes.length = 0;
     this.chargedLanes.clear();
     this.exposedPids.clear();
+    this.postedPids.clear();
     try {
       this.beginRuntimeDispose();
       await this.kernelAnswer(this.disposeKernel());

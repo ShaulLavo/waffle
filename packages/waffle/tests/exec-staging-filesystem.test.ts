@@ -81,6 +81,7 @@ async function fixture(
   run: HostCommand = async () => 0,
   reservations: RuntimeReservations = testReservations(),
   scope: "runtime" | "command" = "runtime",
+  embedderKernel = false,
 ) {
   const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
@@ -112,6 +113,7 @@ async function fixture(
     { storage: "memory", worker: () => fake as unknown as Worker },
     undefined,
     reservations,
+    embedderKernel,
   );
   await fs.ready();
   const identities = new ProcessIdentityAllocator();
@@ -497,6 +499,53 @@ test("a lane posted to a kernel served through the worker option stays the runti
   // Only the runtime's own `workers.fs` makes the kernel the embedder's: this lane returns.
   await budgetReturns(reservations, baseline);
 });
+
+// An embedder's kernel Worker keeps the lanes it is posted; one never posted stays the runtime's.
+for (const refusal of ["clone", "attach"] as const)
+  test(`with an embedder kernel, execs whose ${refusal} is refused keep only the lanes they posted`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations, "runtime", true);
+    const image = await f.source();
+    const fd = await f.openKernelFile(image.identity.pid, "/kept");
+    const descriptors = new DescriptorTable();
+    // A clone of a description the kernel does not hold is refused before any lane is attached.
+    const handle = refusal === "clone" ? fd + 1000 : fd;
+    descriptors.openAt(5, { kind: "file", handle, offset: 0, append: true }, ALL_RIGHTS, 0n);
+    let posted = 0;
+    f.hooks.onRequest = (req) => {
+      if (req.type === "attachSpawnedLane") posted++;
+    };
+    const claim = f.processTable.claimSpawned;
+    if (refusal === "attach")
+      f.processTable.claimSpawned = () => {
+        throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+      };
+    const before = chargedLanes(reservations);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { completion, admitted } = f.exec(
+          image,
+          descriptors,
+          request("cmd", [{ parent: 5, child: 1 }]),
+        );
+        await admitted;
+        await until(() => readExecCompletion(completion) !== null, "exec completion");
+        expect(readExecCompletion(completion)!.result).not.toBe(0);
+        await f.fs.drain();
+      }
+    } finally {
+      f.processTable.claimSpawned = claim;
+      f.hooks.onRequest = undefined;
+    }
+    // Refused clones post nothing: their rollbacks share one spare. Refused attaches were posted.
+    expect(posted).toBe(refusal === "clone" ? 0 : 3);
+    expect(f.spareLanes()).toHaveLength(refusal === "clone" ? 1 : 0);
+    expect(chargedLanes(reservations) - before).toBe(refusal === "clone" ? 1 : 3);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await image.exit;
+    descriptors.dispose();
+  });
 
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
   test(`exec cycles that end ${outcome} never ratchet the budget, with finalization withheld`, async () => {
