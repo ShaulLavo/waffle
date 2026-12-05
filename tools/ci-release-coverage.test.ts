@@ -691,7 +691,7 @@ function verifyJob(path: string, job: Record<string, unknown>) {
   if (cache >= 0) {
     const saved = list.at(-1);
     expect(saved?.uses).toBe("./.github/actions/save-release-downloads");
-    expect(saved?.if).toBe("always() && env.CI_RELEASE_CACHE_INITIAL != ''");
+    expect(saved?.if).toBe("success() && env.CI_RELEASE_CACHE_INITIAL != ''");
   }
   for (const index of consumers) {
     expect(cache, `${path}: cache before ${list[index]?.uses}`).toBeGreaterThanOrEqual(0);

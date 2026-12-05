@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cThreadBrowserSources, readCThreadsPacket } from "./c-threads-packet.js";
+import { runnerPort } from "./runner-port.js";
 import { verifiedCThreadFixture } from "../scripts/build-c-thread-fixture.js";
 import {
   cThreadArtifactSha256,
@@ -67,9 +68,8 @@ if (args[0] === "--embedding") {
   if (!report.passed) process.exitCode = 1;
 } else {
   const scratchRoot = process.env.PROCESS_SCRATCH_ROOT;
-  const port = Number(process.env.C_THREADS_RUNTIME_PORT);
-  if (!scratchRoot || !Number.isInteger(port) || port < 1 || port > 65_535)
-    throw new Error("set PROCESS_SCRATCH_ROOT and explicit C_THREADS_RUNTIME_PORT");
+  const port = runnerPort("C_THREADS_RUNTIME_PORT");
+  if (!scratchRoot) throw new Error("set PROCESS_SCRATCH_ROOT");
   const { runIsolatedPages } = await import("./isolated-page-runner.js");
   await runIsolatedPages({
     label: "c-threads-runtime",

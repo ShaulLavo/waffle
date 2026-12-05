@@ -548,11 +548,13 @@ test("site runs independently before network preparation and blocks Complete CI 
     "bun install --frozen-lockfile",
     "bun run build",
     "bun run typecheck",
+    "bun run test",
   ]);
-  const [install, build, typecheck] = site;
+  const [install, build, typecheck, siteTest] = site;
   expect(install?.if).toBeUndefined();
   expect(build?.if).toBe("steps.site-install.outcome == 'success'");
   expect(typecheck?.if).toBe("steps.site-install.outcome == 'success'");
+  expect(siteTest?.if).toBe("steps.site-install.outcome == 'success'");
   const networkCache = coreSteps.findIndex((step) => step.id === "network-artifact");
   for (const step of site) {
     expect(step["continue-on-error"]).toBe(true);
@@ -569,10 +571,11 @@ test("site runs independently before network preparation and blocks Complete CI 
     PATHS_RESULT: "success",
     SITE_BUILD: "success",
     SITE_TYPECHECK: "success",
+    SITE_TEST: "success",
   };
   const command = ["bash", "-eo", "pipefail", "-c", String(finalGate?.run)];
   expect(Bun.spawnSync(command, { env }).exitCode).toBe(0);
-  for (const field of ["PATHS_RESULT", "SITE_BUILD", "SITE_TYPECHECK"])
+  for (const field of ["PATHS_RESULT", "SITE_BUILD", "SITE_TYPECHECK", "SITE_TEST"])
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(Bun.spawnSync(command, { env: { ...env, [field]: bad } }).exitCode).toBe(1);
 });
@@ -1064,6 +1067,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
 
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
+import "../../../tools/ci-cache-save.test.ts";
 
 test("relay-server checks, builds the candidate image once and runs the rows on it, only when its inputs change", () => {
   if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
