@@ -163,8 +163,12 @@ export function admitProgramPackage(root: string): string[] {
  * Refuse any packed symbol file outside `bound`. Every family archive runs this, including
  * one whose recipe admits no artifacts, since `files` rules pack whole directories.
  */
-export function assertPackedSymbols(archive: string, bound: ReadonlySet<string>): void {
-  assertSymbolsBound(packedMembers(archive), bound);
+export function assertPackedSymbols(
+  archive: string,
+  bound: ReadonlySet<string>,
+  members: readonly string[] = packedMembers(archive),
+): void {
+  assertSymbolsBound(members, bound);
 }
 
 function packedMembers(archive: string): string[] {
@@ -179,10 +183,15 @@ const noticeFile = /(?:^|\/)(?:[^/]*NOTICES?[^/]*|licenses\/[^/]+\.txt)$/i;
 
 /**
  * Every WASI program links wasi-libc, so an archive that ships one must ship the pinned wasi-libc
- * license texts verbatim in a notice file.
+ * license texts verbatim in a notice file. It reads the archive, not the recipe: `files` rules
+ * pack whole directories, so an undeclared guest still ships.
  */
-export function assertPackedWasiLibcNotice(archive: string): void {
-  const notices = packedMembers(archive)
+export function assertPackedWasiLibcNotice(
+  archive: string,
+  members: readonly string[] = packedMembers(archive),
+): void {
+  if (!members.some((member) => member.endsWith(".wasm"))) return;
+  const notices = members
     .filter((member) => noticeFile.test(member))
     .map((member) =>
       execFileSync("tar", ["-xOf", archive, `package/${member}`], {
@@ -243,7 +252,9 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
 /** Check the actual archive, including files removed by package files/ignore rules. */
 export function verifyProgramTarball(root: string, archive: string): void {
   const { files, symbols } = admitProgram(root);
-  assertPackedSymbols(archive, symbols);
+  const members = packedMembers(archive);
+  assertPackedSymbols(archive, symbols, members);
+  assertPackedWasiLibcNotice(archive, members);
   if (!files.length) return;
   const parent = resolve(root, ".build");
   mkdirSync(parent, { recursive: true });
@@ -262,7 +273,6 @@ export function verifyProgramTarball(root: string, archive: string): void {
         `Packed asset differs: ${name}`,
       );
     }
-    if (files.some((name) => name.endsWith(".wasm"))) assertPackedWasiLibcNotice(archive);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

@@ -940,6 +940,11 @@ test("leaf filters stay isolated from unrelated packages", () => {
   for (const group of ["coreutils", "sed", "findutils", "search", "diffutils", "jq", "awk", "tar"])
     for (const path of ["tools/program-notices.ts", "tools/licenses/wasi-libc/LICENSE.txt"])
       expect(selected(group, path), `${group} ${path}`).toBe(true);
+  // JavaScript-only families read the packer code but never the wasi-libc notice data.
+  for (const group of ["gh", "curl"]) {
+    expect(selected(group, "tools/program-package.ts"), group).toBe(true);
+    expect(selected(group, "tools/licenses/wasi-libc/LICENSE.txt"), group).toBe(false);
+  }
   expect(selected("checksums", "packages/coreutils/crates/checksums/src/bin/sha256sum.rs")).toBe(
     true,
   );

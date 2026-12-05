@@ -299,7 +299,6 @@ jobs:
               - "bun.lock"
               - "tools/program-package.ts"
               - "tools/program-notices.ts"
-              - "tools/licenses/wasi-libc/**"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/gh/**"
@@ -336,7 +335,6 @@ jobs:
               - "bun.lock"
               - "tools/program-package.ts"
               - "tools/program-notices.ts"
-              - "tools/licenses/wasi-libc/**"
               - "tools/tsconfig.programs.json"
               - "packages/curl/**"
             awk:

@@ -177,6 +177,43 @@ test("pack refuses a Wasm program whose notices lack wasi-libc, as diffutils onc
   assert.ok(readFileSync(packProgramPackage(root)).length > 0);
 });
 
+test("pack checks the archive, so a guest the recipe does not list still needs the notice", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "unlisted-guest-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      waffleHostInterface: 1,
+      peerDependencies: { "@waffle-os/runtime": "*" },
+      files: ["dist"],
+    }),
+  );
+  mkdirSync(resolve(root, "dist"));
+  writeFileSync(resolve(root, "dist/tool.js"), "export {};\n");
+  writeFileSync(resolve(root, "dist/NOTICE"), "fixture license\n");
+  const recipe = (files: readonly string[]) =>
+    writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
+  // A JavaScript-only archive ships no libc and packs without its notice.
+  recipe(["dist/tool.js", "dist/NOTICE"]);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+  // `files: ["dist"]` packs a guest that neither recipe lists.
+  writeFileSync(resolve(root, "dist/extra.wasm"), cappedWasiFixture);
+  for (const files of [["dist/tool.js", "dist/NOTICE"], []]) {
+    recipe(files);
+    assert.throws(
+      () => packProgramPackage(root),
+      /lacks the wasi-libc notice/,
+      JSON.stringify(files),
+    );
+  }
+  writeFileSync(resolve(root, "dist/NOTICE"), `fixture license\n${wasiLibcNotices()}`);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+});
+
 function digest(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex");
 }
