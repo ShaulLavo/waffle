@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { claimOutcome, markStarted, processOutcome, readOutcome } from "../proc/outcome.ts";
 import { readWaitRegistration } from "../interrupt/wait.ts";
+import { OutcomeCell } from "../proc/outcome.ts";
+import { checkProcessObservation, captureProcessObserver } from "../proc/observation.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
 import { guestModule, i32, call, store, notify, wait32, wait64 } from "./threads-guest-module.ts";
 
@@ -264,6 +266,48 @@ describe("thread guest bridge", () => {
         await fixture.dispose();
       }
     });
+  }
+});
+
+test("a start-section trap publishes start-failed after guest code replaced array iteration", async () => {
+  const fixture = await guestFixture();
+  try {
+    const module = await compileThreadGuest(
+      guestModule({ start: [0x00], initial: store(64, i32(99)) }),
+    );
+    const guest = fixture.launch(module, { kind: "initial" }, ["fixture"], {}, "iterator");
+    await guest.idle;
+    expect(readOutcome(fixture.outcome)).toMatchObject({ kind: "start-failed", error: "EIO" });
+    expect(guest.events.some((event) => event.kind === "ready")).toBe(false);
+    expect(new Int32Array(fixture.memory.buffer)[16]).toBe(0);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("a directory-backed guest observes and claims through captured intrinsics after native replacement", async () => {
+  const fixture = await guestFixture(undefined, "directory");
+  try {
+    expect(fixture.outcome).toBeInstanceOf(OutcomeCell);
+    const module = await compileThreadGuest(guestModule({ initial: store(64, i32(99)) }));
+    const guest = fixture.launch(module, { kind: "initial" }, ["fixture"], {}, "ready");
+    await guest.ready;
+    // Once natives are replaced, entry reads the directory row while it is still pending,
+    // then claims through the outcome cell's tagged incarnation check.
+    guest.enter();
+    await guest.idle;
+    expect(guest.events.some((event) => event.kind === "poison-armed")).toBe(true);
+    expect(new Int32Array(fixture.memory.buffer)[16]).toBe(99);
+    expect(readOutcome(fixture.outcome)).toMatchObject({ kind: "exited", code: 0 });
+    expect(guest.events).toContainEqual(
+      expect.objectContaining({ kind: "process-terminal", winner: expect.objectContaining({ kind: "exited", code: 0 }) }),
+    );
+    expect(checkProcessObservation(captureProcessObserver(fixture.observation))).toMatchObject({
+      kind: "exited",
+      code: 0,
+    });
+  } finally {
+    await fixture.dispose();
   }
 });
 
