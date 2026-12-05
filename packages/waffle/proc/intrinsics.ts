@@ -9,6 +9,7 @@ export {
   atomicsWait,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
+  numberIsSafeInteger,
   objectFreeze,
   objectGetPrototypeOf,
   reflectApply,
@@ -27,6 +28,10 @@ export {
   isInstance,
   arrayAppend,
   objectHasOwn,
+  BigIntConstructor,
+  bigIntAsIntN,
+  NumberConstructor,
+  numberIsInteger,
 } from "./intrinsics/core.ts";
 export {
   MessageChannelConstructor,
@@ -62,7 +67,6 @@ export {
   mapClear,
   isInt32Array,
   isBigInt64Array,
-  BigIntConstructor,
   bigintToString,
   DataViewConstructor,
   SharedArrayBufferConstructor,
