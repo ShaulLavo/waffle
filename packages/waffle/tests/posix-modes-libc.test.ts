@@ -46,7 +46,9 @@ function runtimeProc(
   memory: () => WebAssembly.Memory,
 ): Record<string, (...args: number[]) => number> {
   const unsupported = () => -ENOSYS;
-  const names = WebAssembly.Module.imports(module).filter((entry) => entry.module === "runtime_proc");
+  const names = WebAssembly.Module.imports(module).filter(
+    (entry) => entry.module === "runtime_proc",
+  );
   const imports = Object.fromEntries(names.map((entry) => [entry.name, unsupported]));
   imports.cwd = (ptr: number, capacity: number) => {
     if (capacity >= cwd.length) new Uint8Array(memory().buffer, ptr >>> 0).set(cwd);
