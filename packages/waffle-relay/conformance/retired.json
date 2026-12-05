@@ -282,9 +282,15 @@
     },
     {
       "slice": "S7",
-      "reason": "Replaced by a unit that runs the release binary with the same config file",
-      "file": "packages/waffle-relay/docs/private-pc.service",
+      "reason": "Replaced by a unit that runs the release binary",
+      "file": "packages/waffle-relay/docs/waffle-relay.service",
       "text": "node_modules/waffle-relay/dist/cli.js"
+    },
+    {
+      "path": "packages/waffle-relay/docs/private-pc.service",
+      "references": ["private-pc.service"],
+      "slice": "S7",
+      "reason": "Renamed to the generic docs/waffle-relay.service, which runs the release binary from /usr/local/bin with its config under /etc/waffle-relay"
     },
     {
       "path": "packages/waffle-relay/src/worker.ts",
@@ -556,7 +562,7 @@
       "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
     },
     {
-      "file": "packages/waffle-relay/docs/private-pc.service",
+      "file": "packages/waffle-relay/docs/waffle-relay.service",
       "text": "WAFFLE_RELAY_TMPDIR",
       "slice": "S7",
       "reason": "The native server owns its listeners and does not need the addon scratch directory."

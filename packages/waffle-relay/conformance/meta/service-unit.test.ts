@@ -10,8 +10,8 @@ function duration(file: string, name: string): number {
   return Number(seconds);
 }
 
-test("the private PC unit outlasts graceful, hard and QUIC shutdown plus log drain", () => {
-  const unit = readFileSync(new URL("../../docs/private-pc.service", import.meta.url), "utf8");
+test("the systemd unit outlasts graceful, hard and QUIC shutdown plus log drain", () => {
+  const unit = readFileSync(new URL("../../docs/waffle-relay.service", import.meta.url), "utf8");
   const stop = /^TimeoutStopSec=(\d+)$/m.exec(unit)?.[1];
   const shutdown =
     duration("server.rs", "SHUTDOWN_GRACE") +

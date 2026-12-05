@@ -44,11 +44,11 @@ for certificate files, resolver selection and diagnostics.
 
 ## Supervise and verify
 
-For a private deployment, install each verified binary under
-`/work/services/waffle-relay/releases/` and point `current` at the selected release directory. The
-[systemd user unit](private-pc.service) runs `current/waffle-relay` with the config at
-`/work/services/waffle-relay/config.json`. Keep protected files outside the release directory.
-Place the service behind an authenticated private HTTPS route.
+To run the server under systemd, install the verified executable at `/usr/local/bin/waffle-relay`,
+save the config at `/etc/waffle-relay/relay.json`, and create a `waffle-relay` account that owns
+the config and its protected secret files. The [systemd unit](waffle-relay.service) runs the
+server as that account and gives it time to drain live streams on stop. Keep protected files
+outside the executable's directory, and put the service behind an authenticated HTTPS route.
 
 Check `/healthz`, `/readyz`, rejection without a token and an authenticated exchange against an
 allowed target through the actual route. If WebTransport is enabled, also verify discovery and
