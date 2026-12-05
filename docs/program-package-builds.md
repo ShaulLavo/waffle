@@ -19,6 +19,12 @@ closures. Packing consumes prepared output and never builds or fetches it. The s
 pack command also reads each required asset back from the actual tarball and rejects
 files dropped by an ignore rule or the package's `files` list.
 
+Every WASI guest links wasi-libc. A package that ships a `.wasm` guest must carry the pinned
+wasi-libc license texts in `tools/licenses/wasi-libc/` verbatim in a packed notice file, and the
+pack command refuses the archive otherwise. Families append `wasiLibcNotices()` from
+`tools/program-notices.ts` to their notices. Python stages it as `assets/wasi-libc.NOTICES.txt`
+beside the producer's own notices.
+
 ## Verify the actual runtime and packed consumer
 
 After preparing the families once and running `bun run prepare:package` for the runtime:
