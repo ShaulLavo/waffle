@@ -102,11 +102,11 @@ export interface OpenedDisk {
   readonly abort?: (error: Error) => void;
 }
 
-/** Requests a drain never joins: the barriers themselves and the lock-wait cancel. */
+/** Requests a drain never joins: the barriers themselves and the end of parked waits. */
 const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "drain",
   "dispose",
-  "cancelLockWaits",
+  "endParkedWaits",
 ]);
 
 function bytePathText(path: BytePath): string {
@@ -160,6 +160,8 @@ export class VfsKernelWorkerHost {
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
   private readonly lifetime = new AbortController();
+  /** Disposal ended every parked wait: a later watch ends at once. */
+  private parkedWaitsEnded = false;
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
   private takeover: WorkspaceTakeover | undefined;
@@ -254,9 +256,17 @@ export class VfsKernelWorkerHost {
     return task;
   }
 
-  /** The page is disposing: a waiting or later workspace lock fails instead of waiting. */
-  private cancelLockWaits(): void {
+  /**
+   * The page is disposing: end what never ends by itself. A waiting or later workspace lock fails
+   * instead of waiting, and every watch ends, settling each parked watch read; a later watch ends
+   * at once. From then on every request this kernel holds is its own bounded work.
+   */
+  private async endParkedWaits(): Promise<void> {
+    this.parkedWaitsEnded = true;
     this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
+    for (const { controller } of this.hostWatches.values()) controller.abort();
+    this.hostWatches.clear();
+    await this.remote.endWatches();
   }
 
   /** Join every admitted host request and every admitted guest lane request. */
@@ -280,8 +290,8 @@ export class VfsKernelWorkerHost {
       await this.dispose();
       return { response: { id: req.id, ok: true } };
     }
-    if (req.type === "cancelLockWaits") {
-      this.cancelLockWaits();
+    if (req.type === "endParkedWaits") {
+      await this.endParkedWaits();
       return ok(req.id);
     }
     if (!this.initialized && this.initPromise) {
@@ -1473,6 +1483,7 @@ export class VfsKernelWorkerHost {
     }
     const watchId = this.nextHostWatchId++;
     const ac = new AbortController();
+    if (this.parkedWaitsEnded) ac.abort();
     const done = Promise.resolve().then(() =>
       this.pumpHostWatch(watchId, root, watchRecursive, filterFile, ac.signal),
     );
@@ -1539,10 +1550,7 @@ export class VfsKernelWorkerHost {
       }
     };
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
-    this.cancelLockWaits();
-    for (const { controller } of this.hostWatches.values()) controller.abort();
-    this.hostWatches.clear();
-    await this.remote.closeWatches();
+    await this.endParkedWaits();
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
     await takeoverClosed;
     await attempt(() => this.joinAdmitted());

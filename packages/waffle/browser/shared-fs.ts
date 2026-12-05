@@ -132,10 +132,10 @@ export interface SharedFilesystemOptions {
   /** Aggregate memory budget shared by every tmpfs mount. */
   readonly filesystemBudget?: FilesystemRuntimeOptions["filesystemBudget"];
   /**
-   * Once disposal begins, how long the kernel may go without answering while a request waits on it,
-   * final sync included, before its Worker is stopped (default 10,000 ms, at most 2,147,483,647).
-   * Each answer restarts it; waits on guest code never count. Writes the kernel had not synced may
-   * be lost.
+   * Once disposal has ended the kernel's lock waits and watch reads, how long the kernel may go
+   * without answering while a request waits on it, final sync included, before its Worker is
+   * stopped (default 10,000 ms, at most 2,147,483,647). Each answer restarts it; waits on guest
+   * code never count. Writes the kernel had not synced may be lost.
    */
   readonly shutdownTimeoutMs?: number;
 }
@@ -1067,17 +1067,14 @@ export class SharedFilesystem {
   }
 
   /**
-   * Seal admission and cancel every workspace lock the kernel waits on, at startup or in an
-   * admitted `mounts.mount`, so the drain that follows never joins a wait that only disposal
-   * ends. The cancel is answered at once, ahead of the drain.
+   * Seal admission. Shutdown already ended every wait only disposal ends, such as a workspace lock
+   * at startup or in an admitted `mounts.mount`, so the drain that follows never joins one.
    */
   beginRuntimeDispose(): void {
+    this.beginShutdown();
     this.sealed = true;
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
-    if (!this.kernelStopped && !this.ownershipLost) {
-      void this.host.cancelLockWaits().catch(() => {});
-    }
   }
 
   stopWatches(): void {
@@ -1138,25 +1135,27 @@ export class SharedFilesystem {
   }
 
   /**
-   * Disposal began. From now on `shutdownTimeoutMs` bounds how long the kernel may go without
-   * answering while any request waits on it: a request already in flight, a lane release, the
-   * drain, the shutdown request and its final sync. Every answer restarts the deadline, and it
-   * stops while nothing waits on the kernel, so guest code, such as an open filesystem section,
-   * a consumer's stop or an `onDispose` hook, never spends it; nor does a workspace lock wait,
-   * which waits on another owner until disposal cancels it. A kernel still silent at the deadline
-   * is failed as lost: every wait on it rejects with that loss, its lanes wake, and its Workers
-   * are stopped.
+   * Disposal began. First the kernel is asked to end every wait that only another owner or a
+   * change could end: workspace lock waits, a startup's included, and watch reads. After that,
+   * everything that waits on the kernel is its own bounded work: requests already in flight, lane
+   * releases, the drain, and the shutdown with its final sync. `shutdownTimeoutMs` then bounds how
+   * long the kernel may go without answering while any request waits on it; every answer restarts
+   * it, and nothing runs it while no request waits, so guest code, such as an open filesystem
+   * section, a consumer's stop or an `onDispose` hook, never spends it. A kernel still silent at
+   * the deadline, or one that cannot even be asked to end its waits, is failed as lost: every wait
+   * on it rejects with that loss, its lanes wake, and its Workers are stopped.
    */
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     const host = this.host as VfsWorkerHostClient | undefined;
-    if (!host) return;
+    if (!host || this.kernelStopped || this.ownershipLost) return;
     host.onKernelWait = (awaiting, answered) => {
       if (answered) this.clearShutdownDeadline();
       if (awaiting > 0) this.armShutdownDeadline();
     };
     if (host.awaiting > 0) this.armShutdownDeadline();
+    void host.endParkedWaits().catch(() => {});
   }
 
   private armShutdownDeadline(): void {

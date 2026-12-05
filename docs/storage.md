@@ -82,13 +82,14 @@ takeover leaves the owner running and returns `{ status: "busy", reason: "declin
 request asks again. Without a handler, a takeover releases at once. Give `requestTakeover` a
 `timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
 
-Once a runtime's disposal begins, its filesystem kernel may go `filesystem.shutdownTimeoutMs`
-(default 10,000 ms) without answering while any request waits on it, final flush included; each
-answer restarts that time. Waits on guest code, such as an open filesystem section, never count, nor
-does a wait for another owner's workspace lock until disposal cancels it. A kernel still silent then
-is stopped, which releases its workspace locks, and `dispose()` rejects saying writes it had not
-synced may be lost. Raise it for a workspace whose
-final flush takes longer. Both timeouts take a number of milliseconds from 0 to 2,147,483,647, the
+When a runtime's disposal begins, it first asks its filesystem kernel to end every wait that only
+another owner or a change could end: waits for another owner's workspace lock, a startup's
+included, which fail `ECANCELED`, and watch reads, which end. From then on the kernel may go
+`filesystem.shutdownTimeoutMs` (default 10,000 ms) without answering while any request waits on it,
+final flush included; each answer restarts that time. Waits on guest code, such as an open
+filesystem section, never count. A kernel still silent then, or one that cannot be sent that first
+request, is stopped, which releases its workspace locks, and `dispose()` rejects saying writes it
+had not synced may be lost. Raise it for a workspace whose final flush takes longer. Both timeouts take a number of milliseconds from 0 to 2,147,483,647, the
 longest delay a timer honors; anything else, `null` included, fails `EINVAL`.
 
 Requests that arrive while the owner is deciding join that decision, so the handler runs once per

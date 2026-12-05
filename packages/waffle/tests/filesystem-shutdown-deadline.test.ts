@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { FilesystemSection } from "../core/filesystem-section.js";
+import { workspaceLockName } from "../vfs/diskfs/workspace-lock.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
@@ -53,18 +54,19 @@ function deadlineRuntime(onDispose?: (dispose: () => Promise<void>) => Promise<v
   });
 }
 
-/** A memory runtime over a healthy kernel that records its shutdown request and its stop. */
-function recordedRuntime() {
+/** A runtime over a healthy kernel that records its shutdown request and its stop. */
+function recordedRuntime(filesystem: { storage?: "memory" | "indexeddb"; name?: string } = {}) {
   const events: string[] = [];
   const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
   class Recording extends Kernel {
     override postMessage(message: KernelWorkerRequest): void {
       if (message.type === "dispose") events.push("shutdown");
+      if (message.type === "objectCall" && message.method === "next") events.push("watch read");
       super.postMessage(message);
     }
   }
   const runtime = createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+    filesystem: { storage: "memory", ...filesystem, shutdownTimeoutMs: DEADLINE_MS },
     workers: { fs: () => new Recording() as unknown as Worker },
   });
   return { runtime, events };
@@ -184,37 +186,104 @@ test("a filesystem section open past the deadline never stops the healthy kernel
   expect(runtime.filesystem.state.status).toBe("disposed");
 });
 
-test("a startup parked on a workspace lock spends no deadline until disposal cancels the wait", async () => {
+/** Hold `workspace`'s lock as another tab would, until the test ends. */
+async function otherOwnerHolds(workspace: string) {
   const storage = installFakeBrowserStorage();
-  restores.push(() => storage.restore());
-  const events: string[] = [];
-  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
-  // The kernel waits on another owner's workspace lock until disposal cancels that wait.
-  class Parked extends Kernel {
-    private parked: KernelWorkerRequest | undefined;
-    override postMessage(message: KernelWorkerRequest): void {
-      if (message.type === "init") {
-        this.parked = message;
-        return;
-      }
-      super.postMessage(message);
-      if (message.type !== "cancelLockWaits" || !this.parked) return;
-      events.push("lock wait cancelled");
-      super.postMessage(this.parked);
-      this.parked = undefined;
-    }
-  }
-  const runtime = createRuntime({
-    filesystem: { storage: "indexeddb", name: "parked", shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Parked() as unknown as Worker },
+  const held = Promise.withResolvers<void>();
+  const granted = Promise.withResolvers<void>();
+  void storage.locks.request(workspaceLockName(workspace), {}, () => {
+    granted.resolve();
+    return held.promise;
   });
-  void runtime.filesystem.ready().catch(() => {});
+  restores.push(
+    () => storage.restore(),
+    () => held.resolve(),
+  );
+  await granted.promise;
+  return { release: () => held.resolve() };
+}
+
+/** `pending`'s outcome, or `"hung"` once it outlasts many deadlines. */
+function outcome(pending: Promise<unknown>): Promise<unknown> {
+  return Promise.race([
+    pending.then(
+      () => "resolved",
+      (error: unknown) => error,
+    ),
+    Bun.sleep(DEADLINE_MS * 20).then(() => "hung"),
+  ]);
+}
+
+// Disposal first ends every wait only another owner or a change could end; none spends the deadline.
+test("an idle watch read never stops the healthy kernel before a slow hook ends", async () => {
+  const { runtime, events } = recordedRuntime();
+  await runtime.filesystem.ready();
+  const root = await runtime.filesystem.root("/");
+  const read = root.watch()[Symbol.asyncIterator]().next();
+  while (!events.includes("watch read")) await Bun.sleep(1);
+  // A later request's answer shows the kernel took up the read, which then parks.
+  await runtime.filesystem.stat("/");
   runtime.onDispose(async () => {
     await pastDeadline();
     events.push("hook");
   });
   await runtime.dispose();
-  expect(events).toEqual(["hook", "lock wait cancelled", "stop"]);
+  expect(await read).toMatchObject({ done: true });
+  expect(events).toEqual(["watch read", "hook", "shutdown", "stop"]);
+});
+
+test("a startup waiting on another owner's workspace lock is cancelled, never failed as lost", async () => {
+  await otherOwnerHolds("parked");
+  const { runtime, events } = recordedRuntime({ storage: "indexeddb", name: "parked" });
+  const ready = outcome(runtime.filesystem.ready());
+  runtime.onDispose(async () => {
+    await pastDeadline();
+    events.push("hook");
+  });
+  expect(await outcome(runtime.dispose())).toBe("resolved");
+  expect(await ready).toMatchObject({ errno: Errno.ECANCELED });
+  expect(events).toContain("hook");
+  expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
+});
+
+test("a kernel that cannot be asked to end its parked waits is failed, so disposal never waits on them", async () => {
+  await otherOwnerHolds("queued");
+  let refusing = false;
+  const refused: string[] = [];
+  const Kernel = kernelWorkerClass();
+  class Refusing extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (refusing) {
+        refused.push(message.type);
+        throw new DOMException("could not clone", "DataCloneError");
+      }
+      super.postMessage(message);
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+    workers: { fs: () => new Refusing() as unknown as Worker },
+  });
+  await runtime.filesystem.ready();
+  // The disk mount waits on the other owner's workspace lock.
+  const mount = outcome(
+    runtime.mounts.mount({
+      at: "/disk",
+      type: "diskfs",
+      workspace: "queued",
+      createMountPoint: true,
+    }),
+  );
+  await Bun.sleep(1);
+  // From here on the kernel cannot be sent anything, the request that ends its parked waits first.
+  refusing = true;
+  const disposal = outcome(runtime.dispose());
+  // The other owner never lets go: disposal must not wait for it. The loss is the state's report.
+  expect(await disposal).toBe("resolved");
+  expect(refused[0]).toBe("endParkedWaits");
+  expect(await mount).toMatchObject({ code: "OWNER_LOST" });
+  expect(runtime.filesystem.state).toMatchObject({ status: "disposed" });
+  expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
 });
 
 // Without the deadline each of these waits on the kernel for good and keeps the page.
@@ -250,17 +319,24 @@ test("a process lane release started during suspension is stopped at the deadlin
   });
 }, 30_000);
 
-test("an adapter launch awaiting a request the kernel never answers is stopped at the deadline", async () => {
-  expect(await pageReport(shutdownDeadlinePagePath, "launch")).toEqual({
-    ownerLost: true,
-    mayBeLost: true,
-    heldAtStop: true,
-    successor: true,
-    // The launch's own request hears the loss, so the launch settles and disposal goes on.
-    stat: { ownerLost: true, mayBeLost: true },
-    dropped: ["stat"],
-  });
-}, 30_000);
+test.each([
+  ["a stat", "launch", "stat"],
+  ["a tmpfs mount", "launch-mount", "mountAdd"],
+])(
+  "an adapter launch awaiting %s the kernel never answers is stopped at the deadline",
+  async (_request, mode, dropped) => {
+    expect(await pageReport(shutdownDeadlinePagePath, mode)).toEqual({
+      ownerLost: true,
+      mayBeLost: true,
+      heldAtStop: true,
+      successor: true,
+      // The launch's own request hears the loss, so the launch settles and disposal goes on.
+      request: { ownerLost: true, mayBeLost: true },
+      dropped: [dropped],
+    });
+  },
+  30_000,
+);
 
 test("a kernel past its deadline that cannot be stopped fails pending calls with its loss and keeps the page", async () => {
   expect(await pageReport(shutdownDeadlinePagePath, "unstoppable")).toEqual({

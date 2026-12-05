@@ -60,11 +60,6 @@ class MountTableChangedError extends Error {
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, PendingRequest>();
-  /**
-   * Pending requests the kernel may park on a workspace lock another owner holds, until
-   * `cancelLockWaits` is sent: they wait on that owner, not on the kernel.
-   */
-  private readonly lockWaits = new Set<number>();
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -108,7 +103,6 @@ export class VfsWorkerHostClient {
         return;
       }
       this.pending.delete(msg.id);
-      this.lockWaits.delete(msg.id);
       this.onKernelWait?.(this.awaiting, true);
       if (msg.ok) {
         entry.resolve(msg.result);
@@ -130,9 +124,9 @@ export class VfsWorkerHostClient {
     return this.fatal;
   }
 
-  /** Pending requests whose answer depends only on the kernel. */
+  /** Requests sent to the kernel that it has not answered yet. */
   get awaiting(): number {
-    return this.pending.size - this.lockWaits.size;
+    return this.pending.size;
   }
 
   /**
@@ -250,7 +244,6 @@ export class VfsWorkerHostClient {
   private rejectPending(error: Error): void {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
-    this.lockWaits.clear();
     this.onKernelWait?.(0, true);
     for (const entry of entries) entry.reject(error);
   }
@@ -556,11 +549,19 @@ export class VfsWorkerHostClient {
     return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
   }
 
-  /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
-  cancelLockWaits(): Promise<void> {
-    // Every lock wait now ends at the kernel's word, so each one waits on the kernel.
-    this.lockWaits.clear();
-    return this.call({ type: "cancelLockWaits" }) as Promise<void>;
+  /**
+   * Ask the kernel to end every parked wait: workspace lock waits and watch reads. A kernel that
+   * cannot be asked would hold them for good, so a failed send fails it as lost.
+   */
+  endParkedWaits(): Promise<void> {
+    try {
+      return this.send({ type: "endParkedWaits" }) as Promise<void>;
+    } catch {
+      this.fail(
+        new VfsOwnerLostError("VFS Kernel Worker could not be asked to end its parked waits"),
+      );
+      return Promise.reject(this.fatal);
+    }
   }
 
   /** Kernel barrier: resolves once every admitted host and guest request has settled. */
@@ -822,22 +823,33 @@ export class VfsWorkerHostClient {
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
+    try {
+      return this.send(body, transfer, onPart);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /** Post `body`; a send that throws leaves nothing pending and throws to the caller. */
+  private send(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    transfer: Transferable[] = [],
+    onPart?: PendingRequest["onPart"],
+  ): Promise<unknown> {
     if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
-    return new Promise((resolve, reject) => {
+    const reply = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onPart });
-      if (body.type === "init" || body.type === "mountAdd") this.lockWaits.add(id);
-      try {
-        this.worker.postMessage({ ...body, id }, transfer);
-      } catch (error) {
-        // Never sent, so nothing waits on the kernel for it.
-        this.pending.delete(id);
-        this.lockWaits.delete(id);
-        throw error;
-      }
-      this.onKernelWait?.(this.awaiting, false);
     });
+    try {
+      this.worker.postMessage({ ...body, id }, transfer);
+    } catch (error) {
+      this.pending.delete(id);
+      throw error;
+    }
+    this.onKernelWait?.(this.awaiting, false);
+    return reply;
   }
 }
 

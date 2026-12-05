@@ -66,6 +66,8 @@ export class RemoteObjectTable {
   private readonly objects = new Map<number, object>();
   /** Watch iterators: a `next` on one parks until a change, so it is never a drained request. */
   private readonly watches = new Set<number>();
+  /** Disposal ended every watch: one opened later ends at once. */
+  private watchesEnded = false;
   private nextHandle = 1;
 
   encode(value: unknown): RemoteValue {
@@ -109,6 +111,12 @@ export class RemoteObjectTable {
     return req.type === "objectCall" && req.method === "next" && this.watches.has(req.handle);
   }
 
+  /** End every watch iterator for good: one opened later ends at once too. */
+  async endWatches(): Promise<void> {
+    this.watchesEnded = true;
+    await this.closeWatches();
+  }
+
   /** End every watch iterator, settling each parked `next` with `done`. */
   async closeWatches(): Promise<void> {
     const handles = Array.from(this.watches);
@@ -144,7 +152,10 @@ export class RemoteObjectTable {
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);
-    if (method === "watch" && encoded.kind === "remote") this.watches.add(encoded.ref.handle);
+    if (method === "watch" && encoded.kind === "remote") {
+      this.watches.add(encoded.ref.handle);
+      if (this.watchesEnded) await this.closeWatches();
+    }
     return encoded;
   }
 

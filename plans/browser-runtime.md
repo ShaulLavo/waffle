@@ -48,9 +48,9 @@ stable duplicate-bundle ownership guard last.
 
 ### A filesystem disposal whose kernel never answers
 
-Status: **Merged in [#1002](https://github.com/ShaulLavo/waffle/pull/1002)**: once disposal begins,
-a kernel that answers nothing for `filesystem.shutdownTimeoutMs` (default 10 s) while a request
-waits on it is stopped. Found in review of #990 (2026-12-05).
+Status: **Merged in [#1002](https://github.com/ShaulLavo/waffle/pull/1002)**: disposal first ends
+the kernel's lock waits and watch reads, then stops a kernel that answers nothing for
+`filesystem.shutdownTimeoutMs` (default 10 s) while a request waits on it. Found in review of #990 (2026-12-05).
 
 `SharedFilesystem` disposal waits for the kernel's answer to its shutdown request before it
 stops the Workers (`performDispose` and `kernelAnswer` in `browser/shared-fs.ts`). A kernel that

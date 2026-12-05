@@ -222,16 +222,15 @@ async function fence() {
   return { ...report, dropped: kernel.dropped };
 }
 
-/** An adapter launch that awaits a page `stat` the kernel never answers when disposal begins. */
-async function launch() {
+/** An adapter launch that awaits a page request the kernel never answers when disposal begins. */
+async function launch(
+  silent: "stat" | "mountAdd",
+  request: (runtime: Runtime) => Promise<unknown>,
+) {
   let heldAtStop: boolean | undefined;
-  const kernel = silentKernel(
-    "stat",
-    () => {
-      heldAtStop ??= pageHeld();
-    },
-    ["/app"],
-  );
+  const kernel = silentKernel(silent, () => {
+    heldAtStop ??= pageHeld();
+  }, ["/app"]);
   const runtime: Runtime = createRuntime({
     filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
     workers: { fs: kernel.worker },
@@ -239,18 +238,18 @@ async function launch() {
   });
   await runtime.filesystem.ready();
   const launching = Promise.withResolvers<void>();
-  let statFailure: unknown;
+  let failure: unknown;
   const { starting } = await startApp(runtime, async () => {
     launching.resolve();
-    await runtime.filesystem.stat("/").catch((failure: unknown) => {
-      statFailure = failure;
+    await request(runtime).catch((error: unknown) => {
+      failure = error;
     });
     return { terminate() {} };
   });
   void starting.catch(() => {});
   await launching.promise;
   const report = await disposedReport(runtime, () => heldAtStop);
-  return { ...report, stat: lossReport(statFailure), dropped: kernel.dropped };
+  return { ...report, request: lossReport(failure), dropped: kernel.dropped };
 }
 
 const modes: Record<string, () => Promise<unknown>> = {
@@ -260,7 +259,12 @@ const modes: Record<string, () => Promise<unknown>> = {
   quiesce: () => dispose("detachLane"),
   construction,
   fence,
-  launch,
+  launch: () => launch("stat", (runtime) => runtime.filesystem.stat("/")),
+  // A tmpfs mount waits on no workspace lock: its answer is the kernel's alone.
+  "launch-mount": () =>
+    launch("mountAdd", (runtime) =>
+      runtime.mounts.mount({ at: "/scratch", type: "tmpfs", createMountPoint: true }),
+    ),
 };
 
 if (import.meta.main) {
