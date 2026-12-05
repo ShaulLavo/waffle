@@ -550,9 +550,31 @@ async function unlistedWrite(
   here: () => Promise<string | undefined>,
 ) {
   const found = await unlisted(local, path, tracked);
+  // Native's `verify_uptodate` finds a directory where a tracked file was changed, whatever it
+  // holds and whatever `core.fileMode` says.
+  if (found === "replaced") return stashed ? "changed" : replacedDeletion(local, path, holding, here);
   if (typeof found !== "object") return found;
   if (!stashed) return undefined;
   return directoryInTheWay(local.context, path, found, stashed, holding, here);
+}
+
+/**
+ * A directory where a tracked file was, which the stash deletes. Native's `deleted_entry` checks
+ * it with `verify_absent_if_directory` before `verify_uptodate`: a directory whose own name is
+ * excluded goes on to the change; otherwise `verify_clean_subdirectory` refuses one holding
+ * untracked files or a Git repository (`lost`), then the directory the command runs in (`cwd`).
+ */
+async function replacedDeletion(
+  local: LocalWork,
+  path: string,
+  holding: ReadonlySet<string>,
+  here: () => Promise<string | undefined>,
+) {
+  const { context } = local;
+  if (await git.isIgnored({ ...context, filepath: path })) return "changed";
+  const stored = await storedPath(context, path);
+  if (holding.has(stored) || (await heldIn(context, stored)) === "repository") return "lost";
+  return (await here()) === stored ? "cwd" : "changed";
 }
 
 /** What `classifyWrites` reads of the local work: the status rows, by exact name, and the index. */
@@ -571,7 +593,7 @@ interface LocalWork {
  * `d/n`, `Ä` for `ä`).
  *
  * - Nothing: undefined, and the path is written.
- * - A directory: `changed` where a tracked file was, unless the entry is a gitlink, else its
+ * - A directory: `replaced` where a tracked file was (status never lists a gitlink), else its
  *   stored name, for `directoryInTheWay`.
  * - A tracked path's file: `changed` unless it holds the index entry (`verify_uptodate` after
  *   native's refresh), else `aliased`, to be removed before the checkout writes the path, as
@@ -584,9 +606,7 @@ async function unlisted(local: LocalWork, path: string, tracked: boolean) {
   const { context, staged } = local;
   const stats = await lstatIfThere(context, path);
   if (!stats) return undefined;
-  // Native's `verify_uptodate` finds a directory where a tracked file was changed, but keeps a
-  // directory where the index has a gitlink.
-  if (tracked && stats.isDirectory()) return staged.get(path)?.mode === GITLINK ? undefined : "changed";
+  if (tracked && stats.isDirectory()) return "replaced";
   if (stats.isDirectory()) return { stored: await storedPath(context, path) };
   if (tracked) return (await holdsEntry(context, path, stats, staged.get(path))) ? "aliased" : "changed";
   if (ignoresCase(context.fs) && (await caseAliasOfIndex(local, path, stats))) return undefined;

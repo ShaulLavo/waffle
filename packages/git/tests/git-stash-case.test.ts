@@ -132,6 +132,9 @@ const renameCase = (dir: string, from: string, to: string) => {
 const overwritten = (path: string) =>
   `error: The following untracked working tree files would be overwritten by merge:\n\t${path}\nPlease move or remove them before you merge.\nAborting\n`;
 
+const lost = (path: string) =>
+  `error: Updating the following directories would lose untracked files in them:\n\t${path}\n\nAborting\n`;
+
 const localChanges = (path: string) =>
   `error: Your local changes to the following files would be overwritten by merge:\n\t${path}\nPlease commit your changes or stash them before you merge.\nAborting\n`;
 
@@ -208,6 +211,24 @@ const directoryForN = (dir: string, git: Git, name: string) => {
 };
 
 const cases: Case[] = [
+  {
+    name: "a directory N/x where a tracked n was, which the stash deletes",
+    setup: (dir, git) => {
+      write(dir, { n: "n\n" });
+      git("add", "n");
+      git("commit", "-q", "-m", "n");
+      git("rm", "-q", "n");
+      git("stash", "-q");
+      rmSync(join(dir, "n"));
+      write(dir, { "N/x": "x\n" });
+    },
+    status: 128,
+    stderr: lost("n"),
+    files: { "N/x": "x\n", f: "f\n" },
+    index: ["f", "n"],
+    kept: true,
+    autoMerge: false,
+  },
   {
     name: "a directory N/x where a tracked n was, with an ignored m the stash adds",
     setup: (dir, git) => directoryForN(dir, git, "N"),
@@ -304,8 +325,7 @@ const cases: Case[] = [
       write(dir, { "N/inside": "unique\n" });
     },
     status: 128,
-    stderr:
-      "error: Updating the following directories would lose untracked files in them:\n\tn\n\nAborting\n",
+    stderr: lost("n"),
     files: { "N/inside": "unique\n", f: "f\n" },
     index: ["f"],
     kept: true,
@@ -607,10 +627,6 @@ test("git stash pop with core.ignoreCase on a case-sensitive filesystem writes n
 });
 
 /**
- * Native matches exclude patterns without case only with `core.ignoreCase` (`WM_CASEFOLD`).
- * Upstream's matcher always ignored case, so an exclude `N` hid an untracked `n`.
- */
-/**
  * Native's `verify_uptodate` finds a directory where a tracked file was changed, whatever it
  * holds and whatever `core.fileMode` says, and refuses before the merge writes anything. Waffle
  * left it to the checkout, which failed after `AUTO_MERGE` was written and the ignored `m` the
@@ -670,6 +686,80 @@ for (const { name, argv, inside, exclude = "", fileMode = true } of directoryVar
     }
   });
 
+/**
+ * A directory where a tracked file was, which the stash deletes: native's `deleted_entry` runs
+ * `verify_absent_if_directory` before `verify_uptodate`, so a directory holding untracked files
+ * or a Git repository loses them, and the directory the command runs in is refused as such.
+ */
+const deletedVariants = [
+  {
+    name: "holding an untracked file",
+    make: (dir: string) => write(dir, { "n/x": "x\n" }),
+    at: "",
+    stderr: lost("n"),
+  },
+  {
+    name: "holding a Git repository",
+    make: (dir: string) => nativeIn(dir)("init", "-q", "n/r"),
+    at: "",
+    stderr: lost("n"),
+  },
+  {
+    name: "that the command runs in",
+    make: (dir: string) => mkdirSync(join(dir, "n")),
+    at: "n",
+    stderr: "error: Refusing to remove the current working directory:\n\tn\n\nAborting\n",
+  },
+];
+
+for (const { name, make, at, stderr } of deletedVariants)
+  test(`git stash apply that deletes a tracked n over a directory ${name} matches native`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+    try {
+      const [waffle, native] = [join(root, "waffle"), join(root, "native")];
+      mkdirSync(waffle);
+      const git = nativeIn(waffle);
+      git("init", "-q", "-b", "main");
+      write(waffle, { f: "f\n", n: "n\n" });
+      git("add", "f", "n");
+      git("commit", "-q", "-m", "base");
+      git("rm", "-q", "n");
+      git("stash", "-q");
+      rmSync(join(waffle, "n"));
+      make(waffle);
+      cpSync(waffle, native, { recursive: true });
+      const argv = ["stash", "apply"];
+      const expected = spawnSync("git", argv, {
+        cwd: join(native, at),
+        env: environment,
+        encoding: "utf8",
+      });
+      const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+        argv,
+        cwd: join(waffle, at),
+        env: environment,
+      });
+      for (const result of [expected, actual])
+        assert.deepEqual([result.status, result.stderr], [128, stderr]);
+      for (const dir of [waffle, native]) {
+        assert.equal(lstatSync(join(dir, "n")).isDirectory(), true);
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false);
+        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1);
+        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n");
+      }
+      assert.deepEqual(
+        readdirSync(join(waffle, "n")).toSorted(),
+        readdirSync(join(native, "n")).toSorted(),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+/**
+ * Native matches exclude patterns without case only with `core.ignoreCase` (`WM_CASEFOLD`).
+ * Upstream's matcher always ignored case, so an exclude `N` hid an untracked `n`.
+ */
 for (const ignoreCase of [false, true])
   test(`git status matches an exclude N against n as native does with core.ignoreCase=${ignoreCase}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
