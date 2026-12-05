@@ -79,6 +79,8 @@ const kernelSeed = join(root, "vfs", "worker", `${basename(directory)}.ts`);
 // A nested directory whose `runtime.ts` must not escape checks meant for the root `runtime.ts`.
 const nestedSeed = join(root, "browser", basename(directory));
 const ownersMap = join(directory, "owners.md");
+// A seeded transport directory for the operation-set probes.
+const transportSeed = join(root, "vfs", `${basename(directory)}-transport`);
 const realMap = join(repository, "docs", "architecture", "owners.md");
 try {
   await writeFile(probe, "var qualityProbe = 1;\nconsole.log(qualityProbe);\n");
@@ -118,7 +120,9 @@ try {
   );
   await ownershipProbes();
   await gitBaseProbes();
+  await operationProbes();
 } finally {
+  await rm(transportSeed, { recursive: true, force: true });
   await rm(kernelSeed, { force: true });
   await rm(nestedSeed, { recursive: true, force: true });
   await rm(directory, { recursive: true, force: true });
@@ -356,5 +360,88 @@ async function gitBaseProbes(): Promise<void> {
     ["check:owners", "--map", recorded, "--base-ref", base],
     "known violations may only shrink; added: proc/abi.ts imports proc/table.ts",
     env,
+  );
+}
+
+// A seeded transport: an opcode object, a client that encodes it, a dispatcher and a caller.
+function probeOperations(): string {
+  return "export const ProbeOp = { A: 1, B: 2 };\n";
+}
+
+function probeClient(): string {
+  return [
+    'import { ProbeOp } from "./operations.ts";',
+    "export class ProbeClient {",
+    "  private send(op: number): number {",
+    "    return op;",
+    "  }",
+    "  sendA(): number {",
+    "    return this.send(ProbeOp.A);",
+    "  }",
+    "  sendB(): number {",
+    "    return this.send(ProbeOp.B);",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+}
+
+function probeHandler(body: string): string {
+  return `import { ProbeOp } from "./operations.ts";\nexport function handle(op: number): number {\n${body}  return 0;\n}\n`;
+}
+
+function caseOf(name: string): string {
+  return `  switch (op) {\n    case ProbeOp.${name}:\n      return 1;\n  }\n`;
+}
+
+function probeCaller(calls: string): string {
+  return `import type { ProbeClient } from "./client.ts";\nexport function reach(client: ProbeClient): number {\n  return ${calls};\n}\n`;
+}
+
+async function seedTransport(handler: string, caller: string): Promise<string[]> {
+  await mkdir(transportSeed, { recursive: true });
+  await writeFile(join(transportSeed, "operations.ts"), probeOperations());
+  await writeFile(join(transportSeed, "client.ts"), probeClient());
+  await writeFile(join(transportSeed, "dispatch.ts"), handler);
+  await writeFile(join(transportSeed, "caller.ts"), caller);
+  const seeded = relative(root, transportSeed);
+  return ownersCheck(
+    await seededMap({
+      "Operation sets": `| Probe | \`${seeded}/operations.ts\` \`ProbeOp\` | \`${seeded}/client.ts\` \`ProbeClient\` | \`${seeded}/dispatch.ts\` |`,
+    }),
+  );
+}
+
+async function operationProbes(): Promise<void> {
+  const both = caseOf("A") + caseOf("B");
+  const reachBoth = probeCaller("client.sendA() + client.sendB()");
+  await mustPass(
+    "senders reached only through a value typed as the client",
+    await seedTransport(probeHandler(both), reachBoth),
+  );
+  await mustFail(
+    "a sender with no handler",
+    await seedTransport(probeHandler(caseOf("A")), reachBoth),
+    "sends ProbeOp.B with no handler",
+  );
+  const debugOnly = probeHandler(both + "  console.log(ProbeOp.B);\n");
+  await mustFail(
+    "a handler whose only other reference is not a sender",
+    await seedTransport(debugOnly, probeCaller("client.sendA()")),
+    "handles ProbeOp.B with no production sender",
+  );
+  await mustFail(
+    "a declared operation with no handler",
+    await seedTransport(probeHandler(caseOf("A")), probeCaller("client.sendA()")),
+    "ProbeOp.B is declared",
+  );
+  await rm(transportSeed, { recursive: true });
+  const added = await seededMap({
+    "Operation violations": "| `VfsOpcode.PROBE has no production sender` | `tty-owner` |",
+  });
+  await mustFail(
+    "an operation violation recorded in the same change",
+    ownersCheck(added, realMap),
+    "operation violations may only shrink; added: VfsOpcode.PROBE has no production sender",
   );
 }

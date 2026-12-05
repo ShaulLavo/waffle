@@ -9,6 +9,8 @@
 //   comparison base (see scripts/quality-duplicates.ts), except in a table the base lacks. A base
 //   commit with no map is the bootstrap; a missing ref or a base map that fails to read or parse
 //   fails the check.
+// - Each transport in "Operation sets" matches its declared operations, senders and handlers both
+//   ways (see operations.ts), apart from the rows in "Operation violations".
 // State-name patterns are advisory: a match outside the owner is reported and never fails.
 // Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md> | --base-ref <ref>]
 //   [--no-baseline]
@@ -31,6 +33,7 @@ import {
   type OwnersMap,
   type RetiredImport,
 } from "./map.ts";
+import { isNode as isAstNode, operationViolations, type Node as AstNode } from "./operations.ts";
 
 /** One import edge. `*` in `names` means the importer loads every export of `target`. */
 interface ImportEdge {
@@ -79,11 +82,6 @@ type ImportName = { readonly kind: string; readonly name?: string | null };
 /** A named import or re-export loads that name; anything else loads the whole module. */
 const loaded = (importName: ImportName) =>
   importName.kind === "Name" && importName.name ? importName.name : "*";
-
-type AstNode = { readonly type: string; readonly start: number; readonly [key: string]: unknown };
-
-const isAstNode = (value: unknown): value is AstNode =>
-  typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
 
 /** Every `import()` expression and inline `import("…").Type` in the program. */
 function importNodes(program: unknown): AstNode[] {
@@ -191,7 +189,8 @@ function structureFailures(): string[] {
       failures.push(`retired import ${retired.entry} does not exist`);
     changeOf(`retired import ${retired.entry}`, retired.change);
   }
-  for (const known of map.violations) changeOf(`known violation ${known.violation}`, known.change);
+  for (const known of map.violations.concat(map.operationViolations ?? []))
+    changeOf(`known violation ${known.violation}`, known.change);
   return failures;
 }
 
@@ -277,8 +276,11 @@ function advisoryNames(files: readonly SourceFile[]): string[] {
   return map.owners.flatMap((row) => files.flatMap((file) => strayNames(row, file)));
 }
 
-function baselineFailures(violations: ReadonlyMap<string, string>): string[] {
-  const known = new Set(map.violations.map((entry) => entry.violation));
+function baselineFailures(
+  violations: ReadonlyMap<string, string>,
+  baseline: readonly { readonly violation: string }[],
+): string[] {
+  const known = new Set(baseline.map((entry) => entry.violation));
   const fresh = Array.from(violations).filter(([key]) => !useBaseline || !known.has(key));
   const fixed = useBaseline ? Array.from(known).filter((key) => !violations.has(key)) : [];
   return fresh
@@ -327,10 +329,20 @@ function growthFailures(): string[] {
     return [error instanceof Error ? error.message : String(error)];
   }
   if (!base) return [];
-  const known = new Set(base.violations.map((entry) => entry.violation));
-  const addedViolations = map.violations
-    .filter((entry) => !known.has(entry.violation))
-    .map((entry) => `known violations may only shrink; added: ${entry.violation}`);
+  const added = (
+    table: string,
+    current: readonly { readonly violation: string }[],
+    earlier: readonly { readonly violation: string }[] | undefined,
+  ) => {
+    if (!earlier) return [];
+    const known = new Set(earlier.map((entry) => entry.violation));
+    return current
+      .filter((entry) => !known.has(entry.violation))
+      .map((entry) => `${table} may only shrink; added: ${entry.violation}`);
+  };
+  const addedViolations = added("known violations", map.violations, base.violations).concat(
+    added("operation violations", map.operationViolations ?? [], base.operationViolations),
+  );
   const baseEdges = allowedEdges(base.exemptions);
   const addedEdges = Array.from(allowedEdges(map.exemptions))
     .filter((key) => !baseEdges.has(key))
@@ -340,7 +352,8 @@ function growthFailures(): string[] {
 
 const files = productionFiles().map(readSource);
 const failures = structureFailures()
-  .concat(baselineFailures(callerViolations(files)))
+  .concat(baselineFailures(callerViolations(files), map.violations))
+  .concat(baselineFailures(operationViolations(map.operations), map.operationViolations ?? []))
   .concat(retiredFailures(files))
   .concat(growthFailures());
 for (const line of advisoryNames(files)) console.log(line);
