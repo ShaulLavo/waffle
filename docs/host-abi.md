@@ -809,7 +809,8 @@ numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking fo
 not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
 blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
 process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
-(`ENOSYS`).
+(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+(`ENOSYS`), as `signal` does.
 
 Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
 transition below is one compare-and-swap of one cell:

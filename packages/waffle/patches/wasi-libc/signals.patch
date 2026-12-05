@@ -245,10 +245,10 @@ index 9db9e1b..0493096 100644
  }
 diff --git c/libc-bottom-half/sources/waffle-signal.c i/libc-bottom-half/sources/waffle-signal.c
 new file mode 100644
-index 0000000..bcce453
+index 0000000..c626c9c
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-signal.c
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,181 @@
 +// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
 +//
 +// The kernel owns each signal's disposition, its pending delivery and whether the process
@@ -300,9 +300,10 @@ index 0000000..bcce453
 +}
 +
 +// Waffle has no stopped processes, so the kernel refuses these and can never deliver them.
-+// Their actions are recorded here alone, as programs install them unconditionally.
++// Their actions are recorded here alone, as programs install them unconditionally. SIGSTOP's
++// action cannot be set, so a query reports its default.
 +static int stop_signal(int sig) {
-+  return sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
++  return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
 +}
 +
 +static uint64_t low_bits(const sigset_t *set) {
@@ -327,13 +328,16 @@ index 0000000..bcce453
 +  if (action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN) return;
 +  uint64_t block = low_bits(&action.sa_mask);
 +  if (!(action.sa_flags & SA_NODEFER)) block |= UINT64_C(1) << (sig - 1);
++  uint64_t old;
++  __waffle_runtime_signal_mask(SIG_BLOCK, &block, &old);
++  // Reset only once the handler mask holds: another delivery of this signal that arrived after
++  // the dequeue then stays pending until the mask is restored, instead of ending the process
++  // before this handler runs.
 +  if (action.sa_flags & SA_RESETHAND) {
 +    actions[sig].sa_handler = SIG_DFL;
 +    actions[sig].sa_flags &= ~SA_SIGINFO;
 +    __waffle_runtime_signal(sig, 0);
 +  }
-+  uint64_t old;
-+  __waffle_runtime_signal_mask(SIG_BLOCK, &block, &old);
 +  if (action.sa_flags & SA_SIGINFO) {
 +    siginfo_t info;
 +    memset(&info, 0, sizeof info);
@@ -413,7 +417,8 @@ index 0000000..bcce453
 +  return 0;
 +}
 +
-+// abort() calls this when a program links any signal call; otherwise abort traps. As musl's
++// abort() calls this when the program is a Waffle command, whose waffle-command-cwd.o references
++// it, or links any signal call; otherwise abort traps. As musl's
 +// abort.c: raise SIGABRT, then, if a handler returned or SIGABRT was blocked or ignored,
 +// block every signal, restore SIGABRT's default, raise it again and unblock it.
 +void __waffle_abort(void) {
@@ -426,10 +431,10 @@ index 0000000..bcce453
 +  __waffle_runtime_signal_mask(SIG_UNBLOCK, &abrt, 0);
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
-index b74da3a..409d6b4 100644
+index b74da3a..a3e40f4 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
-@@ -436,11 +436,22 @@ list(REMOVE_ITEM globbed_sources
+@@ -436,11 +436,23 @@ list(REMOVE_ITEM globbed_sources
    musl/src/stdio/tempnam.c
    musl/src/stdio/tmpfile.c
    musl/src/stdio/tmpnam.c
@@ -438,7 +443,8 @@ index b74da3a..409d6b4 100644
  
  list(APPEND top_half_sources ${globbed_sources})
  
-+# Signal sets and the calls built on Waffle's sigaction and sigprocmask, unchanged from musl.
++# musl's signal sets, adapted to reserve only signals 32 and 33, and the calls built on Waffle's
++# sigaction and sigprocmask, unchanged from musl.
 +list(APPEND top_half_sources
 +  musl/src/signal/psignal.c
 +  musl/src/signal/sigaddset.c
@@ -613,3 +619,60 @@ index 5b9dc38..138dbe0 100644
  void psignal(int sig, const char *msg)
  {
  	FILE *f = stderr;
+diff --git c/libc-top-half/musl/src/signal/sigaddset.c i/libc-top-half/musl/src/signal/sigaddset.c
+index 085d1f4..2654f0d 100644
+--- c/libc-top-half/musl/src/signal/sigaddset.c
++++ i/libc-top-half/musl/src/signal/sigaddset.c
+@@ -4,7 +4,11 @@
+ int sigaddset(sigset_t *set, int sig)
+ {
+ 	unsigned s = sig-1;
++#ifdef __wasilibc_unmodified_upstream /* Waffle reserves only 32 and 33; 34 is SIGRTMIN */
+ 	if (s >= _NSIG-1 || sig-32U < 3) {
++#else
++	if (s >= _NSIG-1 || sig-32U < 2) {
++#endif
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
+diff --git c/libc-top-half/musl/src/signal/sigdelset.c i/libc-top-half/musl/src/signal/sigdelset.c
+index ce69280..a67707c 100644
+--- c/libc-top-half/musl/src/signal/sigdelset.c
++++ i/libc-top-half/musl/src/signal/sigdelset.c
+@@ -4,7 +4,11 @@
+ int sigdelset(sigset_t *set, int sig)
+ {
+ 	unsigned s = sig-1;
++#ifdef __wasilibc_unmodified_upstream /* Waffle reserves only 32 and 33; 34 is SIGRTMIN */
+ 	if (s >= _NSIG-1 || sig-32U < 3) {
++#else
++	if (s >= _NSIG-1 || sig-32U < 2) {
++#endif
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
+diff --git c/libc-top-half/musl/src/signal/sigfillset.c i/libc-top-half/musl/src/signal/sigfillset.c
+index 16e7b4f..b233551 100644
+--- c/libc-top-half/musl/src/signal/sigfillset.c
++++ i/libc-top-half/musl/src/signal/sigfillset.c
+@@ -3,6 +3,7 @@
+ 
+ int sigfillset(sigset_t *set)
+ {
++#ifdef __wasilibc_unmodified_upstream /* Waffle reserves only 32 and 33; 34 is SIGRTMIN */
+ #if ULONG_MAX == 0xffffffff
+ 	set->__bits[0] = 0x7ffffffful;
+ 	set->__bits[1] = 0xfffffffcul;
+@@ -13,6 +14,12 @@ int sigfillset(sigset_t *set)
+ #else
+ 	set->__bits[0] = 0xfffffffc7ffffffful;
+ 	if (_NSIG > 65) set->__bits[1] = 0xfffffffffffffffful;
++#endif
++#elif ULONG_MAX == 0xffffffff
++	set->__bits[0] = 0x7ffffffful;
++	set->__bits[1] = 0xfffffffeul;
++#else
++	set->__bits[0] = 0xfffffffe7ffffffful;
+ #endif
+ 	return 0;
+ }

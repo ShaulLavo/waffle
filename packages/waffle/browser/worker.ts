@@ -1192,6 +1192,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         return inherited[index! >>> 0] ?? -44; // WASI ENOENT ends the list
       },
       signal: (signal, mode) => executor.signal?.(signal!, mode!) ?? -52,
+      // The mask calls need the kernel's signal cells; without a runtime process they report
+      // ENOSYS like `signal`, and a runtime process replaces them below.
+      signal_mask: () => -52,
+      signal_pending: () => -52,
       // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
       // Instrumented source checkpoints use the private fatal import below so a pre-existing
       // interrupted import is never rebound to immutable supervisor-outcome semantics.

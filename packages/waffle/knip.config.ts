@@ -145,7 +145,7 @@ export default {
         "tests/interrupt-browser.ts",
         "tests/interrupt-admitted-browser-runner.ts",
         "tests/fixtures/{browser-cell-clone,interrupt-browser-worker,preopen-node-host,startup-pool-worker}.ts",
-        "tests/fixtures/wasi-command-host.ts",
+        "tests/fixtures/{wasi-command,signal-step}-host.ts",
         "tests/fixtures/{diagnostic-public,start-failure-public}.ts",
         "tests/fixtures/private-authority-cases.ts",
         "tests/fixtures/preview-wire-headers-page.ts",

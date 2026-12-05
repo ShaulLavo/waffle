@@ -26,6 +26,20 @@ export const signalCases: readonly SignalCase[] = [
   { name: "abort-handler", stdout: "handler\n", end: -6 },
   { name: "spawn", stdout: "child usr2 1 term 0\nchild ended -15\n", end: 0 },
   { name: "exec-ignore", stdout: "inherited ignore\nstill ignored 0\n", end: 0 },
+  { name: "reset-handler", stdout: "handler\nreset 1\n", end: 0 },
+  {
+    name: "first-realtime",
+    stdout: "add 0 full 32 0 33 0 34 1\npending 1\ndel 0 member 0\n",
+    end: -34,
+  },
+  { name: "stop-query", stdout: "query 0 default 1\nset -1 einval 1\n", end: 0 },
+  { name: "exec-mask-usr1", stdout: "default 1 blocked 1 pending 1\n", end: -10 },
+  { name: "exec-mask-int", stdout: "default 1 blocked 1 pending 1\n", end: -2 },
+  {
+    name: "exec-mask-chld",
+    stdout: "default 1 blocked 1 pending 1\nunblocked pending 0\n",
+    end: 0,
+  },
 ];
 
 /** `tests/fixtures/abort-guest.c` linked as a Waffle command: abort ends it with SIGABRT. */

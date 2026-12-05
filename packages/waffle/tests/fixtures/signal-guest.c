@@ -1,6 +1,7 @@
 // POSIX signal mask, sigaction and abort cases for the shared libc. Each case is one run,
 // selected by argv[1]; the harness checks stdout and how the process ended. The same source
 // runs natively on Linux, where it states the semantics Waffle must match.
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,6 +122,57 @@ static int disposition_change(void) {
   return 0;
 }
 
+// SA_RESETHAND: the handler runs once with the signal blocked, and the default comes back.
+static int reset_handler(void) {
+  struct sigaction action, now;
+  memset(&action, 0, sizeof action);
+  action.sa_handler = announce;
+  action.sa_flags = SA_RESETHAND;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGUSR1, &action, 0)) return 3;
+  raise(SIGUSR1);
+  if (sigaction(SIGUSR1, 0, &now)) return 3;
+  printf("reset %d\n", now.sa_handler == SIG_DFL);
+  return 0;
+}
+
+// Signal 34, Linux's first real-time signal and Waffle's SIGRTMIN: the set helpers accept it,
+// a full set holds it, and it can be blocked, raised, seen pending and unblocked.
+static int first_realtime(void) {
+  sigset_t set, full;
+  sigemptyset(&set);
+  int added = sigaddset(&set, 34);
+  sigfillset(&full);
+  printf("add %d full 32 %d 33 %d 34 %d\n", added, sigismember(&full, 32),
+         sigismember(&full, 33), sigismember(&full, 34));
+  if (sigprocmask(SIG_BLOCK, &set, 0)) return 3;
+  raise(34);
+  printf("pending %d\n", pending(34));
+  sigset_t removed = set;
+  int deleted = sigdelset(&removed, 34);
+  printf("del %d member %d\n", deleted, sigismember(&removed, 34));
+  fflush(stdout);
+  // Its default terminates the process here.
+  sigprocmask(SIG_UNBLOCK, &set, 0);
+  line("unreachable");
+  return 1;
+}
+
+// SIGSTOP's action can be read, and reports the default, but not set.
+static int stop_query(void) {
+  struct sigaction old, action;
+  memset(&old, 0, sizeof old);
+  old.sa_handler = count;
+  int queried = sigaction(SIGSTOP, 0, &old);
+  printf("query %d default %d\n", queried, old.sa_handler == SIG_DFL);
+  memset(&action, 0, sizeof action);
+  action.sa_handler = count;
+  errno = 0;
+  int changed = sigaction(SIGSTOP, &action, 0);
+  printf("set %d einval %d\n", changed, errno == EINVAL);
+  return 0;
+}
+
 static int abort_with(const char *how) {
   if (!strcmp(how, "blocked")) mask(SIG_BLOCK, SIGABRT);
   if (!strcmp(how, "ignored")) handle(SIGABRT, SIG_IGN);
@@ -151,6 +203,21 @@ static int exec_ignore_child(void) {
   if (sigaction(SIGTERM, &action, &previous) || sigaction(SIGTERM, &previous, 0)) return 3;
   raise(SIGTERM);
   printf("still ignored %d\n", (int)handled);
+  return 0;
+}
+
+// The replacement image starts with the default action, the signal still blocked and its
+// delivery still pending. Unblocking applies that default: it ends the process for SIGUSR1 and
+// SIGINT and discards the delivery for SIGCHLD.
+static int exec_mask_child(int sig) {
+  struct sigaction now;
+  sigset_t blocked;
+  if (sigaction(sig, 0, &now) || sigprocmask(SIG_BLOCK, 0, &blocked)) return 3;
+  printf("default %d blocked %d pending %d\n", now.sa_handler == SIG_DFL,
+         sigismember(&blocked, sig), pending(sig));
+  fflush(stdout);
+  mask(SIG_UNBLOCK, sig);
+  printf("unblocked pending %d\n", pending(sig));
   return 0;
 }
 
@@ -216,6 +283,18 @@ static int exec_keeps_ignore(const char *self) {
   return 1;
 }
 
+// A blocked pending signal, handled or not, crosses exec.
+static int exec_keeps_mask(const char *self, int sig, int handled_here) {
+  if (handled_here) handle(sig, count);
+  mask(SIG_BLOCK, sig);
+  raise(sig);
+  char mode[32];
+  snprintf(mode, sizeof mode, "exec-mask-child-%d", sig);
+  exec_self(self, mode);
+  line("exec failed");
+  return 1;
+}
+
 int main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "";
   if (!strcmp(mode, "blocked-default")) return blocked_default();
@@ -226,6 +305,13 @@ int main(int argc, char **argv) {
   if (!strcmp(mode, "child")) return spawned_child();
   if (!strcmp(mode, "exec-ignore")) return exec_keeps_ignore(argv[0]);
   if (!strcmp(mode, "exec-ignore-child")) return exec_ignore_child();
+  if (!strcmp(mode, "reset-handler")) return reset_handler();
+  if (!strcmp(mode, "first-realtime")) return first_realtime();
+  if (!strcmp(mode, "stop-query")) return stop_query();
+  if (!strcmp(mode, "exec-mask-usr1")) return exec_keeps_mask(argv[0], SIGUSR1, 1);
+  if (!strcmp(mode, "exec-mask-int")) return exec_keeps_mask(argv[0], SIGINT, 0);
+  if (!strcmp(mode, "exec-mask-chld")) return exec_keeps_mask(argv[0], SIGCHLD, 1);
+  if (!strncmp(mode, "exec-mask-child-", 16)) return exec_mask_child(atoi(mode + 16));
   fprintf(stderr, "unknown case %s\n", mode);
   return 2;
 }

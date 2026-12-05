@@ -323,6 +323,22 @@ async function runNativeSignalCases(): Promise<void> {
   }
 }
 
+// A second SIGUSR1 sent between libc's dequeue and its SA_RESETHAND handler waits for the
+// handler's mask: the handler runs, then restoring the mask ends the process.
+function runSteppedResetHandler(path: string): void {
+  const host = join(repo, "tests/fixtures/signal-step-host.ts");
+  const result = spawnSync("node", ["--disable-warning=ExperimentalWarning", host, path], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  if (result.error) throw result.error;
+  assert.deepEqual(
+    { stdout: result.stdout, status: result.status },
+    { stdout: "handler\n", status: 128 + 10 },
+    result.stderr,
+  );
+}
+
 // Linked without waffle-command-cwd.o or a signal call, abort stays a trap on a stock WASI host.
 async function runAbortGuest(path: string): Promise<void> {
   const result = await capture([
@@ -478,6 +494,7 @@ try {
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures },
   );
   await runNativeSignalCases();
+  runSteppedResetHandler(join(fixtures, "signal-guest.wasm"));
   await runAbortGuest(join(fixtures, "abort-guest.wasm"));
   await run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
     ...process.env,

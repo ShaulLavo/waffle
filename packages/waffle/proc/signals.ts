@@ -83,10 +83,10 @@ function keepsPending(signal: number, disposition: number): boolean {
   );
 }
 /**
- * The one rule that authorizes a terminal claim. `cell` must be the value a single CAS
- * installed (or one atomic load observed): a terminating default with a pending delivery that
- * is not blocked. An earlier classification never authorizes a claim, because the image may
- * have discarded the delivery and unblocked the signal since.
+ * The one rule that authorizes a terminal claim. `cell` must be the value the claiming CAS
+ * installs: a terminating default with a pending delivery that is not blocked. A load, or any
+ * earlier classification, never authorizes a claim, because the image may have discarded the
+ * delivery and unblocked the signal since.
  */
 function claimsDefaultAction(signal: number, cell: number): boolean {
   return (
