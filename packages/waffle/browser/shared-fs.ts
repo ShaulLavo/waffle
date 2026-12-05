@@ -390,16 +390,18 @@ function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
 
 /**
  * The page's answer to a kernel release request. A request delivered after the kernel's deadline
- * declines without calling the handler, and the handler gets only the time the kernel has left.
+ * declines without calling the handler, and the handler gets only the time the kernel has left;
+ * its signal also aborts when `ended` does, once disposal ends the kernel's parked waits.
  */
 function answerRelease(
   handler: WorkspaceReleaseHandler,
   workspace: string,
   expiresAt: number,
+  ended: AbortSignal,
 ): Promise<"release" | "decline"> {
   const remainingMs = expiresAt - Date.now();
   if (remainingMs <= 0) return Promise.resolve("decline");
-  return consentToRelease(handler, workspace, remainingMs).then(
+  return consentToRelease(handler, workspace, remainingMs, ended).then(
     () => "release" as const,
     () => "decline" as const,
   );
@@ -580,8 +582,8 @@ export class SharedFilesystem {
     );
     this.host = client;
     if (releaseHandler) {
-      client.onReleaseRequest = (workspace, expiresAt) =>
-        answerRelease(releaseHandler, workspace, expiresAt);
+      client.onReleaseRequest = (workspace, expiresAt, ended) =>
+        answerRelease(releaseHandler, workspace, expiresAt, ended);
     }
     client.onFatal = (error) => this.failOwner(error);
     this.mounts = {

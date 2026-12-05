@@ -288,7 +288,11 @@ interface TwoMounts {
 
 /** A runtime mounting two catalog workspaces, at `/` and `/second`. */
 async function twoMountRuntime(
-  handler: (workspaces: TwoMounts, workspace: string) => Promise<"release" | "decline">,
+  handler: (
+    workspaces: TwoMounts,
+    workspace: string,
+    signal: AbortSignal,
+  ) => Promise<"release" | "decline">,
 ): Promise<TwoMounts> {
   const api = createBrowserWorkspacesApi();
   const first = (await api.create({ name: "first" })).id;
@@ -307,7 +311,7 @@ async function twoMountRuntime(
       ],
       workspaceOwnership: {
         releaseTimeoutMs: 5_000,
-        onReleaseRequest: ({ workspace }) => handler(mounts, workspace),
+        onReleaseRequest: ({ workspace, signal }) => handler(mounts, workspace, signal),
       },
       workers: { fs: () => kernel as unknown as Worker },
     }),
@@ -353,6 +357,28 @@ test("the second mounted workspace checkpoints before either disk closes", async
   expect(asked).toEqual([owner.first, owner.second]);
   expect(owner.runtime.filesystem.ownershipLost).toBe(true);
   expect(await readFrom(owner.api, owner.second, "recovery.json")).toBe('{"draft":"second"}');
+});
+
+test("disposal ends the consent under way: the handler asked is aborted and no other is asked", async () => {
+  const asked: string[] = [];
+  const signals: AbortSignal[] = [];
+  const answer = Promise.withResolvers<"release">();
+  const first = Promise.withResolvers<void>();
+  const owner = await twoMountRuntime((_mounts, workspace, signal) => {
+    asked.push(workspace);
+    signals.push(signal);
+    first.resolve();
+    return answer.promise;
+  });
+  const takeover = owner.api.requestTakeover(owner.first, { timeoutMs: 10_000 });
+  await first.promise;
+  await owner.runtime.dispose();
+  expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+  // The page's late release reaches nobody: no other workspace is asked.
+  answer.resolve("release");
+  expect(await takeover).toEqual({ status: "busy", reason: "declined" });
+  await Bun.sleep(50);
+  expect(asked).toEqual([owner.first]);
 });
 
 /** Moves `Date.now` forward by `ms` from here on, without running any timer. */

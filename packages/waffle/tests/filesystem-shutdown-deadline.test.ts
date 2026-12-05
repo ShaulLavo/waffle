@@ -1,13 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { workspaceLockName } from "../vfs/diskfs/workspace-lock.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { createRuntime } from "../index.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { Errno } from "../vfs/errno.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { pageReport } from "./fixtures/page-process.js";
-import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { shutdownDeadlinePagePath } from "./fixtures/shutdown-deadline-page.js";
 
 /** A deadline no other timer in these runtimes uses, so the spy below sees only its own. */
@@ -343,12 +345,12 @@ test("an undecided takeover consent is declined at disposal and never spends the
   restores.push(() => answer.resolve("release"));
   await runtime.filesystem.ready();
   await runtime.filesystem.writeFile("/kept.txt", "kept");
-  const takeover = outcome(api.requestTakeover(id));
+  const takeover = api.requestTakeover(id);
   await asked.promise;
   expect(await outcome(runtime.dispose())).toBe("resolved");
   expect(events).toEqual(["shutdown", "stop"]);
   answer.resolve("release");
-  expect(await takeover).toBe("resolved");
+  expect(await takeover).toEqual({ status: "busy", reason: "declined" });
   // The final sync ran: a successor reads what the runtime wrote.
   const session = await api.open(id, { writable: false });
   expect(new TextDecoder().decode((await session.filesystem.readFile("kept.txt")).bytes)).toBe(
@@ -369,6 +371,67 @@ test("a watch first read from a disposal hook ends, never failing on a released 
   expect(await read).toEqual({ done: true, value: undefined });
   expect(events).toEqual(["shutdown", "stop"]);
 });
+
+test("a watch read again from a disposal hook ends, never failing on its released handle", async () => {
+  const { runtime, events } = recordedRuntime();
+  await runtime.filesystem.ready();
+  const root = await runtime.filesystem.root("/");
+  const watch = root.watch()[Symbol.asyncIterator]();
+  const batch = watch.next();
+  while (!events.includes("watch read")) await Bun.sleep(1);
+  await runtime.filesystem.writeFile("/changed.txt", "changed");
+  expect(await batch).toMatchObject({ done: false });
+  // Watches end in the order they opened, so this later one ending shows the first has ended.
+  const later = root.watch()[Symbol.asyncIterator]().next();
+  let read: Promise<unknown> | undefined;
+  runtime.onDispose(async () => {
+    expect(await later).toEqual({ done: true, value: undefined });
+    read = watch.next();
+  });
+  expect(await outcome(runtime.dispose())).toBe("resolved");
+  expect(await read).toEqual({ done: true, value: undefined });
+  expect(events.filter((event) => event !== "watch read")).toEqual(["shutdown", "stop"]);
+});
+
+// A standalone filesystem has no runtime to suspend its guests, so the kernel's own shutdown must
+// end a guest wait that only another guest could end, as runtime suspension does.
+test("a standalone guest read parked on an empty pipe ends at disposal, never spending the deadline", async () => {
+  const events: string[] = [];
+  const recording = recordingKernel(events);
+  let started: KernelWorkerFake | undefined;
+  const filesystem = new SharedFilesystem({
+    storage: "memory",
+    shutdownTimeoutMs: DEADLINE_MS,
+    worker: () => {
+      const worker = recording();
+      started = worker as unknown as KernelWorkerFake;
+      return worker;
+    },
+  });
+  await filesystem.ready();
+  const guest = new VfsRuntimeClient(filesystem.fork());
+  restores.push(() => guest.dispose());
+  // The write end stays open, so only a write or a close could end this read.
+  const [readFd] = await guest.client.pipe();
+  const read = outcome(guest.client.readv(readFd, [new Uint8Array(1)]));
+  await guestRequestClaimed(started!);
+  expect(await outcome(filesystem.dispose())).toBe("resolved");
+  // Interrupted, the read fails EINTR, or OWNER_LOST once disposal retired its lane first.
+  expect([Errno.EINTR, "OWNER_LOST"] as unknown[]).toContain(failureOf(await read));
+  expect(events).toEqual(["shutdown", "stop"]);
+});
+
+function failureOf(error: unknown): unknown {
+  if (typeof error !== "object" || error === null) return error;
+  return Reflect.get(error, "errno") ?? Reflect.get(error, "code");
+}
+
+/** Wait until the kernel has claimed a guest request; a pipe read with no data then parks. */
+async function guestRequestClaimed(worker: KernelWorkerFake): Promise<void> {
+  const dispatcher = Reflect.get(worker.kernel, "dispatcher") as object;
+  const inFlight = Reflect.get(dispatcher, "inFlightPromises") as ReadonlySet<unknown>;
+  while (inFlight.size === 0) await Bun.sleep(1);
+}
 
 // Without the deadline each of these waits on the kernel for good and keeps the page.
 test.each([

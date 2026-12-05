@@ -84,9 +84,15 @@ request asks again. Without a handler, a takeover releases at once. Give `reques
 
 When a runtime's disposal begins, it first asks its filesystem kernel to end every wait that only
 another owner, a change or the page could end. Waits for another owner's workspace lock, a
-startup's included, fail `ECANCELED`. File lock waits, a guest's `flock` or `fcntl` included, fail
-`EINTR`, and so does any later one that would block. Watch reads end, and a watch opened later ends
-at once. A takeover request the page's release handler has not decided is declined. From then on the kernel may go
+startup's included, fail `ECANCELED`. The kernel interrupts every blocking file lock wait, and any
+later one that would block: a lock on a page file handle fails `EINTR`. A guest's `flock` or
+`fcntl` wait is interrupted the same way, but the guest sees `EINTR` only while its lane can still
+answer; disposal retires a runtime's guest lanes, so those guests see `OWNER_LOST`. Watch reads end,
+a later read of an ended watch included, and a watch opened later ends at once. A takeover request
+the page's release handler has not decided is declined: the handler's `signal` aborts and no
+further workspace is asked. Once the page's own work is done, the kernel also interrupts any guest
+still waiting on a pipe, terminal or socket, so a filesystem used without a runtime ends those waits
+too. From then on the kernel may go
 `filesystem.shutdownTimeoutMs` (default 10,000 ms) without answering while any request waits on it,
 final flush included; each answer restarts that time. Waits on guest code, such as an open
 filesystem section, never count. A kernel still silent then, or one that cannot be sent that first

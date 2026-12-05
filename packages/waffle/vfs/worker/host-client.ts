@@ -60,6 +60,9 @@ class MountTableChangedError extends Error {
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, PendingRequest>();
+  /** Release requests whose handler is still deciding; each aborts once parked waits end. */
+  private readonly releaseAnswers = new Set<AbortController>();
+  private parkedWaitsEnded = false;
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -81,9 +84,12 @@ export class VfsWorkerHostClient {
    * request is rejected (`answered` true).
    */
   onKernelWait: ((awaiting: number, answered: boolean) => void) | undefined;
-  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  /**
+   * Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. `ended`
+   * aborts once the page asks the kernel to end its parked waits, which declines the request.
+   */
   onReleaseRequest:
-    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | ((workspace: string, expiresAt: number, ended: AbortSignal) => Promise<"release" | "decline">)
     | undefined;
 
   private constructor(worker: Worker) {
@@ -237,10 +243,16 @@ export class VfsWorkerHostClient {
     isolate(() => this.worker.postMessage(release));
   }
 
+  /** A request that arrives once parked waits ended declines without calling the handler. */
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const ended = new AbortController();
+    if (this.parkedWaitsEnded) ended.abort();
+    this.releaseAnswers.add(ended);
     const answer =
-      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
+      this.onReleaseRequest?.(workspace, expiresAt, ended.signal) ??
+      Promise.resolve("decline" as const);
     void answer.then((value) => {
+      this.releaseAnswers.delete(ended);
       reply.postMessage(value);
       reply.close();
     });
@@ -556,10 +568,14 @@ export class VfsWorkerHostClient {
 
   /**
    * Ask the kernel to end every parked wait: workspace and file lock waits, watch reads and
-   * undecided takeover consent. A kernel that cannot be asked would hold them for good, so a
-   * failed send fails it as lost and throws that loss.
+   * undecided takeover consent. The page's own release handlers still deciding are aborted with
+   * it, and any later request declines. A kernel that cannot be asked would hold them for good,
+   * so a failed send fails it as lost and throws that loss.
    */
   endParkedWaits(): Promise<void> {
+    this.parkedWaitsEnded = true;
+    for (const answer of this.releaseAnswers) answer.abort();
+    this.releaseAnswers.clear();
     try {
       return this.send({ type: "endParkedWaits" }) as Promise<void>;
     } catch {

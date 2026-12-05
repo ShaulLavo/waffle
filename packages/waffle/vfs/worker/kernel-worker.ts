@@ -259,11 +259,12 @@ export class VfsKernelWorkerHost {
   /**
    * The page is disposing: end every wait that only another owner, a change or the page could end.
    * A waiting or later workspace lock fails ECANCELED instead of waiting. A blocked or later file
-   * lock wait, the page's or a guest's, fails EINTR. A takeover consent the page has not decided is
-   * declined, and no later takeover request is joined. Every watch ends, settling each parked watch
-   * read, and a later watch ends at once. From then on every request this kernel holds is its own
-   * bounded work. Guest pipe, terminal and socket waits end with their lanes, which the page
-   * detaches when disposal suspends its processes.
+   * lock wait, the page's or a guest's, is interrupted with EINTR; a guest whose lane disposal then
+   * retires sees OWNER_LOST instead. A takeover consent the page has not decided is declined, and no
+   * later takeover request is joined. Every watch ends, settling each parked watch read and any
+   * later read, and a later watch ends at once. From then on every page request this kernel holds
+   * is its own bounded work. Guest pipe, terminal and socket waits, which the page's own disposal
+   * steps may still need, are interrupted at shutdown (`dispose`).
    */
   private async endParkedWaits(): Promise<void> {
     this.parkedWaitsEnded = true;
@@ -962,7 +963,8 @@ export class VfsKernelWorkerHost {
         this.mountsHeld = true;
         return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt);
       },
-      askRelease: (workspaces, expiresAt) => askPageRelease(this.emitEvent, workspaces, expiresAt),
+      askRelease: (workspaces, expiresAt, ended) =>
+        askPageRelease(this.emitEvent, workspaces, expiresAt, ended),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.mountsHeld = false;
@@ -1534,8 +1536,9 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * Seal admission, join every admitted host and guest request, then release descriptors, run
-   * the final persistence barrier and close the disks. Barrier and close failures reject.
+   * Seal admission, interrupt guest requests still waiting, join every admitted host and guest
+   * request, then release descriptors, run the final persistence barrier and close the disks.
+   * Barrier and close failures reject.
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -1559,6 +1562,10 @@ export class VfsKernelWorkerHost {
     await this.endParkedWaits();
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
     await takeoverClosed;
+    // The page's own work is done. A guest still waiting on a pipe, terminal or socket waits on
+    // another guest that no longer runs: interrupt it, as a runtime's suspension would end it.
+    this.dispatcher.sealAdmission(true);
+    this.dispatcher.interruptActiveRequests();
     await attempt(() => this.joinAdmitted());
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
