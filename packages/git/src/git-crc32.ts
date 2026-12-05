@@ -1,6 +1,6 @@
 /**
  * CRC-32 (reflected polynomial 0xEDB88320) for the pack index isomorphic-git builds.
- * The build aliases its `crc-32` import to this module. `buf` returns the signed
+ * The patched isomorphic-git imports it in place of crc-32. `buf` returns the signed
  * 32-bit value, as crc-32 1.2.2's `buf` does; callers take `>>> 0` of it.
  */
 const table = Int32Array.from({ length: 256 }, (_, index) => {

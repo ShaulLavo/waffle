@@ -7,7 +7,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
@@ -286,7 +288,7 @@ describe("content-addressed corresponding source archive", () => {
     ).toThrow(/corresponding source has no build inputs/);
   });
 
-  test("real git corresponding-source archive packs all 40 bundled npm dependency archives and rejects spoofed nested tarballs", () => {
+  test("real git corresponding-source archive packs the 40 bundled npm packages, rebuilds the shipped bundles from them and rejects spoofed nested tarballs", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-source-packed");
     mkdirSync(packed, { recursive: true });
@@ -305,6 +307,12 @@ describe("content-addressed corresponding source archive", () => {
       inBaseClosure: false,
       allowCopyleftFamilies: new Set(["git"]),
     });
+    const artifacts = ["dist/git-cli.js", "dist/git-command.d.ts", "dist/git-command.js"].map(
+      (path) => {
+        const bytes = readFileSync(resolve(gitDir, path));
+        return { path, bytes: bytes.length, sha256: sha256(bytes) };
+      },
+    );
     const outDir = resolve(scratch, "git-source-out");
     const receipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -315,7 +323,7 @@ describe("content-addressed corresponding source archive", () => {
       packedRoot: packed,
       manifest,
       spdx,
-      artifacts: [],
+      artifacts,
       destinationDir: outDir,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
     });
@@ -324,7 +332,7 @@ describe("content-addressed corresponding source archive", () => {
       archivePath,
       "@waffle-os/git",
       receipt,
-      [],
+      artifacts,
       spdx,
       {
         repoRoot: repository,
@@ -333,6 +341,21 @@ describe("content-addressed corresponding source archive", () => {
     );
     const npmArchives = verified.dependencyArchives.filter((item) => item.ecosystem === "npm");
     expect(npmArchives.length).toBe(40);
+
+    // The archive holds upstream isomorphic-git, not the patched copy the bundles were built
+    // from, and its build scripts rebuild the shipped bundles from it, outside this checkout.
+    reconstructFromSourceArchive(archivePath, "@waffle-os/git", receipt, artifacts, (root) => {
+      const pkg = resolve(root, "repo/packages/git");
+      // esbuild compiles the bundles; the archive holds sources, not the compiler.
+      symlinkSync(
+        realpathSync(resolve(gitDir, "node_modules/esbuild")),
+        resolve(pkg, "node_modules/esbuild"),
+      );
+      execFileSync("node", ["scripts/build-git.ts"], { cwd: pkg, timeout: 120_000 });
+      return Object.fromEntries(
+        artifacts.map(({ path }) => [path, readFileSync(resolve(pkg, path))]),
+      );
+    });
 
     // Negative gate: replacing a nested npm .tar.gz with spoofed package.json and recomputing all outer hashes fails closed.
     const entries = readDeterministicTarGz(readFileSync(archivePath));
@@ -371,7 +394,7 @@ describe("content-addressed corresponding source archive", () => {
       manifestSha256: sha256(forgedManifestBytes),
     };
     expect(() =>
-      verifyCorrespondingSourceBytes(forgedOuter, "@waffle-os/git", forgedReceipt, [], spdx),
+      verifyCorrespondingSourceBytes(forgedOuter, "@waffle-os/git", forgedReceipt, artifacts, spdx),
     ).toThrow(/nested npm name mismatch/);
   }, 60_000);
 

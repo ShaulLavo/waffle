@@ -3129,19 +3129,23 @@ function lookup(name: string, from: string) {
 }
 
 /**
- * Where the copy's entries find their dependencies, resolved as Node resolves them for the
- * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
- * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * Where the copy's entries find the dependencies they import, resolved as Node resolves them for
+ * the installed entries: from each entry's real directory, nested `node_modules` first. The
+ * copy's `node_modules` holds the package root's; an entry directory that resolves a dependency
  * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
- * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
- * `root`, whose package declares it.
+ * own link at `<directory>/node_modules/<name>`. Dependencies only other upstream entries use,
+ * such as the CLI's and the HTTP client's, and the replaced ones get no link and need not be
+ * installed. `buffer`, which the patch imports, comes from `root`, whose package declares it.
  */
 function dependencyLinks(
   installed: string,
   root: string,
-  dependencies: readonly string[],
+  manifestDependencies: readonly string[],
   files: Files,
 ): Links {
+  const dependencies = manifestDependencies.filter((name) =>
+    files.some(([, content]) => imports(content.toString("utf8"), name)),
+  );
   const top = new Map(
     dependencies.map((name) => {
       const target = lookup(name, installed);
@@ -3165,6 +3169,12 @@ function dependencyLinks(
     });
   const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
   return links.concat([["node_modules/buffer", buffer]], nested);
+}
+
+/** Whether upstream `text` imports package `name` or a file in it. Its builds quote specifiers
+ * with single quotes. */
+function imports(text: string, name: string) {
+  return text.includes(`'${name}'`) || text.includes(`'${name}/`);
 }
 
 /**
@@ -3238,6 +3248,27 @@ function applyHunk(text: string, file: string, hunk: SourceHunk) {
   return text.replace(hunk.pristine, () => hunk.patched);
 }
 
+/**
+ * isomorphic-git's `clean-git-ref` and `crc-32` are Apache-2.0, which cannot be combined with
+ * GPL-2.0-only, so the copy imports these modules of this package in their place, and neither
+ * the copy nor the bundles built from it load the upstream packages.
+ */
+const replacedDependencies = [
+  ["clean-git-ref", "src/git-ref-clean.ts"],
+  ["crc-32", "src/git-crc32.ts"],
+] as const;
+
+/** Point `file`'s imports of the replaced dependencies at this package's modules. The copy's
+ * entries sit at `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
+function replaceDependencies(text: string, file: string) {
+  const root = "../".repeat(file.split("/").length + 4);
+  return replacedDependencies.reduce((patched, [name, module]) => {
+    const specifier = `'${name}'`;
+    assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier);
+    return patched.replace(specifier, `'${root}${module}'`);
+  }, text);
+}
+
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(root: string, file: string, pristine: string, expected: string) {
   verified(root, file, Buffer.from(pristine), expected);
@@ -3247,7 +3278,7 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => applyHunk(text, file, hunk), pristine)
+      .reduce((text, hunk) => applyHunk(text, file, hunk), replaceDependencies(pristine, file))
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)

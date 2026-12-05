@@ -1274,6 +1274,37 @@ export function resolveFamilyNpmPackages(
   );
 }
 
+/**
+ * The npm packages a package's corresponding source holds: the bundled and installed ones, except
+ * that a package the build copied into the package's own `.build` directory, such as a patched
+ * copy, is replaced by the installed package it was made from. The archive then holds upstream
+ * sources, and the build scripts in the package recreate the copy from them.
+ */
+export function resolveSourceNpmPackages(
+  packageName: string,
+  sourceRoot: string,
+  repoRoot: string,
+  manifest: Record<string, unknown>,
+): ResolvedNpmPackage[] {
+  const buildDirectory = resolve(realpathSync(sourceRoot), ".build") + sep;
+  const built = (directory: string) => realpathSync(directory).startsWith(buildDirectory);
+  return resolveFamilyNpmPackages(packageName, sourceRoot, repoRoot, manifest).map((pkg) => {
+    if (!built(pkg.directory)) return pkg;
+    const installed = findNpmPackageDir(sourceRoot, sourceRoot, repoRoot, pkg.name);
+    assert.ok(
+      installed && !built(installed),
+      `${packageName}: the build made ${pkg.name} under .build, and no installed ${pkg.name} holds its source`,
+    );
+    const record = readNpmPackageRecord(installed, packageName);
+    assert.equal(
+      record.version,
+      pkg.version,
+      `${packageName}: installed ${pkg.name}@${record.version} is not the bundled ${pkg.version}`,
+    );
+    return record;
+  });
+}
+
 function collectNpmDependencyComponents(
   options: CollectSpdxOptions,
   policy: LicensePolicy,

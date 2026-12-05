@@ -7,6 +7,10 @@ export interface GitInvocation {
   readonly stderr: (bytes: Uint8Array) => void | Promise<void>;
 }
 
+/** The command backend's entry point. `dist/git-command.d.ts` declares `runGit` with this type,
+ * so a consumer's type check never reaches the backend's dependencies. */
+export type RunGit = (fs: GitFilesystem, invocation: GitInvocation) => Promise<number>;
+
 export interface GitInstallation {
   /** Run a local command in the page. `waffle-git/program` installs the same backend on PATH. */
   run(invocation: GitInvocation): Promise<number>;

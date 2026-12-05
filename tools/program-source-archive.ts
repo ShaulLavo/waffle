@@ -25,7 +25,7 @@ import {
   detectPreparedCargoWorkspacesFromTexts,
   extractNpmSpdx,
   resolveFamilyCargoGraphs,
-  resolveFamilyNpmPackages,
+  resolveSourceNpmPackages,
   type LocalSourceReference,
   type PackageSpdxClosure,
   type ResolvedCargoManifest,
@@ -1474,7 +1474,7 @@ function collectNpmDependencyArchives(options: BuildCorrespondingSourceOptions):
       string,
       unknown
     >);
-  const packages = resolveFamilyNpmPackages(
+  const packages = resolveSourceNpmPackages(
     options.packageName,
     sourceRoot,
     options.repoRoot,
@@ -2861,10 +2861,36 @@ function hydratePreparedSources(
   }
 }
 
+const npmPackageName = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+
+/**
+ * Unpacks each npm dependency archive at `<sourceDirectory>/node_modules/<name>`, where the
+ * package's build resolves it. A package bundles one version of each npm package, so one
+ * directory per name holds them all.
+ */
+function hydrateNpmDependencies(
+  destination: string,
+  repoRoot: string,
+  manifest: CorrespondingSourceManifest,
+): void {
+  for (const archive of manifest.dependencyArchives) {
+    if (archive.ecosystem !== "npm") continue;
+    assert.match(archive.name, npmPackageName, `${manifest.packageName}: npm archive name`);
+    const target = resolve(repoRoot, manifest.sourceDirectory, "node_modules", archive.name);
+    assert.ok(!existsSync(target), `${manifest.packageName}: two npm archives for ${archive.name}`);
+    mkdirSync(target, { recursive: true });
+    execFileSync(
+      "tar",
+      ["-xzf", resolve(destination, archive.path), "-C", target, "--strip-components=1"],
+      { timeout: localCommandTimeoutMs },
+    );
+  }
+}
+
 /**
  * Extracts a verified corresponding-source archive into an isolated directory and hydrates
- * vendored Cargo sources + offline `.cargo/config.toml` and prepared source directories so an
- * offline rebuild runs with zero network access and an empty CARGO_HOME.
+ * vendored Cargo sources + offline `.cargo/config.toml`, prepared source directories and npm
+ * dependencies so an offline rebuild runs with zero network access and an empty CARGO_HOME.
  */
 export function prepareExtractedOfflineBuild(
   archivePath: string,
@@ -2891,6 +2917,7 @@ export function prepareExtractedOfflineBuild(
   const repoRoot = resolve(destination, "repo");
   hydrateCargoVendorDir(destination, repoRoot, manifest);
   hydratePreparedSources(destination, repoRoot, manifest);
+  hydrateNpmDependencies(destination, repoRoot, manifest);
   return { repoRoot, upstreamRoot: resolve(destination, "upstream"), manifest };
 }
 

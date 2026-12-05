@@ -63,6 +63,16 @@ test("a package in Bun's global store is read, not written", async (context) => 
   await assertPatched(root);
 });
 
+/** isomorphic-git dependencies that the copy's entries do not import. */
+const unimported = ["clean-git-ref", "crc-32", "minimisted", "readable-stream", "simple-get"];
+
+test("an install without the dependencies the copy does not import still builds", async (context) => {
+  const { root, modules } = fixture(context, "store");
+  for (const name of unimported) rmSync(join(modules, name));
+  patchGitSource(root);
+  await assertPatched(root);
+});
+
 test("a direct link into the store keeps its dependencies", async (context) => {
   const { root, store } = fixture(context, "direct");
   const before = snapshot(store);
@@ -170,8 +180,8 @@ test(
     patchGitSource(root);
     const link = join(root, patchedPackage);
     const initial = readlinkSync(link);
-    // Each build sees another install of crc-32, so each publishes a copy of its own.
-    relink(modules, "crc-32", join(scratch, "crc-32-first"));
+    // Each build sees another install of pako, so each publishes a copy of its own.
+    relink(modules, "pako", join(scratch, "pako-first"));
     const paused = join(scratch, "paused");
     const resume = join(scratch, "resume");
     const busy = join(scratch, "busy");
@@ -180,7 +190,7 @@ test(
     try {
       // The first build holds the lock, has published its copy and stops before its link swap.
       await waitFor(() => existsSync(paused), builds, 20_000, "the first build to pause");
-      relink(modules, "crc-32", join(scratch, "crc-32-second"));
+      relink(modules, "pako", join(scratch, "pako-second"));
       builds.push(run(contendingBuild(root, busy)));
       await waitFor(() => existsSync(busy), builds, 20_000, "the second build to try the lock");
       assert.match(readFileSync(busy, "utf8"), /database is locked/);
@@ -302,7 +312,7 @@ test(
 test("cleaning keeps only the copy the link names", async (context) => {
   const { root, modules, scratch } = fixture(context, "store");
   patchGitSource(root);
-  relink(modules, "crc-32", join(scratch, "crc-32-other"));
+  relink(modules, "pako", join(scratch, "pako-other"));
   patchGitSource(root);
   // What a killed build leaves.
   mkdtempSync(join(root, patchedCopies, "tmp-"));
@@ -366,8 +376,8 @@ for (const [earlier, poison] of [
     assert.deepEqual([directory, args], [root, "install --frozen-lockfile"]);
     assert.ok(cache!.startsWith(join(scratch, "tmp dir/")), cache);
     assert.deepEqual(readdirSync(cache!), []);
-    // Only the workspace files are left for the install.
-    assert.deepEqual(left.filter(Boolean).sort(), ["bun.lock", "package.json", "packages"]);
+    // Only the workspace files and the package's source are left for the install.
+    assert.deepEqual(left.filter(Boolean).sort(), ["bun.lock", "package.json", "packages", "src"]);
     assert.deepEqual(readdirSync(join(root, "packages/a b")), []);
     // Bun reinstalls from the new cache, whose store has the upstream bytes.
     install(root, scratch, "store", {}, "new-store");
@@ -447,6 +457,10 @@ function fixture(
   mkdirSync(root);
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, "bun.lock"), "");
+  // The copy imports these in place of isomorphic-git's clean-git-ref and crc-32.
+  mkdirSync(join(root, "src"));
+  for (const module of ["git-ref-clean.ts", "git-crc32.ts"])
+    copyFileSync(join(checkout, "src", module), join(root, "src", module));
   return { root, scratch, ...install(root, scratch, layout, options, "store") };
 }
 
@@ -594,8 +608,12 @@ function watchLink(root: string) {
 /** The copy carries the hunks and loads with its dependencies from the install. */
 async function assertPatched(root: string) {
   const copy = join(root, patchedPackage);
-  for (const file of ["index.js", "index.cjs", "managers/index.js", "managers/index.cjs"])
-    assert.match(readFileSync(join(copy, file), "utf8"), /strictGitPathDecoder/, file);
+  for (const file of ["index.js", "index.cjs", "managers/index.js", "managers/index.cjs"]) {
+    const text = readFileSync(join(copy, file), "utf8");
+    assert.match(text, /strictGitPathDecoder/, file);
+    assert.doesNotMatch(text, /'(?:clean-git-ref|crc-32)'/, file);
+  }
+  for (const name of unimported) assert.ok(!existsSync(join(copy, "node_modules", name)), name);
   const git = await import(pathToFileURL(join(copy, "index.js")).href);
   assert.equal(typeof git.statusMatrix, "function");
   const managers = await import(pathToFileURL(join(copy, "managers/index.js")).href);

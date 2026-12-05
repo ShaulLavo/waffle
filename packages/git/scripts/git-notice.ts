@@ -37,8 +37,9 @@ program instead.
 dist/git-command.js and dist/git-cli.js are built from src/ and the patched
 isomorphic-git that scripts/patch-git-source.ts produces. In place of
 isomorphic-git's Apache-2.0 dependencies clean-git-ref and crc-32, which cannot be
-combined with GPL-2.0-only, they bundle src/git-ref-clean.ts and src/git-crc32.ts.
-Notices for the npm packages they bundle follow this notice in dist/git.NOTICES.txt.
+combined with GPL-2.0-only, the patched isomorphic-git imports src/git-ref-clean.ts
+and src/git-crc32.ts. Notices for the npm packages the bundles contain follow this
+notice in dist/git.NOTICES.txt.
 
 Adapted Git source
 ------------------
