@@ -410,7 +410,7 @@ export class ProcessOwnerHost {
     this.tryStopWorker();
     this.rejectReleases();
     const error = new ProcessError(29, "process owner is disposed");
-    this.joins.releaseAll(error);
+    this.releaseJoins(error);
     this.rejectHostWaiters(error);
     this.closePageAttachmentPorts();
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
@@ -483,6 +483,13 @@ export class ProcessOwnerHost {
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
     };
+  }
+
+  /** No join outlives the owner, and nothing the joins read keeps an image's lane mapped. */
+  private releaseJoins(error: unknown): void {
+    this.joins.releaseAll(error);
+    this.sentAttachments.clear();
+    this.lanes.clear();
   }
 
   /**
@@ -680,7 +687,7 @@ export class ProcessOwnerHost {
     this.tryStopWorker();
     this.rejectReleases();
     // Step 1 of the receipt fence: no join may hold a receipt, a port or a SAB past the fault.
-    this.joins.releaseAll(error);
+    this.releaseJoins(error);
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);

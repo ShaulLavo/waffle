@@ -161,7 +161,7 @@ async function fixture(options: FixtureOptions = {}) {
   }
   /** A spawn from `source`, a guest image on `transport` whose launch started no Worker. */
   async function guestSpawn(source: WorkerProcessTransport, input = request) {
-    const channel = guestChannel(ownerWorker(), source, filesystemOf(source));
+    const channel = guestChannel(ownerWorker(), source, filesystemOf(source), broker);
     const guest = client(source, { processOwner: channel });
     owner.hold();
     const pid = await guest.spawnAsync(guest.pid, input);

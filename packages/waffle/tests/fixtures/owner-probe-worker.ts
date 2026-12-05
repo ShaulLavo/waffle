@@ -61,22 +61,10 @@ function observeSpawn(event: MessageEvent): void {
     releaseSpawn.resolve();
     return;
   }
-  const request = capturedSpawn?.request as
-    | {
-        resources: { endpoint: { buffer: SharedArrayBuffer } }[];
-        cells: SharedArrayBuffer[];
-        worker?: { probe?: SharedArrayBuffer };
-      }
-    | undefined;
+  const request = capturedSpawn?.request as { worker?: { probe?: SharedArrayBuffer } } | undefined;
   if (!request) throw new Error("No accepted spawn request");
-  if (request.worker?.probe) {
-    spawnProbe?.postMessage({ probe: readShared(request.worker.probe) });
-    return;
-  }
-  spawnProbe?.postMessage({
-    ring: readShared(request.resources[0]!.endpoint.buffer),
-    cell: readShared(request.cells[0]!),
-  });
+  // A request names its descriptors as plain data: only a probe the test planted is shared.
+  spawnProbe?.postMessage(request.worker?.probe ? { probe: readShared(request.worker.probe) } : {});
 }
 
 function observeRegistration(key: number, port: MessagePort): void {

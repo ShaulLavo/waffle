@@ -124,8 +124,13 @@ function kindOf(token: unknown): unknown {
   return typeof token === "object" && token !== null ? (token as { kind?: unknown }).kind : null;
 }
 
+interface SplitToken {
+  readonly resource: WireResource;
+  readonly entry: AttachmentEntry | null;
+}
+
 /** Split one described token into what the request names and what the attachment carries. */
-function splitToken(token: unknown): readonly [WireResource, AttachmentEntry | null] {
+function splitToken(token: unknown): SplitToken {
   const kind = kindOf(token);
   if (kind === "filesystem") {
     const file = token as {
@@ -134,21 +139,21 @@ function splitToken(token: unknown): readonly [WireResource, AttachmentEntry | n
       offset?: SharedArrayBuffer;
       ofd?: SharedArrayBuffer;
     };
-    return [
-      { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
-      {
+    return {
+      resource: { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
+      entry: {
         kind: "vfs",
         ...(file.offset ? { offset: file.offset } : {}),
         ...(file.ofd ? { ofd: file.ofd } : {}),
       },
-    ];
+    };
   }
   if (kind === "pipe") {
     const endpoint = (token as { endpoint: DescribedPipe }).endpoint;
-    return [
-      { kind: "pipe", ...wirePipe(endpoint) },
-      { kind: "pipe", fdflags: endpoint.fdflags },
-    ];
+    return {
+      resource: { kind: "pipe", ...wirePipe(endpoint) },
+      entry: { kind: "pipe", fdflags: endpoint.fdflags },
+    };
   }
   if (kind === "pty") {
     const pty = token as {
@@ -157,19 +162,29 @@ function splitToken(token: unknown): readonly [WireResource, AttachmentEntry | n
       write: DescribedPipe;
       geometry: SharedArrayBuffer;
     };
-    return [
-      { kind: "pty", role: pty.role, read: wirePipe(pty.read), write: wirePipe(pty.write) },
-      { kind: "pty", geometry: pty.geometry, read: pty.read.fdflags, write: pty.write.fdflags },
-    ];
+    return {
+      resource: {
+        kind: "pty",
+        role: pty.role,
+        read: wirePipe(pty.read),
+        write: wirePipe(pty.write),
+      },
+      entry: {
+        kind: "pty",
+        geometry: pty.geometry,
+        read: pty.read.fdflags,
+        write: pty.write.fdflags,
+      },
+    };
   }
   if (kind === "machine-id-file") {
     const file = token as { machineId: string; fdflags: number; offset: SharedArrayBuffer };
-    return [
-      { kind: "machine-id-file", machineId: file.machineId, fdflags: file.fdflags },
-      { kind: "machine-id-file", offset: file.offset },
-    ];
+    return {
+      resource: { kind: "machine-id-file", machineId: file.machineId, fdflags: file.fdflags },
+      entry: { kind: "machine-id-file", offset: file.offset },
+    };
   }
-  return [{ kind: "plain", token }, null];
+  return { resource: { kind: "plain", token }, entry: null };
 }
 
 /**
@@ -187,9 +202,9 @@ export function splitSpawnResources(
   const resources: WireResource[] = [];
   const entries: (AttachmentEntry | null)[] = [];
   for (let index = 0; index < tokens.length; index++) {
-    const [resource, entry] = splitToken(tokens[index]);
-    resources.push(resource);
-    entries.push(entry);
+    const split = splitToken(tokens[index]);
+    resources[index] = split.resource;
+    entries[index] = split.entry;
   }
   const launchData = data !== undefined;
   if (!requestNeedsAttachment({ resources, launchData })) return { resources, launchData };

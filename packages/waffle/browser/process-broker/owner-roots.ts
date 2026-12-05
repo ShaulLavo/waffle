@@ -1,6 +1,10 @@
 import { bytes } from "../../memory/reservations.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
-import type { PipeEndpointHandle, PipeReservation } from "../../proc/pipes.js";
+import type {
+  PipeEndpointHandle,
+  PipePublicationRegistry,
+  PipeReservation,
+} from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
@@ -28,6 +32,10 @@ export interface OwnerRootsHost {
   /** The child's endpoint for an owner reservation; `release` drops an unbound one. */
   bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
   releasePipe(reservation: PipeReservation): void;
+  /** The page's pipe registry of the served root `rootPid`. */
+  pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
+  /** Whether the page knows `pid` under `rootPid`: as a root, or by its published row. */
+  knownPid(rootPid: number, pid: number): boolean;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
   admit(
@@ -281,6 +289,30 @@ export class OwnerRoots {
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, report the fault, and forget every root the dead owner served.
    */
+  /**
+   * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; only turn C
+   * publishes its directory row. A fault between them leaves a pid no row, root or receipt
+   * names, which the suspension walk never visits: revoke it, releasing its ring holds, and
+   * collect its enrollment.
+   */
+  private sweepEnrollments(): void {
+    for (const rootPid of this.roots.keys()) {
+      const registry = this.broker.pipeRegistry(rootPid);
+      if (!registry) continue;
+      for (const pid of registry.enrolledPids()) this.sweepEnrollment(registry, rootPid, pid);
+    }
+  }
+
+  private sweepEnrollment(registry: PipePublicationRegistry, rootPid: number, pid: number): void {
+    if (this.receipts.knows(pid) || this.broker.knownPid(rootPid, pid)) return;
+    try {
+      registry.revoke(pid);
+      registry.collectProcess(pid);
+    } catch (error) {
+      this.broker.report(error);
+    }
+  }
+
   private enterFault(error: unknown, fence: Promise<void>): void {
     this.failure = error;
     void (async () => {
@@ -289,6 +321,8 @@ export class OwnerRoots {
       } catch (fenceError) {
         this.broker.report(fenceError);
       }
+      // A stopped owner enrolls nothing more; one whose stop failed may still be running.
+      if (!this.host.stopFailure) this.sweepEnrollments();
       await this.receipts.fence();
       const teardown = this.broker.dispose();
       this.broker.report(error);

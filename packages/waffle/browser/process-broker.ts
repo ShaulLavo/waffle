@@ -32,7 +32,7 @@ import {
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
-import { directoryProcesses } from "../proc/directory.js";
+import { directoryProcesses, findDirectoryProcess } from "../proc/directory.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
@@ -210,6 +210,8 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
+      pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
+      knownPid: (rootPid, pid) => this.knownPid(rootPid, pid),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();
@@ -746,6 +748,12 @@ export class BrowserProcessBroker {
       (handle) => void this.pipes.attach(handle, transport.pid),
       this.options,
     );
+  }
+  /** A root, or a process with a published row in root `rootPid`'s directory. */
+  private knownPid(rootPid: number, pid: number): boolean {
+    if (this.rootDirectories.hasRoot(pid)) return true;
+    const root = this.rootDirectories.transportFor(rootPid);
+    return root !== undefined && findDirectoryProcess(root, pid) !== undefined;
   }
   /** A canonical attach under a root the owner serves reaches its directory. */
   private forwardPipe(rootPid: number, post: (root: number) => void): void {

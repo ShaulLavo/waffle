@@ -1,6 +1,7 @@
 import { OpenDescription } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { isInstance } from "./intrinsics.ts";
+import { allocatePipeBuffer } from "./pipe/control.js";
 import {
   PipeController,
   PipeEndpoint,
@@ -299,7 +300,7 @@ export class WorkerPipeBroker {
    */
   bind(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle {
     const shared = this.pipe(reservation).shared;
-    const lifetime = (this.options.allocateShared ?? allocateLifetime)(4);
+    const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
     return shared.bind(reservation, lifetime, fdflags).handle();
   }
   /** Receipt refusal or teardown: drop a reservation no endpoint owns. */
@@ -353,8 +354,4 @@ export class WorkerPipeBroker {
     for (const { controller } of this.controllers.values()) controller.dispose();
     this.controllers.clear();
   }
-}
-
-function allocateLifetime(length: number): SharedArrayBuffer {
-  return new SharedArrayBuffer(length);
 }

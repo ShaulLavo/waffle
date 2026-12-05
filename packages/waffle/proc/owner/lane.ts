@@ -107,7 +107,6 @@ export class OwnerRequestLane {
   private readonly state: BigInt64Array;
   private readonly words: Int32Array;
   private readonly doorbell: Int32Array;
-  private next = 1;
   constructor(
     readonly area: OwnerRequestArea,
     doorbell: SharedArrayBuffer,
@@ -134,7 +133,7 @@ export class OwnerRequestLane {
     if (sharedArrayBufferByteLength(region) < length) sharedArrayBufferGrow(region, length);
     typedArraySet(new Uint8ArrayConstructor(region, 0, length), body);
     atomicsStore(this.words, LENGTH, length);
-    const id = this.next++;
+    const id = this.nextId;
     if (attach) {
       attach(id);
       this.markAttached(id);
@@ -149,11 +148,15 @@ export class OwnerRequestLane {
     const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
     if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
       throw new RangeError("owner request lane is busy");
-    if (this.next > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    if (this.nextId > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
   }
-  /** The id the next `publish` takes. */
+  /**
+   * The id the next `publish` takes: one past the latest id in the state word. Ids stay
+   * monotonic per lane however many guest wrappers publish on it in turn, which the page's
+   * attachment window relies on.
+   */
   get nextId(): number {
-    return this.next;
+    return Number(atomicsLoad(this.state, 0) >> 8n) + 1;
   }
   /** The attachment of request `id` is on the attachment port. */
   markAttached(id: number): void {
