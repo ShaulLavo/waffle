@@ -24,7 +24,7 @@ on:
         type: string
       allow_copyleft:
         description: Comma-separated opt-in copyleft families (never permitted in base closure)
-        default: ""
+        default: git
         type: string
       registry:
         description: npm registry for declared third-party pins (Git needs one)
