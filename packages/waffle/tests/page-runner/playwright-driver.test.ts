@@ -3,9 +3,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeResult } from "../../testing/page-runner/result-file.js";
 import { swiftShaderArgs } from "../gpu-browser-qualification.js";
-import { expect, jest, spyOn, test } from "bun:test";
+import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("browser temporary roots are siblings of host scratch under a CI supervisor", async () => {
   const root = "/home/runner/work/_temp/wb-123456";

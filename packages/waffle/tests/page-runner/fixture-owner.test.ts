@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { FixtureOwner } from "../../testing/page-runner/fixture-owner.js";
+import { FixtureOwner, type FixtureHost } from "../../testing/page-runner/fixture-owner.js";
 
 test("fixture is inert until start and joins actual callback before one close", async () => {
   const events: string[] = [];
@@ -86,16 +86,32 @@ test("startup loss retains actual startup and closes once only after it settles"
 test("startup join and close share a single decreasing cleanup budget", async () => {
   const close = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
-  const owner = new FixtureOwner({
-    caseId: "budget",
-    create: () => ({
-      start: async () => {
-        await started.promise;
-        return [];
-      },
-      close: () => close.promise,
-    }),
-  });
+  // A controlled clock: this owner's deadlines are recorded with when they would end, and expire
+  // only when the test moves the clock past them.
+  let now = 1_000;
+  const deadlines: { ends: number; expire: () => void }[] = [];
+  const host: FixtureHost = {
+    now: () => now,
+    timeout: (ms) => {
+      const controller = new AbortController();
+      deadlines.push({ ends: now + ms, expire: () => controller.abort() });
+      return controller.signal;
+    },
+  };
+  const owner = new FixtureOwner(
+    {
+      caseId: "budget",
+      create: () => ({
+        start: async () => {
+          await started.promise;
+          return [];
+        },
+        close: () => close.promise,
+      }),
+    },
+    undefined,
+    host,
+  );
   const starting = owner.start({
     origin: "http://localhost",
     run: "r",
@@ -103,13 +119,18 @@ test("startup join and close share a single decreasing cleanup budget", async ()
     signal: new AbortController().signal,
   });
   await Promise.resolve();
-  const before = performance.now();
-  const finishing = owner.finish(before + 30);
-  setTimeout(started.resolve, 15);
-  const cleanup = await finishing;
+  const deadline = now + 30;
+  const finishing = owner.finish(deadline);
+  now += 15;
+  started.resolve();
   await starting.catch(() => {});
+  await Bun.sleep(0);
+  // Startup joined and the close began, still within one budget that ends at the deadline.
+  expect(deadlines.map(({ ends }) => ends)).toEqual([deadline]);
+  now = deadline;
+  for (const due of deadlines) due.expire();
+  const cleanup = await finishing;
   expect(cleanup.fixture.status).toBe("unconfirmed");
-  expect(performance.now() - before).toBeLessThan(60);
   close.resolve();
   await owner.closed;
 });

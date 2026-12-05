@@ -7,13 +7,14 @@ import { dirname, join, resolve } from "node:path";
 import { nativeEntry } from "../../testing/page-runner/native.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import { testCap } from "../subprocess-caps.ts";
 
 /**
  * Hang caps, not speed checks: the stand-in launcher is a Bun process, which a loaded host can take
- * seconds to start.
+ * seconds to start. Each test starts at most one launcher.
  */
 const launcherCapMs = 30_000;
-setDefaultTimeout(60_000);
+setDefaultTimeout(testCap(1, launcherCapMs));
 
 const udid = "C4D2FFD4-A0D2-4608-B180-35854521B830";
 const output = "owned launcher stdout\nowned launcher stderr\n";

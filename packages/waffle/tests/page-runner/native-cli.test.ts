@@ -1,9 +1,13 @@
 import { tmpdir } from "node:os";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { nativeEntry, nativeMain } from "../../testing/page-runner/native.js";
 import { storageAdapter } from "../../testing/page-runner/storage-host.js";
+import { SUBPROCESS_TEST_MS, testCap } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+
 test("native CLI rejects relative result paths before allocating anything", async () => {
   expect(await nativeMain(storageAdapter, ["--result", "relative.json"])).toBe(3);
   expect(await nativeMain(storageAdapter, ["chromium"])).toBe(3);
@@ -54,24 +58,28 @@ async function invoke(runner: string, resultPath: string, root: string): Promise
   }
 }
 for (const { runner, suite } of entrypoints) {
-  test(`${runner} CLI branches before desktop allocation and reports ${suite}`, async () => {
-    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-cli-"));
-    try {
-      const resultPath = join(root, "result.json");
-      expect(await invoke(runner, resultPath, root)).toBe(3);
-      expect(await Bun.file(resultPath).json()).toEqual({
-        suite,
-        exit: 3,
-        precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
-      });
-      const { readdir } = await import("node:fs/promises");
-      expect(await readdir(root)).toEqual(["result.json"]);
-      expect(await invoke(runner, join(resultPath, "cannot-create.json"), root)).toBe(2);
-      expect(await readdir(root)).toEqual(["result.json"]);
-      const source = await Bun.file(runnerPath(runner)).text();
-      expect(source.includes("process.env.STORAGE_TEST_FILTER")).toBe(runner === "storage");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+  test(
+    `${runner} CLI branches before desktop allocation and reports ${suite}`,
+    async () => {
+      const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-cli-"));
+      try {
+        const resultPath = join(root, "result.json");
+        expect(await invoke(runner, resultPath, root)).toBe(3);
+        expect(await Bun.file(resultPath).json()).toEqual({
+          suite,
+          exit: 3,
+          precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
+        });
+        const { readdir } = await import("node:fs/promises");
+        expect(await readdir(root)).toEqual(["result.json"]);
+        expect(await invoke(runner, join(resultPath, "cannot-create.json"), root)).toBe(2);
+        expect(await readdir(root)).toEqual(["result.json"]);
+        const source = await Bun.file(runnerPath(runner)).text();
+        expect(source.includes("process.env.STORAGE_TEST_FILTER")).toBe(runner === "storage");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    testCap(2),
+  );
 }
