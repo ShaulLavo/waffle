@@ -1,6 +1,10 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const O_CREAT = 1;
 const O_EXCL = 4;

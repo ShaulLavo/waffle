@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { runNativeBrowser } from "./gpu-native-browser-runner.ts";
 import {
   requireNativeControlResult,
@@ -10,6 +10,10 @@ import { computeNativeControls } from "./gpu-compute-native.ts";
 import { bundleQueryNativeControls } from "./gpu-bundle-query-native.ts";
 import { copyDrawNativeControls } from "./gpu-copy-draw-native.ts";
 import { asyncNativeControls } from "./gpu-async-native.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const passed = (control: string) => ({ control, compiledGuest: false, status: "passed" });
 const scenePassed = (control: string) => ({

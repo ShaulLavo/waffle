@@ -25,7 +25,7 @@ test("actual Worker failed publication rolls back its listener before a healthy 
     good.close();
     namespace.dispose();
   }
-}, 5000);
+});
 
 test.each([false, true])(
   "actual Worker HTTP credit, read wakeups, EOF and cancellation, same helper=%s",
@@ -43,5 +43,4 @@ test.each([false, true])(
       namespace.dispose();
     }
   },
-  5000,
 );

@@ -64,7 +64,7 @@ for (const phase of ["resolution", "subscription"] as const) {
     expect(k.subscriptions()).toBe(1);
     await live.call({ op: "close", id: Number(opened.ok && opened.value) });
     expect(k.subscriptions()).toBe(0);
-  }, 5000);
+  });
 }
 
 test("disposing the page filesystem stops a pending page watch", async () => {

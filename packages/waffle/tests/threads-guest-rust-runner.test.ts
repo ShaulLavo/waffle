@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { runThreadRust, threadRustMemoryPlan } from "./threads-guest-rust-runner.ts";
 import { guestModule } from "./threads-guest-module.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("stock Rust runner requires an explicit verified artifact and never compiles implicitly", async () => {
   await expect(runThreadRust("/missing-waffle-thread-receipt", "pair")).rejects.toThrow();

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,10 @@ import {
   type FixtureRoute,
 } from "@waffle-os/runtime/testing/page-runner";
 import { FakeDriver } from "./fake-driver.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const id = "fixture";
 function adapter(routes: readonly FixtureRoute[], close = async () => {}): SuiteAdapter<object> {

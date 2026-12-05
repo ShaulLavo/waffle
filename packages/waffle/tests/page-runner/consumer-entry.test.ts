@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,6 +26,10 @@ import { Collector, type CollectorPolicy } from "../../testing/page-runner/colle
 import { FakeDriver } from "./fake-driver.js";
 import { serveCollector } from "../../testing/page-runner/suite-host.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const id = "consumer: default";
 const policy: CollectorPolicy = {

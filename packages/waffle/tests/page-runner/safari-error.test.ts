@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { WebDriverError } from "../../testing/page-runner/driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const message of ["", "The session has ended"]) {
   test(`WebDriver error text retains its code with message ${JSON.stringify(message)}`, () => {

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,10 @@ import { Collector } from "../../testing/page-runner/collector.js";
 import { FakeDriver, type FakeCommand, type FakeMode } from "./fake-driver.js";
 import { runPageSuite } from "@waffle-os/runtime/testing/page-runner";
 import { processRecyclingAdapter } from "./process-recycling-suite.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const labels = processBrowserCases();
 const first = labels[0]!;

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { processBindingOptions } from "../browser/worker/process-bindings.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -30,6 +30,10 @@ import { ROOT_CALLER } from "../vfs/types.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 import { link } from "./fixtures/runtime-fs-guest.js";
 import { connectTestVfsIdentity, createTestVfsIdentity, TestVfs } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();

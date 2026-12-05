@@ -1,8 +1,12 @@
 import { StallDiagnostics } from "../../testing/page-runner/stall-diagnostics.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import type { SuiteResult } from "@waffle-os/runtime/testing/page-runner";
 import { checkProcessControl } from "./process-recycling-controls.js";
 import { processRecyclingAdapter } from "./process-recycling-suite.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function result(): SuiteResult {
   const required = processRecyclingAdapter.inventory().map((item) => item.id);

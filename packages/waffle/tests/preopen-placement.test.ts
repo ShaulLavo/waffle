@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi, type WasiOptions } from "../core/wasi.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
 import { DescriptorTable, OpenDescription } from "../core/descriptors.ts";
@@ -9,6 +9,10 @@ import {
   installWorkerBindings,
   type WorkerDescriptorCodec,
 } from "../proc/worker-client.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const all = (1n << 29n) - 1n;
 function options(fs = new MemFS()): WasiOptions {

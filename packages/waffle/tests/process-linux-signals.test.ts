@@ -1,8 +1,12 @@
 import { controlStore, controlLoad } from "../proc/control.js";
 
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
 import { TestVfs } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 type ProcessSignalExit = import("../proc/abi").ProcessSignalExit;
 
 type ProcessError = import("../proc/types").ProcessError;

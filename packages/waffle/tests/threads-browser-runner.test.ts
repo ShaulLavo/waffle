@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { prepareThreadsBrowser, threadBrowserSources } from "./threads-browser-runner.ts";
 import { threadBrowserModes } from "./threads-browser-contract.ts";
 import { runThreadsSafari } from "./threads-safari-runner.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 async function packet(directory: string) {

@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { GuestIO, guestFixture } from "../tooling/vfs-guest.ts";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("guest readdir snapshots resizable guest memory before decoding names", async () => {
   const guest = new GuestIO(new MemFS(), new WebAssembly.Module(guestFixture()));

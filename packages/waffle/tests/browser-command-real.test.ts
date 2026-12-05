@@ -92,7 +92,12 @@ async function stoppedChromiumCleanup({
   mkdirSync(join(root, "testing"));
   mkdirSync(join(root, "supervisor"));
   await installStorageBudget(root);
-  for (const file of ["test-browser.ts", "browser-supervisor.ts", "owned-command.ts"])
+  for (const file of [
+    "test-browser.ts",
+    "browser-supervisor.ts",
+    "browser-shm.ts",
+    "owned-command.ts",
+  ])
     copyFileSync(resolve(import.meta.dir, "../scripts", file), join(root, "scripts", file));
   const command = readFileSync(resolve(import.meta.dir, "../scripts/browser-command.ts"), "utf8");
   const grace = forced ? String(killedOwnerGraceMs) : "65000";

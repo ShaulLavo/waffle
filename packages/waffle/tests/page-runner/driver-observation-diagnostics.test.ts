@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { BrowserObservation } from "../../testing/page-runner/browser-observation.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { record } from "../../testing/page-runner/protocol.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function wrapper(engine: "safari" | "playwright", consoleDeclared: boolean): Promise<void> {
   const consumers = new HostConsumers();

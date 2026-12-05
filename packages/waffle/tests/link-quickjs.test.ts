@@ -1,8 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createHash } from "node:crypto";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { instantiateLinkPlan, prepareLinkPlan } from "../link/index.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Produced by the dedicated PIC lane. This gate consumes bytes, never builds them.
 const directory = process.env.WAFFLE_LINK_QUICKJS_FIXTURE;

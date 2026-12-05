@@ -1,9 +1,13 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { BrowserObservation, requestEvent } from "../../testing/page-runner/browser-observation.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function failedObservation(reason: unknown): Promise<BrowserObservation> {
   const ledger = new BrowserObservation("page", new HostConsumers(), async () => {});

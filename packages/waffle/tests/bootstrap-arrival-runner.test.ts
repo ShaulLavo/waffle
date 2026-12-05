@@ -29,7 +29,12 @@ for (const dispatcher of [false, true])
         expect((await realpath(root)).length).toBe(length);
         await mkdir(join(root, "scripts"));
         await mkdir(join(root, "tests/page-runner"), { recursive: true });
-        for (const file of ["browser-command.ts", "browser-supervisor.ts", "owned-command.ts"])
+        for (const file of [
+          "browser-command.ts",
+          "browser-supervisor.ts",
+          "browser-shm.ts",
+          "owned-command.ts",
+        ])
           await copyFile(resolve(import.meta.dir, "../scripts", file), join(root, "scripts", file));
         await copyFile(
           join(import.meta.dir, "bootstrap-arrival-browser-runner.ts"),

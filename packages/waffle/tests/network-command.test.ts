@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,10 @@ import { FakeDriver } from "./page-runner/fake-driver.js";
 import { completeNetworkCommand, nativeNetworkCommand, networkTargets } from "./network-command.js";
 import { runNetworkRelayBrowser } from "./network-relay-browser-runner.js";
 import { networkBudgets } from "./network-page-contract.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const failed of [null, 0, 3])
   test(`command preserves phase order, shared deadlines and failure ${failed}`, async () => {

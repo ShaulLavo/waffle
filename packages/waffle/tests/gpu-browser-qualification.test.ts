@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { tmpdir } from "node:os";
 import { access } from "node:fs/promises";
 import {
@@ -16,6 +16,10 @@ import {
   retentionSampleMs,
   qualificationRequest,
 } from "./fixtures/gpu/qualification-contract.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("qualification engine and loopback port inputs reject invalid configuration", () => {
   expect(qualificationEngine("chromium")).toBe("chromium");

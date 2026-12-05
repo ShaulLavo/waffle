@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import type { FileHandle } from "../core/filesystem.js";
 import { encodePathBytes, pathByteLength } from "../core/path-bytes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
@@ -7,6 +7,10 @@ import { Errno } from "../vfs/errno.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { PATH_MAX } from "../vfs/types.js";
 import { TestVfs } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encoder = new TextEncoder();
 

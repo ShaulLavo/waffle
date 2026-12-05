@@ -1,5 +1,5 @@
 import { storagePolicy, listIds } from "../../testing/page-runner/storage-policy.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { reportingDetailLimit } from "../../testing/page-runner/report-control.js";
 import {
@@ -11,6 +11,10 @@ import {
 } from "../../testing/page-runner/protocol.js";
 import { storageInventory } from "../../testing/page-runner/storage-host.js";
 import { opfsStorageTests, storageTests } from "../../testing/storage-browser.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 const first = "indexeddb: first",
   second = "opfs: second";
 function fixture() {

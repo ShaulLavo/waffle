@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createServer } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,10 @@ import { PageFrameworkHost } from "../../testing/page-runner/framework-host.js";
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js";
 import { record } from "../../testing/page-runner/protocol.js";
 import { waitUntil } from "./reporting-fixture.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function ignoreFailure(): void {}
 async function hostFault(origin: "capacity-heartbeat" | "collector"): Promise<void> {

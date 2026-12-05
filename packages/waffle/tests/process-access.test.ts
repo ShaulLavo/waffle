@@ -1,5 +1,5 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker";
 import { DescriptorTable } from "../core/descriptors";
 import { lookupProcessPath as lookup } from "./fixtures/process-path-lookup.js";
@@ -16,6 +16,10 @@ import {
   workerProcessSlots,
   type WorkerProcessMessage,
 } from "../proc/worker-client";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const filesystems: TestVfs[] = [];
 afterEach(() => {

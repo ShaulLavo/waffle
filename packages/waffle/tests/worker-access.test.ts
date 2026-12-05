@@ -1,9 +1,13 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 import type { WorkerProcessMessage } from "../proc/worker-client";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
