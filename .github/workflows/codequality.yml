@@ -95,6 +95,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Persist completed downloads even if a later step fails, like every other workflow.
+      # Save downloads last and only after the job passed, like every other workflow.
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
