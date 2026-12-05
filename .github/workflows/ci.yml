@@ -23,7 +23,8 @@ jobs:
   core:
     name: Core and programs
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Hang cap, not a speed target: the full program suite takes up to ~35 minutes with warm caches.
+    timeout-minutes: 60
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
@@ -471,6 +472,10 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/libc-process-browser.ts"
+              - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/isolated-page-runner.ts"
+              - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve selected CI checks
@@ -578,6 +583,12 @@ jobs:
         continue-on-error: true
         working-directory: site
         run: bun run typecheck
+      - name: Test the site Worker
+        id: site-test
+        if: steps.site-install.outcome == 'success'
+        continue-on-error: true
+        working-directory: site
+        run: bun run test
       - uses: actions/cache@v4
         id: network-artifact
         with:
@@ -965,12 +976,6 @@ jobs:
       - name: Run curl gate
         if: steps.select.outputs.curl == 'true'
         run: bun run programs:curl
-      - name: Save only a validated curl oracle after the curl gate passes
-        if: steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.curl-native-key.outputs.directory }}
-          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - name: Remove native curl build scratch
         if: always() && steps.select.outputs.curl == 'true'
         env:
@@ -1344,17 +1349,25 @@ jobs:
           PATHS_RESULT: ${{ steps.paths.outcome }}
           SITE_BUILD: ${{ steps.site-build.outcome }}
           SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
+          SITE_TEST: ${{ steps.site-test.outcome }}
         run: |
           if [[ "$PATHS_RESULT" != success ]]; then
             echo '::error::Complete CI requires successful change detection.'
             exit 1
           fi
-          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success ]]; then
-            echo '::error::Complete CI requires a successful site build and site typecheck.'
+          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success || "$SITE_TEST" != success ]]; then
+            echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
             exit 1
           fi
+      # Caches are saved last, once every gate above has passed.
+      - name: Save only a validated curl oracle after the job passes
+        if: success() && steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.curl-native-key.outputs.directory }}
+          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   browser:
     name: Browser and libc
@@ -1451,6 +1464,10 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/libc-process-browser.ts"
+              - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/isolated-page-runner.ts"
+              - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve browser and libc checks
@@ -1620,7 +1637,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1683,14 +1700,6 @@ jobs:
           assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error")), "Compiled GPU fixture tests skipped or failed"
           print(f"Verified {len(cases)} compiled GPU fixture tests without skips")
           PYTHON
-      - run: bun run test:libc
-        if: steps.select.outputs.libc == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASMTIME: wasmtime
-          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
-          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
       - name: Build the real Rust threads fixture twice and verify receipts and tamper failures
         if: steps.select.outputs.browser == 'true'
         run: |
@@ -1707,7 +1716,7 @@ jobs:
 
       # Browser matrix (all runtime + reporter checks on this same runner).
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1715,21 +1724,29 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      # The libc gate runs its process fixture on Waffle Workers in all three engines.
+      - run: bun run test:libc
+        if: steps.select.outputs.libc == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASMTIME: wasmtime
+          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
+          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
       - name: Verify C pthread control debt in Chromium
         if: steps.select.outputs.browser == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
-          C_THREADS_RUNTIME_PORT: "4189"
         run: |
           c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
           trap 'rm -rf -- "$c_thread_root"' EXIT
@@ -1778,7 +1795,7 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate
@@ -1975,4 +1992,4 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           bun tools/ci-relay-oci.ts cleanup "$out"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

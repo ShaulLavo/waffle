@@ -70,6 +70,7 @@ export const wasiLibcBuildInputs = [
   "scripts/build-wasi-libc.sh",
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
+  "patches/wasi-libc/process-descriptors.patch",
 ] as const;
 
 export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
@@ -126,7 +127,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
 function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
   return (
     existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a")) &&
-    existsSync(config.commandCwdObject)
+    existsSync(config.commandCwdObject) &&
+    existsSync(resolve(config.sysroot, "lib", wasiTarget, "waffle-process.o"))
   );
 }
 
