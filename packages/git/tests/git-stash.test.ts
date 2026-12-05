@@ -148,16 +148,29 @@ function headOnlyFile(git: Native, dir: string, cached: boolean) {
  * inside it, so native's work-tree index would hold `sub` and `sub/t`. Native Git 2.56 refuses
  * the stash before it writes anything.
  */
+function cachedClash(git: Native, dir: string) {
+  headOnlyFile(git, dir, true);
+  git("init", "-q", "-b", "main", "sub");
+  git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
+  quietly(dir, "add", "sub");
+}
+
+/**
+ * `cachedClash` with `core.autocrlf` and `sub/t` holding CRLF and LF lines. Native converts the
+ * file before it adds it: `core.safecrlf` true refuses the conversion instead of the clash, and
+ * `warn` prints its warning before the clash.
+ */
+const mixedEndings = (safecrlf: string) => (git: Native, dir: string) => {
+  git("config", "core.autocrlf", "true");
+  cachedClash(git, dir);
+  git("config", "core.safecrlf", safecrlf);
+  write(dir, "sub/t", "a\r\nb\n");
+};
+
 const gitlinkClashes: readonly (readonly [string, (git: Native, dir: string) => void])[] = [
-  [
-    "HEAD's file left by rm --cached",
-    (git, dir) => {
-      headOnlyFile(git, dir, true);
-      git("init", "-q", "-b", "main", "sub");
-      git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
-      quietly(dir, "add", "sub");
-    },
-  ],
+  ["HEAD's file left by rm --cached", cachedClash],
+  ["mixed line endings with core.safecrlf true", mixedEndings("true")],
+  ["mixed line endings with core.safecrlf warn", mixedEndings("warn")],
   [
     "HEAD's file the nested repository tracks and edits",
     (git, dir) => {
@@ -201,7 +214,7 @@ function refusal(dir: string, run: { status: number | null; stdout: string; stde
 }
 
 for (const [name, setup] of gitlinkClashes)
-  for (const argv of [["stash", "push"], ["stash", "push", "-u"]])
+  for (const argv of [["stash"], ["stash", "push"], ["stash", "push", "-u"]])
     test(`${argv.join(" ")} refuses a staged gitlink over ${name}`, async () => {
       const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-"));
       try {
@@ -222,7 +235,8 @@ for (const [name, setup] of gitlinkClashes)
                 });
           results.push(refusal(dir, run));
         }
-        assert.equal(results[0]!.status, 128);
+        // Bare `git stash` exits 1, `git stash push` 128.
+        assert.equal(results[0]!.status, argv.length === 1 ? 1 : 128);
         assert.deepEqual(results[1], results[0]);
       } finally {
         rmSync(scratch, { recursive: true, force: true });

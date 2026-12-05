@@ -157,7 +157,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const oid = await snapshot(context, head, tracked, includeUntracked ? untracked : undefined, label);
+  const savedUntracked = includeUntracked ? untracked : undefined;
+  const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
   } catch {
@@ -187,6 +188,8 @@ async function snapshot(
   /** The untracked files to save, with `-u`; even none give the stash its third parent. */
   untracked: readonly string[] | undefined,
   message: string,
+  /** The exit status of a refusal: 1 for bare `git stash`, 128 for `git stash push`. */
+  failure: number,
 ) {
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
@@ -203,8 +206,11 @@ async function snapshot(
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
     else if (status !== 0 && !untouched([inHead, status, stage])) {
-      if (!work.has(filepath)) requireNoClash(work, (held ??= directories(work.keys())), filepath);
-      work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
+      // Native converts the file, which `core.safecrlf` may refuse or warn about, then adds it.
+      const blob = await workTreeBlob(context, filepath, staged.get(filepath), failure);
+      const holding = !work.has(filepath) && (held ??= directories(work.keys()));
+      if (holding) requireNoClash(work, holding, filepath, failure);
+      work.set(filepath, blob);
     }
   }
   const parent = [head, index];
@@ -283,16 +289,23 @@ async function requireSameKindsInWorktree(context: GitContext, changed: readonly
  * Native builds the work-tree commit by adding each changed path to a copy of the index, which
  * refuses a path that is a file in one and a directory in the other (`add_index_entry_with_check`
  * in `read-cache.c`), such as HEAD's `sub/t` beside a staged gitlink `sub`. The push stops there,
- * before it writes the stash's commits or `refs/stash`. `held` holds every directory of `work`.
+ * with the index commit already written and unreachable, as native's, but before it changes a
+ * ref, the index or the work tree. `held` holds every directory of `work`. Bare `git stash`
+ * exits 1 and `git stash push` 128, as native's do.
  */
-function requireNoClash(work: ReadonlyMap<string, TreeFile>, held: Set<string>, path: string) {
+function requireNoClash(
+  work: ReadonlyMap<string, TreeFile>,
+  held: Set<string>,
+  path: string,
+  failure: number,
+) {
   const leading = directories([path]);
   if (held.has(path) || Array.from(leading).some((dir) => work.has(dir)))
     throw new GitFailure(
       `error: '${path}' appears as both a file and as a directory\n` +
         `error: ${path}: cannot add to the index - missing --add option?\n` +
         `fatal: Unable to process path ${path}\nCannot save the current worktree state\n`,
-      128,
+      failure,
       true,
     );
   for (const dir of leading) held.add(dir);
@@ -347,6 +360,25 @@ function regular(file: TreeFile | undefined): file is TreeFile {
 
 /** Store a work-tree file as native `git add` would: its converted bytes and its index mode (see
  * `worktreeMode`), or a symbolic link's target. */
+/**
+ * `worktreeBlob` for the work-tree commit, whose conversion native's `update-index` runs: its
+ * refusal, such as `core.safecrlf`'s, dies there, and the push adds its own line.
+ */
+async function workTreeBlob(
+  context: GitContext,
+  filepath: string,
+  staged: TreeFile | undefined,
+  failure: number,
+) {
+  try {
+    return await worktreeBlob(context, filepath, staged);
+  } catch (error) {
+    if (!(error instanceof GitFailure) || error.verbatim) throw error;
+    const message = `fatal: ${error.message}\nCannot save the current worktree state\n`;
+    throw new GitFailure(message, failure, true);
+  }
+}
+
 async function worktreeBlob(
   context: GitContext,
   filepath: string,
