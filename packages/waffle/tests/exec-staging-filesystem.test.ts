@@ -547,6 +547,40 @@ for (const refusal of ["clone", "attach"] as const)
     descriptors.dispose();
   });
 
+// A post the host refuses, here because disposal began while the clone was in flight, never
+// reaches the embedder's Worker: that lane stays the runtime's own.
+test("with an embedder kernel, a successor whose post disposal refused is never exposed", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const exposed: SharedArrayBuffer[] = [];
+  const expose = reservations.expose.bind(reservations);
+  reservations.expose = (buffer) => {
+    exposed.push(buffer);
+    expose(buffer);
+  };
+  const requests: string[] = [];
+  f.hooks.onRequest = (req) => {
+    requests.push(req.type);
+  };
+  try {
+    const staging = f.fs.stageSuccessor(image.identity, [fd]);
+    const disposing = f.fs.dispose();
+    await expect(staging).rejects.toThrow("VFS Kernel Worker is disposed");
+    await disposing;
+  } finally {
+    f.hooks.onRequest = undefined;
+  }
+  expect(requests).toContain("spawnFds");
+  expect(requests).not.toContain("attachSpawnedLane");
+  expect(exposed).toHaveLength(0);
+  expect(Reflect.get(f.fs, "postedPids")).toEqual(new Set());
+  reservations.dispose();
+  // Only the fixture's own root and the source's posted lane stay charged after the ledger ends.
+  expect(chargedLanes(reservations)).toBe(2);
+});
+
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
   test(`exec cycles that end ${outcome} never ratchet the budget, with finalization withheld`, async () => {
     const reservations = withheldFinalization();
