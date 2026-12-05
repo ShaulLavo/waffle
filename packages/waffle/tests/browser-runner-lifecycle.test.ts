@@ -1,5 +1,6 @@
 import { swiftShaderArgs } from "./gpu-browser-qualification.js";
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -391,6 +392,35 @@ async function drain(
 }
 
 /**
+ * Settles only once both drains and the exit have settled, so a failed pipe read cannot let
+ * cleanup run ahead of the child's exit. Rejects with the first read failure.
+ */
+async function joinChild(
+  drains: readonly Promise<void>[],
+  exited: Promise<number>,
+): Promise<number> {
+  const reads = await Promise.allSettled(drains);
+  const code = await exited;
+  const failure = reads.find((read) => read.status === "rejected");
+  if (failure) throw failure.reason;
+  return code;
+}
+
+/** Kills the child and waits for it to exit, then removes `scratch` even if a read failed. */
+async function stopChild(
+  child: { kill(signal: "SIGKILL"): void },
+  watch: WatchedChild,
+  scratch?: string,
+): Promise<void> {
+  child.kill("SIGKILL");
+  try {
+    await watch.done;
+  } finally {
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
  * Reads both of a child's streams to EOF from spawn, so neither pipe closes while the child runs,
  * and reports the child ready when it prints the ready line.
  */
@@ -399,13 +429,15 @@ function watchChild(child: StartingChild): WatchedChild {
   const stderr = new StreamTail();
   const marker = new ReadyLine();
   const signalled = Promise.withResolvers<void>();
-  const done = Promise.all([
-    drain(child.stdout, stdout, (text) => {
-      if (marker.feed(text)) signalled.resolve();
-    }),
-    drain(child.stderr, stderr, () => {}),
+  const done = joinChild(
+    [
+      drain(child.stdout, stdout, (text) => {
+        if (marker.feed(text)) signalled.resolve();
+      }),
+      drain(child.stderr, stderr, () => {}),
+    ],
     child.exited,
-  ]).then(([, , code]) => code);
+  );
   const failed = done.then((code) => {
     throw new Error(
       `child exited ${code} before printing a "${READY_LINE}" line\n` +
@@ -459,8 +491,7 @@ test("a child that fails on import reports its exit code and stderr", async () =
     );
     expect(message).toContain("missing-signal-fixture");
   } finally {
-    child.kill("SIGKILL");
-    await watch.done;
+    await stopChild(child, watch);
   }
 });
 
@@ -474,8 +505,7 @@ test("a log line containing ready does not count as ready", async () => {
       'child exited 7 before printing a "ready" line\nstdout: already initialized\n\nstderr: startup failed\n',
     );
   } finally {
-    child.kill("SIGKILL");
-    await watch.done;
+    await stopChild(child, watch);
   }
 });
 
@@ -489,9 +519,30 @@ test("a failed start reports only the last 4096 characters of each stream", asyn
     expect(watch.stdout.text).toBe("o".repeat(START_OUTPUT_TAIL - 3) + "OUT");
     expect(watch.stderr.text).toBe("e".repeat(START_OUTPUT_TAIL - 3) + "ERR");
   } finally {
-    child.kill("SIGKILL");
-    await watch.done;
+    await stopChild(child, watch);
   }
+});
+
+test("a failed pipe read still reaps the child before removing its scratch directory", async () => {
+  const scratch = await mkdtemp(resolve(tmpdir(), "vfs-read-"));
+  const child = spawnEval("await Bun.stdin.text();");
+  const readFailure = new Error("stderr read failed");
+  let scratchAtExit: boolean | undefined;
+  const watch = watchChild({
+    stdout: child.stdout,
+    stderr: new ReadableStream({ pull: (controller) => controller.error(readFailure) }),
+    exited: child.exited.then((code) => {
+      scratchAtExit = existsSync(scratch);
+      return code;
+    }),
+  });
+  const readyOutcome = watch.ready.catch((error: unknown) => error);
+  expect(await stopChild(child, watch, scratch).catch((error: unknown) => error)).toBe(readFailure);
+  expect(await readyOutcome).toBe(readFailure);
+  expect(child.signalCode).toBe("SIGKILL");
+  // The child had exited while its scratch directory still existed, and cleanup then removed it.
+  expect(scratchAtExit).toBe(true);
+  expect(existsSync(scratch)).toBe(false);
 });
 
 test("a child can keep writing to stdout after ready", async () => {
@@ -506,8 +557,7 @@ test("a child can keep writing to stdout after ready", async () => {
     expect(watch.stdout.text).toBe("ready\ncleanup\n");
     expect(watch.stderr.text).toBe("");
   } finally {
-    child.kill("SIGKILL");
-    await watch.done;
+    await stopChild(child, watch);
   }
 });
 
@@ -536,9 +586,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
         await Array.fromAsync(new Bun.Glob("*").scan({ cwd: root, onlyFiles: false })),
       ).toEqual([]);
     } finally {
-      child.kill("SIGKILL");
-      await watch.done;
-      await rm(root, { recursive: true, force: true });
+      await stopChild(child, watch, root);
     }
   });
 
