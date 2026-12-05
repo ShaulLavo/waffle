@@ -69,7 +69,7 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
       `link-arg=--sysroot=${config.sysroot}`,
       "-C",
       "link-arg=-Wl,--max-memory=268435456",
-    ]);
+    ].concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`])));
     assert.equal(result.RUSTFLAGS, undefined);
     assert.equal(result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS, undefined);
     assert.equal(result.CC_wasm32_wasip1, result.CARGO_TARGET_WASM32_WASIP1_LINKER);

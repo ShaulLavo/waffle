@@ -9,14 +9,23 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+// Writes all of the formatted line. A handled signal can interrupt a write
+// before it copies anything, so EINTR retries, as portable writers must.
 static void say(const char *format, ...) {
   char line[512];
   va_list args;
   va_start(args, format);
   int length = vsnprintf(line, sizeof line, format, args);
   va_end(args);
-  if (length > 0 && write(1, line, (size_t)length) != length)
-    _exit(90);
+  int written = 0;
+  while (written < length) {
+    ssize_t result = write(1, line + written, (size_t)(length - written));
+    if (result < 0 && errno == EINTR)
+      continue;
+    if (result <= 0)
+      _exit(90);
+    written += (int)result;
+  }
 }
 
 static void check(int ok, const char *what) {
