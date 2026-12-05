@@ -608,3 +608,20 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 `serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
+
+## Load timeouts left after the subprocess-cap audit
+
+Status: Approved follow-up.
+
+On 2026-12-05 an unrelated `stress-ng --cpu 112` held the PC's load average near 210 while the package suite ran. The timeout audit gave every `tests/` file that starts a subprocess or Worker `setDefaultTimeout(SUBPROCESS_TEST_MS)`, and `check:test-timeouts` now requires it. Some load failures from those runs fall outside that change:
+
+- **Heavy in-process work on Bun's 5 s default.** These files start no children: `worker-memory-bootstrap`, `vite-plugin` (Vite's in-process build), `page-runner/framework-reporting` and `shared-reservation-coverage`. The last one also overran its own 60 s cap while it parsed the whole source tree. Decide per file whether a shared in-process cap fits, or whether the work should shrink.
+- **Fixed internal deadlines.** These runs failed on a deadline inside the test or its fixture, not on Bun's default:
+  - `runtime-budget-ownership`: 20 s child limits.
+  - `browser-runner-lifecycle`: profile removal and a SIGINT exit.
+  - `test-stall-reporter`: SIGTERM and stall runs.
+  - `program-build-tools`: the packed build tools in three runtimes, about 230 s.
+  - `browser-controls-discovery`, `network-relay-runner` and `network-failure`.
+
+  Each needs the same treatment `process-navigation-observer` got: a deadline that bounds a hang moves to the shared child limit, and a deadline under test stays.
+- **What the check cannot see.** `check:test-timeouts` only sees direct starts: `Bun.spawn`, `spawnSync`, `execFile`, `new Worker`, `startOwned` and `runOwned`. A file whose Workers start inside the runtime it calls passes unchecked. The audit's recorded run found 57 such files, and all of them now carry the cap. A file added later is caught only by a recorded run, made with a preload that logs each Worker and subprocess start per test file. The check also covers `tests/` only, not the `scripts/` and `tooling/` tests that `quality` runs.
