@@ -185,6 +185,34 @@ export function cThreadControlDebt(
   return { passed, controlDebts };
 }
 
+/** Waffle's default Preview 1 launcher has no thread workers: admission refuses the image. */
+async function defaultLauncherRefusal(
+  runtime: ReturnType<typeof createThreadRuntime>,
+  source: Uint8Array<ArrayBuffer>,
+  selected: CThreadsRuntimeMode,
+) {
+  const installation = await installPrograms(runtime, [
+    defineProgramPackage({
+      name: "c-threads-default",
+      programs: [{ path: "/bin/c-threads-default", source: async () => source }],
+    }),
+  ]);
+  try {
+    const { exit } = await bounded(
+      runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
+      "C default launcher refusal deadline",
+    );
+    return { exit, refused: exit.kind === "start-failed" && exit.error === "ENOEXEC" };
+  } finally {
+    await installation.dispose();
+  }
+}
+
+/** The refused spawn's start failure is the broker's only diagnostic. */
+function onlyRefusalDiagnostic(errors: readonly string[]) {
+  return errors.length === 1 && errors[0]!.endsWith("the default launcher cannot start threads");
+}
+
 /** The bytes enter the real registry, source admission, supervisor and thread broker. */
 export async function runCThreadsRuntime(
   source: Uint8Array<ArrayBuffer>,
@@ -203,20 +231,7 @@ export async function runCThreadsRuntime(
   const descriptors = new DescriptorTable();
   const pipe = new PipeController({ relay: "manual" });
   try {
-    // Waffle's default Preview 1 launcher has no thread workers: admission refuses the image.
-    const installation = await installPrograms(runtime, [
-      defineProgramPackage({
-        name: "c-threads-default",
-        programs: [{ path: "/bin/c-threads-default", source: async () => source }],
-      }),
-    ]);
-    const defaultRoute = (
-      await bounded(
-        runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
-        "C default launcher refusal deadline",
-      )
-    ).exit;
-    await installation.dispose();
+    const defaultRoute = await defaultLauncherRefusal(runtime, source, selected);
     runtime.registerAdapter("c-threads", (context, service) =>
       service.launchWorker(context, {
         worker: local
@@ -274,8 +289,7 @@ export async function runCThreadsRuntime(
     const expectedChildren = selected === "repeat" ? 16 : 2;
     const debt = cThreadControlDebt(snapshot, expectedChildren);
     const passed =
-      defaultRoute.kind === "start-failed" &&
-      defaultRoute.error === "ENOEXEC" &&
+      defaultRoute.refused &&
       exit.kind === "exited" &&
       exit.code === 0 &&
       output === "c-threads-ok\n" &&
@@ -305,9 +319,7 @@ export async function runCThreadsRuntime(
       workers.stopped === workers.workers &&
       runtime.disposed &&
       debt.passed &&
-      // The refused spawn's start failure is the broker's only diagnostic.
-      errors.length === 1 &&
-      errors[0]!.endsWith("the default launcher cannot start threads") &&
+      onlyRefusalDiagnostic(errors) &&
       control.documentNonce === documentIdentity.nonce &&
       control.url === (globalThis.location?.href ?? "Bun");
     return {
@@ -320,7 +332,7 @@ export async function runCThreadsRuntime(
       documentURL: globalThis.location?.href ?? "Bun",
       artifactSha256: digest,
       sourceAdmission: sourceAdmission(source),
-      defaultRoute,
+      defaultRoute: defaultRoute.exit,
       exit,
       output,
       expectedChildren,
