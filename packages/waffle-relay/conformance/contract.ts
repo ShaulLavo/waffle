@@ -98,6 +98,8 @@ export type LogEvent =
       readonly event: "close";
       readonly id: number | string;
       readonly carrier: Carrier;
+      /** Present once the stream's token was admitted. */
+      readonly destination?: { readonly host: string; readonly port: number };
       readonly reason: string;
       readonly sentBytes: number;
       readonly receivedBytes: number;

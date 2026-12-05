@@ -26,6 +26,8 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   const sockets = new Set<Socket>();
   const servers = new Set<Server>();
   const received = { echo: 0, ssl: 0 };
+  /** Connections each target accepted: every one is a relay stream that must log its close. */
+  const accepted = { echo: 0, ssl: 0 };
   let relay: RunningServer | undefined;
   let starting: Promise<RelayBrowserConfig> | undefined;
   let config: RelayBrowserConfig | undefined;
@@ -37,12 +39,14 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   };
   const echo = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket);
+    accepted.echo += 1;
     echoBytes(socket, (count) => {
       received.echo += count;
     });
   });
   const ssl = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket);
+    accepted.ssl += 1;
     let request = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       received.ssl += chunk.length;
@@ -120,13 +124,14 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
       return (starting = start(origin, webtransport, signal));
     },
     async idle(signal?: AbortSignal): Promise<Response> {
-      // Diagnostics can report no active stream before the relay's `close` line reaches stdout,
-      // so idle also waits for every logged open to have its close.
+      // The relay writes its log lines from a separate queue, so idle diagnostics do not mean its
+      // open and close lines have arrived. Idle also waits until the relay has logged a close for
+      // every connection each target accepted, and for every open.
       await waitFor(
         async () =>
           sockets.size === 0 &&
           (await relay?.diagnostics())?.activeStreams === 0 &&
-          everyOpenClosed(relay?.logs ?? []),
+          logged(relay?.logs ?? [], accepted),
         "relay and target disposal",
         signal,
       );
@@ -174,11 +179,16 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   };
 }
 
-/** Whether every stream the relay logged as opened has also logged its close. */
-function everyOpenClosed(logs: readonly LogEvent[]): boolean {
-  const closed = new Set(
-    logs.flatMap((entry) => (entry.event === "close" ? [String(entry.id)] : [])),
-  );
+/**
+ * Whether the relay has logged a close to each target for every connection that target accepted,
+ * and a close for every open. A stream that reached its target always ends with a close that names
+ * the destination; its open line comes only after the reply was handed over.
+ */
+function logged(logs: readonly LogEvent[], accepted: { echo: number; ssl: number }): boolean {
+  const closes = logs.flatMap((entry) => (entry.event === "close" ? [entry] : []));
+  const to = (host: string) => closes.filter((entry) => entry.destination?.host === host).length;
+  if (to("echo.waffle.test") < accepted.echo || to("ssl.waffle.test") < accepted.ssl) return false;
+  const closed = new Set(closes.map((entry) => String(entry.id)));
   return logs.every((entry) => entry.event !== "open" || closed.has(String(entry.id)));
 }
 
