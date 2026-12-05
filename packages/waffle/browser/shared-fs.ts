@@ -321,15 +321,25 @@ function normalizeError(err: unknown, storage: string): Error {
   if (isVfsErrnoError(err) && err.errno === Errno.EBUSY) {
     return new VfsError("WORKSPACE_BUSY", storage, err.message, { cause: err });
   }
-  return err instanceof Error ? err : new Error(describeThrown(err), { cause: err });
+  return err instanceof Error ? err : new Error(String(err));
 }
 
-/** A message for any thrown value, even one with no string form, such as a null-prototype object. */
-function describeThrown(value: unknown): string {
+/**
+ * The state's error for a startup its ownership signal abandoned. The reason may be any value,
+ * even one that throws on inspection, so it is carried unread as the cause.
+ */
+function abandonedStartupError(reason: unknown): Error {
+  return new Error("Filesystem startup was abandoned by its workspace ownership signal", {
+    cause: reason,
+  });
+}
+
+/** Failure reporting runs observers; a throw from one never replaces the failure it reports. */
+function reportFailure(report: () => void): void {
   try {
-    return String(value);
+    report();
   } catch {
-    return "A value with no string form";
+    // The observer's owner reports its own failure.
   }
 }
 
@@ -573,16 +583,15 @@ export class SharedFilesystem {
     this.abandonStartup = abandoned.reject;
     const failed = (err: unknown): never => {
       const abandonment = this.abandonment;
-      const mapped = normalizeError(
-        abandonment ? abandonment.reason : err,
-        this.vfs.implementation,
-      );
+      const mapped = abandonment
+        ? abandonedStartupError(abandonment.reason)
+        : normalizeError(err, this.vfs.implementation);
       this.fatal = mapped;
+      if (this._state.status !== "disposed")
+        reportFailure(() => this.transitionState({ status: "failed", error: mapped }));
       // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
       if (!this.disposed) this.failStartup(client, err, mapped);
-      if (this._state.status !== "disposed")
-        this.transitionState({ status: "failed", error: mapped });
-      onStartupStage?.("failed", mapped);
+      reportFailure(() => onStartupStage?.("failed", mapped));
       // `ready()` rejects with the signal's own reason, whatever value it is; state carries an Error.
       throw abandonment ? abandonment.reason : mapped;
     };
@@ -1099,10 +1108,14 @@ export class SharedFilesystem {
     }
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
     if (this.disposal) return this.disposal;
-    this.disposal = this.performDispose();
-    return this.disposal;
+    // Claim disposal before it calls out: a reentrant `dispose()`, such as from an abort that a
+    // kernel request fired synchronously, joins this one instead of starting a second.
+    const disposal = Promise.withResolvers<void>();
+    this.disposal = disposal.promise;
+    disposal.resolve(this.performDispose());
+    return disposal.promise;
   }
 
   private async performDispose(): Promise<void> {

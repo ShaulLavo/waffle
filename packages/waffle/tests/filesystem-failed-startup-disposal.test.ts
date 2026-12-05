@@ -524,6 +524,12 @@ const abortReasons: Record<string, () => unknown> = {
   "a null-prototype object": () => Object.create(null),
   // The signal substitutes its own `AbortError`.
   undefined: () => undefined,
+  // Any inspection of this throws, `instanceof` included: a reason is passed through unread.
+  "a revoked proxy": () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  },
 };
 
 /** Startup stages and state after `ready()` rejected with `signal`'s reason, by identity. */
@@ -532,7 +538,14 @@ async function expectAbandonedWith(
   signal: AbortSignal,
   stages: string[],
 ): Promise<void> {
-  expect(await rejection(runtime.filesystem.ready())).toBe(signal.reason);
+  // Boxed and compared by identity: resolving a promise with a revoked proxy, or passing it to
+  // `expect()`, inspects it, which throws.
+  const outcome = await runtime.filesystem.ready().then(
+    () => ({ rejected: false, reason: undefined }),
+    (reason: unknown) => ({ rejected: true, reason }),
+  );
+  expect(outcome.rejected).toBe(true);
+  expect(outcome.reason === signal.reason).toBe(true);
   const state = runtime.filesystem.state;
   expect(state.status).toBe("failed");
   expect(state.status === "failed" && state.error instanceof Error).toBe(true);
@@ -638,6 +651,69 @@ test("an abort from the disposed state change leaves a disposed startup's own ou
   expect(error).not.toBe(controller.signal.reason);
   expect(String(error)).toMatch(/disposed/);
 });
+
+test("an abort that arrives while disposal calls the kernel joins that disposal", async () => {
+  withBrowserStorage();
+  const controller = new AbortController();
+  const kernel = recordingKernel();
+  let stops = 0;
+  // The kernel waits on its workspace lock, so init never answers; the signal aborts from inside
+  // disposal's first kernel call, before `dispose()` returned.
+  class AbortOnCancel extends kernel.Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "init") return;
+      super.postMessage(message);
+      if (message.type === "cancelLockWaits")
+        controller.abort(new Error("aborted during disposal"));
+    }
+    override terminate(): void {
+      stops++;
+      super.terminate();
+    }
+  }
+  kernel.hold("dispose");
+  const runtime = createRuntime({
+    filesystem: { storage: "indexeddb", name: "reentrant" },
+    workers: { fs: () => new AbortOnCancel() as unknown as Worker },
+    workspaceOwnership: { signal: controller.signal },
+  });
+  const ready = rejection(runtime.filesystem.ready());
+  const disposing = settled(runtime.dispose());
+  // One disposal: one lock cancellation, and no stop before the kernel answers its shutdown.
+  expect(await Promise.race([disposing, Bun.sleep(200).then(() => hung)])).toBe(hung);
+  expect(kernel.requests.filter((type) => type === "cancelLockWaits")).toHaveLength(1);
+  expect(stops).toBe(0);
+  kernel.release("dispose");
+  expect(await disposing).toBe("resolved");
+  expect(stops).toBeGreaterThan(0);
+  // The abort joined a disposal already under way: readiness keeps that disposal's outcome.
+  expect((await settled(ready)) === controller.signal.reason).toBe(false);
+});
+
+// Failure reporting runs observers; one that throws must not replace the signal's reason.
+test.each(["state", "stage"] as const)(
+  "a %s observer that throws on failure leaves ready() the signal's reason",
+  async (observer) => {
+    const signal = AbortSignal.abort(new Error("startup abandoned"));
+    const stages: string[] = [];
+    const runtime = createRuntime({
+      filesystem: {
+        storage: "memory",
+        onStateChange: (state) => {
+          if (observer === "state" && state.status === "failed") throw new Error("state observer");
+        },
+      },
+      workers: { fs: () => new (kernelWorkerClass())() as unknown as Worker },
+      workspaceOwnership: { signal },
+      onStartupStage: (stage) => {
+        stages.push(stage);
+        if (observer === "stage" && stage === "failed") throw new Error("stage observer");
+      },
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    await expectAbandonedWith(runtime, signal, stages);
+  },
+);
 
 // Each delay lands before, inside or after the turns between the kernel's answer and readiness.
 test.each([0, 1, 2, 3, 4, 5])(
