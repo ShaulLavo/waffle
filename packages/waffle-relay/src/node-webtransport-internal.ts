@@ -57,8 +57,8 @@ export function createNativeRelay(
       {
         rotationMs: selected.rotationMs,
         hashMode,
-        certificate: (signal, remaining) =>
-          hashMode ? createCertificate(signal, remaining) : Promise.resolve(certificate),
+        certificate: (signal) =>
+          hashMode ? createCertificate(signal) : Promise.resolve(certificate),
         construct: (record, live) => {
           const endpoint = new NativeEndpoint(
             selected.bind,
