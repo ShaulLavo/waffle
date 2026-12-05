@@ -507,3 +507,56 @@ test("a view port requested during a startup that fails settles its handshake", 
   // The kernel never answered on the view port: the page answers the refusal itself.
   expect(await settled(connectRuntimeView(port))).toMatchObject({ errno: Errno.EACCES });
 }, 30_000);
+
+test("a runtime whose construction fails after its filesystem started stops it and frees the page", () => {
+  let stops = 0;
+  const Kernel = kernelWorkerClass({ onStop: () => stops++ });
+  const failure = new Error("programs unavailable");
+  const programs = {
+    get onDemand(): never {
+      throw failure;
+    },
+  };
+  expect(() =>
+    createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      programs,
+    }),
+  ).toThrow(failure);
+  // The kernel Worker it started is stopped, and the page has no owner left.
+  expect(stops).toBe(1);
+  expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
+  const next = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => next.dispose());
+});
+
+test("a runtime whose construction fails and whose filesystem cannot stop keeps the page", async () => {
+  // A kept page keeps its realm's shared-control allocator, so this page runs in its own process.
+  const page = Bun.spawn([process.execPath, keptPageStartupPath, "construction"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    page.exited,
+    new Response(page.stdout).text(),
+    new Response(page.stderr).text(),
+  ]);
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect(JSON.parse(stdout)).toEqual({
+    // The construction failure and the stop failure both reach the embedder.
+    stopFailure: true,
+    carriesBoth: true,
+    // A Worker that did not stop may still map its lanes: no successor starts over them.
+    guardHeld: true,
+    // The live kernel still gets its shutdown request, which releases its workspace locks, and
+    // the filesystem's disposal tries the stop once more.
+    shutdownRequested: true,
+    stops: 2,
+  });
+}, 40_000);

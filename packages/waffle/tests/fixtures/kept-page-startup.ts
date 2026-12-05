@@ -1,3 +1,4 @@
+import { FilesystemStartupStopError } from "../../browser/shared-fs.js";
 import { createRuntime } from "../../index.js";
 import { Errno } from "../../vfs/errno.js";
 import type { MountSpec } from "../../vfs/public/types.js";
@@ -7,8 +8,9 @@ import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 /**
- * A refused startup whose kernel Worker never stops. Its runtime keeps the page, and with it the
- * realm's shared-control allocator, for the rest of the process, so it runs as its own Bun page.
+ * A refused startup, or with `construction` a refused runtime construction, whose kernel Worker
+ * never stops. Its runtime keeps the page, and with it the realm's shared-control allocator, for
+ * the rest of the process, so it runs as its own Bun page.
  */
 export const keptPageStartupPath = import.meta.filename;
 
@@ -83,8 +85,58 @@ async function run() {
   };
 }
 
+/** The embedder's `programs.onDemand` getter throws after the kernel Worker started. */
+async function construct() {
+  const stuck = new Error("terminate failed");
+  const failure = new Error("programs unavailable");
+  let stops = 0;
+  const retried = Promise.withResolvers<void>();
+  const Kernel = kernelWorkerClass({
+    onStop: () => {
+      if (++stops === 2) retried.resolve();
+      throw stuck;
+    },
+  });
+  const shutdown = Promise.withResolvers<void>();
+  class ShutdownKernel extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "dispose") shutdown.resolve();
+      super.postMessage(message);
+    }
+  }
+  const programs = {
+    get onDemand(): never {
+      throw failure;
+    },
+  };
+  let thrown: unknown;
+  try {
+    createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new ShutdownKernel() as unknown as Worker },
+      programs,
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  let guardHeld = false;
+  try {
+    createRuntime({ filesystem: { storage: "memory" } });
+  } catch (error) {
+    guardHeld = error instanceof Error && /live page runtime already owns/.test(error.message);
+  }
+  const errors = thrown instanceof FilesystemStartupStopError ? thrown.errors : [];
+  const stopFailure = thrown instanceof FilesystemStartupStopError;
+  const carriesBoth = errors.length === 2 && errors[0] === failure && errors[1] === stuck;
+  // The live kernel still gets its shutdown request, then the stop is retried; either one missing
+  // hangs until the test's cap.
+  await shutdown.promise;
+  await retried.promise;
+  return { stopFailure, carriesBoth, guardHeld, shutdownRequested: true, stops };
+}
+
 if (import.meta.main) {
-  console.log(JSON.stringify(await run()));
+  console.log(JSON.stringify(process.argv[2] === "construction" ? await construct() : await run()));
   // The kept page's unstopped Worker never lets the event loop drain.
   process.exit(0);
 }

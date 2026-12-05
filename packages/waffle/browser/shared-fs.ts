@@ -1062,6 +1062,21 @@ export class SharedFilesystem {
     this.activeWatches.clear();
   }
 
+  /**
+   * The runtime around this filesystem failed before it existed: stop its Workers now, as a failed
+   * startup does. One that cannot be stopped throws a `FilesystemStartupStopError` holding
+   * `failure`, and the runtime keeps its charges and guard. No runtime disposal will follow, so
+   * this starts the filesystem's own: a kernel that did not stop still gets its shutdown request
+   * and releases its workspace locks.
+   */
+  abandon(failure: unknown): void {
+    try {
+      stopAfterFailure(failure, () => this.stopWorkers());
+    } finally {
+      void this.dispose().catch(() => {});
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.disposal) return this.disposal;
     this.disposal = this.performDispose();

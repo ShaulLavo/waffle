@@ -146,6 +146,7 @@ export type RuntimeFilesystem = Omit<
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
+  | "abandon"
   | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
@@ -595,6 +596,22 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (owners[ownerKey] === token) delete owners[ownerKey];
     throw error;
   }
+  /**
+   * A construction step after the filesystem started. A throw stops the filesystem's Workers and
+   * frees this page, as a failed startup does; Workers that cannot be stopped keep the charges and
+   * the page guard.
+   */
+  const constructing = <T>(step: () => T): T => {
+    try {
+      return step();
+    } catch (error) {
+      filesystem.abandon(error);
+      reservations.dispose();
+      restoreControlAllocator();
+      if (owners[ownerKey] === token) delete owners[ownerKey];
+      throw error;
+    }
+  };
   const adapters = new Map<string, AdapterExecution>();
   const programs = new Map<string, Executable | ScriptExecutable | CommandExecutable>();
   let registryActivation: Promise<ExecutableRegistry> | undefined;
@@ -759,10 +776,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     );
     return pending;
   };
-  const borrowedFilesystem = borrow<RuntimeFilesystem>(
-    filesystem,
-    filesystemCapabilities,
-    assertLive,
+  const borrowedFilesystem = constructing(() =>
+    borrow<RuntimeFilesystem>(filesystem, filesystemCapabilities, assertLive),
   );
   const registerAdapter = (
     name: string,
@@ -1313,33 +1328,37 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
-  const programCollection = new ProgramCollection(
-    runtime,
-    {
-      path: () =>
-        Array.from(
-          new Set(
-            Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/"),
+  // The embedder's program options are read here, and their getters may throw.
+  const programCollection = constructing(() => {
+    const collection = new ProgramCollection(
+      runtime,
+      {
+        path: () =>
+          Array.from(
+            new Set(
+              Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/"),
+            ),
           ),
-        ),
-      load: async (path) => {
-        assertLive();
-        return (await getRegistry()).resolve(path, "/", assertLive);
+        load: async (path) => {
+          assertLive();
+          return (await getRegistry()).resolve(path, "/", assertLive);
+        },
+        launchInterpreter: async (interpreter, context, _service) => {
+          const executable = await (await getRegistry()).check(interpreter);
+          if ("command" in executable) {
+            const { ExecutableFormatError } = await import("./proc/start-failure.js");
+            throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
+          }
+          const execution = executable.execution;
+          if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
+          return execution.launch({ ...context, adapter: executable.adapter, execution });
+        },
       },
-      launchInterpreter: async (interpreter, context, _service) => {
-        const executable = await (await getRegistry()).check(interpreter);
-        if ("command" in executable) {
-          const { ExecutableFormatError } = await import("./proc/start-failure.js");
-          throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-        }
-        const execution = executable.execution;
-        if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-        return execution.launch({ ...context, adapter: executable.adapter, execution });
-      },
-    },
-    options.programs,
-  );
-  programCollection.initialize();
+      options.programs,
+    );
+    collection.initialize();
+    return collection;
+  });
   // `runtime.run` reaches the process owner here, never through `processes()`.
   commandOwners.set(runtime, async () => {
     await activateProcesses();
