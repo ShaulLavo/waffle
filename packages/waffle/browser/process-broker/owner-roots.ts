@@ -7,7 +7,11 @@ import type {
 } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import {
+  ownerAttachmentPort,
+  workerProcessState,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
 import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions } from "./contracts.js";
@@ -19,6 +23,8 @@ import type { SpawnAttachment } from "../../proc/owner/attachment.js";
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
 export type HostOwnerChannel = ProcessOwnerChannel;
+/** A command root's host spawn, published on its image's owner channel. */
+export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>;
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
@@ -167,11 +173,18 @@ export class OwnerRoots {
 
   /**
    * Admission's first step for a runtime or command root: charge its image's request area
-   * before the root is installed. A denied charge throws with nothing installed.
+   * before `install` installs the root. A denied charge throws with nothing installed, and a
+   * failed install returns the area.
    */
-  reserveArea(pid: number): void {
+  reserveArea(pid: number, install: () => void): void {
     if (this.areas.has(pid)) throw new ProcessError(ProcessErrno.INVAL, "root is already admitted");
     this.areas.set(pid, this.host.allocateArea());
+    try {
+      install();
+    } catch (error) {
+      this.dropArea(pid);
+      throw error;
+    }
   }
 
   /** Return an area no image was registered on. */
@@ -227,10 +240,15 @@ export class OwnerRoots {
   }
 
   /** A command root's own image channel; its pipe notices go on its attachment port. */
-  commandChannel(pid: number): HostOwnerChannel {
+  /**
+   * A command root's pipe notices. They go on its image's attachment port, as a guest's do,
+   * since a lane publication can overtake any control message.
+   */
+  commandPipeNotice(pid: number): (handle: PipeEndpointHandle) => void {
     const image = this.images.get(pid);
     if (!image) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
-    return image.channel;
+    const attachments = ownerAttachmentPort(image.channel);
+    return (handle) => attachments.postPipe(handle);
   }
 
   /**
@@ -238,7 +256,7 @@ export class OwnerRoots {
    * as a guest does, and waits on its directory. Rejected at once on an owner fault, disposal
    * or the image's retirement.
    */
-  commandSpawn(pid: number, spawn: (owner: HostOwnerChannel) => Promise<number>): Promise<number> {
+  commandSpawn(pid: number, spawn: HostSpawn): Promise<number> {
     const image = this.images.get(pid);
     if (!image)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));

@@ -53,7 +53,6 @@ import {
   type TerminalProcessLifetime,
 } from "../proc/terminal-lifetime.js";
 import {
-  ownerAttachmentPort,
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
@@ -68,7 +67,7 @@ import type { OperationDiagnostics } from "./operations/types.js";
 
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
-import { OwnerRoots, type HostOwnerChannel } from "./process-broker/owner-roots.js";
+import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
 
 export type {
   RootDescendantPreparation,
@@ -673,15 +672,7 @@ export class BrowserProcessBroker {
     transport: WorkerProcessTransport,
     options: RuntimeRootOptions,
   ): Promise<void> {
-    // The root image's request area is charged before the root is installed: a denied charge
-    // leaves nothing to roll back.
-    this.owners.reserveArea(transport.pid);
-    try {
-      this.rootDirectories.adopt(transport, options);
-    } catch (error) {
-      this.owners.dropArea(transport.pid);
-      throw error;
-    }
+    this.owners.reserveArea(transport.pid, () => this.rootDirectories.adopt(transport, options));
     this.owners.registerRoot(transport);
     if (this.activation) {
       const supervisor = await this.activation;
@@ -725,10 +716,7 @@ export class BrowserProcessBroker {
    * A command root's host spawn, served by the process owner. The caller keeps the source
    * descriptors alive until this settles.
    */
-  commandSpawn(
-    root: WorkerProcessTransport,
-    spawn: (owner: HostOwnerChannel) => Promise<number>,
-  ): Promise<number> {
+  commandSpawn(root: WorkerProcessTransport, spawn: HostSpawn): Promise<number> {
     if (!this.commands.rootFor(root.pid))
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
     return this.owners.commandSpawn(root.pid, spawn);
@@ -737,22 +725,13 @@ export class BrowserProcessBroker {
   admitted(pid: number): Promise<void> {
     return this.owners.receipts.admitted(pid);
   }
-  /**
-   * A command root's pipe host. A page-hosted root has no attachment port: its pipes reach
-   * the canonical attach point, and so the owner's directory, directly under its own root.
-   */
-  /**
-   * A command root's pipes announce themselves on its image's attachment port, then count on
-   * its lane, as a guest's do: the owner's fence waits for a pipe a later spawn names, since
-   * a lane publication can overtake any control message.
-   */
+  /** A command root's pipe host. Its pipes announce on its image's attachment port. */
   commandPipeHost(transport: WorkerProcessTransport): WorkerPipeHost {
     const registry = this.rootDirectories.registryFor(transport.pid);
-    const attachments = ownerAttachmentPort(this.owners.commandChannel(transport.pid));
     return this.commands.pipeHost(
       transport,
       registry,
-      (handle) => attachments.postPipe(handle),
+      this.owners.commandPipeNotice(transport.pid),
       this.options,
     );
   }
