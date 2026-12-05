@@ -238,6 +238,7 @@ try {
             source,
             mode,
             operationSignal,
+            until,
             () => {
               this.infrastructure(recovery);
               this.checkTarget(state, until, transitioning);
@@ -263,6 +264,7 @@ try {
     source: string,
     mode: ScriptMode,
     signal: AbortSignal,
+    until: number,
     check: () => void,
     beforeDispatch?: () => void,
     recovery = false,
@@ -281,7 +283,7 @@ try {
     if (this.queueEntry !== undefined)
       this.collector.diagnostics.queue.mark(this.queueEntry, "script-dispatch");
     const value = await request(() =>
-      this.driver.script(this.guard(source, mode, recovery, state), signal),
+      this.driver.script(this.guard(source, mode, recovery, state), signal, until),
     );
     if (!record(value)) throw new Error("Malformed bound command answer");
     if (value.kind === "binding-error") throw new Error("Host document binding changed");
@@ -357,9 +359,9 @@ try {
       }
       busy = true;
       const result = this.consumers.invoke(async () => {
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         const value = await this.checkedRequest(check, signal, send);
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         return value;
       });
       active = result;
