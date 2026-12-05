@@ -72,6 +72,19 @@ that the aborted startup already closed (`SharedFilesystem.drainForDisposal` in 
 Disposal after an aborted startup must settle cleanly. The fix PR adds a regression test that fails
 on `main`.
 
+### Readiness of a memory startup its ownership signal abandoned
+
+Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after the
+aborted-startup disposal fix. Found while fixing it (2026-12-05); it reproduces on `main`.
+
+With an already-aborted `workspaceOwnership.signal`, a memory filesystem's `ready()` resolves although
+its startup was abandoned and the filesystem is disposing; an IndexedDB one rejects with the abort
+reason. `performDispose` in `browser/shared-fs.ts` settles the abandoned startup only once the kernel
+answered its shutdown, so a memory kernel's fast `init` wins the `readyPromise` race, and the success
+handler returns early because the filesystem is disposed. Settle the outcome when the filesystem is
+abandoned, so `ready()` rejects with the abort reason whichever way that race goes. The fix PR adds a
+`test.each` over memory and IndexedDB that fails on `main`.
+
 ### Codec-construction failure ownership
 
 Status: **Merged in [PR41](https://github.com/ShaulLavo/waffle/pull/41)**. Reproduced on 2026-10-21 against main
