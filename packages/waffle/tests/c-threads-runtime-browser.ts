@@ -202,7 +202,7 @@ async function defaultLauncherRefusal(
       runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
       "C default launcher refusal deadline",
     );
-    return { exit, refused: exit.kind === "start-failed" && exit.error === "ENOEXEC" };
+    return { exit, refused: exit?.kind === "start-failed" && exit.error === "ENOEXEC" };
   } finally {
     await installation.dispose();
   }
