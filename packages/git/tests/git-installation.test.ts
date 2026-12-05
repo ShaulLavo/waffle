@@ -87,30 +87,47 @@ test("installGit loads its backend once on first use and admits no process", asy
   });
 });
 
+async function replayCase(
+  runtime: Runtime,
+  installation: GitInstallation,
+  example: (typeof fixture.cases)[number],
+) {
+  const dir = `/git-${example.id}`;
+  await runtime.filesystem.mkdirp(dir);
+  for (const [index, step] of example.steps.entries()) {
+    const label = `${example.id} step ${index}: ${JSON.stringify(step.action)}`;
+    await replayStep(runtime, installation, dir, step, label);
+    const actual = await gitSnapshot(gitFilesystem(runtime.filesystem), dir, step.state.history);
+    assert.deepEqual(actual, step.state, label);
+  }
+}
+
 test("installGit replays every recorded native-Git step on the Waffle filesystem", async () => {
   await withRuntime(async (runtime, admissions) => {
     const installation = await installGit(runtime);
     try {
-      for (const example of fixture.cases) {
-        const dir = `/git-${example.id}`;
-        await runtime.filesystem.mkdirp(dir);
-        for (const [index, step] of example.steps.entries()) {
-          const label = `${example.id} step ${index}: ${JSON.stringify(step.action)}`;
-          await replayStep(runtime, installation, dir, step, label);
-          const actual = await gitSnapshot(
-            gitFilesystem(runtime.filesystem),
-            dir,
-            step.state.history,
-          );
-          assert.deepEqual(actual, step.state, label);
-        }
-      }
+      for (const example of fixture.cases) await replayCase(runtime, installation, example);
       assert.equal(admissions(), 0);
     } finally {
       await installation.dispose();
     }
   });
 });
+
+/** Read a promise's state without awaiting it, so a regression that leaves it pending can't hang. */
+function observe(promise: Promise<unknown>) {
+  let state: "pending" | "fulfilled" | "rejected" = "pending";
+  promise.then(
+    () => (state = "fulfilled"),
+    () => (state = "rejected"),
+  );
+  return () => state;
+}
+
+/** Let every runnable promise job and the I/O they started settle. */
+async function drain() {
+  for (let turn = 0; turn < 10; turn++) await new Promise((done) => setImmediate(done));
+}
 
 test("dispose refuses new commands, joins pending output and leaves the caller's runtime live", async () => {
   await withRuntime(async (runtime, admissions) => {
@@ -129,14 +146,22 @@ test("dispose refuses new commands, joins pending output and leaves the caller's
     const accepted = installation.run(invocation);
     await entered.promise;
     const disposal = installation.dispose();
-    let joined = false;
-    void disposal.then(() => {
-      joined = true;
-    });
-    await assert.rejects(installation.run(invocation), /Git installation is disposed/);
-    assert.equal(joined, false, "disposal waits for the accepted command's output");
-    assert.equal(installation.dispose(), disposal, "repeated dispose shares one disposal");
-    gate.resolve();
+    const late = installation.run(invocation);
+    const started = [accepted, disposal, late];
+    try {
+      const acceptedState = observe(accepted);
+      const disposalState = observe(disposal);
+      const lateState = observe(late);
+      await drain();
+      assert.equal(lateState(), "rejected", "a command after dispose is refused, not queued");
+      await assert.rejects(late, /Git installation is disposed/);
+      assert.equal(acceptedState(), "pending", "the accepted command waits for its output");
+      assert.equal(disposalState(), "pending", "disposal waits for the accepted command's output");
+      assert.equal(installation.dispose(), disposal, "repeated dispose shares one disposal");
+    } finally {
+      gate.resolve();
+      await Promise.allSettled(started);
+    }
     assert.equal(await accepted, 0);
     await disposal;
     const reinstalled = await installGit(runtime);

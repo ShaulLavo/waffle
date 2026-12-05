@@ -89,7 +89,43 @@ test("CI runs core, browser and relay-server jobs in parallel behind one Complet
   expect(browserSteps.indexOf(record(browserPaths))).toBeLessThan(
     browserSteps.indexOf(record(browserSelect)),
   );
-  expect(browserFilters).toEqual({ browser: filters.browser, libc: filters.libc });
+  const { git_browser: gitBrowserFilter, ...mirrored } = browserFilters;
+  expect(mirrored).toEqual({ browser: filters.browser, libc: filters.libc });
+  expect(Array.isArray(gitBrowserFilter)).toBe(true);
+});
+
+test("Git's Chromium backend-loading check runs in the browser job only for Git or runtime changes", () => {
+  const patterns = browserFilters.git_browser as string[];
+  const gitSelected = (path: string) => patterns.some((pattern) => new Glob(pattern).match(path));
+  for (const path of [
+    "packages/git/src/git.ts",
+    "packages/git/scripts/test-git-six-browser.ts",
+    "packages/git/tests/browser/api.ts",
+    "packages/git/package.json",
+  ])
+    expect(gitSelected(path), path).toBe(true);
+  expect(gitSelected("packages/git/docs/git-local.md")).toBe(false);
+  expect(gitSelected("packages/grep/src/index.ts")).toBe(false);
+  const run = String(browserSelect?.run);
+  expect(run).toContain(
+    'git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" == true ]] && echo true || echo false)',
+  );
+  expect(run).toContain(
+    'libc_or_browser=$([[ "$libc" == true || "$git_browser" == true ]] && echo true || echo false)',
+  );
+  const install = browserSteps.findIndex(
+    (step) => step.name === "Install Playwright browsers and system dependencies",
+  );
+  const check = browserSteps.findIndex(
+    (step) => step.name === "Check Git's lazy backend loading in Chromium",
+  );
+  expect(browserSteps[install]?.if).toBe("steps.select.outputs.git_browser == 'true'");
+  expect(check).toBeGreaterThan(install);
+  expect(browserSteps[check]?.if).toBe("steps.select.outputs.git_browser == 'true'");
+  expect(String(browserSteps[check]?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/git prepare:package",
+    "bun run --cwd packages/git test:browser:api",
+  ]);
 });
 
 test("selection step resolves path filters, workflow dispatch and filter-failure fallbacks", () => {

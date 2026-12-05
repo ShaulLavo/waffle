@@ -1439,6 +1439,14 @@ jobs:
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
+            git_browser:
+              - ".github/workflows/ci.yml"
+              - "packages/git/package.json"
+              - "packages/git/src/**"
+              - "packages/git/scripts/build-git.ts"
+              - "packages/git/scripts/patch-git-source.ts"
+              - "packages/git/scripts/test-git-six-browser.ts"
+              - "packages/git/tests/browser/**"
       - name: Resolve browser and libc checks
         id: select
         env:
@@ -1446,6 +1454,7 @@ jobs:
           PATHS_OUTCOME: ${{ steps.paths.outcome }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
+          P_GIT_BROWSER: ${{ steps.paths.outputs.git_browser }}
         run: |
           set -euo pipefail
           fallback=false
@@ -1454,9 +1463,11 @@ jobs:
           fi
           browser=$([[ "$fallback" == true || "$P_BROWSER" != false ]] && echo true || echo false)
           libc=$([[ "$fallback" == true || "$P_LIBC" == true ]] && echo true || echo false)
-          libc_or_browser=$([[ "$libc" == true || "$browser" == true ]] && echo true || echo false)
+          git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" == true ]] && echo true || echo false)
+          libc_or_browser=$([[ "$libc" == true || "$git_browser" == true ]] && echo true || echo false)
           {
             echo "browser=$browser"
+            echo "git_browser=$git_browser"
             echo "libc=$libc"
             echo "libc_or_browser=$libc_or_browser"
             echo "need_wasi_sdk=$libc_or_browser"
@@ -1693,7 +1704,7 @@ jobs:
 
       # Browser matrix (all runtime + reporter checks on this same runner).
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.git_browser == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1701,15 +1712,22 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.git_browser == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.git_browser == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.git_browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      - name: Check Git's lazy backend loading in Chromium
+        if: steps.select.outputs.git_browser == 'true'
+        env:
+          GIT_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/git prepare:package
+          bun run --cwd packages/git test:browser:api
       - name: Verify C pthread control debt in Chromium
         if: steps.select.outputs.browser == 'true'
         env:
