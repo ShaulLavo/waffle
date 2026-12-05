@@ -6,7 +6,6 @@
   "preview_urls": false,
   "routes": [
     { "pattern": "waffleos.dev", "custom_domain": true },
-    { "pattern": "waffle.shaulavo.dev", "custom_domain": true },
   ],
   "assets": {
     "directory": "./dist",
