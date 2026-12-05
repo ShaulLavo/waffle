@@ -1,4 +1,13 @@
-import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -28,7 +37,38 @@ beforeEach(() => {
   locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
 });
-afterEach(() => {
+/**
+ * Exit waits the owner started in this case. Each one re-checks its proof every `RECHECK_MS` until
+ * it ends, proven or found unprovable, and its timer would otherwise outlive the case.
+ */
+const exitWaits = new Set<LifetimeAnchors>();
+// Installed in beforeAll, not at load: when a name filter skips every case, Bun skips afterAll
+// too, and a spy installed at load would leak into later files.
+let awaitExitSpy: ReturnType<typeof spyOn> | undefined;
+beforeAll(() => {
+  const awaitExit = LifetimeAnchors.prototype.awaitExit;
+  awaitExitSpy = spyOn(LifetimeAnchors.prototype, "awaitExit").mockImplementation(function (
+    this: LifetimeAnchors,
+    ...args: Parameters<LifetimeAnchors["awaitExit"]>
+  ) {
+    exitWaits.add(this);
+    return awaitExit.apply(this, args);
+  });
+});
+afterAll(() => awaitExitSpy?.mockRestore());
+
+/** Exit waits that have not ended. Private on purpose: the owner exposes no recheck state. */
+const pendingExitWaits = () => Array.from(exitWaits).filter((wait) => !Reflect.get(wait, "over"));
+
+/** Every other client exits, as at the end of a case, and each exit wait this case started ends. */
+async function settleExitWaits(): Promise<void> {
+  locks.exitOthers();
+  await until(() => !pendingExitWaits().length, "every exit wait in this case ends");
+  exitWaits.clear();
+}
+
+afterEach(async () => {
+  await settleExitWaits();
   Reflect.deleteProperty(globalThis.navigator, "locks");
 });
 
@@ -648,12 +688,36 @@ test("a group whose last member stops busy returns its fixed backing once the ex
 
 test("a group whose last member never proves its exit keeps reporting its held backing", async () => {
   const { groups, retired } = fixedSource();
-  const { only } = await soleMember(groups);
-  only.stopRequested();
-  only.stopped();
-  await rechecks();
-  expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
-  expect(retired).toEqual([]);
+  const { only, agent } = await soleMember(groups);
+  try {
+    only.stopRequested();
+    only.stopped();
+    await rechecks();
+    expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
+    expect(retired).toEqual([]);
+  } finally {
+    // The owner re-checks until the exit is proven, so the case ends only once it is.
+    locks.exit(agent);
+    await until(() => retired.length === 1, "the backing retires with the exit's proof");
+  }
+});
+
+test("teardown waits out an exit whose owner lost the exit lock it held", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join();
+  op(busy.lease, GroupOp.GROW, 1);
+  const { exit } = busy.request.lifetime!;
+  stop(busy.lease);
+  // A guest takes the exit lock from the agent and lets it go, so the owner is granted it.
+  steal(exit);
+  await until(() => locks.holder(exit) === "page", "the owner holds the exit lock");
+  // A second guest takes it from the owner, which then holds no exit lock but still waits.
+  steal(exit);
+  await until(() => locks.holder(exit) === undefined, "the owner lost the exit lock");
+  expect(exiting(owner)).toBe(1);
+  await settleExitWaits();
+  expect(pendingExitWaits()).toEqual([]);
+  expect(exiting(owner)).toBe(0);
 });
 
 test("a refused exit-lock request is counted and keeps its pages withheld", async () => {
