@@ -487,15 +487,15 @@ function runConfiguration<R>(adapter: SuiteAdapter<R>, options: RunOptions) {
     (!Number.isFinite(adapter.resultWaitMs) || adapter.resultWaitMs <= 0)
   )
     throw new Error("resultWaitMs must be positive and finite");
-  return { started, port, page };
+  const timeout = options.timeout ?? ((ms: number) => AbortSignal.timeout(ms));
+  return { started, port, page, timeout };
 }
 export async function runPageSuite<R>(
   adapter: SuiteAdapter<R>,
   factory: (scratch: string, observeFailure: (facts: NativeCommandFailure) => void) => Driver,
   options: RunOptions,
 ): Promise<SuiteResult> {
-  const { started, port, page } = runConfiguration(adapter, options);
-  const timeout = options.timeout ?? ((ms: number) => AbortSignal.timeout(ms));
+  const { started, port, page, timeout } = runConfiguration(adapter, options);
   const controller = new AbortController();
   let expire = () => {};
   const watchdog = setInterval(() => expire(), 25);
