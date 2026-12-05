@@ -436,6 +436,8 @@ type ClockSteps = {
   jumped?: () => void;
   /** Runs synchronously as each document's page starts, with the document's role. */
   started?: (role: unknown) => void;
+  /** Runs synchronously as the host lists windows, as a document probe does first. */
+  listed?: () => void;
 };
 /**
  * A page whose result arrives after a mocked-clock delay. Its late report can race the host's
@@ -466,6 +468,10 @@ class ClockDriver extends FakeDriver {
   override halt(): void {
     super.halt();
     this.gate?.resolve();
+  }
+  override async handles(): Promise<string[]> {
+    this.steps.listed?.();
+    return super.handles();
   }
   override async navigate(url: string, signal?: AbortSignal): Promise<void> {
     // A page holding its report sends it as the host navigates away, then the page is left.
@@ -630,17 +636,25 @@ type Poller = "run watchdog" | "result poll";
  * deadlines before the other poller.
  */
 function overlapSteps(host: SteppedHost, first: Poller): ClockSteps {
+  let probing = false;
   const runFirst = () => {
     host.tick();
     host.release();
   };
+  // The result poll decides as it resumes; the watchdog ticks once that poll probes the page.
   const resultFirst = () => {
+    probing = true;
     host.release();
-    setTimeout(() => host.tick(), 0);
+  };
+  const listed = () => {
+    if (!probing) return;
+    probing = false;
+    host.tick();
   };
   return {
     ready: () => host.nextPoll(),
     jumped: first === "run watchdog" ? runFirst : resultFirst,
+    listed,
   };
 }
 /**
@@ -649,6 +663,7 @@ function overlapSteps(host: SteppedHost, first: Poller): ClockSteps {
  */
 function cleanupSteps(host: SteppedHost) {
   return (clock: { now: number }): ClockSteps => ({
+    ready: () => host.nextPoll(false),
     started: (role) => {
       if (role !== "finish") return;
       clock.now += 10_000;
@@ -693,6 +708,41 @@ test(
   },
   clockTestTimeoutMs,
 );
+/**
+ * The run deadline passes while the case document retires: its retirement probe is the first
+ * window listing after the case navigation. The fake driver stays healthy, so the run records its
+ * own expiry and ends on its own reason, not on a lost driver.
+ */
+test("a run deadline that passes during document retirement ends the run with its own reason", () =>
+  fixture(async (root) => {
+    const clock = { now: 1_000_000 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = driver();
+    const handles = d.handles.bind(d);
+    let expired = false;
+    d.handles = async (signal?: AbortSignal) => {
+      if (d.navigations === 2 && !expired) {
+        expired = true;
+        clock.now += 10_001;
+        host.tick();
+        signal?.throwIfAborted();
+      }
+      return handles();
+    };
+    try {
+      const result = await runPageSuiteWith(adapter(), () => d, options(root), host);
+      expect(expired).toBe(true);
+      expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+        { category: "run-timeout", detail: "Absolute run deadline" },
+        { category: "host", detail: "run-timeout" },
+      ]);
+      expect(d.uncertain).toBe(false);
+      expect(d.stopCalls).toBe(1);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 
 for (const path of [
   "https://foreign/page",

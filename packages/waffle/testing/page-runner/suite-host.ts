@@ -140,7 +140,8 @@ export function serveCollector(
       } catch (error) {
         if (error instanceof ObservationClosed)
           return Response.json({ error: error.message }, { status: 410, headers });
-        if (!(error instanceof ReportRejected)) collector.fail("collector", String(error));
+        if (!(error instanceof ReportRejected))
+          collector.fail("collector", String(error), collector.active, error);
         return Response.json({ error: String(error) }, { status: 409, headers });
       }
     },
@@ -212,7 +213,7 @@ function bindConsoleFailure(
   if (!declared) return;
   if (!observation) throw new Error("Console observation unavailable");
   void observation.failure.then((error) =>
-    collector.fail("browser-observation", error.message, state),
+    collector.fail("browser-observation", error.message, state, error),
   );
   if (!observation.console || !observation.settleConsole)
     throw new Error("Console observation unavailable");
@@ -582,6 +583,7 @@ export async function runPageSuiteWith<R>(
   let cleaning: Promise<void> | undefined;
   const interrupted = () => {
     if (cleaning) return;
+    collector.terminate("interrupted", "interrupted");
     collector.fail("interrupted", "Run interrupted");
     application?.revoke("interrupted");
     controller.abort("interrupted");
@@ -646,30 +648,32 @@ export async function runPageSuiteWith<R>(
   if (options.signal?.aborted) interrupted();
   const signal = controller.signal;
   const runDeadline = started + budgets.run;
-  let verdict: string | undefined;
   let executing = true;
   let resultWait: { state: DocumentState; deadline: number } | undefined;
-  // The run's one terminal expiry. Whichever poller first sees a passed deadline settles it from
-  // the deadlines' instants, so the earliest expiry wins and every later observer reads it. A run
-  // expiry is recorded and aborts here; a result expiry is recorded by the document awaiting it.
+  // The run's one terminal outcome is `collector.terminal`. Whichever poller first sees a passed
+  // deadline settles it from the deadlines' instants, so the earliest expiry wins and every later
+  // observer reads it. A run expiry is recorded and aborts here; a result expiry is recorded by
+  // the document awaiting it.
   const decide = (): string | undefined => {
-    if (verdict || !executing || signal.aborted) return verdict;
+    if (collector.terminal || !executing) return collector.terminal?.kind;
     const now = performance.now();
     const result = resultWait;
     const resultAt =
       result && (result.state.terminalAt ?? now) >= result.deadline ? result.deadline : Infinity;
     if (now < runDeadline && resultAt === Infinity) return;
-    if (resultAt < runDeadline) return (verdict = "result-timeout");
-    verdict = "run-timeout";
+    if (resultAt < runDeadline)
+      return collector.terminate("result-timeout", new Error("result-timeout")).kind;
+    collector.terminate("run-timeout", "run-timeout");
     collector.fail("run-timeout", "Absolute run deadline");
     controller.abort("run-timeout");
-    return verdict;
+    return "run-timeout";
   };
   const execution: Execution = {
     decide,
     every,
     conclude: (kind) => {
-      if (executing) verdict ??= kind;
+      if (executing) collector.terminate(kind, new Error(kind));
+      return collector.terminal?.kind;
     },
     awaitResult: (state, deadline) => {
       const wait = { state, deadline };
@@ -852,7 +856,7 @@ export async function runPageSuiteWith<R>(
           execution: documentExecution,
         },
       );
-      await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures);
+      await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures, pause);
       operationSignal.throwIfAborted();
       if (!cleanupOnly) decide();
       operationSignal.throwIfAborted();
@@ -1089,8 +1093,6 @@ function overdueCategory(category: string, overdue: string): string {
 }
 /** The run's single terminal expiry decision, shared by every poller of an executing run. */
 type Execution = HostRun & {
-  /** Settles a document deadline as the expiry unless one is already settled. */
-  readonly conclude: (kind: string) => void;
   /** Arms the awaited document's result deadline until the returned disarm. */
   readonly awaitResult: (state: DocumentState, deadline: number) => () => void;
 };
@@ -1119,8 +1121,10 @@ async function awaitState(
     for (;;) {
       signal.throwIfAborted();
       const settled = settledExpiry(state, resultDeadline, execution);
-      // A run expiry has aborted `signal`.
+      // A run expiry or interruption has aborted `signal`.
       signal.throwIfAborted();
+      // Another poller settled and recorded the run's outcome; this document only ends with it.
+      if (settled && settled !== "result-timeout") throw new Error(settled);
       if (!settled && done()) return;
       const overdue = settled ?? collector.deadline(budgets, started);
       // The run deadline is the run's to settle against the result deadline, not this document's.
@@ -1128,6 +1132,7 @@ async function awaitState(
       if (overdue) {
         execution?.conclude(overdue);
         const category = await probeDocument(state, driver, signal);
+        throwIfTerminal(collector, signal);
         collector.fail(overdueCategory(category, overdue), overdue, state);
         throw new Error(overdue);
       }
@@ -1138,6 +1143,13 @@ async function awaitState(
   } finally {
     disarm?.();
   }
+}
+/**
+ * Rethrows the run's terminal reason when it aborted `signal`, so a probe that the run's end cut
+ * short is never recorded as a page or driver classification.
+ */
+function throwIfTerminal(collector: Collector, signal: AbortSignal): void {
+  if (signal.aborted && collector.consequence(signal.reason)) throw signal.reason;
 }
 function settledExpiry(
   state: DocumentState,
@@ -1186,8 +1198,10 @@ export async function retireDocument(
   driver: Omit<Driver, "press">,
   signal: AbortSignal,
   priorFailures = 0,
+  pause = (ms: number) => Bun.sleep(ms),
 ): Promise<void> {
   const classification = await probeDocument(state, driver, signal);
+  throwIfTerminal(collector, signal);
   if (classification !== "responsive") {
     collector.fail(classification, "Document lost before retirement", state);
     throw new Error(classification);
@@ -1203,7 +1217,7 @@ export async function retireDocument(
     }
     if (collector.failures.length > priorFailures)
       throw new Error("Sticky failure before retirement");
-    await Bun.sleep(25);
+    await pause(25);
   }
   throw new Error("Retirement barrier missing final report acknowledgement");
 }

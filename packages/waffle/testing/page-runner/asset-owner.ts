@@ -163,7 +163,7 @@ export class AssetOwner {
   }
   private failure(scope: Scope, error: unknown): void {
     scope.errors.push(error);
-    if (!this.sealed) this.collector.fail("asset", formatHostError(error), scope.state);
+    if (!this.sealed) this.collector.fail("asset", formatHostError(error), scope.state, error);
   }
   private held(
     scope: Scope,

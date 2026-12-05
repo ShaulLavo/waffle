@@ -991,6 +991,70 @@ for (const first of ["host command", "case monitor"] as const)
         now.mockRestore();
       }
     }));
+/** The failures a run recorded, without their group fields. */
+function failureList(result: { failures: readonly { category: string; detail: string }[] }) {
+  return result.failures.map(({ category, detail }) => ({ category, detail }));
+}
+/**
+ * The run deadline passes inside a dispatched keypress. Both the dispatch and the press see the
+ * run's abort; neither is a command failure, and the run records only its own expiry.
+ */
+test("a run deadline that passes during a dispatched keypress records no command failure", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    d.press = async (_key, control) => {
+      await control.dispatch(async () => {
+        clock.now += budgets.run + 1;
+        host.tick();
+        control.signal.throwIfAborted();
+      });
+    };
+    const a = adapter(async (hostCase) => {
+      await hostCase.press("Enter");
+      return true;
+    });
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "run-timeout", detail: "Absolute run deadline" },
+        { category: "host", detail: "run-timeout" },
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  }));
+/**
+ * The page's heartbeat expires inside a host callback and the case monitor sees it first; later
+ * the run deadline passes too and every poller ticks. The heartbeat is the run's one outcome: no
+ * run expiry follows, the liveness probe it starts records nothing more, and the case ends on it.
+ */
+test("a heartbeat expiry the case monitor sees is the run's only outcome", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    const a = adapter(async (hostCase) => {
+      clock.now = 1_101;
+      tickCaseMonitor(host);
+      clock.now = 5_101;
+      host.tick();
+      return aborted(hostCase.signal);
+    });
+    a.budgets = () => ({ ...budgets, case: 2_000 });
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "heartbeat-lost", detail: "Host case infrastructure deadline" },
+        { category: "host", detail: "Error: heartbeat-lost" },
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 test("allocation accepts the same 900-character prefix bound as ownedDatabase", () =>
   fixture(async (root) => {
     const prefix = "x".repeat(900),
