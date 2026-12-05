@@ -1,4 +1,4 @@
-import { expect, test, spyOn } from "bun:test";
+import { afterEach, expect, test, spyOn } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { MemoryGroups } from "../group/state.js";
 import {
@@ -78,6 +78,18 @@ const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
 function deferred() {
   return Promise.withResolvers<void>();
 }
+/**
+ * Releases what an abandoned fixture still holds. Bun abandons a timed-out test body without
+ * running its `finally`, so the real owner Worker, the filesystem ports and the swapped
+ * `globalThis.Worker` would outlive the test: every later fixture would build its owner from the
+ * fake constructor, and the live owner Worker would keep the process from exiting.
+ */
+const abandoned = new Set<() => void>();
+afterEach(() => {
+  for (const release of abandoned) release();
+  abandoned.clear();
+});
+
 async function until(check: () => boolean): Promise<void> {
   const deadline = performance.now() + 2000;
   while (!check()) {
@@ -122,6 +134,11 @@ async function fixture(
       | import("../proc/types.js").ProcessHandle
       | Promise<import("../proc/types.js").ProcessHandle>;
     hostOnly?: boolean;
+    /**
+     * Whether a fake guest answers its physical stop's SIGKILL by reporting exit, as a polling
+     * guest does; true by default. False leaves the broker to its bounded unwind wait.
+     */
+    unwinds?: boolean;
     shared?: boolean;
     typed?: boolean;
     processKind?: "process" | "thread";
@@ -140,6 +157,14 @@ async function fixture(
   const diagnostics: unknown[] = [];
   const reaped: number[] = [];
   const successors: StagedFixture[] = [];
+  const owners: Worker[] = [];
+  const release = () => {
+    abandoned.delete(release);
+    for (const owner of owners) owner.terminate();
+    for (const port of ports) port.close();
+    globalThis.Worker = previous;
+  };
+  abandoned.add(release);
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -193,7 +218,11 @@ async function fixture(
     reservations,
     onError: (error) => diagnostics.push(error),
     // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
-    processOwnerWorker: () => holdableOwner(ownerWorker(previous)(), launches),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(previous)();
+      owners.push(owner);
+      return holdableOwner(owner, launches);
+    },
     filesystem: spawnableFilesystem({
       connect(identity) {
         const pair = connectFilesystemIdentity(identity);
@@ -259,6 +288,7 @@ async function fixture(
       return options.acquired ? options.acquired(context).then(() => accepted) : accepted;
     },
   });
+  if (options.unwinds ?? true) unwindOnStop(broker, workers);
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 32 });
   const notices: WorkerProcessMessage[] = [];
   const pipeRegistry = new PipePublicationRegistry({
@@ -384,8 +414,7 @@ async function fixture(
       for (const fds of descriptors) fds.dispose();
       await broker.dispose();
     } finally {
-      for (const port of ports) port.close();
-      globalThis.Worker = previous;
+      release();
     }
   }
   return {
@@ -419,6 +448,25 @@ async function fixture(
     close,
     holdLaunches,
     deliverLaunch,
+  };
+}
+
+/**
+ * After the broker publishes a physical stop's SIGKILL, the stopped image's fake guest reports
+ * its exit from another task, as a guest polling its signal word would. Test-only reflection.
+ */
+function unwindOnStop(
+  broker: BrowserProcessBroker,
+  workers: readonly { request?: RuntimeWorkerRequest; stops: number; emit(data: unknown): void }[],
+): void {
+  const signals: { signalStop(pid: number): void } = Reflect.get(broker, "signals");
+  const publish = signals.signalStop.bind(signals);
+  signals.signalStop = (pid) => {
+    publish(pid);
+    const guest = workers.findLast(
+      (worker) => worker.request?.runtimeProcess?.pid === pid && worker.stops === 0,
+    );
+    if (guest) setTimeout(() => guest.emit({ type: "exit", code: 137, signal: 9 }));
   };
 }
 
@@ -1008,6 +1056,7 @@ test("a killed exec successor that claimed its bootstrap but has not reported ke
   let joining = false;
   let successor: { request: RuntimeWorkerRequest } | undefined;
   const f = await fixture({
+    unwinds: false,
     quiesce(identity) {
       if (identity.sections === successor?.request.filesystem.sections) joining = true;
       return waitForVfsQuiescence(identity);
@@ -1076,6 +1125,7 @@ test("a never-reported successor in a section of its transport's nested filesyst
   let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
   const f = await fixture({
     claims: (index) => index === 0,
+    unwinds: false,
     quiesce(identity) {
       if (identity.sections === successor?.request.filesystem.sections) joining = true;
       return waitForVfsQuiescence(identity);
@@ -2297,6 +2347,7 @@ async function stopTimed(options: { shared?: boolean; stop?: () => void } = {}) 
   const handles: import("../proc/types.js").ProcessHandle[] = [];
   const f = await fixture({
     ...options,
+    unwinds: false,
     wrap: (handle) => {
       handles.push(handle);
       return handle;
