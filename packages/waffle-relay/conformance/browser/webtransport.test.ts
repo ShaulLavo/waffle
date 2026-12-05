@@ -1,16 +1,20 @@
 // WebTransport rows in a headless browser: Chromium, or Firefox with RELAY_ENGINE=firefox. Each row
 // forces the WebTransport carrier by speaking it directly; nothing here can fall back to WebSocket.
-// Needs the Playwright engine and, for the TypeScript server, the native addon prebuild
-// (`bun scripts/prepare-native.ts`).
+// Requires the selected Playwright browser and a relay binary or image.
 import { afterAll, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { closeCodes } from "../contract.ts";
 import { join } from "node:path";
 import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../launcher.ts";
-import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
+import {
+  assertTargetReadBytes,
+  expectClean,
+  onTeardown,
+  row,
+  type RowContext,
+} from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
-import { serverRole } from "../support/role.ts";
 import {
   digestAfterFin,
   echo,
@@ -254,30 +258,14 @@ row(
     const status = await page.until(id, "s.end", 15_000);
     context.evidence("end", status.end);
     const close = await closeLog(server);
-    if (!context.divergence) {
-      expectReset(status.end, 3);
-      expect(close).toMatchObject({
-        reason: "drain-expired",
-        resetCode: 3,
-        carrier: "webtransport",
-      });
-      await clean(page, server, [destination]);
-      await server.stop();
-      return;
-    }
-    // Recorded TypeScript result: the wire reset is code 1 (target reset), while the log names
-    // carrier loss with reset code 3. As on WebSocket the admission may be left unreleased; record
-    // which one this run saw.
-    expectReset(status.end, 1);
-    expect(close).toMatchObject({ reason: "carrier-loss", resetCode: 3, carrier: "webtransport" });
-    await Bun.sleep(500);
-    const leaked = (await server.diagnostics()).activeStreams !== 0;
-    context.evidence("admissionLeaked", leaked);
-    await destination.settled(1);
-    await page.closeSessions();
-    // The leaked admission leaves relay.close() with unsettled cleanup, so the graceful stop exits 1
-    // exactly when it leaked. The stop still checks every port.
-    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
+    expectReset(status.end, 3);
+    expect(close).toMatchObject({
+      reason: "drain-expired",
+      resetCode: 3,
+      carrier: "webtransport",
+    });
+    await clean(page, server, [destination]);
+    await server.stop();
   },
   30_000,
 );
@@ -536,7 +524,7 @@ row(
   async (context) => {
     const destination = await target(silent);
     const sessionIdleTimeoutMs = 2_000;
-    const assertSessionIdle = sessionOutlivesPage && serverRole().server === "native";
+    const assertSessionIdle = sessionOutlivesPage;
     const { page, server, token } = await setup(
       { destinations: [destination.destination(HOST)] },
       assertSessionIdle ? { sessionIdleTimeoutMs } : true,
@@ -662,8 +650,8 @@ row(
     // Only Chromium writes a net log; elsewhere the session results above are the evidence. The
     // refusal is an answer, so the session fails before the page's 10 s ready cap.
     if (engine !== "chromium") {
-      if (!context.divergence) expect(result.error).not.toContain("not ready in 10 s");
-      await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+      expect(result.error).not.toContain("not ready in 10 s");
+      await server.stop();
       return;
     }
     const seen = {
@@ -674,19 +662,12 @@ row(
     expect(seen.allowed.states).toContain("CONNECTED");
     expect(seen.allowed.responseFrames).toBeGreaterThan(0);
     expect(seen.refused.states).not.toContain("CONNECTED");
-    if (context.divergence) {
-      // Recorded TypeScript result: the server never answers the CONNECT.
-      expect(seen.refused).toEqual({ states: ["CONNECTING"], responseFrames: 0 });
-    } else {
-      // The refusal is a response on the request stream that fails the session.
-      expect(seen.refused.responseFrames).toBeGreaterThan(0);
-      expect(seen.refused.states).toContain("FAILED");
-      expect(result.error).not.toContain("not ready in 10 s");
-    }
+    // The refusal is a response on the request stream that fails the session.
+    expect(seen.refused.responseFrames).toBeGreaterThan(0);
+    expect(seen.refused.states).toContain("FAILED");
+    expect(result.error).not.toContain("not ready in 10 s");
     const stopping = performance.now();
-    // Recorded TypeScript result: with the unanswered CONNECT outstanding, a graceful stop blocks
-    // in the QUIC library's stopServer and the process then dies by SIGSEGV, so it is killed.
-    await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+    await server.stop();
     context.evidence("stopMs", Math.round(performance.now() - stopping));
   },
   45_000,
@@ -744,39 +725,38 @@ row(
       credit: "manual",
       seed,
     });
-    const allowance = context.divergence ? STEP : 0;
-    const read = async () => {
+    const read = async (received: number) => {
       const [flow] = (await server.diagnostics()).flows;
       if (!flow) throw new Error("flow missing from diagnostics");
-      if (!context.divergence) expect(flow.targetReadBytes).not.toBeNull();
-      return {
-        flow,
-        read: flow.targetReadBytes ?? flow.payloadHandedToCarrier + flow.serverBufferedBytes,
-      };
+      assertTargetReadBytes(flow.targetReadBytes, received);
+      return flow;
     };
     await page.until(id, `s.received >= ${WINDOW}`, 10_000);
     await Bun.sleep(300);
-    const full = await read();
     let status = await page.status(id);
+    const full = await read(status.received);
     expect(status.received).toBe(WINDOW);
-    expect(full.read - status.released).toBeLessThanOrEqual(WINDOW + allowance);
+    expect(full.targetReadBytes - status.released).toBeLessThanOrEqual(WINDOW);
     await Bun.sleep(300);
-    expect((await read()).read).toBe(full.read);
-    const samples: object[] = [{ barrier: 0, released: status.released, targetRead: full.read }];
-    let previous = full.read;
+    const paused = await page.status(id);
+    expect((await read(paused.received)).targetReadBytes).toBe(full.targetReadBytes);
+    const samples: object[] = [
+      { barrier: 0, released: status.released, targetRead: full.targetReadBytes },
+    ];
+    let previous = full.targetReadBytes;
     for (let step = 1; step <= 4; step++) {
       await page.release(id, STEP);
       await page.until(id, `s.received >= ${WINDOW + step * STEP}`, 10_000);
       await Bun.sleep(200);
-      const after = await read();
       status = await page.status(id);
+      const after = await read(status.received);
       expect(status.received).toBe(WINDOW + step * STEP);
-      expect(after.read - previous).toBeLessThanOrEqual(STEP + allowance);
-      expect(after.read - status.released).toBeLessThanOrEqual(WINDOW + allowance);
-      expect(after.flow.creditApplied).toBe(status.creditHanded);
+      expect(after.targetReadBytes - previous).toBeLessThanOrEqual(STEP);
+      expect(after.targetReadBytes - status.released).toBeLessThanOrEqual(WINDOW);
+      expect(after.creditApplied).toBe(status.creditHanded);
       expect(status.creditHanded).toBe(status.released);
-      samples.push({ barrier: step, released: status.released, targetRead: after.read });
-      previous = after.read;
+      samples.push({ barrier: step, released: status.released, targetRead: after.targetReadBytes });
+      previous = after.targetReadBytes;
     }
     context.evidence("barriers", samples);
     await page.resume(id);
@@ -793,13 +773,6 @@ row(
   },
   60_000,
 );
-
-/**
- * Chromium rejects createBidirectionalStream when the peer's stream limit is used up. Firefox waits
- * for more stream credit, as the WebTransport spec says, so with the TypeScript server's 63 usable
- * streams the 64th open never settles while the other 63 stay open.
- */
-const creditWaits = engine === "firefox";
 
 type Admitted = { id: number; seed: number; size: number };
 
@@ -820,43 +793,6 @@ async function expectIntact(page: WtPage, admitted: readonly Admitted[]) {
   expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
 }
 
-/**
- * The TypeScript divergence under Firefox: 63 opens are admitted, the 64th waits for stream credit
- * without reaching the server, and it opens and completes once the other 63 have ended.
- */
-async function waitsForCredit(
-  context: RowContext,
-  page: WtPage,
-  destination: Target,
-  pending: readonly Promise<WtOpen>[],
-  seeds: readonly number[],
-) {
-  const settled: (WtOpen | undefined)[] = pending.map(() => undefined);
-  let count = 0;
-  let reached63: () => void = () => {};
-  const sixtyThree = new Promise<void>((resolve) => (reached63 = resolve));
-  pending.forEach((open, i) =>
-    open.then((result) => {
-      settled[i] = result;
-      count += 1;
-      if (count === 63) reached63();
-    }),
-  );
-  await sixtyThree;
-  const waiting = settled.flatMap((open, i) => (open ? [] : [i]));
-  context.evidence("waiting", waiting);
-  expect(waiting).toHaveLength(1);
-  const first = settled.flatMap((open, i) => (open ? admittedStream(open, seeds[i]!, i) : []));
-  expect(first).toHaveLength(63);
-  expect(destination.accepted).toHaveLength(63);
-  await expectIntact(page, first);
-  const last = waiting[0]!;
-  const late = admittedStream(await pending[last]!, seeds[last]!, last);
-  expect(late).toHaveLength(1);
-  expect(destination.accepted).toHaveLength(64);
-  await expectIntact(page, late);
-}
-
 row(
   "g5.wt.concurrency-64",
   "64 admitted streams doing I/O on one WebTransport session",
@@ -872,12 +808,6 @@ row(
     const pending = seeds.map((seed) =>
       page.open({ ...stream(server, token), session: "shared", seed }),
     );
-    if (context.divergence && creditWaits) {
-      await waitsForCredit(context, page, destination, pending, seeds);
-      await clean(page, server, [destination], 20_000);
-      await server.stop();
-      return;
-    }
     const opens = await Promise.all(pending);
     const refused = opens.flatMap((open, i) => (open.ok ? [] : [{ i, code: open.code }]));
     context.evidence("refused", refused);
@@ -886,13 +816,8 @@ row(
       opens.flatMap((open) => (open.error ? [open.error] : [])),
     );
     const admitted = opens.flatMap((open, i) => admittedStream(open, seeds[i]!, i));
-    if (context.divergence) {
-      // Recorded TypeScript result: exactly one stream is never created; the server refuses none.
-      expect(refused).toHaveLength(1);
-      expect(refused[0]!.code).toBe("stream");
-    } else {
-      expect(refused).toEqual([]);
-    }
+    expect(refused).toEqual([]);
+    expect(admitted).toHaveLength(64);
     expect(destination.accepted).toHaveLength(admitted.length);
     // Every admitted stream then completes its I/O intact.
     await expectIntact(page, admitted);
@@ -904,7 +829,7 @@ row(
 
 row(
   "g1.wt.rotation",
-  "certificate rotation: new hash advertised, old pin refused, WebSocket survives, live session per divergence",
+  "certificate rotation: new hash advertised, old pin refused, WebSocket survives, live session survives",
   async (context) => {
     const destination = await target(echo);
     const { page, server, token } = await setup(
@@ -968,11 +893,8 @@ row(
     await page.writeText(live, "live").catch(() => {});
     const liveStatus = await page.until(live, "s.end || s.text === 'live'", 10_000);
     context.evidence("liveSession", liveStatus.end ?? "survived");
-    // Recorded TypeScript result: the swap resets the live session with code 4 (shutdown/rotation).
-    if (context.divergence) expectReset(liveStatus.end, 4);
-    else
-      expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
-    for (const id of [fresh].concat(liveStatus.end ? [] : [live])) {
+    expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
+    for (const id of [fresh, live]) {
       await page.fin(id);
       await page.until(id, "s.end", 10_000);
     }

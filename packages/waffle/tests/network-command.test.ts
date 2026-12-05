@@ -52,6 +52,7 @@ for (const failed of [null, 0, 3])
     try {
       const exit = await completeNetworkCommand(["chromium", "firefox", "webkit"], {
         resultPath: path,
+        relayServer: () => "relay-server",
       });
       expect(exit === 0).toBe(failed === null);
       expect(calls.map((call) => call.suite)).toEqual(
@@ -120,7 +121,12 @@ test("command logs a failure raised outside a phase", async () => {
   const previous = process.env.NETWORK_SCRATCH_ROOT;
   process.env.NETWORK_SCRATCH_ROOT = join(root, "too-long-for-a-browser-unix-socket");
   try {
-    expect(await completeNetworkCommand(["chromium"], { resultPath: path })).toBe(2);
+    expect(
+      await completeNetworkCommand(["chromium"], {
+        resultPath: path,
+        relayServer: () => "relay-server",
+      }),
+    ).toBe(2);
     const saved = JSON.parse(await readFile(path, "utf8"));
     const terminal = JSON.parse(String(output.mock.calls.at(-1)?.[0]));
     expect(terminal.failure).toBe(saved.failure);

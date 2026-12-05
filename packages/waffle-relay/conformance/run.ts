@@ -7,6 +7,7 @@
 //   bun conformance/run.ts -- <command> [args...]
 //
 // Exits with the command's code; a command that died from a signal is a failure.
+import { relayServerBinary } from "../scripts/build-server.ts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +20,7 @@ if (!command.length) {
   process.stderr.write("usage: bun conformance/run.ts -- <command> [args...]\n");
   process.exit(2);
 }
+if (!process.env.WAFFLE_RELAY_SERVER_IMAGE) relayServerBinary();
 const root = mkdtempSync(join(scratchRoot(), "relay-conformance-run-"));
 const child = spawn(command[0]!, command.slice(1), {
   detached: true,

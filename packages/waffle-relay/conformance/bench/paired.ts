@@ -29,14 +29,21 @@ import { fileURLToPath } from "node:url";
 // widens every allowance.
 //
 //   bun conformance/bench/paired.ts --pairs 5 \
-//     --candidate "WAFFLE_RELAY_CONFORMANCE_SERVER=native WAFFLE_RELAY_SERVER_BIN=/path/to/bin" \
-//     --baseline "WAFFLE_RELAY_CONFORMANCE_SERVER=typescript" [--output session.json] -- <bench args>
+//     --candidate "WAFFLE_RELAY_SERVER_BIN=/path/to/candidate" \
+//     --baseline "WAFFLE_RELAY_SERVER_BIN=/path/to/baseline" [--output session.json] -- <bench args>
+//
+// Each side names exactly one server artifact, a binary (WAFFLE_RELAY_SERVER_BIN) or an image
+// (WAFFLE_RELAY_SERVER_IMAGE, pinned by digest). Artifact settings inherited from this process's
+// environment never reach a bench run, so they cannot replace either side. A candidate that is the
+// same artifact as its baseline (equal binary contents or the same image reference) rejects the
+// session before any run: the comparison would measure the baseline against itself.
 //
 // `--bench <script>` replaces run.ts (the meta test uses a stub).
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { describe } from "../support/describe.ts";
-import { serverRole } from "../support/role.ts";
+import { nativeRole } from "../support/role.ts";
 import { HEADROOM, MIN_HEADROOM_SECONDS } from "./load.ts";
 import { endpointRoles, transferBytes, workload } from "./workload.ts";
 
@@ -115,6 +122,27 @@ const environment = (text: string | undefined) =>
 const candidate = environment(option("--candidate"));
 const baseline = environment(option("--baseline"));
 
+/** The environment variables that select the server artifact a bench run starts. */
+const ARTIFACT_KEYS: readonly string[] = ["WAFFLE_RELAY_SERVER_BIN", "WAFFLE_RELAY_SERVER_IMAGE"];
+/** This process's environment without artifact settings; each side supplies its own. */
+const inherited = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !ARTIFACT_KEYS.includes(key)),
+);
+
+/** The one artifact a side runs: a binary's content hash or an image reference. */
+function artifact(env: Record<string, string>, side: Side): string {
+  const named = ARTIFACT_KEYS.filter((key) => env[key]);
+  if (named.length !== 1)
+    throw new Error(
+      `--${side} must set exactly one of ${ARTIFACT_KEYS.join(" or ")}, it sets ${named.length ? named.join(" and ") : "neither"}`,
+    );
+  const image = env.WAFFLE_RELAY_SERVER_IMAGE;
+  if (image) return `image ${image}`;
+  const binary = env.WAFFLE_RELAY_SERVER_BIN!;
+  if (!existsSync(binary)) throw new Error(`--${side} binary ${binary} does not exist`);
+  return `sha256 ${createHash("sha256").update(readFileSync(binary)).digest("hex")}`;
+}
+
 const finite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
@@ -160,7 +188,7 @@ function checkBytes(row: Row, label: string): void {
 /** Why a report's identity or workload is not the one this role asked for, or undefined. */
 function identityProblem(result: Bench, env: Record<string, string>): string | undefined {
   // A report from another implementation than the role asked for would compare the wrong thing.
-  const wanted = serverRole({ ...process.env, ...env });
+  const wanted = nativeRole;
   if (result.server !== wanted.server || result.runtime !== wanted.runtime)
     return `asked for ${wanted.server}/${wanted.runtime}, the report is from ${result.server}/${result.runtime}`;
   const stated = JSON.stringify({
@@ -185,7 +213,7 @@ function metrics(row: Row, label: string): [string, number][] {
 /** One bench run for `side`; throws when it cannot count as evidence for that side. */
 function bench(env: Record<string, string>, label: string, side: Side): Run {
   const run = spawnSync("bun", [script].concat(benchArgs), {
-    env: { ...process.env, ...env },
+    env: { ...inherited, ...env },
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -285,6 +313,12 @@ function verdict(statistic: number, floor: number, lowerBound: boolean) {
 }
 
 try {
+  const artifacts = {
+    candidate: artifact(candidate, "candidate"),
+    baseline: artifact(baseline, "baseline"),
+  };
+  if (artifacts.candidate === artifacts.baseline)
+    throw new Error(`candidate and baseline are the same artifact (${artifacts.candidate})`);
   const compared = session(candidate, "candidate", baseline, "candidate/baseline");
   const aa = session(baseline, "baseline", baseline, "A/A");
   const rows = expectedKeys.map((key) => {
@@ -312,6 +346,7 @@ try {
     pairs,
     candidate,
     baseline,
+    artifacts,
     benchArgs,
     aa: Object.fromEntries(aa.ratios),
     rows,

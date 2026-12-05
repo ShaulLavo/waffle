@@ -688,6 +688,10 @@ The flake did not reproduce on main: 3 instrumented full suites passed, with `op
 `packages/waffle-relay/tests/webtransport-certificate.test.ts` creates a certificate with `PATH`
 naming only an empty directory; on main it fails with `Executable not found in $PATH: "openssl"`.
 
+Superseded by the native relay cutover: the TypeScript server, its certificate code and that test
+are deleted. The relay tests now run the Rust server binary, which also makes its certificate in
+memory, and the test files build that binary once before their tests start.
+
 ## Network growth `buffer` control under a 2 GiB memory limit, 2026-12-05
 
 Status: Approved. Known bug, not fixed yet.

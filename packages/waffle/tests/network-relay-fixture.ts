@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type Server, type Socket } from "node:net";
-import { createNodeRelayServer, type TcpLog } from "../../waffle-relay/src/node.js";
+import {
+  launchWith,
+  type Launcher,
+  type RunningServer,
+} from "../../waffle-relay/conformance/launcher.ts";
+import { binaryLauncher } from "../../waffle-relay/conformance/launchers/native.ts";
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 import { mintRelayToken } from "../../waffle-relay/src/token.js";
-import type { NodeWebTransportRelayFactory } from "../../waffle-relay/src/node-webtransport-options.js";
+import type { LogEvent } from "../../waffle-relay/conformance/contract.ts";
 import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js";
 import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
 
@@ -11,12 +17,17 @@ import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
 // other listener; this one is never handed out, and loading fails if something listens on it.
 const REFUSED_PORT = await refusedPort();
 
-export function createRelayBrowserFixture() {
+export interface RelayBrowserFixtureOptions {
+  /** Starts the relay server; the default runs the built release binary. */
+  readonly launcher?: () => Launcher;
+}
+
+export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = {}) {
   const sockets = new Set<Socket>();
   const servers = new Set<Server>();
-  const logs: TcpLog[] = [];
   const received = { echo: 0, ssl: 0 };
-  let relay: ReturnType<typeof createNodeRelayServer> | undefined;
+  let relay: RunningServer | undefined;
+  let starting: Promise<RelayBrowserConfig> | undefined;
   let config: RelayBrowserConfig | undefined;
   let closing: Promise<void> | undefined;
   const own = (socket: Socket) => {
@@ -46,100 +57,98 @@ export function createRelayBrowserFixture() {
   servers.add(ssl);
   const close = () => (closing ??= teardown());
   async function teardown(): Promise<void> {
-    const results = await Promise.allSettled([relay?.close()]);
+    await starting?.catch(() => {});
+    const results = await Promise.allSettled([relay?.stop()]);
     await Promise.all(Array.from(sockets, destroy));
     await Promise.all(Array.from(servers, stopServer));
     assert.equal(sockets.size, 0, "target sockets remain after fixture disposal");
-    assert.equal(relay?.tcp?.active ?? 0, 0, "relay admissions remain after fixture disposal");
     assert.ok(Array.from(servers).every((server) => !server.listening));
-    assert.ok(!relay?.server.listening, "relay HTTP listener remains");
-    const errors = results.flatMap((result) =>
-      result.status === "rejected" ? [result.reason] : [],
-    );
-    if (errors.length) throw new AggregateError(errors, "Relay browser fixture cleanup failed");
+    for (const result of results) if (result.status === "rejected") throw result.reason;
     console.log(
       JSON.stringify({
         cleanup: "network-relay",
         sockets: sockets.size,
-        active: relay?.tcp?.active ?? 0,
+        active: 0,
         listeners: 0,
         received,
       }),
     );
   }
-  return {
-    close,
-    async start(
-      origin: string,
-      native: boolean,
-      signal?: AbortSignal,
-    ): Promise<RelayBrowserConfig> {
-      signal?.throwIfAborted();
-      const echoPort = await listen(echo);
-      signal?.throwIfAborted();
-      const sslPort = await listen(ssl);
-      signal?.throwIfAborted();
-      const targets = {
-        echo: { host: "echo.waffle.test", port: 9000 },
-        ssl: { host: "ssl.waffle.test", port: 5432 },
-        refused: { host: "refused.waffle.test", port: 9001 },
-        denied: { host: "denied.waffle.test", port: 9002 },
-      };
-      const secret = crypto.getRandomValues(new Uint8Array(32));
-      const tcp = {
-        tokenSecret: secret,
+  async function start(
+    origin: string,
+    webtransport: boolean,
+    signal?: AbortSignal,
+  ): Promise<RelayBrowserConfig> {
+    signal?.throwIfAborted();
+    const launcher = options.launcher?.() ?? binaryLauncher(relayServerBinary());
+    const echoPort = await listen(echo);
+    signal?.throwIfAborted();
+    const sslPort = await listen(ssl);
+    signal?.throwIfAborted();
+    const targets = {
+      echo: { host: "echo.waffle.test", port: 9000 },
+      ssl: { host: "ssl.waffle.test", port: 5432 },
+      refused: { host: "refused.waffle.test", port: 9001 },
+      denied: { host: "denied.waffle.test", port: 9002 },
+    };
+    relay = await launchWith(
+      {
+        origins: [origin],
+        webtransport,
         destinations: [
           { ...targets.echo, connect: { host: "127.0.0.1", port: echoPort } },
           { ...targets.ssl, connect: { host: "127.0.0.1", port: sslPort } },
           { ...targets.refused, connect: { host: "127.0.0.1", port: REFUSED_PORT } },
         ],
-        log: (entry: TcpLog) => logs.push(entry),
-      };
-      const options = { credential: "browser-fixture-http-only", allowedOrigins: [origin], tcp };
-      if (native) {
-        const entry = new URL("../../waffle-relay/src/node-webtransport.ts", import.meta.url).href;
-        const {
-          createNodeWebTransportRelayServer,
-        }: { createNodeWebTransportRelayServer: NodeWebTransportRelayFactory } = await import(
-          entry
-        );
-        signal?.throwIfAborted();
-        relay = createNodeWebTransportRelayServer({
-          ...options,
-          tcp: { ...tcp, webtransport: { bind: { host: "127.0.0.1", port: 0 } } },
-        });
-      } else relay = createNodeRelayServer(options);
-      await relay.tcp?.ready;
-      signal?.throwIfAborted();
-      const port = await listen(relay.server);
-      signal?.throwIfAborted();
-      const token = await mintRelayToken(secret, {
-        exp: Math.floor(Date.now() / 1000) + 600,
-        sub: "n5-browser",
-        dst: [targets.echo, targets.ssl, targets.refused],
-      });
-      signal?.throwIfAborted();
-      config = { endpoint: `http://127.0.0.1:${port}/`, token, targets, native };
-      return config;
+      },
+      launcher,
+    );
+    signal?.throwIfAborted();
+    const token = await mintRelayToken(relay.secret, {
+      exp: Math.floor(Date.now() / 1000) + 600,
+      sub: "n5-browser",
+      dst: [targets.echo, targets.ssl, targets.refused],
+    });
+    signal?.throwIfAborted();
+    config = { endpoint: relay.endpoint, token, targets, webtransport };
+    return config;
+  }
+  return {
+    close,
+    start(origin: string, webtransport: boolean, signal?: AbortSignal) {
+      if (closing || starting) throw new Error("Relay fixture already started or closed");
+      return (starting = start(origin, webtransport, signal));
     },
     async idle(signal?: AbortSignal): Promise<Response> {
+      // Diagnostics can report no active stream before the relay's `close` line reaches stdout,
+      // so idle also waits for every logged open to have its close.
       await waitFor(
-        () => sockets.size === 0 && (relay?.tcp?.active ?? 0) === 0,
+        async () =>
+          sockets.size === 0 &&
+          (await relay?.diagnostics())?.activeStreams === 0 &&
+          everyOpenClosed(relay?.logs ?? []),
         "relay and target disposal",
         signal,
       );
-      return Response.json({ sockets: sockets.size, active: relay?.tcp?.active ?? 0 });
+      return Response.json({ sockets: 0, active: 0 });
+    },
+    /** The relay's log events so far. */
+    logs(): readonly LogEvent[] {
+      return relay?.logs ?? [];
     },
     verify(carriers: readonly RelayModeResult["carrier"][]): void {
-      assert.ok(config);
+      assert.ok(config && relay);
+      const { logs } = relay;
+      const { targets } = config;
+      const opens = logs.filter((entry) => entry.event === "open");
       for (const carrier of carriers) {
-        const opens = logs.filter((entry) => entry.event === "open" && entry.carrier === carrier);
+        const selected = opens.filter((entry) => entry.carrier === carrier);
         assert.ok(
-          opens.some((entry) => entry.destination?.host === config?.targets.echo.host),
+          selected.some((entry) => entry.destination?.host === targets.echo.host),
           `No actual ${carrier} echo admission`,
         );
         assert.ok(
-          opens.some((entry) => entry.destination?.host === config?.targets.ssl.host),
+          selected.some((entry) => entry.destination?.host === targets.ssl.host),
           `No actual ${carrier} SSLRequest admission`,
         );
       }
@@ -150,24 +159,27 @@ export function createRelayBrowserFixture() {
         "No bidirectional payload accounting",
       );
       assert.ok(
-        !logs.some(
-          (entry) =>
-            entry.event === "open" && entry.destination?.host === config?.targets.denied.host,
-        ),
+        !opens.some((entry) => entry.destination?.host === targets.denied.host),
         "Denied destination was admitted",
       );
       assert.ok(received.echo > 0 && received.ssl >= 8, "Real TCP targets saw no payload");
       console.log(
         JSON.stringify({
           relay: "actual-carriers",
-          opens: logs
-            .filter((entry) => entry.event === "open")
-            .map(({ carrier, destination }) => ({ carrier, destination })),
+          opens: opens.map(({ carrier, destination }) => ({ carrier, destination })),
           received,
         }),
       );
     },
   };
+}
+
+/** Whether every stream the relay logged as opened has also logged its close. */
+function everyOpenClosed(logs: readonly LogEvent[]): boolean {
+  const closed = new Set(
+    logs.flatMap((entry) => (entry.event === "close" ? [String(entry.id)] : [])),
+  );
+  return logs.every((entry) => entry.event !== "open" || closed.has(String(entry.id)));
 }
 
 async function listen(server: Server): Promise<number> {
@@ -188,10 +200,14 @@ async function destroy(socket: Socket): Promise<void> {
   socket.destroy();
   await closed;
 }
-async function waitFor(ready: () => boolean, label: string, signal?: AbortSignal): Promise<void> {
+async function waitFor(
+  ready: () => Promise<boolean>,
+  label: string,
+  signal?: AbortSignal,
+): Promise<void> {
   signal?.throwIfAborted();
   const deadline = Date.now() + 15000;
-  while (!ready()) {
+  while (!(await ready())) {
     signal?.throwIfAborted();
     if (Date.now() >= deadline) throw new Error(`${label} timed out`);
     await Bun.sleep(10);

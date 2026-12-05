@@ -1,8 +1,7 @@
 // The launcher's stop: a graceful stop must end with exit 0, a SIGKILL stop by SIGKILL, or with the
-// status a row expects for a recorded divergence. A crash or another status fails the stop, and an
+// explicit status a row expects. A crash or another status fails the stop, and an
 // accepted status still fails when a reported port stayed bound. A server whose output pipes a
-// leftover process holds past its exit fails within the drain bound, with its scratch released. The TypeScript server's SIGSEGV on g5.wt.negative-origin went
-// unnoticed without this.
+// leftover process holds past its exit fails within the drain bound, with its scratch released.
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +27,6 @@ async function probe(
       stderr: "pipe",
       env: {
         ...inherited,
-        WAFFLE_RELAY_CONFORMANCE_SERVER: "native",
         WAFFLE_RELAY_SERVER_BIN: binary,
         CONFORMANCE_SCRATCH_ROOT: scratch,
         STUB_ON_TERM: onTerm,
@@ -107,4 +105,15 @@ test("a helper holding the output pipes past the server's exit fails the stop wi
   } finally {
     if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
   }
+}, 60_000);
+
+test("a binary without execute permission fails startup with its cause and releases its scratch", async () => {
+  const unexecutable = join(scratch, "server-0644");
+  writeFileSync(unexecutable, readFileSync(binary), { mode: 0o644 });
+  const result = (await probe("exit", "SIGTERM", { WAFFLE_RELAY_SERVER_BIN: unexecutable })) as {
+    launchError?: string;
+  };
+  expect(result.launchError).toContain(`server failed to start ${unexecutable}`);
+  expect(result.launchError).toContain("EACCES");
+  expect(readdirSync(scratch).filter((name) => name.startsWith("relay-conformance-"))).toEqual([]);
 }, 60_000);

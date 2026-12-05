@@ -681,9 +681,9 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle-relay",
     producer: "native-relay",
     commands: [],
-    buildRoute: "packages/waffle-relay/package.json",
+    buildRoute: "packages/waffle-relay/scripts/build-server.ts",
     status: "non-wasi-runtime",
-    reason: "Host-side WebTransport/WebSocket TCP relay package; no WASI guest binaries.",
+    reason: "Native host TCP relay binary, built separately from the npm client.",
   },
   {
     id: "program-support-crate",

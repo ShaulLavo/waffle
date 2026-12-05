@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createRelayConnect, type RelayConnectOptions } from "../src/tcp-client.js";
 import { encodeOpenHeader, parseOpen, OpenHeaderDecoder } from "../src/tcp-protocol.js";
-import { nativeResetCode, nativeResetReason } from "../src/webtransport-native.js";
 import {
   WebTransportCarrier,
   type WebTransportFactory,
@@ -188,21 +187,6 @@ test("session readiness and stream-creation hangs fall back within the complete 
     }
   }
 }, 9000);
-
-test("all native reset codes are normalized privately and other messages are carrier loss", () => {
-  for (const code of [1, 2, 3, 4] as const) {
-    expect(nativeResetReason(code)).toEqual({ code });
-    expect(nativeResetCode(new Error(`Resetstream with code:${code}`))).toBe(code);
-    expect(nativeResetCode(new Error(`StopSending with code:${code}`))).toBe(code);
-  }
-  for (const value of [
-    "Resetstream with code:0",
-    "Resetstream with code:5",
-    "prefix StopSending with code:2",
-    "Resetstream with code:3 token",
-  ])
-    expect(nativeResetCode(new Error(value))).toBeUndefined();
-});
 
 test("a caller abort after submitting the open header never creates a WebSocket", async () => {
   const raw = mockStream(new Uint8Array());
