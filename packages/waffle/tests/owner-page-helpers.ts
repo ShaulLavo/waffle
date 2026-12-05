@@ -196,10 +196,7 @@ export function publishRaw(
 }
 
 /** Publish an already described (possibly forged) plan for `client` and wait for its result. */
-async function publishPlan(
-  client: WorkerProcessClient,
-  plan: OwnerSpawnPlan,
-): Promise<number> {
+async function publishPlan(client: WorkerProcessClient, plan: OwnerSpawnPlan): Promise<number> {
   const { lane, id } = publishRaw(
     client.options.processOwner!,
     encodeOwnerRequest(plan.request),
