@@ -120,7 +120,7 @@ test("multiple insertions and deletions map later declarations without relying o
   expect(summary.matched.map(({ after }) => after.name)).toEqual(["start", "middle", "end"]);
 });
 
-test("a changed or moved declaration pairs with the only remaining same-named candidate", () => {
+test("a changed declaration pairs only with the lone same-named function in the same hunk", () => {
   const base = report(file("src/main.ts", [fn("signature", 2, 3), fn("moved", 10, 4)]));
   const current = report(file("src/main.ts", [fn("signature", 2, 25), fn("moved", 11, 5)]));
   const summary = summarizeChanges(base, current, changed("@@ -2 +2 @@"));
@@ -131,12 +131,74 @@ test("a changed or moved declaration pairs with the only remaining same-named ca
       after.cognitive,
       evidence,
     ]),
-  ).toEqual([
-    ["signature", 3, 25, "only-remaining-candidate"],
-    ["moved", 4, 5, "only-remaining-candidate"],
+  ).toEqual([["signature", 3, 25, "same-diff-hunk"]]);
+  // A line move the diff does not explain is not evidence of continuity.
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["moved", "no-counterpart"],
   ]);
-  expect(summary.baseOnly).toEqual([]);
-  expect(summary.currentOnly).toEqual([]);
+  expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["moved", "no-counterpart"],
+  ]);
+});
+
+test("a function removed in one hunk never pairs with one added in another", () => {
+  const ctor = (line: number, cognitive = 0) =>
+    fn("constructor", line, cognitive, { kind: "constructor" });
+  const arrow = (line: number, cognitive = 0) =>
+    fn("<anonymous>", line, cognitive, { kind: "arrow" });
+  const base = report(
+    file("src/main.ts", [
+      ctor(2, 1),
+      ctor(8),
+      fn("run", 12, 1, { children: [arrow(13, 1), arrow(20)] }),
+    ]),
+  );
+  const current = report(
+    file("src/main.ts", [ctor(5), ctor(7), fn("run", 12, 1, { children: [arrow(17), arrow(20)] })]),
+  );
+  // Lines 2-4 and 13 are deleted; lines 6-8 and 17 are inserted.
+  const summary = summarizeChanges(
+    base,
+    current,
+    changed("@@ -2,3 +1,0 @@\n@@ -8,0 +6,3 @@\n@@ -13 +12,0 @@\n@@ -17,0 +17 @@"),
+  );
+  expect(
+    summary.matched.map(({ before, after }) => [before.name, before.line, after.line]),
+  ).toEqual([
+    ["constructor", 8, 5],
+    ["run", 12, 12],
+    ["<anonymous>", 20, 20],
+  ]);
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.line, reason])).toEqual([
+    [2, "no-counterpart"],
+    [13, "no-counterpart"],
+  ]);
+  expect(summary.currentOnly.map(({ entry, reason }) => [entry.line, reason])).toEqual([
+    [7, "no-counterpart"],
+    [17, "no-counterpart"],
+  ]);
+});
+
+test("an unchanged declaration line does not pair across different matched parents", () => {
+  const base = report(
+    file("src/main.ts", [fn("parent", 1, 0, { children: [fn("evaluate", 2, 1)] })]),
+  );
+  const current = report(
+    file("src/main.ts", [
+      fn("parent", 1, 0, {
+        children: [fn("sibling", 2, 0, { children: [fn("evaluate", 3, 0)] })],
+      }),
+    ]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -1,0 +2 @@"));
+  expect(summary.matched.map(({ before }) => before.name)).toEqual(["parent"]);
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["evaluate", "no-counterpart"],
+  ]);
+  expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["sibling", "no-counterpart"],
+    ["evaluate", "unmatched-parent"],
+  ]);
 });
 
 test("repeated names in one scope pair by declaration line: constructors and overloads", () => {
@@ -183,7 +245,7 @@ test("repeated names in one scope pair by declaration line: constructors and ove
   expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
 });
 
-test("repeated names whose declarations changed stay ambiguous instead of guessing", () => {
+test("several same-named declarations in one changed hunk stay ambiguous instead of guessing", () => {
   const base = report(
     file("src/main.ts", [
       fn("over", 1, 1),
@@ -202,17 +264,20 @@ test("repeated names whose declarations changed stay ambiguous instead of guessi
     ]),
   );
   const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@\n@@ -10 +10 @@"));
-  expect(summary.matched.map(({ before }) => [before.name, before.line])).toEqual([["over", 1]]);
+  expect(
+    summary.matched.map(({ before, evidence }) => [before.name, before.line, evidence]),
+  ).toEqual([
+    ["over", 1, "unchanged-declaration-line"],
+    ["run", 10, "same-diff-hunk"],
+  ]);
   expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
     ["over", 2, "ambiguous-name"],
     ["over", 3, "ambiguous-name"],
-    ["run", 10, "ambiguous-name"],
-    ["run", 20, "ambiguous-name"],
+    ["run", 20, "no-counterpart"],
   ]);
   expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
     ["over", 2, "ambiguous-name"],
     ["over", 3, "ambiguous-name"],
-    ["run", 10, "ambiguous-name"],
   ]);
 });
 
@@ -310,14 +375,14 @@ test("a changed declaration still anchors its children, including an anonymous w
   expect(
     summary.matched.map(({ before, after, evidence }) => [before.name, after.line, evidence]),
   ).toEqual([
-    ["scriptLaunch", 1, "only-remaining-candidate"],
+    ["scriptLaunch", 1, "same-diff-hunk"],
     ["<anonymous>", 9, "unchanged-declaration-line"],
     ["fallback", 10, "unchanged-declaration-line"],
   ]);
   expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
 });
 
-test("anonymous callbacks whose declarations changed pair only when a single candidate remains", () => {
+test("anonymous callbacks in a changed hunk pair only when each side has one", () => {
   const arrow = (line: number, cognitive = 0) =>
     fn("<anonymous>", line, cognitive, { kind: "arrow" });
   const base = report(
@@ -329,7 +394,7 @@ test("anonymous callbacks whose declarations changed pair only when a single can
   const one = summarizeChanges(base, single, changed("@@ -2 +2 @@"));
   expect(one.matched.map(({ after, evidence }) => [after.line, evidence])).toEqual([
     [1, "unchanged-declaration-line"],
-    [2, "only-remaining-candidate"],
+    [2, "same-diff-hunk"],
     [3, "unchanged-declaration-line"],
   ]);
   const both = report(

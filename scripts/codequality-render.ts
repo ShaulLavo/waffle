@@ -153,7 +153,7 @@ function changedFunctions(lines: string[], comparison: Comparison, limit: number
     "",
     "This includes unchanged functions in changed files. cccc supplies start lines, not body ranges; the report does not claim exact changed-body attribution.",
     "",
-    "A pair is a function of the same kind and name whose declaration line the diff leaves unchanged, or, when the declaration changed, the only unpaired function of that kind and name under the matched parent on both sides. Ambiguous candidates remain separate; file moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
+    "A pair is a function of the same kind and name under matched parents, declared on a line the diff leaves unchanged or, when both declarations sit in the same changed hunk, the only such function there on each side. Ambiguous candidates remain separate; file moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
     "",
     sources.currentRevision
       ? `Current source: commit \`${sources.currentRevision}\`. Base source: merge base \`${sources.baseRevision}\`.`

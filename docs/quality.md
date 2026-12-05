@@ -97,20 +97,25 @@ from the same measurements, without running the analyzer again. `--json` also
 retains complete data regardless of the Markdown preview size. The top twenty
 repository hotspots remain a bounded background view.
 
-Matching runs in two passes within one file path. First, each base function is
-mapped through the Git diff: when its declaration line is unchanged, it pairs with
-the current function of the same kind and name that starts on the mapped line
-(`unchanged-declaration-line`). Several functions of the same kind and name on one
-unchanged line pair in source order. This anchors anonymous callbacks, repeated
-names such as class constructors, and functions nested in anonymous callbacks,
-because an unchanged line holds the same text. Second, a function whose
-declaration line changed or moved pairs with the only unpaired function of the
-same kind and name under its matched parent, when that candidate is also unique on
-the base side (`only-remaining-candidate`). Anything else stays unmatched with a
-reason: `no-counterpart` (no candidate remains), `ambiguous-name` or `anonymous`
-(several candidates remain), or `unmatched-parent` (its enclosing function has no
-pair). File renames are
-shown as additions and deletions. Type changes, and files removed from the index
+Matching walks each changed file from the top level down. Functions are compared
+only with functions of the same kind and name under the parent they already
+matched (or at the top level), and each is placed by its declaration line:
+
+- On a line the Git diff leaves unchanged, it pairs with the function declared on
+  the mapped line (`unchanged-declaration-line`). An unchanged line holds the same
+  text, so this anchors anonymous callbacks and repeated names such as class
+  constructors and overloads. Several on one line pair in source order, only when
+  both sides have the same number.
+- Inside a changed hunk, it pairs only when it and its counterpart are the only
+  function of that kind and name in that hunk on each side (`same-diff-hunk`), as
+  when a signature is edited in place. A function removed in one hunk never pairs
+  with one added in another.
+
+Anything else stays unmatched with a reason: `no-counterpart` (nothing of that kind
+and name in the same place on the other side), `ambiguous-name` or `anonymous`
+(several candidates in the same place), `unmatched-parent` (its enclosing function
+has no pair), or `no-line-map` (a same-named function exists but the file has no
+line map). File renames are shown as additions and deletions. Type changes, and files removed from the index
 but recreated in the working tree, are reported as `replaced` and stay unmatched.
 Extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
 section includes all functions in a changed file, including functions whose bodies

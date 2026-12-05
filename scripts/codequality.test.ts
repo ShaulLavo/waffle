@@ -425,6 +425,97 @@ function reasons(entries: ChangeSummary["currentOnly"], path: string) {
   return entries.filter((item) => item.entry.path === path).map((item) => item.reason);
 }
 
+test("CLI keeps real additions and removals apart when Git preserves only a declaration line", () => {
+  fixture((root) => {
+    const lines = (...source: string[]) => `${source.join("\n")}\n`;
+    writeFileSync(
+      join(root, "classes.ts"),
+      lines(
+        "export class FileReader {",
+        "  constructor(path: string) {",
+        "    if (path) this.path = path;",
+        "  }",
+        '  path = "";',
+        "}",
+        "export class Keep {",
+        "  constructor() {}",
+        "}",
+      ),
+    );
+    writeFileSync(
+      join(root, "scopes.ts"),
+      lines(
+        "export function parent() {",
+        "function evaluate(",
+        "  path: string,",
+        "): number {",
+        "  return path ? path.length : 0;",
+        "}",
+        "return evaluate;",
+        "}",
+      ),
+    );
+    const base = commitFixture(root);
+    writeFileSync(
+      join(root, "classes.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = "";',
+        "}",
+        "export class Keep {",
+        "  constructor() {}",
+        "}",
+        "export class SocketWriter {",
+        "  constructor(port: number) {}",
+        "}",
+      ),
+    );
+    writeFileSync(
+      join(root, "scopes.ts"),
+      lines(
+        "export function parent() {",
+        "function sibling() {",
+        "function evaluate(",
+        "  port: number,",
+        "): number {",
+        "  return port;",
+        "}",
+        "return evaluate;",
+        "}",
+        "return sibling;",
+        "}",
+      ),
+    );
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const { changes }: Comparison = JSON.parse(result.stdout);
+    const rows = (entries: ChangeSummary["currentOnly"]) =>
+      entries.map(({ entry, reason }) => [entry.path, entry.name, entry.line, reason]);
+    expect(
+      changes.matched.map(({ before, after }) => [
+        before.path,
+        before.name,
+        before.line,
+        after.line,
+      ]),
+    ).toEqual([
+      ["classes.ts", "constructor", 8, 5],
+      ["scopes.ts", "parent", 1, 1],
+    ]);
+    expect(rows(changes.baseOnly)).toEqual([
+      ["classes.ts", "constructor", 2, "no-counterpart"],
+      ["scopes.ts", "evaluate", 2, "no-counterpart"],
+    ]);
+    expect(rows(changes.currentOnly)).toEqual([
+      ["classes.ts", "constructor", 8, "no-counterpart"],
+      ["scopes.ts", "sibling", 2, "no-counterpart"],
+      ["scopes.ts", "evaluate", 3, "unmatched-parent"],
+    ]);
+  });
+});
+
 test("CLI reports a symlink replaced by source as present on both sides without a line map", () => {
   fixture((root) => {
     writeFileSync(join(root, "target.ts"), simpleSource);
