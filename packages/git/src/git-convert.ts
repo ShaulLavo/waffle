@@ -2,6 +2,7 @@ import * as git from "#isomorphic-git";
 import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
 import { configBool, GitFailure, type GitContext } from "./git-context";
+import { nestedRepository } from "./git-nested";
 import { wildmatch } from "./git-wildmatch";
 import type { GitFilesystem } from "./git-types";
 
@@ -19,6 +20,11 @@ interface GitCommandHooks {
   check(path: string): Promise<void>;
   /** The index the command's preflight read: each path's stage-0 object, else stage 2. */
   readonly index: IndexBlobs;
+  /**
+   * Whether the work-tree directory at the absolute `path` holds a repository of its own,
+   * which the status walk lists as one untracked entry and never enters.
+   */
+  nestedRepository(path: string): Promise<boolean>;
 }
 
 /** The caller's filesystem as `commandFilesystem` returns it. */
@@ -48,6 +54,7 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
     fileMode: settings.fileMode,
     index,
     toGit: convert,
+    nestedRepository: (path) => nestedRepository(context.fs, path, context.gitdir),
     async check(path) {
       if (settings.safecrlf === "off") return;
       const absolute = `${context.dir === "/" ? "" : context.dir}/${path}`;

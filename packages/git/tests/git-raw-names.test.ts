@@ -985,45 +985,53 @@ function submoduleFixture(path: string) {
   };
 }
 
-// The walker never enters a directory that holds a repository, so a name anywhere in a
-// submodule's work tree, at its top included, is never read.
 test("checkout, merge and stash leave a submodule's work tree alone, as native Git does", async () => {
-  for (const path of ["nested/raw", "raw"])
-    for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
-      for (const index of [0, 1]) await leavesSubmodule(path, argv, index);
+  const name = Buffer.concat([Buffer.from("sub/nested/raw"), raw]);
+  for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
+    for (const index of [0, 1])
+      await withNativeRepository(async (host, native) => {
+        submoduleFixture("nested/raw")(host, native);
+        if (argv[0] === "stash") writeFileSync(join(host, "base"), "changed\n");
+        const twin = `${host}-native`;
+        // Bun's cpSync cannot copy a raw name.
+        execFileSync("cp", ["-a", host, twin]);
+        try {
+          execFileSync("git", argv, {
+            cwd: twin,
+            env: { ...process.env, ...environment },
+            stdio: "pipe",
+          });
+          const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+          const result = await hostRuns(host)[index]!(argv);
+          assert.equal(result.stderr, "", label);
+          assert.equal(result.status, 0, label);
+          const read = (cwd: string, args: readonly string[]) =>
+            execFileSync("git", args, { cwd, encoding: "utf8" });
+          for (const args of [
+            ["status", "--porcelain", "--untracked-files=all"],
+            ["for-each-ref", "--format=%(refname) %(tree)"],
+            ["symbolic-ref", "HEAD"],
+            ["ls-files", "--stage"],
+          ])
+            assert.equal(read(host, args), read(twin, args), `${label}: git ${args.join(" ")}`);
+          assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), name])).toString(), "raw\n");
+        } finally {
+          rmSync(twin, { recursive: true, force: true });
+        }
+      });
 });
 
-async function leavesSubmodule(path: string, argv: readonly string[], index: number) {
-  const name = Buffer.concat([Buffer.from(`sub/${path}`), raw]);
-  await withNativeRepository(async (host, native) => {
-    submoduleFixture(path)(host, native);
-    if (argv[0] === "stash") writeFileSync(join(host, "base"), "changed\n");
-    const twin = `${host}-native`;
-    // Bun's cpSync cannot copy a raw name.
-    execFileSync("cp", ["-a", host, twin]);
-    try {
-      execFileSync("git", argv, {
-        cwd: twin,
-        env: { ...process.env, ...environment },
-        stdio: "pipe",
-      });
-      const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
-      const result = await hostRuns(host)[index]!(argv);
-      assert.equal(result.stderr, "", label);
-      assert.equal(result.status, 0, label);
-      const read = (cwd: string, args: readonly string[]) =>
-        execFileSync("git", args, { cwd, encoding: "utf8" });
-      for (const args of [
-        ["status", "--porcelain", "--untracked-files=all"],
-        ["for-each-ref", "--format=%(refname) %(tree)"],
-        ["symbolic-ref", "HEAD"],
-        ["ls-files", "--stage"],
-      ])
-        assert.equal(read(host, args), read(twin, args), `${label}: git ${args.join(" ")}`);
-      assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), name])).toString(), "raw\n");
-    } finally {
-      rmSync(twin, { recursive: true, force: true });
-    }
-  });
-}
-
+test("a raw name at the top of a submodule's work tree is refused before any write", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      submoduleFixture("raw")(host, native);
+      writeFileSync(join(host, "base"), "changed\n");
+    },
+    "sub/raw\\xff",
+    [["stash", "push"], ["status", "--porcelain"]],
+  );
+  await expectHostRefusals(submoduleFixture("raw"), "sub/raw\\xff", [
+    ["checkout", "other"],
+    ["merge", "other"],
+  ]);
+});

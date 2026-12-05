@@ -7,6 +7,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  symlinkSync,
+  chmodSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -62,6 +65,39 @@ function committed(git: Native, path: string) {
 }
 
 /**
+ * Branch `other` tracks `sub/t`; on `main`, `sub` is a nested repository with `t` edited since
+ * its commit, which checking out `other` would overwrite.
+ */
+function incoming(git: Native, dir: string) {
+  base(git);
+  git("checkout", "-q", "-b", "other");
+  write(dir, "sub/t", "other\n");
+  git("add", "sub/t");
+  git("commit", "-q", "-m", "other");
+  git("checkout", "-q", "main");
+  nested(git, dir);
+  write(dir, "sub/t", "edited\n");
+}
+
+/** HEAD has `sub/t`, which the index no longer has, and `sub` is now a nested repository. */
+function replacedFiles(git: Native, dir: string) {
+  write(dir, "sub/t", "t\n");
+  git("add", "sub/t");
+  git("commit", "-q", "-m", "t");
+  git("rm", "-q", "--cached", "sub/t");
+  committed(git, "sub");
+}
+
+/** HEAD and the index have a file `sub`, which a nested repository replaced. */
+function replacedFile(git: Native, dir: string) {
+  write(dir, "sub", "s\n");
+  git("add", "sub");
+  git("commit", "-q", "-m", "s");
+  rmSync(join(dir, "sub"));
+  committed(git, "sub");
+}
+
+/**
  * Every work-tree entry with its bytes' digest. Inside a `.git` only the entry itself is listed:
  * a nested repository's own metadata holds stat data that differs between the two copies.
  */
@@ -73,6 +109,7 @@ function worktree(dir: string, base = ""): string[] {
       if (path === ".git") return [];
       if (name === ".git") return [`${path}`];
       const stats = lstatSync(join(dir, path));
+      if (stats.isSymbolicLink()) return [`${path} -> ${readlinkSync(join(dir, path))}`];
       if (stats.isDirectory()) return [`${path}/`].concat(worktree(dir, path));
       return [`${path} ${createHash("sha1").update(readFileSync(join(dir, path))).digest("hex")}`];
     });
@@ -96,11 +133,16 @@ interface Case {
   readonly name: string;
   readonly setup: (git: Native, dir: string) => void;
   readonly argv: readonly string[];
-  /** Waffle's `stash push` does not print native's `Saved working directory` line yet. */
+  /**
+   * Leave the messages out: Waffle's `stash push` does not print native's `Saved working
+   * directory` line yet (`stdout`), and its checkout refuses with its own words (`messages`).
+   */
   readonly stdout?: false;
+  readonly messages?: false;
+  readonly skip?: boolean;
 }
 
-async function compare({ setup, argv, stdout }: Case) {
+async function compare({ setup, argv, stdout, messages }: Case) {
   const root = mkdtempSync(join(tmpdir(), "waffle-git-nested-"));
   try {
     const results = [];
@@ -119,7 +161,9 @@ async function compare({ setup, argv, stdout }: Case) {
               env: environment,
             });
       const result = state(dir, run);
-      results.push(stdout === false ? { ...result, stdout: "" } : result);
+      if (stdout === false || messages === false) result.stdout = "";
+      if (messages === false) result.stderr = "";
+      results.push(result);
     }
     assert.deepEqual(results[1], results[0]);
   } finally {
@@ -261,6 +305,177 @@ const cases: readonly Case[] = [
     argv: ["stash", "push", "-u"],
     stdout: false,
   },
+  {
+    name: "checkout refuses to overwrite an edited file in a nested repository",
+    setup: (git, dir) => incoming(git, dir),
+    argv: ["checkout", "other"],
+    messages: false,
+  },
+  {
+    name: "switch refuses to overwrite an edited file in a nested repository",
+    setup: (git, dir) => incoming(git, dir),
+    argv: ["switch", "other"],
+    messages: false,
+  },
+  {
+    name: "a fast-forward merge refuses to overwrite an edited file in a nested repository",
+    setup: (git, dir) => incoming(git, dir),
+    argv: ["merge", "other"],
+    messages: false,
+  },
+  {
+    name: "status hides a nested repository a directory-only rule ignores",
+    setup: (git, dir) => (nested(git, dir), write(dir, ".gitignore", "sub/\n")),
+    argv: status,
+  },
+  {
+    name: "add -A skips a nested repository a directory-only rule ignores",
+    setup: (git, dir) => (nested(git, dir), write(dir, ".gitignore", "sub/\n")),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "stash push -u leaves an ignored nested repository out",
+    setup: (git, dir) => {
+      nested(git, dir);
+      write(dir, ".gitignore", "sub/\n");
+      git("add", ".gitignore");
+      base(git);
+    },
+    argv: ["stash", "push", "-u"],
+    stdout: false,
+  },
+  {
+    name: "status hides a nested repository below an ignored directory",
+    setup: (git, dir) => (committed(git, "d/sub"), write(dir, ".gitignore", "d/\n")),
+    argv: status,
+  },
+  {
+    name: "add -A skips a nested repository below an ignored directory",
+    setup: (git, dir) => (committed(git, "d/sub"), write(dir, ".gitignore", "d/\n")),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add stages a linked work tree's HEAD through its commondir",
+    setup: (git, dir) => {
+      const source = join(dir, "..", "source");
+      committed(git, source);
+      git("-C", source, "worktree", "add", "-q", join(dir, "sub"));
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status lists a nested repository beside the files HEAD has in it",
+    setup: (git, dir) => replacedFiles(git, dir),
+    argv: status,
+  },
+  {
+    name: "add -A stages a nested repository where HEAD has files",
+    setup: (git, dir) => replacedFiles(git, dir),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status shows a tracked file a nested repository replaced as changed in type",
+    setup: (git, dir) => replacedFile(git, dir),
+    argv: status,
+  },
+  {
+    name: "add -A stages the gitlink of a nested repository that replaced a tracked file",
+    setup: (git, dir) => replacedFile(git, dir),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add -A stages the gitlink of a nested repository that replaced a file only HEAD has",
+    setup: (git, dir) => (replacedFile(git, dir), git("rm", "-q", "--cached", "sub")),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status enters a directory whose .git links to an empty directory",
+    setup: (_, dir) => {
+      mkdirSync(join(dir, "sub"));
+      mkdirSync(join(dir, "empty"));
+      symlinkSync("../empty", join(dir, "sub/.git"));
+      write(dir, "sub/t", "t\n");
+    },
+    argv: status,
+  },
+  {
+    name: "add enters a directory whose .git links to the work tree's own gitdir",
+    setup: (_, dir) => {
+      mkdirSync(join(dir, "sub"));
+      symlinkSync("../.git", join(dir, "sub/.git"));
+      write(dir, "sub/t", "t\n");
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status lists a nested repository whose gitfile cannot be read",
+    setup: (_, dir) => {
+      write(dir, "sub/.git", "gitdir: x\n");
+      chmodSync(join(dir, "sub/.git"), 0);
+      write(dir, "sub/t", "t\n");
+    },
+    argv: status,
+    skip: process.getuid?.() === 0,
+  },
+  {
+    name: "add refuses a nested HEAD of the null object ID",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      write(dir, "sub/.git/HEAD", `${"0".repeat(40)}\n`);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add refuses a nested HEAD with bytes after its object ID",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      write(dir, "sub/.git/HEAD", `${git("-C", "sub", "rev-parse", "HEAD").trim()}junk\n`);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add takes a nested HEAD whose object ID a space ends",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      write(dir, "sub/.git/HEAD", `${git("-C", "sub", "rev-parse", "HEAD").trim()} junk\n`);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "stash push -u keeps a nested repository whose gitfile path ends in a space",
+    setup: (git, dir) => {
+      git("init", "-q", "--separate-git-dir", join(dir, "..", "meta "), "sub");
+      git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
+      write(dir, "sub/t", "t\n");
+      base(git);
+    },
+    argv: ["stash", "push", "-u"],
+    stdout: false,
+  },
+  {
+    name: "stash push -u keeps a nested repository whose gitfile reaches it through a link",
+    setup: (git, dir) => {
+      mkdirSync(join(dir, "../x/y"), { recursive: true });
+      git("init", "-q", "--separate-git-dir", join(dir, "../x/meta"), "sub");
+      git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
+      symlinkSync("../../x/y", join(dir, "sub/alias"));
+      write(dir, "sub/.git", "gitdir: alias/../meta\n");
+      write(dir, "sub/t", "t\n");
+      base(git);
+    },
+    argv: ["stash", "push", "-u"],
+    stdout: false,
+  },
+  {
+    name: "add ranks an operand written sub/. as naming the nested repository",
+    setup: (git, dir) => nested(git, dir),
+    argv: ["add", "sub/.", "sub/t"],
+  },
+  {
+    name: "status ranks an operand written sub/. as naming the nested repository",
+    setup: (git, dir) => nested(git, dir),
+    argv: status.concat("sub/.", "sub/t"),
+  },
 ];
 
-for (const item of cases) test(item.name, () => compare(item));
+for (const item of cases) test(item.name, { skip: item.skip }, () => compare(item));

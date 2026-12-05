@@ -730,68 +730,41 @@ function parseBuffer(buffer) {
     // files read as the outer repository's: `status` listed them, `add` staged them as regular
     // files, and `stash push -u` saved them into the outer stash and deleted them. Native
     // `treat_directory` (dir.c) enters a directory the index has entries under; any other
-    // directory holding a repository is one untracked entry that no command enters.
-    pristine: `class GitWalkerFs {`,
-    patched: `// Waffle: native is_nonbare_repository_dir (setup.c): whether the directory
-// \`path\` holds a repository of its own, as a \`.git\` directory is_git_directory accepts,
-// a \`.git\` file naming one, or a \`.git\` file that cannot be read.
-const nestedRepository = async (fs, path) => {
-  const dotgit = \`\${path}/.git\`;
-  const stats = await fs.lstat(dotgit);
-  if (!stats) return false
-  if (stats.isDirectory()) return gitDirectory(fs, dotgit)
-  const text = await fs.read(dotgit, 'utf8');
-  if (text === null) return true
-  if (!text.startsWith('gitdir: ')) return false
-  const named = text.slice('gitdir: '.length).replace(/[\\t\\n\\v\\f\\r ]+$/, '');
-  if (!named) return false
-  return gitDirectory(fs, named.startsWith('/') ? named : join(path, named))
-};
-
-// Waffle: native is_git_directory: a valid HEAD, then \`objects\` and \`refs\` in the common
-// directory, which \`commondir\` names when it exists.
-const gitDirectory = async (fs, dir) => {
-  if (!(await validHead(fs, \`\${dir}/HEAD\`))) return false
-  const common = await fs.read(\`\${dir}/commondir\`, 'utf8');
-  let base = dir;
-  if (common !== null) {
-    const named = common.replace(/[\\n\\r]+$/, '');
-    base = named.startsWith('/') ? named : join(dir, named);
-  }
-  return (await fs.exists(\`\${base}/objects\`)) && (await fs.exists(\`\${base}/refs\`))
-};
-
-// Waffle: native validate_headref: a link to \`refs/\`, \`ref:\` and a name under \`refs/\`, or an
-// object ID, read from the first 255 bytes.
-const validHead = async (fs, path) => {
-  const stats = await fs.lstat(path);
-  if (!stats) return false
-  if (stats.isSymbolicLink()) {
-    const target = await fs.readlink(path);
-    return target !== null && target.toString().startsWith('refs/')
-  }
-  const text = await fs.read(path, 'utf8');
-  if (text === null) return false
-  const head = text.slice(0, 255);
-  if (head.startsWith('ref:') && head.slice(4).replace(/^[\\t\\n\\r ]+/, '').startsWith('refs/')) {
-    return true
-  }
-  return /^[0-9a-fA-F]{40}/.test(head)
-};
-
-class GitWalkerFs {`,
+    // directory holding a repository is one untracked entry that the untracked walk never
+    // enters. Only `statusMatrix` asks for that: checkout's walk still looks inside, so an
+    // incoming tracked path there is checked against what the work tree holds.
+    pristine: `function WORKDIR({ refresh = true } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh })`,
+    patched: `function WORKDIR({ refresh = true, nested = false } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
+  },
+  {
+    pristine: `  constructor({ fs, dir, gitdir, cache, refresh = true }) {
+    this.fs = fs;`,
+    patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
+    // Waffle: list a repository inside the work tree as one entry; see readdir.
+    this.nested = nested;
+    this.fs = fs;`,
   },
   {
     pristine: `  async readdir(entry) {
     if ((await entry.type()) !== 'tree') return null
     const filepath = entry._fullpath;
 `,
-    patched: `  // Waffle: the directories the index has entries under, read once per walk.
+    patched: `  // Waffle: the directories the index has entries under, and its gitlinks, whose submodule
+  // work tree the walk lists as before, read once per walk.
   async _indexDirectories() {
     const { fs, gitdir, cache } = this;
     this._directories ??= GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const directories = new Set();
-      for (const path of index.entriesMap.keys()) {
+      for (const [path, entry] of index.entriesMap) {
+        if (entry.mode === 0o160000) directories.add(path);
         let end = path.lastIndexOf('/');
         while (end > 0 && !directories.has(path.slice(0, end))) {
           directories.add(path.slice(0, end));
@@ -806,10 +779,12 @@ class GitWalkerFs {`,
   async readdir(entry) {
     if ((await entry.type()) !== 'tree') return null
     const filepath = entry._fullpath;
-    // Waffle: native treat_directory. A directory the index has nothing under that holds a
-    // repository of its own is one untracked entry, which no walk enters.
-    if (filepath !== '.' && !(await this._indexDirectories()).has(filepath)) {
-      if (await nestedRepository(this.fs, join(this.dir, filepath))) {
+    // Waffle: native treat_directory. A directory the index has nothing under and no gitlink
+    // for that holds a repository of its own (the nestedRepository hook) is one untracked entry.
+    const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
+    if (this.nested && hooks && filepath !== '.') {
+      const indexed = (await this._indexDirectories()).has(filepath);
+      if (!indexed && (await hooks.nestedRepository(join(this.dir, filepath)))) {
         entry._nested = true;
         return null
       }
@@ -817,8 +792,21 @@ class GitWalkerFs {`,
 `,
   },
   {
-    // An untracked repository is one row, named with its '/' as native lists it, so `status`
-    // prints `?? sub/`, `add` stages a gitlink and `stash push -u` leaves it.
+    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],`,
+    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested: true }), STAGE()],
+      // Waffle: a row may stand for two, a tracked path and the repository now at it.
+      reduce: async (parent, children) => {
+        const rows = children.flat();
+        if (parent === undefined) return rows
+        return (parent.waffleRows ?? [parent]).concat(rows)
+      },`,
+    core: true,
+  },
+  {
+    // An untracked repository is a row named with its '/', as native lists it, so `status`
+    // prints `?? sub/`, `add` stages a gitlink and `stash push -u` leaves it. It stands beside
+    // what HEAD or the index still has at its path: a tree's files, a gitlink, or a file it
+    // replaced, which keeps its own row.
     pristine: `        // Late filter against file names
         if (filter) {
           if (!filter(filepath)) return
@@ -830,10 +818,21 @@ class GitWalkerFs {`,
           if (!filter(filepath)) return
         }
 
-        // Waffle: an untracked repository inside the work tree; see GitWalkerFs#readdir.
-        if (!head && !stage && workdir?._nested) return [\`\${filepath}/\`, 0, 2, 0]
+        // Waffle: a repository inside the work tree; see GitWalkerFs#readdir.
+        const stagedLink = stage && (await stage.type()) === 'commit';
+        const nested = workdir?._nested && !stagedLink ? [\`\${filepath}/\`, 0, 2, 0] : undefined;
+        if (nested && !stage && (!head || (await head.type()) !== 'blob')) return nested
 
         const [headType, workdirType, stageType] = await Promise.all([`,
+    core: true,
+  },
+  {
+    pristine: `        result.shift(); // remove leading undefined entry
+        return [filepath, ...result]`,
+    patched: `        result.shift(); // remove leading undefined entry
+        // Waffle: a file HEAD or the index has where a repository now is keeps its own row.
+        if (nested) return { waffleRows: [[filepath, ...result], nested] }
+        return [filepath, ...result]`,
     core: true,
   },
   {
@@ -951,6 +950,22 @@ exports.packIndexObjects = packIndexObjects;`,
               gitdir: updatedGitdir,
               filepath,
             });`,
+    core: true,
+  },
+  {
+    // The ignore rules see an untracked repository as the directory it is, so `sub/` or an
+    // ignored directory above it hides it, as native's excluded `path_untracked` is. It applies
+    // after the gitdir hunk above, which rewrites the lines before its `filepath`.
+    pristine: `              filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
+    patched: `              filepath: workdir._nested ? \`\${filepath}/\` : filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
     core: true,
   },
   {
@@ -2290,6 +2305,12 @@ function digest(files: Files, links: Links) {
   return hash.digest("hex").slice(0, 16);
 }
 
+/** Apply one hunk, which an earlier hunk must not have rewritten, so none silently misses. */
+function applyHunk(text: string, file: string, hunk: SourceHunk) {
+  assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
+  return text.replace(hunk.pristine, () => hunk.patched);
+}
+
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(root: string, file: string, pristine: string, expected: string) {
   verified(root, file, Buffer.from(pristine), expected);
@@ -2301,7 +2322,7 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .reduce((text, hunk) => applyHunk(text, file, hunk), pristine)
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)

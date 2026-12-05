@@ -1,7 +1,8 @@
 import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
-import { findGitdir, GitFailure, output, text, type GitContext } from "./git-context";
+import { GitFailure, output, type GitContext } from "./git-context";
+import { nestedHead } from "./git-nested";
 import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
@@ -188,8 +189,9 @@ export async function stagePaths(
       const stored = await storeBlobs(context, files, tracked, autocrlf);
       const gitlinks = await beforeCreated();
       const blobs = await storeBlobs(context, files, createdFiles, autocrlf);
-      for (const blob of stored.concat(blobs, gitlinks)) index.insert(blob);
+      // A file a repository replaced is removed, and its gitlink then takes the same name.
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
+      for (const blob of stored.concat(blobs, gitlinks)) index.insert(blob);
     },
   );
 }
@@ -206,33 +208,16 @@ interface StagedPaths {
 
 /**
  * Native `index_path` for an embedded repository (object-file.c): the gitlink entry for `path`,
- * without its trailing `/`, naming the commit its HEAD resolves to, which
- * `repo_resolve_gitlink_ref` reads as a loose or packed ref. A HEAD without a commit gives none.
+ * without its trailing `/`, naming the commit its HEAD resolves to (`nestedHead`), with the
+ * directory's own stats, as native `fill_stat_cache_info` records them. None without a commit.
  */
 export async function gitlink(context: GitContext, path: string): Promise<StoredBlob | undefined> {
   const dir = `${context.dir}/${path}`;
-  const gitdir = await findGitdir(context.fs, dir).catch(() => undefined);
-  if (gitdir === undefined) return undefined;
-  const head = await text(context.fs, `${gitdir}/HEAD`).catch(() => "");
-  const ref = /^ref:\s*(\S+)/u.exec(head)?.[1];
-  const oid = ref
-    ? await git
-        .resolveRef({ fs: context.fs, gitdir: await commonDir(context, gitdir), ref })
-        .catch(() => undefined)
-    : /^[0-9a-fA-F]{40}/u.exec(head)?.[0].toLowerCase();
+  const oid = await nestedHead(context.fs, dir);
   if (oid === undefined) return undefined;
   const stats = await new FileSystem(context.fs).lstat(dir);
-  // The directory's own stats, as native `fill_stat_cache_info` records, with the gitlink mode.
   const entry: GitStat = Object.assign(Object.create(stats) as GitStat, { mode: 0o160000 });
   return { filepath: path, stats: entry, oid };
-}
-
-/** A linked work tree's `commondir` names the directory holding the refs, as native reads it. */
-async function commonDir(context: GitContext, gitdir: string) {
-  const named = await text(context.fs, `${gitdir}/commondir`).catch(() => undefined);
-  const path = named?.replace(/[\r\n]+$/u, "");
-  if (!path) return gitdir;
-  return path.startsWith("/") ? path : `${gitdir}/${path}`;
 }
 
 export interface StoredBlob {
