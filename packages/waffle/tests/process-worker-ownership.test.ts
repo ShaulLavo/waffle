@@ -1920,8 +1920,7 @@ test("job lookup skips a different job collected during its captured header read
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === header &&
-      index === 0
+      array.byteOffset + index * 8 === header
     ) {
       raced = true;
       collectDirectoryJob(root.directory, state.jobSlot, state.job);
@@ -2289,8 +2288,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === offset &&
-      index === 0 &&
+      array.byteOffset + index * 8 === offset &&
       expected === 0n &&
       replacement === packedControl(4, 2)
     ) {
