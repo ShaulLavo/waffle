@@ -291,12 +291,14 @@ async function probePageClose(withholdReply: boolean) {
       });
     }
     const mount = fs.mounts.list()[0]!;
-    const result = await settled(outcome(fs.mounts.unmount(mount.id)), 1_500);
+    // Both settle on their own events; a regression that never settles them hits the test's
+    // hang cap rather than a wall-clock guess that a slow host can also miss.
+    const result = await outcome(fs.mounts.unmount(mount.id));
     return {
       result,
       listed: fs.mounts.list().some(({ id }) => id === mount.id),
       heldAfter: locks.held(lock),
-      stopped: (await settled(stopped.promise, 1_500)) === "ok",
+      stopped: (await stopped.promise) === "ok",
     };
   } finally {
     MessagePort.prototype.postMessage = post;
