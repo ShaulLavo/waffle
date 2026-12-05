@@ -20,11 +20,14 @@ const stop = () => stopped.abort();
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
-async function runGate(args: string[]): Promise<{ exit: number; output: string }> {
+async function runGate(
+  args: string[],
+  env: Record<string, string> = {},
+): Promise<{ exit: number; output: string }> {
   const child = Bun.spawn([process.execPath, "run"].concat(args), {
     cwd: root,
     detached: true,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, NO_COLOR: "1", ...env },
     stdout: "pipe",
     stderr: "pipe",
     signal: AbortSignal.any([AbortSignal.timeout(120_000), stopped.signal]),
@@ -37,20 +40,25 @@ async function runGate(args: string[]): Promise<{ exit: number; output: string }
   return { exit, output: stdout + stderr };
 }
 
-async function mustFail(label: string, args: string[], evidence: string): Promise<void> {
-  const { exit, output } = await runGate(args);
-  if (exit === 0 || !output.includes(evidence)) {
-    throw new Error(`${label}: expected a failing gate mentioning ${evidence}\n${output}`);
-  }
+/** Runs a gate and requires the expected outcome with `evidence` in its output. */
+async function expectGate(
+  outcome: "failing" | "passing",
+  label: string,
+  args: string[],
+  evidence: string,
+  env: Record<string, string>,
+): Promise<void> {
+  const { exit, output } = await runGate(args, env);
+  if ((exit === 0) !== (outcome === "passing") || !output.includes(evidence))
+    throw new Error(`${label}: expected a ${outcome} gate mentioning ${evidence}\n${output}`);
   console.log(`PASS quality probe: ${label}`);
 }
 
-async function mustPass(label: string, args: string[], evidence = ""): Promise<void> {
-  const { exit, output } = await runGate(args);
-  if (exit !== 0 || !output.includes(evidence))
-    throw new Error(`${label}: expected a passing gate mentioning ${evidence}\n${output}`);
-  console.log(`PASS quality probe: ${label}`);
-}
+const mustFail = (label: string, args: string[], evidence: string, env = {}) =>
+  expectGate("failing", label, args, evidence, env);
+
+const mustPass = (label: string, args: string[], evidence = "", env = {}) =>
+  expectGate("passing", label, args, evidence, env);
 
 function cloneSource(name: string, salt: number): string {
   const steps = Array.from({ length: 14 }, (_, index) => {
@@ -269,35 +277,52 @@ async function ownershipProbes(): Promise<void> {
   );
 }
 
-function git(args: string[], env: Record<string, string> = {}): string {
+// The Git-backed comparison probes use a disposable repository inside the probe directory, with
+// a fixed identity and no user or system configuration, so they need nothing from the checkout:
+// not its history, its depth or its Git identity, and they add no objects to it.
+function fixtureEnv(): Record<string, string> {
+  return {
+    GIT_DIR: join(directory, "base.git"),
+    GIT_INDEX_FILE: join(directory, "base.index"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "Quality Probe",
+    GIT_AUTHOR_EMAIL: "probe@example.invalid",
+    GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+    GIT_COMMITTER_NAME: "Quality Probe",
+    GIT_COMMITTER_EMAIL: "probe@example.invalid",
+    GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+  };
+}
+
+function fixtureGit(args: string[], stdin?: string): string {
   const result = Bun.spawnSync(["git"].concat(args), {
-    cwd: repository,
-    env: { ...process.env, ...env },
+    cwd: directory,
+    env: { ...process.env, ...fixtureEnv() },
+    stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
   });
   if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
   return result.stdout.toString().trim();
 }
 
-/** An unreferenced commit of HEAD's tree with `owners.md` replaced; never touches a ref. */
-function commitWithMap(source: string): string {
-  const env = { GIT_INDEX_FILE: join(directory, "index") };
-  const blob = Bun.spawnSync(["git", "hash-object", "-w", "--stdin"], {
-    cwd: repository,
-    stdin: new TextEncoder().encode(source),
-  });
-  git(["read-tree", "HEAD"], env);
-  const path = "docs/architecture/owners.md";
-  git(["update-index", "--cacheinfo", `100644,${blob.stdout.toString().trim()},${path}`], env);
-  const tree = git(["write-tree"], env);
-  return git(["commit-tree", tree, "-p", "HEAD", "-m", "quality probe"]);
+/** A fixture commit whose tree holds `owners.md` at its path, or only a placeholder file. */
+function fixtureCommit(map: string | undefined): string {
+  fixtureGit(["read-tree", "--empty"]);
+  const path = map === undefined ? "README.md" : "docs/architecture/owners.md";
+  const blob = fixtureGit(["hash-object", "-w", "--stdin"], map ?? "No owners map yet.\n");
+  fixtureGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+  return fixtureGit(["commit-tree", fixtureGit(["write-tree"]), "-m", "quality probe base"]);
 }
 
 /** The comparison base read through Git, the path the gate takes without `--base-map`. */
 async function gitBaseProbes(): Promise<void> {
+  fixtureGit(["init", "--quiet", "--bare", join(directory, "base.git")]);
+  const env = fixtureEnv();
   await mustFail(
     "a comparison base ref that does not exist",
     ["check:owners", "--base-ref", "refs/quality-probe/missing"],
     "comparison base refs/quality-probe/missing is not a commit",
+    env,
   );
   // An exemptions row with one cell instead of three.
   const broken = await readFile(
@@ -306,27 +331,30 @@ async function gitBaseProbes(): Promise<void> {
   );
   await mustFail(
     "a comparison base map that does not parse",
-    ["check:owners", "--base-ref", commitWithMap(broken)],
+    ["check:owners", "--base-ref", fixtureCommit(broken)],
     "does not parse",
+    env,
   );
-  const first = git(["rev-list", "--max-parents=0", "HEAD"]).split("\n")[0]!;
-  await mustPass("a comparison base from before the map existed", [
-    "check:owners",
-    "--base-ref",
-    first,
-  ]);
+  await mustPass(
+    "a comparison base commit without the map",
+    ["check:owners", "--base-ref", fixtureCommit(undefined)],
+    "",
+    env,
+  );
+  const base = fixtureCommit(await readFile(realMap, "utf8"));
+  await mustPass(
+    "a comparison base with today's map",
+    ["check:owners", "--base-ref", base],
+    "",
+    env,
+  );
   const recorded = await seededMap({
     "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
   });
   await mustFail(
     "a known violation added against the Git comparison base",
-    [
-      "check:owners",
-      "--map",
-      recorded,
-      "--base-ref",
-      commitWithMap(await readFile(realMap, "utf8")),
-    ],
+    ["check:owners", "--map", recorded, "--base-ref", base],
     "known violations may only shrink; added: proc/abi.ts imports proc/table.ts",
+    env,
   );
 }

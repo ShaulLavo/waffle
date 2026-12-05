@@ -118,8 +118,9 @@ import through an inline import type; a missing comparison base ref, an unparsea
 known violation added against the Git comparison base; a second retired name from an importer with an exemption for
 one; an exemption or a known violation added in the same change as its import; a disallowed
 owner import; a missing owner path; a stale exemption; and a fixed known violation. An existing
-exemption, an already recorded violation, an advisory state name and a comparison base from before
-the map existed must pass. It checks diagnostic evidence as well as exit status, so a
+exemption, an already recorded violation, an advisory state name and a comparison base commit
+without the map must pass. The comparison-base probes build their commits in a disposable Git
+repository with a fixed identity, so they need no history, depth or Git identity from the checkout. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every
