@@ -145,6 +145,41 @@ interactive PTYs to spawned child processes.
   from either `master_fd` or `slave_fd`. Returns `0`, `-EFAULT` (`-21`), `-EBADF` (`-8`), or
   `-ENOTTY` (`-59`).
 
+## Descriptor flags and duplication
+
+Each binding in a process's descriptor table carries a close-on-exec flag. It belongs to the
+binding, not to the shared open description, so duplicates and other processes keep their own.
+
+```text
+runtime_proc.pipe2(out_ptr: i32, flags: u32) -> i32
+runtime_proc.fd_dup(fd: u32, target: u32, flags: u32) -> i32
+runtime_proc.fd_cloexec(fd: u32, mode: i32) -> i32
+```
+
+Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`, and
+`runtime_proc.dup(fd)` creates a binding without the flag. `pipe2` sets the flag on both ends
+before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
+
+`fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
+descriptor at or above `target`, as `F_DUPFD` does, and a `target` above `0x7fffffff` returns
+`-EINVAL`. With EXACT it binds exactly `target`, as `dup3` does. It first closes any binding at
+`target`; a release failure there goes to the table's teardown owner and does not fail the
+call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+`-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
+binding has the flag only when bit 0 is set. It shares the source's description and rights,
+but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
+`-EINVAL`.
+
+`fd_cloexec` mode `0` clears the flag, `1` sets it, and `2` returns it as `0` or `1`. Other
+modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three calls waits.
+
+`spawn` and `exec` drop every `{ parent, child }` binding whose `parent` descriptor has the
+flag, before anything else reads the request. A program that wants such a descriptor in the
+new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
+bindings in the child or successor start without the flag. The flag is set inside the call
+that creates or duplicates the binding, and a process's table has one guest thread, so no
+`spawn` or `exec` can see a binding before its flag.
+
 ## Inherited descriptor list
 
 `runtime_proc.inherited_fd(index: u32) -> i32` returns the `index`th descriptor the process

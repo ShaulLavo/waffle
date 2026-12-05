@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
@@ -131,6 +139,7 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
+  await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
@@ -154,6 +163,75 @@ async function buildFixtures(): Promise<void> {
       { executable: wasmOptExecutable },
     );
   }
+}
+
+/** The POSIX process fixture for Waffle and natively, plus the stock-WASI close-on-exec control. */
+async function buildProcessFixtures(sysroot: string): Promise<void> {
+  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
+  assert.ok(existsSync(processObject), `Missing process surface object: ${processObject}`);
+  const wasm = [
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-Wl,--max-memory=268435456",
+  ];
+  await run(
+    wasm.concat([
+      "-D_WASI_EMULATED_SIGNAL",
+      join(repo, "tests/fixtures/libc-process.c"),
+      processObject,
+      "-o",
+      join(root, "libc-process.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
+      join(repo, "tests/fixtures/libc-cloexec-stock.c"),
+      "-o",
+      join(root, "libc-cloexec-stock.wasm"),
+    ]),
+  );
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    join(repo, "tests/fixtures/libc-process.c"),
+    "-o",
+    join(root, "libc-process-native"),
+  ]);
+}
+
+/** Native Linux is the oracle: the Waffle runs must print exactly what it prints. */
+async function runProcessFixtures(): Promise<void> {
+  const expected = readFileSync(join(repo, "tests/fixtures/libc-process.expected"), "utf8");
+  const native = spawnSync(join(fixtures, "libc-process-native"), {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.ifError(native.error);
+  assert.equal(native.status, 0, native.stderr);
+  assert.equal(native.stdout, expected);
+  const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
+  assert.deepEqual(
+    WebAssembly.Module.imports(stock).filter((entry) => entry.module === "runtime_proc"),
+    [],
+  );
+  const control = spawnSync(
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    ["run", "--dir", `${root}::/`, join(fixtures, "libc-cloexec-stock.wasm")],
+    { encoding: "utf8", timeout: 60_000 },
+  );
+  assert.ifError(control.error);
+  assert.equal(control.status, 0, control.stderr);
+  assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
+  await run(
+    ["bun", join(repo, "tests/libc-process-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+  );
 }
 
 async function proveCommandStaging(sysroot: string, commandCwdObject: string) {
@@ -249,6 +327,9 @@ const fixtureNames = [
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
+  "libc-process.wasm",
+  "libc-process-native",
+  "libc-cloexec-stock.wasm",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -268,6 +349,10 @@ try {
       },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
+      {
+        routeId: "waffle-libc-cloexec-stock-control",
+        wasmPath: join(fixtures, "libc-cloexec-stock.wasm"),
+      },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
       { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
@@ -307,6 +392,7 @@ try {
     join(fixtures, "wasi-command-guest.wasm"),
     root,
   ]);
+  await runProcessFixtures();
   for (const guest of [
     "command-cwd-c.wasm",
     "command-cwd-c-opt.wasm",

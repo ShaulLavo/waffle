@@ -1735,3 +1735,76 @@ test("VFS file I/O preserves shared offsets across contention and pending signal
   expect(decoder.decode(f.bytes().subarray(1024, 1028))).toBe("LIVE");
   expect(resource.offset).toBe(4);
 });
+
+test("pipe2 and fd_dup set close-on-exec atomically; dup and dup2 clear it", () => {
+  const f = fixture();
+  const cloexec = (fd: number) => f.abi.imports.fd_cloexec!(fd, 2);
+  expect(f.abi.imports.pipe2!(32, 1)).toBe(0);
+  const reader = f.view().getUint32(32, true);
+  const writer = f.view().getUint32(36, true);
+  expect([cloexec(reader), cloexec(writer)]).toEqual([1, 1]);
+  expect(f.abi.imports.pipe2!(32, 2)).toBe(-28);
+  const [plain] = f.pipe();
+  expect(cloexec(plain)).toBe(0);
+
+  // F_DUPFD_CLOEXEC picks the lowest free descriptor at or above the minimum.
+  const high = f.abi.imports.fd_dup!(plain, 40, 1);
+  expect(high).toBe(40);
+  expect(cloexec(high)).toBe(1);
+  expect(f.abi.imports.fd_dup!(plain, 40, 0)).toBe(41);
+  expect(cloexec(41)).toBe(0);
+  // dup of a close-on-exec descriptor clears the flag on the new binding only.
+  const copy = f.abi.imports.dup!(reader);
+  expect(cloexec(copy)).toBe(0);
+  expect(cloexec(reader)).toBe(1);
+
+  // dup2 onto an open descriptor replaces it and clears the flag; dup3 can set it.
+  expect(f.abi.imports.fd_dup!(plain, high, 2)).toBe(high);
+  expect(f.descriptors.get(high)!.description).toBe(f.descriptors.get(plain)!.description);
+  expect(cloexec(high)).toBe(0);
+  expect(f.abi.imports.fd_dup!(writer, high, 3)).toBe(high);
+  expect(f.descriptors.get(high)!.resource).toBe(f.descriptors.get(writer)!.resource);
+  expect(cloexec(high)).toBe(1);
+  // Same-number dup3 is EINVAL and leaves the flag; libc handles dup2(fd, fd) itself.
+  expect(f.abi.imports.fd_dup!(high, high, 2)).toBe(-28);
+  expect(cloexec(high)).toBe(1);
+  expect(f.abi.imports.fd_dup!(999, 3, 2)).toBe(-8);
+  expect(f.abi.imports.fd_dup!(plain, 0x80000000, 2)).toBe(-8);
+  expect(f.abi.imports.fd_dup!(plain, 0x80000000, 0)).toBe(-28);
+  expect(f.abi.imports.fd_dup!(plain, 3, 4)).toBe(-28);
+
+  expect(f.abi.imports.fd_cloexec!(plain, 1)).toBe(0);
+  expect(cloexec(plain)).toBe(1);
+  expect(f.abi.imports.fd_cloexec!(plain, 0)).toBe(0);
+  expect(cloexec(plain)).toBe(0);
+  expect(f.abi.imports.fd_cloexec!(plain, 3)).toBe(-28);
+  expect(f.abi.imports.fd_cloexec!(999, 2)).toBe(-8);
+});
+
+test("spawn drops bindings whose parent descriptor is close-on-exec", () => {
+  const f = fixture();
+  expect(f.abi.imports.pipe2!(32, 1)).toBe(0);
+  const reader = f.view().getUint32(32, true);
+  const writer = f.view().getUint32(36, true);
+  const [plain] = f.pipe();
+  const flagged = f.abi.imports.fd_dup!(plain, 20, 1);
+  const child = f.spawn([
+    { child: 3, parent: reader },
+    { child: 4, parent: writer },
+    { child: 5, parent: plain },
+    { child: 6, parent: flagged },
+  ]);
+  expect(child).toBeGreaterThan(0);
+  const image = f.supervisor.get(child)!.image;
+  expect(image.request!.fds).toEqual([{ child: 5, parent: plain }]);
+  expect([3, 4, 5, 6].map((fd) => image.descriptors.get(fd) !== undefined)).toEqual([
+    false,
+    false,
+    true,
+    false,
+  ]);
+  // A child binding starts without close-on-exec.
+  expect(image.descriptors.get(5)!.cloexec).toBeUndefined();
+  // The parent keeps its own flagged descriptors.
+  expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1);
+});

@@ -20,6 +20,7 @@ function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
     put("waffle/patches/wasi-libc/preopen-scan.patch", "fixture scanner patch");
     put("waffle/patches/wasi-libc/command-cwd-startup.patch", "fixture command cwd patch");
+    put("waffle/patches/wasi-libc/process-descriptors.patch", "fixture process patch");
     put(
       "waffle/scripts/build-wasi-libc.sh",
       `#!/bin/bash
@@ -79,7 +80,7 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
   });
 });
 
-test("changing either pinned libc patch builds a fresh output instead of accepting stale libc", () => {
+test("changing any pinned libc patch builds a fresh output instead of accepting stale libc", () => {
   fixture((root, recipe) => {
     const original = wasiBuildConfiguration(recipe);
     wasiBuildEnvironment(recipe, ".build/guest");
@@ -94,7 +95,14 @@ test("changing either pinned libc patch builds a fresh output instead of accepti
     const changedStartup = wasiBuildConfiguration(recipe);
     assert.notEqual(changedScanner.sysroot, changedStartup.sysroot);
     wasiBuildEnvironment(recipe, ".build/guest");
-    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\n");
+    writeFileSync(
+      resolve(root, "waffle/patches/wasi-libc/process-descriptors.patch"),
+      "changed process surface",
+    );
+    const changedProcess = wasiBuildConfiguration(recipe);
+    assert.notEqual(changedStartup.sysroot, changedProcess.sysroot);
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\nbuild\n");
   });
 });
 

@@ -70,6 +70,7 @@ export const wasiLibcBuildInputs = [
   "scripts/build-wasi-libc.sh",
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
+  "patches/wasi-libc/process-descriptors.patch",
 ] as const;
 
 export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);

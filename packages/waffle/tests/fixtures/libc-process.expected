@@ -1,0 +1,44 @@
+pipe EOF after the last writer
+  read "peer" then EOF
+  writer: exited 0
+EPIPE once the only reader exits
+  reader: exited 0
+  write: -1, EPIPE
+dup2 onto an open descriptor
+  replaced close-on-exec: 0
+  second pipe read 'y'
+  first pipe read after its writer was replaced: 0
+dup2 onto itself
+  dup2(fd, fd) = fd: 1
+  close-on-exec kept: 1
+  dup2 of a closed fd: -1, EBADF
+  dup3(fd, fd): -1, EINVAL
+close-on-exec descriptors after spawn
+  F_DUPFD_CLOEXEC: closed
+  pipe2 read: closed
+  pipe2 write: closed
+  F_DUPFD: open
+  child: exited 0
+close-on-exec descriptors after exec
+  before exec: close-on-exec 1 1 1 0
+  F_DUPFD_CLOEXEC: closed
+  pipe2 read: closed
+  pipe2 write: closed
+  dup: open
+  successor: exited 0
+wait statuses
+  exit 7: exited 7
+  kill(getpid(), SIGTERM): signaled 15
+  kill(child, SIGINT): signaled 2
+  missing executable: exited 127
+  child: getppid matches 1
+  identity: exited 0
+WNOHANG and a null status
+  running child: 0, status untouched 1
+  blocking null-status wait returns the pid: 1
+  second wait: -1, ECHILD
+EINTR from a handled signal
+  waitpid: -1, EINTR, signal 10
+  grandchild: exited 0
+  waiter: exited 0
+done

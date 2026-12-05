@@ -95,6 +95,15 @@ export interface Descriptor {
   rightsBase: bigint;
   rightsInheriting: bigint;
   preopen?: string;
+  /** Close-on-exec: spawn and exec drop a binding whose parent descriptor has it set. */
+  cloexec?: boolean;
+}
+/** Per-binding attributes a new descriptor starts with. */
+export interface DescriptorRights {
+  rightsBase: bigint;
+  rightsInheriting: bigint;
+  preopen?: string;
+  cloexec?: boolean;
 }
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
@@ -163,11 +172,7 @@ export class DescriptorTable {
         return 0;
     }
   }
-  add(
-    description: OpenDescription,
-    rights: { rightsBase: bigint; rightsInheriting: bigint; preopen?: string },
-    excluded?: number,
-  ): number {
+  add(description: OpenDescription, rights: DescriptorRights, excluded?: number): number {
     const reserved =
       excluded !== undefined &&
       excluded >= 0 &&
@@ -184,11 +189,7 @@ export class DescriptorTable {
     return this.addAt(fd, description, rights);
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */
-  addAt(
-    fd: number,
-    description: OpenDescription,
-    rights: { rightsBase: bigint; rightsInheriting: bigint; preopen?: string },
-  ): number {
+  addAt(fd: number, description: OpenDescription, rights: DescriptorRights): number {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
     if (mapHas(this.entries, fd)) throw new Error(`descriptor ${fd} is already open`);
@@ -229,6 +230,49 @@ export class DescriptorTable {
       rightsBase: entry.rightsBase,
       rightsInheriting: entry.rightsInheriting,
     });
+  }
+  /** F_DUPFD: bind the lowest free descriptor at or above `minimum`. Returns -EBADF. */
+  dupFrom(fd: number, minimum: number, cloexec: boolean): number {
+    const entry = mapGet(this.entries, fd);
+    if (!entry) return -8;
+    let target = minimum;
+    while (mapHas(this.entries, target)) {
+      if (target === MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
+      target++;
+    }
+    return this.addAt(target, entry.description, {
+      rightsBase: entry.rightsBase,
+      rightsInheriting: entry.rightsInheriting,
+      cloexec,
+    });
+  }
+  /** dup2/dup3 onto a different descriptor. Closing the replaced binding never fails the
+   * duplication; its release error goes to the table's teardown owner, as on Linux. */
+  dupTo(fd: number, target: number, cloexec: boolean): number {
+    const entry = mapGet(this.entries, fd);
+    if (!entry) return -8;
+    entry.description.retain();
+    try {
+      this.close(target);
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+    mapSet(this.entries, target, {
+      description: entry.description,
+      resource: entry.resource,
+      rightsBase: entry.rightsBase,
+      rightsInheriting: entry.rightsInheriting,
+      cloexec,
+    });
+    if (target === this.next) this.next = target === MAX_DESCRIPTOR ? 0 : target + 1;
+    return target;
+  }
+  /** Set or clear one binding's close-on-exec flag. False means the descriptor is not open. */
+  setCloexec(fd: number, cloexec: boolean): boolean {
+    const entry = mapGet(this.entries, fd);
+    if (!entry) return false;
+    entry.cloexec = cloexec;
+    return true;
   }
   /** Retain before replacing, including when both bindings already share the description. */
   inherit(fd: number, source: Descriptor): void {
