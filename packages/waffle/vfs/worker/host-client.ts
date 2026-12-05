@@ -141,6 +141,11 @@ export class VfsWorkerHostClient {
     return this.fatal;
   }
 
+  /** Whether a request made now reaches the kernel Worker, rather than being refused. */
+  get accepting(): boolean {
+    return !this.fatal && !this.disposed;
+  }
+
   /**
    * Terminal failure fence: reject every pending and every later request, end every watch,
    * and report the loss once. Idempotent.
