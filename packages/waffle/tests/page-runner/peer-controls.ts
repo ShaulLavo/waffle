@@ -16,9 +16,23 @@ export const peerControlModes = [
   "peer-unexpected-reload",
   "peer-late-error",
   "peer-inactive-heartbeat",
+  "peer-heartbeat-early-arm",
+  "peer-hello-held",
   "peer-revoked",
   "peer-assertion",
 ];
+/** Modes whose admitted peer stops heartbeats; the host must fail it as `heartbeat-lost`. */
+const heartbeatLossModes = ["peer-inactive-heartbeat", "peer-heartbeat-early-arm"];
+
+/** Arms the heartbeat drop on an admitted, healthy peer, then waits for the host verdict. */
+async function awaitHeartbeatLoss(host: HostCase, owner: HostPeer, mode: string): Promise<never> {
+  // The collector has answered a heartbeat from this admitted peer before the fault starts.
+  while (await owner.script("return window.__heartbeatsDelivered < 1;")) await host.sleep(50);
+  if (mode === "peer-inactive-heartbeat") await owner.script("window.__dropHeartbeats = true;");
+  // The host aborts this body when the peer misses its heartbeat budget; the case budget only
+  // bounds a hang, and its expiry fails with a different category.
+  for (;;) await host.sleep(1000);
+}
 async function drive(
   host: HostCase,
   mode: string,
@@ -33,7 +47,8 @@ async function drive(
   if (mode === "peer-unexpected-close") await owner.script("window.__triggerClose = true;");
   if (mode === "peer-late-error")
     await owner.script("setTimeout(() => { throw new Error('PEER_LATE_ERROR'); }, 20);");
-  if (mode === "peer-inactive-heartbeat" || mode === "peer-late-error") await host.sleep(2500);
+  if (heartbeatLossModes.includes(mode)) return awaitHeartbeatLoss(host, owner, mode);
+  if (mode === "peer-late-error") await host.sleep(2500);
   if (mode === "peer-assertion") throw new Error("PEER_ASSERTION");
   const peers: HostPeer[] = [owner];
   if (mode === "peer-four-live") {
@@ -132,15 +147,19 @@ export async function peerControl(
     "peer-unexpected-close",
     "peer-unexpected-reload",
     "peer-late-error",
-    "peer-inactive-heartbeat",
-  ].includes(mode);
+    "peer-hello-held",
+  ]
+    .concat(heartbeatLossModes)
+    .includes(mode);
   let expectedExit = 0;
   if (infrastructure) expectedExit = 2;
   else if (mode === "peer-assertion") expectedExit = 1;
-  assert.equal(result.exit, expectedExit, JSON.stringify(result));
-  if (infrastructure && mode !== "peer-ack-lost") {
+  assert.equal(result.exit, expectedExit, evidence(result));
+  if (heartbeatLossModes.includes(mode)) checkHeartbeatLoss(result, retained !== undefined);
+  if (mode === "peer-hello-held") checkHeldHello(result, retained !== undefined);
+  if (infrastructure && !["peer-ack-lost", "peer-hello-held"].includes(mode)) {
     const peer = result.documents.find((state) => state.peer !== null && state.generation === 0);
-    assert.ok(peer?.doc, "Fault has no original peer generation");
+    assert.ok(peer?.doc, `Fault has no original peer generation: ${evidence(result)}`);
     assert.ok(
       result.failures.some(
         (failure) => failure.document?.doc === peer.doc && failure.document.generation === 0,
@@ -181,6 +200,52 @@ export async function peerControl(
         .every((state) => ["closed", "superseded"].includes(state.physical)),
     );
   }
+}
+
+type PeerResult = Awaited<ReturnType<typeof runPageSuite>>;
+
+/** Every document, failure and transition phase, so an infrastructure verdict shows its cause. */
+function evidence(result: PeerResult): string {
+  return JSON.stringify({
+    exit: result.exit,
+    failures: result.failures,
+    documents: result.documents,
+    transitions: result.transitions,
+  });
+}
+
+/** The first failure is `heartbeat-lost` for the admitted original peer, with no successor. */
+function checkHeartbeatLoss(result: PeerResult, admitted: boolean): void {
+  assert.ok(admitted, `Peer was not admitted before its heartbeat fault: ${evidence(result)}`);
+  const peers = result.documents.filter((state) => state.peer !== null);
+  const original = peers.find((state) => state.generation === 0);
+  assert.ok(original?.doc && peers.length === 1, `No single original peer: ${evidence(result)}`);
+  const failure = result.failures[0];
+  assert.ok(
+    failure?.category === "heartbeat-lost" &&
+      failure.document?.peer === original.peer &&
+      failure.document.doc === original.doc &&
+      failure.document.generation === 0,
+    `Heartbeat loss was not attributed to the original peer: ${evidence(result)}`,
+  );
+  assert.equal(result.runComplete, false);
+}
+
+/** A peer that never says hello fails as `no-hello` for its expected generation, unadmitted. */
+function checkHeldHello(result: PeerResult, admitted: boolean): void {
+  assert.ok(!admitted, `Peer without hello was admitted: ${evidence(result)}`);
+  const peers = result.documents.filter((state) => state.peer !== null);
+  const failure = result.failures[0];
+  assert.ok(
+    peers.length === 1 &&
+      peers[0]?.doc === null &&
+      failure?.category === "no-hello" &&
+      failure.document?.peer === peers[0].peer &&
+      failure.document.doc === null &&
+      failure.document.generation === 0,
+    `Held hello did not fail its peer startup as no-hello: ${evidence(result)}`,
+  );
+  assert.equal(result.runComplete, false);
 }
 
 async function closeWithoutDispose(host: HostCase, owner: HostPeer): Promise<unknown> {

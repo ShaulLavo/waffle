@@ -11,7 +11,8 @@ import {
 import { installKeyControl } from "./key-press-fixture.js";
 import { record } from "../../testing/page-runner/protocol.js";
 
-class OriginalKeyDriver extends PlaywrightDriver {
+/** Records the unguarded Playwright action for each key as the reference effect. */
+export class OriginalKeyDriver extends PlaywrightDriver {
   constructor(
     engine: "chromium" | "firefox",
     scratch: string,

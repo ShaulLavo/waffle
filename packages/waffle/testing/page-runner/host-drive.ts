@@ -67,6 +67,8 @@ export class HostDrive {
   private delivered = false;
   private closed = false;
   private livenessProbe: Promise<void> | undefined;
+  /** The case body is running, so a document deadline is this case's verdict. */
+  private monitoring = false;
   private readonly peerSignals = new Map<DocumentState, AbortController>();
   private readonly closes = new Map<DocumentState, Promise<void>>();
   private bodyFailure: { message: string; stack: string | null; details: unknown } | null = null;
@@ -158,11 +160,27 @@ export class HostDrive {
       this.collector.diagnostics.queueCurrent = null;
     }
   }
+  /**
+   * Returns the first missed document deadline. While the body runs, the first sighting records it
+   * against the overdue document, whether the monitor or a command check sees it first, so the
+   * verdict names that document instead of a host command failure on the case document.
+   */
+  private overdue(): string | null {
+    const overdue = this.collector.deadline(this.budgets, this.started);
+    if (!overdue || !this.monitoring || this.livenessProbe) return overdue;
+    const state = this.collector.overdueDocument(this.budgets) ?? this.state;
+    this.collector.fail(overdue, "Host case infrastructure deadline", state);
+    this.body.abort(new Error(overdue));
+    this.livenessProbe = this.probe(state).then((category) => {
+      if (category !== "responsive") this.collector.fail(category, overdue, state);
+    });
+    return overdue;
+  }
   private infrastructure(recovery = false): void {
     if (this.closed) throw new Error("Host command owner stopped");
     if (!recovery) this.signal.throwIfAborted();
     if (!recovery) {
-      const overdue = this.collector.deadline(this.budgets, this.started);
+      const overdue = this.overdue();
       if (overdue) throw new ObservationFailure(overdue);
       if (this.collector.failures.length) throw new ObservationFailure("Sticky host failure");
     }
@@ -238,6 +256,7 @@ try {
             source,
             mode,
             operationSignal,
+            until,
             () => {
               this.infrastructure(recovery);
               this.checkTarget(state, until, transitioning);
@@ -263,6 +282,7 @@ try {
     source: string,
     mode: ScriptMode,
     signal: AbortSignal,
+    until: number,
     check: () => void,
     beforeDispatch?: () => void,
     recovery = false,
@@ -281,7 +301,7 @@ try {
     if (this.queueEntry !== undefined)
       this.collector.diagnostics.queue.mark(this.queueEntry, "script-dispatch");
     const value = await request(() =>
-      this.driver.script(this.guard(source, mode, recovery, state), signal),
+      this.driver.script(this.guard(source, mode, recovery, state), signal, until),
     );
     if (!record(value)) throw new Error("Malformed bound command answer");
     if (value.kind === "binding-error") throw new Error("Host document binding changed");
@@ -357,9 +377,9 @@ try {
       }
       busy = true;
       const result = this.consumers.invoke(async () => {
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         const value = await this.checkedRequest(check, signal, send);
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         return value;
       });
       active = result;
@@ -637,16 +657,9 @@ try {
     const priorFailures = this.collector.failures.length;
     const stop = () => this.body.abort(this.signal.reason);
     this.signal.addEventListener("abort", stop, { once: true });
+    this.monitoring = true;
     const monitor = setInterval(() => {
-      const overdue = this.collector.deadline(this.budgets, this.started);
-      if (overdue && !this.livenessProbe) {
-        const state = this.collector.overdueDocument(this.budgets) ?? this.state;
-        this.collector.fail(overdue, "Host case infrastructure deadline", state);
-        this.body.abort(new Error(overdue));
-        this.livenessProbe = this.probe(state).then((category) => {
-          if (category !== "responsive") this.collector.fail(category, overdue, state);
-        });
-      }
+      const overdue = this.overdue();
       if (overdue || this.collector.failures.length > priorFailures)
         this.body.abort(new Error(overdue ?? "Sticky host failure"));
       if (performance.now() >= this.deadline)
@@ -733,6 +746,7 @@ try {
       verdict = { status: "fail", error: formatHostError(message) };
     } finally {
       clearInterval(monitor);
+      this.monitoring = false;
       this.signal.removeEventListener("abort", stop);
       this.revoke();
     }
