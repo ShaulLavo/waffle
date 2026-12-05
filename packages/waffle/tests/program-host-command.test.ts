@@ -234,7 +234,6 @@ test("removal closes admission synchronously and waits for a pending loader", as
 });
 
 import { commandShell } from "./program-host-command-fixture.js";
-import { PipeController } from "../proc/pipes.js";
 import { CommandStdioError, type HostCommandContext } from "../proc/command.js";
 let cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -297,20 +296,14 @@ test("stdio copies at least one MiB through real pipes under backpressure", asyn
     }),
   );
   const shell = await commandShell(owner, cleanups);
-  const input = new PipeController({ capacity: 4096, relay: "manual" });
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(
-    () => input.dispose(),
-    () => output.dispose(),
-  );
-  const writer = input.retain(shell.root, "write");
-  const reader = output.retain(shell.root, "read");
+  const [input, writer] = shell.createPipe();
+  const [reader, output] = shell.createPipe();
   cleanups.push(
     () => writer.close(),
     () => reader.close(),
   );
-  shell.descriptors.openAt(0, input.retain(shell.root, "read"), 2n, 0n);
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  shell.descriptors.openAt(0, input, 2n, 0n);
+  shell.descriptors.openAt(1, output, 64n, 0n);
   const process = await shell.spawn(
     "/bin/fixture",
     ["fixture"],
@@ -494,10 +487,8 @@ test("a broken stdout pipe delivers the real SIGPIPE outcome", async () => {
     }),
   );
   const shell = await commandShell(owner, cleanups);
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(() => output.dispose());
-  const reader = output.retain(shell.root, "read");
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  const [reader, output] = shell.createPipe();
+  shell.descriptors.openAt(1, output, 64n, 0n);
   reader.close();
   const process = await shell.spawn("/bin/fixture", ["fixture"], [{ parent: 1, child: 1 }]);
   shell.descriptors.close(1);
@@ -678,11 +669,9 @@ test("cancellation fences a pending unawaited pipe write without releasing the c
 
 async function stdoutCommand(owner: Runtime) {
   const shell = await commandShell(owner, cleanups);
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(() => output.dispose());
-  const reader = output.retain(shell.root, "read");
+  const [reader, output] = shell.createPipe();
   cleanups.push(() => reader.close());
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  shell.descriptors.openAt(1, output, 64n, 0n);
   const child = await shell.spawn("/bin/fixture", ["fixture"], [{ parent: 1, child: 1 }]);
   shell.descriptors.close(1);
   return { shell, reader, child };

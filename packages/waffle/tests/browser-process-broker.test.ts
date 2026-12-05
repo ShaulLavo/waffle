@@ -2844,10 +2844,12 @@ for (const activation of ["lazy", "eager"] as const)
         // Bun's launch started no Worker; its image reaches the owner as a launch would wire it.
         const bun = makeClient(
             bunNotice.transport,
-            guestChannel(owner, bunNotice.transport, {
-              pid: bunNotice.vfsPid,
-              caller: bunNotice.parentCaller,
-            }),
+            guestChannel(
+              owner,
+              bunNotice.transport,
+              { pid: bunNotice.vfsPid, caller: bunNotice.parentCaller },
+              broker,
+            ),
           ),
           job = bun.abi.imports.job_of!(0);
         const childPid = await bun.client.spawnAsync(bunPid, request(job)),

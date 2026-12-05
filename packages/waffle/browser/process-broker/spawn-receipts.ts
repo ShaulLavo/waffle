@@ -83,6 +83,11 @@ export class SpawnReceipts {
     return this.received.size;
   }
 
+  /** Whether the received set names `pid`: a payload the page holds, admitted or not. */
+  knows(pid: number): boolean {
+    return this.byPid.has(pid);
+  }
+
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
     const committed = payload.transport.resources as CommittedResource[];

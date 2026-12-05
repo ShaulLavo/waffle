@@ -42,7 +42,6 @@ export function allocateOwnerLane(allocate = allocateSharedControl): SharedArray
 export class OwnerRequestLane {
   private readonly state: BigInt64Array;
   private readonly words: Int32Array;
-  private next = 1;
   constructor(readonly buffer: SharedArrayBuffer) {
     if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== OWNER_LANE_BYTES)
       throw new TypeError("invalid owner request lane");
@@ -54,12 +53,12 @@ export class OwnerRequestLane {
     const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
     if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
       throw new RangeError("owner request lane is busy");
-    if (this.next > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    if (this.nextId > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
   }
   /** Makes one request claimable. At most one is outstanding per lane. */
   publish(): number {
     this.checkIdle();
-    const id = this.next++;
+    const id = this.nextId;
     atomicsStore(this.words, RESULT, 0);
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
     return id;
@@ -72,9 +71,13 @@ export class OwnerRequestLane {
   announce(): void {
     atomicsAdd(this.words, ANNOUNCED, 1);
   }
-  /** The id the next `publish` takes. */
+  /**
+   * The id the next `publish` takes: one past the latest id in the state word. Ids stay
+   * monotonic per lane however many guest wrappers publish on it in turn, which the page's
+   * attachment window relies on.
+   */
   get nextId(): number {
-    return this.next;
+    return Number(atomicsLoad(this.state, 0) >> 8n) + 1;
   }
   /** The result once the owner finished request `id`, otherwise undefined. */
   result(id: number): number | undefined {

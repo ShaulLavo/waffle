@@ -369,8 +369,7 @@ export class ProcessOwnerHost {
     this.rejectReleases();
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
-    this.joins.releaseAll(error);
-    this.hostAttachments.clear();
+    this.releaseJoins(error);
     for (const request of this.takeRequests()) request.reject(error);
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
     // lane to the kernel Worker's stop.
@@ -473,6 +472,14 @@ export class ProcessOwnerHost {
         throw this.faulted ?? error;
       }
     };
+  }
+
+  /** No join outlives the owner, and nothing the joins read keeps an image's lane mapped. */
+  private releaseJoins(error: unknown): void {
+    this.joins.releaseAll(error);
+    this.hostAttachments.clear();
+    this.sentAttachments.clear();
+    this.lanes.clear();
   }
 
   /**
@@ -646,6 +653,13 @@ export class ProcessOwnerHost {
       this.joins.refused(message.key, message.id);
       return;
     }
+    if (message.type === "image-spawn-complete") {
+      const key = imageSpawnKey(message.key, message.id);
+      const image = this.ownerBackings.get(message.key);
+      if (image && "registration" in image) image.requests?.delete(key);
+      this.ownerBackings.delete(key);
+      return;
+    }
     if (message.type === "image-settled") {
       this.lanes.delete(message.key);
       this.joins.ownerSettled(message.key);
@@ -717,8 +731,7 @@ export class ProcessOwnerHost {
     this.rejectReleases();
     this.closeImagePorts();
     // Step 1 of the receipt fence: no join may hold a receipt, a port or a SAB past the fault.
-    this.joins.releaseAll(error);
-    this.hostAttachments.clear();
+    this.releaseJoins(error);
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);

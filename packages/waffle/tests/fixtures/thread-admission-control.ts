@@ -209,7 +209,7 @@ export async function admissionControl(capacity = 16) {
   /** A page-side client for an admitted child registers its own image on the owner. */
   function client(transport: WorkerProcessTransport) {
     const filesystem = (transport.data as { filesystem: VfsIdentity }).filesystem;
-    return processClient(transport, guestChannel(owner.workers[0]!, transport, filesystem));
+    return processClient(transport, guestChannel(owner.workers[0]!, transport, filesystem, broker));
   }
   function processClient(
     transport: WorkerProcessTransport,

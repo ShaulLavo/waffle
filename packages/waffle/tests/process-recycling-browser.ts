@@ -652,7 +652,9 @@ export class ProcessWorker {
       this.fail(new Error("Process Worker response could not be decoded"));
     const result = await this.request<{ isolated: boolean; shared: boolean }>(
       { operation: "init", transport: this.transport, ...(processOwner ? { processOwner } : {}) },
-      processOwner ? [processOwner.port as MessagePort] : [],
+      processOwner
+        ? [processOwner.port as MessagePort, processOwner.attachments as MessagePort]
+        : [],
     );
     assert(
       result.isolated && result.shared,

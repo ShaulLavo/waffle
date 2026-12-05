@@ -21,12 +21,15 @@ import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import type { SpawnRequest } from "../proc/types.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
-import type {
-  WorkerDescriptorCodec,
-  WorkerProcessClient,
-  WorkerProcessOwner,
-  WorkerProcessTransport,
+import {
+  ownerAttachmentPort,
+  workerProcessState,
+  type WorkerDescriptorCodec,
+  type WorkerProcessClient,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
@@ -309,14 +312,21 @@ export function guestChannel(
   owner: InProcessOwnerWorker,
   transport: WorkerProcessTransport,
   filesystem: { readonly pid: number; readonly caller: CallerContext },
-  root = 1,
+  broker: BrowserProcessBroker,
 ): WorkerProcessOwner {
   const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
   const { port1, port2 } = new MessageChannel();
   const attachments = new MessageChannel();
+  // The page's join serves the image's attachment port, as `registerImage` opens it.
+  const owners: OwnerRoots = Reflect.get(broker, "owners");
+  const rootPid = workerProcessState(transport).rootPid;
+  const root = owners.rootKey(rootPid);
+  if (root === undefined) throw new Error(`root ${rootPid} is not served by the owner`);
+  const key = nextGuestImage++;
+  owners.host.joins.open(key, rootPid, attachments.port1);
   owner.handle({
     type: "image",
-    key: nextGuestImage++,
+    key,
     root,
     directory: transport.directory,
     slot: transport.slot,
@@ -347,4 +357,16 @@ export function payloadPipeReleased(
   const shared = new SharedPipe(pipeSharedHandle(handle));
   return () =>
     !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation);
+}
+
+/**
+ * Register a pipe a test created on the page with the owner, as a guest's pipe host does: its
+ * notice goes on the root image's attachment port before any spawn names it.
+ */
+export function announcePipe(
+  broker: { processOwner(pid: number): WorkerProcessOwner },
+  rootPid: number,
+  endpoint: PipeEndpoint,
+): void {
+  ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle());
 }

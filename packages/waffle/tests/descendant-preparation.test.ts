@@ -136,9 +136,8 @@ function fixture(
   /** A root's own channel; a spawned child's image registered as its fake launch would. */
   function channel(parent: WorkerProcessTransport) {
     if (rootKeys.has(parent.pid)) return broker.processOwner(parent.pid);
-    const root = rootOf.get(parent.pid)!;
     const filesystem = (parent.data as { filesystem: VfsIdentity }).filesystem;
-    return guestChannel(owner.workers[0]!, parent, filesystem, ownerRootKey(broker, root));
+    return guestChannel(owner.workers[0]!, parent, filesystem, broker);
   }
   /** Spawn through the process owner exactly as a guest would, then admit on the page. */
   async function spawn(
@@ -650,7 +649,9 @@ for (const count of [1, 2])
       const worker = new Worker(new URL("./fixtures/terminal-control-worker.ts", import.meta.url), {
         workerData: data,
         transferList: data.processOwner
-          ? [data.processOwner.port as unknown as import("node:worker_threads").MessagePort]
+          ? ([data.processOwner.port, data.processOwner.attachments] as unknown as Array<
+              import("node:worker_threads").MessagePort
+            >)
           : [],
       });
       workers.push(worker);

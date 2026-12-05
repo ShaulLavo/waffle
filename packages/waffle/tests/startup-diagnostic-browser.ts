@@ -14,7 +14,7 @@ import {
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
-import { attachOwner, portedFilesystem } from "./owner-page-helpers.js";
+import { announcePipe, attachOwner, portedFilesystem } from "./owner-page-helpers.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -103,6 +103,7 @@ export async function browserStartupDiagnostic(
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     attachOwner(broker, parent);
+    announcePipe(broker, parent.pid, reader);
     const pid = await parent.spawnAsync(parent.pid, {
       executable: "fixture",
       argv: [],

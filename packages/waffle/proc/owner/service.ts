@@ -84,6 +84,8 @@ export type OwnerPageMessage =
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
   /** The image's request `id` was claimed and refused: it commits no launch payload. */
   | { readonly type: "refused"; readonly key: number; readonly id: number }
+  /** The owner finished request `id`, whose page-held backing it no longer maps. */
+  | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
   /**
    * The owner dropped a retired image and finished every accepted turn using it. Every
    * disposition (launch payload or refusal) for that image precedes it.
@@ -102,6 +104,8 @@ export type OwnerPageMessage =
 export interface OwnerImageMessage {
   readonly id: number;
   readonly request: unknown;
+  /** Shared memory a page-held sender forwarded with the request, charged on the page. */
+  readonly backing?: readonly SharedArrayBuffer[];
 }
 
 export interface OwnerPage {
@@ -226,7 +230,12 @@ export class ProcessOwnerService {
 
   private serve(image: OwnerImage, message: OwnerImageMessage): void {
     if (image.retired) return;
-    this.track(image.key, this.imageRequest(image, message));
+    const request = this.imageRequest(image, message);
+    this.track(image.key, request);
+    if (!Array.isArray(message?.backing)) return;
+    void request.then(() => {
+      this.page.postMessage({ type: "image-spawn-complete", key: image.key, id: message.id });
+    }, reportError);
   }
 
   private track(key: number, request: Promise<unknown>): void {

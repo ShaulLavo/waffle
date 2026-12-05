@@ -1,0 +1,376 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  AttachmentJoins,
+  type AttachmentJoinsHost,
+} from "../browser/process-broker/spawn-attachments.js";
+import type { AttachmentPortMessage, SpawnAttachment } from "../proc/owner/attachment.js";
+import { allocateOwnerLane, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.js";
+import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
+import { NamedPipeFence, OwnerFaulted } from "../proc/owner/pipe-fence.js";
+import type { OwnerImage } from "../proc/owner/spawn.js";
+import { claimOutcome } from "../proc/outcome.js";
+import { directoryState } from "../proc/directory.js";
+import {
+  PipeController,
+  PipePublicationRegistry,
+  pipeSharedHandle,
+  SharedPipe,
+} from "../proc/pipes.js";
+import { ProcessErrno } from "../proc/types.js";
+import { createWorkerProcessTransport } from "../proc/worker-client.js";
+
+/** Outcomes, not durations: the cap only turns a hang into a failure. */
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(`${what} never happened`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+const attachment = (tag: string): SpawnAttachment => ({ entries: [], data: { tag } });
+
+/** One image's join with a guest end that posts as the attachment port would. */
+function joinFixture(overrides: Partial<AttachmentJoinsHost> = {}) {
+  const state = { announced: 0, published: 0, rootLive: true, settled: [] as number[] };
+  const forwarded: Array<[number, number, string]> = [];
+  const reports: unknown[] = [];
+  const attached: unknown[] = [];
+  const joins = new AttachmentJoins({
+    attachPipe: (handle) => {
+      attached.push(handle);
+      return "accepted";
+    },
+    rootLive: () => state.rootLive,
+    forward: (image, seq, disposition) => forwarded.push([image, seq, disposition]),
+    announced: () => state.announced,
+    published: () => state.published,
+    settlePorts: (key) => state.settled.push(key),
+    report: (error) => reports.push(error),
+    ...overrides,
+  });
+  const channel = new MessageChannel();
+  cleanups.push(() => {
+    joins.releaseAll(new Error("test over"));
+    channel.port2.close();
+  });
+  joins.open(7, 1, channel.port1);
+  const post = (message: AttachmentPortMessage) => channel.port2.postMessage(message);
+  return { joins, state, forwarded, reports, attached, post };
+}
+
+test("an attachment that arrives before its payload is stored, then claimed", async () => {
+  const f = joinFixture();
+  f.state.published = 1;
+  f.post({ type: "attach", id: 1, attachment: attachment("one") });
+  await until(() => Reflect.get(f.joins, "joins").get(7).portThrough === 1, "the attach");
+  expect(await f.joins.payload(7, 1, true)).toEqual(attachment("one"));
+});
+
+test("a payload that waits is resolved by its attachment", async () => {
+  const f = joinFixture();
+  f.state.published = 1;
+  const waiting = f.joins.payload(7, 1, true);
+  f.post({ type: "attach", id: 1, attachment: attachment("late") });
+  expect(await waiting).toEqual(attachment("late"));
+});
+
+test("a refused request's attachment, early or late, is discarded", async () => {
+  const f = joinFixture();
+  f.state.published = 2;
+  f.joins.refused(7, 1);
+  f.post({ type: "attach", id: 1, attachment: attachment("refused") });
+  f.post({ type: "attach", id: 2, attachment: attachment("next") });
+  expect(await f.joins.payload(7, 2, true)).toEqual(attachment("next"));
+  const join = Reflect.get(f.joins, "joins").get(7);
+  expect(join.state).toBe("open");
+  expect(join.stored.size).toBe(0);
+});
+
+test("an attachment posted after the owner settled the image is a stray, not a violation", async () => {
+  const f = joinFixture();
+  f.state.published = 1;
+  f.joins.ownerSettled(7);
+  f.post({ type: "attach", id: 1, attachment: attachment("stray") });
+  await until(() => Reflect.get(f.joins, "joins").get(7).portThrough === 1, "the stray");
+  const join = Reflect.get(f.joins, "joins").get(7);
+  expect(join.state).toBe("open");
+  expect(join.stored.size).toBe(0);
+});
+
+test("a withdrawn request leaves nothing stored and moves the port on", async () => {
+  const f = joinFixture();
+  f.state.published = 2;
+  f.post({ type: "attach", id: 1, attachment: attachment("withdrawn") });
+  f.post({ type: "withdrawn", id: 1 });
+  f.post({ type: "attach", id: 2, attachment: attachment("two") });
+  expect(await f.joins.payload(7, 2, true)).toEqual(attachment("two"));
+  expect(Reflect.get(f.joins, "joins").get(7).stored.size).toBe(0);
+});
+
+for (const [name, first, second, published] of [
+  ["outside the publication window", 3, undefined, 1],
+  ["out of order", 2, 1, 2],
+  ["repeated", 1, 1, 1],
+] as const) {
+  test(`an attachment ${name} breaks the protocol and refuses what waits`, async () => {
+    const f = joinFixture();
+    f.state.published = published;
+    const waiting = f.joins.payload(7, published, true).catch((error: unknown) => error);
+    f.post({ type: "attach", id: first, attachment: attachment("a") });
+    if (second !== undefined) f.post({ type: "attach", id: second, attachment: attachment("b") });
+    await until(() => Reflect.get(f.joins, "joins").get(7)?.state !== "open", "the violation");
+    // Only a violation that passed a waiting payload refuses it; the window case refuses later.
+    const refused = await f.joins.payload(7, published + 1, true).catch((error: unknown) => error);
+    expect(refused).toMatchObject({ errno: ProcessErrno.INVAL });
+    void waiting;
+  });
+}
+
+test("a payload whose attachment the port skipped is refused when id N+1 arrives", async () => {
+  const f = joinFixture();
+  f.state.published = 2;
+  const waiting = f.joins.payload(7, 1, true).catch((error: unknown) => error);
+  f.post({ type: "attach", id: 2, attachment: attachment("two") });
+  expect(await waiting).toMatchObject({ errno: ProcessErrno.INVAL });
+});
+
+test("a burst of attachments resolves each payload in order", async () => {
+  const f = joinFixture();
+  f.state.published = 50;
+  for (let id = 1; id <= 50; id++) f.post({ type: "attach", id, attachment: attachment(`${id}`) });
+  for (let id = 1; id <= 50; id++)
+    expect(await f.joins.payload(7, id, true)).toEqual(attachment(`${id}`));
+});
+
+test("the join releases only after the stop, the owner, the waiters and every counted notice", async () => {
+  const f = joinFixture();
+  f.state.published = 1;
+  f.state.announced = 1;
+  const waiting = f.joins.payload(7, 1, true);
+  f.joins.ownerSettled(7);
+  f.joins.stopSettled(7);
+  expect(f.joins.has(7)).toBe(true);
+  f.post({ type: "attach", id: 1, attachment: attachment("one") });
+  await waiting;
+  expect(f.joins.has(7)).toBe(true);
+  // The counted notice is still on the port: the join waits for it.
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await until(() => !f.joins.has(7), "the release");
+  expect(f.forwarded).toEqual([[7, 1, "accepted"]]);
+  expect(f.state.settled).toEqual([7]);
+});
+
+for (const missing of ["stop", "owner"] as const) {
+  test(`the join stays open without the ${missing} settling`, async () => {
+    const f = joinFixture();
+    if (missing !== "stop") f.joins.stopSettled(7);
+    if (missing !== "owner") f.joins.ownerSettled(7);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(f.joins.has(7)).toBe(true);
+  });
+}
+
+test("a notice posted and never counted does not hold the join", async () => {
+  const f = joinFixture();
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await until(() => f.forwarded.length === 1, "the notice");
+  f.joins.ownerSettled(7);
+  f.joins.stopSettled(7);
+  expect(f.joins.has(7)).toBe(false);
+});
+
+test("an inflated announced count ends at the loss backstop with a report", async () => {
+  const f = joinFixture({ lossMs: 5 });
+  f.state.announced = 3;
+  f.joins.ownerSettled(7);
+  f.joins.stopSettled(7);
+  await until(() => !f.joins.has(7), "the backstop");
+  expect(String(f.reports[0])).toContain("attachment port lost for image 7");
+});
+
+test("a notice under a released root is rejected without touching the page broker", async () => {
+  const f = joinFixture();
+  f.state.rootLive = false;
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await until(() => f.forwarded.length === 1, "the notice");
+  expect(f.forwarded).toEqual([[7, 1, "rejected"]]);
+  expect(f.attached).toEqual([]);
+});
+
+test("a notice whose attach throws is rejected, and the image keeps its join", async () => {
+  const f = joinFixture({
+    attachPipe: () => {
+      throw new Error("malformed handle");
+    },
+  });
+  f.post({ type: "pipe", handle: "not a handle" });
+  await until(() => f.forwarded.length === 1, "the notice");
+  expect(f.forwarded).toEqual([[7, 1, "rejected"]]);
+  expect(f.joins.has(7)).toBe(true);
+});
+
+test("fault or disposal refuses what waits, even a join holding only a stored attachment", async () => {
+  const f = joinFixture();
+  f.state.published = 2;
+  f.post({ type: "attach", id: 1, attachment: attachment("stored") });
+  await until(() => Reflect.get(f.joins, "joins").get(7).stored.size === 1, "the store");
+  const waiting = f.joins.payload(7, 2, true).catch((error: unknown) => error);
+  const failure = new Error("owner faulted");
+  f.joins.releaseAll(failure);
+  expect(await waiting).toBe(failure);
+  expect(f.joins.size).toBe(0);
+  expect(f.state.settled).toEqual([7]);
+  await expect(f.joins.payload(7, 1, true)).rejects.toMatchObject({ errno: ProcessErrno.SRCH });
+  // A payload that needs no attachment still passes once the join is gone.
+  expect(await f.joins.payload(7, 3, false)).toBeUndefined();
+});
+
+/** An owner image on a real directory row, with its own lane and root pipe directory. */
+function fenceFixture() {
+  const transport = createWorkerProcessTransport();
+  const lane = allocateOwnerLane();
+  const guest = new OwnerRequestLane(lane);
+  const pipeDirectory = new OwnerPipeDirectory();
+  const image = {
+    key: 3,
+    root: { pipeDirectory },
+    handle: { directory: transport.directory, slot: transport.slot, pid: transport.pid },
+    retired: false,
+  } as unknown as OwnerImage;
+  const host = { received: 0 as number | undefined, faulted: false };
+  // The backstop is out of reach: every proceed and refusal comes from a real wake.
+  const fence = new NamedPipeFence({
+    received: () => host.received,
+    faulted: () => host.faulted,
+    recheckMs: 60_000,
+  });
+  const pipe = new PipeController({ relay: "manual" });
+  const end = pipe.retain(transport.pid, "read");
+  cleanups.push(() => {
+    end.close();
+    pipe.dispose();
+  });
+  const register = () => pipeDirectory.register(pipeSharedHandle(end.handle()));
+  return {
+    transport,
+    guest,
+    view: new OwnerLaneView(lane),
+    image,
+    host,
+    fence,
+    id: end.handle().id,
+    register,
+  };
+}
+
+test("the fence passes a request naming only registered pipes at once", async () => {
+  const f = fenceFixture();
+  f.register();
+  await f.fence.wait(f.image, f.view, [f.id]);
+});
+
+test("a name the page never counted a notice for is refused at once", async () => {
+  const f = fenceFixture();
+  await expect(f.fence.wait(f.image, f.view, [f.id])).rejects.toMatchObject({
+    errno: ProcessErrno.BADF,
+  });
+});
+
+for (const terminal of ["registered", "rejected", "fault", "retired", "exit"] as const) {
+  test(`a waiting fence ends on its ${terminal} terminal without the backstop`, async () => {
+    const f = fenceFixture();
+    f.guest.announce();
+    const waiting = f.fence.wait(f.image, f.view, [f.id]).then(
+      () => "proceed",
+      (error: unknown) => error,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (terminal === "registered") f.register();
+    if (terminal === "rejected") f.host.received = 1;
+    if (terminal === "fault") f.host.faulted = true;
+    if (terminal === "retired") f.host.received = undefined;
+    if (terminal === "exit")
+      claimOutcome(directoryState(f.image.handle).signals.outcome, { kind: "exited", code: 0 });
+    f.fence.changed();
+    const outcome = await waiting;
+    if (terminal === "registered") expect(outcome).toBe("proceed");
+    if (terminal === "rejected") expect(outcome).toMatchObject({ errno: ProcessErrno.BADF });
+    if (terminal === "fault") expect(outcome).toBeInstanceOf(OwnerFaulted);
+    if (terminal === "retired" || terminal === "exit")
+      expect(outcome).toMatchObject({ errno: ProcessErrno.SRCH });
+  });
+}
+
+test("each guest wrapper of one lane publishes the next id after the last one", () => {
+  const lane = allocateOwnerLane();
+  const first = new OwnerRequestLane(lane);
+  const owner = new OwnerLaneView(lane);
+  const id = first.publish();
+  expect(owner.claim(id)).toBe(true);
+  owner.complete(id, 0);
+  // A second client on the same image, as a page test client and its Worker share one lane.
+  const second = new OwnerRequestLane(lane);
+  expect(second.nextId).toBe(id + 1);
+  expect(second.publish()).toBe(id + 1);
+});
+
+test("a reservation is the child's hold until it is bound or released", () => {
+  const registry = new PipePublicationRegistry();
+  for (const pid of [1, 2, 3]) registry.registerProcess(pid);
+  const pipe = new PipeController({ relay: "manual", registry });
+  const reader = pipe.retain(1, "read");
+  cleanups.push(() => {
+    reader.close();
+    pipe.dispose();
+  });
+  const shared = new SharedPipe(pipeSharedHandle(reader.handle()));
+  const reservation = shared.reserve(2, "read");
+  const holds = () => shared.holds(2, reservation.mode, reservation.slot, reservation.incarnation);
+  expect(holds()).toBe(true);
+  // A hold for another mode, slot or incarnation is not this one.
+  expect(shared.holds(2, "write", reservation.slot, reservation.incarnation)).toBe(false);
+  expect(shared.holds(2, "read", reservation.slot, reservation.incarnation + 1)).toBe(false);
+  shared.release(reservation);
+  expect(holds()).toBe(false);
+  // Revocation ends a hold the reservation still names.
+  const other = shared.reserve(3, "read");
+  expect(shared.holds(3, "read", other.slot, other.incarnation)).toBe(true);
+  registry.revoke(3);
+  expect(shared.holds(3, "read", other.slot, other.incarnation)).toBe(false);
+});
+
+test("the pipe directory stays bounded across 10,000 created and closed pipes", () => {
+  const directory = new OwnerPipeDirectory();
+  for (let index = 0; index < 10_000; index++) {
+    const pipe = new PipeController({ relay: "manual" });
+    const reader = pipe.retain(1, "read");
+    directory.register(pipeSharedHandle(reader.handle()));
+    reader.close();
+    pipe.dispose();
+  }
+  // Each insert prunes every entry whose shared state reports it closed.
+  expect(directory.size).toBeLessThanOrEqual(1);
+});
+
+test("the first registration of a pipe id wins", () => {
+  const directory = new OwnerPipeDirectory();
+  const pipe = new PipeController({ relay: "manual" });
+  const reader = pipe.retain(1, "read");
+  cleanups.push(() => {
+    reader.close();
+    pipe.dispose();
+  });
+  const handle = pipeSharedHandle(reader.handle());
+  directory.register(handle);
+  const first = directory.lookup(handle.id);
+  directory.register({ ...handle, buffer: new SharedArrayBuffer(handle.buffer.byteLength) });
+  expect(directory.lookup(handle.id)).toBe(first);
+  directory.retire(handle.id);
+  expect(directory.lookup(handle.id)).toBeUndefined();
+});

@@ -457,7 +457,10 @@ function ensurePipeRegistry(root: WorkerProcessTransport): PipePublicationRegist
     pipeRegistry?: PipePublicationRegistryHandle;
   };
   if (data.pipeRegistry) return data.pipeRegistry;
-  const handle = new PipePublicationRegistry().handle();
+  // A root is enrolled in its own registry, as the page enrolls an adopted root.
+  const registry = new PipePublicationRegistry();
+  registry.registerProcess(root.pid);
+  const handle = registry.handle();
   root.data = { ...data, pipeRegistry: handle };
   return handle;
 }
