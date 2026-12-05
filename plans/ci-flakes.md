@@ -608,3 +608,42 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 `serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
+
+## Native relay start with every released UDP port taken, 2026-12-05
+
+`packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
+UDP port is taken, and frees its socket", timed out at Bun's 5,000 ms default during the full
+`bun run test` gate for PR 995 under the PC heavy runner. Bun then printed `killed 1 dangling
+process`, and the relay never logged its `webtransport-endpoint` serving line. The host load
+average had been near 170 minutes earlier.
+
+Fixed. The relay runs in the test's own process, so its only child during start was the `openssl
+req` that `createCertificate` spawned for each rotating certificate; that child was still alive
+at the timeout. The certificate is now made in process: WebCrypto generates and signs with the
+P-256 key, and `webtransport-certificate.ts` encodes the X.509v3 certificate as DER, about 0.2 ms
+each. QUIC's certificate parser refuses a version 3 certificate with no extensions block, so the
+certificate carries `basicConstraints` (not a CA). The relay no longer needs OpenSSL or
+`WAFFLE_RELAY_TMPDIR` at runtime.
+
+The flake did not reproduce on main: 3 instrumented full suites passed, with `openssl` exiting in
+4 to 6 ms, and the file passed under `stress-ng --cpu 56` and `--cpu 112`. The new check in
+`packages/waffle-relay/tests/webtransport-certificate.test.ts` creates a certificate with `PATH`
+naming only an empty directory; on main it fails with `Executable not found in $PATH: "openssl"`.
+
+## Network growth `buffer` control in the light runner class, 2026-12-05
+
+`packages/waffle/tests/network-growth.test.ts`, "buffer all 136 slabs preserve fragmented full
+queues and reuse", fails every time in the heavy runner's `light` class and passes in `suite` and
+in the full `bun run test` gate. Its owned child exits 137 after 4 to 14 s, and the job's cgroup
+records `oom_kill 1`.
+
+```sh
+bun /work/heavy-runner/current/run.js --host local --class light growth-light -- \
+  bash -c 'cd packages/waffle && bun test tests/network-growth.test.ts -t "buffer all 136"'
+```
+
+The `light` class caps a job at 2,048 MiB with no swap; `suite` allows 8,192 MiB. The control grows
+to 8,730 pages (about 546 MiB of guest memory) and needs more than the light ceiling in total. It
+failed 10 of 10 paired with `network-relay-runner.test.ts` and 1 of 1 alone, so it is not a test
+order effect. Next step: measure the control's peak RSS, then either make the control fit a
+stated budget or record that this file needs the `suite` class; the test's assertions stay.
