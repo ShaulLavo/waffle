@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { connectRuntimeView, createRuntime, type Runtime } from "../index.js";
 import type { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { Errno } from "../vfs/errno.js";
@@ -70,6 +70,28 @@ async function readFrom(api: WorkspacesApi, id: string, path: string): Promise<s
   }
 }
 
+/**
+ * Hand each release request to the owner's page `lateMs` after the kernel sent it, as a loaded page
+ * receives it. Resolves with the page's answer to the first one.
+ */
+function deliverReleaseRequestsLate(owner: Owner, lateMs: number): Promise<unknown> {
+  const worker = owner.kernel as unknown as { onmessage: (event: MessageEvent) => void };
+  const page = worker.onmessage;
+  const answered = Promise.withResolvers<unknown>();
+  worker.onmessage = (event) => {
+    const data = event.data as { type?: unknown; reply?: MessagePort };
+    if (data?.type !== "release-request" || !data.reply) return page(event);
+    const reply = data.reply;
+    const post = reply.postMessage.bind(reply);
+    reply.postMessage = (message: unknown) => {
+      answered.resolve(message);
+      post(message);
+    };
+    setTimeout(() => page(event), lateMs);
+  };
+  return answered.promise;
+}
+
 /** The owner kept everything: still writable, still holding the workspace lock. */
 async function expectStillOwned(owner: Owner): Promise<void> {
   expect(owner.runtime.filesystem.ownershipLost).toBe(false);
@@ -116,22 +138,51 @@ test("a checkpoint that fails declines the takeover", async () => {
   await expectStillOwned(owner);
 });
 
-test("a checkpoint that outlives releaseTimeoutMs declines and sees its signal abort", async () => {
-  let seen: WorkspaceReleaseRequest | undefined;
-  const owner = await owningRuntime((request) => {
-    seen = request;
-    return new Promise<never>(() => {});
+test.each([
+  ["on time", 0],
+  ["after the kernel's deadline", 100],
+])(
+  "a checkpoint that outlives releaseTimeoutMs declines and sees its signal abort, delivered %s",
+  async (_delivery, lateMs) => {
+    const checkpoint = Promise.withResolvers<WorkspaceReleaseRequest>();
+    const owner = await owningRuntime((request) => {
+      checkpoint.resolve(request);
+      return new Promise<never>(() => {});
+    }, 50);
+    deliverReleaseRequestsLate(owner, lateMs);
+    // A page that receives the request after the deadline never calls the checkpoint. Holding the
+    // clock still makes the deadline independent of delivery: both timers still run for 50 ms.
+    setSystemTime(new Date());
+    cleanup.push(() => setSystemTime());
+    expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
+      status: "busy",
+      reason: "declined",
+    });
+    // The kernel's deadline declines, and the page aborts the checkpoint on its own timer once the
+    // request arrives: the requester may hear "declined" first. The checkpoint still sees its
+    // abort.
+    const { signal } = await checkpoint.promise;
+    if (!signal.aborted)
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    expect(signal.aborted).toBe(true);
+    await expectStillOwned(owner);
+  },
+  30_000,
+);
+
+test("a release request delivered after its deadline declines without calling the checkpoint", async () => {
+  let called = false;
+  const owner = await owningRuntime(() => {
+    called = true;
+    return "release";
   }, 50);
+  const answer = deliverReleaseRequestsLate(owner, 100);
   expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
     status: "busy",
     reason: "declined",
   });
-  // The kernel's deadline declines, and the page aborts the checkpoint on its own timer for the
-  // same instant: the requester may hear "declined" first. The checkpoint still sees its abort.
-  const signal = seen!.signal;
-  if (!signal.aborted)
-    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-  expect(signal.aborted).toBe(true);
+  expect(await answer).toBe("decline");
+  expect(called).toBe(false);
   await expectStillOwned(owner);
 });
 
