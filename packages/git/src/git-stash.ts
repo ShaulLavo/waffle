@@ -11,7 +11,7 @@ import {
   type GitContext,
 } from "./git-context";
 import { ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
-import { requireMergedIndex, withIndexLock } from "./git-index";
+import { requireMergedIndex, warn, withIndexLock } from "./git-index";
 import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
@@ -136,14 +136,22 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   // A work-tree mode that differs from the index lists the file as modified, from the same stats.
-  const rows = await git.statusMatrix({ ...context, refresh: false, modeChanges: true });
+  const rows = await git.statusMatrix({
+    ...context,
+    refresh: false,
+    modeChanges: true,
+    nested: true,
+  });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
     ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
     : [];
+  // An embedded repository is listed as `sub/`; native's `update-index` ignores the name, so
+  // the stash neither saves nor removes it, but it still counts as something to stash.
+  const files = untracked.filter((path) => !path.endsWith("/"));
   // Native `stash push -u` skips a reserved name and then deletes it with the other untracked
   // files, so the stash loses it. Refuse instead, before saving anything.
-  requireNewPaths(context, untracked);
+  requireNewPaths(context, files);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
   if (!untracked.length && (await unchanged(context, head, tracked))) return;
@@ -155,9 +163,11 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
+  for (const path of untracked)
+    if (path.endsWith("/")) await warn(context, `Ignoring path ${path}\n`);
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const savedUntracked = includeUntracked ? untracked : undefined;
+  const savedUntracked = includeUntracked ? files : undefined;
   const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
@@ -166,8 +176,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
     throw new GitFailure("Cannot save the current status\n", failure, true);
   }
   await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
-  for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
-  await removeEmptiedDirectories(context, untracked);
+  for (const path of files) await context.fs.promises.unlink(`${context.dir}/${path}`);
+  await removeEmptiedDirectories(context, files);
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
   await recordOrigHead(context, head);
