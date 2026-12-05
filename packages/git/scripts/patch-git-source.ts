@@ -1288,6 +1288,23 @@ const extractSectionLine = line => {
         }`,
   },
   {
+    // Upstream put a new variable first in its section's first occurrence, so `checkout` wrote
+    // `merge` before `remote` to keep native's order. Native `git_config_set_multivar_in_file`
+    // puts it after the last header or variable of the section's last occurrence, above the
+    // comments and blank lines that follow. Writing in native's order also loses what native
+    // loses: after a final `name = End\\`, the first new header continues that value.
+    pristine: `            // Reuse existing section
+            this.parsedConfig.splice(sectionIndex + 1, 0, newConfig);`,
+    patched: `            // Waffle: after the section's last header or variable, as native Git adds it.
+            const lastIndex = findLastIndex(
+              this.parsedConfig,
+              config =>
+                (config.isSection || config.name != null) &&
+                getPath(config.section, config.subsection, null) === sectionPath
+            );
+            this.parsedConfig.splice(lastIndex + 1, 0, newConfig);`,
+  },
+  {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
     // `guess = true<FF>` read as `true`. Native `parse_value` uses Git's `isspace` (ctype.c),
     // which is space, tab, CR and LF only, and keeps the byte: the value is not a boolean.

@@ -116,3 +116,35 @@ test("config replacing a last line without a newline ends it with one", () =>
 
 test("config adding a section after a last line without a newline ends that line", () =>
   compare(["config", "user.name", "New"], unterminated("[core]\n\tbare = false")));
+
+/** A config ending in a value continued past the last line, which the next header continues. */
+test("guessed checkout after a final continued value matches native Git", () =>
+  compare(["checkout", "side"], (dir) => {
+    appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n");
+  }));
+
+/** Native adds a variable after the last header or variable of its section's last occurrence. */
+for (const [label, layout] of [
+  ["a trailing comment and blank line", "[user]\n\tname = 1\n# c\n\n[b]\n\tz = 1\n"],
+  ["a section written twice", "[user]\n\tname = 1\n[b]\n\tz = 1\n[user]\n\tname = 2\n# tail\n"],
+  ["an empty section", "[user]\n[b]\n\tz = 1\n"],
+  ["a header line holding a variable", "[user] name = 1\n[b]\n"],
+  ["blank lines ending the file", "[user]\n\tname = 1\n\n\n"],
+] as const)
+  test(`config adds a variable to a section with ${label} as native Git does`, () =>
+    compare(["config", "user.email", "new@example.invalid"], (dir) =>
+      appendFileSync(join(dir, ".git/config"), layout),
+    ));
+
+/** A CRLF config keeps each kept line's CR, and an unchanged last line without LF its bytes. */
+for (const [label, tail] of [
+  ["ends with CRLF", "[user]\r\n\tname = Old\r\n"],
+  ["ends without a newline", "[user]\r\n\tname = Old"],
+  ["ends with a bare CR", "[user]\r\n\tname = Old\r"],
+] as const)
+  test(`branch -D in a CRLF config that ${label} matches native Git`, () =>
+    compare(["branch", "-D", "x"], (dir) => {
+      track(dir);
+      const path = join(dir, ".git/config");
+      writeFileSync(path, readFileSync(path, "utf8").replace(/\n/g, "\r\n") + tail);
+    }));

@@ -534,9 +534,9 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
   await withIndexLock(context, async () => {
     await preflight(context, commit);
     await createAndCheckout(context, name, commit, async () => {
-      // Upstream inserts each new key at the top of its section; this leaves native's order.
-      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
+      // Native `install_branch_config` writes `remote`, then `merge`, each a file rewrite.
       await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
     });
   });
 }
