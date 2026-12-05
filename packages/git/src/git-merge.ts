@@ -220,6 +220,7 @@ function shownPath(context: GitContext, path: string) {
 
 const STRERROR = new Map([
   ["EACCES", "Permission denied"],
+  ["EEXIST", "File exists"],
   ["EIO", "Input/output error"],
   ["EISDIR", "Is a directory"],
   ["ELOOP", "Too many levels of symbolic links"],

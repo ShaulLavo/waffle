@@ -653,7 +653,10 @@ async function restoreFile(context: GitContext, untracked: string, filepath: str
   if (await worktreeEntry(context, filepath)) return `${filepath} already exists, no checkout\n`;
   const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
   await createDirectories(context, filepath, directories);
-  await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob).catch((error: unknown) => {
+  // Created exclusively, as native's `checkout-index` opens it: a file that appeared after the
+  // check, or one the check could not see, is never overwritten.
+  const exclusive = { flag: "wx" };
+  await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob, exclusive).catch((error: unknown) => {
     throw new RestoreFailure(`error: unable to create file ${filepath}: ${strerror(error)}\n`);
   });
   return "";

@@ -1375,6 +1375,38 @@ test("git stash pop restores untracked files through a transient ENOENT from mkd
   }));
 
 /**
+ * The restore creates each untracked file exclusively, as native's `checkout-index` does, so a
+ * local file its check could not see (an `lstat` EACCES here, injected into the restore's own
+ * lookup alone) is never overwritten: the write fails with `File exists`, the pop exits 128, and
+ * the file and the stash stay. Native cannot be made to see the fault, so this is not compared.
+ */
+test("git stash pop never overwrites an untracked file its check could not see", () =>
+  inScratch(async (scratch) => {
+    const dir = join(scratch, "repo");
+    mkdirSync(dir);
+    untrackedBelowDirectory(0o755)(dir);
+    mkdirSync(join(dir, "d/sub"));
+    writeFileSync(join(dir, "d/sub/x"), "x local\n");
+    const hidden = join(dir, "d/sub/x");
+    const promises = { ...nodeGitFilesystem.promises };
+    promises.lstat = (path) => {
+      if (path !== hidden || !new Error().stack?.includes("worktreeEntry"))
+        return nodeGitFilesystem.promises.lstat(path);
+      return Promise.reject(Object.assign(new Error(`EACCES: ${path}`), { code: "EACCES" }));
+    };
+    const actual = await waffleIn(dir, { ...nodeGitFilesystem, promises })("stash", "pop");
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.ok(
+      actual.stderr.endsWith(
+        "error: unable to create file d/sub/x: File exists\nerror: could not restore untracked files from stash\n",
+      ),
+      actual.stderr,
+    );
+    assert.equal(readFileSync(hidden, "utf8"), "x local\n");
+    assert.notEqual(state(dir).stash, "");
+  }));
+
+/**
  * The restore checks each leading directory once, however deep the untracked files sit and
  * however many share it: one untracked file at each of 32 nested levels below a tracked file.
  * The `lstat` calls stay linear in the number of files and directories: 168 here, where checking
