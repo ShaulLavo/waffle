@@ -183,6 +183,8 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
   kernelWorkerFlowsGzip: KernelWorkerFlows;
   persistentRuntimeUnionGzip: number;
   procGzip: number;
+  /** The runtime entry plus the process implementation a page loads at its first spawn. */
+  firstSpawnGzip: number;
   workspacesEagerGzip: number;
   workspacesOpenGzip: number;
   workspacesExportImportGzip: number;
@@ -198,6 +200,7 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
     pageGzip,
     persistentUnion,
     procGzip,
+    runtimeGraph,
     workspacesGraph,
     workspacesGzip,
     previewServiceWorkerGzip,
@@ -214,6 +217,7 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
       root,
     ),
     bundle(resolve(root, "proc/index.ts")),
+    splitGraph(["runtime.ts"], root),
     splitGraph(["workspaces.ts"], root),
     bundle(resolve(root, "workspaces.ts"), true),
     bundle(resolve(root, "preview/sw.ts"), true),
@@ -223,6 +227,7 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
     guestAdapterGzip: fsGzip,
   });
   const persistentRuntimeUnionGzip = persistentUnion.totalGzip;
+  const firstSpawnGzip = runtimeGraph.gzip(runtimeGraph.flowChunks(["browser/process-broker.ts"]));
   const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]));
   const workspacesOpenGzip = workspacesGraph.gzip(
     workspacesGraph.flowChunks([
@@ -239,6 +244,7 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
     kernelWorkerFlowsGzip,
     persistentRuntimeUnionGzip,
     procGzip,
+    firstSpawnGzip,
     workspacesEagerGzip,
     workspacesOpenGzip,
     workspacesExportImportGzip,
