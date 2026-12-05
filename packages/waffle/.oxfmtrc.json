@@ -13,7 +13,6 @@
     "README.md",
     "site/README.md",
     "patches/**",
-    "docs/benchmarks/**",
-    "site/src/scripts/waffle-scene.ts"
+    "docs/benchmarks/**"
   ]
 }

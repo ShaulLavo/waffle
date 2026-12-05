@@ -1,5 +1,24 @@
 # @waffle-os/relay
 
+## 0.0.175
+
+### Patch Changes
+
+- c0dec1c: The native relay logs a WebSocket carrier that drops without a close frame as `carrier-loss` instead of `protocol`.
+- 2a573c1: The native relay creates its rotating WebTransport certificate in process with WebCrypto. It no longer runs `openssl` or writes certificate scratch files, so OpenSSL and `WAFFLE_RELAY_TMPDIR` are no longer needed at runtime.
+- Updated dependencies [59e46f7]
+- Updated dependencies [69d0ea9]
+- Updated dependencies [d54f968]
+- Updated dependencies [dfc0844]
+- Updated dependencies [84446b2]
+- Updated dependencies [3e915a4]
+- Updated dependencies [fff1475]
+- Updated dependencies [2278e45]
+- Updated dependencies [a79dfd3]
+- Updated dependencies [30b6548]
+- Updated dependencies [bc7c3c3]
+  - @waffle-os/runtime@0.0.175
+
 ## 0.0.174
 
 ### Patch Changes
