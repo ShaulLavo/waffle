@@ -73,6 +73,17 @@ export function encodeUtf8Prefix(text: string, capacity: number): Uint8Array {
 export function decodeUtf8(bytes: Uint8Array): string {
   return apply(utf8DecodeMethod, utf8Decoder, [bytes]);
 }
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** Throws a TypeError on ill-formed UTF-8 instead of substituting U+FFFD. */
+export function decodeUtf8Strict(bytes: Uint8Array): string {
+  return apply(utf8DecodeMethod, strictUtf8Decoder, [bytes]);
+}
+const stringIsWellFormedMethod = (String.prototype as { isWellFormed(): boolean }).isWellFormed;
+/** False for a string holding a lone surrogate, which has no UTF-8 encoding. */
+export function stringIsWellFormed(value: string): boolean {
+  return apply(stringIsWellFormedMethod, value, noArguments);
+}
+export const arrayIsArray = Array.isArray;
 
 const prototype = objectGetPrototypeOf(Int32ArrayConstructor.prototype);
 type TypedArray = Parameters<typeof typedArrayBuffer>[0];
@@ -213,6 +224,19 @@ export function dataViewSetInt32(
   littleEndian = false,
 ): void {
   apply(setInt32, view, [offset, value, littleEndian]);
+}
+const getFloat64 = DataView.prototype.getFloat64;
+const setFloat64 = DataView.prototype.setFloat64;
+export function dataViewGetFloat64(view: DataView, offset: number, littleEndian = false): number {
+  return apply(getFloat64, view, [offset, littleEndian]);
+}
+export function dataViewSetFloat64(
+  view: DataView,
+  offset: number,
+  value: number,
+  littleEndian = false,
+): void {
+  apply(setFloat64, view, [offset, value, littleEndian]);
 }
 export function dataViewGetBigUint64(view: DataView, offset: number, littleEndian = false): bigint {
   return apply(getBigUint64, view, [offset, littleEndian]);

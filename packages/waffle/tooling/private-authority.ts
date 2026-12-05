@@ -57,6 +57,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
@@ -202,6 +203,7 @@ export const enforcedModules = [
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
+  "proc/owner/request-codec.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];
