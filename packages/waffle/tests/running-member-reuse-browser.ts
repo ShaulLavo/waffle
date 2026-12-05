@@ -5,6 +5,8 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.ts";
+import { RECHECK_MS, type LifetimeArm } from "../group/lifetime.ts";
+import { lockAttacker, type LockAttacker } from "./fixtures/lock-attacker.ts";
 import { runningMemberModule } from "./fixtures/running-member-wasm.ts";
 import type { RunningMemberRequest } from "./fixtures/running-member-worker.ts";
 
@@ -33,7 +35,22 @@ export interface RunningMemberOptions {
    * every stressed run at 4-page chunks (plans/group-futex-retirement.md, gap 1).
    */
   readonly polling?: boolean;
+  /**
+   * A same-origin guest Worker that finds the busy member's locks with `query()` and acts on them
+   * while the member runs. `steal-exit` steals the exit lock and lets go at once; `hold-exit`
+   * keeps it until just after the owner released the member; `queue-anchors` queues on both
+   * anchors and stays; `steal-one-anchor` steals one anchor. None of these may change the
+   * outcome. `steal-anchors` steals both anchors and then the exit lock, which leaves the exit
+   * unprovable for good.
+   */
+  readonly attack?: Attack;
 }
+export type Attack =
+  | "steal-exit"
+  | "hold-exit"
+  | "queue-anchors"
+  | "steal-one-anchor"
+  | "steal-anchors";
 
 interface BusyRepetition {
   readonly timing: ReleaseTiming;
@@ -51,6 +68,10 @@ interface BusyRepetition {
   readonly hitAtMs?: number;
   /** The heartbeat still moved at the end of the repetition. */
   readonly running: boolean;
+  /** Lock names the attacking guest took; one per order when it found its target. */
+  readonly attacked: number;
+  /** The owner counted the exit as never provable. */
+  readonly unprovable: boolean;
 }
 
 interface ParkedRepetition {
@@ -65,6 +86,37 @@ const WORDS_PER_PAGE = PAGE_BYTES / 4;
 const MEMBER_SLOTS = 3;
 const now = () => performance.now();
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Watches one member's own exit proof, never an earlier repetition's: a terminated WebKit guest
+ * keeps running, so its owner keeps re-checking it. `backstop(since)` resolves once a check that
+ * started at least `RECHECK_MS` after `since` (the check time alone triggers) has finished, or
+ * the proof is over because it was proven or lost. Private on purpose: test-only.
+ */
+/** Coarsened `performance.now()` and timer clamping can read a timer as firing slightly early. */
+const CLOCK_SLACK_MS = 5;
+
+function watchProof(owner: MemoryGroupOwner, lease: MemberLease) {
+  const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
+  const lifetime = Reflect.get(member, "lifetime") as object;
+  const check = Reflect.get(lifetime, "check") as () => Promise<void>;
+  const finished: number[] = [];
+  Reflect.set(lifetime, "check", async function (this: object) {
+    const startedAt = now();
+    await check.call(this);
+    finished.push(startedAt);
+  });
+  return async (since: number): Promise<void> => {
+    const cap = now() + 10_000;
+    const done = () =>
+      Reflect.get(lifetime, "over") === true ||
+      finished.some((startedAt) => startedAt >= since + RECHECK_MS - CLOCK_SLACK_MS);
+    while (!done()) {
+      if (now() > cap) throw new Error("the owner never re-checked the unproven exit");
+      await pause(5);
+    }
+  };
+}
 
 function nonZero(view: Int32Array): boolean {
   for (let index = 0; index < view.length; index++) if (view[index] !== 0) return true;
@@ -216,6 +268,18 @@ class Repeat {
     return now() - start;
   }
 
+  /**
+   * Yields until no more than `unproven` exits wait for proof. The idle anchor and keeper are
+   * proven within a few milliseconds, after one lock query each.
+   */
+  async settled(unproven: number): Promise<void> {
+    const until = now() + 10_000;
+    while (this.groups.snapshot().some((group) => group.exiting > unproven)) {
+      if (now() > until) throw new Error("the owner did not prove the idle members' exits");
+      await pause(1);
+    }
+  }
+
   end(): void {
     this.anchor.stopRequested();
     this.anchor.stopped();
@@ -225,9 +289,24 @@ class Repeat {
   }
 }
 
-function exitLockOf(request: MemoryGroupMemberRequest): string {
-  if (request.exitLock === undefined) throw new Error("the owner issued no exit lock");
-  return request.exitLock;
+function lifetimeOf(request: MemoryGroupMemberRequest): LifetimeArm {
+  if (request.lifetime === undefined) throw new Error("the owner issued no lifetime locks");
+  return request.lifetime;
+}
+
+/** Takes the member's locks while it runs; returns how to finish once the owner released it. */
+async function attackMember(guest: LockAttacker, attack: Attack) {
+  const done = { finish() {} };
+  if (attack === "steal-exit") return { ...done, taken: await guest.order("steal", "exit") };
+  if (attack === "queue-anchors") return { ...done, taken: await guest.order("queue", "anchor") };
+  if (attack === "steal-one-anchor")
+    return { ...done, taken: await guest.order("steal", "anchor", 1) };
+  if (attack === "hold-exit") {
+    const taken = await guest.order("hold", "exit");
+    return { taken, finish: () => guest.order("release", "exit") };
+  }
+  const anchors = await guest.order("steal", "anchor");
+  return { ...done, taken: anchors.concat(await guest.order("steal", "exit")) };
 }
 
 /** Vary where in its loop the guest is when terminate() lands. */
@@ -247,23 +326,31 @@ async function busyRepetition(
   const busy = group.admit(),
     keeper = group.admit();
   let worker: Worker | undefined;
+  // The attacker looks only for this member's names: their prefix is unique to it.
+  const prefix = lifetimeOf(busy.request).exit.replace(/-exit-.*$/, "");
+  const guest = options.attack ? lockAttacker("/attacker.js", prefix) : undefined;
   try {
     const page = busy.grow(pages);
     group.commitSpare(pages);
     const committed = group.memory.buffer.byteLength;
     const beat = new Int32Array(group.memory.buffer, page * PAGE_BYTES, 1);
     const interrupt = options.polling ? new SharedArrayBuffer(4) : undefined;
-    const started = startWorker({
-      module,
-      memory: group.memory,
-      base: page * PAGE_BYTES,
-      words: pages * WORDS_PER_PAGE,
-      marker: (0x5a000000 | index) >>> 0,
-      lock: exitLockOf(busy.request),
-      interrupt,
-    });
+    const { request, transfer } = busy.send();
+    const started = startWorker(
+      {
+        module,
+        memory: group.memory,
+        base: page * PAGE_BYTES,
+        words: pages * WORDS_PER_PAGE,
+        marker: (0x5a000000 | index) >>> 0,
+        member: request,
+        interrupt,
+      },
+      transfer,
+    );
     worker = started.worker;
     await started.running;
+    const attack = guest && (await attackMember(guest, options.attack!));
     awaitBeats(beat);
     stagger(index);
     const start = now();
@@ -272,13 +359,18 @@ async function busyRepetition(
       await guestLeft(started.left);
     }
     worker.terminate();
+    const backstop = watchProof(group.owner, busy.lease);
     busy.lease.stopRequested();
     await releaseAfter(timing);
+    // Before stopped(), which starts the backstop timer.
+    const released = now();
     busy.lease.stopped();
     // A sibling growing at once is the tightest reuse window.
     const early = keeper.grow(pages);
     const held = group.exiting();
+    await attack?.finish();
     const provenMs = await group.proven(start, options.proofCapMs);
+    if (provenMs === undefined) await backstop(released);
     const late = tryGrow(group.owner, keeper.lease, pages);
     const view = new Int32Array(group.memory.buffer, page * PAGE_BYTES, pages * WORDS_PER_PAGE);
     const hitAtMs =
@@ -294,12 +386,17 @@ async function busyRepetition(
       reusedAfterProof: provenMs !== undefined && late === page,
       hitAtMs,
       running: late !== page && Atomics.load(beat, 0) !== before,
+      attacked: attack?.taken.length ?? 0,
+      unprovable: group.owner.snapshot().exitFailures === 1,
     };
   } finally {
+    guest?.stop();
     worker?.terminate();
     busy.close();
+    const unproven = group.exiting().exiting;
     keeper.close();
     group.end();
+    await group.settled(unproven);
   }
 }
 
@@ -322,8 +419,8 @@ async function parkedRepetition(
         base: page * PAGE_BYTES,
         words: pages * WORDS_PER_PAGE,
         marker: 0,
-        lock: exitLockOf(request),
         member: request,
+        park: true,
       },
       transfer,
     );
@@ -354,6 +451,13 @@ async function parkedRepetition(
 async function lockNames(): Promise<string[]> {
   const { held = [], pending = [] } = await navigator.locks.query();
   return held.concat(pending).map((lock) => lock.name!);
+}
+
+/** Names an attack takes: one lock, both anchors, or both anchors and the exit lock. */
+function attackedNames(attack: Attack | undefined): number {
+  if (!attack) return 0;
+  if (attack === "steal-anchors") return 3;
+  return attack === "queue-anchors" ? 2 : 1;
 }
 
 const round = (value: number) => Math.round(value * 100) / 100;
@@ -390,12 +494,20 @@ export async function runningMemberReuse(options: RunningMemberOptions) {
     reusedBeforeProof: count(results, (result) => result.reusedBeforeProof),
     notQuarantined: count(results, (result) => !result.quarantined),
     grewAfterTerminate: count(results, (result) => result.grewAfterTerminate),
-    // The owner may keep one exit lock per member slot; setting up a case must not add more.
-    extraLocks: count(results, (result) => result.locksLeft > MEMBER_SLOTS),
+    // The owner may keep one exit lock per member slot, and holds an unproven member's two
+    // anchors; setting up a case must not add more.
+    extraLocks: count(
+      results,
+      (result) => result.locksLeft > MEMBER_SLOTS + (result.provenMs === undefined ? 2 : 0),
+    ),
     hits: count(results, (result) => result.hitAtMs !== undefined),
     proven: proven.length,
     reusedAfterProof: count(results, (result) => result.reusedAfterProof),
     provenAfterTerminateMs: spread(proven),
+    attack: options.attack,
+    /** Repetitions where the guest took fewer names than it was ordered to. */
+    missedAttacks: count(results, (result) => result.attacked !== attackedNames(options.attack)),
+    unprovable: count(results, (result) => result.unprovable),
     /** Unproven members still writing their own quarantined chunk at the end. */
     stillRunning: count(results, (result) => result.running),
   };
