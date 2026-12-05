@@ -25,8 +25,6 @@ export function networkPeers() {
     networkPeer(teardown, namespace, hooks, connect);
 }
 
-export type NetworkPeer = ReturnType<typeof networkPeer>;
-
 function networkPeer(
   teardown: Set<() => void>,
   namespace: PeerNamespace,
