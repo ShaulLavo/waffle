@@ -5,7 +5,7 @@
 //             the terminal always holds eight rows; reduced motion is still; no text spills
 //             sideways; links have targets; the skip link is the first tab stop and every tab stop
 //             shows an unclipped focus ring.
-//   missing   a URL that does not exist answers 404 with the designed page.
+//   missing   a URL that does not exist answers 404 with the designed page; so does the removed /old/.
 //
 // Checks assert outcomes. The only time limits are hang caps.
 //
@@ -455,6 +455,9 @@ async function checkMissing(browser: Browser, engine: string, viewport: Viewport
   try {
     const response = await page.goto(new URL("no-such-page/", url).href, { waitUntil: "load" });
     assert.equal(response?.status(), 404, `${label}: status ${response?.status()}`);
+    // The previous landing page was removed; its old address must stay a plain 404.
+    const removed = await page.request.get(new URL("old/", url).href);
+    assert.equal(removed.status(), 404, `${label}: /old/ status ${removed.status()}`);
     const page404 = await page.evaluate(() => ({
       lang: document.documentElement.lang,
       title: document.title,
