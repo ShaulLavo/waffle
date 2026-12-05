@@ -179,7 +179,7 @@ function packedMembers(archive: string): string[] {
 }
 
 /** Packed files that carry license or notice text, the ones a reader is pointed at. */
-const noticeFile = /(?:^|\/)(?:[^/]*NOTICES?[^/]*|licenses\/[^/]+\.txt)$/i;
+export const noticeFile = /(?:^|\/)(?:[^/]*NOTICES?[^/]*|licenses\/[^/]+\.txt)$/i;
 
 /**
  * Every WASI program links wasi-libc, so an archive that ships one must ship the pinned wasi-libc
