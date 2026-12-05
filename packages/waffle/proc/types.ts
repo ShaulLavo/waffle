@@ -212,6 +212,8 @@ export interface ProcessLifecycle {
 }
 export interface ProcessContext extends ProcessLifecycle {
   readonly execution?: import("./registry.js").AdapterExecution;
+  /** For a registered script: the interpreter admission selected, launched by built-in dispatch. */
+  readonly interpreter?: import("./registry.js").AdmittedInterpreter;
   readonly module: WebAssembly.Module;
   readonly adapter: string;
   readonly interruptible: boolean;

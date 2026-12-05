@@ -1385,15 +1385,19 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       assertLive();
       return (await getRegistry()).prepare(path, "/", assertLive);
     },
+    // Launches the interpreter registration that script admission checked, never a new lookup.
     launchInterpreter: async (interpreter, context, _service) => {
-      const executable = await (await getRegistry()).check(interpreter);
-      if ("command" in executable) {
-        const { ExecutableFormatError } = await import("./proc/start-failure.js");
-        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-      }
-      const execution = executable.execution;
-      if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-      return execution.launch({ ...context, adapter: executable.adapter, execution });
+      const selected = context.interpreter;
+      if (!selected)
+        throw new Error(`Interpreter was not admitted with this script: ${interpreter}`);
+      const { adapter, execution } = selected;
+      // A nested script's own dispatch takes the next admitted interpreter, if any.
+      return execution.launch({
+        ...context,
+        adapter,
+        execution,
+        interpreter: selected.interpreter,
+      });
     },
   };
   runtimeInterpreterLaunchers.add(programHost.launchInterpreter);

@@ -190,6 +190,7 @@ async function defaultLauncherRefusal(
   runtime: ReturnType<typeof createThreadRuntime>,
   source: Uint8Array<ArrayBuffer>,
   selected: CThreadsRuntimeMode,
+  errors: string[],
 ) {
   const installation = await installPrograms(runtime, [
     defineProgramPackage({
@@ -202,15 +203,17 @@ async function defaultLauncherRefusal(
       runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
       "C default launcher refusal deadline",
     );
-    return { exit, refused: exit?.kind === "start-failed" && exit.error === "ENOEXEC" };
+    // The refused start is the broker's only diagnostic; the explicit control must add none.
+    const diagnostics = errors.splice(0);
+    const refused =
+      exit?.kind === "start-failed" &&
+      exit.error === "ENOEXEC" &&
+      diagnostics.length === 1 &&
+      diagnostics[0]!.endsWith("the default launcher cannot start threads");
+    return { exit, diagnostics, refused };
   } finally {
     await installation.dispose();
   }
-}
-
-/** The refused spawn's start failure is the broker's only diagnostic. */
-function onlyRefusalDiagnostic(errors: readonly string[]) {
-  return errors.length === 1 && errors[0]!.endsWith("the default launcher cannot start threads");
 }
 
 /** The bytes enter the real registry, source admission, supervisor and thread broker. */
@@ -231,7 +234,7 @@ export async function runCThreadsRuntime(
   const descriptors = new DescriptorTable();
   const pipe = new PipeController({ relay: "manual" });
   try {
-    const defaultRoute = await defaultLauncherRefusal(runtime, source, selected);
+    const defaultRoute = await defaultLauncherRefusal(runtime, source, selected, errors);
     runtime.registerAdapter("c-threads", (context, service) =>
       service.launchWorker(context, {
         worker: local
@@ -319,7 +322,7 @@ export async function runCThreadsRuntime(
       workers.stopped === workers.workers &&
       runtime.disposed &&
       debt.passed &&
-      onlyRefusalDiagnostic(errors) &&
+      errors.length === 0 &&
       control.documentNonce === documentIdentity.nonce &&
       control.url === (globalThis.location?.href ?? "Bun");
     return {
@@ -332,7 +335,7 @@ export async function runCThreadsRuntime(
       documentURL: globalThis.location?.href ?? "Bun",
       artifactSha256: digest,
       sourceAdmission: sourceAdmission(source),
-      defaultRoute: defaultRoute.exit,
+      defaultRoute: { exit: defaultRoute.exit, diagnostics: defaultRoute.diagnostics },
       exit,
       output,
       expectedChildren,
