@@ -7,7 +7,11 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
-import { trustedLaunchers } from "../browser/command-owner.js";
+import {
+  interpreterLaunchers,
+  runtimeInterpreterLaunchers,
+  trustedLaunchers,
+} from "../browser/command-owner.js";
 import { programLauncher } from "./preview1.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
@@ -378,7 +382,10 @@ function registerAdapters(
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();
   let serial = 0;
-  for (const { argv0, launch: hook, command } of entries) {
+  const runtimeInterpreter =
+    options.launchInterpreter !== undefined &&
+    runtimeInterpreterLaunchers.has(options.launchInterpreter);
+  for (const { argv0, launch: hook, command, program } of entries) {
     if (command) continue;
     let group = adapters.get(hook);
     if (!group) adapters.set(hook, (group = new Map()));
@@ -387,6 +394,8 @@ function registerAdapters(
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
     // Waffle's own Preview 1 launch never hands the process service to embedder code.
     if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher);
+    // A script without its own hook runs the runtime's dispatch to its interpreter.
+    if (runtimeInterpreter && program.script && !program.launch) interpreterLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }

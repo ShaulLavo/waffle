@@ -8,8 +8,11 @@ import { threadModuleDeclaration } from "../memory/declarations.js";
 export interface AdapterExecution {
   readonly kind: "guest" | "host";
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
-  /** The launcher has no thread worker route, so admission refuses threaded images. */
-  readonly refusesThreads?: true;
+  /**
+   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
+   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
+   */
+  readonly threads?: "refuse" | "interpreter";
 }
 
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
@@ -184,7 +187,27 @@ export class ExecutableRegistry {
   ): Promise<RegisteredExecutable> {
     return (await this.admit(name, cwd, assertActive, undefined, "access")).entry;
   }
+  /** Admits an execution: prepares the image, then checks it against the selected launcher. */
   async resolve(
+    name: string,
+    cwd = "/",
+    assertActive: () => void = () => {},
+    argv?: readonly string[],
+    commandPrograms?: CommandPrograms,
+  ): Promise<ResolvedExecutable> {
+    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms);
+    if (
+      resolved.kind === "module" &&
+      resolved.execution?.threads === "refuse" &&
+      threadModuleDeclaration(resolved.module)
+    )
+      throw new ExecutableFormatError(
+        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
+      );
+    return resolved;
+  }
+  /** Loads and compiles through the shared module cache without admitting an execution. */
+  async prepare(
     name: string,
     cwd = "/",
     assertActive: () => void = () => {},
@@ -231,10 +254,6 @@ export class ExecutableRegistry {
     }
     admitted.onLoad?.({ kind: "loaded" });
     assertActive();
-    if (entry.execution?.refusesThreads && threadModuleDeclaration(module))
-      throw new ExecutableFormatError(
-        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
-      );
     return {
       kind: "module",
       module,
@@ -481,7 +500,7 @@ export class ExecutableRegistry {
     const entry = Object.freeze({
       ...admitted.entry,
       adapter: executable.adapter,
-      execution: executable.execution,
+      execution: scriptExecution(executable.execution, admitted.entry.execution),
     });
     if (mode === "access") return { ...admitted, entry };
     const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
@@ -511,6 +530,15 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
+}
+
+/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
+function scriptExecution(
+  script: AdapterExecution | undefined,
+  interpreter: AdapterExecution | undefined,
+): AdapterExecution | undefined {
+  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script;
+  return Object.freeze({ ...script, threads: "refuse" });
 }
 
 interface Shebang {
