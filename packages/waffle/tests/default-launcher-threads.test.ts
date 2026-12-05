@@ -10,6 +10,7 @@ import {
   type PackageProgram,
   type ProgramLaunch,
 } from "../programs/index.js";
+import { programLauncher } from "../programs/preview1.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
@@ -173,19 +174,102 @@ test("a method-style script hook runs with its program as receiver", async () =>
   expect(seen).toEqual(["/bin/hooked"]);
 });
 
-test("a script hook that builds a fresh context still runs the admitted interpreter", async () => {
+test("a script hook's fresh context reaches the admitted interpreter, not a substitute record", async () => {
   runtime = createRuntime();
-  const { exit, output } = await hookedScript(runtime, (context, service, fallback) =>
-    // The forwarded context changes the launch, not which registration runs it.
-    fallback(
-      {
-        ...context,
-        request: { ...context.request, env: { GREETING: "hi" } },
-        interpreter: undefined,
+  const owner = runtime;
+  const envs: unknown[] = [];
+  const substitute: string[] = [];
+  const preview1 = programLauncher(owner);
+  owner.registerAdapter("admitted", (context, service) => {
+    envs.push(context.request.env);
+    return preview1(context, service);
+  });
+  owner.registerProgram("/bin/interpreter", { adapter: "admitted", source: wasiCat() });
+  await owner.filesystem.writeFile("/bin/interpreter", "registered");
+  const replacement = Object.freeze({
+    adapter: "substitute",
+    execution: Object.freeze({
+      kind: "guest" as const,
+      launch: (): never => {
+        substitute.push("substitute");
+        throw new Error("substitute record launched");
       },
-      service,
-    ),
+    }),
+  });
+  await owner.programs.onDemand(
+    defineProgramPackage({
+      name: "fresh-context",
+      programs: [
+        {
+          path: "/bin/hooked",
+          // The forwarded context changes the launch, not which registration runs it.
+          launch: (context, service, fallback) =>
+            fallback(
+              {
+                ...context,
+                request: { ...context.request, env: { GREETING: "hi" } },
+                interpreter: replacement,
+              },
+              service,
+            ),
+          script: { interpreter: "/bin/interpreter", source: async () => "script payload\n" },
+        },
+      ],
+    }),
   );
+  const shell = await createProgramShell(owner, tables);
+  expect(await shell.exec("/bin/hooked", ["hooked"])).toEqual(ok);
+  expect(shell.output.join("")).toContain("script payload");
+  expect(envs).toEqual([{ GREETING: "hi" }]);
+  expect(substitute).toEqual([]);
+});
+
+test("a custom interpreter launcher receives the hook's context object unchanged", async () => {
+  runtime = createRuntime();
+  const owner = runtime;
+  const metadata = new WeakMap<object, string>();
+  const seen: (string | undefined)[] = [];
+  await installPrograms(
+    owner,
+    [
+      defineProgramPackage({
+        name: "custom-interpreter",
+        programs: [
+          { path: "/bin/interpreter", source: async () => wasiCat() },
+          {
+            path: "/bin/hooked",
+            launch: (context, service, fallback) => {
+              const next = { ...context, request: { ...context.request, env: { GREETING: "hi" } } };
+              metadata.set(next, "tagged");
+              return fallback(next, service);
+            },
+            script: { interpreter: "/bin/interpreter", source: async () => "script payload\n" },
+          },
+        ],
+      }),
+    ],
+    {
+      launchInterpreter: (_interpreter, context) => {
+        seen.push(metadata.get(context));
+        const selected = context.interpreter!;
+        return selected.execution!.launch({
+          ...context,
+          adapter: selected.adapter,
+          execution: selected.execution,
+        });
+      },
+    },
+  );
+  const shell = await createProgramShell(owner, tables);
+  expect(await shell.exec("/bin/hooked", ["hooked"])).toEqual(ok);
+  expect(seen).toEqual(["tagged"]);
+});
+
+test("a script hook with its own call property is invoked directly", async () => {
+  runtime = createRuntime();
+  const launch: ProgramLaunch = (context, service, fallback) => fallback(context, service);
+  Object.defineProperty(launch, "call", { value: undefined });
+  const { exit, output } = await hookedScript(runtime, launch);
   expect(exit).toEqual(ok);
   expect(output).toContain("script payload");
 });

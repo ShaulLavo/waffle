@@ -13,6 +13,7 @@ import {
   trustedLaunchers,
 } from "../browser/command-owner.js";
 import { programLauncher } from "./preview1.js";
+import { reflectApply } from "../proc/intrinsics/core.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -543,14 +544,27 @@ function scriptLaunch(
   const launchInterpreter = options.launchInterpreter;
   if (!launchInterpreter) throw new TypeError("Script programs require an interpreter launcher");
   const interpreter = script.interpreter;
+  const runtimeDispatch = runtimeInterpreterLaunchers.has(launchInterpreter);
   return (context, service) => {
-    // The fallback runs the interpreter admitted for this launch, whatever context a hook forwards.
-    const admitted = context.interpreter;
-    const fallback: GuestLauncher = (next, host) =>
-      launchInterpreter(interpreter, { ...next, interpreter: admitted }, host);
+    const fallback = scriptFallback(launchInterpreter, interpreter, context, runtimeDispatch);
     if (!hook) return fallback(context, service);
-    return hook.call(program, context, service, fallback);
+    return reflectApply(hook, program, [context, service, fallback]);
   };
+}
+
+/**
+ * The runtime's dispatch runs the interpreter admitted for this launch, whatever context a hook
+ * forwards. A custom interpreter launcher receives the hook's context object unchanged.
+ */
+function scriptFallback(
+  launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>,
+  interpreter: string,
+  context: Parameters<GuestLauncher>[0],
+  runtimeDispatch: boolean,
+): GuestLauncher {
+  if (!runtimeDispatch) return (next, host) => launchInterpreter(interpreter, next, host);
+  const admitted = context.interpreter;
+  return (next, host) => launchInterpreter(interpreter, { ...next, interpreter: admitted }, host);
 }
 
 function trackedScript(
