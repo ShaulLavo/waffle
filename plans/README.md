@@ -25,3 +25,5 @@ Approved, scheduled later: [Right-size shared-memory defaults](reservation-defau
 
 
 Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adoption.md), terminal behavior from `line-discipline` and a disk image import and export tool. It also records the packet networking, Preview 2 and source-line ideas, and why `tcpip.js` was rejected.
+
+Idea (2026-12-05): [Git](git.md), owned follow-up work for `packages/git`. It starts with `status` under `core.ignoreCase` false on a case-insensitive filesystem.

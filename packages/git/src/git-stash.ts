@@ -174,9 +174,12 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
     // Native `do_store_stash` reports its own error quietly; the push says only this.
     throw new GitFailure("Cannot save the current status\n", failure, true);
   }
-  await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
+  // Native runs `git clean` before `git reset --hard`. Removing the untracked files after the
+  // reset would unlink a tracked file it had just restored wherever a case-insensitive
+  // filesystem finds it under an untracked name.
   for (const path of files) await context.fs.promises.unlink(`${context.dir}/${path}`);
   await removeEmptiedDirectories(context, files);
+  await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
   await recordOrigHead(context, head);
@@ -211,8 +214,11 @@ async function snapshot(
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
-    if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0 && !untouched([inHead, status, stage])) {
+    // Native's `update-index` reads each path by name, which a case-insensitive filesystem
+    // finds under the name it stores, such as HEAD's `N` stored as an untracked `n`.
+    const gone = status === 0 && !(inHead !== 0 && (await foundByName(context, filepath)));
+    if (gone && inHead !== 0) work.delete(filepath);
+    else if (!gone && !untouched([inHead, status, stage])) {
       if (!work.has(filepath)) requireNoClash(work, (held ??= directories(work.keys())), filepath);
       work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
     }
@@ -792,6 +798,18 @@ async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
 }
 
 /** The work-tree entry at `path`, not followed; only a missing one is undefined. */
+/**
+ * Whether `lstat` finds `path` by its own name, as native's `update-index` looks for it, though
+ * the work-tree walk listed it as gone: a case-insensitive filesystem finds HEAD's `N` stored
+ * as `n`. A path beyond a symbolic link stays gone; native refuses it there.
+ */
+async function foundByName(context: GitContext, path: string) {
+  if (!(await lstatIfThere(context, path))) return false;
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+    if ((await lstatIfThere(context, path.slice(0, end)))?.isSymbolicLink()) return false;
+  return true;
+}
+
 async function lstatIfThere(context: GitContext, path: string) {
   try {
     return await context.fs.promises.lstat(`${context.dir}/${path}`);

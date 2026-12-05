@@ -756,6 +756,21 @@ function addDirectories(directories, path, end) {
   }
 }
 
+// Waffle: record each component of \`name\`, an index path with an ASCII capital, and of its
+// leading directories under its folded directory, as that directory's spelling of the folded
+// component, or null where the index spells it two ways. \`path\` is \`name\` folded.
+function addSpellings(levels, name, path) {
+  for (let end = name.length; end > 0; end = name.lastIndexOf('/', end - 1)) {
+    const start = name.lastIndexOf('/', end - 1) + 1;
+    const parent = path.slice(0, Math.max(start - 1, 0));
+    const level = levels.get(parent) ?? new Map();
+    levels.set(parent, level);
+    const known = level.get(path.slice(start, end));
+    if (known === name.slice(start, end)) return
+    level.set(path.slice(start, end), known === undefined ? name.slice(start, end) : null);
+  }
+}
+
 class GitWalkerFs {
 `,
   },
@@ -805,14 +820,50 @@ class GitWalkerFs {
     return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const gitlinks = new Set();
       const directories = new Set();
+      // With core.ignoreCase, by folded directory, the index's spellings of names with an ASCII
+      // capital there; see _spell. A directory without one costs its listing nothing.
+      const levels = fold ? new Map() : undefined;
       for (const [name, entry] of index.entriesMap) {
         const path = key(name);
         const gitlink = entry.mode === 0o160000;
         if (gitlink) gitlinks.add(path);
         addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
+        if (levels && /[A-Z]/.test(name)) addSpellings(levels, name, path);
       }
-      return { gitlinks, directories, key }
+      return { gitlinks, directories, key, levels, entries: index.entriesMap }
     })
+  }
+
+  // Waffle: with core.ignoreCase, a listed name the index spells with other ASCII case, whose
+  // spelling the filesystem finds as the same file, is listed as the index spells it. Native
+  // lstats an index entry by its own name, which a case-insensitive filesystem finds under the
+  // listed one, and its untracked walk skips a name the index has in any ASCII case
+  // (\`index_file_exists\` and \`directory_exists_in_index\` with \`ignore_case\`). Upstream merged
+  // the walks by exact name, so \`N\` stored as \`n\` showed deleted beside an untracked \`n\`.
+  async _spell(filepath, names) {
+    const { levels, key, entries } = await this._index(true);
+    const level = levels.get(filepath === '.' ? '' : key(filepath));
+    if (!level) return names
+    const prefix = filepath === '.' ? '' : \`\${filepath}/\`;
+    let spelled;
+    for (const [at, name] of names.entries()) {
+      // A name the index has exactly keeps it, even beside another spelling.
+      const spelling = level.get(key(name));
+      if (!spelling || spelling === name || entries.has(prefix + name)) continue
+      if (names.includes(spelling) || !(await this._sameFile(prefix, name, spelling))) continue
+      spelled ??= names.slice();
+      spelled[at] = spelling;
+    }
+    return spelled ? spelled.sort(compareStrings) : names
+  }
+
+  async _sameFile(prefix, name, spelling) {
+    const { fs, dir } = this;
+    const [listed, indexed] = await Promise.all([
+      fs.lstat(join(dir, prefix + name)),
+      fs.lstat(join(dir, prefix + spelling)),
+    ]);
+    return !!listed && !!indexed && listed.ino === indexed.ino && listed.dev === indexed.dev
   }
 
   // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
@@ -898,11 +949,13 @@ class GitWalkerFs {
     pristine: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
 `,
-    patched: `    const names = await fs.readdir(join(dir, filepath));
+    patched: `    let names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
     // Waffle: see _treatDirectory, which only these directories need.
     const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
     if (this.nested && treat) await this._treatDirectory(entry, names);
+    // Waffle: see _spell.
+    if (this._folds) names = await this._spell(filepath, names);
 `,
   },
   {
