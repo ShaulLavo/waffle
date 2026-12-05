@@ -314,6 +314,46 @@ test("a removal that outlives its timeout still holds back the next removal", as
   }
 });
 
+/** The tail of each child stream a failed start reports. */
+const START_OUTPUT_TAIL = 4096;
+
+interface StartingChild {
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+}
+
+/**
+ * Resolves once the child prints "ready". A child whose stdout ends first failed to start:
+ * reject with its exit code and output tails, so the failure shows the cause.
+ */
+async function childReady(child: StartingChild): Promise<void> {
+  const decoder = new TextDecoder();
+  let stdout = "";
+  for await (const chunk of child.stdout) {
+    stdout += decoder.decode(chunk, { stream: true });
+    if (stdout.includes("ready")) return;
+  }
+  const stderr = await new Response(child.stderr).text();
+  throw new Error(
+    `child exited ${await child.exited} before printing "ready"\n` +
+      `stdout: ${stdout.slice(-START_OUTPUT_TAIL)}\nstderr: ${stderr.slice(-START_OUTPUT_TAIL)}`,
+  );
+}
+
+test("a child that fails before ready reports its stderr", async () => {
+  const child = Bun.spawn([process.execPath, "--eval", 'import "./missing-signal-fixture.ts";'], {
+    cwd: tmpdir(),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    await expect(childReady(child)).rejects.toThrow("missing-signal-fixture");
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   test(`${signal} exits only after the profile and its scratch directory are removed`, async () => {
     const root = await mkdtemp(resolve(tmpdir(), "vfs-signal-"));
@@ -331,8 +371,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
       stderr: "pipe",
     });
     try {
-      const reader = child.stdout.getReader();
-      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      await childReady(child);
       child.kill(signal);
       await Bun.sleep(50);
       child.kill(signal);
