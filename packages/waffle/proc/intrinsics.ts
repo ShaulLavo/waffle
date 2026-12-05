@@ -26,6 +26,7 @@ export {
   objectDefineProperty,
   isInstance,
   arrayAppend,
+  objectHasOwn,
 } from "./intrinsics/core.ts";
 export {
   MessageChannelConstructor,
@@ -39,7 +40,6 @@ export {
   atomicsWaitAsyncBigInt,
   Uint8ArrayConstructor,
   Uint32ArrayConstructor,
-  objectHasOwn,
   objectCreate,
   objectEntries,
   objectValues,
