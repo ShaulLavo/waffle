@@ -49,7 +49,9 @@ declare module "isomorphic-git" {
   /**
    * `sizeChanges: false` lists a file whose size alone changed as unmodified. `statChanges: true`
    * lists a file whose stats differ from its index entry outside the racy window as modified,
-   * whatever its content hashes to.
+   * whatever its content hashes to. `modeChanges: true` lists a file whose mode differs from its
+   * index entry as modified: a change of file type always, the executable bit only with
+   * `core.fileMode`.
    */
   export function statusMatrix(args: {
     fs: FsClient;
@@ -63,6 +65,7 @@ declare module "isomorphic-git" {
     refresh?: boolean;
     sizeChanges?: boolean;
     statChanges?: boolean;
+    modeChanges?: boolean;
   }): Promise<StatusRow[]>;
 }
 
