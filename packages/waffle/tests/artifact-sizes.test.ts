@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { sizeTable } from "./artifact-sizes.ts";
+import { sizeTable } from "../tooling/artifact-sizes.ts";
 
 const rows = (table: string) => table.split("\n").slice(4);
 
