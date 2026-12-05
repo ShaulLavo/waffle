@@ -373,6 +373,22 @@ describe("VfsLockManager semantics", () => {
     expect(await waitA.promise).toBe(Errno.EINTR);
   });
 
+  test("interrupted waits fail EINTR, now and later, while held and free locks still work", async () => {
+    const locks = new VfsLockManager();
+    const [a, b, c] = [holder(1), holder(2), holder(3)];
+    expect(await flock(locks, 1, a, "exclusive")).toBe(0);
+    const blocked = parked(flock(locks, 1, b, "exclusive", true));
+    expect(await blocked.pending()).toBe(true);
+    locks.interruptWaits();
+    expect(await blocked.promise).toBe(Errno.EINTR);
+    // A wait that would block fails at once; one that need not wait, or need not block, proceeds.
+    expect(await flock(locks, 1, c, "exclusive", true)).toBe(Errno.EINTR);
+    expect(await flock(locks, 1, c, "exclusive")).toBe(Errno.EAGAIN);
+    expect(await flock(locks, 2, c, "exclusive", true)).toBe(0);
+    expect(await flock(locks, 1, a, "unlock")).toBe(0);
+    expect(await flock(locks, 1, b, "exclusive", true)).toBe(0);
+  });
+
   test("POSIX range splitting, coalescing, upgrading, downgrading, and F_GETLK", async () => {
     const locks = new VfsLockManager();
     const [p1, p2] = [holder(101, 1), holder(202, 2)];
