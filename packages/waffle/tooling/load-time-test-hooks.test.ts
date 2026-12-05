@@ -154,3 +154,56 @@ pick()(() => afterEach(() => {}));`,
     }),
   ).toEqual(["computed.ts:3 (as computed.ts loads)"]);
 });
+
+test("follows a named callback and a callee's local alias of its parameter", () => {
+  expect(
+    findings({
+      "named.ts": `import { afterEach } from "bun:test";
+const now = (fn: () => void) => fn();
+const register = () => afterEach(() => {});
+now(register);`,
+      "foreign.ts": `import { beforeEach } from "bun:test";
+function register() {
+  beforeEach(() => {});
+}
+[0].forEach(register);`,
+      "relayed.ts": `import { afterAll } from "bun:test";
+const now = (fn: () => void) => {
+  const run = fn;
+  run();
+};
+now(() => afterAll(() => {}));`,
+    }),
+  ).toEqual([
+    "foreign.ts:3 (as foreign.ts loads)",
+    "named.ts:3 (as named.ts loads)",
+    "relayed.ts:6 (as relayed.ts loads)",
+  ]);
+});
+
+test("a closure the callee returns runs later; one it invokes runs now", () => {
+  expect(
+    findings({
+      "returned.ts": `import { afterEach } from "bun:test";
+const defer = (fn: () => void) => () => fn();
+export const install = defer(() => afterEach(() => {}));`,
+      "invoked.ts": `import { afterEach } from "bun:test";
+const soon = (fn: () => void) => (() => fn())();
+soon(() => afterEach(() => {}));`,
+    }),
+  ).toEqual(["invoked.ts:3 (as invoked.ts loads)"]);
+});
+
+test("a callback run at load that names no function is reported, not trusted", () => {
+  expect(
+    findings({
+      "opaque.ts": `import { afterEach } from "bun:test";
+const now = (fn: () => void) => fn();
+const handlers = [() => afterEach(() => {})];
+now(handlers[0]!);
+export const later = (fn: () => void) => now(fn);`,
+    }),
+  ).toEqual([
+    "opaque.ts:4 (as opaque.ts loads, a callback this check cannot resolve; pass a named or inline function)",
+  ]);
+});
