@@ -560,31 +560,31 @@ export class SharedFilesystem {
     this.startupStep(() => onStartupStage?.("opening"), abortStartup);
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
-    this.readyPromise = Promise.race([ready, abandoned.promise]).then(
-      ({ rootBackend }) => {
-        if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
-        if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
-        if (this.disposed) return;
-        // Only persistent workspaces take the cross-tab writer lock.
-        this.transitionState(
-          this.vfs.persistent
-            ? { status: "ready", lockGrantedAt: performance.now() }
-            : { status: "ready" },
-        );
-        onStartupStage?.("ready");
-      },
-      (err: unknown) => {
-        const abandoned = ownershipSignal?.aborted ? ownershipSignal.reason : undefined;
-        const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
-        this.fatal = mapped;
-        // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) this.failStartup(client, err, mapped);
-        if (this._state.status !== "disposed")
-          this.transitionState({ status: "failed", error: mapped });
-        onStartupStage?.("failed", mapped);
-        throw mapped;
-      },
-    );
+    const failed = (err: unknown): never => {
+      const abandoned = ownershipSignal?.aborted ? ownershipSignal.reason : undefined;
+      const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
+      this.fatal = mapped;
+      // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
+      if (!this.disposed) this.failStartup(client, err, mapped);
+      if (this._state.status !== "disposed")
+        this.transitionState({ status: "failed", error: mapped });
+      onStartupStage?.("failed", mapped);
+      throw mapped;
+    };
+    this.readyPromise = Promise.race([ready, abandoned.promise]).then(({ rootBackend }) => {
+      if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
+      if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
+      // An ownership signal that abandoned the startup just after the kernel answered still wins.
+      if (this.disposed && ownershipSignal?.aborted) failed(ownershipSignal.reason);
+      if (this.disposed) return;
+      // Only persistent workspaces take the cross-tab writer lock.
+      this.transitionState(
+        this.vfs.persistent
+          ? { status: "ready", lockGrantedAt: performance.now() }
+          : { status: "ready" },
+      );
+      onStartupStage?.("ready");
+    }, failed);
     this.readyPromise.catch(() => {});
     if (ownershipSignal)
       this.startupStep(() => this.abandonStartupOn(ownershipSignal), abortStartup);
@@ -621,7 +621,10 @@ export class SharedFilesystem {
   /** An aborted startup disposes the filesystem, cancelling a waiting workspace lock. */
   private abandonStartupOn(signal: AbortSignal): void {
     const abandon = () => {
-      if (this._state.status === "opening") void this.dispose().catch(() => {});
+      if (this._state.status !== "opening") return;
+      // Settle the startup with the signal's reason now: the kernel's answer may still arrive first.
+      this.abandonStartup(signal.reason);
+      void this.dispose().catch(() => {});
     };
     if (signal.aborted) {
       queueMicrotask(abandon);

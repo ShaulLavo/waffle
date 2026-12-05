@@ -515,6 +515,76 @@ test("a view port requested during a startup that fails settles its handshake", 
   expect(await settled(connectRuntimeView(port))).toMatchObject({ errno: Errno.EACCES });
 }, 30_000);
 
+test.each(["memory", "indexeddb"] as const)(
+  "an already-aborted ownership signal fails a %s startup's ready() with its reason",
+  async (storage) => {
+    if (storage === "indexeddb") withBrowserStorage();
+    const Kernel = kernelWorkerClass();
+    const reason = new Error("startup abandoned");
+    const runtime = createRuntime({
+      filesystem: { storage, name: "abandoned" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal: AbortSignal.abort(reason) },
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    // However fast the kernel answers its init, an abandoned startup never reports ready.
+    expect(await rejection(runtime.filesystem.ready())).toBe(reason);
+    expect(runtime.filesystem.state.status).not.toBe("ready");
+  },
+);
+
+/** A kernel that aborts `controller` `hops` microtasks after the page received its `init` answer. */
+function abortAfterInit(controller: AbortController, reason: Error, hops: number) {
+  const Kernel = kernelWorkerClass();
+  return class AbortAfterInit extends Kernel {
+    private initId: number | undefined;
+    private handler: ((event: MessageEvent) => void) | null = null;
+    constructor() {
+      super();
+      // The fixture's `onmessage` is an own field: wrap whatever the page assigns to it.
+      Object.defineProperty(this, "onmessage", {
+        get: () => (event: MessageEvent) => this.received(event),
+        set: (handler: ((event: MessageEvent) => void) | null) => {
+          this.handler = handler;
+        },
+      });
+    }
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "init") this.initId = message.id;
+      super.postMessage(message);
+    }
+    private received(event: MessageEvent): void {
+      this.handler?.(event);
+      if ((event.data as { id?: number }).id !== this.initId) return;
+      let left = hops;
+      const step = (): void => (left-- > 0 ? queueMicrotask(step) : controller.abort(reason));
+      queueMicrotask(step);
+    }
+  };
+}
+
+// Each delay lands before, inside or after the turns between the kernel's answer and readiness.
+test.each([0, 1, 2, 3, 4, 5])(
+  "a signal aborted %p microtasks after the kernel answered never leaves a disposed startup ready",
+  async (hops) => {
+    const controller = new AbortController();
+    const reason = new Error("startup abandoned late");
+    const Kernel = abortAfterInit(controller, reason, hops);
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal: controller.signal },
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    const outcome = await runtime.filesystem.ready().then(
+      () => "ready",
+      (error: unknown) => (error === reason ? "failed" : error),
+    );
+    // Abandoned in time, readiness fails with the reason; otherwise the startup finished first.
+    expect(outcome).toBe(runtime.filesystem.state.status);
+  },
+);
+
 /** Runtime options whose getter throws `failure` once the filesystem's kernel Worker started. */
 const throwingAfterStart = {
   "a programs option": (failure: Error) => ({
