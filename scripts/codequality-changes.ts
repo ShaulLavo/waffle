@@ -98,7 +98,7 @@ export function parseDiffHunks(text: string): DiffHunk[] {
   return hunks;
 }
 
-function unchangedLine(line: number, hunks: DiffHunk[]): number | undefined {
+function unchangedLine(line: number, hunks: readonly DiffHunk[]): number | undefined {
   let delta = 0;
   for (const hunk of hunks) {
     if (hunk.oldCount === 0) {
@@ -116,7 +116,7 @@ function unchangedLine(line: number, hunks: DiffHunk[]): number | undefined {
 type FunctionIndex = Map<string, FunctionEntry[]>;
 
 function identity(entry: FunctionEntry): string {
-  return JSON.stringify([...entry.ancestors, entry].map(({ name, kind }) => [kind, name]));
+  return JSON.stringify(entry.ancestors.concat(entry).map(({ name, kind }) => [kind, name]));
 }
 
 function indexFunctions(
@@ -166,6 +166,19 @@ function parentsMatched(
   return true;
 }
 
+function anchorReason(
+  entry: FunctionEntry,
+  counterpart: FunctionEntry | undefined,
+  hunks: readonly DiffHunk[] | undefined,
+  matches: Map<string, FunctionMatch>,
+): UnmatchedReason | undefined {
+  if (!counterpart) return undefined;
+  if (!parentsMatched(entry, counterpart, matches)) return "ambiguous-parent";
+  if (hunks === undefined) return "no-line-map";
+  if (unchangedLine(entry.line, hunks) !== counterpart.line) return "changed-declaration";
+  return undefined;
+}
+
 function compareModifiedFile(
   before: FunctionEntry[],
   after: FunctionEntry[],
@@ -181,21 +194,19 @@ function compareModifiedFile(
   for (const entry of before) {
     const key = identity(entry);
     const counterpart = currentIndex.get(key)?.[0];
-    let reason = identityReason(entry, baseIndex, currentIndex);
-    if (!reason && counterpart) {
-      if (!parentsMatched(entry, counterpart, matches)) reason = "ambiguous-parent";
-      else if (hunks === undefined) reason = "no-line-map";
-      else if (unchangedLine(entry.line, hunks) !== counterpart.line)
-        reason = "changed-declaration";
-      else {
-        matches.set(key, {
-          before: entry,
-          after: counterpart,
-          evidence: "unique-name-and-unchanged-start-line",
-        });
-      }
+    const reason =
+      identityReason(entry, baseIndex, currentIndex) ??
+      anchorReason(entry, counterpart, hunks, matches);
+    if (reason) {
+      reasons.set(key, reason);
+      continue;
     }
-    if (reason) reasons.set(key, reason);
+    if (!counterpart) continue;
+    matches.set(key, {
+      before: entry,
+      after: counterpart,
+      evidence: "unique-name-and-unchanged-start-line",
+    });
   }
 
   summary.matched.push(...matches.values());

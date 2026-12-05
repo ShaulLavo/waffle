@@ -125,7 +125,7 @@ async function main() {
   const config = join(root, "cccc.toml");
   const binary = await analyzer();
   const git = async (args: string[]) =>
-    (await command("git", ["--no-pager", ...args], root)).stdout;
+    (await command("git", ["--no-pager"].concat(args), root)).stdout;
   const metadata = values.base ? await readGitComparison(git, values.base) : undefined;
   const current = await scan(binary, root, config);
   let comparison: Comparison | undefined;

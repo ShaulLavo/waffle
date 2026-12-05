@@ -162,7 +162,7 @@ inventory of every expected source file. Each revision also retains its own
 ignore files, so changes to ignore rules can change the measured population.
 
 The report measures two source-level proxies, not correctness or total code
-quality. It does not provide BAML's NPath, nesting-depth or exit-count metrics.
+quality. It does not provide NPath, nesting-depth or exit-count metrics.
 Rust macros are not expanded, and language constructs map differently to the
 shared scoring engine. There is no universal score that makes a function good or
 bad. The base comparison reports functions in changed files before aggregate
@@ -178,13 +178,6 @@ unnecessary helpers, hidden branches or extra allocations that improve a metric.
 Review design, lifecycle transitions, cleanup, storage consistency, resource
 accounting and the usefulness of the relevant tests separately from complexity.
 Use applicable runtime budgets as direct evidence for allocation-sensitive work.
-
-Optional follow-up experiments include a small mutation-testing pilot for a
-critical module with an identified test gap, and representative agent tasks
-compared with the same model and budget under different feedback. Judge those
-outputs on behavior, architecture, readability, unnecessary abstractions and
-applicable performance budgets. This scorecard does not implement those experiments
-or add new blocking thresholds.
 
 ## Duplicate baseline
 

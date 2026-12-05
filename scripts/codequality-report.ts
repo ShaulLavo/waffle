@@ -148,10 +148,12 @@ function addFunctions(
       cyclomatic: entry.cyclomatic,
       ancestors,
     });
-    addFunctions(entries, path, entry.children ?? [], [
-      ...ancestors,
-      { name: entry.name, kind: entry.kind, line: entry.line },
-    ]);
+    addFunctions(
+      entries,
+      path,
+      entry.children ?? [],
+      ancestors.concat({ name: entry.name, kind: entry.kind, line: entry.line }),
+    );
   }
 }
 
@@ -164,7 +166,7 @@ export function flattenFunctions(report: Report): FunctionEntry[] {
 }
 
 function verifyMetric(metric: MetricSummary, values: number[], label: string): void {
-  const sorted = values.slice().sort((left, right) => left - right);
+  const sorted = values.toSorted((left, right) => left - right);
   const percentile = (percent: number) => sorted[Math.ceil((percent / 100) * sorted.length) - 1];
   const expected: MetricSummary = {
     sum: sorted.reduce((total, value) => total + value, 0),

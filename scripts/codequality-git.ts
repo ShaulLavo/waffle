@@ -50,7 +50,7 @@ function changedFiles(tracked: string, untracked: string): ChangedFile[] {
   for (const path of nulRecords(untracked)) {
     if (!files.has(path)) files.set(path, { path, status: "untracked" });
   }
-  return [...files.values()].sort((left, right) =>
+  return Array.from(files.values()).sort((left, right) =>
     left.path < right.path ? -1 : Number(left.path > right.path),
   );
 }
@@ -93,7 +93,8 @@ export async function readLineMaps(
   base: Report,
 ): Promise<ChangedFile[]> {
   const measured = new Set(
-    [...current.files, ...base.files]
+    current.files
+      .concat(base.files)
       .filter((file) => file.functions.length > 0)
       .map((file) => file.path.replace(/^(?:\.\/)+/, "")),
   );

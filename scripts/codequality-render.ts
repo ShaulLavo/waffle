@@ -53,7 +53,12 @@ function context(entry: FunctionEntry): string {
 }
 
 function functionName(entry: FunctionEntry): string {
-  return escapeCell([...entry.ancestors.map((ancestor) => ancestor.name), entry.name].join(" / "));
+  return escapeCell(
+    entry.ancestors
+      .map((ancestor) => ancestor.name)
+      .concat(entry.name)
+      .join(" / "),
+  );
 }
 
 function compareEntries(left: FunctionEntry, right: FunctionEntry): number {
@@ -92,7 +97,7 @@ function table(lines: string[], headers: string[], rows: string[], limit: number
 }
 
 function matchedFunctions(lines: string[], comparison: Comparison, limit: number): void {
-  const entries = comparison.changes.matched.slice().sort(compareMatches);
+  const entries = comparison.changes.matched.toSorted(compareMatches);
   lines.push(`### Matched functions (${entries.length})`);
   const rows = entries.map(
     ({ before, after }) =>
@@ -124,8 +129,7 @@ function unmatchedFunctions(
 ): void {
   lines.push(`### ${title} (${entries.length})`);
   const rows = entries
-    .slice()
-    .sort((left, right) => compareEntries(left.entry, right.entry))
+    .toSorted((left, right) => compareEntries(left.entry, right.entry))
     .map(
       ({ entry, reason }) =>
         `| ${functionName(entry)} | ${context(entry)} | ${location(entry, comparison.sources, side)} | ${entry.cognitive} | ${entry.cyclomatic} | ${escapeCell(reason)} |`,
@@ -232,7 +236,7 @@ function breakdownTable(
 ): void {
   const currentGroups = new Map(current.map((group) => [group.label, group]));
   const baseGroups = new Map(base?.map((group) => [group.label, group]));
-  const labels = [...new Set([...currentGroups.keys(), ...baseGroups.keys()])].sort();
+  const labels = Array.from(new Set(current.concat(base ?? []).map((group) => group.label))).sort();
   lines.push(`### ${title}`);
   const rows = labels.map((label) => {
     const after = currentGroups.get(label);

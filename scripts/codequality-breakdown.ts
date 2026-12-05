@@ -109,7 +109,7 @@ function distribution(values: number[]): { max: number; p95: number } {
 }
 
 function summarizeGroups(groups: Map<string, GroupSamples>): BreakdownGroup[] {
-  return [...groups.values()]
+  return Array.from(groups.values())
     .sort((left, right) => (left.label < right.label ? -1 : Number(left.label > right.label)))
     .map((group) => ({
       label: group.label,
