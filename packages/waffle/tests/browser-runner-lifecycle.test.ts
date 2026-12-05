@@ -188,9 +188,18 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };
+        // Each launch carries its own process tag, so teardown can find the browser's processes.
+        const tag = launch.mock.calls[0]?.[1]?.env?.WAFFLE_BROWSER_PROCESS;
+        expect(tag).toMatch(/^[0-9a-f-]{36}$/);
+        const tagSwitch = engine === "chromium" ? [`--waffle-browser-process=${tag}`] : [];
+        const expectedArgs = Array.from(args ?? []).concat(tagSwitch);
         expect(launch.mock.calls[0]).toEqual([
           "/work/tmp/exact-profile",
-          args === undefined ? options : { ...options, args: Array.from(args) },
+          {
+            ...options,
+            env: { ...process.env, WAFFLE_BROWSER_PROCESS: tag },
+            ...(expectedArgs.length ? { args: expectedArgs } : {}),
+          },
         ]);
         if (args) expect(launch.mock.calls[0]?.[1]?.args).not.toBe(args);
       } finally {

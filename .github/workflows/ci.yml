@@ -1739,6 +1739,10 @@ jobs:
           export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
           bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
           bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
+      - name: Escalate hung browser closes in the installed engines
+        if: steps.select.outputs.browser == 'true'
+        working-directory: packages/waffle
+        run: bun test tests/browser-close-escalation.test.ts -t "launch records the browser|WebKit whose close hangs"
       - name: Run complete browser matrix
         id: browser-tests
         if: steps.select.outputs.browser == 'true'

@@ -561,6 +561,32 @@ kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: 
 MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
 passes its bound.
 
+Recurred on 2026-12-05 in PR 1001's CI run 47512875800 (job 145656449558), WebKit `opfs`,
+`OPFS diskfs physical size stays bounded under overwrite and delete churn`, again for a persistent
+context and its browser. The PR that adds this paragraph makes the shared teardown
+(`stopBrowserResource`) escalate, for every launch through `BrowserRunnerLifecycle` or
+`launchTracked`. A launch carries a tag (an environment variable, and a no-op switch for
+Chromium, which rewrites both its environ and its command line). Once the launch resolves, the
+tracker finds our tagged child that leads its own process group and keeps its PID and start
+time; Playwright starts every browser that way and WebKit's network and web processes stay in
+the group. Teardown never reads process memory: when a close passes its bound, it reopens the
+leader through a pidfd and checks its start time and group from stat, reads the group's other
+members from stat, and checks the leader again, since a group ID can be reused only after every
+member, leader included, has been reaped. Stat reads run on the thread pool under a 3 s bound,
+since a read can block behind a stuck `exec`; a read that does not finish fails teardown
+without a signal. It prints the members with `ps --forest` and `wchan` (abandoned after 2 s, so
+a stuck `ps` cannot delay the kill), sends SIGKILL through each member's pidfd, and waits up to
+5 s for those processes and the group to empty. Exit is read from pidfd readiness, not the stat
+state: a process whose main thread exited while another thread runs shows `Z` but is alive. A recovered
+hang prints `Process browser resource closure recovered: SIGKILL stopped <PIDs>`. When the
+leader is gone but its group still has live processes, they cannot be proven the browser's, so
+nothing is signalled and teardown fails. So does a process that outlives SIGKILL, a failed
+signal, or a browser whose leader was never recorded, each with the hang as the cause. The
+escalation is Linux-only: it relies on procfs and pidfds, and on macOS WebKit's XPC helpers can
+sit outside the browser's process group. Elsewhere nothing is recorded and a hung close fails
+teardown as before. Next step: when CI prints a captured tree, record here which process was
+stuck and in which wait channel.
+
 The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
 on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
 4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
