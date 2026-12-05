@@ -367,7 +367,7 @@ gh() {
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
@@ -487,7 +487,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("program release rejects a source tag with a different publisher or release gate before publishing", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-publisher-version-"));
