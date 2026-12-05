@@ -798,7 +798,19 @@ function parseBuffer(buffer) {
     // for that holds a repository of its own (the nestedRepository hook) is one untracked entry.
     const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
     if (entry._inside) this.nested.add(filepath);
-    else if (this.nested && hooks && filepath !== '.') await this._nestedEntry(entry, hooks);
+`,
+  },
+  {
+    // Only a directory that lists `.git` can hold a repository, so no other pays for the check.
+    // It follows the metadata hunk above, which keeps these two lines.
+    pristine: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+`,
+    patched: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: see the treat_directory note above.
+    const candidate = this.nested && !entry._inside && filepath !== '.' && names.includes('.git');
+    if (candidate && hooks) await this._nestedEntry(entry, hooks);
 `,
   },
   {
