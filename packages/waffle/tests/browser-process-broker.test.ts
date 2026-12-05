@@ -1913,7 +1913,7 @@ for (const activation of ["lazy", "eager"] as const)
         // The guest can complete before the page dispatches its already-posted spawn event.
         // Acknowledgement then closes the parent's proxy before queued admission executes.
         parent.descriptors.dispose();
-        parent.client.exit(0);
+        parent.client.exit({ kind: "exited", code: 0 });
         revokeFilesystem(
           (
             broker.transportFor(parentPid)!.data as {
@@ -1943,7 +1943,7 @@ for (const activation of ["lazy", "eager"] as const)
         expect(writer.tryWrite([new Uint8Array([68])])).toBe(1);
         const childExited = supervisor.waitForExit(parentPid, childPid);
         child.descriptors.dispose();
-        child.client.exit(0);
+        child.client.exit({ kind: "exited", code: 0 });
         workers.get(childPid)!.emit({ type: "exit", code: 0 });
         await bounded(childExited);
         const bytes = new Uint8Array(1);

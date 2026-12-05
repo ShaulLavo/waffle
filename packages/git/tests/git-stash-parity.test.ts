@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -77,15 +78,18 @@ function worktreeEntry(dir: string, path: string): string[] {
 }
 
 /**
- * The line-ending warnings, and the conversion refusal without its `fatal:` or `git:` prefix.
- * Other messages differ in wording and are not compared.
+ * The warnings, `--index`'s `apply --cached` refusals in order, and the conversion refusal without
+ * its `fatal:` or `git:` prefix. Other messages differ in wording and are not compared.
  */
-function conversionMessages(stderr: string) {
+function comparedMessages(stderr: string) {
   return stderr.split("\n").flatMap((line) => {
-    if (line.startsWith("warning: ")) return [line];
+    if (line.startsWith("warning: ") || CACHED_REFUSAL.test(line)) return [line];
     return line.includes(" would be replaced by ") ? [line.slice(line.indexOf(": ") + 2)] : [];
   });
 }
+
+const CACHED_REFUSAL =
+  /^error: (?:.+: (?:wrong type|does not exist in index|already exists in index)|conflicts in index\. Try without --index\.)$/u;
 
 /** What a command left behind, read by native Git and from the work tree. */
 function state(dir: string, exit: number | null, stderr: string) {
@@ -93,7 +97,7 @@ function state(dir: string, exit: number | null, stderr: string) {
     spawnSync("git", args, { cwd: dir, env: environment, encoding: "utf8" }).stdout;
   return {
     exit,
-    messages: conversionMessages(stderr),
+    messages: comparedMessages(stderr),
     worktree: worktree(dir),
     index: read("ls-files", "--stage"),
     stash: read("rev-parse", "-q", "--verify", "stash@{0}^{tree}"),
@@ -145,6 +149,15 @@ function crlfEdit(git: Native, dir: string) {
   git("commit", "-q", "-am", "other");
   git("checkout", "-q", "main");
   write(dir, "f", "old\r\n");
+}
+
+/** `f` committed with mode `from`, a stash of an edit to it, then `f` staged with mode `to`. */
+function stagedModeOver(git: Native, dir: string, from: number, to: number) {
+  base(git, dir, () => chmodSync(join(dir, "f"), from));
+  write(dir, "f", "f\nstashed\n");
+  git("stash", "-q");
+  chmodSync(join(dir, "f"), to);
+  git("add", "f");
 }
 
 const cases: Record<string, Case> = {
@@ -245,6 +258,133 @@ const cases: Record<string, Case> = {
       write(dir, "g", "edited\n");
     },
     argv: ["stash", "push"],
+  },
+  // Native's merge takes a path's mode and content apart: a mode the index changed since the
+  // stash's base stays staged, and the stash's content is written with it.
+  "stash pop keeps a staged chmod +x and writes the stash's content with it": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o644, 0o755);
+    },
+    argv: ["stash", "pop"],
+  },
+  "stash apply --index keeps a staged chmod +x and writes the stash's content with it": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o644, 0o755);
+    },
+    argv: ["stash", "apply", "--index"],
+  },
+  "stash pop keeps a staged chmod -x over a file the stash edits": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o755, 0o644);
+    },
+    argv: ["stash", "pop"],
+  },
+  "stash pop keeps a chmod staged with update-index under core.fileMode false": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.filemode", "false");
+      write(dir, "f", "f\nstashed\n");
+      git("stash", "-q");
+      git("update-index", "--chmod=+x", "f");
+    },
+    argv: ["stash", "pop"],
+  },
+  // Native's `--index` applies the stash's index first, which deletes `f` with a warning that its
+  // mode is not the one expected, then resets the index to HEAD; its merge then refuses `f`, whose
+  // file is no longer the index's.
+  "stash pop --index refuses a stashed deletion of a file whose mode is staged": {
+    setup(git, dir) {
+      base(git, dir);
+      git("rm", "-q", "f");
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  // Native's `apply --cached` checks each path the stash's index changes against its index entry
+  // and fails before the reset, so the index keeps what it holds.
+  "stash pop --index refuses a staged gitlink where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      git("rm", "-q", "--cached", "f");
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},f`);
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged gitlink where the stash's index adds a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "n", "n\n");
+      git("add", "n");
+      git("stash", "-q");
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},n`);
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged symbolic link where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      rmSync(join(dir, "f"));
+      symlinkSync("g", join(dir, "f"));
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged deletion where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      git("rm", "-q", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  // Native's patch, and so its refusals, list `d.b` before `d/a`, in the index's byte order.
+  "stash pop --index refuses staged deletions in the order of native's patch": {
+    setup(git, dir) {
+      base(git, dir, () => {
+        write(dir, "d.b", "b\n");
+        write(dir, "d/a", "a\n");
+      });
+      write(dir, "d.b", "b\nstaged\n");
+      write(dir, "d/a", "a\nstaged\n");
+      git("add", "d.b", "d/a");
+      git("stash", "-q");
+      git("rm", "-q", "d.b", "d/a");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop leaves alone a file whose stashed mode change is staged, keeping its unstaged edit": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      write(dir, "f", "f\nunstaged\n");
+    },
+    argv: ["stash", "pop"],
+  },
+  // Both sides deleted the gitlink, so native's merge leaves the deletion staged and applies `f`.
+  "stash pop keeps a gitlink deletion staged that the stash made too": {
+    setup(git, dir) {
+      base(git, dir);
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},sub`);
+      git("commit", "-qm", "submodule");
+      git("rm", "-q", "--cached", "sub");
+      write(dir, "f", "f\nstashed\n");
+      git("stash", "-q");
+      git("rm", "-q", "--cached", "sub");
+    },
+    argv: ["stash", "pop"],
   },
   "stash push resets a retargeted symbolic link": {
     setup(git, dir) {
@@ -818,6 +958,221 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Ob
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/**
+ * A stash that deletes `f` while the index has staged a change of its mode: native's merge
+ * records a modify/delete conflict and exits 1. Waffle refuses it as a real merge before writing
+ * anything, with exit 1, and keeps the staged mode, the file and the stash; it used to delete
+ * `f`, and the staged mode with it, and drop the stash.
+ */
+test("stash pop that deletes a file whose mode is staged keeps it, the mode and the stash", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+  try {
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    base(git, dir);
+    git("rm", "-q", "f");
+    git("stash", "-q");
+    chmodSync(join(dir, "f"), 0o755);
+    git("add", "f");
+    const stash = git("rev-parse", "stash@{0}");
+    const result = await waffle(dir, ["stash", "pop"]);
+    assert.deepEqual([result.status, result.stderr], [1, "git: local changes would be overwritten: f\n"]);
+    assert.equal(git("ls-files", "--stage", "f"), "100755 6a69f92020f5df77af6e8813ff1232493383b708 0\tf\n");
+    assert.equal(lstatSync(join(dir, "f")).mode & 0o777, 0o755);
+    assert.equal(readFileSync(join(dir, "f"), "utf8"), "f\n");
+    assert.equal(git("rev-parse", "stash@{0}"), stash);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A stash whose own `chmod +x` the index has staged again: native's merge finds `f` already as it
+ * merges it and leaves the file alone, so a hard link to it stays one and, with `core.fileMode`
+ * false, its physical mode stays 0644.
+ */
+for (const [name, setup] of [
+  [
+    "the same chmod +x staged again",
+    (git: Native, dir: string) => {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+  ],
+  [
+    "the same chmod +x staged again under core.fileMode false",
+    (git: Native, dir: string) => {
+      base(git, dir);
+      git("config", "core.filemode", "false");
+      git("update-index", "--chmod=+x", "f");
+      git("stash", "-q");
+      git("update-index", "--chmod=+x", "f");
+    },
+  ],
+] as const)
+  test(`stash apply --index over ${name} leaves the file as native Git does`, async () => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+    try {
+      const fixture = join(scratch, "fixture");
+      mkdirSync(fixture);
+      const git = nativeIn(fixture);
+      git("init", "-q", "-b", "main");
+      setup(git, fixture);
+      const ours = join(scratch, "waffle");
+      const theirs = join(scratch, "native");
+      cpSync(fixture, ours, { recursive: true });
+      cpSync(fixture, theirs, { recursive: true });
+      linkSync(join(ours, "f"), join(scratch, "waffle-link"));
+      linkSync(join(theirs, "f"), join(scratch, "native-link"));
+      const argv = ["stash", "apply", "--index"];
+      const result = await waffle(ours, argv);
+      const native = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+      const file = (dir: string) => {
+        const stats = lstatSync(join(dir, "f"));
+        return { links: stats.nlink, mode: stats.mode & 0o777 };
+      };
+      assert.deepEqual(file(ours), file(theirs));
+      assert.equal(file(theirs).links, 2);
+      assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+/**
+ * Native's plain apply writes the index's tree only when it is not already stored. Waffle reads
+ * the index's differences from HEAD without writing one, so popping a stash of untracked files
+ * in a repository whose objects are packed and read-only works, as natively, and writes no
+ * object.
+ */
+test("stash pop of untracked files writes no object, as with a read-only object store", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  const stores: string[] = [];
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    base(git, fixture, () => write(fixture, "d/h", "h\n"));
+    write(fixture, "n", "n\n");
+    git("stash", "push", "-q", "--include-untracked");
+    git("gc", "-q");
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    const writable = join(scratch, "writable");
+    for (const copy of [ours, theirs, writable]) cpSync(fixture, copy, { recursive: true });
+    const loose = (dir: string) => worktree(join(dir, ".git/objects")).filter((line) => !line.startsWith("pack"));
+    const before = loose(writable);
+    const counted = await waffle(writable, ["stash", "pop"]);
+    assert.equal(counted.status, 0, counted.stderr);
+    assert.deepEqual(loose(writable), before);
+    for (const copy of [ours, theirs]) stores.push(readOnly(join(copy, ".git/objects")));
+    const result = await waffle(ours, ["stash", "pop"]);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+  } finally {
+    for (const store of stores) chmodTree(store, 0o755);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** Make the directories under `dir`, and `dir`, unwritable. Returns `dir`. */
+function readOnly(dir: string) {
+  chmodTree(dir, 0o555);
+  return dir;
+}
+
+function chmodTree(dir: string, mode: number) {
+  for (const entry of readdirSync(dir, { withFileTypes: true }))
+    if (entry.isDirectory()) chmodTree(join(dir, entry.name), mode);
+  chmodSync(dir, mode);
+}
+
+/**
+ * A stash that moves a submodule while the index has staged its deletion: native's merge records
+ * a modify/delete conflict, exits 1 and keeps the stash. Upstream's status lists no gitlink, so
+ * the deletion is read from the stash's base. Waffle refuses it as a real merge before writing
+ * anything, with exit 1, and keeps the index and the stash; it used to drop the stash and stage
+ * the old gitlink again.
+ */
+test("stash pop over a staged submodule deletion keeps the index and the stash, exiting as native Git does", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    git("init", "-q", "sub");
+    git("-C", "sub", "commit", "--allow-empty", "-qm", "first");
+    write(fixture, "f", "base\n");
+    git("add", "f", "sub");
+    git("commit", "-qm", "base");
+    git("-C", "sub", "commit", "--allow-empty", "-qm", "next");
+    git("add", "sub");
+    write(fixture, "f", "stashed\n");
+    git("stash", "push", "-qm", "review");
+    git("rm", "-q", "--cached", "sub");
+    rmSync(join(fixture, "sub"), { recursive: true, force: true });
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const before = { index: nativeIn(ours)("ls-files", "--stage"), worktree: worktree(ours) };
+    const result = await waffle(ours, ["stash", "pop"]);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.deepEqual([result.status, result.stderr], [native.status, "git: local changes would be overwritten: sub\n"]);
+    assert.equal(nativeIn(ours)("stash", "list"), nativeIn(theirs)("stash", "list"));
+    assert.deepEqual({ index: nativeIn(ours)("ls-files", "--stage"), worktree: worktree(ours) }, before);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Native's checkout writes a path whose mode the merge takes from the index once, unlinked and
+ * created with that mode. Waffle checks the merged tree out the same way, so an error on a second
+ * write of the file, which it used to make, cannot leave the file missing or unstage its mode.
+ */
+test("stash pop over a staged chmod +x writes the file once, as native Git does", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    stagedModeOver(git, fixture, 0o644, 0o755);
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const failing = failingSecondWrite(join(ours, "f"));
+    const result = await waffle(ours, ["stash", "pop"], failing.filesystem);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(failing.written.count, 1);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** `nodeGitFilesystem` failing a second write of `file` with EIO, counting the writes. */
+function failingSecondWrite(file: string) {
+  const written = { count: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.writeFile = (path, data, options) => {
+    if (path !== file) return nodeGitFilesystem.promises.writeFile(path, data, options);
+    written.count++;
+    if (written.count > 1) return Promise.reject(Object.assign(new Error(`EIO: ${path}`), { code: "EIO" }));
+    return nodeGitFilesystem.promises.writeFile(path, data, options);
+  };
+  return { written, filesystem: { ...nodeGitFilesystem, promises } };
+}
 
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {

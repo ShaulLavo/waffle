@@ -1,6 +1,9 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("no module compilation before network(), and exactly one instance belongs to each runtime", () => {
   const root = new URL("../index.ts", import.meta.url).href;
@@ -61,7 +64,7 @@ test("no module compilation before network(), and exactly one instance belongs t
   `;
   const output = execFileSync(process.execPath, ["--eval", script], {
     encoding: "utf8",
-    timeout: 10000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(output).toContain("compile=0, instances=2, helpers=4");
 });
@@ -127,7 +130,10 @@ test("disposal during a held module load creates no orphan instance", () => {
     console.log("pending activation instances=0; subsequent instances=1 disposals=1");
   `;
   expect(
-    execFileSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 10000 }),
+    execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      timeout: CHILD_LIMIT_MS,
+    }),
   ).toContain("subsequent instances=1 disposals=1");
 });
 
@@ -167,7 +173,10 @@ test("concurrent network imports finish before the explicit shared compilation s
     console.log("imports ready before compilation; shared loads=1, owned instances=2");
   `;
   expect(
-    execFileSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 10000 }),
+    execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      timeout: CHILD_LIMIT_MS,
+    }),
   ).toContain("imports ready before compilation; shared loads=1, owned instances=2");
 });
 
@@ -195,7 +204,10 @@ test("explicit namespace initialization preserves a shared loader failure withou
     console.log("original loader failure preserved; shared loads=1, no retry");
   `;
   expect(
-    execFileSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 10000 }),
+    execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      timeout: CHILD_LIMIT_MS,
+    }),
   ).toContain("original loader failure preserved; shared loads=1, no retry");
 });
 
@@ -238,7 +250,10 @@ for (const failure of ["undefined", "null", "false", "0", '""', "accessorError"]
       console.log("loader rejection preserved by identity during disposal; accessor reads=0");
     `;
     expect(
-      execFileSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 10000 }),
+      execFileSync(process.execPath, ["--eval", script], {
+        encoding: "utf8",
+        timeout: CHILD_LIMIT_MS,
+      }),
     ).toContain("loader rejection preserved by identity during disposal; accessor reads=0");
   });
 }

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,9 @@ import {
   measurementRequest,
   unavailableMemory,
 } from "./fixtures/gpu/measurement-contract.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const options = { ...defaultMeasurementOptions, trials: 2, warmup: 0, extraWorkers: 1 };
 test("bounded options reject non-integers, unbounded trials and malformed commands", () => {

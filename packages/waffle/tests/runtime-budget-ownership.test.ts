@@ -1,5 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("rejected construction cannot disable the active bounded platform or its admission", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -21,7 +24,7 @@ test("rejected construction cannot disable the active bounded platform or its ad
   `;
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");
@@ -560,11 +563,18 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
 /**
  * Every way the process service, or a record that names a process directory, leaves the
  * runtime. Each one latches before the hand-out, and the command roots' buffers then stay
- * charged until their receipts.
+ * charged until their receipts. `none` and `filesystemWorker` hand nothing out.
  */
 const handOuts = {
   // runtime.run reaches the process layer only through the private command-owner channel.
   none: { runtime: "", setup: "", install: "", program: "" },
+  // An embedder filesystem Worker receives process lanes, never a process directory.
+  filesystemWorker: {
+    runtime: `workers:{fs:()=>new Worker(fsUrl,{type:"module"})},`,
+    setup: "",
+    install: "",
+    program: "",
+  },
   processes: { runtime: "", setup: "await runtime.processes();", install: "", program: "" },
   registerAdapter: {
     runtime: "",
@@ -627,6 +637,7 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
     const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
     const ownerUrl=new URL(${url("../browser/process-owner-worker.ts")});
+    const fsUrl=new URL(${url("../browser/fs-worker.ts")});
     const runtime=createRuntime({${runtime}sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -657,8 +668,19 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
   `;
 }
 
+/** The cases that never hand out the process service: their command roots' buffers return. */
+const handsNothingOut = new Set<keyof typeof handOuts>(["none", "filesystemWorker"]);
+
+function commandRootCase(handOut: keyof typeof handOuts): string {
+  if (handOut === "none")
+    return "return their roots' process directories with finalization withheld";
+  if (handsNothingOut.has(handOut))
+    return `return their roots' process directories with an embedder ${handOut}`;
+  return `keep their roots' process directories once ${handOut} handed out the process service`;
+}
+
 for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
-  test(`repeated runtime.run commands ${handOut === "none" ? "return" : "keep"} their roots' process directories ${handOut === "none" ? "with finalization withheld" : `once ${handOut} handed out the process service`}`, () => {
+  test(`repeated runtime.run commands ${commandRootCase(handOut)}`, () => {
     runScript(
       commandRootScript(
         handOut,
@@ -668,9 +690,9 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
           assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
           await settled();
         }
-        assert.equal(handedOut(),${handOut !== "none"});
+        assert.equal(handedOut(),${!handsNothingOut.has(handOut)});
         assert.equal(launched,${handOut.startsWith("installProgramsLauncher") ? 4 : 0});
-        assert.equal(directories(),before+${handOut === "none" ? 0 : 8});
+        assert.equal(directories(),before+${handsNothingOut.has(handOut) ? 0 : 8});
       `,
       ),
     );
@@ -906,6 +928,44 @@ function hookLessHost(adapter: string, body: string): string {
     ${body}
   `;
 }
+
+test("lanes an injected filesystem Worker receives keep their charges through disposal", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    // An embedder's filesystem Worker: it keeps every lane the page attaches to it.
+    const kept=[];
+    const fsWorker=()=>{
+      const worker=new Worker(new URL(${url("../browser/fs-worker.ts")}),{type:"module"});
+      const post=worker.postMessage.bind(worker);
+      worker.postMessage=(message,transfer)=>{
+        if (message?.type==="attachSpawnedLane"&&!kept.includes(message.sab)) kept.push(message.sab);
+        return post(message,transfer);
+      };
+      return worker;
+    };
+    const runtime=createRuntime({sharedMemory:platform,workers:{fs:fsWorker}});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    for (let run=0;run<2;run++)
+      assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    ${settled}
+    assert.ok(kept.length>=2);
+    await runtime.dispose();
+    // The lanes left the runtime with its filesystem Worker: only their receipts return them.
+    const holders=Reflect.get(ledger,"holders");
+    const values=Reflect.get(ledger,"values");
+    for (const sab of kept) assert.ok(holders.has(values.get(sab)?.id));
+  `);
+}, 30_000);
 
 test("a lane an injected processHost handed out keeps its charge through disposal", () => {
   runScript(
