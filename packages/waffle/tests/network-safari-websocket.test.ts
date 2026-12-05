@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +12,12 @@ import { networkInputs } from "./network-page-inputs.js";
 import { networkBudgets, networkId, networkLabels, relayId } from "./network-page-contract.js";
 import { NetworkDesktopDriver } from "./network-desktop-driver.js";
 import type { RelayModeResult } from "./network-relay-contract.js";
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
+import { RELAY_BUILD_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+// The fixture runs the relay server binary; build it once, outside each test's hang cap.
+beforeAll(() => void relayServerBinary(), RELAY_BUILD_MS);
 
 function websocketResult(): RelayModeResult {
   return {

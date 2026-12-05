@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createSocket, Socket as DatagramSocket } from "node:dgram";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, Server, type AddressInfo } from "node:net";
@@ -11,9 +11,12 @@ import { FakeDriver } from "./page-runner/fake-driver.js";
 import { relayId } from "./network-page-contract.js";
 import { createRelayBrowserFixture } from "./network-relay-fixture.js";
 import { requireCertificateRejection, type RelayProbe } from "./network-relay-contract.js";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, RELAY_BUILD_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
+// The fixture runs the relay server binary; build it once, outside each test's hang cap.
+beforeAll(() => void relayServerBinary(), RELAY_BUILD_MS);
 
 function probe(failures: string[]): RelayProbe {
   return { constructed: 1, ready: 0, streams: 0, fragments: 0, closed: 1, failures };

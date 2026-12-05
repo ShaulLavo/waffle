@@ -26,6 +26,8 @@ export type NetworkCommandOptions = {
   startedAt?: number;
   signal?: AbortSignal;
   driver?: (target: Exclude<NetworkTarget, "ios-safari">, scratch: string) => Driver;
+  /** Builds or locates the relay server before the relay phase's clock starts. */
+  relayServer?: () => string;
 };
 export function networkTargets(names: readonly string[]): NetworkTarget[] {
   if (!names.length) throw new Error("No network targets selected");
@@ -94,7 +96,7 @@ export async function completeNetworkCommand(
       if (await run(target, "network", networkStartedAt)) return await finish(false);
     }
     controller.signal.throwIfAborted();
-    relayServerBinary();
+    (options.relayServer ?? relayServerBinary)();
     let relayStartedAt = performance.now();
     for (const target of names) {
       await run(target, "relay", relayStartedAt);
