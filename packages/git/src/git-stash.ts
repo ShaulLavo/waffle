@@ -11,7 +11,7 @@ import {
   type GitContext,
 } from "./git-context";
 import { ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
-import { requireMergedIndex, withIndexLock } from "./git-index";
+import { requireMergedIndex, warn, withIndexLock } from "./git-index";
 import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
@@ -136,14 +136,22 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   // A work-tree mode that differs from the index lists the file as modified, from the same stats.
-  const rows = await git.statusMatrix({ ...context, refresh: false, modeChanges: true });
+  const rows = await git.statusMatrix({
+    ...context,
+    refresh: false,
+    modeChanges: true,
+    nested: true,
+  });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
     ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
     : [];
+  // An embedded repository is listed as `sub/`; native's `update-index` ignores the name, so
+  // the stash neither saves nor removes it, but it still counts as something to stash.
+  const files = untracked.filter((path) => !path.endsWith("/"));
   // Native `stash push -u` skips a reserved name and then deletes it with the other untracked
   // files, so the stash loses it. Refuse instead, before saving anything.
-  requireNewPaths(context, untracked);
+  requireNewPaths(context, files);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
   if (!untracked.length && (await unchanged(context, head, tracked))) return;
@@ -155,9 +163,11 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
+  for (const path of untracked)
+    if (path.endsWith("/")) await warn(context, `Ignoring path ${path}\n`);
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const oid = await snapshot(context, head, tracked, includeUntracked ? untracked : undefined, label);
+  const oid = await snapshot(context, head, tracked, includeUntracked ? files : undefined, label);
   try {
     await saveStash(context, oid, label);
   } catch {
@@ -165,8 +175,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
     throw new GitFailure("Cannot save the current status\n", failure, true);
   }
   await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
-  for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
-  await removeEmptiedDirectories(context, untracked);
+  for (const path of files) await context.fs.promises.unlink(`${context.dir}/${path}`);
+  await removeEmptiedDirectories(context, files);
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
   await recordOrigHead(context, head);
@@ -195,14 +205,17 @@ async function snapshot(
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
   const work: Map<string, TreeFile> = new Map(staged);
+  let held: Set<string> | undefined;
   for (const [filepath, inHead, status, stage] of tracked) {
     // Native lists the work tree's changes with `diff-index HEAD` and stores only those
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0 && !untouched([inHead, status, stage]))
+    else if (status !== 0 && !untouched([inHead, status, stage])) {
+      if (!work.has(filepath)) requireNoClash(work, (held ??= directories(work.keys())), filepath);
       work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
+    }
   }
   const parent = [head, index];
   if (untracked) {
@@ -276,6 +289,25 @@ async function requireSameKindsInWorktree(context: GitContext, changed: readonly
   }
 }
 
+/**
+ * Native builds the work-tree commit by adding each changed path to a copy of the index, which
+ * refuses a path that is a file in one and a directory in the other (`add_index_entry_with_check`
+ * in `read-cache.c`), such as HEAD's `sub/t` beside a staged gitlink `sub`. The push stops there,
+ * before it writes the stash's commits or `refs/stash`. `held` holds every directory of `work`.
+ */
+function requireNoClash(work: ReadonlyMap<string, TreeFile>, held: Set<string>, path: string) {
+  const leading = directories([path]);
+  if (held.has(path) || Array.from(leading).some((dir) => work.has(dir)))
+    throw new GitFailure(
+      `error: '${path}' appears as both a file and as a directory\n` +
+        `error: ${path}: cannot add to the index - missing --add option?\n` +
+        `fatal: Unable to process path ${path}\nCannot save the current worktree state\n`,
+      128,
+      true,
+    );
+  for (const dir of leading) held.add(dir);
+}
+
 function kindsChanged(path: string) {
   return new GitFailure(
     `stash cannot replace a file with a directory or a directory with a file: '${path}'`,
@@ -284,7 +316,7 @@ function kindsChanged(path: string) {
 }
 
 /** Every directory that holds one of `paths`. */
-function directories(paths: readonly string[]) {
+function directories(paths: Iterable<string>) {
   const found = new Set<string>();
   for (const path of paths)
     for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
