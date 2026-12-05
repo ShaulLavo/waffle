@@ -149,17 +149,19 @@ export class FakeDriver implements Driver {
     if (this.mode === "driver-lost") this.uncertain = true;
   }
   protected async send(body: Body): Promise<void> {
+    // Acknowledge on the document that sent the report, even if a navigation replaced it since.
+    const observation = this.observation;
     const response = await fetch(`${this.origin}/report`, {
       method: "POST",
       body: JSON.stringify({
         run: this.configuration.run,
-        doc: this.observation.doc,
-        seq: this.observation.ackedThrough + 1,
+        doc: observation.doc,
+        seq: observation.ackedThrough + 1,
         ...body,
       }),
     });
     if (!response.ok) throw new Error(`Fake reporter rejected ${response.status}`);
-    this.observation.ackedThrough++;
+    observation.ackedThrough++;
   }
   async handle(): Promise<string> {
     if (this.uncertain) throw new Error("driver-lost");

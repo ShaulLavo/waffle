@@ -421,8 +421,16 @@ test("a completed run stops its execution watchdog before slow bounded teardown"
     expect(result.failures).toEqual([]);
     expect(d.stopCalls).toBe(1);
   }));
+/**
+ * A page whose result arrives after a mocked-clock delay. Its late report can race the host's
+ * deadline: the host may cut the document off first and reject it with 410, which is the
+ * outcome under test, so the rejection is recorded, never left unhandled to end the test while
+ * its run continues. Once the host navigates away, the old page reports nothing more.
+ */
 class ClockDriver extends FakeDriver {
   pending: Promise<void> | undefined;
+  lateRejection: unknown;
+  private generation = 0;
   constructor(
     readonly clock: { now: number },
     readonly navigation: number,
@@ -430,16 +438,24 @@ class ClockDriver extends FakeDriver {
   ) {
     super("pass", { list: { ids: [id] }, result: true });
   }
+  override async navigate(url: string): Promise<void> {
+    this.generation++;
+    return super.navigate(url);
+  }
   protected override async run(role: unknown, request: unknown): Promise<void> {
     if (role !== "case") return super.run(role, request);
     await this.send({ kind: "case-start", caseId: id });
     this.clock.now += this.navigation;
-    this.pending = this.publish();
+    this.pending = this.publish(this.generation).catch((error: unknown) => {
+      this.lateRejection = error;
+    });
   }
-  private async publish(): Promise<void> {
+  private async publish(generation: number): Promise<void> {
     await Bun.sleep(35);
     this.clock.now += this.resultDelay;
+    if (generation !== this.generation) return;
     await this.send({ kind: "case-end", caseId: id, status: "pass", result: true });
+    if (generation !== this.generation) return;
     await this.completeDocument();
   }
   override async stop() {
@@ -469,6 +485,11 @@ for (const [navigation, resultDelay, exit] of [
       try {
         const result = await runPageSuite(a, () => d, options(root, { cleanupTimeoutMs: 1000 }));
         expect(result.exit).toBe(exit);
+        // Only an expired run may refuse the late report, and only as an expired document.
+        if (exit === 0 || d.lateRejection !== undefined)
+          expect(String(d.lateRejection)).toBe(
+            exit === 0 ? "undefined" : "Error: Fake reporter rejected 410",
+          );
         if (exit === 2)
           expect(result.failures.some((f) => /result-timeout|run-timeout/.test(f.category))).toBe(
             true,
