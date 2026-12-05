@@ -15,7 +15,7 @@ afterEach(() => {
 
 /** Record every shutdown deadline armed and cleared while the test runs. */
 function watchDeadlines() {
-  const armed: ReturnType<typeof setTimeout>[] = [];
+  const armed: unknown[] = [];
   const cleared = new Set<unknown>();
   const { setTimeout: set, clearTimeout: clear } = globalThis;
   globalThis.setTimeout = ((handler: () => void, delay?: number, ...rest: unknown[]) => {
