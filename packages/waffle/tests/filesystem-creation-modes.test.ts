@@ -3,6 +3,7 @@ import type { FileSystem } from "../core/filesystem.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import {
   RIGHT_FD_FILESTAT_SET_SIZE,
   RIGHT_FD_READ,
@@ -57,6 +58,7 @@ function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
   cleanup.push(() => fs.close());
   const host = createPathOpenHost(wrap(fs));
   cleanup.push(() => host.wasi.descriptors.dispose());
+  installLibcProfile(host.wasi);
   const instance = new WebAssembly.Instance(profileModule, host.wasi.imports(profileModule));
   const stats = new WebAssembly.Instance(statModule, host.wasi.imports(statModule));
   const call = (name: string) => guestFunction(instance, name);
@@ -139,6 +141,28 @@ function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
   };
 }
 
+/**
+ * Wrap `fs` so another process creates `path` with 0444 and unlinks it just before the first
+ * create reaches the kernel. Each create's exclusive flag is pushed onto `exclusive`.
+ */
+function rivalCreatesAndRemoves(
+  fs: TestVfs,
+  path: string,
+  exclusive: (boolean | undefined)[],
+): FileSystem {
+  const create = fs.create.bind(fs);
+  fs.create = (...args) => {
+    if (exclusive.push(args[2]) === 1) {
+      expect(typeof create(fs.resolveAbsolute(path), "file", true, undefined, 0o444)).toBe(
+        "number",
+      );
+      expect(fs.remove(path)).toBe(true);
+    }
+    return create(...args);
+  };
+  return fs;
+}
+
 test("runtime_fs.umask exchanges the process's one live mask", () => {
   const { umask } = profileHost();
   // The test filesystem's process starts with mask 0.
@@ -187,20 +211,9 @@ test("a creating open that races a create and unlink gets the kernel's one answe
   // Another process creates the name with 0444 after this open saw it missing, then unlinks it
   // before the open reaches the kernel. The open then creates its own 0444 file and may write it.
   const exclusive: (boolean | undefined)[] = [];
-  const { fs, host, umask, openMode, pathExt } = profileHost((inner) => {
-    const create = inner.create.bind(inner);
-    inner.create = (...args) => {
-      const creates = exclusive.push(args[2]);
-      if (creates === 1) {
-        expect(typeof create(inner.resolveAbsolute("/race"), "file", true, undefined, 0o444)).toBe(
-          "number",
-        );
-        expect(inner.remove("/race")).toBe(true);
-      }
-      return create(...args);
-    };
-    return inner;
-  });
+  const { fs, host, umask, openMode, pathExt } = profileHost((inner) =>
+    rivalCreatesAndRemoves(inner, "/race", exclusive),
+  );
   umask(0o022);
   const opened = openMode(3, "race", O_CREAT, 0o444, RIGHT_FD_WRITE);
   expect(opened.errno).toBe(0);
@@ -291,4 +304,21 @@ test("the extended filestat reports each inode's own mode and owner, and none fo
   expect(fdExt(1)).toMatchObject({ flags: 0, mode: 0, uid: 0, gid: 0 });
   // Preview 1's own record keeps its padding zero.
   expect(preview1Padding("owned")).toEqual([0, 0, 0, 0, 0, 0, 0]);
+});
+
+test("core Wasi serves the profile imports only once the profile is installed", () => {
+  const fs = new TestVfs();
+  cleanup.push(() => fs.close());
+  const host = createPathOpenHost(fs);
+  cleanup.push(() => host.wasi.descriptors.dispose());
+  expect(host.wasi.needsFilesystemExtension(statModule)).toBe(false);
+  expect(host.wasi.needsFilesystemExtension(profileModule)).toBe(true);
+  expect(() => host.wasi.imports(profileModule)).toThrow("runtime_fs.umask");
+  installLibcProfile(host.wasi);
+  expect(host.wasi.needsFilesystemExtension(profileModule)).toBe(false);
+  expect(Object.keys(host.wasi.imports(profileModule).runtime_fs!)).toEqual(
+    WebAssembly.Module.imports(profileModule)
+      .filter((entry) => entry.module === "runtime_fs")
+      .map((entry) => entry.name),
+  );
 });

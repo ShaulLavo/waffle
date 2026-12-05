@@ -1367,6 +1367,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       finish({ code: await executor.run(hostProgramContext(bindingsContext, bindMemory, enter)) });
       return;
     }
+    if (wasi.needsFilesystemExtension(req.module)) {
+      const { installLibcProfile } = await import("../core/wasi/libc-profile.js");
+      checkActive();
+      installLibcProfile(wasi);
+    }
     inherited = wasi.descriptors.inheritable();
     const instantiating = perfNow();
     const instanceImports = prepareGuestImports(executor, bindingsContext, bindMemory);

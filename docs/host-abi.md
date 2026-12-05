@@ -1503,7 +1503,8 @@ mutation support returns `ENOTSUP`, errno 58.
 Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
 inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
-alone. Threaded programs cannot import them yet (see
+alone, and the process Worker loads the code that serves the profile only for a program that
+imports it. Threaded programs cannot import them yet (see
 [Threaded program imports](#threaded-program-imports)).
 
 ```text

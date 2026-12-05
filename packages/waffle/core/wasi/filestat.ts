@@ -3,16 +3,6 @@ import type { FileStat } from "../filesystem.ts";
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64;
 /**
- * `runtime_fs` extended filestat: the Preview 1 record, then a flags word, the permission bits,
- * the owner uid and the owner gid (docs/host-abi.md).
- */
-export const FILESTAT_EXT_BYTES = 80;
-/** Extended filestat flag: the mode word carries the inode's permission bits. */
-const FILESTAT_EXT_MODE = 1;
-/** Extended filestat flag: the uid and gid words carry the inode's owner. */
-const FILESTAT_EXT_OWNER = 2;
-
-/**
  * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
  * guest worker can use its own captured intrinsics and this module calls no global at runtime.
  */
@@ -25,7 +15,7 @@ export interface FilestatWriter {
 
 /** A reusable {@link FilestatWriter}: {@link at} points it at the current memory per record. */
 export class DataViewFilestatWriter implements FilestatWriter {
-  private view: DataView<ArrayBufferLike> = new DataView(new ArrayBuffer(0));
+  constructor(private view: DataView<ArrayBufferLike>) {}
   at(view: DataView<ArrayBufferLike>): this {
     this.view = view;
     return this;
@@ -69,19 +59,11 @@ export function encodeFilestat(
   write.u64(ptr + 56, node?.ctime ?? 0n);
 }
 
-/** {@link encodeFilestat}, then the inode's mode and owner when the filesystem records them. */
-export function encodeFilestatExt(
-  write: FilestatWriter,
-  ptr: number,
-  node: FileStat | null,
-  streamType: number,
-): void {
-  encodeFilestat(write, ptr, node, streamType);
-  const mode = node?.mode;
-  const owned = node?.uid !== undefined && node.gid !== undefined;
-  const flags = (mode === undefined ? 0 : FILESTAT_EXT_MODE) | (owned ? FILESTAT_EXT_OWNER : 0);
-  write.u32(ptr + 64, flags);
-  write.u32(ptr + 68, (mode ?? 0) & 0o7777);
-  write.u32(ptr + 72, owned ? node.uid! >>> 0 : 0);
-  write.u32(ptr + 76, owned ? node.gid! >>> 0 : 0);
+/** A filestat layout: its size in guest memory and the encoder that fills it. */
+export interface FilestatRecord {
+  readonly bytes: number;
+  readonly encode: typeof encodeFilestat;
 }
+
+/** The Preview 1 `filestat` record. */
+export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat };

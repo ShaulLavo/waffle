@@ -49,13 +49,7 @@ import {
   type Stream,
 } from "./descriptors.js";
 import { memoryViews } from "./memory-views.js";
-import {
-  encodeFilestat,
-  encodeFilestatExt,
-  FILESTAT_BYTES,
-  FILESTAT_EXT_BYTES,
-  DataViewFilestatWriter,
-} from "./wasi/filestat.js";
+import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
@@ -137,6 +131,9 @@ export class WasiExit extends ExecutionUnwind {
   }
 }
 
+/** `runtime_fs` functions by import name. */
+export type FilesystemImports = Record<string, (...args: never[]) => number>;
+
 export class Wasi {
   /**
    * Host-ABI calls the guest makes through `sock_send` on HOST_CALL_FD (net/trampoline.ts,
@@ -144,7 +141,7 @@ export class Wasi {
    */
   hostCall: ((slot: number, args: number[]) => number) | null = null;
   readonly descriptors = new DescriptorTable();
-  private readonly state: WasiState;
+  readonly state: WasiState;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
@@ -344,61 +341,26 @@ export class Wasi {
     return this.hostWrite(fd, iovs, count, nwritten);
   }
 
-  /** Link preview1, inode permission queries and explicit adapter imports, including memory. */
-  imports(
-    module: WebAssembly.Module,
-    bindings?: {
-      readonly env: WebAssembly.ModuleImports;
-      readonly "GOT.mem"?: WebAssembly.ModuleImports;
-      readonly "GOT.func"?: WebAssembly.ModuleImports;
-    },
-  ): WebAssembly.Imports {
-    const impl: Record<string, (...args: never[]) => number | void> = this.functions();
+  /** Serve `runtime_fs` imports beyond core's, such as the libc profile (core/wasi/libc-profile.ts). */
+  extendFilesystem(entries: FilesystemImports): void {
+    this.extension = entries;
+  }
+
+  /** Whether `module` imports a `runtime_fs` name that neither core nor an extension serves. */
+  needsFilesystemExtension(module: WebAssembly.Module): boolean {
+    const served = Object.assign(this.filesystemImports(), this.extension);
+    return WebAssembly.Module.imports(module).some(
+      (imp) => imp.module === "runtime_fs" && !Object.hasOwn(served, imp.name),
+    );
+  }
+
+  private filesystemImports(): FilesystemImports {
     const state = this.state;
-    const filesystem: Record<string, (...args: never[]) => number> = {
+    return {
       path_open_cooperative: pathOpenCooperative.bind(null, state),
       fd_reopen_alias: reopenAlias.bind(null, state),
       path_permissions_get: pathPermissions.bind(null, state),
       path_filestat_set_mode: pathSetMode.bind(null, state),
-      path_filestat_get_ext: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
-        this.pathFilestat(fd, flags, ptr, len, buf, true),
-      fd_filestat_get_ext: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
-        this.fdFilestat(resource, ptr, true),
-      ),
-      path_open_mode: (
-        fd: number,
-        dirflags: number,
-        ptr: number,
-        len: number,
-        oflags: number,
-        rightsBase: bigint,
-        rightsInheriting: bigint,
-        fdflags: number,
-        mode: number,
-        fdOut: number,
-      ) =>
-        pathOpen(
-          state,
-          fd,
-          dirflags,
-          ptr,
-          len,
-          oflags,
-          rightsBase,
-          rightsInheriting,
-          fdflags,
-          fdOut,
-          (mode >>> 0) & 0o7777,
-        ),
-      path_create_directory_mode: (fd: number, ptr: number, len: number, mode: number) =>
-        this.createDirectory(fd, ptr, len, (mode >>> 0) & 0o7777),
-      umask: (mask: number, previousOut: number) => {
-        if (!this.opts.fs.umask) return ENOTSUP;
-        previousOut >>>= 0;
-        if (previousOut + 4 > this.bytes().length) return EFAULT;
-        this.view().setUint32(previousOut, this.opts.fs.umask((mask >>> 0) & 0o777), true);
-        return SUCCESS;
-      },
       fd_filestat_set_mode: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_MODE,
         (resource, mode: number) => {
@@ -416,6 +378,19 @@ export class Wasi {
       fd_flock: fdFlock.bind(null, state),
       fd_lock: fdLock.bind(null, state),
     };
+  }
+
+  /** Link preview1, inode permission queries and explicit adapter imports, including memory. */
+  imports(
+    module: WebAssembly.Module,
+    bindings?: {
+      readonly env: WebAssembly.ModuleImports;
+      readonly "GOT.mem"?: WebAssembly.ModuleImports;
+      readonly "GOT.func"?: WebAssembly.ModuleImports;
+    },
+  ): WebAssembly.Imports {
+    const impl: Record<string, (...args: never[]) => number | void> = this.functions();
+    const filesystem = this.filesystemImports();
     const resolveSuppliedNamespace = (moduleName: string) => {
       if (
         (moduleName === "env" || moduleName === "GOT.mem" || moduleName === "GOT.func") &&
@@ -428,10 +403,12 @@ export class Wasi {
       }
       return undefined;
     };
+    const extension = this.extension;
     const resolveImport = (imp: WebAssembly.ModuleImportDescriptor) => {
       if (imp.module === "runtime_fs" && imp.kind === "function") {
-        return Object.hasOwn(filesystem, imp.name)
-          ? this.wrap(imp.name, filesystem[imp.name]!)
+        if (Object.hasOwn(filesystem, imp.name)) return this.wrap(imp.name, filesystem[imp.name]!);
+        return extension && Object.hasOwn(extension, imp.name)
+          ? this.wrap(imp.name, extension[imp.name]!)
           : undefined;
       }
       if (imp.module === "wasi_snapshot_preview1" && imp.kind === "function") {
@@ -487,11 +464,13 @@ export class Wasi {
     return this.state.memory.view();
   }
 
-  private readonly statWriter = new DataViewFilestatWriter();
+  private statWriter?: DataViewFilestatWriter;
+  private extension?: FilesystemImports;
 
   /** The one filestat writer, pointed at the current memory view. */
   private filestatWriter(): DataViewFilestatWriter {
-    return this.statWriter.at(this.view());
+    const view = this.view();
+    return this.statWriter?.at(view) ?? (this.statWriter = new DataViewFilestatWriter(view));
   }
 
   private bytes(): Uint8Array {
@@ -599,11 +578,11 @@ export class Wasi {
     releaseUninheritedPosixLocks(this.state, keptFds);
   }
 
-  /** Preview 1 or extended filestat of a descriptor (docs/host-abi.md). */
-  private fdFilestat(resource: Resource, ptr: number, ext: boolean): number {
+  /** Write `record` for a descriptor (docs/host-abi.md). */
+  fdFilestat(resource: Resource, ptr: number, record: FilestatRecord): number {
     ptr >>>= 0;
-    if (ptr + (ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES) > this.bytes().length) return EFAULT;
-    const encode = ext ? encodeFilestatExt : encodeFilestat;
+    if (ptr + record.bytes > this.bytes().length) return EFAULT;
+    const encode = record.encode;
     if (resource.kind === "device" && resource.virtualFile) {
       encode(this.filestatWriter(), ptr, this.virtualMachineIdStat(), FT_CHAR);
       return SUCCESS;
@@ -619,22 +598,22 @@ export class Wasi {
     return SUCCESS;
   }
 
-  /** Preview 1 or extended filestat of a path beneath a directory descriptor. */
-  private pathFilestat(
+  /** Write `record` for a path beneath a directory descriptor. */
+  pathFilestat(
     fd: number,
     flags: number,
     ptr: number,
     len: number,
     buf: number,
-    ext: boolean,
+    record: FilestatRecord,
   ): number {
     const entry = this.descriptors.get(fd);
     if (!entry) return EBADF;
     if (entry.resource.kind !== "directory") return ENOTDIR;
     if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
     buf >>>= 0;
-    if (buf + (ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES) > this.bytes().length) return EFAULT;
-    const encode = ext ? encodeFilestatExt : encodeFilestat;
+    if (buf + record.bytes > this.bytes().length) return EFAULT;
+    const encode = record.encode;
     const name = wasiReadPathname(this.state, ptr, len);
     const follow = followsFinal(lookupFlags(flags), name);
     const path = this.opts.fs.resolve(entry.resource.handle, name, follow, wasiRooted(this.state));
@@ -651,7 +630,7 @@ export class Wasi {
   }
 
   /** Create a directory asking `mode`, or Preview 1's default without one. */
-  private createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
+  createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
     const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
     if (typeof path === "number") return path;
     if (path.node !== undefined) return EEXIST;
@@ -711,7 +690,7 @@ export class Wasi {
     });
   }
 
-  private descriptorCall<Args extends unknown[]>(
+  descriptorCall<Args extends unknown[]>(
     right: bigint,
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
@@ -846,7 +825,7 @@ export class Wasi {
         return SUCCESS;
       },
       fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
-        this.fdFilestat(resource, ptr, false),
+        this.fdFilestat(resource, ptr, PREVIEW1_FILESTAT),
       ),
       fd_filestat_set_size: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_SIZE,
@@ -1026,7 +1005,7 @@ export class Wasi {
       path_create_directory: (fd: number, ptr: number, len: number) =>
         this.createDirectory(fd, ptr, len),
       path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
-        this.pathFilestat(fd, flags, ptr, len, buf, false),
+        this.pathFilestat(fd, flags, ptr, len, buf, PREVIEW1_FILESTAT),
       path_filestat_set_times: (
         fd: number,
         flags: number,

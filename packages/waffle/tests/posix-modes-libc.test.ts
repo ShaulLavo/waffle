@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Wasi } from "../core/wasi.ts";
+import { installLibcProfile } from "../core/wasi/libc-profile.ts";
 import { plainPosixModeLines, portablePosixModeCases } from "./fixtures/posix-modes-expected.js";
 import { posixModeMismatches, runPosixModeCases } from "./posix-modes-runtime.js";
 import { TestVfs } from "./vfs-test-fs.ts";
@@ -84,6 +85,8 @@ function runPreview1(
     sleep() {},
   });
   try {
+    // The bootstrap installs the profile for a module that imports it (browser/worker.ts).
+    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
     const imports = wasi.imports(module);
     // A host without the profile answers each of its imports with ENOSYS.
     if (!profile) for (const name in imports.runtime_fs) imports.runtime_fs[name] = () => ENOSYS;
