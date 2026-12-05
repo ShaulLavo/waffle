@@ -10,6 +10,7 @@ import {
   createRuntimeTerminalCodec,
   workerProcessPipeRegistry,
   WorkerProcessClient,
+  ownerAttachmentPort,
   type WorkerProcessMessage,
 } from "@waffle-os/runtime/adapter/worker";
 
@@ -17,21 +18,6 @@ export type TestExecution = { status: number; stdout: string; stderr: string };
 export type TestRequest = Pick<SpawnRequest, "executable" | "argv" | "env" | "cwd"> & {
   readonly input?: string;
 };
-
-type InputNotice = { kind: "input"; message: WorkerProcessMessage };
-type Notice = InputNotice | { kind: "process"; message: WorkerProcessMessage };
-type InputBinding = { fd: number; announcement: InputNotice };
-
-function discardNotice(notices: Notice[], announcement: InputNotice) {
-  const index = notices.indexOf(announcement);
-  if (index !== -1) notices.splice(index, 1);
-}
-
-function discardOwnedNotices(notices: Notice[]) {
-  for (let index = notices.length - 1; index >= 0; index--) {
-    if (notices[index]?.kind === "input") notices.splice(index, 1);
-  }
-}
 
 function decode(chunks: readonly Uint8Array[]) {
   const bytes = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
@@ -43,42 +29,17 @@ function decode(chunks: readonly Uint8Array[]) {
   return new TextDecoder().decode(bytes);
 }
 
-function inputPipe(
-  pipes: WorkerPipeHost,
-  descriptors: DescriptorTable,
-  notices: Notice[],
-  input: string,
-): InputBinding {
+function inputPipe(pipes: WorkerPipeHost, descriptors: DescriptorTable, input: string): number {
   const [reader, writer] = pipes.createPipe();
-  const announcement = notices.at(-1);
   const bytes = new TextEncoder().encode(input);
   try {
-    if (announcement?.kind !== "input") throw new Error("Missing input pipe announcement");
     if (writer.write([bytes]) !== bytes.length) throw new Error("Short test stdin write");
-    return {
-      fd: descriptors.open(reader, (1n << 1n) | (1n << 21n) | (1n << 27n), 0n),
-      announcement,
-    };
+    return descriptors.open(reader, (1n << 1n) | (1n << 21n) | (1n << 27n), 0n);
   } catch (error) {
     reader.close();
-    if (announcement?.kind === "input") discardNotice(notices, announcement);
     throw error;
   } finally {
     writer.close();
-  }
-}
-
-function releaseInput(
-  descriptors: DescriptorTable,
-  input: InputBinding | undefined,
-  notices: Notice[],
-  canceled: boolean,
-) {
-  if (!input) return;
-  try {
-    descriptors.close(input.fd);
-  } finally {
-    if (canceled) discardNotice(notices, input.announcement);
   }
 }
 
@@ -131,7 +92,7 @@ export async function createProgramTestRoot(runtime: Runtime) {
       0n,
     );
   }
-  const notices: Notice[] = [];
+  const notices: WorkerProcessMessage[] = [];
   const pipes = new WorkerPipeHost({
     allocateShared: createSharedControlAllocator(
       service.rootControlGrant(transport.pid),
@@ -139,25 +100,23 @@ export async function createProgramTestRoot(runtime: Runtime) {
     ),
     transport,
     registry: workerProcessPipeRegistry(transport),
-    postMessage: (message) => notices.push({ kind: "input", message }),
+    // The root's pipes reach the owner on its image's attachment port, as a guest's would.
+    notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
   });
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() }),
     processOwner: service.processOwner(transport.pid),
-    postMessage: (message) => notices.push({ kind: "process", message }),
+    postMessage: (message) => notices.push(message),
   });
   const active = new Set<number>();
   const flush = async () => {
-    while (notices.length) await service.runtimeMessage(notices.shift()!.message, transport.pid);
+    while (notices.length) await service.runtimeMessage(notices.shift()!, transport.pid);
   };
   const spawn = async (request: TestRequest, stdoutFd = 1) => {
     const input =
-      request.input === undefined
-        ? undefined
-        : inputPipe(pipes, descriptors, notices, request.input);
-    let reserved = false;
+      request.input === undefined ? undefined : inputPipe(pipes, descriptors, request.input);
     try {
       const child = await client.spawnAsync(transport.pid, {
         executable: request.executable,
@@ -167,13 +126,12 @@ export async function createProgramTestRoot(runtime: Runtime) {
         job: -1,
         fds: [0, 1, 2].map((fd) => ({
           child: fd,
-          parent: fd === 0 ? (input?.fd ?? fd) : fd === 1 ? stdoutFd : fd,
+          parent: fd === 0 ? (input ?? fd) : fd === 1 ? stdoutFd : fd,
         })),
       });
-      reserved = true;
       return child;
     } finally {
-      releaseInput(descriptors, input, notices, !reserved);
+      if (input !== undefined) descriptors.close(input);
     }
   };
   async function execute(
@@ -239,11 +197,7 @@ export async function createProgramTestRoot(runtime: Runtime) {
       const stopped = await Promise.allSettled(
         Array.from(active, (child) => service.kill(child, 9)),
       );
-      try {
-        descriptors.dispose();
-      } finally {
-        discardOwnedNotices(notices);
-      }
+      descriptors.dispose();
       if (descriptors.inheritable().length) throw new Error("Test root retained descriptors");
       const failed = stopped.find((result) => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
