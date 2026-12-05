@@ -13,7 +13,12 @@ import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
 import type { Observation } from "../../testing/page-runner/ordered-reporter.js";
-import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import {
+  runPageSuite,
+  runPageSuiteWith,
+  type SuiteAdapter,
+} from "../../testing/page-runner/suite-host.js";
+import { SteppedHost } from "./stepped-host.js";
 import {
   record,
   formatHostError,
@@ -943,6 +948,49 @@ for (const deadline of ["body", "document", "heartbeat", "run"]) {
       expect(d.effects).toEqual([]);
     }));
 }
+/** Rejects with `signal`'s reason once it has aborted. */
+function aborted(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}
+/** Runs the case monitor the run's stepped host holds after its run watchdog. */
+function tickCaseMonitor(host: SteppedHost): void {
+  const [, monitor] = host.ticks;
+  if (!monitor) throw new Error("Missing host case monitor");
+  monitor();
+}
+/**
+ * The run deadline passes inside a host callback, and the callback's next command or the case
+ * monitor sees it first. The run records its own expiry and its abort reason ends the case: no
+ * host command failure, and the verdict delivery the deadline cuts short reports the run's reason.
+ */
+for (const first of ["host command", "case monitor"] as const)
+  test(`a run deadline the ${first} sees first ends the case with the run's reason`, () =>
+    fixture(async (root) => {
+      const clock = { now: 100 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const host = new SteppedHost(),
+        d = new HostDriver();
+      const a = adapter(async (hostCase) => {
+        clock.now += budgets.run + 1;
+        if (first === "host command") return hostCase.script("window.effects.push(1)");
+        tickCaseMonitor(host);
+        return aborted(hostCase.signal);
+      });
+      try {
+        const result = await runPageSuiteWith(a, () => d, options(root), host);
+        expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+          { category: "run-timeout", detail: "Absolute run deadline" },
+          { category: "host", detail: "run-timeout" },
+        ]);
+        expect(d.effects).toEqual([]);
+      } finally {
+        now.mockRestore();
+      }
+    }));
 test("allocation accepts the same 900-character prefix bound as ownedDatabase", () =>
   fixture(async (root) => {
     const prefix = "x".repeat(900),

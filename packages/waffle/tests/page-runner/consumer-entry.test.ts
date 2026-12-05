@@ -24,7 +24,12 @@ import {
 } from "@waffle-os/runtime/testing/page-runner/page";
 import { Collector, type CollectorPolicy } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
-import { serveCollector, type SuiteResult } from "../../testing/page-runner/suite-host.js";
+import {
+  runPageSuiteWith,
+  serveCollector,
+  type SuiteResult,
+} from "../../testing/page-runner/suite-host.js";
+import { SteppedHost } from "./stepped-host.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
 
 const id = "consumer: default";
@@ -423,6 +428,15 @@ test("a completed run stops its execution watchdog before slow bounded teardown"
   }));
 /** The late report the host refused, by kind. */
 type LateRejection = { kind: string; error: string };
+/** Hooks a test uses to place a clock page's steps against the host's pollers. */
+type ClockSteps = {
+  /** Resolves when the case page may jump the clock and report; a 35 ms real wait by default. */
+  ready?: () => Promise<void>;
+  /** Runs synchronously after the clock jump, before the page reports. */
+  jumped?: () => void;
+  /** Runs synchronously as each document's page starts, with the document's role. */
+  started?: (role: unknown) => void;
+};
 /**
  * A page whose result arrives after a mocked-clock delay. Its late report can race the host's
  * deadline: the host may cut the document off first and reject it with 410, which is the
@@ -445,8 +459,7 @@ class ClockDriver extends FakeDriver {
     readonly navigation: number,
     readonly resultDelay: number,
     readonly holdUntilNavigation = false,
-    /** Real time the page takes before it reports, which sets where the clock jump lands. */
-    readonly publishDelayMs = 35,
+    readonly steps: ClockSteps = {},
   ) {
     super("pass", { list: { ids: [id] }, result: true });
   }
@@ -464,6 +477,7 @@ class ClockDriver extends FakeDriver {
     return super.navigate(url, signal);
   }
   protected override async run(role: unknown, request: unknown): Promise<void> {
+    this.steps.started?.(role);
     if (role !== "case") return super.run(role, request);
     await this.send({ kind: "case-start", caseId: id });
     this.clock.now += this.navigation;
@@ -480,13 +494,14 @@ class ClockDriver extends FakeDriver {
     await this.send(body);
   }
   private async publish(generation: number): Promise<void> {
-    await Bun.sleep(this.publishDelayMs);
+    await (this.steps.ready?.() ?? Bun.sleep(35));
     if (this.gate) {
       await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
       this.clock.now += this.resultDelay;
       await this.gate.promise;
     } else {
       this.clock.now += this.resultDelay;
+      this.steps.jumped?.();
       if (generation !== this.generation) return;
       await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
     }
@@ -552,11 +567,13 @@ type ClockRow = {
   resultDelay: number;
   deadline: ClockDeadline;
   hold: boolean;
-  publishDelayMs?: number;
+  /** Pollers the test steps itself; the process's timers otherwise. */
+  host?: SteppedHost;
+  steps?: (clock: { now: number }) => ClockSteps;
 };
 /** Runs one clock row in `root` and checks the run it joins. */
 async function clockRow(root: string, row: ClockRow): Promise<void> {
-  const { navigation, resultDelay, deadline, hold, publishDelayMs } = row;
+  const { navigation, resultDelay, deadline, hold, host, steps } = row;
   const clock = { now: 1_000_000 };
   const now = spyOn(performance, "now").mockImplementation(() => clock.now);
   const a = adapter();
@@ -568,7 +585,7 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
     group: 120_000,
     run: 120_000,
   });
-  const d = new ClockDriver(clock, navigation, resultDelay, hold, publishDelayMs);
+  const d = new ClockDriver(clock, navigation, resultDelay, hold, steps?.(clock));
   const cancel = new AbortController();
   let capped = false;
   const cap = setTimeout(() => {
@@ -577,11 +594,13 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
     d.halt();
   }, clockRunCapMs);
   try {
-    const result = await runPageSuite(
-      a,
-      () => d,
-      options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
-    );
+    const runOptions = options(root, {
+      cleanupTimeoutMs: clockCleanupTimeoutMs,
+      signal: cancel.signal,
+    });
+    const result = await (host
+      ? runPageSuiteWith(a, () => d, runOptions, host)
+      : runPageSuite(a, () => d, runOptions));
     expectClockRun(result, d, deadline, hold);
     // The cap only bounds a hang: a run it ended says nothing about the clock under test.
     expect(capped).toBe(false);
@@ -605,27 +624,75 @@ for (const [navigation, resultDelay, deadline, hold] of [
     clockTestTimeoutMs,
   );
 }
+type Poller = "run watchdog" | "result poll";
 /**
- * The run watchdog and the document wait each poll every 25 ms, so which one sees the absolute
- * deadline first depends on where the clock jump lands, and that differs between hosts. Stepping
- * the page's report delay 1 ms at a time across one period reaches both orders on any host. Either
- * way the run records its deadline once, before cleanup.
+ * Holds the case document's result poll as the clock jumps, then lets `first` see the passed
+ * deadlines before the other poller.
  */
-for (const publishDelayMs of Array.from({ length: 26 }, (_, step) => 36 + step))
+function overlapSteps(host: SteppedHost, first: Poller): ClockSteps {
+  const runFirst = () => {
+    host.tick();
+    host.release();
+  };
+  const resultFirst = () => {
+    host.release();
+    setTimeout(() => host.tick(), 0);
+  };
+  return {
+    ready: () => host.nextPoll(),
+    jumped: first === "run watchdog" ? runFirst : resultFirst,
+  };
+}
+/**
+ * Advances the clock past the run deadline as the cleanup document opened after a case's result
+ * expiry starts, then runs every live periodic poller. A failed run opens no other finish document.
+ */
+function cleanupSteps(host: SteppedHost) {
+  return (clock: { now: number }): ClockSteps => ({
+    started: (role) => {
+      if (role !== "finish") return;
+      clock.now += 10_000;
+      host.tick();
+    },
+  });
+}
+/**
+ * Both deadlines have passed when the page's late report lands, and the test steps the run's
+ * pollers in a forced order. The deadline that expired first is the run's one verdict in either
+ * order, and no later poller records another. At 40 000 + 91 000 the run deadline (1 120 000)
+ * passes before the result deadline (1 130 000); at 20 000 + 100 000 the result deadline
+ * (1 110 000) passes first.
+ */
+const overlapRows = [
+  { navigation: 40_000, resultDelay: 91_000, deadline: "run-timeout" },
+  { navigation: 20_000, resultDelay: 100_000, deadline: "result-timeout" },
+] as const;
+const pollers: readonly Poller[] = ["run watchdog", "result poll"];
+for (const { navigation, resultDelay, deadline, first } of overlapRows.flatMap((row) =>
+  pollers.map((first) => ({ ...row, first })),
+))
   test(
-    `the absolute run deadline is recorded once after a ${publishDelayMs} ms report`,
-    () =>
-      fixture((root) =>
-        clockRow(root, {
-          navigation: 40_000,
-          resultDelay: 85_000,
-          deadline: "run-timeout",
-          hold: false,
-          publishDelayMs,
-        }),
-      ),
+    `overlapping deadlines at ${navigation} + ${resultDelay} settle on ${deadline} when the ${first} sees them first`,
+    () => {
+      const host = new SteppedHost();
+      const steps = () => overlapSteps(host, first);
+      return fixture((root) =>
+        clockRow(root, { navigation, resultDelay, deadline, hold: false, host, steps }),
+      );
+    },
     clockTestTimeoutMs,
   );
+test(
+  "a result expiry's cleanup document finishes after the run deadline passes",
+  () => {
+    const host = new SteppedHost();
+    const row = { navigation: 20_000, resultDelay: 91_000, deadline: "result-timeout" } as const;
+    return fixture((root) =>
+      clockRow(root, { ...row, hold: false, host, steps: cleanupSteps(host) }),
+    );
+  },
+  clockTestTimeoutMs,
+);
 
 for (const path of [
   "https://foreign/page",

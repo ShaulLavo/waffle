@@ -643,30 +643,61 @@ export async function runPageSuiteWith<R>(
   process.on("SIGTERM", interrupted);
   options.signal?.addEventListener("abort", interrupted, { once: true });
   if (options.signal?.aborted) interrupted();
-  // The one path that ends the run at its absolute deadline: whichever check sees the deadline
-  // first, the failure is recorded once and the run aborts before any cleanup begins.
-  const expireRun = () => {
-    if (signal.aborted) return;
+  const signal = controller.signal;
+  const runDeadline = started + budgets.run;
+  let verdict: string | undefined;
+  let executing = true;
+  let resultWait: { state: DocumentState; deadline: number } | undefined;
+  // The run's one terminal expiry. Whichever poller first sees a passed deadline settles it from
+  // the deadlines' instants, so the earliest expiry wins and every later observer reads it. A run
+  // expiry is recorded and aborts here; a result expiry is recorded by the document awaiting it.
+  const decide = (): string | undefined => {
+    if (verdict || !executing || signal.aborted) return verdict;
+    const now = performance.now();
+    const result = resultWait;
+    const resultAt =
+      result && (result.state.terminalAt ?? now) >= result.deadline ? result.deadline : Infinity;
+    if (now < runDeadline && resultAt === Infinity) return;
+    if (resultAt < runDeadline) return (verdict = "result-timeout");
+    verdict = "run-timeout";
     collector.fail("run-timeout", "Absolute run deadline");
     controller.abort("run-timeout");
+    return verdict;
   };
-  const checkDeadline = () => {
-    if (performance.now() - started >= budgets.run) expireRun();
+  const execution: Execution = {
+    decide,
+    conclude: (kind) => {
+      if (executing) verdict ??= kind;
+    },
+    awaitResult: (state, deadline) => {
+      const wait = { state, deadline };
+      resultWait = wait;
+      return () => {
+        if (resultWait === wait) resultWait = undefined;
+      };
+    },
   };
-  const signal = controller.signal;
+  // Execution ends before cleanup opens: the expiry is settled, and no later deadline can cancel
+  // the cleanup that follows.
+  const endExecution = () => {
+    if (!executing) return;
+    decide();
+    executing = false;
+    stopWatchdog();
+  };
   const checkExecution = () => {
-    checkDeadline();
+    decide();
     signal.throwIfAborted();
   };
-  expire = checkDeadline;
-  checkDeadline();
+  expire = decide;
+  decide();
   async function document(
     group: Group,
     item: SuiteCase<R> | null,
     cleanupOnly = false,
   ): Promise<void> {
     const operationSignal = cleanupOnly ? timeout(15_000) : signal;
-    const runExpiry = cleanupOnly ? undefined : expireRun;
+    const documentExecution = cleanupOnly ? undefined : execution;
     let priorFailures = cleanupOnly ? collector.failures.length : 0;
     if (!driver || !fixture || driver.uncertain)
       throw new Error("Driver unavailable or command completion uncertain");
@@ -764,7 +795,7 @@ export async function runPageSuiteWith<R>(
             },
             fixture.assetOwner,
             observation,
-            runExpiry && { expire: runExpiry, every },
+            documentExecution && { decide, every },
           )
         : undefined;
       if (host) hostCases.push(host);
@@ -778,7 +809,7 @@ export async function runPageSuiteWith<R>(
           budgets,
           started,
           operationSignal,
-          { pause, expireRun: runExpiry },
+          { pause, execution: documentExecution },
         );
         await host.admit();
         await host.drive(item.drive);
@@ -793,7 +824,12 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        { pause, priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
+        {
+          pause,
+          priorFailures,
+          resultDeadline: teardown.deadline,
+          execution: documentExecution,
+        },
       );
       if (host?.uncontainedPageWork()) throw new Error("Uncontained page task or teardown");
       if (collector.reply(false, state).kind === "cancelled")
@@ -807,11 +843,16 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        { pause, priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
+        {
+          pause,
+          priorFailures,
+          resultDeadline: teardown.deadline,
+          execution: documentExecution,
+        },
       );
       await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures);
       operationSignal.throwIfAborted();
-      if (!cleanupOnly) checkDeadline();
+      if (!cleanupOnly) decide();
       operationSignal.throwIfAborted();
       fixture.configurations.delete(token);
       if (item?.id === adapter.fixture?.caseId) application?.revoke("case document retired");
@@ -921,6 +962,7 @@ export async function runPageSuiteWith<R>(
       detail: "Finish document exact-ledger deletion and final acknowledgement",
     };
   } catch (error) {
+    endExecution();
     collector.fail(driver?.uncertain ? "driver-lost" : "host", String(error));
     await interruptedFinish(error);
     let status: CleanupStep["status"];
@@ -931,8 +973,7 @@ export async function runPageSuiteWith<R>(
       detail: "Run stopped; exact registered ledger retained in result",
     };
   } finally {
-    checkDeadline();
-    stopWatchdog();
+    endExecution();
     await stop();
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
@@ -1044,12 +1085,21 @@ function overdueCategory(category: string, overdue: string): string {
   if (category !== "responsive") return category;
   return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
+/** The run's single terminal expiry decision, shared by every poller of an executing run. */
+type Execution = {
+  /** Settles the expiry once from the deadlines that have passed; later calls read it. */
+  readonly decide: () => string | undefined;
+  /** Settles a document deadline as the expiry unless one is already settled. */
+  readonly conclude: (kind: string) => void;
+  /** Arms the awaited document's result deadline until the returned disarm. */
+  readonly awaitResult: (state: DocumentState, deadline: number) => () => void;
+};
 type AwaitLimits = {
   pause: (ms: number) => Promise<void>;
   priorFailures?: number;
   resultDeadline?: number;
-  /** Ends the run at its absolute deadline; `signal` must abort with it. Absent for cleanup. */
-  expireRun?: () => void;
+  /** The executing run, whose aborted `signal` ends this wait. Absent for cleanup. */
+  execution?: Execution;
 };
 async function awaitState(
   state: DocumentState,
@@ -1059,27 +1109,44 @@ async function awaitState(
   budgets: Budgets,
   started: number,
   signal: AbortSignal,
-  { pause, priorFailures = 0, resultDeadline, expireRun }: AwaitLimits,
+  { pause, priorFailures = 0, resultDeadline, execution }: AwaitLimits,
 ): Promise<void> {
-  for (;;) {
-    signal.throwIfAborted();
-    const resultOverdue =
-      resultDeadline !== undefined && (state.terminalAt ?? performance.now()) >= resultDeadline;
-    if (!resultOverdue && done()) return;
-    const overdue = resultOverdue ? "result-timeout" : collector.deadline(budgets, started);
-    // The run deadline is the run's to record, not this document's.
-    if (overdue === "run-timeout" && expireRun) {
-      expireRun();
+  const disarm =
+    execution && resultDeadline !== undefined
+      ? execution.awaitResult(state, resultDeadline)
+      : undefined;
+  try {
+    for (;;) {
       signal.throwIfAborted();
+      const settled = settledExpiry(state, resultDeadline, execution);
+      // A run expiry has aborted `signal`.
+      signal.throwIfAborted();
+      if (!settled && done()) return;
+      const overdue = settled ?? collector.deadline(budgets, started);
+      // The run deadline is the run's to settle against the result deadline, not this document's.
+      if (overdue === "run-timeout" && execution?.decide()) continue;
+      if (overdue) {
+        execution?.conclude(overdue);
+        const category = await probeDocument(state, driver, signal);
+        collector.fail(overdueCategory(category, overdue), overdue, state);
+        throw new Error(overdue);
+      }
+      if (collector.failures.length > priorFailures)
+        throw new Error("Collector has sticky failure");
+      await pause(25);
     }
-    if (overdue) {
-      const category = await probeDocument(state, driver, signal);
-      collector.fail(overdueCategory(category, overdue), overdue, state);
-      throw new Error(overdue);
-    }
-    if (collector.failures.length > priorFailures) throw new Error("Collector has sticky failure");
-    await pause(25);
+  } finally {
+    disarm?.();
   }
+}
+function settledExpiry(
+  state: DocumentState,
+  resultDeadline: number | undefined,
+  execution: Execution | undefined,
+): string | undefined {
+  if (execution) return execution.decide();
+  if (resultDeadline !== undefined && (state.terminalAt ?? performance.now()) >= resultDeadline)
+    return "result-timeout";
 }
 export async function probeDocument(
   state: DocumentState,

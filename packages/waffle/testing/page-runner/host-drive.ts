@@ -28,8 +28,8 @@ const everyInterval: Every = (ms, tick) => {
 };
 /** The run that owns a host case. */
 export type HostRun = {
-  /** Ends the run at its absolute deadline, aborting the case's signal. */
-  readonly expire: () => void;
+  /** Settles the run's terminal expiry; a passed run deadline aborts the case's signal. */
+  readonly decide: () => string | undefined;
   readonly every: Every;
 };
 function scriptPhases(mode: ScriptMode): string[] {
@@ -177,6 +177,8 @@ export class HostDrive {
     if (!recovery) this.signal.throwIfAborted();
     if (!recovery) {
       const overdue = this.collector.deadline(this.budgets, this.started);
+      // The run's expiry is the run's failure: its abort reason ends this case, not a host fault.
+      if (overdue === "run-timeout" && this.run?.decide()) this.signal.throwIfAborted();
       if (overdue) throw new ObservationFailure(overdue);
       if (this.collector.failures.length) throw new ObservationFailure("Sticky host failure");
     }
@@ -654,7 +656,7 @@ try {
     const stopMonitor = (this.run?.every ?? everyInterval)(25, () => {
       const overdue = this.collector.deadline(this.budgets, this.started);
       // The run deadline is the run's to record; its abort stops the body.
-      if (overdue === "run-timeout" && this.run) return this.run.expire();
+      if (overdue === "run-timeout" && this.run?.decide()) return;
       if (overdue && !this.livenessProbe) {
         const state = this.collector.overdueDocument(this.budgets) ?? this.state;
         this.collector.fail(overdue, "Host case infrastructure deadline", state);
@@ -770,7 +772,11 @@ try {
       delivery.then(() => this.joinBodyAndAssets()),
     ]);
     const failure = completed.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected") throw failure.reason;
+    if (failure?.status === "rejected") {
+      // A delivery cut short by the run's end reports the run's reason, not its own timeout.
+      this.run?.decide();
+      throw this.signal.aborted ? this.signal.reason : failure.reason;
+    }
     if (this.uncontainedPageWork())
       this.collector.fail(
         "page-task-unconfirmed",
