@@ -314,7 +314,8 @@ export async function refusedStartupDisposal() {
       guardReleased: !Reflect.has(globalThis, guard),
     };
   } finally {
-    await disposed.catch(() => {});
+    // A disposal that never settles is the failure itself: waiting on it would hide the report.
+    if (outcome.done) await disposed.catch(() => {});
     Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
   }
 }
