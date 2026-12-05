@@ -1,5 +1,7 @@
 import { FilesystemStartupStopError } from "../../browser/shared-fs.js";
-import { createRuntime } from "../../index.js";
+import { createRuntime, type Runtime, type RuntimeOptions } from "../../index.js";
+import { ProcessSupervisor } from "../../proc/supervisor.js";
+import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { VfsOwnerLostError } from "../../vfs/transport/lane-layout.js";
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
 import { successorAfterRelease } from "./kept-page-startup.js";
@@ -16,12 +18,20 @@ const ownerKey = Symbol.for("waffle.runtime.owner");
 const pageHeld = () => Reflect.get(globalThis, ownerKey) !== undefined;
 
 /** A kernel that never serves `silent` requests, so their callers wait on an answer that never comes. */
-function silentKernel(silent: KernelWorkerRequest["type"], onStop: () => void) {
-  const Kernel = kernelWorkerClass({ onStop });
+function silentKernel(
+  silent: KernelWorkerRequest["type"] | ((message: KernelWorkerRequest) => boolean),
+  onStop: () => void,
+  seed?: readonly string[],
+) {
+  const Kernel = kernelWorkerClass({ onStop, ...(seed ? { seed } : {}) });
   const dropped: string[] = [];
+  const drops =
+    typeof silent === "function"
+      ? silent
+      : (message: KernelWorkerRequest) => message.type === silent;
   class SilentKernel extends Kernel {
     override postMessage(message: KernelWorkerRequest): void {
-      if (message.type === silent) {
+      if (drops(message)) {
         dropped.push(message.type);
         return;
       }
@@ -138,12 +148,132 @@ async function unstoppable() {
   };
 }
 
+/** A process host whose supervisor launches through the runtime, with a fence of its own. */
+function processHost(
+  fence: (options: Parameters<NonNullable<RuntimeOptions["processHost"]>>[0]) => {
+    readonly suspend: () => void;
+    readonly quiesce: () => Promise<void>;
+  } = () => ({ suspend() {}, quiesce: async () => {} }),
+): NonNullable<RuntimeOptions["processHost"]> {
+  return (options) => {
+    const supervisor = new ProcessSupervisor({
+      registry: options.registry,
+      table: options.table,
+      launch: options.launch,
+    });
+    const fenced = fence(options);
+    return {
+      ready: async () => supervisor,
+      suspend: () => {
+        supervisor.dispose();
+        fenced.suspend();
+      },
+      quiesce: fenced.quiesce,
+      dispose: async () => {},
+    } as unknown as Awaited<ReturnType<NonNullable<RuntimeOptions["processHost"]>>>;
+  };
+}
+
+/** `runtime.dispose()` of `runtime`, reported as `dispose` reports it. */
+async function disposedReport(runtime: Runtime, heldAtStop: () => boolean | undefined) {
+  const error = await runtime.dispose().then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+  return {
+    ...lossReport(error),
+    heldAtStop: heldAtStop(),
+    successor: await successorAfterRelease(),
+  };
+}
+
+/**
+ * A process lane whose release suspension started before the filesystem was sealed, and whose
+ * reply the kernel withholds; it answers every other request, the root lane's release included.
+ */
+async function fence() {
+  let heldAtStop: boolean | undefined;
+  let lane: VfsIdentity | undefined;
+  const kernel = silentKernel(
+    (message) => message.type === "detachLane" && message.laneId === lane?.laneId,
+    () => {
+      heldAtStop ??= pageHeld();
+    },
+  );
+  let release: Promise<void> | undefined;
+  const runtime: Runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
+    workers: { fs: kernel.worker },
+    processHost: processHost((options) => ({
+      suspend: () => {
+        release ??= options.filesystem.quiesce(lane!);
+      },
+      quiesce: async () => {
+        await release;
+      },
+    })),
+  });
+  await runtime.filesystem.ready();
+  lane = runtime.filesystem.createIdentity();
+  await runtime.processes();
+  const report = await disposedReport(runtime, () => heldAtStop);
+  return { ...report, dropped: kernel.dropped };
+}
+
+/** An adapter launch that awaits a page `stat` the kernel never answers when disposal begins. */
+async function launch() {
+  let heldAtStop: boolean | undefined;
+  const kernel = silentKernel(
+    "stat",
+    () => {
+      heldAtStop ??= pageHeld();
+    },
+    ["/app"],
+  );
+  const runtime: Runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
+    workers: { fs: kernel.worker },
+    processHost: processHost(),
+  });
+  await runtime.filesystem.ready();
+  const launching = Promise.withResolvers<void>();
+  let statFailure: unknown;
+  runtime.registerAdapter("test", async () => {
+    launching.resolve();
+    await runtime.filesystem.stat("/").catch((failure: unknown) => {
+      statFailure = failure;
+    });
+    return { terminate() {} };
+  });
+  runtime.registerProgram("/app", {
+    adapter: "test",
+    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    cooperative: true,
+  });
+  const supervisor = await (await runtime.processes()).ready();
+  const root = supervisor.createRoot();
+  const child = supervisor.reserveSpawn(root, {
+    executable: "/app",
+    argv: [],
+    env: {},
+    cwd: "/",
+    job: 0,
+    fds: [],
+  });
+  void supervisor.start(child).catch(() => {});
+  await launching.promise;
+  const report = await disposedReport(runtime, () => heldAtStop);
+  return { ...report, stat: lossReport(statFailure), dropped: kernel.dropped };
+}
+
 const modes: Record<string, () => Promise<unknown>> = {
   unstoppable,
   dispose: () => dispose("dispose"),
   drain: () => dispose("drain"),
   quiesce: () => dispose("detachLane"),
   construction,
+  fence,
+  launch,
 };
 
 if (import.meta.main) {

@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { FilesystemSection } from "../core/filesystem-section.js";
+import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
@@ -159,6 +161,67 @@ test("an onDispose hook slower than the deadline never spends the healthy kernel
   expect(runtime.filesystem.state.status).toBe("disposed");
 });
 
+test("a filesystem section open past the deadline never stops the healthy kernel", async () => {
+  const events: string[] = [];
+  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
+  class Recording extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "dispose") events.push("shutdown");
+      super.postMessage(message);
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+    workers: { fs: () => new Recording() as unknown as Worker },
+  });
+  await runtime.filesystem.ready();
+  const identity = runtime.filesystem.createIdentity();
+  const section = new FilesystemSection(identity);
+  runtime.retainConsumer({ filesystem: identity, revoke() {}, async stop() {} });
+  section.enter();
+  const disposal = runtime.dispose();
+  // Disposal waits on guest code here, with every kernel request answered.
+  await pastDeadline();
+  events.push("section closed");
+  section.exit();
+  await disposal;
+  expect(events).toEqual(["section closed", "shutdown", "stop"]);
+  expect(runtime.filesystem.state.status).toBe("disposed");
+});
+
+test("a startup parked on a workspace lock spends no deadline until disposal cancels the wait", async () => {
+  const storage = installFakeBrowserStorage();
+  restores.push(() => storage.restore());
+  const events: string[] = [];
+  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
+  // The kernel waits on another owner's workspace lock until disposal cancels that wait.
+  class Parked extends Kernel {
+    private parked: KernelWorkerRequest | undefined;
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "init") {
+        this.parked = message;
+        return;
+      }
+      super.postMessage(message);
+      if (message.type !== "cancelLockWaits" || !this.parked) return;
+      events.push("lock wait cancelled");
+      super.postMessage(this.parked);
+      this.parked = undefined;
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: { storage: "indexeddb", name: "parked", shutdownTimeoutMs: DEADLINE_MS },
+    workers: { fs: () => new Parked() as unknown as Worker },
+  });
+  void runtime.filesystem.ready().catch(() => {});
+  runtime.onDispose(async () => {
+    await pastDeadline();
+    events.push("hook");
+  });
+  await runtime.dispose();
+  expect(events).toEqual(["hook", "lock wait cancelled", "stop"]);
+});
+
 // Without the deadline each of these waits on the kernel for good and keeps the page.
 test.each([
   ["its shutdown request", "dispose"],
@@ -180,6 +243,29 @@ test.each([
   },
   30_000,
 );
+
+// Requests disposal waits on before it seals the filesystem are timed too.
+test("a process lane release started during suspension is stopped at the deadline", async () => {
+  expect(await pageReport(shutdownDeadlinePagePath, "fence")).toEqual({
+    ownerLost: true,
+    mayBeLost: true,
+    heldAtStop: true,
+    successor: true,
+    dropped: ["detachLane"],
+  });
+}, 30_000);
+
+test("an adapter launch awaiting a request the kernel never answers is stopped at the deadline", async () => {
+  expect(await pageReport(shutdownDeadlinePagePath, "launch")).toEqual({
+    ownerLost: true,
+    mayBeLost: true,
+    heldAtStop: true,
+    successor: true,
+    // The launch's own request hears the loss, so the launch settles and disposal goes on.
+    stat: { ownerLost: true, mayBeLost: true },
+    dropped: ["stat"],
+  });
+}, 30_000);
 
 test("a kernel past its deadline that cannot be stopped fails pending calls with its loss and keeps the page", async () => {
   expect(await pageReport(shutdownDeadlinePagePath, "unstoppable")).toEqual({

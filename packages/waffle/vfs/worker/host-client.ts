@@ -60,6 +60,11 @@ class MountTableChangedError extends Error {
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, PendingRequest>();
+  /**
+   * Pending requests the kernel may park on a workspace lock another owner holds, until
+   * `cancelLockWaits` is sent: they wait on that owner, not on the kernel.
+   */
+  private readonly lockWaits = new Set<number>();
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -75,6 +80,12 @@ export class VfsWorkerHostClient {
   private exitWatch: { readonly name: string; readonly withdraw: AbortController } | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
+  /**
+   * Observes the requests that wait on the kernel's answer: called with their count when one is
+   * sent (`answered` false), and when the kernel answers any request or part, or every pending
+   * request is rejected (`answered` true).
+   */
+  onKernelWait: ((awaiting: number, answered: boolean) => void) | undefined;
   /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
   onReleaseRequest:
     | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
@@ -92,10 +103,13 @@ export class VfsWorkerHostClient {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       if (msg.ok && msg.more) {
+        this.onKernelWait?.(this.awaiting, true);
         entry.onPart?.(msg.result);
         return;
       }
       this.pending.delete(msg.id);
+      this.lockWaits.delete(msg.id);
+      this.onKernelWait?.(this.awaiting, true);
       if (msg.ok) {
         entry.resolve(msg.result);
         return;
@@ -114,6 +128,11 @@ export class VfsWorkerHostClient {
   /** The terminal failure, once the kernel Worker or its storage worker is lost. */
   get failure(): Error | undefined {
     return this.fatal;
+  }
+
+  /** Pending requests whose answer depends only on the kernel. */
+  get awaiting(): number {
+    return this.pending.size - this.lockWaits.size;
   }
 
   /**
@@ -231,6 +250,8 @@ export class VfsWorkerHostClient {
   private rejectPending(error: Error): void {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
+    this.lockWaits.clear();
+    this.onKernelWait?.(0, true);
     for (const entry of entries) entry.reject(error);
   }
 
@@ -537,6 +558,8 @@ export class VfsWorkerHostClient {
 
   /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
   cancelLockWaits(): Promise<void> {
+    // Every lock wait now ends at the kernel's word, so each one waits on the kernel.
+    this.lockWaits.clear();
     return this.call({ type: "cancelLockWaits" }) as Promise<void>;
   }
 
@@ -804,7 +827,16 @@ export class VfsWorkerHostClient {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onPart });
-      this.worker.postMessage({ ...body, id }, transfer);
+      if (body.type === "init" || body.type === "mountAdd") this.lockWaits.add(id);
+      try {
+        this.worker.postMessage({ ...body, id }, transfer);
+      } catch (error) {
+        // Never sent, so nothing waits on the kernel for it.
+        this.pending.delete(id);
+        this.lockWaits.delete(id);
+        throw error;
+      }
+      this.onKernelWait?.(this.awaiting, false);
     });
   }
 }
