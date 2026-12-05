@@ -13,6 +13,8 @@ const names = requested.length ? requested : Object.keys(engines);
 const profiles: string[] = [];
 let server: ReturnType<typeof Bun.serve> | undefined;
 const interrupted = new AbortController();
+const pageSteps: string[] = [];
+const stepPrefix = "link step: ";
 
 async function cleanup() {
   const errors: unknown[] = [];
@@ -94,6 +96,12 @@ async function runLink(engine: keyof typeof engines, url: string, scratch: strin
     const page = await browser.newPage();
     signal.throwIfAborted();
     if (engine === "webkit") diagnostics = observeWebKitPage(page, "link");
+    pageSteps.length = 0;
+    page.on("console", (message) => {
+      const text = message.text();
+      if (text.startsWith(stepPrefix))
+        pageSteps.push(`${engine}: ${text.slice(stepPrefix.length)}`);
+    });
     return await evaluateLink(page, url, signal, diagnostics);
   } finally {
     if (!signal.aborted) diagnostics?.shutdown("runner cleanup");
@@ -163,6 +171,7 @@ if (failure !== undefined) {
   process.exitCode = 1;
   // Use the same stream as live browser diagnostics so pending writes stay ahead of this report.
   await new Promise<void>((resolve) => {
-    process.stderr.write(`Link browser failed\n${failure}\n`, () => resolve());
+    const steps = pageSteps.length ? `Last page step: ${pageSteps.at(-1)}\n` : "";
+    process.stderr.write(`Link browser failed\n${failure}\n${steps}`, () => resolve());
   });
 }

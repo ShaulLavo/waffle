@@ -11,7 +11,13 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 
+/** The runner prints these only when the page fails, to name the step a hang stopped in. */
+export function linkStep(name: string): void {
+  console.log(`link step: ${name}`);
+}
+
 export async function linkedRelayBrowser() {
+  linkStep("relay prepare");
   const plan = await prepareLinkPlan(relayProgram());
   const diagnostics: unknown[] = [];
   const runtime = createRuntime({
@@ -64,10 +70,13 @@ export async function linkedRelayBrowser() {
       cooperative: true,
     });
     await runtime.filesystem.writeFile("/relay", new Uint8Array());
+    linkStep("relay process service");
     const service = await runtime.processes();
     await service.adoptRuntimeRoot(root, { memory: [], filesystem: identity });
     client.options.processOwner = service.processOwner(root.pid);
+    linkStep("relay supervisor ready");
     const supervisor = await service.ready();
+    linkStep("relay spawn");
     const pid = await client.spawnAsync(root.pid, {
       executable: "/relay",
       argv: [],
@@ -77,8 +86,11 @@ export async function linkedRelayBrowser() {
       fds: [],
     });
     for (const message of notices.splice(0)) await service.runtimeMessage(message, root.pid);
+    linkStep("relay admission");
     await service.admitted(pid);
+    linkStep("relay start");
     await supervisor.start(pid);
+    linkStep("relay exit");
     const exit = await supervisor.waitForExit(root.pid, pid);
     if (exit.kind !== "exited" || exit.code !== 8)
       throw new Error(
@@ -91,6 +103,7 @@ export async function linkedRelayBrowser() {
   } finally {
     descriptors.dispose();
     returned();
+    linkStep("relay dispose");
     await runtime.dispose();
   }
 }
