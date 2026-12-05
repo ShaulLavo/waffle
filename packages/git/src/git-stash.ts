@@ -906,7 +906,6 @@ async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
   return (await unlisted(local, dir, head !== 0)) === "untracked" ? "untracked" : "unsafe";
 }
 
-/** The work-tree entry at `path`, not followed; only a missing one is undefined. */
 /**
  * Whether `lstat` finds `path` by its own name, as native's `update-index` looks for it, though
  * the work-tree walk listed it as gone: a case-insensitive filesystem finds HEAD's `N` stored
@@ -919,6 +918,7 @@ async function foundByName(context: GitContext, path: string) {
   return (await lstatIfThere(context, path)) !== undefined;
 }
 
+/** The work-tree entry at `path`, not followed; only a missing one is undefined. */
 async function lstatIfThere(context: GitContext, path: string) {
   try {
     return await context.fs.promises.lstat(`${context.dir}/${path}`);
