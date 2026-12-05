@@ -254,7 +254,7 @@ export function installProcessTestWorker(): void {
           break;
         case "exit":
           descriptors.dispose();
-          client.exit(request.code);
+          client.exit({ kind: "exited", code: request.code });
           break;
       }
       globalThis.postMessage({ id: request.id, result } satisfies Response);
@@ -440,7 +440,7 @@ function mutateCaptured(
   attempt("outcome.claim", () => claimOutcome(state.signals.outcome, { kind: "exited", code: 99 }));
   attempt("jobOutcome.claim", () => claimOutcome(state.jobOutcome, { kind: "signaled", code: 9 }));
   attempt("client.spawn", () => client.spawn(client.pid, spawnRequest(-1)));
-  attempt("client.exit", () => client.exit(99));
+  attempt("client.exit", () => client.exit({ kind: "exited", code: 99 }));
   attempt("client.kill", () => client.kill(client.pid, 9));
   attempt("client.defaultSignal", () => client.defaultSignal(client.pid, 9));
   attempt("client.waitJob", () => client.waitJob(client.pid, client.job));
@@ -568,7 +568,7 @@ async function bootstrapCheckActive(
     );
     // Setup precedes the bootstrap's WorkerProcessClient allocation. Publish through
     // the fixture client so the untouched page broker owns normal host completion.
-    client.exit(0);
+    client.exit({ kind: "exited", code: 0 });
     return { live, signal };
   } finally {
     connection.client.port.close();

@@ -397,14 +397,17 @@ function snapshotSpawnRequest(
 /**
  * Everything selection and completion read, captured once when the client is created. Later
  * writes to `options`, to its transport object or to `signals` cannot redirect completion to
- * another process: the transport is a frozen copy of its identity fields, and the callbacks
- * are bound to the options object they came from.
+ * another process: the exit notice routes by a frozen copy of the transport's identity fields,
+ * and the callbacks are bound to the options object they came from.
  */
 interface CompletionContext {
   readonly pid: number;
   readonly outcome: SignalTransport["outcome"];
   readonly requestedSignal: SignalTransport["requestedSignal"];
+  /** Frozen identity fields that route the exit notice. */
   readonly transport: WorkerProcessTransport;
+  /** The transport object this client was created with, adapter data included, for hooks. */
+  readonly source: WorkerProcessTransport;
   readonly observation: ProcessObservationTransfer;
   /** `options.postMessage`, bound to the options object it came from. */
   readonly notify: (message: WorkerProcessMessage) => void;
@@ -436,6 +439,7 @@ function completionContext(
     outcome: state.signals.outcome,
     requestedSignal: state.signals.requestedSignal,
     transport,
+    source: live,
     observation: objectFreeze({
       kind: "directory",
       directory: live.directory,
@@ -449,6 +453,18 @@ function completionContext(
           reflectApply(revoke, options, [pid, target])
       : undefined,
   });
+}
+/** An ordinary terminal outcome: an exit status, or the signal that ended the process. */
+export interface WorkerExitRequest {
+  readonly kind: "exited" | "signaled";
+  readonly code: number;
+}
+function checkedExitRequest(request: WorkerExitRequest): Pick<ProcessExit, "kind" | "code"> {
+  const { kind, code } = request;
+  if (kind === "signaled") return { kind, code: checkedSignal(code) };
+  if (kind !== "exited" || !Number.isSafeInteger(code))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid exit request");
+  return { kind, code };
 }
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
 export class WorkerProcessClient {
@@ -1132,7 +1148,7 @@ export class WorkerProcessClient {
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
-    const { pid, outcome, requestedSignal, transport, notify, revokeProcess } = this.completion;
+    const { pid, outcome, requestedSignal, transport, source, revokeProcess } = this.completion;
     try {
       // These captured controls can be collected after the caller selected its winner.
       // Keep callback errors outside this catch, even when they use the same errno.
@@ -1146,40 +1162,46 @@ export class WorkerProcessClient {
     }
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
-    if (winner.kind === "signaled") revokeProcess?.(pid, transport);
+    if (winner.kind !== "signaled" || !revokeProcess) {
+      this.announceExit();
+      return true;
+    }
+    // A failing revocation hook still propagates, but only after the exit is announced.
+    try {
+      revokeProcess(pid, source);
+    } finally {
+      this.announceExit();
+    }
+    return true;
+  }
+  private announceExit(): void {
+    const { pid, transport, notify } = this.completion;
     wakeWorkerProcess(transport);
     settleDirectoryJobLifetimes(transport.directory);
     notify({ type: "runtime-proc", operation: "exit", transport, targets: [pid] });
-    return true;
   }
   /**
-   * Select this process's terminal outcome and complete its bookkeeping, for an adapter whose
-   * process ends outside a runtime bootstrap. Once the outcome is published, the parent may reap
-   * and collect this incarnation at any point, even inside the selecting claim. This then returns
-   * the exit that was selected and sends nothing for the slot's next occupant. Callback
-   * failures still propagate, whatever their errno.
+   * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and
+   * complete its bookkeeping. Returns the outcome that won, which is an earlier winner such as
+   * SIGKILL when one was already selected. Once an outcome is published the parent may reap and
+   * collect this incarnation at any point, even inside the selecting claim. While the
+   * incarnation's observation is still live, this returns its selected outcome and sends nothing
+   * for the slot's next occupant. After native return it keeps the collection error. Callback
+   * failures propagate, whatever their errno.
    */
-  finish(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
-    return this.complete(() => claimOutcome(this.completion.outcome, result));
-  }
-  exit(code: number): void {
-    this.finish({ kind: "exited", code });
+  exit(request: WorkerExitRequest): ProcessExit {
+    const result = checkedExitRequest(request);
+    return this.complete(() => claimOutcome(this.completion.outcome, result))!;
   }
   /**
-   * The one ordinary completion path behind `finish`, `exit` and `defaultSignal`. Only selection
-   * runs inside the collection recovery; completion callbacks stay outside it.
+   * The one completion path behind `exit` and `defaultSignal`. Only selection runs inside the
+   * collection recovery; completion callbacks stay outside it.
    */
-  private complete<T extends ProcessExit | null>(select: () => T): T | ProcessExit {
-    // This first atomic validity read is the cutoff. A collection it already observes makes the
-    // call stale: it keeps its original error, even when an earlier winner (such as SIGKILL) was
-    // selected before the call. Only a collection that lands after this read is recovered.
-    const outcome = this.completion.outcome;
-    const liveAtEntry = !isInstance(outcome, OutcomeCell) || outcome.valid();
-    let winner: T;
+  private complete(select: () => ProcessExit | null): ProcessExit | null {
+    let winner: ProcessExit | null;
     try {
       winner = select();
     } catch (error) {
-      if (!liveAtEntry) throw error;
       const selected = this.collectedOutcome(error);
       this.retireAccesses();
       return selected;
@@ -1187,13 +1209,17 @@ export class WorkerProcessClient {
     if (winner) this.completeSelectedOutcome(winner);
     return winner;
   }
-  /** The selected exit of this collected incarnation, or the original error when it is not that. */
+  /**
+   * The selected outcome of this collected incarnation, or the original error when it is not
+   * that. The observation lifetime is the boundary: it outlives logical collection, so a parent
+   * that selected and reaped first still leaves the result readable, and it ends at native
+   * return, after which the slot may hold another process.
+   */
   private collectedOutcome(error: unknown): ProcessExit {
     const { outcome, observation } = this.completion;
     if (!isCollectedProcess(error) || !isInstance(outcome, OutcomeCell) || outcome.valid())
       throw error;
-    // Observation authority outlives logical collection and still refuses a recycled row, so
-    // capturing it only on this path costs ordinary clients nothing.
+    // Capturing the observer only on this path costs ordinary clients nothing.
     let observed: ProcessObservation;
     try {
       observed = captureProcessObserver(observation).read();

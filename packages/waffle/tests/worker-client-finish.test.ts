@@ -15,6 +15,7 @@ import {
   workerProcessState,
   type WorkerProcessClientOptions,
   type WorkerProcessMessage,
+  type WorkerExitRequest,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 
@@ -41,6 +42,12 @@ function childClient(
   const root = createWorkerProcessTransport({ capacity: 2 });
   const parent = workerProcessState(root);
   const identities = new ProcessIdentityAllocator(root.identity);
+  const parentClient = new WorkerProcessClient({
+    transport: root,
+    descriptors,
+    codec,
+    postMessage() {},
+  });
   const spawn = (): WorkerProcessTransport => ({
     ...reserveDirectoryProcess(
       root,
@@ -55,6 +62,7 @@ function childClient(
     bindings: [],
     resources: [],
     cwd: "/",
+    data: { filesystem: "child-filesystem" },
   });
   const transport = spawn();
   const nativeReturn = captureNativeReturn(transport);
@@ -67,6 +75,7 @@ function childClient(
   });
   return {
     client,
+    parent: parentClient,
     transport,
     state: workerProcessState(transport),
     descriptors,
@@ -113,11 +122,11 @@ function exits(messages: readonly WorkerProcessMessage[]): ExitNotice[] {
   return messages.filter((message): message is ExitNotice => message.operation === "exit");
 }
 
-test("finish selects the exit and reports it once", () => {
+test("exit selects the exit and reports it once", () => {
   const messages: WorkerProcessMessage[] = [];
   const f = childClient((message) => messages.push(message));
   try {
-    expect(f.client.finish({ kind: "exited", code: 23 })).toEqual({
+    expect(f.client.exit({ kind: "exited", code: 23 })).toEqual({
       kind: "exited",
       code: 23,
       status: 23,
@@ -133,11 +142,11 @@ test("finish selects the exit and reports it once", () => {
   }
 });
 
-test("finish returns an earlier winner instead of its own result", () => {
+test("exit returns an earlier winner instead of its own result", () => {
   const f = childClient();
   try {
     claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
-    expect(f.client.finish({ kind: "exited", code: 0 })).toEqual({
+    expect(f.client.exit({ kind: "exited", code: 0 })).toEqual({
       kind: "signaled",
       code: 9,
       status: 137,
@@ -154,32 +163,18 @@ const points = [
 ] as const;
 
 for (const [at, point] of points) {
-  test(`finish returns the selected exit when the parent collects ${point}`, () => {
+  test(`exit returns the selected exit when the parent collects ${point}`, () => {
     const messages: WorkerProcessMessage[] = [];
     const f = childClient((message) => messages.push(message));
     const injection = atSelectedCheck(f.state.pid, at, () => collect(f.transport));
     try {
-      expect(f.client.finish({ kind: "exited", code: 23 })).toEqual({
+      expect(f.client.exit({ kind: "exited", code: 23 })).toEqual({
         kind: "exited",
         code: 23,
         status: 23,
       });
       expect(injection.ran()).toBe(true);
       // Nothing is reported for the slot's next occupant.
-      expect(exits(messages)).toEqual([]);
-    } finally {
-      injection.restore();
-      f.descriptors.dispose();
-    }
-  });
-
-  test(`exit completes when the parent collects ${point}`, () => {
-    const messages: WorkerProcessMessage[] = [];
-    const f = childClient((message) => messages.push(message));
-    const injection = atSelectedCheck(f.state.pid, at, () => collect(f.transport));
-    try {
-      f.client.exit(23);
-      expect(injection.ran()).toBe(true);
       expect(exits(messages)).toEqual([]);
     } finally {
       injection.restore();
@@ -234,7 +229,7 @@ function recycle(f: ReturnType<typeof childClient>) {
 }
 
 for (const reassigned of [false, true])
-  test(`finish never adopts a successor's exit in the recycled slot (transport reassigned: ${reassigned})`, () => {
+  test(`exit never adopts a successor's exit in the recycled slot (transport reassigned: ${reassigned})`, () => {
     const messages: WorkerProcessMessage[] = [];
     const f = childClient((message) => messages.push(message));
     const injection = atSelectedCheck(f.state.pid, 1, () => {
@@ -242,7 +237,7 @@ for (const reassigned of [false, true])
       if (reassigned) f.client.options.transport = successor;
     });
     try {
-      expect(() => f.client.finish({ kind: "exited", code: 23 })).toThrow(
+      expect(() => f.client.exit({ kind: "exited", code: 23 })).toThrow(
         "process incarnation was collected",
       );
       expect(injection.ran()).toBe(true);
@@ -253,13 +248,13 @@ for (const reassigned of [false, true])
     }
   });
 
-test("finish rethrows a completion callback failure even with a collection errno", () => {
+test("exit rethrows a completion callback failure even with a collection errno", () => {
   const failure = new ProcessError(ProcessErrno.CHILD, "callback failed");
   const f = childClient((message) => {
     if (message.operation === "exit") throw failure;
   });
   try {
-    expect(() => f.client.finish({ kind: "exited", code: 1 })).toThrow(failure);
+    expect(() => f.client.exit({ kind: "exited", code: 1 })).toThrow(failure);
     // The incarnation is still live, so this was never a collection.
     expect(readOutcome(f.state.signals.outcome)).toEqual({
       kind: "exited",
@@ -271,7 +266,7 @@ test("finish rethrows a completion callback failure even with a collection errno
   }
 });
 
-test("finish rethrows the exact error of a callback that collects the process and then fails", () => {
+test("exit rethrows the exact error of a callback that collects the process and then fails", () => {
   const failure = new ProcessError(ProcessErrno.SRCH, "callback failed after collection");
   const holder: { transport?: WorkerProcessTransport } = {};
   const f = childClient((message) => {
@@ -283,7 +278,7 @@ test("finish rethrows the exact error of a callback that collects the process an
   try {
     let thrown: unknown;
     try {
-      f.client.finish({ kind: "exited", code: 1 });
+      f.client.exit({ kind: "exited", code: 1 });
     } catch (error) {
       thrown = error;
     }
@@ -293,7 +288,7 @@ test("finish rethrows the exact error of a callback that collects the process an
   }
 });
 
-test("finish rethrows a collection error it cannot attribute to this incarnation", () => {
+test("exit rethrows a collection error it cannot attribute to this incarnation", () => {
   const f = childClient();
   const original = OutcomeCell.prototype.check;
   const spy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
@@ -303,20 +298,25 @@ test("finish rethrows a collection error it cannot attribute to this incarnation
     return original.call(this);
   });
   try {
-    expect(() => f.client.finish({ kind: "exited", code: 1 })).toThrow("injected");
+    expect(() => f.client.exit({ kind: "exited", code: 1 })).toThrow("injected");
   } finally {
     spy.mockRestore();
     f.descriptors.dispose();
   }
 });
 
-test("a call that starts after the incarnation was collected stays an error", () => {
-  const f = childClient();
+test("a call after collection returns the selected outcome until native return, then errors", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const f = childClient((message) => messages.push(message));
   try {
     claimOutcome(f.state.signals.outcome, { kind: "exited", code: 23 });
     collect(f.transport);
-    expect(() => f.client.exit(99)).toThrow("process incarnation was collected");
-    expect(() => f.client.finish({ kind: "exited", code: 99 })).toThrow(
+    const selected = { kind: "exited", code: 23, status: 23 };
+    expect(f.client.exit({ kind: "exited", code: 99 })).toEqual(selected);
+    f.client.defaultSignal(f.state.pid, 15);
+    expect(exits(messages)).toEqual([]);
+    f.nativeReturn();
+    expect(() => f.client.exit({ kind: "exited", code: 99 })).toThrow(
       "process incarnation was collected",
     );
     expect(() => f.client.defaultSignal(f.state.pid, 15)).toThrow(
@@ -343,7 +343,7 @@ test("a revocation hook that recycles the slot and reassigns the transport canno
   );
   holder.f = f;
   try {
-    expect(f.client.finish({ kind: "signaled", code: 15 })).toEqual({
+    expect(f.client.exit({ kind: "signaled", code: 15 })).toEqual({
       kind: "signaled",
       code: 15,
       status: 143,
@@ -381,7 +381,7 @@ test("a revocation hook that rebinds postMessage cannot take the exit notice", (
   );
   holder.f = f;
   try {
-    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expect(f.client.exit({ kind: "signaled", code: 15 }).code).toBe(15);
     expectOwnNotice(exits(original), f);
     expect(replacement).toEqual([]);
   } finally {
@@ -400,7 +400,7 @@ test("rebinding revokeProcess after creation cannot replace the revocation", () 
     f.client.options.revokeProcess = (pid) => replaced.push(pid);
   });
   try {
-    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expect(f.client.exit({ kind: "signaled", code: 15 }).code).toBe(15);
     expect(injection.ran()).toBe(true);
     expect(revoked).toEqual([{ pid: f.state.pid, transportPid: f.state.pid }]);
     expect(replaced).toEqual([]);
@@ -423,7 +423,7 @@ test("a revocation hook that rewrites transport.pid in place cannot change the e
   );
   holder.f = f;
   try {
-    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expect(f.client.exit({ kind: "signaled", code: 15 }).code).toBe(15);
     expect(f.transport.pid).not.toBe(f.state.pid);
     expectOwnNotice(exits(messages), f);
   } finally {
@@ -431,55 +431,66 @@ test("a revocation hook that rewrites transport.pid in place cannot change the e
   }
 });
 
-/** Collect the child just before the client's first validity read of `pid`, the completion cutoff. */
-function collectBeforeFirstValidity(pid: number, transport: WorkerProcessTransport) {
-  const original = OutcomeCell.prototype.valid;
-  let done = false;
-  const spy = spyOn(OutcomeCell.prototype, "valid").mockImplementation(function (
-    this: OutcomeCell,
-  ) {
-    if (!done && this.pid === pid) {
-      done = true;
-      collect(transport);
-    }
-    return original.call(this);
-  });
-  return { restore: () => spy.mockRestore(), ran: () => done };
-}
-
-test("the first validity read is the cutoff: collection before it keeps the error despite an earlier SIGKILL winner", () => {
+test("exit returns SIGKILL when the parent selected it and reaped the child before the call", () => {
   const messages: WorkerProcessMessage[] = [];
   const f = childClient((message) => messages.push(message));
-  claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
-  const injection = collectBeforeFirstValidity(f.state.pid, f.transport);
   try {
-    expect(() => f.client.finish({ kind: "exited", code: 0 })).toThrow(
-      "process incarnation was collected",
-    );
-    expect(injection.ran()).toBe(true);
-    expect(exits(messages)).toEqual([]);
-  } finally {
-    injection.restore();
-    f.descriptors.dispose();
-  }
-});
-
-test("the first validity read is the cutoff: collection just after it returns the earlier SIGKILL winner", () => {
-  const messages: WorkerProcessMessage[] = [];
-  const f = childClient((message) => messages.push(message));
-  claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
-  // With the winner already selected, the first selected check is the claim's initial load.
-  const injection = atSelectedCheck(f.state.pid, 1, () => collect(f.transport));
-  try {
-    expect(f.client.finish({ kind: "exited", code: 0 })).toEqual({
+    claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
+    confirmDirectoryProcess(f.transport);
+    expect(f.parent.wait(f.parent.pid, f.state.pid)).toMatchObject({ kind: "signaled", code: 9 });
+    expect(f.client.exit({ kind: "exited", code: 0 })).toEqual({
       kind: "signaled",
       code: 9,
       status: 137,
     });
-    expect(injection.ran()).toBe(true);
     expect(exits(messages)).toEqual([]);
   } finally {
-    injection.restore();
+    f.descriptors.dispose();
+  }
+});
+
+test("the revocation hook receives the client's transport with its adapter data", () => {
+  const seen: unknown[] = [];
+  const f = childClient(
+    () => {},
+    (_pid, transport) => seen.push(transport.data),
+  );
+  try {
+    f.client.exit({ kind: "signaled", code: 15 });
+    expect(seen).toEqual([{ filesystem: "child-filesystem" }]);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("a throwing revocation hook still lets the exit notice through, then propagates", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const failure = new Error("revocation failed");
+  const f = childClient(
+    (message) => messages.push(message),
+    () => {
+      throw failure;
+    },
+  );
+  try {
+    expect(() => f.client.exit({ kind: "signaled", code: 15 })).toThrow(failure);
+    expectOwnNotice(exits(messages), f);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("exit validates its request before selecting anything", () => {
+  const f = childClient();
+  try {
+    for (const code of [0, 19, 65])
+      expect(() => f.client.exit({ kind: "signaled", code })).toThrow(ProcessError);
+    expect(() =>
+      f.client.exit({ kind: "start-failed", code: 0 } as unknown as WorkerExitRequest),
+    ).toThrow(ProcessError);
+    expect(() => f.client.exit({ kind: "exited", code: 1.5 })).toThrow(ProcessError);
+    expect(readOutcome(f.state.signals.outcome)).toBeNull();
+  } finally {
     f.descriptors.dispose();
   }
 });
