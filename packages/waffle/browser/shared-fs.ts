@@ -493,6 +493,8 @@ export class SharedFilesystem {
     const onBusy = ownership?.onBusy ?? options.onBusy;
     const releaseHandler = ownership?.onReleaseRequest;
     const releaseTimeoutMs = releaseTimeout(ownership);
+    // Read once, before any Worker exists: a getter that throws then owns nothing to stop.
+    const ownershipSignal = ownership?.signal;
     this.reservations = reservations;
     this.allocateLane = reservations
       ? () =>
@@ -557,14 +559,12 @@ export class SharedFilesystem {
         this.admit(() => client.mounts.bind(source, at, bindOptions)),
       unmount: (id, unmountOptions) => this.admit(() => client.mounts.unmount(id, unmountOptions)),
     };
-    this.startupStep(
-      () => onStartupStage?.("opening"),
-      () => {
-        // Construction aborts: nothing will own this client's readiness or its exit watch.
-        ready.catch(() => {});
-        client.stopExitWatch();
-      },
-    );
+    const abortStartup = () => {
+      // Construction aborts: nothing will own this client's readiness or its exit watch.
+      ready.catch(() => {});
+      client.stopExitWatch();
+    };
+    this.startupStep(() => onStartupStage?.("opening"), abortStartup);
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(
@@ -581,7 +581,7 @@ export class SharedFilesystem {
         onStartupStage?.("ready");
       },
       (err: unknown) => {
-        const abandoned = ownership?.signal?.aborted ? ownership.signal.reason : undefined;
+        const abandoned = ownershipSignal?.aborted ? ownershipSignal.reason : undefined;
         const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
@@ -593,7 +593,8 @@ export class SharedFilesystem {
       },
     );
     this.readyPromise.catch(() => {});
-    if (ownership?.signal) this.abandonStartupOn(ownership.signal);
+    if (ownershipSignal)
+      this.startupStep(() => this.abandonStartupOn(ownershipSignal), abortStartup);
   }
 
   /**
@@ -1082,6 +1083,22 @@ export class SharedFilesystem {
   stopWatches(): void {
     for (const stop of Array.from(this.activeWatches)) stop();
     this.activeWatches.clear();
+  }
+
+  /**
+   * The runtime around this filesystem failed before it existed: stop its Workers now, as a failed
+   * startup does. One that cannot be stopped throws a `FilesystemStartupStopError` holding
+   * `failure`, and the runtime keeps its charges and guard. No runtime disposal will follow, so
+   * this starts the filesystem's own: a kernel that did not stop still gets its shutdown request,
+   * releases its workspace locks, and once it answers, the stop is tried again. A kernel that never
+   * answers is never stopped again, so its runtime keeps the page.
+   */
+  abandon(failure: unknown): void {
+    try {
+      stopAfterFailure(failure, () => this.stopWorkers());
+    } finally {
+      void this.dispose().catch(() => {});
+    }
   }
 
   async dispose(): Promise<void> {
