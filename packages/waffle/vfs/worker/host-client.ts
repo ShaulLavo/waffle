@@ -77,6 +77,9 @@ class MountTableChangedError extends Error {
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
   private readonly pending = new Map<number, PendingRequest>();
+  /** Release requests whose handler is still deciding; each aborts once parked waits end. */
+  private readonly releaseAnswers = new Set<AbortController>();
+  private parkedWaitsEnded = false;
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -97,9 +100,18 @@ export class VfsWorkerHostClient {
   private lifetimeWatch: KernelLifetimeWatch | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
-  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  /**
+   * Observes the requests that wait on the kernel's answer: called with their count when one is
+   * sent (`answered` false), and when the kernel answers any request or part, or every pending
+   * request is rejected (`answered` true).
+   */
+  onKernelWait: ((awaiting: number, answered: boolean) => void) | undefined;
+  /**
+   * Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. `ended`
+   * aborts once the page asks the kernel to end its parked waits, which declines the request.
+   */
   onReleaseRequest:
-    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | ((workspace: string, expiresAt: number, ended: AbortSignal) => Promise<"release" | "decline">)
     | undefined;
 
   private constructor(
@@ -117,10 +129,12 @@ export class VfsWorkerHostClient {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       if (msg.ok && msg.more) {
+        this.onKernelWait?.(this.awaiting, true);
         entry.onPart?.(msg.result);
         return;
       }
       this.pending.delete(msg.id);
+      this.onKernelWait?.(this.awaiting, true);
       if (msg.ok) {
         entry.resolve(msg.result);
         return;
@@ -139,6 +153,11 @@ export class VfsWorkerHostClient {
   /** The terminal failure, once the kernel Worker or its storage worker is lost. */
   get failure(): Error | undefined {
     return this.fatal;
+  }
+
+  /** Requests sent to the kernel that it has not answered yet. */
+  get awaiting(): number {
+    return this.pending.size;
   }
 
   /** Whether a request made now reaches the kernel Worker, rather than being refused. */
@@ -317,10 +336,16 @@ export class VfsWorkerHostClient {
     return watch.exited.promise;
   }
 
+  /** A request that arrives once parked waits ended declines without calling the handler. */
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const ended = new AbortController();
+    if (this.parkedWaitsEnded) ended.abort();
+    this.releaseAnswers.add(ended);
     const answer =
-      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
+      this.onReleaseRequest?.(workspace, expiresAt, ended.signal) ??
+      Promise.resolve("decline" as const);
     void answer.then((value) => {
+      this.releaseAnswers.delete(ended);
       reply.postMessage(value);
       reply.close();
     });
@@ -329,6 +354,7 @@ export class VfsWorkerHostClient {
   private rejectPending(error: Error): void {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
+    this.onKernelWait?.(0, true);
     for (const entry of entries) entry.reject(error);
   }
 
@@ -645,9 +671,26 @@ export class VfsWorkerHostClient {
     return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
   }
 
-  /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
-  cancelLockWaits(): Promise<void> {
-    return this.call({ type: "cancelLockWaits" }) as Promise<void>;
+  /**
+   * Ask the kernel to end every parked wait: workspace and file lock waits, watch reads and
+   * undecided takeover consent. The page's own release handlers still deciding are aborted with
+   * it, and any later request declines. A kernel that cannot be asked would hold them for good,
+   * so a failed send fails it as lost and throws that loss.
+   */
+  endParkedWaits(): Promise<void> {
+    this.parkedWaitsEnded = true;
+    for (const answer of this.releaseAnswers) answer.abort();
+    this.releaseAnswers.clear();
+    try {
+      return this.send({ type: "endParkedWaits" }) as Promise<void>;
+    } catch {
+      const lost = new VfsOwnerLostError(
+        "VFS Kernel Worker could not be asked to end its parked waits, so the page stops it; " +
+          "writes it had not synced may be lost",
+      );
+      this.fail(lost);
+      throw lost;
+    }
   }
 
   /** Kernel barrier: resolves once every admitted host and guest request has settled. */
@@ -844,21 +887,25 @@ export class VfsWorkerHostClient {
     const signal = name === "watch" ? options.signal : undefined;
     const sent =
       name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
-    let opened: Promise<number> | undefined;
+    // A kernel that ended its watches answers a later watch with no iterator: it ends at once.
+    let opened: Promise<number | undefined> | undefined;
     const open = () => {
-      opened ??= this.callRemote(handle, name, sent).then((it) => this.handleOf(it));
+      opened ??= this.callRemote(handle, name, sent).then((it) =>
+        it === undefined ? undefined : this.handleOf(it),
+      );
       return opened;
     };
     const finish = async () => {
       const it = await open();
-      await this.callRemote(it, "return", []).catch(() => {});
+      if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
       return { done: true as const, value: undefined };
     };
     signal?.addEventListener("abort", () => void finish(), { once: true });
     const iterator = {
       next: async () => {
-        if (signal?.aborted) return finish();
-        return this.callRemote(await open(), "next", []);
+        const it = signal?.aborted ? undefined : await open();
+        if (it === undefined) return finish();
+        return this.callRemote(it, "next", []);
       },
       return: finish,
       [Symbol.asyncIterator]: () => iterator,
@@ -909,15 +956,35 @@ export class VfsWorkerHostClient {
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
+    try {
+      return this.send(body, transfer, onPart);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /** Post `body`; a send that throws leaves nothing pending and throws to the caller. */
+  private send(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    transfer: Transferable[] = [],
+    onPart?: PendingRequest["onPart"],
+  ): Promise<unknown> {
     if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     // The init reaction was registered first. Send it before calls that arrive during the handshake.
     if (this.admission) return this.admission.then(() => this.call(body, transfer, onPart));
     const id = this.nextId++;
-    return new Promise((resolve, reject) => {
+    const reply = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onPart });
-      this.worker.postMessage({ ...body, id }, transfer);
     });
+    try {
+      this.worker.postMessage({ ...body, id }, transfer);
+    } catch (error) {
+      this.pending.delete(id);
+      throw error;
+    }
+    this.onKernelWait?.(this.awaiting, false);
+    return reply;
   }
 }
 

@@ -150,6 +150,7 @@ export type RuntimeFilesystem = Omit<
   | "abandon"
   | "handOutLanes"
   | "detachSibling"
+  | "beginShutdown"
   | "beginRuntimeDispose"
   | "cancelUnsentStartup"
   | "retire"
@@ -1230,6 +1231,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         return filesystem.boundedByKernelExit(finishDisposal(disposalPreparation, true));
       disposed = true;
       filesystem.cancelUnsentStartup();
+      // Every wait on the kernel from here on, requests already in flight included, is timed.
+      filesystem.beginShutdown();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();

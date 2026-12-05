@@ -322,17 +322,23 @@ export async function refusedStartupDisposal() {
   }
 }
 
-/** @browserEntry Dispose a live kernel whose initial lifetime handshake never arrived. */
+/**
+ * @browserEntry Dispose a live kernel whose initial lifetime handshake never arrived. It was sent
+ * nothing, so disposal asks it nothing either, and no shutdown deadline can fail it as lost.
+ */
 export async function kernelStartupWithoutHandshake() {
   const { platform } = boundedLedger();
   const worker = new Worker("/fs-worker.js", { type: "module" });
   const send = worker.postMessage;
   const stop = worker.terminate.bind(worker);
+  const shutdownTimeoutMs = 50;
+  const sent: string[] = [];
   let handshake: unknown;
   let initSent = false;
   let stopped = false;
   worker.postMessage = (...args: [message: { type: string }, transfer?: unknown]) => {
     const [message] = args;
+    sent.push(message.type);
     if (message.type === "holdLifetime") {
       handshake = message;
       return;
@@ -344,7 +350,11 @@ export async function kernelStartupWithoutHandshake() {
     stopped = true;
     stop();
   };
-  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
+  const runtime = createRuntime({
+    sharedMemory: platform,
+    filesystem: { shutdownTimeoutMs },
+    workers: { fs: () => worker },
+  });
   const disposed = runtime.dispose();
   let done = false;
   void disposed.then(
@@ -354,9 +364,12 @@ export async function kernelStartupWithoutHandshake() {
   try {
     await until(() => done, "Disposal waited for the missing kernel handshake");
     await disposed;
+    await new Promise((resolve) => setTimeout(resolve, shutdownTimeoutMs * 3));
     return {
       admissionCancelled: !!handshake && !initSent && stopped,
       guardReleased: !Reflect.has(globalThis, Symbol.for("waffle.runtime.owner")),
+      askedNothing: !sent.includes("endParkedWaits"),
+      notLost: runtime.filesystem.state.status === "disposed",
     };
   } finally {
     if (!stopped && handshake) send.call(worker, handshake);

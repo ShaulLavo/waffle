@@ -19,6 +19,7 @@ import {
   volumeName,
 } from "./fixtures/catalog-mount-harness.js";
 import { keptPageStartupPath, secondMountFails } from "./fixtures/kept-page-startup.js";
+import { pageReport } from "./fixtures/page-process.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
 const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness();
@@ -215,25 +216,8 @@ test("dispose after a failed startup still reports a new teardown failure", asyn
   expect(await rejection(runtime.dispose())).toBe(teardown);
 });
 
-/**
- * Run a kept-page case of `kept-page-startup.ts` and return its report. A kept page keeps its
- * realm's shared-control allocator, so each one runs in its own process.
- */
-async function keptPage(...args: string[]): Promise<unknown> {
-  const page = Bun.spawn([process.execPath, keptPageStartupPath].concat(args), {
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 30_000,
-    killSignal: "SIGKILL",
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    page.exited,
-    new Response(page.stdout).text(),
-    new Response(page.stderr).text(),
-  ]);
-  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-  return JSON.parse(stdout);
-}
+/** A kept-page case of `kept-page-startup.ts`, in its own process. */
+const keptPage = (...args: string[]) => pageReport(keptPageStartupPath, ...args);
 
 test("a refused startup whose kernel cannot stop is shut down, unlocked, and keeps the page", async () => {
   expect(await keptPage()).toEqual({
