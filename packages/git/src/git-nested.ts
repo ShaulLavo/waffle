@@ -1,4 +1,6 @@
 import * as git from "#isomorphic-git";
+import { checkRefnameFormat } from "#isomorphic-git";
+import { searchable } from "./git-context";
 import type { GitFilesystem } from "./git-types";
 
 // A repository inside the work tree, as native Git v2.56.0 finds one. Paths are joined as
@@ -34,12 +36,20 @@ export async function nestedHead(fs: GitFilesystem, path: string) {
   if (!found || found.unreadable) return undefined;
   const head = await readText(fs, `${found.gitdir}/HEAD`);
   if (head === undefined) return undefined;
-  const symbolic = /^ref:[\t\n\v\f\r ]*(\S+)/u.exec(head)?.[1];
-  const oid = symbolic
-    ? await resolveRef(fs, await commonDir(fs, found.gitdir), symbolic)
+  const oid = head.startsWith("ref:")
+    ? await resolveRef(fs, found.gitdir, symbolicTarget(head))
     : looseObjectId(head);
   if (oid === undefined || /^0{40}$/u.test(oid)) return undefined;
   return oid;
+}
+
+/**
+ * Native `parse_loose_ref_contents` for `ref:`: the rest without the whitespace around it, which
+ * `refs_resolve_ref_unsafe` then refuses unless it is a well-formed name.
+ */
+function symbolicTarget(head: string) {
+  const target = head.slice("ref:".length).replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/gu, "");
+  return checkRefnameFormat(target) ? target : undefined;
 }
 
 /** Native `parse_loose_ref_contents`: an object ID ends the contents or a whitespace follows. */
@@ -48,11 +58,18 @@ function looseObjectId(contents: string) {
   return match?.[1]!.toLowerCase();
 }
 
-/** A symbolic `HEAD`'s target, which upstream reads loose or packed and follows. */
-async function resolveRef(fs: GitFilesystem, gitdir: string, ref: string) {
-  const loose = await readText(fs, `${gitdir}/${ref}`);
+/**
+ * A symbolic `HEAD`'s target, read loose or packed and followed. Native's files backend keeps a
+ * worktree's own refs (`refs/worktree/`, `refs/bisect/`, `refs/rewritten/`) in its gitdir and
+ * every other ref in the common directory (`files_ref_path`).
+ */
+async function resolveRef(fs: GitFilesystem, gitdir: string, ref: string | undefined) {
+  if (ref === undefined) return undefined;
+  const own = /^refs\/(?:worktree|bisect|rewritten)\//u.test(ref);
+  const base = own ? gitdir : await commonDir(fs, gitdir);
+  const loose = await readText(fs, `${base}/${ref}`);
   if (loose !== undefined && !loose.startsWith("ref:") && !looseObjectId(loose)) return undefined;
-  return git.resolveRef({ fs, gitdir, ref }).catch(() => undefined);
+  return git.resolveRef({ fs, gitdir: base, ref }).catch(() => undefined);
 }
 
 /**
@@ -65,7 +82,8 @@ async function nestedGitdir(fs: GitFilesystem, path: string): Promise<NestedGitd
   const stats = await fs.promises.stat(dotgit).catch(() => undefined);
   if (!stats) return undefined;
   if (stats.isDirectory()) return (await gitDirectory(fs, dotgit)) ? { gitdir: dotgit } : undefined;
-  if (!stats.isFile()) return undefined;
+  // Native `read_gitfile_gently` refuses a file over 1 MiB as too large, which is no repository.
+  if (!stats.isFile() || stats.size > 1 << 20) return undefined;
   const contents = await readText(fs, dotgit);
   if (contents === undefined) return { gitdir: dotgit, unreadable: true };
   if (!contents.startsWith("gitdir: ")) return undefined;
@@ -78,12 +96,12 @@ async function nestedGitdir(fs: GitFilesystem, path: string): Promise<NestedGitd
 
 /**
  * Native `is_git_directory`: a valid `HEAD`, then `objects` and `refs` in the common directory,
- * which `commondir` names when it exists.
+ * which `commondir` names when it exists, each passing `access(X_OK)`.
  */
 async function gitDirectory(fs: GitFilesystem, dir: string) {
   if (!(await validHead(fs, `${dir}/HEAD`))) return false;
   const common = await commonDir(fs, dir);
-  return (await present(fs, `${common}/objects`)) && (await present(fs, `${common}/refs`));
+  return (await searchable(fs, `${common}/objects`)) && (await searchable(fs, `${common}/refs`));
 }
 
 /** Native `get_common_dir_noenv`: `commondir`, without its line ends, relative to `dir`. */
@@ -108,13 +126,6 @@ async function validHead(fs: GitFilesystem, path: string) {
   if (head === undefined) return false;
   if (/^ref:[\t\n\v\f\r ]*refs\//u.test(head)) return true;
   return /^[0-9a-fA-F]{40}/u.test(head);
-}
-
-async function present(fs: GitFilesystem, path: string) {
-  return fs.promises.stat(path).then(
-    () => true,
-    () => false,
-  );
 }
 
 async function readText(fs: GitFilesystem, path: string) {

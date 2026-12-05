@@ -88,6 +88,33 @@ function replacedFiles(git: Native, dir: string) {
   committed(git, "sub");
 }
 
+/** A stash that adds `sub/t`, then a nested repository at `sub` with its own `t`. */
+function stashedIntoRepository(git: Native, dir: string) {
+  base(git);
+  write(dir, "sub/t", "stashed\n");
+  git("add", "sub/t");
+  git("stash", "push", "-q", "-u");
+  nested(git, dir);
+}
+
+/** `replacedFiles` with HEAD's `sub/t` edited inside the nested repository, and `sub/u`. */
+function editedInRepository(git: Native, dir: string) {
+  replacedFiles(git, dir);
+  write(dir, "sub/t", "edited\n");
+  write(dir, "sub/u", "u\n");
+}
+
+/** `sub/t`, which `sub/` ignores, was forced into HEAD and is gone from the index. */
+function ignoredFiles(git: Native, dir: string) {
+  write(dir, ".gitignore", "sub/\n");
+  git("add", ".gitignore");
+  write(dir, "sub/t", "t\n");
+  git("add", "-f", "sub/t");
+  git("commit", "-q", "-m", "t");
+  git("rm", "-q", "--cached", "sub/t");
+  committed(git, "sub");
+}
+
 /** HEAD and the index have a file `sub`, which a nested repository replaced. */
 function replacedFile(git: Native, dir: string) {
   write(dir, "sub", "s\n");
@@ -125,6 +152,8 @@ function state(dir: string, run: { status: number | null; stdout: string; stderr
     worktree: worktree(dir),
     index: read("ls-files", "--stage"),
     stash: read("stash", "list"),
+    saved: read("ls-tree", "-r", "stash@{0}"),
+    staged: read("ls-tree", "-r", "stash@{0}^2"),
     untracked: read("ls-tree", "-r", "--name-only", "stash@{0}^3"),
   };
 }
@@ -475,6 +504,87 @@ const cases: readonly Case[] = [
     name: "status ranks an operand written sub/. as naming the nested repository",
     setup: (git, dir) => nested(git, dir),
     argv: status.concat("sub/.", "sub/t"),
+  },
+  {
+    name: "stash apply refuses to overwrite a file inside a nested repository",
+    setup: stashedIntoRepository,
+    argv: ["stash", "apply"],
+    stdout: false,
+  },
+  {
+    name: "stash apply --index refuses to overwrite a file inside a nested repository",
+    setup: stashedIntoRepository,
+    argv: ["stash", "apply", "--index"],
+    stdout: false,
+  },
+  {
+    name: "status lists HEAD's file inside a nested repository without a work-tree change",
+    setup: editedInRepository,
+    argv: status,
+  },
+  {
+    name: "stash push saves an edit to HEAD's file inside a nested repository",
+    setup: editedInRepository,
+    argv: ["stash", "push"],
+    stdout: false,
+  },
+  {
+    name: "stash push -u saves an edit to HEAD's file inside a nested repository",
+    setup: editedInRepository,
+    argv: ["stash", "push", "-u"],
+    stdout: false,
+  },
+  {
+    name: "status hides an ignored nested repository where HEAD has files",
+    setup: ignoredFiles,
+    argv: status,
+  },
+  {
+    name: "add -A skips an ignored nested repository where HEAD has files",
+    setup: ignoredFiles,
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add stages a linked work tree whose HEAD names a ref of its own",
+    setup: (git, dir) => {
+      const upstream = join(dir, "..", "up");
+      committed(git, upstream);
+      git("-C", upstream, "worktree", "add", "-q", "--detach", join(dir, "sub"));
+      git("-C", "sub", "update-ref", "refs/worktree/x", "HEAD");
+      git("-C", "sub", "symbolic-ref", "HEAD", "refs/worktree/x");
+      base(git);
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add refuses a nested HEAD naming a ref followed by other words",
+    setup: (git, dir) => {
+      committed(git, "sub");
+      write(dir, "sub/.git/HEAD", "ref: refs/heads/main trailing words\n");
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status enters a directory whose objects directory cannot be searched",
+    setup: (git, dir) => {
+      git("init", "-q", "sub");
+      write(dir, "sub/t", "t\n");
+      const objects = join(dir, "sub/.git/objects");
+      for (const name of readdirSync(objects)) rmSync(join(objects, name), { recursive: true });
+      chmodSync(objects, 0o600);
+    },
+    argv: status,
+  },
+  {
+    name: "status enters a directory whose gitfile is over 1 MiB",
+    setup: (git, dir) => {
+      git("init", "-q", "--separate-git-dir", join(dir, "..", "meta"), "sub");
+      git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
+      write(dir, "sub/t", "t\n");
+      const named = readFileSync(join(dir, "sub/.git"), "utf8");
+      writeFileSync(join(dir, "sub/.git"), named + "\n".repeat(1100000));
+    },
+    argv: status,
   },
 ];
 

@@ -274,7 +274,8 @@ async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
   return /^ref:\s*refs\//u.test(head) || /^[0-9a-f]{40}/iu.test(head);
 }
 
-async function searchable(fs: GitFilesystem, path: string) {
+/** Native `access(path, X_OK)` on a directory: whether the caller may search it. */
+export async function searchable(fs: GitFilesystem, path: string) {
   const stats = await fs.promises.stat(path).catch(() => undefined);
   if (!stats || (stats.mode & 0o170000) !== 0o040000) return false;
   return mayExecute(stats, fs.caller);
@@ -416,8 +417,15 @@ export async function clean(context: GitContext) {
 function statusLine([path, head, work, stage]: git.StatusRow, typeChanged = false): string {
   if (head === 0 && stage === 0) return work === 0 ? "" : `?? ${quote(path)}\n`;
   const index = stage === head ? " " : stage === 0 ? "D" : head === 0 ? "A" : "M";
-  const working = typeChanged ? "T" : work === stage ? " " : work === 0 ? "D" : "M";
+  const working = workingColumn(work, stage, typeChanged);
   return index === " " && working === " " ? "" : `${index}${working} ${quote(path)}\n`;
+}
+
+/** Native compares the work tree with index entries only, so a path with none has no change. */
+function workingColumn(work: number, stage: number, typeChanged: boolean) {
+  if (typeChanged) return "T";
+  if (stage === 0 || work === stage) return " ";
+  return work === 0 ? "D" : "M";
 }
 
 export function porcelain(

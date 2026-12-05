@@ -135,7 +135,7 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireMergedIndex(context, "could not write index", failure);
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
-  const rows = await git.statusMatrix({ ...context, refresh: false });
+  const rows = await git.statusMatrix({ ...context, refresh: false, nested: true });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
     ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)

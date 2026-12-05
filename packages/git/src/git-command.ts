@@ -196,6 +196,7 @@ async function addPaths(
     ignored: force,
     refresh: false,
     statChanges: true,
+    nested: true,
   });
   const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
   const refused: string[] = [];
@@ -353,7 +354,7 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
   const exact = directoryOperands(parsed.paths, specs);
   await requireSafeNames(context);
-  const rows = await git.statusMatrix(context);
+  const rows = await git.statusMatrix({ ...context, nested: true });
   await output(
     context,
     porcelain(

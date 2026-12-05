@@ -731,8 +731,9 @@ function parseBuffer(buffer) {
     // files, and `stash push -u` saved them into the outer stash and deleted them. Native
     // `treat_directory` (dir.c) enters a directory the index has entries under; any other
     // directory holding a repository is one untracked entry that the untracked walk never
-    // enters. Only `statusMatrix` asks for that: checkout's walk still looks inside, so an
-    // incoming tracked path there is checked against what the work tree holds.
+    // enters. Only the commands that list untracked entries ask `statusMatrix` for that; it
+    // still walks what HEAD has inside, and every other walk looks inside as before, so an
+    // incoming path there is checked against what the work tree holds.
     pristine: `function WORKDIR({ refresh = true } = {}) {
   const o = Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
@@ -748,8 +749,9 @@ function parseBuffer(buffer) {
     pristine: `  constructor({ fs, dir, gitdir, cache, refresh = true }) {
     this.fs = fs;`,
     patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
-    // Waffle: list a repository inside the work tree as one entry; see readdir.
-    this.nested = nested;
+    // Waffle: list a repository inside the work tree as one entry; see readdir. The set holds
+    // the directories inside such repositories that the walk entered.
+    this.nested = nested ? new Set() : undefined;
     this.fs = fs;`,
   },
   {
@@ -776,30 +778,42 @@ function parseBuffer(buffer) {
     return this._directories
   }
 
-  async readdir(entry) {
-    if ((await entry.type()) !== 'tree') return null
+  // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
+  async _nestedEntry(entry, hooks) {
     const filepath = entry._fullpath;
+    if ((await this._indexDirectories()).has(filepath)) return
+    if (!(await hooks.nestedRepository(join(this.dir, filepath)))) return
+    entry._nested = true;
+    this.nested.add(filepath);
+  }
+
+  async readdir(entry) {
+    const filepath = entry._fullpath;
+    // Waffle: an entry inside a repository the work tree holds, which statusMatrix lists only
+    // where HEAD has it.
+    const parent = filepath.includes('/') ? filepath.slice(0, filepath.lastIndexOf('/')) : '.';
+    if (this.nested?.has(parent)) entry._inside = true;
+    if ((await entry.type()) !== 'tree') return null
     // Waffle: native treat_directory. A directory the index has nothing under and no gitlink
     // for that holds a repository of its own (the nestedRepository hook) is one untracked entry.
     const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
-    if (this.nested && hooks && filepath !== '.') {
-      const indexed = (await this._indexDirectories()).has(filepath);
-      if (!indexed && (await hooks.nestedRepository(join(this.dir, filepath)))) {
-        entry._nested = true;
-        return null
-      }
-    }
+    if (entry._inside) this.nested.add(filepath);
+    else if (this.nested && hooks && filepath !== '.') await this._nestedEntry(entry, hooks);
 `,
   },
   {
-    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],`,
-    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested: true }), STAGE()],
+    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
+      map: async function (filepath, [head, workdir, stage]) {`,
+    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
       // Waffle: a row may stand for two, a tracked path and the repository now at it.
       reduce: async (parent, children) => {
         const rows = children.flat();
         if (parent === undefined) return rows
         return (parent.waffleRows ?? [parent]).concat(rows)
-      },`,
+      },
+      map: async function (filepath, [head, workdir, stage]) {
+        // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
+        if (!head && !stage && workdir?._inside) return null`,
     core: true,
   },
   {
@@ -818,9 +832,19 @@ function parseBuffer(buffer) {
           if (!filter(filepath)) return
         }
 
-        // Waffle: a repository inside the work tree; see GitWalkerFs#readdir.
+        // Waffle: a repository inside the work tree; see GitWalkerFs#readdir. Ignore rules hide
+        // its row as they hide an untracked directory, whatever HEAD has under it.
         const stagedLink = stage && (await stage.type()) === 'commit';
-        const nested = workdir?._nested && !stagedLink ? [\`\${filepath}/\`, 0, 2, 0] : undefined;
+        const ignoredRepository = async () =>
+          !shouldIgnore &&
+          (await GitIgnoreManager.isIgnored({
+            fs,
+            dir,
+            gitdir: updatedGitdir,
+            filepath: \`\${filepath}/\`,
+          }));
+        const listed = workdir?._nested && !stagedLink && !(await ignoredRepository());
+        const nested = listed ? [\`\${filepath}/\`, 0, 2, 0] : undefined;
         if (nested && !stage && (!head || (await head.type()) !== 'blob')) return nested
 
         const [headType, workdirType, stageType] = await Promise.all([`,
@@ -2388,6 +2412,9 @@ const checkoutParityHunks: SourceHunk[] = [
   refresh = true,
   sizeChanges = true,
   statChanges = false,
+  // Waffle: list a repository inside the work tree as one untracked entry, \`sub/\`, as
+  // native lists untracked entries; see GitWalkerFs#readdir.
+  nested = false,
 }) {`,
     core: true,
   },

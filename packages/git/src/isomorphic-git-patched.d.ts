@@ -49,7 +49,9 @@ declare module "isomorphic-git" {
   /**
    * `sizeChanges: false` lists a file whose size alone changed as unmodified. `statChanges: true`
    * lists a file whose stats differ from its index entry outside the racy window as modified,
-   * whatever its content hashes to.
+   * whatever its content hashes to. `nested: true` lists a repository inside the work tree that
+   * the index has nothing under as one untracked row, `sub/`, as native lists untracked entries,
+   * and lists only what HEAD has inside it; every other row stays exact.
    */
   export function statusMatrix(args: {
     fs: FsClient;
@@ -63,6 +65,7 @@ declare module "isomorphic-git" {
     refresh?: boolean;
     sizeChanges?: boolean;
     statChanges?: boolean;
+    nested?: boolean;
   }): Promise<StatusRow[]>;
 }
 
