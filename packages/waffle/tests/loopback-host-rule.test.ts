@@ -13,6 +13,8 @@ const HOSTS = [
   { url: "127.255.255.254", connect: "127.255.255.254", loopback: true },
   { url: "127.1", connect: "127.1", loopback: true },
   { url: "0x7f.0.0.1", connect: "0x7f.0.0.1", loopback: true },
+  { url: "0177.0.0.1", connect: "0177.0.0.1", loopback: true },
+  { url: "127.0.0.1.", connect: "127.0.0.1.", loopback: true },
   { url: "localhost", connect: "localhost", loopback: true },
   { url: "localhost.", connect: "localhost.", loopback: true },
   { url: "LOCALHOST", connect: "LOCALHOST", loopback: true },
