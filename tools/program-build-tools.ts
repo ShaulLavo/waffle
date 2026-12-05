@@ -127,7 +127,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
 function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
   return (
     existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a")) &&
-    existsSync(config.commandCwdObject)
+    existsSync(config.commandCwdObject) &&
+    existsSync(resolve(config.sysroot, "lib", wasiTarget, "waffle-process.o"))
   );
 }
 

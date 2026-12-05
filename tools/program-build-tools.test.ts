@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
@@ -30,6 +30,7 @@ printf 'build\\n' >> "$PWD/builds"
 mkdir -p "$1/lib/wasm32-wasip1"
 printf 'fixture archive' > "$1/lib/wasm32-wasip1/libc.a"
 printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
+[[ -n "\${OMIT_PROCESS_OBJECT:-}" ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 `,
     );
     run(root, {
@@ -117,6 +118,17 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
     assert.ok(shared.rustflags.includes(`link-arg=${shared.commandCwdObject}`));
     const env = wasiBuildEnvironment(recipe, ".build/guest", { commandCwd: true });
     assert.ok(env.CARGO_ENCODED_RUSTFLAGS?.includes(`link-arg=${shared.commandCwdObject}`));
+  });
+});
+
+test("a sysroot without waffle-process.o is neither accepted nor receipted", () => {
+  fixture((_root, recipe) => {
+    const config = wasiBuildConfiguration(recipe);
+    recipe.env!.OMIT_PROCESS_OBJECT = "1";
+    // The guarded prepare step runs in a child process; its stderr names the missing output.
+    assert.throws(() => wasiBuildEnvironment(recipe, ".build/guest"), /--prepare/);
+    assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a")));
+    assert.ok(!existsSync(resolve(config.directory, "recipe.sha256")));
   });
 });
 

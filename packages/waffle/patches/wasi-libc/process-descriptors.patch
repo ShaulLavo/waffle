@@ -182,10 +182,10 @@ index 0000000..d0428cc
 +#endif
 diff --git c/libc-bottom-half/sources/waffle-process.c i/libc-bottom-half/sources/waffle-process.c
 new file mode 100644
-index 0000000..b56f32f
+index 0000000..6213d37
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-process.c
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,227 @@
 +// Waffle's POSIX process surface over the runtime_proc kernel imports.
 +// Linking waffle-process.o replaces libc.a's stock WASI pipe, dup and
 +// close-on-exec behaviour and adds getpid, getppid, kill and waitpid.
@@ -381,7 +381,8 @@ index 0000000..b56f32f
 +    errno = EINVAL;
 +    return -1;
 +  }
-+  // Waiting for any child or a process group needs process groups.
++  // The contract takes one positive pid. Waiting for any child (-1) or for a
++  // process group (0 or below -1) is not provided yet.
 +  if (pid <= 0) {
 +    errno = ENOTSUP;
 +    return -1;

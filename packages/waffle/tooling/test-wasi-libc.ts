@@ -20,7 +20,12 @@ import {
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
-import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import {
+  CommandCleanupError,
+  type OwnedResult,
+  runOwned,
+  startOwned,
+} from "../scripts/owned-command.ts";
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const monorepoRoot = resolve(repo, "../..");
@@ -51,6 +56,26 @@ async function run(command: string[], env: NodeJS.ProcessEnv = process.env): Pro
     if (error instanceof CommandCleanupError) safeToRemove = false;
     throw error;
   }
+}
+/** Captured output under the same ownership: abort and deadline retire the command's whole
+ * process tree, and unconfirmed retirement keeps scratch. */
+async function capture(command: string[]): Promise<OwnedResult> {
+  try {
+    return await startOwned(command, {
+      cwd: repo,
+      signal: controller.signal,
+      output: "pipe",
+      timeoutMs: 60_000,
+      env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
+    }).result;
+  } catch (error) {
+    if (error instanceof CommandCleanupError) safeToRemove = false;
+    throw error;
+  }
+}
+function assertCompleted(result: OwnedResult): void {
+  assert.equal(result.stopped, false, `stopped before completion\n${result.stderr}`);
+  assert.equal(result.exitCode, 0, result.stderr);
 }
 const preopenVariants = [
   ["patched", false],
@@ -208,26 +233,23 @@ async function buildProcessFixtures(sysroot: string): Promise<void> {
 /** Native Linux is the oracle: the Waffle runs must print exactly what it prints. */
 async function runProcessFixtures(): Promise<void> {
   const expected = readFileSync(join(repo, "tests/fixtures/libc-process.expected"), "utf8");
-  const native = spawnSync(join(fixtures, "libc-process-native"), {
-    encoding: "utf8",
-    timeout: 60_000,
-    env: { ...process.env, TMPDIR: temporary },
-  });
-  assert.ifError(native.error);
-  assert.equal(native.status, 0, native.stderr);
+  // The fixture forks children and a grandchild, so the owner must retire all of them.
+  const native = await capture([join(fixtures, "libc-process-native")]);
+  assertCompleted(native);
   assert.equal(native.stdout, expected);
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
     WebAssembly.Module.imports(stock).filter((entry) => entry.module === "runtime_proc"),
     [],
   );
-  const control = spawnSync(
+  const control = await capture([
     process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
-    ["run", "--dir", `${root}::/`, join(fixtures, "libc-cloexec-stock.wasm")],
-    { encoding: "utf8", timeout: 60_000 },
-  );
-  assert.ifError(control.error);
-  assert.equal(control.status, 0, control.stderr);
+    "run",
+    "--dir",
+    `${root}::/`,
+    join(fixtures, "libc-cloexec-stock.wasm"),
+  ]);
+  assertCompleted(control);
   assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
   await run(
     ["bun", join(repo, "tests/libc-process-browser-runner.ts"), "chromium", "firefox", "webkit"],

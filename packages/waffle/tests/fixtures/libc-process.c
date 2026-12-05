@@ -231,9 +231,12 @@ static int role_exec_fds(void) {
   check(plain >= 0, "dup");
   int opened = open(self_path, O_RDONLY | O_CLOEXEC);
   check(opened >= 0, "open O_CLOEXEC");
+  int cleared = fcntl(1, F_DUPFD_CLOEXEC, 50);
+  check(cleared >= 50 && fcntl(cleared, F_SETFD, 0) == 0, "F_SETFD clear");
   char *argv[] = {(char *)self_path, "fds", named("F_DUPFD_CLOEXEC", high),
                   named("pipe2 read", pipe_fds[0]), named("pipe2 write", pipe_fds[1]),
-                  named("open O_CLOEXEC", opened), named("dup", plain), NULL};
+                  named("open O_CLOEXEC", opened), named("dup", plain),
+                  named("F_SETFD cleared", cleared), NULL};
   say("  before exec: close-on-exec %d %d %d %d %d\n",
       fcntl(high, F_GETFD) & FD_CLOEXEC, fcntl(pipe_fds[0], F_GETFD) & FD_CLOEXEC,
       fcntl(pipe_fds[1], F_GETFD) & FD_CLOEXEC, fcntl(opened, F_GETFD) & FD_CLOEXEC,
@@ -363,6 +366,13 @@ static void case_dup2(void) {
   errno = 0;
   closed = dup3(1, 1, O_CLOEXEC);
   say("  dup3(fd, fd): %d, %s\n", closed, errno == EINVAL ? "EINVAL" : strerror(errno));
+  int target[2];
+  check(pipe(target) == 0, "pipe");
+  int dupped = dup3(target[0], target[1], O_CLOEXEC);
+  say("  dup3 onto an open fd with O_CLOEXEC: %d, close-on-exec %d\n", dupped == target[1],
+      fcntl(target[1], F_GETFD) & FD_CLOEXEC);
+  close(target[0]);
+  close(target[1]);
 }
 
 static void case_cloexec_spawn(void) {
@@ -381,11 +391,15 @@ static void case_cloexec_spawn(void) {
   check(copy == 40, "dup2 flagged source");
   say("  dup2 of a flagged source: source %d, copy %d\n", fcntl(high, F_GETFD) & FD_CLOEXEC,
       fcntl(copy, F_GETFD) & FD_CLOEXEC);
+  int cleared = fcntl(1, F_DUPFD_CLOEXEC, 50);
+  check(cleared >= 50 && fcntl(cleared, F_SETFD, 0) == 0, "F_SETFD clear");
+  say("  F_SETFD 0 clears the flag: %d\n", fcntl(cleared, F_GETFD) == 0);
   char *argv[] = {(char *)self_path, "fds", named("F_DUPFD_CLOEXEC", high),
                   named("pipe2 read", pipe_fds[0]), named("pipe2 write", pipe_fds[1]),
                   named("open O_CLOEXEC", opened), named("F_DUPFD", plain),
-                  named("dup2 copy", copy), NULL};
+                  named("dup2 copy", copy), named("F_SETFD cleared", cleared), NULL};
   wait_for("  child", spawn_child(argv));
+  close(cleared);
   close(high);
   close(pipe_fds[0]);
   close(pipe_fds[1]);
@@ -470,6 +484,28 @@ static void case_eintr(void) {
   describe("  waiter", status);
 }
 
+#ifdef __wasi__
+// Waffle's documented limits. Linux accepts these calls, so they print nothing and are not
+// compared with native output; a mismatch fails the run through check().
+static void check_waffle_limits(void) {
+  int pipe_fds[2];
+  errno = 0;
+  check(pipe2(pipe_fds, O_NONBLOCK) == -1 && errno == EINVAL, "pipe2(O_NONBLOCK) is EINVAL");
+  int status;
+  errno = 0;
+  check(waitpid(getpid(), &status, WUNTRACED) == -1 && errno == EINVAL,
+        "waitpid(WUNTRACED) is EINVAL");
+  errno = 0;
+  check(waitpid(-1, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(-1) is ENOTSUP");
+  errno = 0;
+  check(waitpid(0, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(0) is ENOTSUP");
+  errno = 0;
+  check(kill(0, 0) == -1 && errno == ENOTSUP, "kill(0) is ENOTSUP");
+  errno = 0;
+  check(kill(-1, 0) == -1 && errno == ENOTSUP, "kill(-1) is ENOTSUP");
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef __wasi__
   self_path = argv[0];
@@ -487,6 +523,9 @@ int main(int argc, char **argv) {
   case_statuses();
   case_wnohang();
   case_eintr();
+#ifdef __wasi__
+  check_waffle_limits();
+#endif
   say("done\n");
   return 0;
 }

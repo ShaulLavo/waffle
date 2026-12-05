@@ -172,3 +172,55 @@ test("plain dup reuses the lowest closed descriptor from the allocator cursor", 
   expect(table.dup(source)).toBe(6);
   expect(table.dupFrom(source, 4, false)).toBe(7);
 });
+test("no inherited accessor ever receives a binding, preopen or ordinary", () => {
+  const receivers: unknown[] = [];
+  const keys = ["preopen", "cloexec"];
+  for (const key of keys)
+    Object.defineProperty(Object.prototype, key, {
+      configurable: true,
+      get() {
+        receivers.push(this);
+        return "/";
+      },
+      set() {
+        receivers.push(this);
+      },
+    });
+  try {
+    const table = new DescriptorTable();
+    const directory: Resource = { kind: "directory", handle: 1 };
+    const preopen = table.open(directory, 7n, 3n, undefined, "/");
+    const ordinary = table.add(pipeDescription(), rights);
+    const copy = table.dup(ordinary);
+    const exact = table.dupTo(preopen, 9, true);
+    table.restore(12, table.get(preopen)!);
+    table.inherit(13, table.get(ordinary)!);
+    table.setCloexec(ordinary, true);
+    expect(table.rootPreopen()?.preopen).toBe("/");
+    expect(table.inheritable()).toEqual([ordinary, copy, exact, 13]);
+    expect([preopen, ordinary, copy, exact, 12, 13].map((fd) => table.closeOnExec(fd))).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+    ]);
+    for (const fd of [preopen, ordinary, copy, exact, 12, 13]) {
+      const binding = table.get(fd)!;
+      for (const key of keys) expect(Object.hasOwn(binding, key)).toBe(true);
+    }
+    expect(table.get(12)!.preopen).toBe("/");
+    expect(table.get(ordinary)!.preopen).toBeUndefined();
+  } finally {
+    for (const key of keys) delete (Object.prototype as Record<string, unknown>)[key];
+  }
+  expect(receivers).toEqual([]);
+});
+test("an allocation that excludes a free descriptor leaves it to the next lowest-free call", () => {
+  const table = new DescriptorTable();
+  const source = table.add(pipeDescription(), rights);
+  expect(table.add(pipeDescription(), rights, 1)).toBe(2);
+  expect(table.dupFrom(source, 0, false)).toBe(1);
+  expect(table.dup(source)).toBe(3);
+});
