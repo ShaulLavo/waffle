@@ -1,6 +1,7 @@
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { launchTracked } from "../testing/browser-processes.js";
 import {
   chromium,
   firefox,
@@ -159,11 +160,12 @@ async function inPage(
   browsers: Set<BrowserResourceOwner>,
   contexts: Set<BrowserResourceOwner>,
 ): Promise<void> {
-  const creation: Promise<Browser> = engines[name].launch({
-    headless: true,
-    env: { ...process.env, TMPDIR: tmp },
-  });
-  browsers.add({ creation, stopped: false });
+  const { creation, processes } = launchTracked(
+    name,
+    { headless: true, env: { ...process.env, TMPDIR: tmp } },
+    (options): Promise<Browser> => engines[name].launch(options),
+  );
+  browsers.add({ creation, processes, stopped: false });
   const browser = await creation;
   const contextCreation: Promise<BrowserContext> = browser.newContext();
   contexts.add({ creation: contextCreation, stopped: false });

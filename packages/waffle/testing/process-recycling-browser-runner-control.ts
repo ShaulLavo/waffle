@@ -1,3 +1,5 @@
+import { describeProcesses, type BrowserProcessTree } from "./browser-processes.js";
+
 type ResourceCloseEvent =
   | { kind: "started"; resource: { close(): Promise<void> } }
   | { kind: "fulfilled"; resource: { close(): Promise<void> } }
@@ -8,8 +10,13 @@ export type BrowserResourceOwner = {
   confirmFailedLaunch?: (error: unknown, deadline: number) => Promise<void>;
   stopped: boolean;
   observeClose?: ResourceCloseObserver;
+  /** The browser's processes, when its launch recorded them. Teardown kills them if a close hangs. */
+  processes?: BrowserProcessTree;
   stopping?: Promise<void>;
 };
+
+/** How long a SIGKILLed browser's processes get to disappear before teardown fails. */
+const KILL_CONFIRM_MS = 5000;
 
 async function bounded<T>(operation: Promise<T>, timeoutMs: number, phase: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -26,6 +33,47 @@ async function bounded<T>(operation: Promise<T>, timeoutMs: number, phase: strin
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Resolves true when `operation` fulfills within `timeoutMs`, false when it is still pending. */
+async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * A close that passed its bound is escalated as a service manager stops a unit: after the
+ * graceful request times out, SIGKILL the browser's process group. The recovery is reported,
+ * not hidden, and a process that outlives SIGKILL still fails teardown.
+ */
+async function killUnsettledBrowser(
+  processes: BrowserProcessTree | undefined,
+  unsettled: Error,
+): Promise<void> {
+  if (!processes?.recorded) throw unsettled;
+  const members = processes.members();
+  console.error(`${unsettled.message}; its processes:\n${describeProcesses(members)}`);
+  processes.kill();
+  const deadline = performance.now() + KILL_CONFIRM_MS;
+  for (let left = processes.members(); left.length; left = processes.members()) {
+    if (performance.now() >= deadline)
+      throw new Error(`Process browser processes outlived SIGKILL: ${left.join(", ")}`, {
+        cause: unsettled,
+      });
+    await Bun.sleep(25);
+  }
+  console.error(
+    `Process browser resource closure recovered: SIGKILL stopped ${members.join(", ") || "no live processes"}`,
+  );
 }
 
 function notifyClose(observer: ResourceCloseObserver, event: ResourceCloseEvent): void {
@@ -78,7 +126,13 @@ export function stopBrowserResource<T extends BrowserResourceOwner>(
     void closure.catch(() => {});
     await bounded(creation, timeoutMs, "resource creation");
     const remaining = confirm ? Math.max(0, deadline - performance.now()) : timeoutMs;
-    await bounded(closure, remaining, "resource closure");
+    if (await settlesWithin(closure, remaining)) return;
+    await killUnsettledBrowser(
+      owner.processes,
+      new Error("Process browser resource closure did not settle during teardown"),
+    );
+    owner.stopped = true;
+    owners.delete(owner);
   })());
 }
 

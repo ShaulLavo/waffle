@@ -502,6 +502,19 @@ kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: 
 MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
 passes its bound.
 
+Recurred on 2026-12-05 in PR 1001's CI run 47512875800 (job 145656449558), WebKit `opfs`,
+`OPFS diskfs physical size stays bounded under overwrite and delete churn`, again for a persistent
+context and its browser. The PR that adds this paragraph makes the shared teardown
+(`stopBrowserResource`) escalate. Each launch through `launchTracked` carries a tag (an
+environment variable, and a no-op switch for Chromium, which rewrites both its environ and its
+command line), and the browser's process group is recorded once the launch resolves; Playwright
+starts every browser as a group leader and WebKit's network and web processes stay in it. When a
+close passes its bound, teardown prints the group with `ps --forest` and `wchan`, sends SIGKILL to
+the group, and waits up to 5 s for it to disappear. A recovered hang prints `Process browser
+resource closure recovered: SIGKILL stopped <PIDs>`; a process that outlives SIGKILL, or a hang
+in a browser whose group was never recorded, still fails teardown. Next step: when CI prints a
+captured tree, record here which process was stuck and in which wait channel.
+
 The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
 on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
 4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
