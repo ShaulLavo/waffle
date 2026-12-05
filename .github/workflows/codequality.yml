@@ -95,6 +95,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Persist downloads only after the analyzer checksum and the report succeeded.
+      # Persist completed downloads even if a later step fails, like every other workflow.
       - uses: ./.github/actions/save-release-downloads
-        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
