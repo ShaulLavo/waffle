@@ -7,7 +7,7 @@ import { encodeGpuCommand } from "../../../tooling/gpu-stream-layout.ts";
 import { RecordRing } from "../../../browser/gpu/ring.ts";
 import { GpuConnection } from "../../../browser/gpu/scheduler.ts";
 import { ServiceCredit } from "../../../browser/gpu/protocol.ts";
-import { LogicalAppend } from "../../../browser/gpu/transport.ts";
+import { publishReplayed } from "./publish.ts";
 import type { ReplayTarget } from "../../../browser/gpu/replay.ts";
 
 export function graphicsOpen(id = 1): GraphicsOpen {
@@ -82,17 +82,7 @@ export function rig(target: ReplayTarget, capacity = 256, replyCapacity = 4096) 
   return { commands, replies, credit, connection };
 }
 export function send(connection: GpuConnection, bytes: Uint8Array): void {
-  const publication = new LogicalAppend(connection.commands, bytes);
-  try {
-    for (let turns = 0; turns < 100000; turns++) {
-      const result = publication.advance();
-      const slice = connection.slice();
-      if (result === "terminal" || (result === "done" && slice.kind !== "yield")) return;
-    }
-    throw new Error("Transport failed to make progress");
-  } finally {
-    if (connection.state.kind === "terminal") publication.cancel();
-  }
+  publishReplayed(connection, bytes);
 }
 export function drain(replies: RecordRing): Uint8Array[] {
   const records: Uint8Array[] = [];
