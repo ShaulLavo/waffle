@@ -701,3 +701,43 @@ Fix direction: give the deadline mode a timeout with a startup margin, about 2 s
 subprocess hang caps, named as a constant with its reason, instead of 100 ms that races startup.
 The test keeps asserting the deadline outcome: the supervisor exits non-zero, the detached browser
 is gone and the scratch directories are removed.
+
+## Replacement fixture timeout hangs the whole run, 2026-12-05
+
+`packages/waffle/tests/process-replacement.test.ts`, test `cancel-before-adapter settles an exact
+earlier acquisition without waiting for its row to be consumed`. In a local `bun run test` with
+four other suites on the machine, the test hit Bun's 5 s per-test timeout, and the run then hung
+with no further output until it was stopped. The test passed when run alone.
+
+Why the run hung (confirmed): Bun abandons a timed-out test body and never runs its `finally`. The
+fixture swaps `globalThis.Worker` for a fake and starts the real process-owner Worker, and only its
+`close()` restored them. After a timeout, every later fixture captured the fake as its "original"
+constructor and built its owner from it. The fixture's first `spawn` is the blocking one: it parks
+the test thread in an untimed `atomicsWait` until the owner answers, and Bun's timeout cannot
+interrupt that. The live owner Worker also kept the process alive. Running the test with
+`--timeout 300` on main reproduces it: the run hangs until killed. With the fix it ends at once and
+reports the timed-out tests. The fixture now registers its teardown, and an `afterEach` terminates
+the owner Worker, closes its ports and restores `Worker` for any fixture the test did not close.
+
+Why it was slow (fixed): the fake guest Worker never reported exit, so each SIGKILL physical stop
+waited the full 1 s guest-unwind cap (`STOP_UNWIND_MS`). 33 of the file's 78 tests paid it, often
+next to a 2 s `until` cap, and the file took 34.6 s idle. A real guest answers the stop's SIGKILL
+by posting `{ type: "exit", code: 137, signal: 9 }`. The fixture now does the same from another
+task once the broker publishes the stop signal. The three tests that model a guest that never
+reports opt out with `unwinds: false` and keep covering the bounded wait. The file takes 4.6 s
+idle.
+
+Not reproduced: the original 5 s timeout, whose log was not kept. Attempts:
+
+- The test alone on one core shared with four `stress-ng` workers (about a 5× slowdown): 3 of 3
+  passed. An expired 2 s `until` cap fails cleanly at about 1 s instead of timing out.
+- The whole file, before and after the fix interleaved on the same cores: four lanes of two
+  cores, each shared with four `stress-ng` workers. Before: 100 of 100 passed, 38.5 s average and
+  43 s at most. After: 100 of 100 passed, 8.4 s average and 10 s at most.
+- One heavier pass, with six `stress-ng` workers per two cores and the fixed file on slower
+  cores, slowed the file about 21× (97 s). One fixed-file run timed out in a different test,
+  `dispose during terminal handoff`, at 5.7 s. The run still finished and reported it instead of
+  hanging. That is overload, not a race, and it confirms the teardown fix.
+
+Other test files swap `globalThis.Worker` the same way and restore it only in `finally`. They have
+the same hazard after a timeout, but none of them has a recorded failure.
