@@ -129,11 +129,13 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
 test("rejects every deleted owner-transport identifier outside the allowlist", () => {
   const source = DELETED_OWNER_TRANSPORT.map((name) => `const x = ${name};`).join("\n");
   expect(deletedOwnerTransportLines(source, "packages/waffle/browser/new.ts", {})).toEqual(
-    DELETED_OWNER_TRANSPORT.map((name, index) => `packages/waffle/browser/new.ts:${index + 1} ${name}`),
+    DELETED_OWNER_TRANSPORT.map(
+      (name, index) => `packages/waffle/browser/new.ts:${index + 1} ${name}`,
+    ),
   );
   // Longer identifiers that merely contain a deleted name are someone else's.
-  expect(
-    deletedOwnerTransportLines("fenceKernelLane(); rebindSpawnPorts();", "a.ts", {}),
-  ).toEqual([]);
+  expect(deletedOwnerTransportLines("fenceKernelLane(); rebindSpawnPorts();", "a.ts", {})).toEqual(
+    [],
+  );
   expect(deletedOwnerTransportLines(source, "a.ts", { "a.ts": "reason" })).toEqual([]);
 });
