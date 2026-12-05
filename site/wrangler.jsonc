@@ -4,11 +4,17 @@
   "compatibility_date": "2026-10-10",
   "workers_dev": false,
   "preview_urls": false,
+  "main": "./worker.ts",
   "routes": [
     { "pattern": "waffleos.dev", "custom_domain": true },
+    // Every other waffleos.dev name; worker.ts passes on names that have their own Worker.
+    { "pattern": "*.waffleos.dev/*", "zone_name": "waffleos.dev" },
   ],
   "assets": {
     "directory": "./dist",
+    "binding": "ASSETS",
+    // The Worker must see each request first to tell the apex from other names.
+    "run_worker_first": true,
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page",
   },
