@@ -627,14 +627,17 @@ also false between unread records. Only `core-fixture.ts` waited for a slice tha
 a reason other than its budget.
 
 Fixed by the PR that adds this entry: the five fixtures share `publishReplayed`
-(`tests/fixtures/gpu/publish.ts`), which returns only after a slice ends idle, awaiting a
-completion, or terminal. `tests/gpu-fixture-publish.test.ts` shows with a one-step slice budget
-that one slice after a finished append leaves records unread, and that the helper replays all
-of them. The same cause produced a second symptom locally: `GpuProtocolError: Result handle
-is occupied` in the `auto` control, when the harness rebinds bind group layout 6 before the
+(`tests/fixtures/gpu/publish.ts`), which returns only once the ring is drained: a slice that
+read nothing, with no call in progress. A slice also ends after a surface present and at a
+suspended call, so neither counts as drained. The helper keeps slicing until a suspended
+acquire resumes, picks up records appended meanwhile (including from the present callback),
+and fails at its bound if a call never resumes, unless the caller asks to stop at the
+suspension. `tests/gpu-fixture-publish.test.ts` covers the budget, present and suspension
+cases with a one-step slice budget. The same cause produced a second symptom under load:
+`GpuProtocolError: Result handle is occupied` in the `auto` control, when the harness rebinds bind group layout 6 before the
 release record for it was replayed.
 
-Reproduced on the PC with four copies of `tests/gpu-native-browser-runner.ts chromium` pinned
-to two cores (`taskset -c 4,5`), next to WebKit suites on four other cores: main failed 2 of
+Reproduced with four copies of `bun tests/gpu-native-browser-runner.ts chromium` run under
+`taskset -c 4,5`, next to WebKit suites on four other cores: main failed 2 of
 120 runs (`indirect` read zeros once, `Result handle is occupied` once). With the fix, 200 of
 200 runs under the same load passed.

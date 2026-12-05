@@ -7,7 +7,7 @@ import { encodeGpuCommand } from "../../../tooling/gpu-stream-layout.ts";
 import { RecordRing } from "../../../browser/gpu/ring.ts";
 import { GpuConnection } from "../../../browser/gpu/scheduler.ts";
 import { ServiceCredit } from "../../../browser/gpu/protocol.ts";
-import { publishReplayed } from "./publish.ts";
+import { publishReplayed, type Publication, type PublishOptions } from "./publish.ts";
 import type { ReplayTarget } from "../../../browser/gpu/replay.ts";
 
 export function graphicsOpen(id = 1): GraphicsOpen {
@@ -81,8 +81,12 @@ export function rig(target: ReplayTarget, capacity = 256, replyCapacity = 4096) 
   });
   return { commands, replies, credit, connection };
 }
-export function send(connection: GpuConnection, bytes: Uint8Array): void {
-  publishReplayed(connection, bytes);
+export function send(
+  connection: GpuConnection,
+  bytes: Uint8Array,
+  options?: PublishOptions,
+): Publication {
+  return publishReplayed(connection, bytes, options);
 }
 export function drain(replies: RecordRing): Uint8Array[] {
   const records: Uint8Array[] = [];
