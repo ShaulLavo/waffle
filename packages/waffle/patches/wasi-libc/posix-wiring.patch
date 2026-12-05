@@ -221,40 +221,36 @@ index 0000000..8573065
 +}
 diff --git c/libc-bottom-half/sources/waffle_chown.c i/libc-bottom-half/sources/waffle_chown.c
 new file mode 100644
-index 0000000..8cd95c0
+index 0000000..16e0596
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle_chown.c
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,42 @@
 +// Waffle: ownership changes.
 +//
-+// Waffle has one unprivileged principal, uid and gid 1000, that owns every
-+// inode. As on Linux for an unprivileged owner, setting the owner and group to
-+// the principal's own ids, or leaving them unchanged with -1, succeeds and
-+// changes nothing. Any other id fails with EPERM. A missing file or bad
-+// descriptor reports the error stat reports.
++// stat does not report a file's owner yet, so there is no owner to compare a
++// requested change with. Until it does, every ownership change fails with
++// ENOSYS. fchownat first rejects flag bits other than AT_SYMLINK_NOFOLLOW with
++// EINVAL, as Linux does.
 +
 +#include <errno.h>
 +#include <fcntl.h>
-+#include <sys/stat.h>
 +#include <unistd.h>
 +
-+#define WAFFLE_PRINCIPAL_UID 1000
-+#define WAFFLE_PRINCIPAL_GID 1000
-+
-+static int keep_owner(uid_t uid, gid_t gid) {
-+  int uid_ok = uid == (uid_t)-1 || uid == WAFFLE_PRINCIPAL_UID;
-+  int gid_ok = gid == (gid_t)-1 || gid == WAFFLE_PRINCIPAL_GID;
-+  if (uid_ok && gid_ok)
-+    return 0;
-+  errno = EPERM;
++static int unsupported(void) {
++  errno = ENOSYS;
 +  return -1;
 +}
 +
 +int fchownat(int dirfd, const char *path, uid_t uid, gid_t gid, int flag) {
-+  struct stat info;
-+  if (fstatat(dirfd, path, &info, flag) != 0)
++  (void)dirfd;
++  (void)path;
++  (void)uid;
++  (void)gid;
++  if ((flag & ~AT_SYMLINK_NOFOLLOW) != 0) {
++    errno = EINVAL;
 +    return -1;
-+  return keep_owner(uid, gid);
++  }
++  return unsupported();
 +}
 +
 +int chown(const char *path, uid_t uid, gid_t gid) {
@@ -266,22 +262,23 @@ index 0000000..8cd95c0
 +}
 +
 +int fchown(int fd, uid_t uid, gid_t gid) {
-+  struct stat info;
-+  if (fstat(fd, &info) != 0)
-+    return -1;
-+  return keep_owner(uid, gid);
++  (void)fd;
++  (void)uid;
++  (void)gid;
++  return unsupported();
 +}
 diff --git c/libc-bottom-half/sources/waffle_group.c i/libc-bottom-half/sources/waffle_group.c
 new file mode 100644
-index 0000000..5672dd3
+index 0000000..2cc139a
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle_group.c
-@@ -0,0 +1,113 @@
-+// Waffle: the group database.
+@@ -0,0 +1,114 @@
++// Waffle: a minimal group lookup stub.
 +//
-+// Waffle has one principal, uid and gid 1000, named "user". Its database holds
-+// that one group with no supplementary members, as a Linux /etc/group line
-+// "user:x:1000:" would.
++// This is not a group database. It answers lookups for one fixed group, gid
++// 1000 named "user" with no supplementary members, as a Linux /etc/group line
++// "user:x:1000:" would, and reads no files. The principal's ids move to one
++// shared definition when the file-modes work reports inode owners.
 +
 +#include <errno.h>
 +#include <grp.h>
@@ -391,22 +388,24 @@ index 0000000..5672dd3
 +  return -1;
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
-index b74da3a..bd20654 100644
+index b74da3a..93b7e78 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
-@@ -174,6 +174,11 @@ foreach(header ${globbed_headers})
+@@ -174,6 +174,13 @@ foreach(header ${globbed_headers})
    add_sysroot_header(${header} ${dst})
  endforeach()
  
-+# Waffle provides the functions these headers declare (see the Waffle patch).
++# Waffle installs these headers, which upstream leaves out, and provides what
++# they declare (see the Waffle patch).
 +add_sysroot_header(musl/include/grp.h grp.h)
++add_sysroot_header(musl/include/paths.h paths.h)
 +add_sysroot_header(musl/include/syslog.h syslog.h)
 +add_sysroot_header(musl/include/sys/syslog.h sys/syslog.h)
 +
  # =============================================================================
  # Object libraries for in-tree source files
  #
-@@ -220,6 +225,7 @@ set(top_half_sources
+@@ -220,6 +227,7 @@ set(top_half_sources
    musl/src/misc/getsubopt.c
    musl/src/misc/nftw.c
    musl/src/misc/realpath.c
@@ -476,15 +475,16 @@ index f534148..84cc8f6 100644
  struct tm *getdate (const char *);
  #endif
 diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/unistd.h
-index 21892cf..ea48bed 100644
+index 21892cf..4dfc461 100644
 --- c/libc-top-half/musl/include/unistd.h
 +++ i/libc-top-half/musl/include/unistd.h
-@@ -89,12 +89,11 @@ ssize_t write(int, const void *, size_t);
+@@ -89,12 +89,12 @@ ssize_t write(int, const void *, size_t);
  ssize_t pread(int, void *, size_t, off_t);
  ssize_t pwrite(int, const void *, size_t, off_t);
  
 -#ifdef __wasilibc_unmodified_upstream /* WASI has no chown */
-+/* Waffle's single principal owns every inode; see waffle_chown.c. */
++/* Declared for portable callers; they fail with ENOSYS until stat reports
++   owners. See waffle_chown.c. */
  int chown(const char *, uid_t, gid_t);
  int fchown(int, uid_t, gid_t);
  int lchown(const char *, uid_t, gid_t);

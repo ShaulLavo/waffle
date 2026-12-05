@@ -19,18 +19,10 @@ getgrouplist lists the base group first: 1
 getgrent finds the group: 1
 setgroups: EPERM
 initgroups: EPERM
+_PATH_BSHELL /bin/sh _PATH_DEVNULL /dev/null _PATH_TMP /tmp/
 tzname: UTC daylight 0 timezone 0
 localtime(0): 1970-01-01 00:00:00 UTC
-chown unchanged: ok
-chown to own ids: ok
-lchown to own ids: ok
-fchownat nofollow: ok
-chown to another uid: EPERM
-chown to another gid: EPERM
-chown missing: ENOENT
-fchown to own ids: ok
-fchown to another uid: EPERM
-fchown closed: EBADF
+fchownat unknown flag: EINVAL
 setlogmask default: 1
 setlogmask current: 1
 syslog LOG_PERROR: posix-wiring: error 7: No such file or directory

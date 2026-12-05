@@ -238,6 +238,7 @@ export function wasiCMakeConfiguration(options: {
   readonly zlibIncludeDir: string;
   readonly zlibLibrary: string;
   readonly shimObject: string;
+  readonly cFlags: readonly string[];
   readonly cLinkFlags: readonly string[];
 }): { readonly cFlags: string; readonly linkerFlags: string; readonly cmakeArgs: string[] } {
   assert.ok(
@@ -251,7 +252,9 @@ export function wasiCMakeConfiguration(options: {
     `-ffile-prefix-map=${libarchiveSourceRoot}=libarchive`,
     `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
     `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-  ].join(" ");
+  ]
+    .concat(options.cFlags)
+    .join(" ");
   const linkerFlags = [
     `--target=${wasiTarget}`,
     `--sysroot=${options.sysroot}`,
@@ -390,7 +393,9 @@ export async function buildWasi(): Promise<{
       "-Oz",
       `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
       `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-    ].join(" ");
+    ]
+      .concat(config.cFlags)
+      .join(" ");
     const zlib = buildZlib(
       resolve(work, "zlib"),
       [
@@ -421,7 +426,7 @@ export async function buildWasi(): Promise<{
         shimSourcePath,
         "-o",
         shimObject,
-      ],
+      ].concat(config.cFlags),
       work,
     );
 
@@ -432,6 +437,7 @@ export async function buildWasi(): Promise<{
       zlibIncludeDir: zlib.includeDir,
       zlibLibrary: zlib.library,
       shimObject,
+      cFlags: config.cFlags,
       cLinkFlags: config.cLinkFlags,
     });
     const buildDir = resolve(work, "libarchive");

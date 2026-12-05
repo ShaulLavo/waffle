@@ -131,7 +131,9 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     `link-arg=--sysroot=${sysroot}`,
     "-C",
     "link-arg=-Wl,--max-memory=268435456",
-  ].concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : []);
+  ]
+    .concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : [])
+    .concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`]));
   return {
     sdk,
     builder,
@@ -146,11 +148,17 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   };
 }
 
+/** What a patched sysroot must contain before it is accepted or receipted. */
+const wasiSysrootOutputs = [
+  "libc.a",
+  "waffle-command-cwd.o",
+  "waffle-process.o",
+  "waffle-locks.o",
+] as const;
+
 function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
-  return (
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a")) &&
-    existsSync(config.commandCwdObject) &&
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, "waffle-process.o"))
+  return wasiSysrootOutputs.every((name) =>
+    existsSync(resolve(config.sysroot, "lib", wasiTarget, name)),
   );
 }
 

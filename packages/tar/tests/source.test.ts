@@ -12,6 +12,7 @@ import {
   wasiCMakeConfiguration,
 } from "../scripts/build-tar.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
+import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const read = (name: string) => readFileSync(resolve(packageRoot, name), "utf8");
@@ -48,8 +49,11 @@ test("WASI CMake build disables external libraries, links shared command-cwd, an
     zlibIncludeDir: "/zlib/include",
     zlibLibrary: "/zlib/libz.a",
     shimObject: "/work/waffle_wasi_shim.o",
-    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"],
+    cFlags: wasiSjljCompileFlags,
+    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"].concat(wasiSjljLinkFlags),
   });
+  assert.ok(cfg.cFlags.endsWith(wasiSjljCompileFlags.join(" ")));
+  assert.ok(cfg.linkerFlags.includes(wasiSjljLinkFlags.join(" ")));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZLIB=ON"));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_BZip2=OFF"));
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_LZMA=OFF"));

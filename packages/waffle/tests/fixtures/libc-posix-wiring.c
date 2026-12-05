@@ -1,13 +1,14 @@
 // Linux-compatible libc calls in the shared wasi-libc: an open with access
-// mode 0, the group database, syslog, tzset and the chown family. Built
-// natively and against the patched sysroot; both builds print the same lines
-// (libc-posix-wiring.expected). Only the principal's ids and the syslog
-// daemon differ between the two, and those spots say so.
+// mode 0, the group lookup stub, <paths.h>, syslog, tzset and the chown
+// family. Built natively and against the patched sysroot; both builds print
+// the same lines (libc-posix-wiring.expected). The group id, ownership and the
+// syslog daemon differ between the two, and those spots say so.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <paths.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,12 +22,10 @@
 
 #ifdef __wasi__
 #include <wasi/api.h>
-// Waffle's single principal. Natively the test runs as whoever runs it.
+// The group lookup stub's one group. Natively the test runs as whoever runs it.
 static gid_t principal_gid(void) { return 1000; }
-static uid_t principal_uid(void) { return 1000; }
 #else
 static gid_t principal_gid(void) { return getgid(); }
-static uid_t principal_uid(void) { return getuid(); }
 #endif
 
 static const char *error_name(int error) {
@@ -185,6 +184,11 @@ static void groups(void) {
   result("initgroups", initgroups(name, gid));
 }
 
+static void paths(void) {
+  say("_PATH_BSHELL %s _PATH_DEVNULL %s _PATH_TMP %s\n", _PATH_BSHELL,
+      _PATH_DEVNULL, _PATH_TMP);
+}
+
 static void timezone_utc(void) {
   // Waffle's libc only has UTC; natively TZ=UTC0 selects the same zone.
   check(setenv("TZ", "UTC0", 1) == 0, "setenv");
@@ -198,25 +202,29 @@ static void timezone_utc(void) {
   say("localtime(0): %s\n", text);
 }
 
+// Both builds reject unknown fchownat flags. Waffle's stat does not report
+// owners yet, so its ownership calls fail with ENOSYS; Linux changes nothing
+// when the owner is kept, so only the Waffle build checks those.
 static void ownership(void) {
   put_file("owned", "owned\n");
-  check(symlink("owned", "owned-link") == 0, "symlink");
-  uid_t uid = principal_uid();
-  gid_t gid = principal_gid();
-  result("chown unchanged", chown("owned", (uid_t)-1, (gid_t)-1));
-  result("chown to own ids", chown("owned", uid, gid));
-  result("lchown to own ids", lchown("owned-link", uid, gid));
-  result("fchownat nofollow", fchownat(AT_FDCWD, "owned-link", (uid_t)-1,
-                                       gid, AT_SYMLINK_NOFOLLOW));
-  result("chown to another uid", chown("owned", 4242, (gid_t)-1));
-  result("chown to another gid", chown("owned", (uid_t)-1, 4242));
-  result("chown missing", chown("missing", (uid_t)-1, (gid_t)-1));
+  errno = 0;
+  result("fchownat unknown flag", fchownat(AT_FDCWD, "owned", (uid_t)-1,
+                                           (gid_t)-1, 0x40000000));
+#ifdef __wasi__
+  check(chown("owned", (uid_t)-1, (gid_t)-1) == -1 && errno == ENOSYS,
+        "chown is ENOSYS");
+  check(lchown("owned", (uid_t)-1, (gid_t)-1) == -1 && errno == ENOSYS,
+        "lchown is ENOSYS");
+  check(fchownat(AT_FDCWD, "owned", (uid_t)-1, (gid_t)-1,
+                 AT_SYMLINK_NOFOLLOW) == -1 &&
+            errno == ENOSYS,
+        "fchownat is ENOSYS");
   int fd = open("owned", O_RDONLY);
   check(fd >= 0, "open owned");
-  result("fchown to own ids", fchown(fd, uid, gid));
-  result("fchown to another uid", fchown(fd, 4242, (gid_t)-1));
+  check(fchown(fd, (uid_t)-1, (gid_t)-1) == -1 && errno == ENOSYS,
+        "fchown is ENOSYS");
   check(close(fd) == 0, "close");
-  result("fchown closed", fchown(fd, (uid_t)-1, (gid_t)-1));
+#endif
 }
 
 static void system_log(void) {
@@ -251,6 +259,7 @@ int main(void) {
   check(chdir("posix-wiring.d") == 0, "chdir scratch");
   access_mode_zero();
   groups();
+  paths();
   timezone_utc();
   ownership();
   system_log();

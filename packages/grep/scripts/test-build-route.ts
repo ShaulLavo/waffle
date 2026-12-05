@@ -4,7 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import {
+  wasiSjljCompileFlags,
+  wasiSjljLinkFlags,
+  type WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts";
 import {
   buildGrep,
   familyRecipe,
@@ -57,7 +61,8 @@ test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", 
         sysroot: "/fake/.build/wasi-libc/id/sysroot",
         linker: "/fake/wasi-sdk/bin/clang",
         commandCwdObject,
-        cLinkFlags: [commandCwdObject],
+        cFlags: wasiSjljCompileFlags,
+        cLinkFlags: [commandCwdObject].concat(wasiSjljLinkFlags),
         rustflags: [],
         identity: "fake-identity",
       };
@@ -84,9 +89,12 @@ test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", 
       "-Wl,--max-memory=268435456",
       "-o",
       resolve(releaseDirectory, "grep.wasm"),
-    ].concat(sourceFiles, [
-      "/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o",
-    ]),
+    ].concat(
+      wasiSjljCompileFlags,
+      sourceFiles,
+      ["/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"],
+      wasiSjljLinkFlags,
+    ),
     cwd: scratch,
   });
   assert.deepEqual(checks, [

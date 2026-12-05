@@ -1,4 +1,5 @@
 import { validateProgramDerivation } from "../../../tools/program-derivation.ts";
+import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -149,7 +150,14 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
 });
 
 test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", () => {
-  const recipe = pythonBuildRecipe("/sdk34", "/patched-sysroot", {
+  const commandCwdObject = "/patched-sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
+  const toolchain = {
+    sdk: "/sdk34",
+    sysroot: "/patched-sysroot",
+    cFlags: wasiSjljCompileFlags,
+    cLinkFlags: [commandCwdObject].concat(wasiSjljLinkFlags),
+  };
+  const recipe = pythonBuildRecipe(toolchain, {
     PATH: "/tools",
     CFLAGS: "foreign flags",
     LDFLAGS: "foreign link flags",
@@ -183,11 +191,13 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
       "--config-cache",
     ]);
     assert.ok(step.args[2]?.includes(commandHarness));
-    assert.equal(step.env.CFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot -Oz -flto");
+    const optimized = "--target=wasm32-wasip1 --sysroot=/patched-sysroot -Oz -flto";
+    assert.equal(step.env.CFLAGS, `${optimized} ${wasiSjljCompileFlags.join(" ")}`);
     assert.equal(step.env.CPPFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot");
+    // LTO generates code at the final link, so the link carries the backend SjLj flags.
     assert.equal(
       step.env.LDFLAGS,
-      `${step.env.CFLAGS} -Wl,--max-memory=268435456 /patched-sysroot/lib/wasm32-wasip1/waffle-command-cwd.o`,
+      `${optimized} -Wl,--max-memory=268435456 ${toolchain.cLinkFlags.join(" ")}`,
     );
   }
 });

@@ -7,9 +7,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network";
 import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build";
-import { assertWasiLibcBuildInputs, wasiLibcBuildInputs } from "../tooling/package-inputs";
-
-const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
+import { assertWasiLibcBuildInputs, wasiLibcPatchPaths } from "../tooling/package-inputs";
 import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);

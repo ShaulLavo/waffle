@@ -31,7 +31,8 @@ printf 'build\\n' >> "$PWD/builds"
 mkdir -p "$1/lib/wasm32-wasip1"
 printf 'fixture archive' > "$1/lib/wasm32-wasip1/libc.a"
 printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
-[[ -n "\${OMIT_PROCESS_OBJECT:-}" ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
+[[ "\${OMIT_OBJECT:-}" == waffle-process.o ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
+[[ "\${OMIT_OBJECT:-}" == waffle-locks.o ]] || printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
 `,
     );
     run(root, {
@@ -114,21 +115,27 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
     assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject].concat(wasiSjljLinkFlags));
     assert.ok(!stock.rustflags.includes(`link-arg=${stock.commandCwdObject}`));
     assert.ok(shared.rustflags.includes(`link-arg=${shared.commandCwdObject}`));
+    // Cargo's final link runs LTO code generation and pulls libsetjmp.
+    for (const flag of wasiSjljLinkFlags) {
+      assert.ok(stock.rustflags.includes(`link-arg=${flag}`), flag);
+    }
     const env = wasiBuildEnvironment(recipe, ".build/guest", { commandCwd: true });
     assert.ok(env.CARGO_ENCODED_RUSTFLAGS?.includes(`link-arg=${shared.commandCwdObject}`));
   });
 });
 
-test("a sysroot without waffle-process.o is neither accepted nor receipted", () => {
-  fixture((_root, recipe) => {
-    const config = wasiBuildConfiguration(recipe);
-    recipe.env!.OMIT_PROCESS_OBJECT = "1";
-    // The guarded prepare step runs in a child process; its stderr names the missing output.
-    assert.throws(() => wasiBuildEnvironment(recipe, ".build/guest"), /--prepare/);
-    assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a")));
-    assert.ok(!existsSync(resolve(config.directory, "recipe.sha256")));
+for (const object of ["waffle-process.o", "waffle-locks.o"]) {
+  test(`a sysroot without ${object} is neither accepted nor receipted`, () => {
+    fixture((_root, recipe) => {
+      const config = wasiBuildConfiguration(recipe);
+      recipe.env!.OMIT_OBJECT = object;
+      // The guarded prepare step runs in a child process; its stderr names the missing output.
+      assert.throws(() => wasiBuildEnvironment(recipe, ".build/guest"), /--prepare/);
+      assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a")));
+      assert.ok(!existsSync(resolve(config.directory, "recipe.sha256")));
+    });
   });
-});
+}
 
 test("unreceipted output is neither reused nor deleted", () => {
   fixture((root, recipe) => {

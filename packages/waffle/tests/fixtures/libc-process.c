@@ -190,8 +190,7 @@ static struct flock range(short type, off_t start, off_t len) {
 }
 
 // Prints what F_GETLK reported: the conflicting lock, or a free range with
-// its fields left as they were. l_pid is not compared yet: Waffle reports the
-// VFS session id rather than the holder's getpid().
+// its fields left as they were.
 static void say_lock(const char *label, const struct flock *lock) {
   if (lock->l_type == F_UNLCK) {
     say("  %s: unlocked, start %lld len %lld\n", label, (long long)lock->l_start,
@@ -297,14 +296,39 @@ static int role_record_locks(const char *path) {
   check(fd >= 0, "child open");
   struct flock probe = range(F_WRLCK, 2, 4);
   check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK");
+  // l_pid is not checked against getppid() yet: Waffle's F_GETLK currently
+  // reports the filesystem kernel's internal process id, not the task pid. The
+  // check returns once the kernel's lock record carries the task id.
   say_lock("F_GETLK over the parent's lock", &probe);
   probe = range(F_RDLCK, 20, 10);
   check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK free");
   say_lock("F_GETLK over a free range", &probe);
+  // A range relative to the file offset finds the parent's lock taken
+  // relative to the end of the file.
+  check(lseek(fd, 28, SEEK_SET) == 28, "lseek");
+  probe = range(F_RDLCK, 2, 1);
+  probe.l_whence = SEEK_CUR;
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK SEEK_CUR");
+  say_lock("F_GETLK at SEEK_CUR + 2", &probe);
   struct flock want = range(F_RDLCK, 5, 10);
   say("  F_SETLK overlapping: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
   want = range(F_WRLCK, 20, 10);
   say("  F_SETLK disjoint: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
+  return 0;
+}
+
+// Blocks in F_SETLKW on a range the parent keeps, until a handled signal
+// interrupts the wait.
+static int role_lock_interrupt(const char *path, int ready) {
+  watch_usr1();
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  check(fd >= 0, "child open");
+  check(write(ready, "r", 1) == 1, "ready");
+  struct flock want = range(F_WRLCK, 0, 10);
+  int result = fcntl(fd, F_SETLKW, &want);
+  int error = errno;
+  say("  F_SETLKW while the parent holds the range: %d, %s, signal %d\n", result,
+      error == EINTR ? "EINTR" : strerror(error), take_signal());
   return 0;
 }
 
@@ -319,13 +343,17 @@ static int role_lock_wait(const char *path, int ready) {
 }
 
 static int role_flock(const char *path) {
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  int fd = open(path, O_RDWR | O_CLOEXEC);
   check(fd >= 0, "child open");
   int exclusive = flock(fd, LOCK_EX | LOCK_NB);
   say("  child LOCK_EX|LOCK_NB: %s\n", outcome(exclusive));
   if (exclusive == 0)
     check(flock(fd, LOCK_UN) == 0, "LOCK_UN");
   say("  child LOCK_SH|LOCK_NB: %s\n", outcome(flock(fd, LOCK_SH | LOCK_NB)));
+  // flock and fcntl locks are independent: the parent's flock does not
+  // conflict with a record lock.
+  struct flock want = range(F_WRLCK, 0, 10);
+  say("  child F_SETLK: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
   return 0;
 }
 
@@ -351,6 +379,8 @@ static int role_main(int argc, char **argv) {
     return role_record_locks(argv[2]);
   if (!strcmp(role, "lock-wait") && argc == 4)
     return role_lock_wait(argv[2], atoi(argv[3]));
+  if (!strcmp(role, "lock-interrupt") && argc == 4)
+    return role_lock_interrupt(argv[2], atoi(argv[3]));
   if (!strcmp(role, "flock") && argc == 3)
     return role_flock(argv[2]);
   if (!strcmp(role, "identity") && argc == 3) {
@@ -559,12 +589,31 @@ static int create_lock_file(char *path, size_t size) {
   return fd;
 }
 
+// Spawns `role path ready-fd` and returns once the child reports ready.
+static pid_t spawn_when_ready(const char *role, const char *path) {
+  int ready[2];
+  check(pipe2(ready, O_CLOEXEC) == 0, "pipe2");
+  int writer = dup(ready[1]);
+  char *argv[] = {(char *)self_path, (char *)role, (char *)path, number(writer), NULL};
+  pid_t child = spawn_child(argv);
+  close(writer);
+  close(ready[1]);
+  char byte;
+  check(read(ready[0], &byte, 1) == 1, "ready");
+  close(ready[0]);
+  return child;
+}
+
 static void case_record_locks(void) {
   say("fcntl record locks between two processes\n");
   char path[256];
   int fd = create_lock_file(path, sizeof path);
   struct flock held = range(F_WRLCK, 0, 10);
   check(fcntl(fd, F_SETLK, &held) == 0, "F_SETLK");
+  // The last two bytes, [30, 32), relative to the end of the file.
+  struct flock tail = range(F_WRLCK, -2, 2);
+  tail.l_whence = SEEK_END;
+  check(fcntl(fd, F_SETLK, &tail) == 0, "F_SETLK SEEK_END");
   char *argv[] = {(char *)self_path, "record-locks", path, NULL};
   wait_for("  prober", spawn_child(argv));
   // The prober's lock on [20, 30) went away when it exited.
@@ -572,16 +621,20 @@ static void case_record_locks(void) {
   check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK");
   say_lock("F_GETLK after the prober exited", &probe);
 
-  int ready[2];
-  check(pipe2(ready, O_CLOEXEC) == 0, "pipe2");
-  int writer = dup(ready[1]);
-  char *wait_argv[] = {(char *)self_path, "lock-wait", path, number(writer), NULL};
-  pid_t child = spawn_child(wait_argv);
-  close(writer);
-  close(ready[1]);
-  char byte;
-  check(read(ready[0], &byte, 1) == 1, "ready");
-  close(ready[0]);
+  // The parent keeps [0, 10) until the interrupted child exits, so the child
+  // can only finish with EINTR. Keep signalling until it answers: it may take
+  // one before it waits.
+  pid_t child = spawn_when_ready("lock-interrupt", path);
+  int status;
+  pid_t result;
+  while ((result = waitpid(child, &status, WNOHANG)) == 0) {
+    kill(child, SIGUSR1);
+    sleep_ms(10);
+  }
+  check(result == child, "waitpid interrupted locker");
+  describe("  interrupted locker", status);
+
+  child = spawn_when_ready("lock-wait", path);
   // Give the waiter time to block; it takes the lock either way.
   sleep_ms(50);
   held.l_type = F_UNLCK;
