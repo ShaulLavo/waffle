@@ -4,7 +4,7 @@ Working notes for `packages/git`'s `stash`. Each item is one fix PR, compared wi
 
 ## Keep the staged content when `stash pop --index` cannot apply the stash's index
 
-Status: Approved (2026-12-05), next after [PR 988](https://github.com/ShaulLavo/waffle/pull/988). Owner: Git stash lane (Claude).
+Status: Done in [PR 998](https://github.com/ShaulLavo/waffle/pull/998); delete this entry once it merges. Owner: Git stash lane (Claude).
 
 Native `stash apply --index` first applies the stash's index changes with `git apply --cached`. Where the index holds other content at a path the stash's index edits, the text patch is applied to that blob. When a hunk does not apply, native prints `patch failed: <path>:<line>`, `<path>: patch does not apply` and `conflicts in index. Try without --index.`, exits 128 and leaves the index, the stash and the work tree as they were, untracked files still stashed.
 
