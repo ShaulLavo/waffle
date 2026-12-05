@@ -147,6 +147,15 @@ function crlfEdit(git: Native, dir: string) {
   write(dir, "f", "old\r\n");
 }
 
+/** `f` committed with mode `from`, a stash of an edit to it, then `f` staged with mode `to`. */
+function stagedModeOver(git: Native, dir: string, from: number, to: number) {
+  base(git, dir, () => chmodSync(join(dir, "f"), from));
+  write(dir, "f", "f\nstashed\n");
+  git("stash", "-q");
+  chmodSync(join(dir, "f"), to);
+  git("add", "f");
+}
+
 const cases: Record<string, Case> = {
   "status lists a CRLF edit whose converted content matches the index": {
     setup: crlfEdit,
@@ -245,6 +254,36 @@ const cases: Record<string, Case> = {
       write(dir, "g", "edited\n");
     },
     argv: ["stash", "push"],
+  },
+  // Native's merge takes a path's mode and content apart: a mode the index changed since the
+  // stash's base stays staged, and the stash's content is written with it.
+  "stash pop keeps a staged chmod +x and writes the stash's content with it": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o644, 0o755);
+    },
+    argv: ["stash", "pop"],
+  },
+  "stash apply --index keeps a staged chmod +x and writes the stash's content with it": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o644, 0o755);
+    },
+    argv: ["stash", "apply", "--index"],
+  },
+  "stash pop keeps a staged chmod -x over a file the stash edits": {
+    setup(git, dir) {
+      stagedModeOver(git, dir, 0o755, 0o644);
+    },
+    argv: ["stash", "pop"],
+  },
+  "stash pop keeps a chmod staged with update-index under core.fileMode false": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.filemode", "false");
+      write(dir, "f", "f\nstashed\n");
+      git("stash", "-q");
+      git("update-index", "--chmod=+x", "f");
+    },
+    argv: ["stash", "pop"],
   },
   "stash push resets a retargeted symbolic link": {
     setup(git, dir) {
@@ -818,6 +857,34 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Ob
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/**
+ * A stash that deletes `f` while the index has staged a change of its mode: native's merge
+ * records a modify/delete conflict and exits 1. Waffle refuses it as a real merge before writing
+ * anything, with exit 1, and keeps the staged mode, the file and the stash; it used to delete
+ * `f`, and the staged mode with it, and drop the stash.
+ */
+test("stash pop that deletes a file whose mode is staged keeps it, the mode and the stash", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+  try {
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    base(git, dir);
+    git("rm", "-q", "f");
+    git("stash", "-q");
+    chmodSync(join(dir, "f"), 0o755);
+    git("add", "f");
+    const stash = git("rev-parse", "stash@{0}");
+    const result = await waffle(dir, ["stash", "pop"]);
+    assert.deepEqual([result.status, result.stderr], [1, "git: local changes would be overwritten\n"]);
+    assert.equal(git("ls-files", "--stage", "f"), "100755 6a69f92020f5df77af6e8813ff1232493383b708 0\tf\n");
+    assert.equal(lstatSync(join(dir, "f")).mode & 0o777, 0o755);
+    assert.equal(readFileSync(join(dir, "f"), "utf8"), "f\n");
+    assert.equal(git("rev-parse", "stash@{0}"), stash);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {

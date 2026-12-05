@@ -976,6 +976,26 @@ function clearStash(context: GitContext) {
  * paths is staged as native `unstage_changes_unless_new` leaves it: as its base had it, or, new
  * in the stash, added; with `--index`, as the stash's index had it.
  */
+/**
+ * The stash's writes as native's merge makes them where the index changed only a path's mode
+ * since the stash's base, as a staged `chmod +x` does. merge-ort merges the mode and the content
+ * apart, so the path gets the stash's content with the index's mode. A mode both changed
+ * differently, or a path the stash deletes, would need a real merge, which Waffle refuses. Returns
+ * `writes` itself where nothing changes, else a copy whose changed entries are new objects.
+ */
+function mergeModes(writes: readonly StashChange[], indexed: ReadonlyMap<string, TreeFile>) {
+  if (!writes.some(({ path, base }) => base && indexed.get(path)?.mode !== base.mode)) return writes;
+  return writes.map((change) => {
+    const { path, base, work } = change;
+    const staged = indexed.get(path);
+    if (!base || !staged || staged.mode === base.mode) return change;
+    const executable = regular(base) && regular(staged) && regular(work);
+    if (!executable || (work.mode !== base.mode && work.mode !== staged.mode))
+      throw new GitFailure("local changes would be overwritten", 1);
+    return { ...change, work: { oid: work.oid, mode: staged.mode } };
+  });
+}
+
 export async function applyStash(context: GitContext, oid: string, restoreIndex: boolean) {
   const { commit } = await git.readCommit({ ...context, oid });
   const [base, index, untracked] = commit.parent;
@@ -1004,7 +1024,8 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     stashIndex !== (await writeTree(context, indexed));
   if (ownIndex) requireIndexApplies(indexed, changes);
   else requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
-  const obstacles = await classifyWrites(context, rows, writes);
+  const merged = ownIndex ? writes : mergeModes(writes, indexed);
+  const obstacles = await classifyWrites(context, rows, merged);
   requireRemovable(obstacles);
   const refused = ownIndex ? await resetToHead(context, rows) : undefined;
   if (refused) throw await fail(refused);
@@ -1017,9 +1038,10 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   else {
     // The reset changed the index, which the local-change check reads.
     const current = ownIndex ? await classifyWrites(context, rows, writes) : obstacles;
-    await mergeWorktree(context, oid, rows, writes, current, fail);
+    const remoded = merged.filter((change, at) => change !== writes[at]);
+    await mergeWorktree(context, oid, rows, { writes: merged, remoded }, current, fail);
   }
-  await restage(context, changes, restoreIndex);
+  await restage(context, changes, ownIndex ? undefined : indexed);
   const restored = await restoreUntracked();
   if (restored) throw new GitFailure(restored, 128, true);
 }
@@ -1033,7 +1055,7 @@ async function mergeWorktree(
   context: GitContext,
   oid: string,
   rows: readonly git.StatusRow[],
-  writes: readonly StashChange[],
+  { writes, remoded }: { readonly writes: readonly StashChange[]; readonly remoded: readonly StashChange[] },
   obstacles: WriteObstacles,
   fail: (message: string) => Promise<GitFailure>,
 ) {
@@ -1047,10 +1069,10 @@ async function mergeWorktree(
     await withRefLock(context, "AUTO_MERGE", (lock) => lock.update(result));
   } catch (error) {
     if (!(error instanceof RefLockFailure)) throw error;
-    await keepIndex(context, () => writeWorktree(context, oid, writes, rows, aliased));
+    await keepIndex(context, () => writeWorktree(context, oid, writes, rows, aliased, remoded));
     throw await fail(`error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\n`);
   }
-  await writeWorktree(context, oid, writes, rows, aliased);
+  await writeWorktree(context, oid, writes, rows, aliased, remoded);
 }
 
 /**
@@ -1191,6 +1213,7 @@ async function writeWorktree(
   writes: readonly StashChange[],
   rows: readonly git.StatusRow[],
   aliased: readonly string[],
+  remoded: readonly StashChange[],
 ) {
   if (!writes.length) return;
   const listed = new Set(rows.map(([path]) => path));
@@ -1200,6 +1223,13 @@ async function writeWorktree(
   const filepaths = writes.map(({ path }) => path);
   // The checkout analyzes every path before it writes one, and refuses a conflict first.
   await checkoutWorktree(context, { ref: oid, noUpdateHead: true, filepaths });
+  // The checkout wrote the stash's mode; a path whose mode the merge takes from the index is
+  // written again with it, as native's checkout of the merged tree writes it.
+  for (const { path, work } of remoded) {
+    if (!work) continue;
+    await files.rm(`${context.dir}/${path}`);
+    await createFile(context, { path, mode: work.mode, oid: work.oid });
+  }
 }
 
 /**
@@ -1273,13 +1303,25 @@ const NO_STATS = {
 };
 
 /**
- * The checkout staged each changed path's work-tree file; stage what native leaves instead.
- * Returns the entries as the checkout left them, which are native's merge result.
+ * What native leaves staged at a path the stash changes: with `--index` and the stash's own
+ * index, that index's entry; otherwise, as `unstage_changes_unless_new` resets it, the entry the
+ * apply started from (`before`), which keeps a staged mode, or the stash's file where the path is
+ * new.
+ */
+function restaged({ path, base, work, index }: StashChange, before?: ReadonlyMap<string, TreeFile>) {
+  if (!before) return index;
+  if (!base) return work;
+  return before.get(path) ?? base;
+}
+
+/**
+ * The checkout staged each changed path's work-tree file; stage what native leaves instead (see
+ * `restaged`). Returns the entries as the checkout left them, which are native's merge result.
  */
 async function restage(
   context: GitContext,
   changes: readonly StashChange[],
-  restoreIndex: boolean,
+  before: ReadonlyMap<string, TreeFile> | undefined,
 ) {
   const files = new FileSystem(context.fs);
   const merged = new Map<string, TreeFile>();
@@ -1287,8 +1329,9 @@ async function restage(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     (staged) => {
       for (const { path, mode, oid } of staged.entriesFlat) merged.set(path, { mode, oid });
-      for (const { path, base, work, index } of changes) {
-        const entry = restoreIndex ? index : (base ?? work);
+      for (const change of changes) {
+        const { path, work } = change;
+        const entry = restaged(change, before);
         if (sameFile(entry, work)) continue;
         staged.delete({ filepath: path });
         if (!entry) continue;
