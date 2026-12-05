@@ -20,6 +20,37 @@ Worker.prototype.postMessage = function (
   }
   return Reflect.apply(send, this, [message, options]);
 };
+/** Source-wait completions held from the relay while `holding`, in arrival order. */
+let holding = false;
+const held: { worker: Worker; event: MessageEvent }[] = [];
+const handlers = new WeakMap<Worker, ((event: MessageEvent) => void) | null>();
+const workerHandler = workerOnmessage();
+Object.defineProperty(Worker.prototype, "onmessage", {
+  configurable: true,
+  get(this: Worker) {
+    return handlers.get(this) ?? null;
+  },
+  set(this: Worker, value: ((event: MessageEvent) => void) | null) {
+    handlers.set(this, value);
+    workerHandler.set!.call(this, value ? (event: MessageEvent) => deliver(this, event) : null);
+  },
+});
+
+/** Passes a blocking child Worker's completion to the relay, or holds it for `release`. */
+function deliver(worker: Worker, event: MessageEvent): void {
+  if (!holding) return handlers.get(worker)?.(event);
+  held.push({ worker, event });
+  if (held.length === 1) globalThis.postMessage({ type: "held" });
+}
+
+function workerOnmessage(): PropertyDescriptor {
+  for (let proto: object | null = Worker.prototype; proto; proto = Object.getPrototypeOf(proto)) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "onmessage");
+    if (descriptor?.set) return descriptor;
+  }
+  throw new Error("Worker has no onmessage accessor");
+}
+
 globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
   timers++;
   return Reflect.apply(timer, globalThis, args);
@@ -40,16 +71,28 @@ globalThis.onmessage = (
     globalThis.postMessage({ type: "entered" });
     return;
   }
+  if (data.probe === "hold") holding = true;
+  if (data.probe === "release") return report("release", undefined, release());
   report(data.probe);
 };
 
-function report(type: string, elapsed?: number): void {
+/** Delivers every held completion and returns how many there were. */
+function release(): number {
+  holding = false;
+  const released = held.splice(0);
+  for (const { worker, event } of released) handlers.get(worker)?.(event);
+  return released.length;
+}
+
+function report(type: string, elapsed?: number, released?: number): void {
   globalThis.postMessage({
     type,
     registrations,
     timers,
     sources: Array.from(sources.values()),
     elapsed,
+    held: held.length,
+    released,
   });
 }
 
