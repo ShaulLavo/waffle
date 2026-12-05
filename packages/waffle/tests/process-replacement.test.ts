@@ -123,6 +123,8 @@ async function fixture(
       | import("../proc/types.js").ProcessHandle
       | Promise<import("../proc/types.js").ProcessHandle>;
     hostOnly?: boolean;
+    /** Guest pipe notices never leave the guest, as if still in flight on its port. */
+    dropNotices?: boolean;
     shared?: boolean;
     typed?: boolean;
     processKind?: "process" | "thread";
@@ -275,6 +277,7 @@ async function fixture(
   // Every guest pipe host here posts its notices on its image's attachment port.
   const pipeNotice = (owner: WorkerProcessOwner | undefined) => (handle: PipeEndpointHandle) => {
     if (!owner) throw new Error("a guest pipe host needs its image's owner channel");
+    if (options.dropNotices) return;
     ownerAttachmentPort(owner).postPipe(handle);
   };
   const rootHost = new WorkerPipeHost({
@@ -284,7 +287,7 @@ async function fixture(
   });
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: rootHost.registry.handle() };
   const spawned: number[] = [];
-  const launches: HeldLaunches = { holding: false, held: [] };
+  const launches: HeldLaunches = { holding: false, held: [], posted: [] };
   /** A guest image's owner channel, as its Worker bootstrap carries it. */
   function ownerChannel(transport: WorkerProcessTransport): WorkerProcessOwner | undefined {
     const worker = workers.findLast(
@@ -425,12 +428,15 @@ async function fixture(
     close,
     holdLaunches,
     deliverLaunch,
+    /** Every page-to-owner message, in posting order. */
+    posted: launches.posted,
   };
 }
 
 interface HeldLaunches {
   holding: boolean;
   readonly held: MessageEvent[];
+  readonly posted: unknown[];
   page?: (event: MessageEvent) => void;
 }
 
@@ -446,8 +452,10 @@ function holdableOwner(worker: Worker, launches: HeldLaunches): Worker {
     else launches.page?.(event);
   };
   return {
-    postMessage: (message: unknown, transfer: Transferable[]) =>
-      worker.postMessage(message, transfer),
+    postMessage: (message: unknown, transfer: Transferable[]) => {
+      launches.posted.push(message);
+      worker.postMessage(message, transfer);
+    },
     terminate: () => worker.terminate(),
     set onmessage(handler: ((event: MessageEvent) => void) | null) {
       launches.page = handler ?? undefined;
@@ -833,6 +841,36 @@ test("exec preserves aliases, pipe flags and EOF continuity while closing omitte
     expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
     reader.close();
     omittedReader.close();
+  } finally {
+    await f.close();
+  }
+});
+
+test("an exec successor names an inherited pipe its predecessor's notice never delivered", async () => {
+  // The successor is a new image with its own lane: the predecessor's notices never count for
+  // it. Its pipes reach the owner's directory through the page's exec import instead, on the
+  // same page-to-owner port and before the successor image is registered.
+  const f = await fixture({ dropNotices: true });
+  try {
+    const [reader, writer] = f.caller.host.createPipe();
+    const fd = f.caller.fds.open(writer, 0n, 0n);
+    await f.flush(f.pid);
+    await f.replace(request({ fds: [{ parent: fd, child: 7 }] }));
+    const id = writer.handle().id;
+    const posted = f.posted as { type?: string; key?: number; pipe?: { id?: string } }[];
+    const registered = posted.findIndex((m) => m.type === "pipe-register" && m.pipe?.id === id);
+    const successor = posted.findLastIndex((m) => m.type === "image");
+    expect(registered).toBeGreaterThanOrEqual(0);
+    expect(registered).toBeLessThan(successor);
+    const child = f.caller.service.spawn(f.pid, {
+      ...request({ fds: [{ parent: 7, child: 1 }] }),
+      job: -1,
+    });
+    expect(child).toBeGreaterThan(0);
+    await f.flush(f.pid);
+    f.caller.fds.close(7);
+    writer.close();
+    reader.close();
   } finally {
     await f.close();
   }
