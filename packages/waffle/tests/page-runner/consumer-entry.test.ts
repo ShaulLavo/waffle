@@ -498,33 +498,37 @@ class ClockDriver extends FakeDriver {
   }
 }
 /**
- * Hang caps in real time, not speed checks: the mocked clock never advances on its own. When the
- * run cap fires, the run is aborted and the fake halts, so no navigation starts again. A cleanup
- * document already open is bounded by the suite's 15 s cleanup operation allowance, and driver
- * stop by `cleanupTimeoutMs`. The test timeout sits above their sum, so the test always joins
- * the run itself.
+ * Hang caps in real time, not speed checks: the mocked clock never advances on its own. A row takes
+ * about 0.15 s on an idle host and over 20 s on a heavily loaded one, so the run cap leaves room
+ * for a slow but valid cleanup. When it fires, the run is aborted and the fake halts, so no
+ * navigation starts again. A cleanup document already open is bounded by the suite's 15 s cleanup
+ * operation allowance, and driver stop by `cleanupTimeoutMs`. The test timeout sits above their
+ * sum, so the test always joins the run itself.
  */
-const clockRunCapMs = 10_000;
+const clockRunCapMs = 60_000;
 const suiteCleanupAllowanceMs = 15_000;
 const clockCleanupTimeoutMs = 1_000;
 const clockTestTimeoutMs = clockRunCapMs + suiteCleanupAllowanceMs + clockCleanupTimeoutMs + 10_000;
+/** The only failures a clock row may record: its own deadline, never a cleanup it cut short. */
+const clockFailure = /^(result|run)-timeout$/;
 /** What a clock row's joined run must show. */
 function expectClockRun(result: SuiteResult, d: ClockDriver, exit: number, hold: boolean): void {
   expect(result.exit).toBe(exit);
+  // A capped or stalled cleanup records `host`, `interrupted` or `storage-cleanup` beside the deadline.
+  expect(result.failures.filter((f) => !clockFailure.test(f.category))).toEqual([]);
+  expect(result.cleanup.session.status).toBe("confirmed");
+  expect(result.cleanup.storage.status).toBe("confirmed");
+  expect(result.cleanup.scratch.status).toBe("confirmed");
   // Only an expired run may refuse the late report, and only as an expired document.
   if (exit === 0) expect(d.lateRejection).toBeUndefined();
   if (d.lateRejection) expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
-  if (exit === 2)
-    expect(result.failures.some((f) => /result-timeout|run-timeout/.test(f.category))).toBe(true);
+  if (exit === 2) expect(result.failures.some((f) => clockFailure.test(f.category))).toBe(true);
   if (!hold) return;
   expect(d.lateRejection).toEqual({
     kind: "doc-complete",
     error: "Error: Fake reporter rejected 410",
   });
   expect(d.stopCalls).toBe(1);
-  expect(result.cleanup.session.status).toBe("confirmed");
-  expect(result.cleanup.storage.status).toBe("confirmed");
-  expect(result.cleanup.scratch.status).toBe("confirmed");
 }
 for (const [navigation, resultDelay, exit, hold] of [
   [20_000, 85_000, 0, false],
@@ -562,9 +566,9 @@ for (const [navigation, resultDelay, exit, hold] of [
             () => d,
             options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
           );
+          expectClockRun(result, d, exit, hold);
           // The cap only bounds a hang: a run it ended says nothing about the clock under test.
           expect(capped).toBe(false);
-          expectClockRun(result, d, exit, hold);
         } finally {
           clearTimeout(cap);
           d.halt();
