@@ -91,12 +91,38 @@ setDefaultTimeout(20_000);
 let clients = 0;
 /**
  * The member's Worker takes its lifetime locks before guest code, as browser/worker.ts does,
- * and reports its lock client id on its port.
+ * reports its lock client id on its port and waits for the owner's acknowledgement. With
+ * `withheld` (see `withholdReports`) the owner never reads the report, so the agent waits
+ * forever; this then resolves once the report was sent.
  */
-async function startAgent(request: MemoryGroupMemberRequest): Promise<string> {
+async function startAgent(
+  request: MemoryGroupMemberRequest,
+  withheld?: readonly MessageEvent[],
+): Promise<string> {
   const client = `agent-${++clients}`;
-  await locks.as(client, () => holdMemberLifetime(request));
+  const running = locks.as(client, () => holdMemberLifetime(request));
+  if (!withheld) {
+    await running;
+    return client;
+  }
+  let failure: unknown;
+  running.catch((error: unknown) => (failure = error));
+  await until(() => failure !== undefined || withheld.length > 0, "the agent sent its report");
+  if (failure !== undefined) throw failure;
   return client;
+}
+
+/**
+ * Keeps every message the owner's end of a member's port receives from the owner, as a Firefox
+ * report can arrive only after the page stopped the Worker. Private on purpose: test-only.
+ */
+function withholdReports(owner: MemoryGroupOwner, lease: MemberLease) {
+  const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
+  const port = Reflect.get(member, "port") as MessagePort;
+  const deliver = port.onmessage!;
+  const held: MessageEvent[] = [];
+  port.onmessage = (event) => held.push(event);
+  return { held, deliver: (event: MessageEvent) => deliver.call(port, event) };
 }
 
 /** Private on purpose: whether the owner received the member's client id report. */
@@ -123,15 +149,15 @@ function group() {
   const owner = groups.owner(leader.group)!;
   let pid = 2;
   /**
-   * Admits and launches a member whose agent runs, so it holds its lifetime locks. `report`
-   * false closes the port first, so the owner never learns the agent's client id.
+   * Admits and launches a member whose agent holds its lifetime locks. `report` false keeps its
+   * report from the owner, so the owner never learns the agent's client id.
    */
   const join = async (report = true) => {
     const lease = groups.admit(pid++, "d", leader.group);
     const { request } = lease.launch();
-    if (!report) request.port.close();
-    const agent = await startAgent(request);
-    if (report) await until(() => identified(owner, lease), "the owner has the client id");
+    const withheld = report ? undefined : withholdReports(owner, lease).held;
+    const agent = await startAgent(request, withheld);
+    if (report) expect(identified(owner, lease)).toBe(true);
     request.port.close();
     return { lease, request, agent };
   };
@@ -435,6 +461,36 @@ test("before the client id report, any queued request delays the proof", async (
   end();
 });
 
+test("a member's agent runs guest code only once the owner has its client id", async () => {
+  const { groups, owner, stop, end } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  const ran = locks.as("agent-acked", () => holdMemberLifetime(request));
+  expect(await ran.then(() => identified(owner, lease))).toBe(true);
+  request.port.close();
+  stop(lease);
+  locks.exit("agent-acked");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  end();
+});
+
+test("an agent stopped before the owner read its client id never runs guest code", async () => {
+  const { groups, owner, stop, end } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  const { held, deliver } = withholdReports(owner, lease);
+  let ran = false;
+  void locks.as("agent-late", () => holdMemberLifetime(request)).then(() => (ran = true));
+  await until(() => held.length === 1, "the report reached the owner's port");
+  stop(lease);
+  deliver(held[0]!);
+  await settle();
+  expect(ran).toBe(false);
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  end();
+});
+
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
   const { groups, owner } = group();
   const quiet = groups.admit(10, "d", owner.handle);
@@ -487,9 +543,8 @@ test("anchors the owner could not take leave the member's pages withheld", async
   const lease = groups.admit(10, "d", owner.handle);
   const { request } = lease.launch();
   locks.refuse = () => false;
-  request.port.close();
   // The arm went out with the launch; the member still runs, but nothing can prove its exit.
-  const agent = await startAgent(request);
+  const agent = await startAgent(request, withholdReports(owner, lease).held);
   const [page] = op(lease, GroupOp.GROW, 1);
   stop(lease);
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 1 });
@@ -654,8 +709,8 @@ const draining = {
 async function soleMember(groups: MemoryGroups) {
   const only = groups.admit(1, "d", "new");
   const { request } = only.launch();
-  request.port.close();
-  return { only, agent: await startAgent(request) };
+  const { held } = withholdReports(groups.owner(only.group)!, only);
+  return { only, agent: await startAgent(request, held) };
 }
 
 test("the last exit proof releases a drained group without any snapshot() call", async () => {

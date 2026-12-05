@@ -23,6 +23,7 @@ import {
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
   controlBytes,
+  type GroupLifetimeAck,
   type GroupLifetimeMessage,
   type GroupRequestMessage,
   type MemoryGroupMemberRequest,
@@ -266,6 +267,8 @@ export interface MemberLease {
 
 const SMALL_REGION = 32 * 1024;
 const UNIT = 16;
+
+const identified: GroupLifetimeAck = Object.freeze({ identified: true });
 
 function lifetimeReport(data: unknown): data is GroupLifetimeMessage {
   return (
@@ -538,6 +541,8 @@ export class MemoryGroupOwner {
     if (!this.receives(member) || !member.reply) return;
     if (lifetimeReport(data)) {
       member.lifetime?.identify(data.lifetime);
+      // The agent runs guest code only after this, so the proof never waits on its id.
+      member.port?.postMessage(identified);
       return;
     }
     if (

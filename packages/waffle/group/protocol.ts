@@ -42,6 +42,14 @@ export interface GroupLifetimeMessage {
   readonly lifetime: string;
 }
 
+/**
+ * The owner's only message on a member port: it recorded the client id of
+ * {@link GroupLifetimeMessage}. The member runs no guest code before it arrives.
+ */
+export interface GroupLifetimeAck {
+  readonly identified: true;
+}
+
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
 export const REPLY_WORDS = 9;
 
@@ -84,8 +92,9 @@ export interface MemoryGroupMemberRequest {
   /**
    * Web Locks this incarnation's agent holds from before guest code until its thread exits: it
    * queues on the owner-held anchors and holds the exit lock, then reports its lock client id
-   * (`GroupLifetimeMessage`). The owner returns the member's pages only once the anchors prove
-   * the exit (group/lifetime.ts, `LifetimeAnchors`). Absent where the owner has no Web Locks
+   * (`GroupLifetimeMessage`) and waits for the owner's `GroupLifetimeAck` before guest code. The
+   * owner returns the member's pages only once the anchors prove the exit (group/lifetime.ts,
+   * `LifetimeAnchors`). Absent where the owner has no Web Locks
    * API (Bun), which keeps release at the stop receipt.
    */
   readonly lifetime?: LifetimeArm;

@@ -334,6 +334,14 @@ stop receipt. Pages then take one of two paths:
   queued on it, checked on every hint and every 2 s. A worker that starts after its incarnation
   was closed refuses to run, so the owner no longer keeps a never-started member's exit lock, which
   a guest could steal. Losing both anchors counts in `exitFailures` and the memory stays withheld.
+- Unidentified agents (fixed 2026-12-05). The worker ran guest code right after posting its client
+  id, and Firefox can deliver that report after the page stopped the worker, when the owner has
+  already closed the port. The owner then counted every client's queued anchor requests as the
+  agent's, so a guest that queued on both anchors and stayed kept the exit unproven. The worker
+  now waits for the owner's acknowledgement before guest code. Tests: `a member's agent runs guest
+  code only once the owner has its client id`, `an agent stopped before the owner read its client
+  id never runs guest code`, and the `queue-anchors` browser case, which now queues before the
+  worker starts.
 - Dead handles (fixed 2026-11-17, after bun-wasm PR 900's flake). A region whose last live
   holder, pin and publication are gone loses its handle at once (`maybeFree`), as before PR 548;
   only its memory waits for the exit proof, counted in `quarantinedBytes` until `reuse` releases

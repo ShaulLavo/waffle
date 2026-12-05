@@ -701,3 +701,28 @@ Fix direction: give the deadline mode a timeout with a startup margin, about 2 s
 subprocess hang caps, named as a constant with its reason, instead of 100 ms that races startup.
 The test keeps asserting the deadline outcome: the supervisor exits non-zero, the detached browser
 is gone and the scratch directories are removed.
+
+## Firefox queue-anchors exit never proven, 2026-12-05
+
+Status: Fixed.
+
+`packages/waffle/tests/running-member-reuse-browser-runner.ts chromium firefox` failed with
+`queue-anchors 1: 1 exits never proven` in the "Browser and libc" job of run 47523863090
+(job 145688098325) on PR 1006. Firefox proved 5 of 6 exits; the sixth ran into the 10 s cap with
+its thread stopped and the exit not counted as unprovable.
+
+Cause: the member's worker reported its Web Lock client id on its private port and started guest
+code at once. Firefox routes a transferred port through its parent process, while the worker's
+own `postMessage` goes straight to the page, so the report can arrive after the page has
+terminated the worker and released the incarnation, which closes the port and drops it. Pinned to
+2 cores with 4 busy loops, the report arrived after the worker's "running" message in 113 of 200
+Firefox runs (up to 51 ms later) and 0 of 200 Chromium runs. Without the id the owner counts every
+client's queued requests on the anchors, so the attacker that queues on both and stays kept the
+exit unproven.
+
+Fix: the owner acknowledges the report on the port, and `holdMemberLifetime` waits for that before
+any guest code. The `queue-anchors` case now queues before the worker starts, so the page never
+yields between "running" and the stop. With that case and main's `group/` code, Firefox failed 50
+of 60 runs under the same load, each with no client id at the stop; with the fix 0 of 120 Firefox
+and 0 of 120 Chromium runs failed. Two unit cases in `tests/memory-group-exit-lock.test.ts` fail
+on the old code and pass with the fix.
