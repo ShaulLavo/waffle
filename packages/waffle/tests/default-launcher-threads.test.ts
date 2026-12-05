@@ -162,7 +162,7 @@ test("a method-style script hook runs with its program as receiver", async () =>
   const { exit, output } = await hookedScript(
     runtime,
     {
-      launch(this: PackageProgram, context, service, fallback) {
+      launch(this: PackageProgram, ...[context, service, fallback]: Parameters<ProgramLaunch>) {
         seen.push(this.path);
         return fallback(context, service);
       },
