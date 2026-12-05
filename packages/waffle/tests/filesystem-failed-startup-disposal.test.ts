@@ -589,3 +589,23 @@ test("a runtime whose construction fails and whose filesystem cannot stop keeps 
     stops: 2,
   });
 }, 40_000);
+
+test.each(["memory", "indexeddb"] as const)(
+  "dispose after a startup its already-aborted ownership signal abandoned, on %s storage, resolves and frees the page",
+  async (storage) => {
+    if (storage === "indexeddb") withBrowserStorage();
+    let starts = 0;
+    let stops = 0;
+    const Kernel = kernelWorkerClass({ onStart: () => starts++, onStop: () => stops++ });
+    const runtime = createRuntime({
+      filesystem: { storage, name: "aborted" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal: AbortSignal.abort(new Error("startup abandoned")) },
+    });
+    await runtime.filesystem.ready().catch(() => {});
+    // The aborted startup already disposed the filesystem: the runtime's drain has nothing to join.
+    await runtime.dispose();
+    expect(stops).toBe(starts);
+    expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
+  },
+);
