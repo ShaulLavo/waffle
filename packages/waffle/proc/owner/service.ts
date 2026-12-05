@@ -43,6 +43,8 @@ export type OwnerControlMessage =
       readonly commandTransfer?: SharedArrayBuffer;
       /** A guest image's lane and port; a page-hosted image sends `spawn` instead. */
       readonly lane?: SharedArrayBuffer;
+      /** The image's request body region; travels with `lane`. */
+      readonly body?: SharedArrayBuffer;
       readonly port?: MessagePort;
     }
   | { readonly type: "retire-image"; readonly key: number }

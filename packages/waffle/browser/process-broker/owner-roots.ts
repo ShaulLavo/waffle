@@ -1,4 +1,5 @@
 import { bytes } from "../../memory/reservations.js";
+import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { OwnerSpawnRequest } from "../../proc/owner/spawn.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
@@ -40,6 +41,11 @@ export class OwnerRoots {
     { readonly key: number; readonly template: FilesystemIdentity }
   >();
   private readonly templates = new Map<number, FilesystemIdentity>();
+  /**
+   * Request areas allocated when a root was admitted, by root pid, until its image is
+   * registered on them or the root is released.
+   */
+  private readonly areas = new Map<number, OwnerRequestArea>();
   /** Runtime-root and command-root images, registered once per root. */
   private readonly images = new Map<
     number,
@@ -78,6 +84,12 @@ export class OwnerRoots {
         : {}),
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+      allocateGrowable: (initial, maximum) =>
+        options.reservations.buffer("control", {
+          kind: "growable-buffer",
+          initial,
+          maximum: bytes(maximum),
+        }),
       release: (buffer) => options.reservations.release("control", buffer),
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
@@ -108,6 +120,22 @@ export class OwnerRoots {
     return promise;
   }
 
+  /**
+   * Admission's first step for a runtime or command root: charge its image's request area
+   * before the root is installed. A denied charge throws with nothing installed.
+   */
+  reserveArea(pid: number): void {
+    if (this.areas.has(pid)) throw new ProcessError(ProcessErrno.INVAL, "root is already admitted");
+    this.areas.set(pid, this.host.allocateArea());
+  }
+
+  /** Return an area no image was registered on. */
+  dropArea(pid: number): void {
+    const area = this.areas.get(pid);
+    this.areas.delete(pid);
+    if (area) this.host.releaseArea(area);
+  }
+
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
@@ -118,9 +146,15 @@ export class OwnerRoots {
   /** A command root's own image: the page spawns for it with `commandSpawn`. */
   registerCommandImage(transport: WorkerProcessTransport): void {
     const root = this.roots.get(transport.pid)!;
-    this.images.set(transport.pid, {
-      key: this.host.registerHostImage(root.key, transport, root.template),
-    });
+    const area = this.takeArea(transport.pid);
+    this.images.set(transport.pid, this.host.registerHostImage(root.key, transport, root.template, area));
+  }
+
+  private takeArea(pid: number): OwnerRequestArea {
+    const area = this.areas.get(pid);
+    if (!area) throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
+    this.areas.delete(pid);
+    return area;
   }
 
   /** The owner channel of an adopted root's image, registered on first use. */
@@ -130,7 +164,13 @@ export class OwnerRoots {
     const root = this.roots.get(pid);
     if (!root || !transport || existing)
       throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
-    const image = this.host.registerImage(root.key, transport, root.template);
+    const image = this.host.registerImage(
+      root.key,
+      transport,
+      root.template,
+      false,
+      this.takeArea(pid),
+    );
     this.images.set(pid, image);
     return image.channel;
   }
@@ -151,6 +191,7 @@ export class OwnerRoots {
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
   release(pid: number): Promise<boolean> {
+    this.dropArea(pid);
     const root = this.roots.get(pid);
     if (!root) return Promise.resolve(false);
     const image = this.images.get(pid);

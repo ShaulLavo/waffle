@@ -32,7 +32,7 @@ import { ProcessErrno, ProcessError } from "../types.js";
  * word 3 the id of the latest request whose attachment was posted, word 4 the count of pipe
  * notices announced, and word 5 the declared body length.
  */
-const OWNER_LANE_BYTES = 24;
+export const OWNER_LANE_BYTES = 24;
 const RESULT = 2;
 const ATTACHED = 3;
 const ANNOUNCED = 4;

@@ -1,6 +1,11 @@
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
-import { allocateOwnerLane } from "../../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OWNER_LANE_BYTES,
+  type OwnerRequestArea,
+} from "../../proc/owner/lane.js";
 import { sharedSpawnBacking } from "../../proc/owner/backing.js";
 import type {
   OwnerControlMessage,
@@ -19,6 +24,10 @@ import type { SpawnLane } from "./contracts.js";
 export interface ProcessOwnerChannel {
   readonly port: MessagePort;
   readonly lane: SharedArrayBuffer;
+  /** The image's private request body region. */
+  readonly body: SharedArrayBuffer;
+  /** The owner's doorbell sequence, shared by every image. */
+  readonly doorbell: SharedArrayBuffer;
   /** Nonzero once the process owner has faulted: every request fails with EIO. */
   readonly fault: SharedArrayBuffer;
 }
@@ -36,6 +45,8 @@ export interface ProcessOwnerHostOptions {
   };
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
+  /** A charged growable region, charged at its maximum: an image's request body. */
+  allocateGrowable(initial: number, maximum: number): SharedArrayBuffer;
   /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
   release?(buffer: SharedArrayBuffer): void;
   retainAlias?(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean;
@@ -93,6 +104,7 @@ class ProcessOwnerFault extends Error {
  */
 export class ProcessOwnerHost {
   readonly fault: SharedArrayBuffer;
+  readonly doorbell: SharedArrayBuffer;
   private worker?: Worker;
   /** The authority lane's id once opened; the lane is sealed in the kernel at most once. */
   private kernelLane?: number;
@@ -117,7 +129,7 @@ export class ProcessOwnerHost {
   /** Guest-side stop proof for lanes that can be refunded directly. */
   private readonly guestLanes = new Map<
     number,
-    { readonly lane: SharedArrayBuffer; guest: "running" | "unmapped" | "unproven" }
+    { readonly area: OwnerRequestArea; guest: "running" | "unmapped" | "unproven" }
   >();
   private readonly requests = new Map<
     number,
@@ -126,6 +138,31 @@ export class ProcessOwnerHost {
 
   constructor(private readonly options: ProcessOwnerHostOptions) {
     this.fault = options.allocate(4);
+    this.doorbell = options.allocate(OWNER_DOORBELL_BYTES);
+  }
+
+  /**
+   * An image's request area: its lane and body region, charged in the step that admits the
+   * image, before anything is handed over that would need rolling back. Throws, holding nothing,
+   * when the ledger denies either part.
+   */
+  allocateArea(): OwnerRequestArea {
+    const lane = this.options.allocate(OWNER_LANE_BYTES);
+    try {
+      return allocateOwnerRequestArea({
+        lane: () => lane,
+        body: (initial, maximum) => this.options.allocateGrowable(initial, maximum),
+      });
+    } catch (error) {
+      this.options.release?.(lane);
+      throw error;
+    }
+  }
+
+  /** Return an area's charge once neither the owner nor any image can map it. */
+  releaseArea(area: OwnerRequestArea): void {
+    this.options.release?.(area.lane);
+    this.options.release?.(area.body);
   }
 
   get failed(): unknown {
@@ -180,15 +217,16 @@ export class ProcessOwnerHost {
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
     launched = false,
+    area: OwnerRequestArea = this.allocateArea(),
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
-    const lane = allocateOwnerLane(this.options.allocate);
+    const lane = area.lane;
     const { port1, port2 } = new MessageChannelConstructor();
-    if (launched) this.guestLanes.set(key, { lane, guest: "running" });
+    if (launched) this.guestLanes.set(key, { area, guest: "running" });
     this.imagePorts.set(key, port1);
     try {
       this.post(
-        { ...this.image(key, root, transport, filesystem), lane, port: port2 },
+        { ...this.image(key, root, transport, filesystem), lane, body: area.body, port: port2 },
         [port2],
         this.launchBackings.get(transport),
       );
@@ -197,19 +235,38 @@ export class ProcessOwnerHost {
       this.imagePorts.delete(key);
       port1.close();
       port2.close();
-      if (!launched) this.guestLanes.set(key, { lane, guest: "unmapped" });
+      if (!launched) this.guestLanes.set(key, { area, guest: "unmapped" });
       this.imageStopped(key, true);
       throw error;
     }
     this.trackPageImagePort(key, port1);
-    return { key, channel: { port: port1, lane, fault: this.fault } };
+    return {
+      key,
+      channel: { port: port1, lane, body: area.body, doorbell: this.doorbell, fault: this.fault },
+    };
   }
 
-  /** A page-hosted image, such as a command root, that spawns through `spawn`. */
-  registerHostImage(root: number, transport: WorkerProcessTransport, filesystem: VfsIdentity) {
+  /**
+   * A page-hosted image, such as a command root, on the area its admission allocated. It cannot
+   * fail on allocation; it starts the owner on first use. The page is the image's producer, so
+   * its area is unmapped page-side and returns once the owner drops the image.
+   */
+  registerHostImage(
+    root: number,
+    transport: WorkerProcessTransport,
+    filesystem: VfsIdentity,
+    area: OwnerRequestArea,
+  ): { readonly key: number; readonly area: OwnerRequestArea } {
     const key = this.nextKey++;
-    this.post(this.image(key, root, transport, filesystem));
-    return key;
+    this.guestLanes.set(key, { area, guest: "unmapped" });
+    try {
+      this.post({ ...this.image(key, root, transport, filesystem), lane: area.lane, body: area.body });
+      this.start();
+    } catch (error) {
+      this.settleLane(key);
+      throw error;
+    }
+    return { key, area };
   }
 
   /**
@@ -227,7 +284,7 @@ export class ProcessOwnerHost {
     const entry = this.guestLanes.get(key);
     if (!entry || this.ownerBackings.has(key) || entry.guest === "running") return;
     this.guestLanes.delete(key);
-    if (entry.guest === "unmapped") this.options.release?.(entry.lane);
+    if (entry.guest === "unmapped") this.releaseArea(entry.area);
   }
 
   retireImage(key: number): void {

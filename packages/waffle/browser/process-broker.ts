@@ -660,7 +660,15 @@ export class BrowserProcessBroker {
     transport: WorkerProcessTransport,
     options: RuntimeRootOptions,
   ): Promise<void> {
-    this.rootDirectories.adopt(transport, options);
+    // The root image's request area is charged before the root is installed: a denied charge
+    // leaves nothing to roll back.
+    this.owners.reserveArea(transport.pid);
+    try {
+      this.rootDirectories.adopt(transport, options);
+    } catch (error) {
+      this.owners.dropArea(transport.pid);
+      throw error;
+    }
     this.owners.registerRoot(transport);
     if (this.activation) {
       const supervisor = await this.activation;
