@@ -1733,7 +1733,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
-          C_THREADS_RUNTIME_PORT: "4189"
         run: |
           c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
           trap 'rm -rf -- "$c_thread_root"' EXIT
