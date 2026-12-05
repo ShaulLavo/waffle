@@ -289,11 +289,13 @@ rewrite. Repro, base 42c55308 and head interleaved, the whole test process tree 
 
 The `preview1-socket-libc.test.ts` hook already has a 120 s cap on main.
 
-Lead, not yet owned: over a sequential `bun test ./tests` the test process grows from about 42
+Lead, owned by PR 980: over a sequential `bun test ./tests` the test process grows from about 42
 to 240 threads and 1.5 to 2.5 GiB. A synchronous in-process test,
 `tests/terminal-read-fds.test.ts` "real WASI fd 0/1/2 reads and readiness share one foreground
 input cursor", ran 29 s late in such a run on 2026-12-05 (PR 921's gate) and passed 7 of 7, 5
 times out of 5, on its own. Stalls of the whole process, not of one subprocess, fit that growth.
+PR 980 found the thread and descriptor growth: three shared fixtures registered `afterEach` as
+they loaded, so only the first test file that imported each one tore down its Workers.
 
 ## Asset-load recovery worker wait, 2026-12-03
 
