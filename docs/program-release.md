@@ -110,10 +110,11 @@ guest and records the byte offset of the name section and the original function 
 The `Program family release` workflow checks out an annotated `programs-v<version>` tag on
 `main`. The versioned npm runtime tarball must carry that same commit as its `gitHead`. The
 default closure includes base, Git, GitHub CLI, curl, and Python. The Python route builds and
-qualifies CPython, then stages the package against the producer receipt's SHA-256 digest.
+qualifies CPython, then stages the package against the producer receipt's SHA-256 digest. Git is
+GPL-2.0-only, so `allow_copyleft` defaults to `git`.
 
 To qualify and publish all 15 in-repo packages under one tag, set `families` to
-`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `diffutils`.
+`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `git,diffutils`.
 Use the same selection when retrying that tag.
 
 Qualification uploads both the staged source closure and the verified npm closure. The optional

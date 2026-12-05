@@ -67,7 +67,7 @@ describe("artifact-level SPDX license closure", () => {
     expect(closure.components.some((c) => c.role === "cargo-dependency")).toBe(true);
     expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
     expect(closure.selectedBranches).toContain("MIT");
-    expect(closure.selectedBranches).toContain("MIT-open-group");
+    expect(closure.selectedBranches).toContain("X11-distribute-modifications-variant");
     expect(closure.licenseTexts.map((item) => item.path)).toContain("clear/LICENSE.ncurses");
     expect(closure.artifacts).toHaveLength(2);
     expect(closure.artifacts[0]?.effectiveSpdx).toBe(closure.effectiveSpdx);
@@ -242,7 +242,7 @@ describe("artifact-level SPDX license closure", () => {
       manifest,
       artifacts: [],
       inBaseClosure: false,
-      allowCopyleftFamilies: new Set(),
+      allowCopyleftFamilies: new Set(["git"]),
     });
     const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
     expect(npmDeps.length).toBe(56);
@@ -252,8 +252,9 @@ describe("artifact-level SPDX license closure", () => {
     ).toBe(true);
     expect(npmDeps.some((c) => c.name === "simple-get")).toBe(true);
     expect(npmDeps.some((c) => c.name === "readable-stream")).toBe(true);
-    expect(closure.category).toBe("permissive");
-    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(), "git");
+    expect(closure.category).toBe("copyleft");
+    expect(closure.effectiveSpdx).toContain("GPL-2.0-only");
+    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(["git"]), "git");
 
     // Pre-seeded bundled entries must still expand overlapping direct dependencies.
     const overlapRoot = resolve(scratch, "overlap-npm-pkg");

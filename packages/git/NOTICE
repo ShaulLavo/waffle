@@ -1,0 +1,49 @@
+@waffle-os/git
+Copyright (c) 2026 Shaul Lavo. Portions adapted from Git, copyright the Git authors.
+
+This package is licensed under the GNU General Public License, version 2 only
+(SPDX: GPL-2.0-only). LICENSE is Git's COPYING, copied unchanged from Git v2.56.0
+(https://github.com/git/git, revision a018953688f1b10bddf91bff8747068f5f4746a4).
+
+Git is a separate program from the Waffle runtime. Waffle's MIT runtime runs it as a
+process and never imports this package's source.
+
+dist/git-command.js and dist/git-cli.js are built from src/ and the patched
+isomorphic-git that scripts/patch-git-source.ts produces. Notices for the npm
+packages they bundle follow this notice in dist/git.NOTICES.txt.
+
+Adapted Git source
+------------------
+
+Each group below rewrites behaviour from Git v2.56.0 (revision
+a018953688f1b10bddf91bff8747068f5f4746a4, GPL-2.0-only) in TypeScript and lists the
+upstream paths it follows. The Waffle repository's docs/bun-patches.md holds the
+full record; this list follows its Git rows.
+
+scripts/patch-git-source.ts (hunks applied to the bundled isomorphic-git 1.44.5)
+  commit.c, config.c, ctype.c, dir.c, lockfile.c, merge-ort.c, object-file.c,
+  odb/source-loose.c, packfile.c, read-cache.c, refs.c, refs/files-backend.c,
+  refs/packed-backend.c, setup.c, shallow.c, tempfile.c, wrapper.c
+
+src/git-index.ts (add staging)
+  builtin/add.c, read-cache.c
+
+src/git-nested.ts, and the nested-repository handling in src/git-index.ts,
+src/git-command.ts, src/git-stash.ts and src/git-context.ts
+  builtin/add.c, dir.c, object-file.c, read-cache.c, refs.c, refs/files-backend.c,
+  setup.c, wt-status.c
+
+src/git-refs.ts
+  advice.c, builtin/checkout.c, checkout.c, environment.c, object-name.c, odb.c,
+  parse.c, refs.c, refs/files-backend.c, refspec.c, shallow.c
+
+src/git-merge.ts, src/git-history.ts, src/git-stash.ts (merge, commit, checkout and
+switch state)
+  advice.c, branch.c, builtin/checkout.c, builtin/commit.c, builtin/merge.c,
+  sequencer.c, unpack-trees.c, wt-status.c
+
+src/git-convert.ts, src/git-wildmatch.ts, src/git-worktree.ts
+  attr.c, builtin/clean.c, convert.c, symlinks.c, wildmatch.c
+
+src/git-log-format.ts
+  pretty.c, revision.c

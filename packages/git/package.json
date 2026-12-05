@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "description": "Local Git commands for Waffle runtimes, backed by isomorphic-git",
-  "license": "MIT",
+  "license": "GPL-2.0-only",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -12,9 +12,13 @@
   "files": [
     "dist",
     "src",
+    "scripts/build-git.ts",
+    "scripts/patch-git-source.ts",
+    "scripts/git-notices.ts",
     "docs",
     "third-party",
     "LICENSE",
+    "NOTICE",
     "README.md",
     "provenance",
     "package-artifacts.json"

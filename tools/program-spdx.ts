@@ -5,7 +5,7 @@ export type LicenseCategory = "permissive" | "copyleft";
 
 const PERMISSIVE_ORDER = [
   "MIT",
-  "MIT-open-group",
+  "X11-distribute-modifications-variant",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause",

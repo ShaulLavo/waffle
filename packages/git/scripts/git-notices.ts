@@ -19,8 +19,7 @@ for (const input of inputs) {
   const packagePath = segments.slice(0, segments[0].startsWith("@") ? 2 : 1).join("/");
   packages.add(resolve(input.slice(0, marker + 13), packagePath));
 }
-let notices =
-  "# Local Git dependency notices\n\nGenerated from the browser bundle by npm run notices:git.\n";
+let notices = `${await readFile("NOTICE", "utf8")}\n# Local Git dependency notices\n\nGenerated from the browser bundle by npm run notices:git.\n`;
 for (const directory of Array.from(packages).sort()) {
   const manifest: unknown = JSON.parse(await readFile(resolve(directory, "package.json"), "utf8"));
   assert.ok(

@@ -303,7 +303,7 @@ describe("content-addressed corresponding source archive", () => {
       manifest,
       artifacts: [],
       inBaseClosure: false,
-      allowCopyleftFamilies: new Set(),
+      allowCopyleftFamilies: new Set(["git"]),
     });
     const outDir = resolve(scratch, "git-source-out");
     const receipt = buildCorrespondingSourceArchive({
