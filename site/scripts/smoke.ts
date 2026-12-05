@@ -363,6 +363,11 @@ async function checkHome(browser: Browser, engine: string, viewport: Viewport) {
         `${label}: missing link to ${doc}`,
       );
     }
+    const removedLinks = links.filter((href) => {
+      const target = new URL(href, url);
+      return target.origin === origin && /^\/old(\/|$)/.test(target.pathname);
+    });
+    assert.deepEqual(removedLinks, [], `${label}: links to the removed /old/ page`);
     await checkCompareReachable(page, label);
     if (!viewport.touch) {
       await page.setViewportSize({ width: 640, height: 900 });
@@ -455,9 +460,13 @@ async function checkMissing(browser: Browser, engine: string, viewport: Viewport
   try {
     const response = await page.goto(new URL("no-such-page/", url).href, { waitUntil: "load" });
     assert.equal(response?.status(), 404, `${label}: status ${response?.status()}`);
-    // The previous landing page was removed; its old address must stay a plain 404.
-    const removed = await page.request.get(new URL("old/", url).href);
+    // The previous landing page was removed; its address answers the designed 404 directly.
+    const removed = await page.request.get(new URL("old/", url).href, { maxRedirects: 0 });
     assert.equal(removed.status(), 404, `${label}: /old/ status ${removed.status()}`);
+    assert.ok(
+      (await removed.text()).includes("<title>Page not found"),
+      `${label}: /old/ is not the designed 404 page`,
+    );
     const page404 = await page.evaluate(() => ({
       lang: document.documentElement.lang,
       title: document.title,
