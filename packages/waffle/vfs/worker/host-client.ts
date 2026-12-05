@@ -784,22 +784,28 @@ export class VfsWorkerHostClient {
       name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
     // A kernel that ended its watches answers a later watch with no iterator: it ends at once.
     let opened: Promise<number | undefined> | undefined;
+    let closed = false;
     const open = () => {
       opened ??= this.callRemote(handle, name, sent).then((it) =>
         it === undefined ? undefined : this.handleOf(it),
       );
       return opened;
     };
+    const onAbort = () => void finish();
+    // Ending closes the iterator an open produced. An open that failed reported it to the read
+    // that started it, and one never started has nothing to close.
     const finish = async () => {
-      const it = await open();
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+      const it = await opened?.catch(() => undefined);
       if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
       return { done: true as const, value: undefined };
     };
-    signal?.addEventListener("abort", () => void finish(), { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     const iterator = {
       next: async () => {
-        const it = signal?.aborted ? undefined : await open();
-        if (it === undefined) return finish();
+        const it = closed || signal?.aborted ? undefined : await open();
+        if (it === undefined || closed || signal?.aborted) return finish();
         return this.callRemote(it, "next", []);
       },
       return: finish,
