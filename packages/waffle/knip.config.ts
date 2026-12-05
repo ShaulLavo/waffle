@@ -72,6 +72,8 @@ export default {
         "tests/page-runner/key-press-controls-native.ts",
         "tests/page-runner/browser-controls-suite.ts",
         "tests/page-runner/browser-controls-process-fixture.ts",
+        // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
+        "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
