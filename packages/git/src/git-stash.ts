@@ -10,7 +10,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { trustsExecutableBit, trustsSymlinks } from "./git-convert";
+import { ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
 import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
@@ -487,11 +487,15 @@ async function classifyWrites(
   rows: readonly git.StatusRow[],
   writes: readonly StashChange[],
 ) {
-  const status = new Map(rows.map((row) => [row[0], row]));
+  const key = await nameKey(context);
+  const rowsByName = new Map(rows.map((row) => [key(row[0]), row]));
+  const status = (path: string) => rowsByName.get(key(path));
   // Native's merge refuses a directory holding a file status lists as untracked.
-  const holds = directories(
+  const untrackedDirectories = directories(
     rows.filter(([, head, work, stage]) => head === 0 && stage === 0 && work !== 0).map(([path]) => path),
   );
+  const holding = new Set(Array.from(untrackedDirectories, key));
+  const holds = (path: string) => holding.has(key(path));
   const staged = await indexEntries(context);
   const changed: string[] = [];
   const untracked: string[] = [];
@@ -499,7 +503,7 @@ async function classifyWrites(
   const here = once(() => worktreeCwd(context));
   const leading = leadingBlocks(context, status);
   for (const { path, work: stashed } of writes) {
-    const [, head, work] = status.get(path) ?? [path, 0, 0, 0];
+    const [, head, work] = status(path) ?? [path, 0, 0, 0];
     const blocked = await leading(path);
     if (blocked?.found === "unsafe") kept.unsafe.push(blocked.dir);
     else if (blocked) untracked.push(blocked.dir);
@@ -558,7 +562,7 @@ function overwriteRefusals({ changed, untracked, lost, cwd: here }: WriteObstacl
  * the merge as untracked work it would overwrite, named by its own path. Waffle refuses any other,
  * an ignored one included, where native removes it. Each leading directory is read once.
  */
-function leadingBlocks(context: GitContext, status: ReadonlyMap<string, git.StatusRow>) {
+function leadingBlocks(context: GitContext, status: StatusOf) {
   const seen = new Map<string, Promise<Leading>>();
   const verdict = (dir: string) => {
     let known = seen.get(dir);
@@ -581,13 +585,33 @@ type Leading = "absent" | "directory" | "untracked" | "unsafe";
 async function leadingVerdict(
   context: GitContext,
   dir: string,
-  status: ReadonlyMap<string, git.StatusRow>,
+  status: StatusOf,
 ): Promise<Leading> {
   const stats = await lstatIfThere(context, dir);
   if (!stats) return "absent";
   if (stats.isDirectory()) return "directory";
-  const [, head, work] = status.get(dir) ?? [dir, 0, 0, 0];
+  const [, head, work] = status(dir) ?? [dir, 0, 0, 0];
   return head === 0 && work !== 0 ? "untracked" : "unsafe";
+}
+
+/** A path's status row, found as native finds the work-tree name (see `nameKey`). */
+type StatusOf = (path: string) => git.StatusRow | undefined;
+
+/**
+ * How native compares work-tree names. With `core.ignoreCase` on a case-insensitive filesystem,
+ * its `lstat` finds the untracked `N` at the stash's `n`, and its `icase` index and directory
+ * lookups fold ASCII letters to match them. On a filesystem that keeps both names apart, `lstat`
+ * finds nothing at `n` and native writes it beside `N`, whatever the setting says.
+ */
+async function nameKey(context: GitContext) {
+  if (!ignoresCase(context.fs) || !(await foldsNames(context))) return (path: string) => path;
+  return (path: string) => path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
+/** Whether the work tree finds `.git` as `.GIT`, one entry under both names. */
+async function foldsNames(context: GitContext) {
+  const [exact, folded] = await Promise.all([lstatIfThere(context, ".git"), lstatIfThere(context, ".GIT")]);
+  return exact !== undefined && folded?.ino === exact.ino && folded.dev === exact.dev;
 }
 
 /** The work-tree entry at `path`, not followed; only a missing one is undefined. */
@@ -615,11 +639,11 @@ async function directoryInTheWay(
   context: GitContext,
   path: string,
   stashed: TreeFile,
-  holds: ReadonlySet<string>,
+  holds: (path: string) => boolean,
   here: () => Promise<string | undefined>,
 ) {
   const gitlink = stashed.mode === GITLINK;
-  if (holds.has(path) && !gitlink) return "lost";
+  if (holds(path) && !gitlink) return "lost";
   if (!(await lstatIfThere(context, path))?.isDirectory()) return undefined;
   const held = await heldIn(context, path);
   if (held === "repository" && !gitlink) return "lost";
