@@ -468,6 +468,11 @@ export class SharedFilesystem {
    * successor's, keep their charges until their own receipts.
    */
   private readonly exposedPids = new Set<number>();
+  /**
+   * One-way: the runtime handed its process service to embedder code, which can reach any
+   * lane. From then on every lane, live or later, keeps its charge until its receipt.
+   */
+  private lanesHandedOut = false;
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
@@ -696,8 +701,16 @@ export class SharedFilesystem {
     const charged = this.chargedLanes.get(identity.pid) ?? { lanes: [] };
     charged.lanes.push(identity.sab);
     this.chargedLanes.set(identity.pid, charged);
-    if (this.exposedPids.has(identity.pid)) this.reservations?.expose(identity.sab);
+    if (this.lanesHandedOut || this.exposedPids.has(identity.pid))
+      this.reservations?.expose(identity.sab);
     return identity;
+  }
+
+  /** The runtime handed its process service out: no lane is refunded before its receipt. */
+  handOutLanes(): void {
+    if (this.lanesHandedOut) return;
+    this.lanesHandedOut = true;
+    for (const pid of this.chargedLanes.keys()) this.exposeProcess(pid);
   }
 
   /**
@@ -849,14 +862,14 @@ export class SharedFilesystem {
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
-    const rollback = async () => {
+    const rollback = async (spare = true) => {
       revokeVfsIdentity(identity);
       const unclaimed = this.stagedPorts.has(identity.laneId);
       this.dropStagedPort(identity.laneId);
       if (!attaching) channel.port1.close();
       await this.exitSpawned(identity.pid);
       this.lanes.delete(identity.laneId);
-      if (unclaimed) this.spareLane(identity);
+      if (unclaimed && spare) this.spareLane(identity);
     };
     try {
       attaching = true;
@@ -914,7 +927,7 @@ export class SharedFilesystem {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
     // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
-    if (this.exposedPids.has(identity.pid)) {
+    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) {
       this.releaseLanes(identity);
       return;
     }
