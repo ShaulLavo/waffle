@@ -968,3 +968,26 @@ test("release returns a live buffer's charge once, and never an exposed buffer's
   collect(handed);
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
+
+test("a disposed runtime can return its private buffer once it has the proof", () => {
+  const platform = bounded(PAGE_BYTES * 4);
+  const { ledger, collect } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const shape = { kind: "fixed-buffer", length: bytes(PAGE_BYTES) } as const;
+  const kept = runtime.buffer("control", shape);
+  const handed = runtime.buffer("control", shape);
+  runtime.expose(handed);
+  runtime.dispose();
+  const next = ledger.openRuntime(platform);
+
+  next.release("control", kept);
+  runtime.release("pipe-registry", kept);
+  runtime.release("control", handed);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  runtime.release("control", kept);
+  runtime.release("control", kept);
+  collect(kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  collect(handed);
+  expect(next.snapshot().reservedBytes).toBe(0);
+});

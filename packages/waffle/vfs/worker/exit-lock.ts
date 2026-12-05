@@ -1,4 +1,8 @@
-import { holdWorkerExitLock } from "../../core/worker-exit-lock.js";
+import {
+  holdWorkerExitLock,
+  reportWorkerLifetime,
+  type HoldWorkerLifetime,
+} from "../../core/worker-exit-lock.js";
 import {
   KERNEL_EXITED,
   type KernelExitLockMessage,
@@ -7,6 +11,10 @@ import {
 } from "./protocol.js";
 
 /**
+ * `holdLifetime`, from a facade that owns the Worker, is answered at once: the page sends `init`
+ * only after it identified the Worker on its lifetime anchors (core/lifetime.ts), whose check,
+ * not the exit lock's grant, proves the exit. The rest serves caller-owned clients.
+ *
  * Page-port admission for the kernel Worker's exit lock. The Worker holds the page-chosen lock
  * for its whole life, so the page's request for it is granted once the Worker's thread ends,
  * however it ended. Nothing else is admitted, not even `init`, until the lock is held, so an exit
@@ -48,7 +56,11 @@ export function admitAfterExitLock(
   };
 
   return (event: MessageEvent) => {
-    const message = event.data as KernelWorkerRequest | KernelExitLockMessage;
+    const message = event.data as KernelWorkerRequest | KernelExitLockMessage | HoldWorkerLifetime;
+    if (message.type === "holdLifetime") {
+      reportWorkerLifetime(message, send);
+      return;
+    }
     if (message.type === "holdExitLock") {
       hold(message.name);
       return;

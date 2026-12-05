@@ -1,3 +1,4 @@
+import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
 import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
@@ -344,6 +345,7 @@ interface HostReleaseRequestNotification {
 
 /** Unsolicited kernel-to-page messages. */
 export type KernelWorkerNotification =
+  | WorkerLifetimeReply
   | HostWatchNotification
   | HostOwnerLostNotification
   | HostExitLockNotification

@@ -355,8 +355,8 @@ export interface RuntimeReservations {
   /**
    * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
    * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
-   * A later finalization receipt only clears the record. An exposed buffer, or anything
-   * else, is ignored: only its own receipt can prove it unreachable.
+   * The proof may arrive after disposal. A later finalization receipt only clears the record.
+   * An exposed buffer waits for its own receipt.
    */
   release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
   admit(plan: ProcessPlan): Ticket;
@@ -535,7 +535,7 @@ export class SharedMemoryLedger {
         const holder = this.values.get(buffer);
         if (holder?.runtime === runtime) holder.exposed = true;
       },
-      release: (label, buffer) => this.releaseLive(buffer, runtime, label),
+      release: (label, buffer) => this.releaseProven(buffer, runtime, label),
       retainAlias: (original, alias, exposed) => {
         const holder = this.values.get(original);
         if (holder?.runtime !== runtime || this.holders.get(holder.id) !== holder) return false;
@@ -1025,7 +1025,7 @@ export class SharedMemoryLedger {
         this.holders.delete(holder.id);
         // The grant's state word went only to the stopped Worker. A memory group member's stop
         // is no exit proof, so its Worker may still map the word: it waits for its receipt.
-        if (stopUnmaps) this.releaseLive(state);
+        if (stopUnmaps) this.releaseProven(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1508,12 +1508,15 @@ export class SharedMemoryLedger {
       else holder.state = "awaiting-collection";
     }
   }
-  /** Return a live buffer's charge, if it is still live and matches the given owner. */
-  private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
+  /** An exact runtime's later unmapping proof can retire its charge after ledger disposal. */
+  private releaseProven(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
     const holder = this.values.get(buffer);
-    if (!holder || holder.state !== "live" || holder.exposed) return;
+    if (!holder || holder.exposed || holder.unproven || this.holders.get(holder.id) !== holder)
+      return;
     if (runtime !== undefined && holder.runtime !== runtime) return;
     if (label !== undefined && holder.label !== label) return;
+    const awaitingProof = runtime !== undefined && holder.state === "awaiting-collection";
+    if (holder.state !== "live" && !awaitingProof) return;
     this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {

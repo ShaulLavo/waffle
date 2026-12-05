@@ -20,7 +20,7 @@ export type SilentExitCase =
   | "exitDuringDispose"
   | "exitAtStartup"
   | "exitDuringInit"
-  | "guestStealsExitLock"
+  | "guestStealsExitAnchors"
   | "disposeReleasesLocks"
   | "callerOwnedDisposeReleasesLocks"
   | "callerOwnedRetryStaysHealthy"
@@ -65,7 +65,7 @@ async function lockCount(): Promise<string> {
   let counts = "";
   while (performance.now() < deadline) {
     const { held = [], pending = [] } = await navigator.locks.query();
-    const ours = (lock: LockInfo) => (lock.name ?? "").startsWith(LOCK_PREFIX);
+    const ours = (lock: LockInfo) => (lock.name ?? "").startsWith("waffle-vfs-kernel-");
     const heldCount = held.filter(ours).length;
     const pendingCount = pending.filter(ours).length;
     counts = `held ${heldCount}, pending ${pendingCount}`;
@@ -105,28 +105,20 @@ async function exitDuringStartup(hash: string): Promise<SilentExitReport> {
 }
 
 /**
- * Same-origin code steals the exit lock from a live kernel and keeps it, so the page's waiter is
- * never granted. The filesystem fails and disposal reports that its kernel exit is unproven.
+ * Same-origin code steals both anchors from a live kernel. Losing both makes exit unprovable.
  */
-async function guestStealsExitLock(): Promise<SilentExitReport> {
+async function guestStealsExitAnchors(): Promise<SilentExitReport> {
   const fs = openFilesystem();
   await fs.ready();
   const { held = [] } = await navigator.locks.query();
-  const name = held.find((lock) => (lock.name ?? "").startsWith(LOCK_PREFIX))?.name ?? "";
-  const stolen = Promise.withResolvers<void>();
-  const giveBack = Promise.withResolvers<void>();
-  void navigator.locks.request(name, { steal: true }, () => {
-    stolen.resolve();
-    return giveBack.promise;
-  });
-  await stolen.promise;
-  try {
-    const result = await report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
-    if (fs.stopped) throw new Error("A stolen lock cannot prove the kernel stopped");
-    return result;
-  } finally {
-    giveBack.resolve();
-  }
+  const names = held.flatMap(({ name }) =>
+    name?.startsWith("waffle-vfs-kernel-anchor-") ? [name] : [],
+  );
+  if (names.length !== 2) throw new Error("The page did not hold both lifetime anchors");
+  await Promise.all(names.map((name) => navigator.locks.request(name, { steal: true }, () => {})));
+  const result = await report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
+  if (fs.stopped) throw new Error("Lost anchors cannot prove the kernel stopped");
+  return result;
 }
 
 async function disposeReleasesLocks(): Promise<SilentExitReport> {
@@ -270,7 +262,7 @@ const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   exitDuringDispose,
   exitAtStartup: () => exitDuringStartup("#startup"),
   exitDuringInit: () => exitDuringStartup("#init"),
-  guestStealsExitLock,
+  guestStealsExitAnchors,
   disposeReleasesLocks,
   callerOwnedDisposeReleasesLocks,
   callerOwnedRetryStaysHealthy,

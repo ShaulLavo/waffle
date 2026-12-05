@@ -1,16 +1,35 @@
+import { holdLifetimeArm, lifetimeLocks, type LifetimeArm } from "./lifetime.js";
+
 export const bunWorkers = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
-export function workerExitLocks(): LockManager | undefined {
-  return (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+export interface HoldWorkerLifetime {
+  readonly type: "holdLifetime";
+  readonly arm: LifetimeArm;
 }
 
-/** The Worker keeps the page's lock until its realm exits or the page explicitly releases it. */
+export interface WorkerLifetimeReply {
+  readonly type: "worker-lifetime";
+  readonly name: string;
+  readonly client?: string;
+}
+
+/** The page sends no backing until it has identified this incarnation on the anchors. */
+export function reportWorkerLifetime(
+  { arm }: HoldWorkerLifetime,
+  send: (reply: WorkerLifetimeReply) => void,
+): void {
+  const answer = (client?: string) =>
+    send({ type: "worker-lifetime", name: arm.exit, ...(client ? { client } : {}) });
+  void holdLifetimeArm(arm, () => false).then(answer, () => answer());
+}
+
+/** Loss notification for caller-owned VFS clients. This lock does not prove exit. */
 export function holdWorkerExitLock(
   name: string,
   answer: (held: boolean) => void,
   lost: () => void,
 ): (() => void) | undefined {
-  const locks = workerExitLocks();
+  const locks = lifetimeLocks();
   if (!locks) {
     answer(false);
     return;

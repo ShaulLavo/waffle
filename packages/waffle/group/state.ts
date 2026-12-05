@@ -7,7 +7,7 @@ import type {
   ReservationSizing,
 } from "../memory/reservations.js";
 import { ProcessErrno, ProcessError } from "../core/control/errors.js";
-import { LifetimeAnchors, lifetimeLocks } from "./lifetime.js";
+import { LifetimeAnchors, lifetimeLocks } from "../core/lifetime.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,
@@ -980,7 +980,7 @@ export class MemoryGroupOwner {
   /**
    * The agent queued on the anchors and took the exit lock before guest code, and keeps them
    * until its thread exits. The exit lock's grant is only a hint, since any same-origin agent can
-   * steal it; the anchors prove the exit (group/lifetime.ts). The wait outlives group end:
+   * steal it; the anchors prove the exit (core/lifetime.ts). The wait outlives group end:
    * the backing waits for it.
    */
   private awaitExit(lifetime: LifetimeAnchors, exit: Exit): void {

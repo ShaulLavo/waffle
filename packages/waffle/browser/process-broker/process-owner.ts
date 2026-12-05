@@ -1,4 +1,5 @@
-import { bunWorkers, workerExitLocks } from "../../core/worker-exit-lock.js";
+import { bunWorkers, type WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
+import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { allocateOwnerLane } from "../../proc/owner/lane.js";
@@ -73,8 +74,7 @@ type OwnerBacking = RegistrationBacking | SpawnBacking;
 const stoppingBackings = new Set<Map<number | string | symbol, OwnerBacking>>();
 
 interface OwnerExitWatch {
-  readonly name: string;
-  readonly locks: LockManager;
+  readonly lifetime: LifetimeAnchors;
   ready: boolean;
 }
 
@@ -316,11 +316,16 @@ export class ProcessOwnerHost {
     const worker = this.worker;
     if (!worker || this.stopping || this.stopRequested) return;
     this.stopping = true;
+    if (this.exitWatch?.ready === false) {
+      this.exitWatch.lifetime.release();
+      this.exitWatch = undefined;
+    }
     if (this.ownerBackings.size) stoppingBackings.add(this.ownerBackings);
     try {
       worker.terminate();
       this.stopRequested = true;
       this.terminationFailure = undefined;
+      this.exitWatch?.lifetime.expectExit();
     } catch (error) {
       this.terminationFailure = { error };
       this.options.reportStopFailure?.(error);
@@ -333,6 +338,7 @@ export class ProcessOwnerHost {
   private ownerExited(worker: Worker): void {
     if (this.worker !== worker) return;
     this.worker = undefined;
+    this.exitWatch?.lifetime.release();
     this.exitWatch = undefined;
     this.terminationFailure = undefined;
     this.enterFault(new ProcessOwnerFault("process owner Worker exited"));
@@ -466,12 +472,12 @@ export class ProcessOwnerHost {
       worker.addEventListener?.("close", (event) => {
         if (event.isTrusted) this.ownerExited(worker);
       });
-    const locks = workerExitLocks();
+    const locks = bunWorkers ? undefined : lifetimeLocks();
     if (locks) {
-      const name = `waffle-process-owner-exit-${crypto.randomUUID()}`;
-      this.exitWatch = { locks, name, ready: false };
+      const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
+      this.exitWatch = { lifetime, ready: false };
       try {
-        this.send(worker, { type: "holdExitLock", name }, []);
+        this.send(worker, { type: "holdLifetime", arm: lifetime.arm }, []);
       } catch (error) {
         this.failStartup(error);
       }
@@ -497,17 +503,21 @@ export class ProcessOwnerHost {
     }
   }
 
-  private armExitWatch(name: string, held: boolean): void {
+  private armExitWatch({ name, client }: WorkerLifetimeReply): void {
     const worker = this.worker;
     const watch = this.exitWatch;
-    if (!worker || !watch || watch.name !== name || watch.ready) return;
+    if (!worker || !watch || watch.lifetime.arm.exit !== name || watch.ready) return;
+    if (!client) {
+      this.enterFault(new ProcessOwnerFault("process owner could not hold its lifetime anchors"));
+      return;
+    }
     watch.ready = true;
-    if (held)
-      void watch.locks
-        .request(name, () => {
-          if (this.exitWatch === watch) this.ownerExited(worker);
-        })
-        .catch(() => {});
+    watch.lifetime.identify(client);
+    watch.lifetime.awaitExit(
+      () => this.ownerExited(worker),
+      () => this.enterFault(new ProcessOwnerFault("process owner exit is unproven")),
+      false,
+    );
     if (this.disposed || this.faulted) return;
     try {
       this.flush(worker);
@@ -548,14 +558,8 @@ export class ProcessOwnerHost {
   }
 
   private message(message: OwnerPageMessage): void {
-    if (message.type === "exit-lock") {
-      this.armExitWatch(message.name, message.held);
-      return;
-    }
-    if (message.type === "exit-lock-lost") {
-      if (this.exitWatch?.name !== message.name) return;
-      this.exitWatch = undefined;
-      this.enterFault(new ProcessOwnerFault("process owner lost its exit lock"));
+    if (message.type === "worker-lifetime") {
+      this.armExitWatch(message);
       return;
     }
     if (message.type === "spawn-reply") {

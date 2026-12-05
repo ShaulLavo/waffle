@@ -1034,11 +1034,17 @@ export class SharedFilesystem {
    */
   beginRuntimeDispose(): void {
     this.sealed = true;
+    this.cancelUnsentStartup();
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
     if (!this.kernelStopped && !this.ownershipLost) {
       void this.host.cancelLockWaits().catch(() => {});
     }
+  }
+
+  /** An owned kernel awaiting admission has received no backing and need not answer shutdown. */
+  cancelUnsentStartup(): void {
+    this.host.cancelUnsentStartup();
   }
 
   stopWatches(): void {

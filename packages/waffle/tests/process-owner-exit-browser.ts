@@ -32,12 +32,53 @@ function boundedLedger() {
   Reflect.set(globalThis, Symbol.for("waffle.shared-memory.ledger"), ledger);
   const holders = Reflect.get(ledger, "holders") as Map<number, unknown>;
   const values = Reflect.get(ledger, "values") as WeakMap<SharedArrayBuffer, { id: number }>;
-  return { platform, charged: (buffer: SharedArrayBuffer) => holders.has(values.get(buffer)!.id) };
+  return {
+    platform,
+    ledger,
+    charged: (buffer: SharedArrayBuffer) => holders.has(values.get(buffer)!.id),
+  };
+}
+
+function observeExitHint(prefix: string) {
+  const locks = navigator.locks;
+  const request = locks.request;
+  let granted = false;
+  locks.request = function (this: LockManager, ...args: unknown[]) {
+    const [name, options, callback] = args;
+    if (typeof name !== "string" || !name.startsWith(prefix) || typeof callback !== "function")
+      return Reflect.apply(request, this, args);
+    return Reflect.apply(request, this, [
+      name,
+      options,
+      (lock: Lock | null) => {
+        granted = !!lock;
+        return Reflect.apply(callback, undefined, [lock]);
+      },
+    ]);
+  };
+  return {
+    async steal() {
+      const { held } = await locks.query();
+      const name = held?.find((lock) => lock.name?.startsWith(prefix))?.name;
+      if (!name) throw new Error("The Worker did not hold its exit lock");
+      await request.call(locks, name, { steal: true }, () => {});
+      await until(() => granted, "The forged exit hint did not reach the page");
+    },
+    restore() {
+      locks.request = request;
+    },
+  };
 }
 
 /** @browserEntry Observe command-root charges and image holds during the owner's stop. */
-export async function ownerExit(retry: boolean, exitProof = true) {
+export async function ownerExit({
+  retry = false,
+  exitProof = true,
+  forgedHint = false,
+  lateRefund = false,
+} = {}) {
   const { platform, charged } = boundedLedger();
+  const hint = forgedHint ? observeExitHint("waffle-process-owner-exit-") : undefined;
   const runtime = createRuntime({ sharedMemory: platform, workers: { fs: "/fs-worker.js" } });
   const command = await commandOwners.get(runtime)!();
   const host = (Reflect.get(command.broker, "owners") as OwnerRoots).host;
@@ -61,6 +102,7 @@ export async function ownerExit(retry: boolean, exitProof = true) {
     const lateKey = host.registerRoot(late, filesystem);
     const image = host.registerHostImage(key, root, filesystem);
     const spare = host.registerHostImage(lateKey, late, filesystem);
+    const lane = lateRefund ? host.registerImage(lateKey, late, filesystem, true) : undefined;
     // An invalid command completes without launching a guest. The real owner has all four
     // registrations before it answers.
     if (!exitProof)
@@ -77,6 +119,7 @@ export async function ownerExit(retry: boolean, exitProof = true) {
     const backings = Reflect.get(host, "ownerBackings") as Map<number, unknown>;
     const stop = worker.terminate.bind(worker);
     worker.terminate = () => {
+      if (hint || lateRefund) return;
       if (!retry) return stop();
       worker.terminate = stop;
       throw new Error("injected terminate refusal");
@@ -86,6 +129,7 @@ export async function ownerExit(retry: boolean, exitProof = true) {
     const early = host.releaseRoot(key);
     images.rootRetired(root, true, early);
     releaseCommandRoot(root);
+    if (lane) host.imageStopped(lane.key, true);
     host.dispose();
     if (retry) {
       if (!host.stopFailure) throw new Error("The failed stop was hidden");
@@ -94,6 +138,8 @@ export async function ownerExit(retry: boolean, exitProof = true) {
     const delayed = host.releaseRoot(lateKey);
     images.rootRetired(late, true, delayed);
     releaseCommandRoot(late);
+    if (hint) await hint.steal();
+    if (lateRefund) await runtime.dispose();
     // Let any refund reactions run, then look for a write from the owner after those reactions.
     await new Promise((resolve) => setTimeout(resolve, 0));
     const atReturn = Atomics.load(words, 0);
@@ -106,15 +152,21 @@ export async function ownerExit(retry: boolean, exitProof = true) {
       lateCharged: charged(late.directory),
       imageHeld: backings.has(image),
       spareHeld: backings.has(spare),
+      laneCharged: !lane || charged(lane.channel.lane),
     };
+    if (hint || lateRefund) stop();
     Atomics.store(words, 1, 1);
     if (!exitProof) return observed;
-    await until(
-      () => !charged(root.directory) && !charged(late.directory) && backings.size === 0,
-      "Proven exit did not release both roots and their image holds",
-    );
-    return observed;
+    await until(() => backings.size === 0, "Proven exit did not drop the owner's holds");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return {
+      ...observed,
+      earlyRefunded: !charged(root.directory),
+      lateRefunded: !charged(late.directory),
+      laneRefunded: !lane || !charged(lane.channel.lane),
+    };
   } finally {
+    hint?.restore();
     Atomics.store(words, 1, 1);
     await runtime.dispose();
     Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
@@ -122,8 +174,9 @@ export async function ownerExit(retry: boolean, exitProof = true) {
 }
 
 /** @browserEntry Observe a lane charge and page guard during the kernel's stop. */
-export async function kernelExit() {
+export async function kernelExit(forgedHint = false) {
   const { platform, charged } = boundedLedger();
+  const hint = forgedHint ? observeExitHint("waffle-vfs-kernel-exit-") : undefined;
   const worker = new Worker("/busy-exit-fs-worker.js", { type: "module" });
   const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
   await runtime.filesystem.ready();
@@ -142,7 +195,7 @@ export async function kernelExit() {
   const stop = worker.terminate.bind(worker);
   let requested = false;
   worker.terminate = () => {
-    stop();
+    if (!hint) stop();
     requested = true;
   };
   try {
@@ -160,6 +213,7 @@ export async function kernelExit() {
     const disposed = runtime.dispose();
     void disposed.catch(() => {});
     await until(() => requested, "The kernel was not asked to stop");
+    if (hint) await hint.steal();
     await new Promise((resolve) => setTimeout(resolve, 0));
     const atReturn = Atomics.load(words, 0);
     await until(
@@ -171,15 +225,103 @@ export async function kernelExit() {
       kernelUnproven: !fs.stopped,
       guardHeld: Reflect.get(globalThis, guard) === owner,
     };
+    if (hint) stop();
     Atomics.store(words, 1, 1);
     await disposed;
     if (!fs.stopped || charged(lane.sab) || Reflect.get(globalThis, guard) === owner)
       throw new Error("Proven kernel exit did not finish disposal and return the lane");
     return observed;
   } finally {
+    hint?.restore();
     Atomics.store(words, 1, 1);
     lane.port.close();
     await runtime.dispose();
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
+/** @browserEntry Dispose a live kernel whose initial lifetime handshake never arrived. */
+export async function kernelStartupWithoutHandshake() {
+  const { platform } = boundedLedger();
+  const worker = new Worker("/fs-worker.js", { type: "module" });
+  const send = worker.postMessage;
+  const stop = worker.terminate.bind(worker);
+  let handshake: unknown;
+  let initSent = false;
+  let stopped = false;
+  worker.postMessage = (...args: [message: { type: string }, transfer?: unknown]) => {
+    const [message] = args;
+    if (message.type === "holdLifetime") {
+      handshake = message;
+      return;
+    }
+    if (message.type === "init") initSent = true;
+    Reflect.apply(send, worker, args);
+  };
+  worker.terminate = () => {
+    stopped = true;
+    stop();
+  };
+  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
+  const disposed = runtime.dispose();
+  let done = false;
+  void disposed.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  try {
+    await until(() => done, "Disposal waited for the missing kernel handshake");
+    await disposed;
+    return {
+      admissionCancelled: !!handshake && !initSent && stopped,
+      guardReleased: !Reflect.has(globalThis, Symbol.for("waffle.runtime.owner")),
+    };
+  } finally {
+    if (!stopped && handshake) send.call(worker, handshake);
+    await disposed.catch(() => {});
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
+/** @browserEntry The kernel's caller gets a failure even if the lock manager stops replying. */
+export async function kernelExitWithoutProof() {
+  const { platform, ledger } = boundedLedger();
+  const worker = new Worker("/fs-worker.js", { type: "module" });
+  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: () => worker } });
+  await runtime.filesystem.ready();
+  const locks = navigator.locks;
+  const query = locks.query;
+  const reply = Promise.withResolvers<void>();
+  const stop = worker.terminate.bind(worker);
+  worker.terminate = () => {
+    locks.query = () => reply.promise.then(() => query.call(locks));
+    stop();
+  };
+  const guard = Symbol.for("waffle.runtime.owner");
+  const pageOwner = Reflect.get(globalThis, guard);
+  const before = ledger
+    .snapshot()
+    .holders.filter(({ label }) => label === "filesystem-root").length;
+  const disposed = runtime.dispose();
+  let outcome: { error?: unknown } | undefined;
+  void disposed.then(
+    () => (outcome = {}),
+    (error: unknown) => (outcome = { error }),
+  );
+  try {
+    await until(() => !!outcome, "Disposal waited indefinitely for kernel exit proof");
+    return {
+      stopReportedUnproven: /Kernel Worker exit is unproven/.test(String(outcome?.error)),
+      chargesHeld:
+        before > 0 &&
+        ledger.snapshot().holders.filter(({ label }) => label === "filesystem-root").length ===
+          before,
+      guardHeld: Reflect.get(globalThis, guard) === pageOwner,
+    };
+  } finally {
+    locks.query = query;
+    reply.resolve();
+    await disposed.catch(() => {});
     Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
   }
 }
@@ -215,7 +357,7 @@ export async function ownerStartupWithQueuedBacking() {
   const fs = new SharedFilesystem({ worker: "/fs-worker.js" });
   const worker = new Worker("/process-owner-worker.ts", { type: "module" });
   worker.postMessage = (message: { type: string }) => {
-    if (message.type !== "holdExitLock") throw new Error("The owner has no lock yet");
+    if (message.type !== "holdLifetime") throw new Error("The owner has no lock yet");
   };
   const host = new ProcessOwnerHost({
     worker: () => worker,

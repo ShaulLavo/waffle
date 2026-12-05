@@ -151,6 +151,7 @@ export type RuntimeFilesystem = Omit<
   | "exposeProcess"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "cancelUnsentStartup"
   | "drainForDisposal"
   | "stopWatches"
   | "mounts"
@@ -1199,6 +1200,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (disposal) return disposal;
       if (disposalPreparation) return finishDisposal(disposalPreparation, true);
       disposed = true;
+      filesystem.cancelUnsentStartup();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();

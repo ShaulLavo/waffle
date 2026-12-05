@@ -1,4 +1,9 @@
-import { bunWorkers, workerExitLocks } from "../../core/worker-exit-lock.js";
+import {
+  bunWorkers,
+  type HoldWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../../core/worker-exit-lock.js";
+import { LifetimeAnchors, lifetimeLocks, RECHECK_MS } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
@@ -52,9 +57,16 @@ interface PendingRequest {
 interface KernelExitWatch {
   readonly name: string;
   readonly withdraw: AbortController;
-  readonly ready: ReturnType<typeof Promise.withResolvers<boolean>>;
+}
+
+interface KernelLifetimeWatch {
+  readonly anchors: LifetimeAnchors;
+  readonly ready: ReturnType<typeof Promise.withResolvers<void>>;
   readonly exited: ReturnType<typeof Promise.withResolvers<void>>;
 }
+
+/** Let the lifetime watch make multiple backstop checks before reporting an unproven stop. */
+const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
 
 class MountTableChangedError extends Error {
   constructor(readonly original: Error) {
@@ -82,8 +94,10 @@ export class VfsWorkerHostClient {
   /** Fenced by its owner: only the shutdown request still reaches a Worker that may be live. */
   private fenced = false;
   private mountTable: readonly MountInfo[] = [];
-  /** The Worker's exit lock this page watches, and the withdrawal of its wait. */
+  /** A caller-owned Worker's exit lock this page watches, and the withdrawal of its wait. */
   private exitWatch: KernelExitWatch | undefined;
+  /** An owned Worker's lifetime anchors: its identification gates `init`, and they prove exit. */
+  private lifetimeWatch: KernelLifetimeWatch | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
   /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
@@ -138,7 +152,7 @@ export class VfsWorkerHostClient {
     if (this.lost) return;
     this.lost = true;
     this.fenced = false;
-    this.exitWatch?.ready.reject(error);
+    this.lifetimeWatch?.ready.reject(error);
     if (!this.ownsWorker) this.stopExitWatch();
     this.close(error);
     this.onFatal?.(error);
@@ -169,6 +183,10 @@ export class VfsWorkerHostClient {
   }
 
   private notify(data: KernelWorkerNotification): void {
+    if (data.type === "worker-lifetime") {
+      this.identifyLifetime(data);
+      return;
+    }
     if (data.type === "exit-lock") {
       this.armExitWatch(data.name, data.held);
       return;
@@ -176,8 +194,6 @@ export class VfsWorkerHostClient {
     if (data.type === "owner-lost") {
       // An earlier client's exit lock on a shared Worker is not this page's loss.
       if (data.exitLock !== undefined && data.exitLock !== this.exitWatch?.name) return;
-      if (data.exitLock !== undefined)
-        this.exitWatch?.exited.reject(new VfsOwnerLostError(data.message));
       this.fail(new VfsOwnerLostError(data.message));
       return;
     }
@@ -191,28 +207,15 @@ export class VfsWorkerHostClient {
   }
 
   /**
-   * Watch for a silent exit (`self.close()` or any stop without an error event, which `onerror`
-   * misses). The Worker holds the exit lock for its life and admits nothing before it, so this
-   * page's request is granted once the Worker is gone. Same-origin code can also steal the lock;
-   * the Worker then reports `owner-lost`, which fails the filesystem: a denial of service it could
-   * cause through any of the origin's locks, which never lets a successor write while this Worker
-   * lives (the workspace lease stays held). Bun has no Web Locks: no watch.
-   *
-   * The watch begins when this page receives the Worker's answer; an answer sent before the
-   * Worker stopped still arms it. A Worker whose answer never arrives (it stopped before taking
-   * the lock, or before posting the answer) goes unreported here; a script that fails to load
-   * still reaches `onerror`. Code that takes the lock and keeps it can also hide a later silent
-   * exit, which the workspace lease keeps from becoming a data race.
+   * Caller-owned clients use a withdrawable loss notification. A browser facade owns the
+   * Worker's backing and needs the stronger lifetime proof before it mints its first request.
    */
   private watchExit(): void {
-    const locks = workerExitLocks();
+    const locks = lifetimeLocks();
     if (!locks) return;
+    if (this.ownsWorker && !bunWorkers) return this.watchLifetime(locks);
     const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
-    const ready = Promise.withResolvers<boolean>();
-    const exited = Promise.withResolvers<void>();
-    void ready.promise.catch(() => {});
-    void exited.promise.catch(() => {});
-    this.exitWatch = { name, withdraw: new AbortController(), ready, exited };
+    this.exitWatch = { name, withdraw: new AbortController() };
     // Sent before `init`; the Worker answers with an `exit-lock` notification naming it.
     const hold: KernelExitLockMessage = { type: "holdExitLock", name };
     this.worker.postMessage(hold);
@@ -221,30 +224,78 @@ export class VfsWorkerHostClient {
   /** Wait on the named lock, if it is this page's; a refusal (no Web Locks) leaves `onerror`. */
   private armExitWatch(name: string, held: boolean): void {
     const watch = this.exitWatch;
-    if (watch?.name !== name) return;
-    const locks = workerExitLocks();
-    watch.ready.resolve(held && !!locks);
-    if (!held || !locks) return;
+    const locks = lifetimeLocks();
+    if (!held || !locks || watch?.name !== name) return;
     const exited = () => {
-      if (this.exitWatch !== watch) return;
-      watch.exited.resolve();
-      if (!this.stopping) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+      if (this.exitWatch === watch) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
     };
-    void locks.request(name, { signal: watch.withdraw.signal }, exited).catch(watch.exited.reject);
+    void locks.request(name, { signal: watch.withdraw.signal }, exited).catch(() => {});
+  }
+
+  private watchLifetime(locks: LockManager): void {
+    const anchors = new LifetimeAnchors(locks, "waffle-vfs-kernel");
+    const ready = Promise.withResolvers<void>();
+    const exited = Promise.withResolvers<void>();
+    void exited.promise.catch(() => {});
+    this.lifetimeWatch = { anchors, ready, exited };
+    try {
+      this.worker.postMessage({
+        type: "holdLifetime",
+        arm: anchors.arm,
+      } satisfies HoldWorkerLifetime);
+    } catch (error) {
+      anchors.release();
+      throw error;
+    }
+  }
+
+  private identifyLifetime({ name, client }: WorkerLifetimeReply): void {
+    const watch = this.lifetimeWatch;
+    if (watch?.anchors.arm.exit !== name) return;
+    if (!client) {
+      watch.ready.reject(new Error("Kernel Worker could not hold its lifetime anchors"));
+      return;
+    }
+    watch.anchors.identify(client);
+    watch.anchors.awaitExit(
+      () => {
+        watch.exited.resolve();
+        if (!this.stopping) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+      },
+      () => {
+        const error = new VfsOwnerLostError("Kernel Worker exit is unproven");
+        watch.exited.reject(error);
+        if (!this.stopping) this.fail(error);
+      },
+      false,
+    );
+    watch.ready.resolve();
   }
 
   /** Withdraw the page's wait, and let the Worker drop its lock (its owner may keep it running). */
   stopExitWatch(): void {
+    const lifetime = this.lifetimeWatch;
+    if (lifetime) {
+      this.lifetimeWatch = undefined;
+      lifetime.anchors.release();
+      lifetime.ready.reject(disposedError());
+    }
     const watch = this.exitWatch;
     if (!watch) return;
-    watch.ready.reject(disposedError());
     watch.withdraw.abort();
     this.exitWatch = undefined;
     const release: KernelExitLockMessage = { type: "releaseExitLock", name: watch.name };
     isolate(() => this.worker.postMessage(release));
   }
 
-  /** The facade stopped admission. Browser backing stays owned until the exit lock is granted. */
+  /** Cancel a handshake that hasn't sent init or any backing to the owned kernel. */
+  cancelUnsentStartup(): void {
+    if (this.initSent || !this.lifetimeWatch) return;
+    this.fence(disposedError());
+    this.stopExitWatch();
+  }
+
+  /** The facade stopped admission. Browser backing stays owned until its lifetime ends. */
   stopOwnedWorker(): void | Promise<void> {
     this.stopping = true;
     try {
@@ -257,8 +308,26 @@ export class VfsWorkerHostClient {
       this.stopExitWatch();
       return;
     }
-    if (!this.exitWatch) throw new Error("Kernel Worker exit is unproven");
-    return this.exitWatch.exited.promise;
+    if (!this.lifetimeWatch) throw new Error("Kernel Worker exit is unproven");
+    return this.waitForExit(this.lifetimeWatch);
+  }
+
+  /**
+   * The lifetime proof normally comes within the Worker's last turn. A wait that cannot be proven
+   * in a few backstop re-checks, such as when the lock manager stops answering, reports an unproven
+   * stop and keeps every charge and the page guard, as a refused lock request does.
+   */
+  private async waitForExit(watch: KernelLifetimeWatch): Promise<void> {
+    watch.anchors.expectExit();
+    const deadline = setTimeout(() => {
+      watch.anchors.release();
+      watch.exited.reject(new Error("Kernel Worker exit is unproven"));
+    }, KERNEL_EXIT_WAIT_MS);
+    try {
+      await watch.exited.promise;
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
@@ -291,7 +360,7 @@ export class VfsWorkerHostClient {
 
   /**
    * `create` for the filesystem facade, which owns the Worker's whole life: a failed startup keeps
-   * the exit watch, since the kernel may still run. The facade needs its grant to prove exit.
+   * the lifetime watch, since the kernel may still run. The facade needs its anchors to prove exit.
    * No `create` or `open` option reaches this.
    */
   static createForOwner(config: KernelWorkerInitConfig, worker: Worker): StartedKernelClient {
@@ -320,10 +389,7 @@ export class VfsWorkerHostClient {
       );
     };
     // A browser facade that stops before the handshake has sent no backing to the kernel.
-    const lockReady = retainExitWatch && !bunWorkers ? client.exitWatch?.ready.promise : undefined;
-    client.admission = lockReady?.then((held) => {
-      if (!held) throw new Error("Kernel Worker could not hold its exit lock");
-    });
+    client.admission = client.lifetimeWatch?.ready.promise;
     const starting = client.admission
       ? client.admission.then(() => {
           client.admission = undefined;

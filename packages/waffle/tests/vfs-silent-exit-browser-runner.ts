@@ -3,12 +3,13 @@ import type { Page } from "playwright";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
 import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser.js";
 
-// A kernel filesystem Worker that calls self.close() fires no error event. The page learns of
-// the exit from the Worker's exit lock (vfs/worker/exit-lock.ts): pending calls reject with the
-// exit, the filesystem fails, and dispose() settles. A same-origin steal of that lock fails the
-// filesystem too, even while the taker keeps it (an accepted denial of service), and disposal
-// releases every exit lock.
+// A kernel filesystem Worker that calls self.close() fires no error event. The exit lock's grant
+// prompts the page to check the Worker's lifetime anchors (core/lifetime.ts), which prove the
+// exit: pending calls reject with it, the filesystem fails, and dispose() settles. A same-origin
+// steal of both anchors makes the exit unprovable, which fails the filesystem and keeps disposal
+// from returning its charges (an accepted denial of service), and disposal releases every lock.
 const EXITED = "rejected: VFS Kernel Worker exited";
+const UNPROVEN = "rejected: Kernel Worker exit is unproven";
 const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
 const disposedCleanly = { dispose: "resolved", final: "disposed" };
 const released = "exit locks: held 0, pending 0";
@@ -21,10 +22,11 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
   exitDuringDispose: { calls: [], status: "", error: "", dispose: EXITED, final: "disposed" },
   exitAtStartup: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
   exitDuringInit: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
-  guestStealsExitLock: {
-    calls: [EXITED, EXITED],
-    ...failedThenDisposed,
-    dispose: EXITED,
+  guestStealsExitAnchors: {
+    calls: [UNPROVEN, UNPROVEN],
+    status: "failed",
+    error: "Kernel Worker exit is unproven",
+    dispose: UNPROVEN,
     final: "disposed",
   },
   disposeReleasesLocks: {
@@ -65,15 +67,19 @@ function run(page: Page, name: SilentExitCase): Promise<SilentExitReport> {
 }
 
 async function checkBusyWorkerExits(page: Page): Promise<void> {
-  const reports = await page.evaluate(async () => {
+  const reports: Record<string, boolean>[] = await page.evaluate(async () => {
     const path = "/worker-exit.js";
     const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
     return [
-      await fixture.ownerExit(false),
-      await fixture.ownerExit(true),
+      await fixture.ownerExit(),
+      await fixture.ownerExit({ retry: true }),
       await fixture.kernelExit(),
-      await fixture.ownerExit(false, false),
+      await fixture.ownerExit({ exitProof: false }),
       await fixture.ownerStartupWithQueuedBacking(),
+      await fixture.ownerExit({ lateRefund: true }),
+      await fixture.ownerExit({ forgedHint: true }),
+      await fixture.kernelExit(true),
+      await fixture.kernelStartupWithoutHandshake(),
       fixture.kernelStartupWithoutExitProof(),
     ];
   });
@@ -83,8 +89,21 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "kernel stop",
     "owner without exit proof",
     "stop before owner admission",
+    "owner refunds after runtime disposal",
+    "forged owner exit hint",
+    "forged kernel exit hint",
+    "cancel kernel admission",
     "kernel startup without exit proof",
+    "kernel exit proof deadline",
   ];
+  await page.reload();
+  reports.push(
+    await page.evaluate(async () => {
+      const path = "/worker-exit.js";
+      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
+      return fixture.kernelExitWithoutProof();
+    }),
+  );
   const failures = reports.flatMap((report, index) =>
     Object.entries(report)
       .filter(([, passed]) => !passed)
