@@ -3,7 +3,6 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
-  exists,
   GitFailure,
   identity,
   options,
@@ -13,7 +12,7 @@ import {
 } from "./git-context";
 import { trustsExecutableBit } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
-import { removeBranchState } from "./git-merge";
+import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
   deleteHeldRef,
@@ -557,22 +556,11 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const changes = await stashChanges(context, [base, oid, index]);
   const rows = await git.statusMatrix({ ...context, refresh: false });
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
-  for (const path of loose) {
-    if (await exists(context.fs, `${context.dir}/${path}`))
-      throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
-  }
   // Native restores the untracked files after its merge, whether or not the merge failed.
-  const restoreUntracked = async () => {
-    for (const filepath of loose) {
-      const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
-      await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
-    }
-  };
+  const restoreUntracked = () => (untracked ? restoreFiles(context, untracked, loose) : "");
   const note = restoreIndex ? "Index was not unstashed.\n" : "";
-  const fail = async (message: string) => {
-    await restoreUntracked();
-    return new GitFailure(`${message}${note}`, 128, true);
-  };
+  const fail = async (message: string) =>
+    new GitFailure(`${message}${note}${await restoreUntracked()}`, 128, true);
   const stashIndex = await treeOf(context, index);
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
@@ -593,7 +581,8 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     await output(context, "Already up to date.\n");
   else await mergeWorktree(context, oid, rows, writes, fail);
   await restage(context, changes, restoreIndex);
-  await restoreUntracked();
+  const restored = await restoreUntracked();
+  if (restored) throw new GitFailure(restored, 128, true);
 }
 
 /**
@@ -621,6 +610,107 @@ async function mergeWorktree(
     throw await fail(`error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\n`);
   }
   await writeWorktree(context, oid, writes, rows);
+}
+
+/**
+ * Restore the stash's untracked files as native does, with `checkout-index --all` from an index
+ * of the untracked commit: in the index's byte order, and never through a link. A file whose
+ * leading directory is a link or a file stops the restore, after the files before it; anything
+ * already at a file's own path, a dangling link included, is left with `already exists, no
+ * checkout`, and the rest are restored. Either fails the apply with exit 128. An error reading
+ * or writing the work tree, such as EIO, stops the restore after the messages collected before
+ * it. Returns native's messages, or nothing when every file was restored.
+ */
+async function restoreFiles(context: GitContext, untracked: string, loose: string[]) {
+  const failed = "error: could not restore untracked files from stash\n";
+  // Leading directories seen to be directories in this pass, each checked once.
+  const directories = new Set<string>();
+  let kept = "";
+  for (const filepath of loose.sort(byteOrder)) {
+    const outcome = await restoreFile(context, untracked, filepath, directories).catch(stopped);
+    if (outcome instanceof RestoreFailure) return `${kept}${outcome.message}${failed}`;
+    if (outcome) kept += outcome;
+  }
+  return kept && `${kept}${failed}`;
+}
+
+/** A work-tree error that stops the untracked restore, with its message. */
+class RestoreFailure extends Error {}
+
+function stopped(error: unknown) {
+  if (error instanceof RestoreFailure) return error;
+  throw error;
+}
+
+/**
+ * Restore one untracked file. Returns the line for a file already there; throws a
+ * `RestoreFailure` for a blocked leading directory or a work-tree error.
+ */
+async function restoreFile(context: GitContext, untracked: string, filepath: string, directories: Set<string>) {
+  const blocked = await blockingDirectory(context, filepath, directories);
+  if (blocked !== undefined)
+    throw new RestoreFailure(`fatal: cannot create directory at '${blocked}': File exists\n`);
+  if (await worktreeEntry(context, filepath)) return `${filepath} already exists, no checkout\n`;
+  const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
+  await createDirectories(context, filepath, directories);
+  // Created exclusively, as native's `checkout-index` opens it: a file that appeared after the
+  // check, or one the check could not see, is never overwritten.
+  const exclusive = { flag: "wx" };
+  await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob, exclusive).catch((error: unknown) => {
+    throw new RestoreFailure(`error: unable to create file ${filepath}: ${strerror(error)}\n`);
+  });
+  return "";
+}
+
+/**
+ * Create the leading directories of `path` that `blockingDirectory` found missing, as native's
+ * `create_directories` does: a directory it cannot create stops the restore with
+ * `cannot create directory at '<dir>'` and the error. Each goes through upstream's `mkdir`, which
+ * retries the transient ENOENT a backend may report just after the parent was created.
+ */
+async function createDirectories(context: GitContext, path: string, directories: Set<string>) {
+  const files = new FileSystem(context.fs);
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    await files.mkdir(`${context.dir}/${directory}`).catch((error: unknown) => {
+      throw new RestoreFailure(`fatal: cannot create directory at '${directory}': ${strerror(error)}\n`);
+    });
+    directories.add(directory);
+  }
+}
+
+/** The first leading directory of `path` that is a link or a file, skipping `directories`. */
+async function blockingDirectory(context: GitContext, path: string, directories: Set<string>) {
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    const stats = await worktreeEntry(context, directory);
+    // A missing directory is created with the file, and so is everything below it.
+    if (!stats) return undefined;
+    if (!stats.isDirectory()) return directory;
+    directories.add(directory);
+  }
+  return undefined;
+}
+
+function leadingDirectories(path: string) {
+  const found: string[] = [];
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) found.push(path.slice(0, end));
+  return found;
+}
+
+/**
+ * The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing.
+ * A path below a directory that may not be searched (EACCES) is missing too, as native's check
+ * finds it, so creating it reports the error. Another error, such as EIO, stops the restore.
+ */
+async function worktreeEntry(context: GitContext, path: string) {
+  try {
+    return await context.fs.promises.lstat(`${context.dir}/${path}`);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") return undefined;
+    throw new RestoreFailure(`error: unable to stat '${path}': ${strerror(error)}\n`);
+  }
 }
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */
