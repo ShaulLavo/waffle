@@ -16,6 +16,7 @@ import {
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
 import { holdMemberLifetime } from "../group/member.js";
+import { holdLifetimeArm, LifetimeAnchors } from "../core/lifetime.js";
 import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
 import { FakeLocks } from "./fixtures/fake-locks.js";
 
@@ -847,4 +848,56 @@ test("a growable group's pre-growth buffer keeps its charge after the grown one 
   expect(groupCharges()).toEqual(["awaiting-collection"]);
   collect(before);
   expect(groupCharges()).toEqual([]);
+});
+
+// The process owner and the filesystem kernel wait on their Worker's lifetime for its whole
+// life, with the backstop deferred until a stop is requested or a grant hints at an exit.
+async function longLived() {
+  const anchors = new LifetimeAnchors(locks, "waffle-test-worker");
+  const client = await locks.as("worker", () => holdLifetimeArm(anchors.arm, () => false));
+  if (!client) throw new Error("The Worker did not hold its lifetime");
+  anchors.identify(client);
+  const outcome: { exited?: boolean } = {};
+  anchors.awaitExit(
+    () => (outcome.exited = true),
+    () => (outcome.exited = false),
+    false,
+  );
+  return { anchors, outcome };
+}
+
+/** A same-origin script takes the exit lock and keeps it, so no grant reaches the page. */
+function keepExitLock(anchors: LifetimeAnchors): void {
+  void locks.as("guest", () =>
+    locks.request(anchors.arm.exit, { steal: true }, () => new Promise(() => {})),
+  );
+}
+
+test("a live Worker's wait reads no proof until its stop is requested", async () => {
+  const { anchors, outcome } = await longLived();
+  const queries = locks.queries;
+  await rechecks();
+  expect(locks.queries).toBe(queries);
+
+  keepExitLock(anchors);
+  locks.exit("worker");
+  anchors.expectExit();
+  await until(() => outcome.exited !== undefined, "the backstop proves the exit");
+  expect(outcome.exited).toBe(true);
+});
+
+test("a grant whose check finds the Worker still live keeps re-reading the proof", async () => {
+  const { anchors, outcome } = await longLived();
+  // A forged hint: the page is granted the exit lock while the Worker still queues on its anchors.
+  await locks.as("guest", () => locks.request(anchors.arm.exit, { steal: true }, () => {}));
+  await until(() => locks.holder(anchors.arm.exit) === "page", "the page holds the exit lock");
+  const queries = locks.queries;
+  await rechecks();
+  expect(locks.queries).toBeGreaterThan(queries);
+  expect(outcome.exited).toBeUndefined();
+
+  // The page keeps the exit lock, so the Worker's later exit sends no grant.
+  locks.exit("worker");
+  await until(() => outcome.exited !== undefined, "the backstop proves the exit");
+  expect(outcome.exited).toBe(true);
 });

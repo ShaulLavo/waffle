@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import wabt from "wabt";
 
 test("rejected construction cannot disable the active bounded platform or its admission", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -56,7 +57,7 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
     import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
     import {SharedFilesystem} from ${url("../browser/shared-fs.ts")};
     // A stop that fails before the Workers are terminated, as a throw in teardown would.
-    SharedFilesystem.prototype.dispose=async function(){throw new Error("filesystem stop failed")};
+    SharedFilesystem.prototype.retire=async function(){throw new Error("filesystem stop failed")};
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     const runtime=createRuntime({sharedMemory:platform});
     await runtime.filesystem.ready();
@@ -407,6 +408,102 @@ test("a launched child's pipe and lifetime aliases inherit the page's charges", 
       assert.ok(before.every(Number.isSafeInteger));
       assert.deepEqual(forwarded,before);
     } finally {
+      await runtime.dispose();
+    }
+  `);
+}, 30_000);
+
+test("a grandchild keeps the page charge after its parent is reaped", async () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const worker = JSON.stringify(
+    new URL("./fixtures/inherited-backing-worker.ts", import.meta.url).href,
+  );
+  const compiler = await wabt();
+  const module = compiler.parseWat(
+    "inherited-backing.wat",
+    '(module (memory (export "memory") 1 1) (func (export "_start")))',
+  );
+  let program: string;
+  try {
+    program = JSON.stringify(Array.from(module.toBinary({}).buffer));
+  } finally {
+    module.destroy();
+  }
+  runScript(`
+    import assert from "node:assert/strict";
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    import {DescriptorTable} from ${url("../core/descriptors.ts")};
+    import {allocateSharedControl} from ${url("../memory/control.ts")};
+    import {bytes,declareSharedMemoryPlatform} from ${url("../memory/index.ts")};
+    import {createWorkerProcessTransport,WorkerProcessClient} from ${url("../proc/worker-client.ts")};
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {collectGarbage} from ${url("./collect-garbage.ts")};
+    let broker;
+    const markers=new Int32Array(new SharedArrayBuffer(16));
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(8*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>(broker=new BrowserProcessBroker(options)),
+    });
+    const descriptors=new DescriptorTable();
+    const worker=new URL(${worker});
+    try {
+      await runtime.filesystem.ready();
+      runtime.registerAdapter("inheritance-probe",(context,service)=>service.launchWorker(context,{
+        worker,request:{module:context.module,args:context.request.argv,env:{},markers},
+      }));
+      runtime.registerProgram("/bin/inherit",{source:new Uint8Array(${program}),adapter:"inheritance-probe"});
+      await runtime.filesystem.writeFile("/bin/inherit",new Uint8Array());
+      const service=await runtime.processes();
+      const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+      root.data={filesystem:runtime.filesystem.createIdentity()};
+      await service.adoptRuntimeRoot(root,{memory:[]});
+      const supervisor=await broker.ready();
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const values=Reflect.get(ledger,"values");
+      const holders=Reflect.get(ledger,"holders");
+
+      async function launchChild() {
+        const probe=allocateSharedControl(256);
+        Atomics.store(new Int32Array(probe),0,42);
+        const id=values.get(probe).id;
+        const client=new WorkerProcessClient({
+          transport:root,
+          descriptors,
+          processOwner:service.processOwner(root.pid),
+          describeSpawn:()=>({data:{probe}}),
+          codec:{export(){throw Error("Unexpected descriptor export")},import(){throw Error("Unexpected descriptor import")},discard(){}},
+          postMessage:(message)=>{void broker.runtimeMessage(message,root.pid)},
+        });
+        const pid=await client.spawnAsync(root.pid,{executable:"/bin/inherit",argv:["child"],env:{},cwd:"/",job:-1,fds:[]});
+        return {id,pid};
+      }
+
+      const child=await launchChild();
+      await service.admitted(child.pid);
+      assert.deepEqual(await supervisor.waitForExit(root.pid,child.pid),{kind:"exited",code:0,status:0});
+      supervisor.reap(root.pid,child.pid);
+      assert.ok(Atomics.load(markers,0)>child.pid,"the child launched a grandchild");
+      const deadline=performance.now()+10_000;
+      while (Atomics.load(markers,1)===0||broker.transportFor(child.pid)||
+          broker.workerMemory().some((entry)=>entry.pid===child.pid)) {
+        if(performance.now()>=deadline)throw new Error("Grandchild did not start and child did not retire");
+        await Bun.sleep(2);
+      }
+      assert.equal(Atomics.load(markers,1),42);
+      await collectGarbage();
+      assert.equal(holders.get(child.id)?.chargedBytes,256);
+      Atomics.store(markers,2,1);
+      Atomics.notify(markers,2);
+      while (Atomics.load(markers,3)===0) {
+        if(performance.now()>=deadline)throw new Error("Grandchild did not read the inherited backing");
+        await Bun.sleep(2);
+      }
+      assert.equal(Atomics.load(markers,3),42);
+    } finally {
+      Atomics.store(markers,2,1);
+      Atomics.notify(markers,2);
+      descriptors.dispose();
       await runtime.dispose();
     }
   `);
@@ -792,6 +889,62 @@ for (const latched of [false, true])
         await settled();
         assert.equal(handedOut(),${latched});
         assert.equal(directories(),before+${latched ? 2 : 0});
+      `,
+      ),
+    );
+  }, 30_000);
+
+for (const retry of [false, true])
+  test(`a private command root refunds all its buffers when the owner ${retry ? "stops on retry" : "stops before acknowledging retirement"}`, () => {
+    runScript(
+      commandRootScript(
+        "none",
+        `
+        const run=()=>runtime.run("/usr/bin/cat",["/hello"]);
+        assert.equal((await run()).exit.code,0);
+        await settled();
+        const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+        const values=Reflect.get(ledger,"values");
+        const holders=Reflect.get(ledger,"holders");
+        const worker=Reflect.get(owner,"worker");
+        const receive=worker.onmessage;
+        worker.onmessage=(event)=>{
+          if (event.data.type!=="root-retired") receive(event);
+        };
+        const stop=worker.terminate.bind(worker);
+        const stopFailure=new Error("owner stop refused");
+        const reported=[];
+        const report=broker.report;
+        broker.report=function(error){
+          if (error===stopFailure) reported.push(error);
+          else report.call(this,error);
+        };
+        let refused=${retry};
+        worker.terminate=()=>{
+          if (!refused) return stop();
+          refused=false;
+          throw stopFailure;
+        };
+        const retire=broker.retireCommandRoot;
+        let buffers;
+        broker.retireCommandRoot=function(root){
+          buffers=[root.directory,root.commandTransfer,root.data.pipeRegistry.buffer];
+          return retire.call(this,root);
+        };
+        assert.equal((await run()).exit.code,0);
+        const charged=()=>buffers.map((buffer)=>holders.has(values.get(buffer).id));
+        assert.equal(Reflect.get(owner,"releasing").size,1);
+        assert.deepEqual(charged(),[true,true,true]);
+        owner.dispose();
+        if (${retry}) {
+          assert.match(owner.stopFailure.error.message,/owner stop refused/);
+          assert.deepEqual(charged(),[true,true,true]);
+          owner.retryStop();
+        }
+        assert.equal(owner.stopFailure,undefined);
+        await settled();
+        assert.deepEqual(charged(),[false,false,false]);
+        assert.equal(reported.length,${retry ? 1 : 0});
       `,
       ),
     );

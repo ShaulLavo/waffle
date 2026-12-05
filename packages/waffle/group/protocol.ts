@@ -1,6 +1,6 @@
 /** Wire constants shared by the page-side group owner and each member's worker. */
 
-import type { LifetimeArm } from "./lifetime.js";
+import type { LifetimeArm } from "../core/lifetime.js";
 
 export const PAGE_BYTES = 65536;
 /** The wasm32 address space: 4 GiB. */
@@ -85,7 +85,7 @@ export interface MemoryGroupMemberRequest {
    * Web Locks this incarnation's agent holds from before guest code until its thread exits: it
    * queues on the owner-held anchors and holds the exit lock, then reports its lock client id
    * (`GroupLifetimeMessage`). The owner returns the member's pages only once the anchors prove
-   * the exit (group/lifetime.ts, `LifetimeAnchors`). Absent where the owner has no Web Locks
+   * the exit (core/lifetime.ts, `LifetimeAnchors`). Absent where the owner has no Web Locks
    * API (Bun), which keeps release at the stop receipt.
    */
   readonly lifetime?: LifetimeArm;

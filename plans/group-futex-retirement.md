@@ -329,7 +329,7 @@ stop receipt. Pages then take one of two paths:
   through `navigator.locks.query()`, so a guest could steal that lock and release it, and the owner
   reused pages a live thread could still write. The grant is now only a hint. The owner also holds
   two anchors per incarnation that the worker queues on before guest code, and the worker reports
-  its lock client id on its private port (`LifetimeAnchors`, `group/lifetime.ts`). Pages are reused
+  its lock client id on its private port (`LifetimeAnchors`, `core/lifetime.ts`). Pages are reused
   only once an anchor held before and after the owner's snapshot has no request of that client
   queued on it, checked on every hint and every 2 s. A worker that starts after its incarnation
   was closed refuses to run, so the owner no longer keeps a never-started member's exit lock, which

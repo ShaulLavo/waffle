@@ -1,7 +1,9 @@
 /**
- * Lifetime locks prove that a memory group member's thread exited, however it exited, so the owner
- * can reuse the pages that thread could write. The member's worker keeps Web Lock requests queued
- * until its thread ends, like the `mm_users` reference a Linux thread drops only in `exit_mm()`.
+ * Lifetime locks prove that a Worker's thread exited, however it exited: a memory group member's,
+ * so the owner can reuse the pages that thread could write, and the process owner's and the
+ * filesystem kernel's, so the page can return the backing they could reach. The Worker keeps Web
+ * Lock requests queued until its thread ends, like the `mm_users` reference a Linux thread drops
+ * only in `exit_mm()`.
  * Bun has no Web Locks. Both sides must share one LockManager (same origin).
  */
 export function lifetimeLocks(): LockManager | undefined {
@@ -129,7 +131,9 @@ function identifyHolder(
  * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,
  *   so a thief that keeps the exit lock delays the report, never prevents it. Nothing accumulates
  *   per forged hint: one timer and at most one check per grant. A rejected `query()` is retried by
- *   the next check; `QUERY_ATTEMPTS` rejections in a row end the wait as unprovable.
+ *   the next check; `QUERY_ATTEMPTS` rejections in a row end the wait as unprovable. A wait on an
+ *   agent expected to live on can defer the backstop until `expectExit()`, so a long-lived Worker's
+ *   silent exit is still noticed through the grant without re-reading the proof for its whole life.
  * - A stolen anchor stops counting. Once every anchor is lost no proof can come, and the exit is
  *   reported as unprovable, never as an exit, even if the thread had already exited.
  */
@@ -147,6 +151,9 @@ export class LifetimeAnchors {
   /** `query()` rejections in a row. */
   private failures = 0;
   private over = false;
+  /** The agent was asked to stop, so the backstop runs once the wait begins. */
+  private expected = false;
+  private rechecking = false;
 
   /** `prefix` names this incarnation alone. */
   constructor(
@@ -179,9 +186,10 @@ export class LifetimeAnchors {
   /**
    * Report once whether the agent exited: `onExit` once it is proven, or `onLost` once no proof
    * can come: every anchor was lost, or the lock manager refused the exit-lock request or kept
-   * rejecting `query()`.
+   * rejecting `query()`. With `backstop` false, the re-check starts only at the exit lock's grant
+   * or at `expectExit()`.
    */
-  awaitExit(onExit: () => void, onLost: () => void): void {
+  awaitExit(onExit: () => void, onLost: () => void, backstop = true): void {
     if (this.over || this.exit) return;
     this.exit = { onExit, onLost };
     if (!this.live.size) return this.lose();
@@ -190,12 +198,19 @@ export class LifetimeAnchors {
       .request(this.arm.exit, { signal: this.withdraw.signal }, () => {
         granted = true;
         void this.check();
+        this.startBackstop();
         return this.done.promise;
       })
       .catch(() => {
         if (!granted) this.lose();
       });
-    this.scheduleRecheck();
+    if (backstop || this.expected) this.startBackstop();
+  }
+
+  /** The agent was asked to stop: re-read the proof every `RECHECK_MS` whether or not a grant comes. */
+  expectExit(): void {
+    this.expected = true;
+    if (this.exit) this.startBackstop();
   }
 
   private holdAnchor(name: string): void {
@@ -247,10 +262,18 @@ export class LifetimeAnchors {
     exit.onExit();
   }
 
+  private startBackstop(): void {
+    if (this.rechecking) return;
+    this.rechecking = true;
+    this.scheduleRecheck();
+  }
+
   private scheduleRecheck(): void {
     if (this.over) return;
     this.recheck = setTimeout(() => {
       void this.check().then(() => this.scheduleRecheck());
     }, RECHECK_MS);
+    // A re-check alone never keeps a host process such as Node alive.
+    (this.recheck as { unref?: () => void }).unref?.();
   }
 }

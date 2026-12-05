@@ -149,6 +149,9 @@ export type RuntimeFilesystem = Omit<
   | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "cancelUnsentStartup"
+  | "retire"
+  | "boundedByKernelExit"
   | "drainForDisposal"
   | "stopWatches"
   | "mounts"
@@ -1173,9 +1176,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return activateProcesses();
     },
     dispose() {
-      if (disposal) return disposal;
-      if (disposalPreparation) return finishDisposal(disposalPreparation, true);
+      // A caller stops waiting once the kernel's exit is overdue; disposal itself goes on.
+      if (disposal) return filesystem.boundedByKernelExit(disposal);
+      if (disposalPreparation)
+        return filesystem.boundedByKernelExit(finishDisposal(disposalPreparation, true));
       disposed = true;
+      filesystem.cancelUnsentStartup();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
@@ -1268,7 +1274,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           disposalHooks.clear();
           await Promise.all(hooks.map((hook) => attempt(hook)));
           consumers.clear();
-          await attempt(() => filesystem.dispose());
+          await attempt(() => filesystem.retire());
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
@@ -1315,7 +1321,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       } catch (error) {
         failures.push(error);
       }
-      return pendingDisposal;
+      return filesystem.boundedByKernelExit(pendingDisposal);
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
