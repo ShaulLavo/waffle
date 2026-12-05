@@ -19,7 +19,7 @@ export class TakeoverDeclinedError extends VfsErrnoError {
 }
 
 /** The longest delay a timer honors: browsers, Bun and Node fire a longer one at once. */
-export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 /**
  * A millisecond option, `fallback` only when left out. Anything but a number from 0 to
