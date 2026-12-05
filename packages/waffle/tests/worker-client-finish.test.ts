@@ -480,6 +480,31 @@ test("a throwing revocation hook still lets the exit notice through, then propag
   }
 });
 
+test("a throwing revocation hook and a throwing exit notice both propagate", () => {
+  const revocation = new Error("revocation failed");
+  const notice = new Error("exit notice failed");
+  const f = childClient(
+    (message) => {
+      if (message.operation === "exit") throw notice;
+    },
+    () => {
+      throw revocation;
+    },
+  );
+  try {
+    let thrown: unknown;
+    try {
+      f.client.exit({ kind: "signaled", code: 15 });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AggregateError);
+    expect((thrown as AggregateError).errors).toEqual([revocation, notice]);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
 test("exit validates its request before selecting anything", () => {
   const f = childClient();
   try {

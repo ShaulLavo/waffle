@@ -1166,13 +1166,27 @@ export class WorkerProcessClient {
       this.announceExit();
       return true;
     }
-    // A failing revocation hook still propagates, but only after the exit is announced.
+    // A failing revocation hook still propagates, but only after the exit is announced. When the
+    // notice fails too, both failures propagate together.
+    let revocation: { readonly error: unknown } | undefined;
     try {
       revokeProcess(pid, source);
-    } finally {
-      this.announceExit();
+    } catch (error) {
+      revocation = { error };
     }
-    return true;
+    if (!revocation) {
+      this.announceExit();
+      return true;
+    }
+    try {
+      this.announceExit();
+    } catch (error) {
+      throw new AggregateError(
+        [revocation.error, error],
+        "process revocation and exit notice both failed",
+      );
+    }
+    throw revocation.error;
   }
   private announceExit(): void {
     const { pid, transport, notify } = this.completion;
