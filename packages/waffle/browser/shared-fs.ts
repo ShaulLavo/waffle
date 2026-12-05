@@ -440,6 +440,7 @@ export class SharedFilesystem {
   private readonly rootRevocation = allocateSharedControl(4);
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
+  private readonly publicReady: Promise<void>;
   /** Settles a startup the kernel never answered, once disposal is done waiting on it. */
   private readonly abandonStartup: (reason: unknown) => void;
   /** Set only when the ownership signal itself abandoned the opening startup, with its reason. */
@@ -607,8 +608,7 @@ export class SharedFilesystem {
       // Observers run once the state and the fence are final: one may reenter, even dispose.
       if (published) reportFailure(() => this.notifyState());
       reportFailure(() => onStartupStage?.("failed", mapped));
-      // `ready()` rejects with the signal's own reason, whatever value it is; state carries an Error.
-      throw abandonment ? abandonment.reason : mapped;
+      throw mapped;
     };
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(({ rootBackend }) => {
       if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
@@ -625,6 +625,12 @@ export class SharedFilesystem {
       onStartupStage?.("ready");
     }, failed);
     this.readyPromise.catch(() => {});
+    // Only `ready()` rejects with the signal's own reason, whatever value it is. Everything inside
+    // the filesystem awaits `readyPromise`, whose rejection is always the startup's Error.
+    this.publicReady = this.readyPromise.catch((err: unknown) => {
+      throw this.abandonment ? this.abandonment.reason : err;
+    });
+    this.publicReady.catch(() => {});
     if (ownershipSignal)
       this.startupStep(() => this.abandonStartupOn(ownershipSignal), abortStartup);
   }
@@ -682,12 +688,12 @@ export class SharedFilesystem {
 
   /** Wait for readiness. Rejects on startup failure, or with `signal.reason` on abort. */
   ready(signal?: AbortSignal): Promise<void> {
-    if (!signal) return this.readyPromise;
+    if (!signal) return this.publicReady;
     if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise<void>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
-      void this.readyPromise
+      void this.publicReady
         .then(resolve, reject)
         .finally(() => signal.removeEventListener("abort", abort));
     });

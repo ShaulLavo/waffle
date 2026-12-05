@@ -737,6 +737,40 @@ test.each(["state", "stage"] as const)(
   },
 );
 
+test("a watch and a mount after an abandoned startup failed get its Error, never the signal's reason", async () => {
+  // `String()` of this throws: only `ready()` may ever hold it.
+  const signal = AbortSignal.abort(Object.create(null));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  cleanup.push(() => process.off("unhandledRejection", onUnhandled));
+  const late: { watch?: { closed: Promise<void> }; mount?: Promise<unknown> } = {};
+  const errors: unknown[] = [];
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new (kernelWorkerClass())() as unknown as Worker },
+    workspaceOwnership: { signal },
+    onStartupStage: (stage) => {
+      if (stage !== "failed") return;
+      // Registered after the failure ended the watches that existed then.
+      late.watch = runtime.filesystem.watch("/", { onError: (error) => errors.push(error) });
+      late.mount = runtime.mounts.mount({ at: "/late", type: "tmpfs", createMountPoint: true });
+    },
+  });
+  cleanup.push(() => runtime.dispose().catch(() => {}));
+  const outcome = await runtime.filesystem.ready().then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(outcome === signal.reason).toBe(true);
+  expect(await settled(late.watch!.closed)).toBe("resolved");
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toBeInstanceOf(Error);
+  expect(await settled(late.mount!)).toBeInstanceOf(Error);
+  await Bun.sleep(0);
+  expect(unhandled).toEqual([]);
+});
+
 // Each delay lands before, inside or after the turns between the kernel's answer and readiness.
 test.each([0, 1, 2, 3, 4, 5])(
   "a signal aborted %p microtasks after the kernel answered never leaves a disposed startup ready",
