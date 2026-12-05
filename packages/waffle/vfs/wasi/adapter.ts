@@ -18,6 +18,7 @@ import {
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
+  type CreateIntent,
   type RetainIntent,
   type SocketBinding,
   type WatchBatch,
@@ -124,6 +125,14 @@ export interface VfsWasiFileSystemOptions {
  * batched `probe`, transient lookup handles (0 FDs opened for `stat`/`unlink`/`rename`), and
  * genuine kernel OFDs promoted on `retain()`/`create()`.
  */
+/**
+ * Preview 1 creation carries no mode, so it asks for a private file or directory. A stock-linked
+ * `mkstemp` or `mkdtemp` relies on this to get the 0600 or 0700 POSIX promises.
+ * `runtime_fs.path_open_mode` and `path_create_directory_mode` ask another mode (docs/host-abi.md).
+ */
+const PREVIEW1_FILE_MODE = 0o600;
+const PREVIEW1_DIRECTORY_MODE = 0o700;
+
 export class VfsWasiFileSystem implements FileSystem {
   readonly locks: FileLockSystem;
   readonly watches: WatchFileSystem;
@@ -536,6 +545,10 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
+  umask(mask: number): number {
+    return this.client.umaskSync(mask);
+  }
+
   private unsupportedMode(handle: FileHandle, mode: number): number {
     if ((mode & 0o6000) !== 0) return 58;
     if ((mode & 0o1000) === 0) return 0;
@@ -783,7 +796,8 @@ export class VfsWasiFileSystem implements FileSystem {
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive = false,
-    intent?: RetainIntent,
+    intent?: CreateIntent,
+    mode?: number,
   ): FileHandle | { error: number } {
     if (!canonical(path.name)) return { error: 28 };
     // Like mknod(S_IFSOCK): only an exclusive create names a socket, and an existing entry is EEXIST.
@@ -795,7 +809,7 @@ export class VfsWasiFileSystem implements FileSystem {
         VfsOpcode.MKDIR_AT,
         loc.rooted ? StatFlagBit.ROOTED : 0,
         BigInt(loc.dirFd),
-        BigInt(0o700),
+        BigInt((mode ?? PREVIEW1_DIRECTORY_MODE) & 0o7777),
         0n,
         encodePathBytes(loc.relPath),
       );
@@ -850,6 +864,7 @@ export class VfsWasiFileSystem implements FileSystem {
       (access === "read" ? 0 : OpenFlagBit.WRITE) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
+      (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0) |
       (intent?.sync ? OpenFlagBit.SYNC : 0) |
       (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);
@@ -857,7 +872,7 @@ export class VfsWasiFileSystem implements FileSystem {
       VfsOpcode.OPENAT,
       flags,
       BigInt(loc.dirFd),
-      BigInt(0o600),
+      BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777),
       0n,
       encodePathBytes(loc.relPath),
     );

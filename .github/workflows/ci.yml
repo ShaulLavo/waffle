@@ -460,6 +460,9 @@ jobs:
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/posix-modes-libc.test.ts"
+              - "packages/waffle/tests/posix-modes-runtime.ts"
+              - "packages/waffle/tests/posix-modes-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
@@ -1123,7 +1126,7 @@ jobs:
           path: |
             packages/tar/.build
             packages/tar/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/wasi/**', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-
       - name: Build and verify tar
         if: steps.select.outputs.tar == 'true'
@@ -1452,6 +1455,9 @@ jobs:
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
+              - "packages/waffle/tests/posix-modes-libc.test.ts"
+              - "packages/waffle/tests/posix-modes-runtime.ts"
+              - "packages/waffle/tests/posix-modes-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
@@ -1623,7 +1629,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:

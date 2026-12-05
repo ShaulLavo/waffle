@@ -1,8 +1,8 @@
 # Build and verify tar
 
-The producer downloads pinned `libarchive` 3.8.11 and `zlib` 1.4 archives through `tools/ci-release-download.ts`, verifies their byte lengths, SHA-256 digests, license files, `patches/wasi.patch`, and `wasi/waffle_wasi_shim.{c,h}`, and compiles both the matching native `bsdtar` oracle and the `wasm32-wasip1` guest with CMake and Ninja.
+The producer downloads pinned `libarchive` 3.8.11 and `zlib` 1.4 archives through `tools/ci-release-download.ts`, verifies their byte lengths, SHA-256 digests, license files and `patches/wasi.patch`, and compiles both the matching native `bsdtar` oracle and the `wasm32-wasip1` guest with CMake and Ninja.
 
-The WASI guest links against Waffle's shared `wasi-sdk` 34.0 and patched `wasi-libc` sysroot with `waffle-command-cwd.o` (shared Preview 1 command-cwd startup), `-Wl,--max-memory=268435456`, and `-Wl,--wrap={chmod,fchmod,fchmodat}`. All `libarchive` external dependencies other than pinned `zlib` are disabled, and `statvfs`/`statfs` `ENOSYS` stubs in `wasi-libc` are disabled via CMake cache flags.
+The WASI guest links against Waffle's shared `wasi-sdk` 34.0 and patched `wasi-libc` sysroot with `waffle-command-cwd.o` (shared Preview 1 command-cwd startup), and `-Wl,--max-memory=268435456`. File modes, ownership and the umask come from that shared libc, so tar carries no mode adapter of its own. All `libarchive` external dependencies other than pinned `zlib` are disabled, and `statvfs`/`statfs` `ENOSYS` stubs in `wasi-libc` are disabled via CMake cache flags.
 
 Run substantial builds and test runs through the execution host's shared heavy queue with `TAR_SCRATCH_ROOT` and `WASI_LIBC_SCRATCH_ROOT` pointed at a verified scratch volume:
 

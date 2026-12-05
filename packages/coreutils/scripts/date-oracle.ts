@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WASI } from "node:wasi";
-import { commandCwdImport } from "../../../tools/program-wasi-command.ts";
+import { commandCwdImport, stockRuntimeFs } from "../../../tools/program-wasi-command.ts";
 import { currentDateCases, dateCases, fixedTime, type DateCase } from "../fixtures/date-cases.ts";
 import source from "../provenance/date.source.json" with { type: "json" };
 
@@ -57,6 +57,7 @@ async function runGuest(path: string, args: string[]) {
   const instance = await WebAssembly.instantiate(module, {
     wasi_snapshot_preview1: imports,
     runtime_proc: { cwd },
+    runtime_fs: stockRuntimeFs,
   });
   assert.ok(instance.exports.memory instanceof WebAssembly.Memory);
   memory = instance.exports.memory;

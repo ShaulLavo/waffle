@@ -147,6 +147,12 @@ export const VfsOpcode = {
    * has closed.
    */
   WATCH_DRAIN: 69,
+  /**
+   * POSIX `umask`: set the calling process's file-creation mask to `arg0 & 0777` and return the
+   * previous mask in `res`. The mask lives in the process's caller context, which every create
+   * in that process (any thread) applies, a spawned child inherits, and exec keeps.
+   */
+  UMASK: 70,
 } as const;
 
 export const OpenFlagBit = {

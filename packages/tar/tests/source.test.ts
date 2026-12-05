@@ -11,12 +11,13 @@ import {
   startupInventoryRouteId,
   wasiCMakeConfiguration,
 } from "../scripts/build-tar.ts";
+import { waffleLibcProfileImports } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const read = (name: string) => readFileSync(resolve(packageRoot, name), "utf8");
 
-test("tar upstream pins, patch, WASI shim, and license closure have immutable identities", () => {
+test("tar upstream pins, patch, and license closure have immutable identities", () => {
   assert.equal(lock.schemaVersion, 2);
   assert.equal(lock.upstream.libarchive.version, "3.8.11");
   assert.match(lock.upstream.libarchive.archiveSha256, /^[0-9a-f]{64}$/);
@@ -40,14 +41,13 @@ test("tar upstream pins, patch, WASI shim, and license closure have immutable id
   assert.doesNotMatch(lock.spdxClosure, /GPL|LGPL|AGPL/i);
 });
 
-test("WASI CMake build disables external libraries, links shared command-cwd, and wraps mode syscalls cleanly", () => {
+test("WASI CMake build disables external libraries, and links shared command-cwd without mode wrappers", () => {
   const cfg = wasiCMakeConfiguration({
     linker: "/sdk/bin/clang",
     sdk: "/sdk",
     sysroot: "/sysroot",
     zlibIncludeDir: "/zlib/include",
     zlibLibrary: "/zlib/libz.a",
-    shimObject: "/work/waffle_wasi_shim.o",
     cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"],
   });
   assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZLIB=ON"));
@@ -60,24 +60,18 @@ test("WASI CMake build disables external libraries, links shared command-cwd, an
   assert.ok(cfg.cmakeArgs.includes("-DPOSIX_REGEX_LIB=LIBC"));
   assert.match(cfg.linkerFlags, /-Wl,--max-memory=268435456/);
   assert.match(cfg.linkerFlags, /\/sysroot\/lib\/wasm32-wasip1\/waffle-command-cwd\.o/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=chmod/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmod/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmodat/);
+  assert.doesNotMatch(cfg.linkerFlags, /--wrap/);
 });
 
-test("WASI patch and capability shim stay narrow and avoid per-program cwd overrides", () => {
+test("WASI patch stays narrow and leaves modes, owners and the umask to the shared libc", () => {
   const patch = read(lock.patch.path);
-  const shim = read("wasi/waffle_wasi_shim.c");
   assert.match(patch, /--same-owner is not supported on WASI/);
   assert.match(patch, /Unsupported compression option %s on WASI/);
   assert.match(patch, /external filter program/);
-  assert.match(patch, /waffle_augment_stat_mode/);
   assert.match(patch, /archive_write_close\(writer\)/);
-  assert.doesNotMatch(patch, /runtime_proc/);
-  assert.doesNotMatch(shim, /runtime_proc/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("path_permissions_get"\)/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("path_filestat_set_mode"\)/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("fd_filestat_set_mode"\)/);
+  assert.doesNotMatch(patch, /runtime_proc|runtime_fs|import_module/);
+  assert.doesNotMatch(patch, /umask|user_uid|waffle_augment_stat_mode/);
+  assert.doesNotMatch(patch, /path_create_directory ignores mode/);
 });
 
 test(
@@ -137,20 +131,16 @@ test(
       ["cwd"],
       "tar must import only runtime_proc.cwd from shared waffle-command-cwd.o CRT startup",
     );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "path_permissions_get",
-      ),
+    const runtimeFsImports = imports
+      .filter((entry) => entry.module === "runtime_fs")
+      .map((entry) => entry.name);
+    assert.deepEqual(
+      runtimeFsImports.filter((name) => !waffleLibcProfileImports.has(name)),
+      [],
+      "tar's runtime_fs imports must all come from the shared libc profile",
     );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "fd_filestat_set_mode",
-      ),
-    );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "path_filestat_set_mode",
-      ),
-    );
+    for (const name of ["umask", "path_open_mode", "fd_filestat_get_ext", "fd_filestat_set_mode"]) {
+      assert.ok(runtimeFsImports.includes(name), `tar must import runtime_fs.${name}`);
+    }
   },
 );

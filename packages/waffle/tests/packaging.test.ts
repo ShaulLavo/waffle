@@ -98,6 +98,11 @@ test("WASI libc package-input check rejects a missing patch", async () => {
       join(root, "patches/wasi-libc/command-cwd-startup.patch"),
     );
     expect(() => assertWasiLibcBuildInputs(root)).toThrow("process-descriptors.patch");
+    await copyFile(
+      join(packageRoot, "patches/wasi-libc/process-descriptors.patch"),
+      join(root, "patches/wasi-libc/process-descriptors.patch"),
+    );
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("posix-modes.patch");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

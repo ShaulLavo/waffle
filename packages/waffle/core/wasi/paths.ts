@@ -13,6 +13,7 @@ import {
   permissionsFor,
   type FileHandle,
   type FileStat,
+  type ResolvedPath,
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -340,6 +341,7 @@ export function pathOpenCooperative(
     rightsInheriting,
     fdflags,
     out,
+    undefined,
     expected === -1n ? null : Number(expected),
   );
 }
@@ -355,6 +357,7 @@ export function pathOpen(
   rightsInheriting: bigint,
   fdflags: number,
   fdOut: number,
+  mode?: number,
   expectedAlias?: number | null,
 ): number {
   const dir = state.descriptors.get(fd);
@@ -416,6 +419,7 @@ export function pathOpen(
     fdflags,
     fdOut,
     alias,
+    mode,
   );
 }
 
@@ -480,6 +484,7 @@ function openResolvedPath(
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
+  mode?: number,
 ): number {
   if (typeof alias === "number") return alias;
   if (alias !== undefined && !("resolved" in alias)) {
@@ -519,20 +524,13 @@ function openResolvedPath(
   }
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+  let opened = false;
   if (node === undefined) {
-    // Create exclusively first: success proves this open made the file, and POSIX
-    // truncates only a file that already existed. On any failure (a competing creator
-    // won, or a service refused the probe), create as before, truncate included.
-    let result = state.opts.fs.create(path, "file", true, retainIntent(rightsBase, fdflags, false));
-    if (typeof result === "number") oflags &= ~O_TRUNC;
-    else if (!(oflags & O_EXCL))
-      result = state.opts.fs.create(
-        path,
-        "file",
-        false,
-        retainIntent(rightsBase, fdflags, (oflags & O_TRUNC) !== 0),
-      );
+    const result = createFile(state, path, oflags, rightsBase, fdflags, mode);
     if (typeof result !== "number") return result.error;
+    // The filesystem's open made the access and truncation decisions, whether or not it created.
+    opened = true;
+    oflags &= ~O_TRUNC;
     node = result;
     stat = state.opts.fs.stat(node);
   }
@@ -548,7 +546,23 @@ function openResolvedPath(
       rightsBase,
       rightsInheriting,
       stat,
+      opened,
     ),
     fdOut,
   );
+}
+
+/** One atomic open that creates the file or opens the entry already there. */
+function createFile(
+  state: WasiState,
+  path: ResolvedPath,
+  oflags: number,
+  rightsBase: bigint,
+  fdflags: number,
+  mode: number | undefined,
+): FileHandle | { error: number } {
+  const truncate = (oflags & O_TRUNC) !== 0;
+  const access = retainIntent(rightsBase, fdflags, truncate);
+  const intent = access && truncate ? { ...access, truncate } : access;
+  return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }

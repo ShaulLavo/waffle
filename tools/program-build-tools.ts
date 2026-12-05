@@ -61,9 +61,15 @@ export interface WasiGuestVerification {
   /**
    * Verify Waffle's shared Preview 1 command-cwd startup in the final linked binary:
    * - `"shared"`: `_start` must run shared `runtime_proc.cwd` startup before constructors.
-   * - `"none"`: the binary must not import `runtime_proc.cwd`.
+   * - `"none"`: the binary must import neither `runtime_proc.cwd` nor any `runtime_fs` import of
+   *   Waffle's libc profile ({@link waffleLibcProfileImports}).
    */
   readonly commandCwd?: CommandCwdVerification;
+  /**
+   * Function imports, as `module.name`, that the artifact's contract needs in the final link.
+   * The linker strips hooks a program never calls, so only the artifact can say which must stay.
+   */
+  readonly requiredImports?: readonly string[];
 }
 
 export const wasiLibcBuildInputs = [
@@ -71,6 +77,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
   "patches/wasi-libc/process-descriptors.patch",
+  "patches/wasi-libc/posix-modes.patch",
 ] as const;
 
 export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
@@ -525,7 +532,7 @@ function firstCallOffset(disassembly: string, functionIndex: number): number {
 
 function commandCwdSummary(mode?: CommandCwdVerification): string {
   if (mode === "shared") return ", shared command-cwd startup";
-  if (mode === "none") return ", no runtime_proc.cwd import";
+  if (mode === "none") return ", no runtime_proc.cwd or libc profile import";
   return "";
 }
 
@@ -625,6 +632,43 @@ function findRuntimeProcCwdImport(module: WebAssembly.Module): number {
   );
 }
 
+/**
+ * The `runtime_fs` imports of Waffle's libc profile. Only `waffle-command-cwd.o` defines the hooks
+ * that import them, so a stock link imports none (docs/wasi-libc.md).
+ */
+export const waffleLibcProfileImports: ReadonlySet<string> = new Set([
+  "umask",
+  "path_open_mode",
+  "path_create_directory_mode",
+  "fd_filestat_get_ext",
+  "path_filestat_get_ext",
+  "fd_filestat_set_mode",
+  "path_filestat_set_mode",
+]);
+
+function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
+  for (const entry of WebAssembly.Module.imports(module)) {
+    assert.ok(
+      entry.module !== "runtime_fs" || !waffleLibcProfileImports.has(entry.name),
+      `${path}: standalone stock-WASI or reactor guest must not import runtime_fs.${entry.name}; only waffle-command-cwd.o links Waffle's libc profile`,
+    );
+  }
+}
+
+function verifyRequiredImports(
+  path: string,
+  imports: readonly WebAssembly.ModuleImportDescriptor[],
+  required: readonly string[] = [],
+) {
+  const present = new Set(
+    imports
+      .filter((entry) => entry.kind === "function")
+      .map((entry) => `${entry.module}.${entry.name}`),
+  );
+  for (const name of required)
+    assert.ok(present.has(name), `${path}: missing required import ${name}`);
+}
+
 function verifyCommandCwd(
   path: string,
   sdk: string,
@@ -644,6 +688,7 @@ function verifyCommandCwd(
       !names.has("__wasilibc_set_initial_cwd"),
       `${path}: standalone stock-WASI or reactor guest must not link __wasilibc_set_initial_cwd`,
     );
+    verifyNoLibcProfileImports(path, module);
     return;
   }
   verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
@@ -668,6 +713,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     !names.has("__wasilibc_set_initial_cwd"),
     `${path}: standalone stock-WASI artifact must not link shared __wasilibc_set_initial_cwd`,
   );
+  verifyNoLibcProfileImports(path, module);
   if (options.allowDirectAbiProbe) {
     assert.notEqual(
       cwdImportIndex,
@@ -699,6 +745,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
   verifyCommandCwd(path, sdk, module, names, options.commandCwd);
+  verifyRequiredImports(path, imports, options.requiredImports);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(
