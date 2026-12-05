@@ -49,6 +49,7 @@ import {
 } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   workerProcessDirectoryId,
@@ -58,7 +59,7 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { bytes } from "../memory/reservations.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
+import { PipePublicationRegistry, type PipeEndpointHandle } from "../proc/pipes.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
@@ -271,10 +272,15 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // Every guest pipe host here posts its notices on its image's attachment port.
+  const pipeNotice = (owner: WorkerProcessOwner | undefined) => (handle: PipeEndpointHandle) => {
+    if (!owner) throw new Error("a guest pipe host needs its image's owner channel");
+    ownerAttachmentPort(owner).postPipe(handle);
+  };
   const rootHost = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => pipeNotice(broker.processOwner(root.pid))(handle),
   });
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: rootHost.registry.handle() };
   const spawned: number[] = [];
@@ -292,7 +298,7 @@ async function fixture(
     const host = new WorkerPipeHost({
       transport,
       registry: rootHost.registry,
-      postMessage: (message) => notices.push(message),
+      notice: pipeNotice(processOwner),
     });
     const service = new WorkerProcessClient({
       transport,

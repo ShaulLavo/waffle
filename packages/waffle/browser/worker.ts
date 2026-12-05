@@ -1306,6 +1306,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           createFilesystemDescriptorCodec,
           createRuntimeTerminalCodec,
           workerProcessPipeRegistry: runtime!.workerProcessPipeRegistry,
+          ownerAttachmentPort: runtime!.ownerAttachmentPort,
         },
       );
       const descriptors = clientOptions.descriptors;

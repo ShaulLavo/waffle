@@ -87,7 +87,8 @@ export class WorkerImage {
       if (request.notifications) ports.push(request.notifications.port);
       if (request.network) ports.push(request.network.port);
       if (request.graphics) ports.push(request.graphics.port);
-      if (request.processOwner) ports.push(request.processOwner.port);
+      if (request.processOwner)
+        ports.push(request.processOwner.port, request.processOwner.attachments);
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
         ? [request, operations]
         : request;

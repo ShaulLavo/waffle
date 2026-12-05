@@ -126,10 +126,7 @@ export class OwnerRequestLane {
    * `attach` posts the request's attachment, when it needs one, before the marker is set.
    */
   publish(body: Uint8Array, attach?: (id: number) => void): number {
-    const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
-    if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
-      throw new RangeError("owner request lane is busy");
-    if (this.next > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    this.checkIdle();
     if (typedArrayByteLength(body) > OWNER_BODY_MAX_BYTES)
       throw new ProcessError(ProcessErrno.TOOBIG, "spawn request is too large");
     const region = this.area.body;
@@ -146,6 +143,17 @@ export class OwnerRequestLane {
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
     ringOwnerDoorbell(this.doorbell);
     return id;
+  }
+  /** Throws unless the next `publish` can succeed: the lane is idle and ids remain. */
+  checkIdle(): void {
+    const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
+    if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
+      throw new RangeError("owner request lane is busy");
+    if (this.next > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+  }
+  /** The id the next `publish` takes. */
+  get nextId(): number {
+    return this.next;
   }
   /** The attachment of request `id` is on the attachment port. */
   markAttached(id: number): void {
@@ -207,6 +215,10 @@ export class OwnerLaneView {
     const body = new Uint8ArrayConstructor(length);
     typedArraySet(body, new Uint8ArrayConstructor(region, 0, length));
     return { id, body };
+  }
+  /** The id in the state word: the latest request the image published. */
+  published(): number {
+    return Number(atomicsLoad(this.state, 0) >> 8n);
   }
   /** The id of the latest request whose attachment the producer posted. */
   attached(): number {

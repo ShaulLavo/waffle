@@ -81,8 +81,7 @@ export interface WorkerProcessBrokerOptions {
   codec: WorkerDescriptorCodec | ((transport: WorkerProcessTransport) => WorkerDescriptorCodec);
   /** Releases transferred lifetimes even if constructing the importing codec fails. */
   discard?(token: unknown): void;
-  /** Optional pipe layer hooks; the ownership transport has no dependency on pipe primitives. */
-  onPipe?(handle: unknown, transport: WorkerProcessTransport): void;
+  /** Optional pipe layer hook; the ownership transport has no dependency on pipe primitives. */
   pumpPipes?(): void;
   /** Fence host work for an identity whose spawn failed before supervisor admission. */
   quiesce?(pid: number, transport: WorkerProcessTransport): void | Promise<void>;
@@ -463,10 +462,6 @@ export class WorkerProcessBroker {
       return Promise.reject(
         new ProcessError(ProcessErrno.SRCH, "process message has the wrong sender"),
       );
-    if (message.operation === "pipe") {
-      if (!this.disposed) this.options.onPipe?.(message.handle, message.transport);
-      return Promise.resolve();
-    }
     // The signal and immutable outcome were published synchronously in the directory. Never
     // request the signal again: a guest may have already consumed a handled delivery.
     return this.admission.then(async () => {

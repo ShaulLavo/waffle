@@ -15,6 +15,7 @@ import { ProcessTable } from "../proc/table.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessErrno } from "../proc/types.js";
 import {
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   WorkerProcessClient,
   type WorkerProcessMessage,
@@ -74,7 +75,7 @@ for (const rejection of ["external", "unknown-sender"] as const)
       registry: (
         root.data as { pipeRegistry: ConstructorParameters<typeof WorkerPipeHost>[0]["registry"] }
       ).pipeRegistry,
-      postMessage() {},
+      notice: (handle) => ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle),
       pipe: { capacity: 8, maxReaders: 8, maxWriters: 8 },
     });
     const pair = host.createPipe();

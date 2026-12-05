@@ -41,7 +41,12 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     executableName: (_parent, executable) => executable,
     remembers: () => false,
     registered: (pid) => open && registered.has(pid),
-    discard() {},
+    // The payload carries no resources and no attachment: nothing joins and nothing binds.
+    join: () => Promise.resolve(undefined),
+    bindPipe() {
+      throw new Error("unused");
+    },
+    releasePipe() {},
     report: (error) => void errors.push(error),
   });
   const transport = createWorkerProcessTransport({ pid: 2 });
@@ -54,6 +59,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     parentVfsPid: template.pid,
     parentCaller: template.caller,
     stamp: takeDirectoryStampUnit(transport.directory),
+    attachment: false,
   };
   // The owner's reply reached the embedder before the payload reached the page.
   const admitted = receipts.admitted(transport.pid).then(

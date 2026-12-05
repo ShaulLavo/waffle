@@ -110,10 +110,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
   root.data = { filesystem: createFilesystemIdentity() };
   const descriptors = new DescriptorTable(),
     messages: WorkerProcessMessage[] = [];
-  const host = new WorkerPipeHost({
-    transport: root,
-    postMessage: (message) => messages.push(message),
-  });
+  const host = new WorkerPipeHost({ transport: root });
   const client = new WorkerProcessClient({
     transport: root,
     descriptors,

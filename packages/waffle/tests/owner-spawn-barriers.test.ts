@@ -6,6 +6,7 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type { AttachmentEntry, SpawnAttachment } from "../proc/owner/attachment.js";
 import {
   attachPipePublicationRegistry,
   type PipePublicationRegistryHandle,
@@ -47,9 +48,20 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
-/** Publish a raw request on an image's lane and port, as the guest's `requestSpawn` does. */
-async function publish(channel: WorkerProcessOwner, body: OwnerSpawnRequest): Promise<number> {
+/**
+ * Publish a raw request on an image's lane and port, as the guest's `requestSpawn` does: the
+ * attachment first, then the marker, then the request.
+ */
+async function publish(
+  channel: WorkerProcessOwner,
+  body: OwnerSpawnRequest,
+  attachment?: SpawnAttachment,
+): Promise<number> {
   const lane = new OwnerRequestLane(channel.lane);
+  if (attachment) {
+    channel.attachments.postMessage({ type: "attach", id: lane.nextId, attachment });
+    lane.markAttached(lane.nextId);
+  }
   const id = lane.publish();
   channel.port.postMessage({ id, request: body });
   let result: number | undefined;
@@ -97,7 +109,6 @@ function fixture() {
     hold: undefined as Promise<void> | undefined,
   };
   const steps: { at?: OwnerSpawnStep; event?: Event; hold?: Promise<void> } = {};
-  const discarded: unknown[] = [];
   const pageExited: number[] = [];
   const owner = createOwnerHarness({
     broker,
@@ -117,7 +128,6 @@ function fixture() {
       steps.event?.(f);
       return steps.hold;
     },
-    discard: (token) => discarded.push(token),
     exitSpawned: async (pid) => {
       pageExited.push(pid);
     },
@@ -125,7 +135,11 @@ function fixture() {
   const handle = (root.data as { pipeRegistry: PipePublicationRegistryHandle }).pipeRegistry;
   const pipeRegistry = attachPipePublicationRegistry(handle);
   pipeRegistry.registerProcess(root.pid);
-  const pipes = new WorkerPipeHost({ transport: root, registry: pipeRegistry, postMessage() {} });
+  const pipes = new WorkerPipeHost({
+    transport: root,
+    registry: pipeRegistry,
+    notice: owner.attachNotice,
+  });
   const descriptors = new DescriptorTable();
   const rootChannel = owner.channel(root);
   const client = new WorkerProcessClient({
@@ -150,7 +164,6 @@ function fixture() {
     owner,
     kernel,
     launched,
-    discarded,
     pageExited,
     steps,
     registry: pipeRegistry,
@@ -183,8 +196,12 @@ function fixture() {
     async spawn(shape?: (body: OwnerSpawnRequest) => void) {
       const [reader, writer] = pipes.createPipe();
       const fd = descriptors.open(writer, WRITE, 0n);
-      const body = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
-      body.resources.push({ kind: "filesystem", resource: "file", kernelFd: 5 });
+      const plan = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
+      const body = plan.request;
+      body.resources.push({ kind: "vfs", resource: "file", kernelFd: 5 });
+      const entries = (plan.attachment?.entries ?? []).concat([
+        { kind: "vfs", offset: new SharedArrayBuffer(8) } satisfies AttachmentEntry,
+      ]);
       body.bindings.push({
         fd: 3,
         reference: body.resources.length - 1,
@@ -193,7 +210,7 @@ function fixture() {
       } as (typeof body.bindings)[number]);
       shape?.(body);
       const pid = identities.pid() + 1;
-      const result = await publish(channel, body);
+      const result = await publish(channel, body, { entries });
       // The parent closes its own writer once the spawn returned, as a shell would.
       descriptors.close(fd);
       return { reader, pid, result };
@@ -295,8 +312,8 @@ test("a payload the page refuses at receipt drops its pipe holds and kernel reco
   f.owner.close();
   f.owner.deliver();
   await until(() => f.owner.receipts.size === 0, "the dropped receipt");
-  // The pipe end and the cloned file description: one discard per payload resource.
-  expect(f.discarded).toHaveLength(2);
+  // The child's pipe end was a raw reservation: released, so the reader sees EOF.
+  expect(spawned.reader.tryRead([new Uint8Array(1)])).toBe(0);
   // The page exits the pending clone through its own kernel connection.
   expect(f.pageExited).toEqual([payload.vfsPid]);
   expect(f.launched.map((context) => context.pid)).not.toContain(spawned.pid);

@@ -1,7 +1,9 @@
 import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
+import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
+import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
 import { findDirectoryJob, reserveDirectorySpawn, wakeDirectory } from "../proc/directory.js";
-import { allocateOwnerLane } from "../proc/owner/lane.js";
+import { allocateOwnerLane, OwnerLaneView } from "../proc/owner/lane.js";
 import {
   ProcessOwnerService,
   type OwnerControlMessage,
@@ -9,9 +11,18 @@ import {
 } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
-import type { PipePublicationRegistryHandle } from "../proc/pipes.js";
+import type {
+  PipeEndpointHandle,
+  PipePublicationRegistryHandle,
+  PipeSharedHandle,
+} from "../proc/pipes.js";
+import { WorkerPipeBroker } from "../proc/worker-pipes.js";
 import type { WorkerProcessBroker } from "../proc/worker-broker.js";
-import type { WorkerProcessOwner, WorkerProcessTransport } from "../proc/worker-client.js";
+import {
+  ownerAttachmentPort,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { initializeCommandExec } from "../proc/command-transfer.js";
@@ -31,7 +42,6 @@ export interface OwnerHarnessOptions {
   /** Page attach of a spawned child's filesystem; the default attaches at once. */
   readonly attachSpawned?: ProcessFilesystem["attachSpawned"];
   readonly exitSpawned?: (pid: number) => Promise<void>;
-  readonly discard?: (token: unknown) => void;
   /**
    * Run the owner on its own Worker thread, so a guest client on this thread can use the
    * blocking `spawn`; `settle` then waits for every launch it already committed. Its channels
@@ -49,6 +59,13 @@ export interface OwnerHarnessOptions {
   /** Test hooks for a failed owner start: the owner service module, or the Worker itself. */
   readonly ownerModule?: URL;
   readonly ownerWorker?: URL;
+  /** The in-process owner's fence backstop; tests of fence races keep it out of reach. */
+  readonly fenceRecheckMs?: number;
+  /**
+   * The page's pipe broker, when the test owns one; route its `forward` to the harness's
+   * `pipeForward`. The default broker forwards already.
+   */
+  readonly pipes?: WorkerPipeBroker;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -70,6 +87,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   let open = true;
   let holding = false;
   const held: OwnerLaunchPayload[] = [];
+  /** Images the owner settled while one of their payloads was still held. */
+  const deferredSettles = new Set<number>();
   let nextKey = 2;
   let nextVfsPid = 1000;
   const pipeRegistry = ensurePipeRegistry(root);
@@ -86,6 +105,25 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       })),
     exitSpawned: options.exitSpawned ?? (async () => {}),
   } as unknown as ProcessFilesystem;
+  /** The page's canonical attach point, mirrored to the owner's directory for root 1. */
+  const pipeForward = {
+    register: (_root: number, pipe: PipeSharedHandle) =>
+      send({ type: "pipe-register", root: 1, pipe }),
+    retire: (_root: number, id: string) => send({ type: "pipe-retire", root: 1, id }),
+  };
+  const pipes = options.pipes ?? new WorkerPipeBroker({ relay: "manual", forward: pipeForward });
+  const lanes = new Map<number, OwnerLaneView>();
+  let rootLive = true;
+  const joins = new AttachmentJoins({
+    attachPipe: (handle) =>
+      pipes.attach(handle as PipeEndpointHandle, root.pid).closed ? "closed" : "accepted",
+    rootLive: () => rootLive,
+    forward: (image, seq, disposition) => send({ type: "pipe-notice", image, seq, disposition }),
+    announced: (key) => lanes.get(key)?.announced() ?? 0,
+    published: (key) => lanes.get(key)?.published() ?? 0,
+    settlePorts: () => {},
+    report: (error) => errors.push(error),
+  });
   const receipts = new SpawnReceipts({
     filesystem,
     template: () => ({ pid: 1, caller }) as VfsIdentity,
@@ -94,7 +132,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     executableName: (_parent, executable) => executable,
     remembers: () => false,
     registered: () => false,
-    discard: (token) => options.discard?.(token),
+    join: (payload) =>
+      payload.id === undefined
+        ? Promise.resolve(undefined)
+        : joins.payload(payload.sourceImage!, payload.id, payload.attachment),
+    bindPipe: (reservation, fdflags) => pipes.bind(reservation, fdflags),
+    releasePipe: (reservation) => pipes.release(reservation),
     report: (error) => errors.push(error),
   });
   /** Image keys the owner reported dropped, and each channel's key. */
@@ -105,7 +148,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   const page = {
     postMessage(message: OwnerPageMessage) {
       if (message.type === "fault") errors.push(new Error(message.message));
-      if (message.type === "image-retired") retired.push(message.key);
+      if (message.type === "refused") joins.refused(message.key, message.id);
+      if (message.type === "image-settled") {
+        retired.push(message.key);
+        // The owner's channel is FIFO: a held payload reaches the page before this settles.
+        if (held.some((payload) => payload.sourceImage === message.key))
+          deferredSettles.add(message.key);
+        else imageSettled(message.key);
+      }
       if (message.type === "root-retired") retiredRoots.push(message.key);
       if (message.type !== "launch") return;
       payloads.set(message.payload.transport.pid, message.payload);
@@ -117,6 +167,16 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     const pid = payload.transport.pid;
     receipts.receive(payload);
     admissions.set(pid, receipts.admitted(pid));
+    const key = payload.sourceImage;
+    if (key === undefined || !deferredSettles.has(key)) return;
+    if (held.some((other) => other.sourceImage === key)) return;
+    deferredSettles.delete(key);
+    imageSettled(key);
+  }
+  function imageSettled(key: number) {
+    joins.ownerSettled(key);
+    // The harness's images have no Worker: the owner's drop is their stop.
+    joins.stopSettled(key);
   }
   function faultOwner() {
     Atomics.store(new Int32Array(fault), 0, 1);
@@ -133,7 +193,9 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         faultOwner,
         options.ownerWorker,
       )
-    : inProcessOwner(new ProcessOwnerService(page, options.barrier));
+    : inProcessOwner(
+        new ProcessOwnerService(page, options.barrier, undefined, options.fenceRecheckMs),
+      );
   const service = owner.service;
   const send = owner.send;
   const kernelLane = options.kernel ? fakeKernelLane(options.kernel) : undefined;
@@ -147,12 +209,17 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     vfsAllocator,
   });
 
+  const bound = new WeakSet<WorkerProcessTransport>();
+
   /** Register `transport` as a guest image; the result goes into its client's options. */
   function openChannel(transport: WorkerProcessTransport): WorkerProcessOwner {
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
-    ports.push(port1, port2);
+    const attachments = new MessageChannel();
+    ports.push(port1, port2, attachments.port2);
     const key = nextKey++;
+    lanes.set(key, new OwnerLaneView(lane));
+    joins.open(key, root.pid, attachments.port1);
     send(
       {
         type: "image",
@@ -172,7 +239,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       [port2],
     );
     owner.watch?.lane(lane, transport.directory, `image ${key} (pid ${transport.pid})`);
-    const processOwner = { port: port1, lane, fault };
+    const processOwner = { port: port1, lane, fault, attachments: attachments.port2 };
     keys.set(processOwner, key);
     return processOwner;
   }
@@ -180,6 +247,20 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   return {
     service,
     receipts,
+    pipes,
+    pipeForward,
+    joins,
+    /** A guest pipe host's notice route for `channel`: its attachment port, then its count. */
+    notice(channel: WorkerProcessOwner) {
+      const port = ownerAttachmentPort(channel);
+      return (handle: PipeEndpointHandle) => port.postPipe(handle);
+    },
+    /** A page-held pipe host's notice: the canonical attach, synchronously. */
+    attachNotice: (handle: PipeEndpointHandle) => void pipes.attach(handle, root.pid),
+    /** The root is released: later notices are rejected. */
+    releaseRootNotices() {
+      rootLive = false;
+    },
     payloads,
     errors,
     fault,
@@ -212,6 +293,27 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       const payload = payloads.get(pid);
       if (!payload) throw new Error(`no launch payload for ${pid}`);
       return payload.transport;
+    },
+    /**
+     * The child's launch transport with its attachment joined and every reservation bound, as
+     * the page's receipt binds it, for commit-only tests that start the child by hand.
+     */
+    async launched(pid: number): Promise<WorkerProcessTransport> {
+      const payload = payloads.get(pid);
+      if (!payload) throw new Error(`no launch payload for ${pid}`);
+      const transport = payload.transport;
+      if (bound.has(transport)) return transport;
+      bound.add(transport);
+      const attachment =
+        payload.id === undefined
+          ? undefined
+          : await joins.payload(payload.sourceImage!, payload.id, payload.attachment);
+      const committed = transport.resources as CommittedResource[];
+      transport.resources = joinSpawnResources(committed, attachment, (reservation, fdflags) =>
+        pipes.bind(reservation, fdflags),
+      );
+      transport.data = { ...attachment?.data, ...(transport.data as object | undefined) };
+      return transport;
     },
     /** Resolves once the page registered `pid` or settled its refusal. */
     admitted(pid: number): Promise<void> {
@@ -274,6 +376,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
      */
     dispose() {
       open = false;
+      joins.releaseAll(new Error("harness disposed"));
+      if (!options.pipes) pipes.dispose();
       owner.terminate();
       for (const port of ports) port.close();
       kernelLane?.close();
