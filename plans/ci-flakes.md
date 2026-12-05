@@ -609,6 +609,58 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
 
+## Link runner WebKit page hang, 2026-12-05
+
+PR 994 at 28098842 (run 47499783050, job 145610968278), "Browser and libc",
+`tests/link-browser-runner.ts webkit`: the page logged
+`{"webkitPage":"link","event":"failure","phase":"signal shutdown"}`, then
+`evaluate: Target page, context or browser has been closed` at `link-browser-runner.ts:59`.
+The task started at 08:44:36.70 and the browser began its graceful close at 08:54:36.44, the
+browser supervisor's default 600 s deadline (`WAFFLE_BROWSER_TIMEOUT`). The supervisor sent
+SIGTERM, the runner closed its own page, and the evaluate failed. No GitHub signal and no GPU
+failure were involved: `scripts/test-browser.ts` collects sibling failures without aborting
+the batch. Run 44729859695 (job 136266989067, 2026-11-20) shows the same 10-minute stop.
+
+Cause: the link fixtures' compiler-observer controls awaited
+`WebAssembly.compile(<empty module>)` (and `compileStreaming` in the relay worker) inside a
+fresh Worker, only to prove the patched function counted the call. On Playwright's WebKit 2370
+that promise sometimes never settles. With four CPU cores shared with the WebKit storage and
+guest-watch runners, the link runner hung in 5 of about 750 runs.
+Page and worker step logs placed all three instrumented hangs after the second member worker
+logged `launch` and before it logged `compiled`. A standalone page with no Waffle code
+reproduced it: awaited compiles in a fresh Worker never settled in 27 of 15,000 rounds, while
+synchronous `new WebAssembly.Module` (3,000 rounds) and a compile started without awaiting
+it, followed by a timer and a fetch (6,000 rounds), never hung. Production compiles happen on the page and hand modules to workers, so only the fixtures used
+this path.
+
+Fixed by the PR that adds this entry. The controls still call the patched functions, so the
+counts still prove the observer is armed, but they no longer wait on the engine's promise.
+Under the same contention, 800 of 800 link runs passed after the change.
+The same PR makes the next hang of this kind name itself. The supervisor prints
+`Browser supervisor sent SIGTERM after <ms> ms because <reason>`, with the deadline, the
+launcher's exit or a received signal as the reason. The WebKit page observer keeps the
+phase the page was in and reports the shutdown reason separately. The link runner prints the
+last page step it saw.
+
+## Process recycling quiet nested start failure, Firefox, 2026-12-05
+
+Main at ffc04432, run 47479488360 (job 145546776245), "Browser and libc":
+`tests/process-recycling-browser-runner.ts firefox` failed
+`startup diagnostic: quiet nested (terminal)` with
+`expected exactly one full host diagnostic: Error: quiet lazy loader rejected; ProcessError: process incarnation was collected`
+(`tests/start-failure-quiet-browser.ts:241`). It was the only failed runner in that run.
+The other `fail …` lines in the log come from negative controls that passed, and main
+passed at 30b6548e and 019865bf. It shares no cause with the two failures above: it is not a
+deadline, and no GPU fixture is involved. No earlier occurrence appears in the failed
+browser jobs since 2026-11-06.
+
+Lead: in the `nested` stage the shell-like parent collects the failing grandchild. A late
+host-side path then reports the expected `SRCH process incarnation was collected` as a second
+host diagnostic instead of treating the collected incarnation as benign, as
+`browser/worker.ts` does for a delayed Worker. Not fixed yet. Next step: loop
+`bun tests/process-recycling-browser-runner.ts firefox` filtered to the quiet startup cases
+under CPU contention, and record which path raised the second diagnostic.
+
 ## Native relay start with every released UDP port taken, 2026-12-05
 
 `packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
