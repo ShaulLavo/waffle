@@ -469,19 +469,17 @@ interface Staged {
 }
 
 /**
- * The index entries that differ from HEAD's, as native's diff of HEAD's tree with the index's
- * finds them: by mode as well as object, so a staged `chmod +x` is one, and a gitlink, which
- * upstream's status never lists, is compared too. Subtrees both share are skipped.
+ * The index entries that differ from HEAD's, as native's diff of HEAD's tree with the index finds
+ * them: by mode as well as object, so a staged `chmod +x` is one, and a gitlink, which upstream's
+ * status never lists, is compared too. The index is read as it is, writing no tree object.
  */
-async function stagedEntries(context: GitContext, head: string, indexTree: string): Promise<Staged[]> {
-  if (indexTree === (await treeOf(context, head))) return [];
+async function stagedEntries(context: GitContext, head: string): Promise<Staged[]> {
   return git.walk({
     ...context,
-    trees: [git.TREE({ ref: head }), git.TREE({ ref: indexTree })],
+    trees: [git.TREE({ ref: head }), git.STAGE()],
     map: async (path, entries) => {
-      if (path !== "." && (await sharedTree(entries))) return null;
       const [inHead, inIndex] = await Promise.all(entries.map(treeFile));
-      if (sameFile(inHead, inIndex)) return undefined;
+      if (path === "." || sameFile(inHead, inIndex)) return undefined;
       return { path, head: inHead, index: inIndex };
     },
   });
@@ -497,38 +495,51 @@ function modeOnly({ head, index }: Staged) {
 
 /**
  * Native `stash apply --index` first applies the stash's index changes with `git apply --cached`,
- * which cannot add a file where the index has a directory, or the reverse: it fails with exit
- * 128 before anything changes, naming the first such file.
+ * which fails with exit 128 before anything changes, the index included. `check_patch` reads each
+ * path's index entry first and reports every refusal: a path the stash's index changes or deletes
+ * must be in the index with the type its base had (`check_preimage`), and one it adds must not be
+ * (`check_to_create`). A type change is a deletion then an addition, so only the first applies.
+ * A mode that differs within the type is only warned of. Then the result cannot add a file where
+ * the index has a directory, or the reverse, naming the first such file. Returns the warnings.
  */
 function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: readonly StashChange[]) {
+  const patched = changed.filter(({ base, index }) => !sameFile(base, index));
+  const checks = patched.map((change) => cachedCheck(change, indexed.get(change.path)));
+  const messages = checks.map(({ message }) => message).join("");
+  if (checks.some(({ refused }) => refused))
+    throw new GitFailure(`${messages}${INDEX_CONFLICTS}`, 128, true);
   const current = new Set(indexed.keys());
   const holding = directories(Array.from(current));
   const clashes = (path: string) =>
     holding.has(path) || Array.from(directories([path])).some((above) => current.has(above));
-  const added = changed.filter(({ base, index }) => index && !sameFile(base, index));
-  const clash = added.find(({ path }) => clashes(path))?.path;
-  if (clash === undefined) return;
+  const clash = patched.find(({ path, index }) => index && clashes(path))?.path;
+  if (clash === undefined) return messages;
   throw new GitFailure(
-    `error: '${clash}' appears as both a file and as a directory\nerror: unable to add cache entry for ${clash}\nerror: conflicts in index. Try without --index.\n`,
+    `${messages}error: '${clash}' appears as both a file and as a directory\nerror: unable to add cache entry for ${clash}\n${INDEX_CONFLICTS}`,
     128,
     true,
   );
 }
 
-/**
- * Native `--index` applies the stash's index changes with `git apply --cached`, which warns of
- * each regular file it changes whose index mode is not the one the stash's base had.
- */
-async function warnModes(
-  context: GitContext,
-  indexed: ReadonlyMap<string, TreeFile>,
-  changed: readonly StashChange[],
-) {
-  for (const { path, base, index } of changed) {
-    const staged = indexed.get(path);
-    if (sameFile(base, index) || !regular(base) || !regular(staged) || staged.mode === base.mode) continue;
-    await warn(context, `warning: ${path} has type ${staged.mode.toString(8)}, expected ${base.mode.toString(8)}\n`);
-  }
+const INDEX_CONFLICTS = "error: conflicts in index. Try without --index.\n";
+
+/** Native `apply --cached`'s check of one path the stash's index changes against its index entry. */
+function cachedCheck({ path, base, index }: StashChange, staged: TreeFile | undefined) {
+  const refusal = (reason: string) => ({ refused: true, message: `error: ${path}: ${reason}\n` });
+  if (!base) return staged ? refusal("already exists in index") : { refused: false, message: "" };
+  if (!staged) return refusal("does not exist in index");
+  if (kind(staged.mode) !== kind(base.mode)) return refusal("wrong type");
+  const message =
+    staged.mode === base.mode ? "" : `warning: ${path} has type ${octal(staged.mode)}, expected ${octal(base.mode)}\n`;
+  return { refused: false, message };
+}
+
+function kind(mode: number) {
+  return mode & 0o170000;
+}
+
+function octal(mode: number) {
+  return mode.toString(8);
 }
 
 /**
@@ -1003,23 +1014,28 @@ function clearStash(context: GitContext) {
 /**
  * The stash's writes as native's merge makes them where the index changed only a path's mode
  * since the stash's base, as a staged `chmod +x` does. merge-ort merges the mode and the content
- * apart, so the path gets the stash's content with the index's mode. A mode both changed
- * differently, or a path the stash deletes, would need a real merge, which Waffle refuses. Returns
- * `writes` itself where nothing changes, else a copy whose entries the merge gives another mode
- * are new objects, which the checkout's write is redone for.
+ * apart, so the path gets the stash's content with the index's mode, and a path the index already
+ * holds as merged is not written at all. A mode both changed differently, or a path the stash
+ * deletes, would need a real merge, which Waffle refuses. `remoded` holds the writes whose mode
+ * the merge changes, which the checkout's write is redone for.
  */
 function mergeModes(writes: readonly StashChange[], indexed: ReadonlyMap<string, TreeFile>) {
-  if (!writes.some(({ path, base }) => base && indexed.get(path)?.mode !== base.mode)) return writes;
-  return writes.map((change) => {
-    const { path, base, work } = change;
-    const staged = indexed.get(path);
-    if (!base || !staged || staged.mode === base.mode) return change;
-    const executable = regular(base) && regular(staged) && regular(work);
-    if (!executable || (work.mode !== base.mode && work.mode !== staged.mode)) throw overwritten([path]);
-    // The stash made the index's mode change itself: the checkout already writes it.
-    if (work.mode === staged.mode) return change;
-    return { ...change, work: { oid: work.oid, mode: staged.mode } };
-  });
+  const merged = writes.map((change) => mergeMode(change, indexed.get(change.path)));
+  return {
+    writes: merged.filter((change) => change !== undefined),
+    remoded: merged.filter((change, at): change is StashChange => change !== undefined && change !== writes[at]),
+  };
+}
+
+function mergeMode(change: StashChange, staged: TreeFile | undefined) {
+  const { path, base, work } = change;
+  if (!base || !staged || staged.mode === base.mode) return change;
+  const executable = regular(base) && regular(staged) && regular(work);
+  if (!executable || (work.mode !== base.mode && work.mode !== staged.mode)) throw overwritten([path]);
+  if (work.mode === base.mode) return { ...change, work: { oid: work.oid, mode: staged.mode } };
+  // The stash made the index's mode change itself, so the checkout writes it: with the index's
+  // content too, the index already holds the merge's result and the path is left alone.
+  return work.oid === staged.oid ? undefined : change;
 }
 
 /**
@@ -1050,15 +1066,16 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
   const indexed = await indexEntries(context);
-  const indexTree = await writeTree(context, indexed);
-  const ownIndex = restoreIndex && stashIndex !== (await treeOf(context, base)) && stashIndex !== indexTree;
-  const staged = await stagedEntries(context, base, indexTree);
-  if (ownIndex) {
-    requireIndexApplies(indexed, changes);
-    await warnModes(context, indexed, changes);
-  } else requireBaseIndex(staged.filter((entry) => !modeOnly(entry)).map(({ path }) => path), changes);
-  const merged = ownIndex ? writes : mergeModes(writes, indexed);
-  const obstacles = await classifyWrites(context, rows, merged);
+  const ownIndex =
+    restoreIndex &&
+    stashIndex !== (await treeOf(context, base)) &&
+    stashIndex !== (await writeTree(context, indexed));
+  const staged = await stagedEntries(context, base);
+  const warnings = ownIndex ? requireIndexApplies(indexed, changes) : "";
+  if (warnings) await warn(context, warnings);
+  if (!ownIndex) requireBaseIndex(staged.filter((entry) => !modeOnly(entry)).map(({ path }) => path), changes);
+  const merged = ownIndex ? { writes, remoded: [] } : mergeModes(writes, indexed);
+  const obstacles = await classifyWrites(context, rows, merged.writes);
   requireRemovable(obstacles);
   const refused = ownIndex ? await resetToHead(context, staged) : undefined;
   if (refused) throw await fail(refused);
@@ -1070,9 +1087,8 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     await output(context, "Already up to date.\n");
   else {
     // The reset changed the index, which the local-change check reads.
-    const current = ownIndex ? await classifyWrites(context, rows, writes) : obstacles;
-    const remoded = merged.filter((change, at) => change !== writes[at]);
-    await mergeWorktree(context, oid, rows, { writes: merged, remoded }, current, fail);
+    const current = ownIndex ? await classifyWrites(context, rows, merged.writes) : obstacles;
+    await mergeWorktree(context, oid, rows, merged, current, fail);
   }
   await restage(context, changes, ownIndex ? undefined : indexed);
   const restored = await restoreUntracked();

@@ -299,6 +299,62 @@ const cases: Record<string, Case> = {
     },
     argv: ["stash", "pop", "--index"],
   },
+  // Native's `apply --cached` checks each path the stash's index changes against its index entry
+  // and fails before the reset, so the index keeps what it holds.
+  "stash pop --index refuses a staged gitlink where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      git("rm", "-q", "--cached", "f");
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},f`);
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged gitlink where the stash's index adds a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "n", "n\n");
+      git("add", "n");
+      git("stash", "-q");
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},n`);
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged symbolic link where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      rmSync(join(dir, "f"));
+      symlinkSync("g", join(dir, "f"));
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged deletion where the stash's index edits a file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+      git("stash", "-q");
+      git("rm", "-q", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop leaves alone a file whose stashed mode change is staged, keeping its unstaged edit": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      write(dir, "f", "f\nunstaged\n");
+    },
+    argv: ["stash", "pop"],
+  },
   "stash push resets a retargeted symbolic link": {
     setup(git, dir) {
       base(git, dir, () => symlinkSync("f", join(dir, "link")));
@@ -956,6 +1012,56 @@ for (const [name, setup] of [
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/**
+ * Native's plain apply writes the index's tree only when it is not already stored. Waffle reads
+ * the index's differences from HEAD without writing one, so popping a stash of untracked files
+ * in a repository whose objects are packed and read-only works, as natively, and writes no
+ * object.
+ */
+test("stash pop of untracked files writes no object, as with a read-only object store", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  const stores: string[] = [];
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    base(git, fixture, () => write(fixture, "d/h", "h\n"));
+    write(fixture, "n", "n\n");
+    git("stash", "push", "-q", "--include-untracked");
+    git("gc", "-q");
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    const writable = join(scratch, "writable");
+    for (const copy of [ours, theirs, writable]) cpSync(fixture, copy, { recursive: true });
+    const loose = (dir: string) => worktree(join(dir, ".git/objects")).filter((line) => !line.startsWith("pack"));
+    const before = loose(writable);
+    const counted = await waffle(writable, ["stash", "pop"]);
+    assert.equal(counted.status, 0, counted.stderr);
+    assert.deepEqual(loose(writable), before);
+    for (const copy of [ours, theirs]) stores.push(readOnly(join(copy, ".git/objects")));
+    const result = await waffle(ours, ["stash", "pop"]);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+  } finally {
+    for (const store of stores) chmodTree(store, 0o755);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** Make the directories under `dir`, and `dir`, unwritable. Returns `dir`. */
+function readOnly(dir: string) {
+  chmodTree(dir, 0o555);
+  return dir;
+}
+
+function chmodTree(dir: string, mode: number) {
+  for (const entry of readdirSync(dir, { withFileTypes: true }))
+    if (entry.isDirectory()) chmodTree(join(dir, entry.name), mode);
+  chmodSync(dir, mode);
+}
 
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {
