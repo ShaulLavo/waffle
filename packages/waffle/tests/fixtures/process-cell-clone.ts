@@ -307,7 +307,14 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     executableName: (_parent, executable) => executable,
     remembers: (parentPid) => parentPid === root.pid,
     registered: (pid) => broker().get(pid) !== undefined,
-    discard() {},
+    // The fixture's spawns name no descriptors, so no payload carries an attachment or a pipe.
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("the clone fixture spawns no pipes");
+    },
+    releasePipe: () => {
+      throw new Error("the clone fixture spawns no pipes");
+    },
     report: (error) => errors.push(error),
   };
   const receipts = new SpawnReceipts(host);
@@ -331,6 +338,7 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
   });
   const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
   const { port1, port2 } = new MessageChannel();
+  const attachments = new MessageChannel();
   service.handle({
     type: "image",
     key: 2,
@@ -346,11 +354,18 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
   });
   return {
     errors,
-    channel: { port: port1, lane, fault: new SharedArrayBuffer(4) },
+    channel: {
+      port: port1,
+      lane,
+      fault: new SharedArrayBuffer(4),
+      attachments: attachments.port1,
+    },
     admitted: (pid: number) => receipts.admitted(pid),
     close() {
       port1.close();
       port2.close();
+      attachments.port1.close();
+      attachments.port2.close();
     },
   };
 }
