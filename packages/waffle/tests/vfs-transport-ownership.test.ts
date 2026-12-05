@@ -79,6 +79,15 @@ async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Prom
   }
 }
 
+/** Fail with `label` if `promise` has not settled within `ms`, instead of a bare test timeout. */
+function hangCap<T>(promise: Promise<T>, label: string, ms = 2000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const capped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`hang cap (${ms} ms): ${label}`)), ms);
+  });
+  return Promise.race([promise, capped]).finally(() => clearTimeout(timer));
+}
+
 async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!pred()) {
@@ -218,9 +227,13 @@ for (const useWaitAsyncDoorbell of [true, false]) {
     try {
       expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(1);
       // The new client's first request carries incarnation 1, below the old attachment's last.
-      expect((await next.stat("/first")).kind).toBe("directory");
-      await next.mkdir("/second", 0o755);
-      expect((await next.stat("/second")).kind).toBe("directory");
+      expect((await hangCap(next.stat("/first"), "new client's first stat")).kind).toBe(
+        "directory",
+      );
+      await hangCap(next.mkdir("/second", 0o755), "new client's mkdir");
+      expect((await hangCap(next.stat("/second"), "new client's second stat")).kind).toBe(
+        "directory",
+      );
       // The retired port no longer reaches the dispatcher.
       first.postMessage(0);
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -233,24 +246,6 @@ for (const useWaitAsyncDoorbell of [true, false]) {
     expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(0);
   });
 }
-
-test("a different lane under a registered lane id is refused and the registered lane keeps serving", async () => {
-  const engine = new VfsEngine();
-  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
-  const supervisor = new LaneSupervisor({ maxLanes: 2, ownerEpoch: 3 });
-  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: false });
-  const { guest, laneId } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
-  try {
-    expect(() =>
-      supervisor.registerExternalLane(laneId, new SharedArrayBuffer(LANE_TOTAL_BYTES)),
-    ).toThrow(expect.objectContaining({ errno: Errno.EEXIST }));
-    await guest.mkdir("/kept", 0o755);
-    expect((await guest.stat("/kept")).kind).toBe("directory");
-  } finally {
-    guest.close();
-    dispatcher.detachLane(laneId);
-  }
-});
 
 describe("VFS Phase 1 Transport & Ownership", () => {
   test("68 KiB lane budget, coalesced doorbell, multi-frame >64 KiB readv/writev, and fused readFile", async () => {

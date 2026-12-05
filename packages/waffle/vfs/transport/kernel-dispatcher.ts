@@ -277,6 +277,9 @@ export class VfsKernelDispatcher {
    * Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port.
    * Attaching a lane id again replaces its previous attachment: a new guest client restarts
    * its request incarnations at 1, so only the newest port and doorbell waiter may serve it.
+   * A lane carries one guest client at a time, and the old and new clients share its memory,
+   * so a re-attach requires the previous client to be gone. The previous client is not told:
+   * a request it still had parked never settles.
    */
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
@@ -313,9 +316,10 @@ export class VfsKernelDispatcher {
     port.onmessage = () => {
       this.onDoorbell(state);
     };
-    const ready = Atomics.load(view.ctrl, WORD_STATE) === LaneState.REQUEST_READY;
-    // A retired waiter leaves the doorbell SCHEDULED, so a waiter that cannot arm drains it.
-    if (ready || (this.useWaitAsyncDoorbell && !this.armWaitAsyncDoorbell(state))) {
+    if (Atomics.load(view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+      queueMicrotask(() => this.onDoorbell(state));
+    } else if (this.useWaitAsyncDoorbell && !this.armWaitAsyncDoorbell(state)) {
+      // A retired waiter leaves the doorbell SCHEDULED, so a waiter that cannot arm drains it.
       queueMicrotask(() => this.onDoorbell(state));
     }
   }
