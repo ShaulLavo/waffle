@@ -587,10 +587,12 @@ export class SharedFilesystem {
         ? abandonedStartupError(abandonment.reason)
         : normalizeError(err, this.vfs.implementation);
       this.fatal = mapped;
-      if (this._state.status !== "disposed")
-        reportFailure(() => this.transitionState({ status: "failed", error: mapped }));
+      const published = this._state.status !== "disposed";
+      if (published) this._state = Object.freeze({ status: "failed", error: mapped });
       // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
       if (!this.disposed) this.failStartup(client, err, mapped);
+      // Observers run once the state and the fence are final: one may reenter, even dispose.
+      if (published) reportFailure(() => this.notifyState());
       reportFailure(() => onStartupStage?.("failed", mapped));
       // `ready()` rejects with the signal's own reason, whatever value it is; state carries an Error.
       throw abandonment ? abandonment.reason : mapped;
@@ -1660,6 +1662,10 @@ export class SharedFilesystem {
 
   private transitionState(next: SharedFilesystemState): void {
     this._state = Object.freeze(next);
+    this.notifyState();
+  }
+
+  private notifyState(): void {
     void this.onStateChange?.(this._state);
   }
 }

@@ -326,6 +326,28 @@ test("a mount queued in the kernel when startup fails rejects, and dispose settl
   expect(await settled(fs.dispose())).toBe("resolved");
 }, 30_000);
 
+// The failed state's observer runs only once the refused startup is fenced, so it may dispose.
+test("a dispose from the failed state change still fences the startup and settles a queued mount", async () => {
+  withBrowserStorage();
+  const { mounts, removed } = await secondMountFails();
+  const kernel = recordingKernel();
+  kernel.hold("mountAdd");
+  let disposing: Promise<unknown> | undefined;
+  const fs: SharedFilesystem = new SharedFilesystem({
+    mounts,
+    worker: () => new kernel.Kernel() as unknown as Worker,
+    onStateChange: (state) => {
+      if (state.status === "failed") disposing ??= settled(fs.dispose());
+    },
+  });
+  cleanup.push(() => fs.dispose());
+  const queued = fs.mounts.mount(diskMount(removed, "/late"));
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await settled(queued)).toMatchObject({ errno: Errno.ENOENT });
+  expect(await disposing).toBe("resolved");
+  expect(fs.stopped).toBe(true);
+}, 30_000);
+
 test("a started kernel whose ready reply was lost keeps answering, and dispose closes it", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
