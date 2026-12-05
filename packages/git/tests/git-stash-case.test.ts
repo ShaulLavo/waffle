@@ -1043,22 +1043,27 @@ for (const [name, setup, operand, staged] of caseOperands)
  * Native lstats a tracked file the listing lacks by its own name, and an error other than a
  * missing file, here a directory that can be listed but not searched, prints `perror`'s line
  * and lists no row for it, while a file deleted from a searchable directory stays deleted.
- * Waffle's lookup by name failed the whole command.
+ * It reports them in index order, by bytes, so `D.note/f` comes before `D/f`, though the walk
+ * reaches `D` first. Files under `A/B` and `A/C`, gone with their directories, are reported
+ * for the unsearchable `A` they were in. Waffle's lookup by name failed the whole command.
  */
 test("git status over deleted files in an unsearchable directory matches native", {
   skip: process.getuid?.() === 0,
 }, async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-status-search-"));
+  const searchless = ["A", "D", "D.note"];
   const repository = (who: string) => {
     const dir = join(scratch, who);
     mkdirSync(dir);
     const git = nativeIn(dir);
     git("init", "-q", "-b", "main");
-    write(dir, { "D/f": "f\n", "D/g": "g\n", "D/h": "h\n", "E/f": "f\n", "E/g": "g\n" });
-    git("add", "D", "E");
+    write(dir, { "D/f": "f\n", "D/g": "g\n", "D/h": "h\n", "D.note/f": "f\n", "E/f": "f\n" });
+    write(dir, { "E/g": "g\n", "A/B/f": "f\n", "A/C/g": "g\n" });
+    git("add", "A", "D", "D.note", "E");
     git("commit", "-q", "-m", "d");
-    for (const path of ["D/f", "D/g", "D/h", "E/g"]) rmSync(join(dir, path));
-    chmodSync(join(dir, "D"), 0o444);
+    for (const path of ["A/B", "A/C", "D/f", "D/g", "D/h", "D.note/f", "E/g"])
+      rmSync(join(dir, path), { recursive: true });
+    for (const unsearchable of searchless) chmodSync(join(dir, unsearchable), 0o444);
     return dir;
   };
   const argv = ["status", "--porcelain", "--untracked-files=all"];
@@ -1068,7 +1073,8 @@ test("git status over deleted files in an unsearchable directory matches native"
       env: environment,
       encoding: "utf8",
     });
-    const denied = ["f", "g", "h"].map((name) => `D/${name}: Permission denied\n`).join("");
+    const unreadable = ["A/B/f", "A/C/g", "D.note/f", "D/f", "D/g", "D/h"];
+    const denied = unreadable.map((path) => `${path}: Permission denied\n`).join("");
     const expected = [0, " D E/g\n", denied];
     assert.deepEqual([native.status, native.stdout, native.stderr], expected);
     const ours = repository("waffle");
@@ -1080,7 +1086,9 @@ test("git status over deleted files in an unsearchable directory matches native"
     assert.deepEqual([actual.status, actual.stdout, actual.stderr], expected);
   } finally {
     for (const who of ["native", "waffle"])
-      if (existsSync(join(scratch, who, "D"))) chmodSync(join(scratch, who, "D"), 0o755);
+      for (const unsearchable of searchless)
+        if (existsSync(join(scratch, who, unsearchable)))
+          chmodSync(join(scratch, who, unsearchable), 0o755);
     rmSync(scratch, { recursive: true, force: true });
   }
 });
