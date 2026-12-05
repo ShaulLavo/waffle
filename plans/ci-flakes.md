@@ -609,6 +609,39 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
 
+## Native compute control read zeros, 2026-12-05
+
+PR 994 at 28098842 (run 47499783050, job 145610968278), "Browser and libc",
+`tests/gpu-native-browser-runner.ts chromium`: the `compute` suite's `auto` control on
+SwiftShader failed with `Shader pattern mismatch for auto: 0,0,0,0,…`. No validation error and
+no call exception were reported. PR 994 only changes a workspace takeover test. No earlier
+occurrence appears in the failed browser jobs since 2026-11-06.
+
+Cause: the native-control fixtures published each record with `LogicalAppend` and called
+`GpuConnection.slice()` once per append step. They returned as soon as the append reported
+`done`, which means the bytes were in the ring, not that they had been replayed. A slice stops
+at its 4 ms budget, so on a loaded runner the last records (here `queue.submit`) were still
+unread when the trusted readback submitted its copy, which read the zeroed buffer.
+`bundle-query-fixture.ts` and `async-native.ts` waited for `replay.busy` to clear, which is
+also false between unread records. Only `core-fixture.ts` waited for a slice that stopped for
+a reason other than its budget.
+
+Fixed by the PR that adds this entry: the five fixtures share `publishReplayed`
+(`tests/fixtures/gpu/publish.ts`), which returns only once the ring is drained: a slice that
+read nothing, with no call in progress. A slice also ends after a surface present and at a
+suspended call, so neither counts as drained. The helper keeps slicing until a suspended
+acquire resumes, picks up records appended meanwhile (including from the present callback),
+and fails at its bound if a call never resumes, unless the caller asks to stop at the
+suspension. `tests/gpu-fixture-publish.test.ts` covers the budget, present and suspension
+cases with a one-step slice budget. The same cause produced a second symptom under load:
+`GpuProtocolError: Result handle is occupied` in the `auto` control, when the harness rebinds bind group layout 6 before the
+release record for it was replayed.
+
+Reproduced with four copies of `bun tests/gpu-native-browser-runner.ts chromium` run under
+`taskset -c 4,5`, next to WebKit suites on four other cores: main failed 2 of
+120 runs (`indirect` read zeros once, `Result handle is occupied` once). With the fix, 200 of
+200 runs under the same load passed.
+
 ## Native relay start with every released UDP port taken, 2026-12-05
 
 `packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
