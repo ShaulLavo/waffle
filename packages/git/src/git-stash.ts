@@ -23,6 +23,7 @@ import {
   RefLockFailure,
   withRefLock,
 } from "./git-refs";
+import type { GitStat } from "./git-types";
 import { checkoutWorktree, removeEmptiedDirectories } from "./git-worktree";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -324,6 +325,21 @@ async function worktreeBlob(
   filepath: string,
   staged: TreeFile | undefined,
 ) {
+  const { mode, blob } = await worktreeContent(context, filepath, staged, true);
+  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+}
+
+/**
+ * The bytes and mode a work-tree file is stored as. The blob is to be stored when `stored` is
+ * set, so `core.safecrlf` applies, as for native stash's `update-index`; a comparison, as
+ * native's index refresh makes, checks nothing.
+ */
+async function worktreeContent(
+  context: GitContext,
+  filepath: string,
+  staged: TreeFile | undefined,
+  stored: boolean,
+) {
   const path = `${context.dir}/${filepath}`;
   const stats = await context.fs.promises.lstat(path);
   const files = new FileSystem(context.fs);
@@ -332,14 +348,13 @@ async function worktreeBlob(
     // decoded, and a backslash is part of a POSIX target, not a separator to rewrite.
     const blob = await files.readlink(path);
     if (!blob) throw new git.Errors.NotFoundError(filepath);
-    return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
+    return { mode: 0o120000, blob };
   }
-  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts. The blob
-  // is stored, so `core.safecrlf` applies, as for native stash's `update-index`.
-  const blob = await files.read(path, { autocrlf: undefined, waffleWrite: true });
+  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts.
+  const read = stored ? { autocrlf: undefined, waffleWrite: true } : { autocrlf: undefined };
+  const blob = await files.read(path, read);
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
-  const mode = worktreeMode(context, stats, staged);
-  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+  return { mode: worktreeMode(context, stats, staged), blob };
 }
 
 /** Write the nested trees for flat paths, as `git.commit` writes them from an index. */
@@ -487,35 +502,145 @@ async function classifyWrites(
   rows: readonly git.StatusRow[],
   writes: readonly StashChange[],
 ) {
-  const key = await nameKey(context);
-  const rowsByName = new Map(rows.map((row) => [key(row[0]), row]));
-  const status = (path: string) => rowsByName.get(key(path));
+  const rowsByName = new Map(rows.map((row) => [row[0], row]));
+  const status = (path: string) => rowsByName.get(path);
   // Native's merge refuses a directory holding a file status lists as untracked.
-  const untrackedDirectories = directories(
+  const holding = directories(
     rows.filter(([, head, work, stage]) => head === 0 && stage === 0 && work !== 0).map(([path]) => path),
   );
-  const holding = new Set(Array.from(untrackedDirectories, key));
-  const holds = (path: string) => holding.has(key(path));
   const staged = await indexEntries(context);
-  const changed: string[] = [];
-  const untracked: string[] = [];
-  const kept = { lost: [] as string[], cwd: [] as string[], unsafe: [] as string[] };
+  const local = { context, status, staged };
+  const found = {
+    changed: [] as string[],
+    untracked: [] as string[],
+    lost: [] as string[],
+    cwd: [] as string[],
+    unsafe: [] as string[],
+  };
+  const { changed, untracked } = found;
   const here = once(() => worktreeCwd(context));
-  const leading = leadingBlocks(context, status);
+  const leading = leadingBlocks(local);
   for (const { path, work: stashed } of writes) {
     const [, head, work] = status(path) ?? [path, 0, 0, 0];
     const blocked = await leading(path);
-    if (blocked?.found === "unsafe") kept.unsafe.push(blocked.dir);
+    if (blocked?.found === "unsafe") found.unsafe.push(blocked.dir);
     else if (blocked) untracked.push(blocked.dir);
     else if (head === 0 && work !== 0) untracked.push(path);
     else if (head !== 0 && (work === 2 || (await modeChanged(context, path, staged.get(path)))))
       changed.push(path);
-    else if (head === 0 && stashed) {
-      const reason = await directoryInTheWay(context, path, stashed, holds, here);
-      if (reason) kept[reason].push(path);
+    else if (work === 0) {
+      const reason = await unlistedWrite(local, path, head !== 0, stashed, holding, here);
+      if (reason) found[reason].push(path);
     }
   }
-  return { changed, untracked, ...kept };
+  return found;
+}
+
+/** `classifyWrites` for a path status does not list as present (see `unlisted`). */
+async function unlistedWrite(
+  local: LocalWork,
+  path: string,
+  tracked: boolean,
+  stashed: TreeFile | undefined,
+  holding: ReadonlySet<string>,
+  here: () => Promise<string | undefined>,
+) {
+  const found = await unlisted(local, path, tracked);
+  if (found === "clean" || found === undefined) return undefined;
+  if (typeof found === "string") return found;
+  if (tracked || !stashed) return undefined;
+  return directoryInTheWay(local.context, path, found, stashed, holding, here);
+}
+
+/** What `classifyWrites` reads of the local work: the status rows, by exact name, and the index. */
+interface LocalWork {
+  readonly context: GitContext;
+  readonly status: (path: string) => git.StatusRow | undefined;
+  readonly staged: ReadonlyMap<string, TreeFile>;
+}
+
+/**
+ * What native's merge finds at a path status does not list as present, where `lstat` may still
+ * find an entry: an ignored file, a directory, or, on a filesystem that folds names (a
+ * case-insensitive one, or an ext4 directory with `+F`), an entry stored under another name,
+ * such as `N` for `n` or `Ä` for `ä`. Native decides on what `lstat` finds, so the filesystem's
+ * own lookup settles which names alias, whatever `core.ignoreCase` says.
+ *
+ * - Nothing there: undefined, and the path is written.
+ * - A directory: its stored name, for `directoryInTheWay`.
+ * - A tracked path's file under another name: `changed` when its content or mode differs from the
+ *   index entry, as native's refresh and `verify_uptodate` compare it, else `clean`.
+ * - An untracked path's file under another name: `clean` when native's `check_ok_to_remove`
+ *   lets the merge remove it, else `untracked`.
+ * - A file under its own name, which status leaves out because it is ignored: `clean`.
+ */
+async function unlisted(local: LocalWork, path: string, tracked: boolean) {
+  const { context } = local;
+  const stats = await lstatIfThere(context, path);
+  if (!stats) return undefined;
+  const stored = await storedName(context, path, stats);
+  if (stats.isDirectory()) return { stored };
+  if (stored === path) return "clean";
+  if (tracked) return (await sameAsIndex(local, path)) ? "clean" : "changed";
+  return (await removable(local, path, stats)) ? "clean" : "untracked";
+}
+
+/**
+ * Native's `check_ok_to_remove` for an untracked path whose `lstat` found `stats`: the merge may
+ * remove an entry that is the clean work-tree file of an index entry whose name differs only in
+ * ASCII case, with `core.ignoreCase` (`icase_exists`), or one at an ignored path.
+ */
+async function removable(local: LocalWork, path: string, stats: GitStat) {
+  if (ignoresCase(local.context.fs) && (await caseAliasOfIndex(local, path, stats))) return true;
+  return git.isIgnored({ ...local.context, filepath: path });
+}
+
+/**
+ * Whether `stats` are those of the unchanged work-tree file of an index entry named as `path`
+ * but for ASCII case, as native's `index_file_exists` with `icase` finds it and `ie_match_stat`
+ * compares it.
+ */
+async function caseAliasOfIndex(local: LocalWork, path: string, stats: GitStat) {
+  const folded = asciiLower(path);
+  const indexed = Array.from(local.staged.keys()).find(
+    (name) => name !== path && asciiLower(name) === folded,
+  );
+  if (indexed === undefined) return false;
+  const own = await lstatIfThere(local.context, indexed);
+  if (own?.ino !== stats.ino || own.dev !== stats.dev) return false;
+  const [, , work, stage] = local.status(indexed) ?? [indexed, 0, 0, 0];
+  const clean = work !== 0 && work === stage;
+  return clean && !(await modeChanged(local.context, indexed, local.staged.get(indexed)));
+}
+
+function asciiLower(path: string) {
+  return path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
+/** Whether a tracked path's work-tree file, found under another name, holds its index entry. */
+async function sameAsIndex(local: LocalWork, path: string) {
+  const entry = local.staged.get(path);
+  if (!entry) return false;
+  const { mode, blob } = await worktreeContent(local.context, path, entry, false);
+  return mode === entry.mode && (await git.hashBlob({ object: blob })).oid === entry.oid;
+}
+
+/**
+ * The name the entry `lstat` found at `path` is stored under: `path` itself, or, on a filesystem
+ * that folds names, the one entry of its directory that is the same file.
+ */
+async function storedName(context: GitContext, path: string, stats: GitStat) {
+  const slash = path.lastIndexOf("/");
+  const parent = path.slice(0, Math.max(slash, 0));
+  const names = await context.fs.promises.readdir(slash < 0 ? context.dir : `${context.dir}/${parent}`);
+  const name = path.slice(slash + 1);
+  if (names.includes(name)) return path;
+  const prefix = slash < 0 ? "" : `${parent}/`;
+  for (const other of names) {
+    const found = await lstatIfThere(context, `${prefix}${other}`);
+    if (found?.ino === stats.ino && found.dev === stats.dev) return `${prefix}${other}`;
+  }
+  return path;
 }
 
 type WriteObstacles = Awaited<ReturnType<typeof classifyWrites>>;
@@ -562,11 +687,11 @@ function overwriteRefusals({ changed, untracked, lost, cwd: here }: WriteObstacl
  * the merge as untracked work it would overwrite, named by its own path. Waffle refuses any other,
  * an ignored one included, where native removes it. Each leading directory is read once.
  */
-function leadingBlocks(context: GitContext, status: StatusOf) {
+function leadingBlocks(local: LocalWork) {
   const seen = new Map<string, Promise<Leading>>();
   const verdict = (dir: string) => {
     let known = seen.get(dir);
-    if (!known) seen.set(dir, (known = leadingVerdict(context, dir, status)));
+    if (!known) seen.set(dir, (known = leadingVerdict(local, dir)));
     return known;
   };
   return async (path: string) => {
@@ -582,36 +707,19 @@ function leadingBlocks(context: GitContext, status: StatusOf) {
 
 type Leading = "absent" | "directory" | "untracked" | "unsafe";
 
-async function leadingVerdict(
-  context: GitContext,
-  dir: string,
-  status: StatusOf,
-): Promise<Leading> {
-  const stats = await lstatIfThere(context, dir);
+/**
+ * What is at a leading directory of a path the stash writes. A file status lists as untracked
+ * there, or one `lstat` finds under another name that native's `check_ok_to_remove` keeps (see
+ * `unlisted`), refuses the merge as untracked work; Waffle refuses to remove any other.
+ */
+async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
+  const stats = await lstatIfThere(local.context, dir);
   if (!stats) return "absent";
   if (stats.isDirectory()) return "directory";
-  const [, head, work] = status(dir) ?? [dir, 0, 0, 0];
-  return head === 0 && work !== 0 ? "untracked" : "unsafe";
-}
-
-/** A path's status row, found as native finds the work-tree name (see `nameKey`). */
-type StatusOf = (path: string) => git.StatusRow | undefined;
-
-/**
- * How native compares work-tree names. With `core.ignoreCase` on a case-insensitive filesystem,
- * its `lstat` finds the untracked `N` at the stash's `n`, and its `icase` index and directory
- * lookups fold ASCII letters to match them. On a filesystem that keeps both names apart, `lstat`
- * finds nothing at `n` and native writes it beside `N`, whatever the setting says.
- */
-async function nameKey(context: GitContext) {
-  if (!ignoresCase(context.fs) || !(await foldsNames(context))) return (path: string) => path;
-  return (path: string) => path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
-}
-
-/** Whether the work tree finds `.git` as `.GIT`, one entry under both names. */
-async function foldsNames(context: GitContext) {
-  const [exact, folded] = await Promise.all([lstatIfThere(context, ".git"), lstatIfThere(context, ".GIT")]);
-  return exact !== undefined && folded?.ino === exact.ino && folded.dev === exact.dev;
+  const [, head, work] = local.status(dir) ?? [dir, 0, 0, 0];
+  if (head === 0 && work !== 0) return "untracked";
+  if (work !== 0) return "unsafe";
+  return (await unlisted(local, dir, head !== 0)) === "untracked" ? "untracked" : "unsafe";
 }
 
 /** The work-tree entry at `path`, not followed; only a missing one is undefined. */
@@ -638,18 +746,18 @@ async function lstatIfThere(context: GitContext, path: string) {
 async function directoryInTheWay(
   context: GitContext,
   path: string,
+  { stored }: { readonly stored: string },
   stashed: TreeFile,
-  holds: (path: string) => boolean,
+  holding: ReadonlySet<string>,
   here: () => Promise<string | undefined>,
 ) {
   const gitlink = stashed.mode === GITLINK;
-  if (holds(path) && !gitlink) return "lost";
-  if (!(await lstatIfThere(context, path))?.isDirectory()) return undefined;
-  const held = await heldIn(context, path);
+  if (holding.has(stored) && !gitlink) return "lost";
+  const held = await heldIn(context, stored);
   if (held === "repository" && !gitlink) return "lost";
   const cwd = await here();
-  if (cwd === path && !gitlink) return "cwd";
-  const inside = cwd === path || cwd?.startsWith(`${path}/`);
+  if (cwd === stored && !gitlink) return "cwd";
+  const inside = cwd === stored || cwd?.startsWith(`${stored}/`);
   return held === "empty" && !inside ? undefined : "unsafe";
 }
 
@@ -1046,8 +1154,10 @@ async function writeWorktree(
 ) {
   if (!writes.length) return;
   const listed = new Set(rows.map(([path]) => path));
+  const present = new Set(rows.filter(([, , work]) => work !== 0).map(([path]) => path));
   const files = new FileSystem(context.fs);
-  for (const { path } of writes) if (!listed.has(path)) await clearPath(context, files, path);
+  for (const { path } of writes)
+    if (!present.has(path)) await clearPath(context, files, path, listed.has(path));
   const filepaths = writes.map(({ path }) => path);
   // The checkout analyzes every path before it writes one, and refuses a conflict first.
   await checkoutWorktree(context, { ref: oid, noUpdateHead: true, filepaths });
@@ -1056,9 +1166,12 @@ async function writeWorktree(
 /**
  * Remove what `classifyWrites` allowed where the stash writes `path`: an ignored file or link,
  * or a tree of empty directories, one level at a time with `rmdir`, which fails on anything else.
- * Nothing is reached through a link: every leading directory must be a directory.
+ * A file `lstat` finds under another name, such as a clean `N` where the stash writes `n`, goes
+ * too, as native's `checkout_entry` unlinks what it finds, so the new file has the stash's name.
+ * A directory where a tracked path was is left to the checkout. Nothing is reached through a
+ * link: every leading directory must be a directory.
  */
-async function clearPath(context: GitContext, files: FileSystem, path: string) {
+async function clearPath(context: GitContext, files: FileSystem, path: string, tracked: boolean) {
   for (const dir of directories([path])) {
     const stats = await lstatIfThere(context, dir);
     if (!stats) return;
@@ -1068,7 +1181,7 @@ async function clearPath(context: GitContext, files: FileSystem, path: string) {
   const stats = await lstatIfThere(context, path);
   if (!stats) return;
   if (!stats.isDirectory()) return files.rm(full);
-  await removeEmptyDirectories(context.fs, full);
+  if (!tracked) await removeEmptyDirectories(context.fs, full);
 }
 
 /** Remove the directory `path` and the directories in it, each with `rmdir`. */
