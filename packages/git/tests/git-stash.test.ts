@@ -3,6 +3,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -167,10 +169,30 @@ const mixedEndings = (safecrlf: string) => (git: Native, dir: string) => {
   write(dir, "sub/t", "a\r\nb\n");
 };
 
+/**
+ * `cachedClash` with `core.autocrlf` and CRLF and LF lines in `path`: a tracked `sub.a`, which
+ * native adds before `sub/t` in index order, or an untracked `loose`, which `-u` saves before
+ * any tracked path, so its refusal or warning comes first.
+ */
+const mixedBeside = (path: string, safecrlf: string) => (git: Native, dir: string) => {
+  git("config", "core.autocrlf", "true");
+  if (path === "sub.a") {
+    write(dir, path, "x\n");
+    git("add", path);
+  }
+  cachedClash(git, dir);
+  git("config", "core.safecrlf", safecrlf);
+  write(dir, path, "a\r\nb\n");
+};
+
 const gitlinkClashes: readonly (readonly [string, (git: Native, dir: string) => void])[] = [
   ["HEAD's file left by rm --cached", cachedClash],
   ["mixed line endings with core.safecrlf true", mixedEndings("true")],
   ["mixed line endings with core.safecrlf warn", mixedEndings("warn")],
+  ["a tracked sub.a with mixed endings and core.safecrlf true", mixedBeside("sub.a", "true")],
+  ["a tracked sub.a with mixed endings and core.safecrlf warn", mixedBeside("sub.a", "warn")],
+  ["an untracked loose with mixed endings and core.safecrlf true", mixedBeside("loose", "true")],
+  ["an untracked loose with mixed endings and core.safecrlf warn", mixedBeside("loose", "warn")],
   [
     "HEAD's file the nested repository tracks and edits",
     (git, dir) => {
@@ -213,6 +235,27 @@ function refusal(dir: string, run: { status: number | null; stdout: string; stde
   };
 }
 
+/** The index's bytes, every ref and the reflogs, `HEAD` and the work tree's files. */
+function untouchedState(dir: string) {
+  const read = (...args: string[]) =>
+    spawnSync("git", args, { cwd: dir, env: environment, encoding: "utf8" }).stdout;
+  const meta = (path: string) => {
+    const full = join(dir, ".git", path);
+    return existsSync(full) && lstatSync(full).isFile() ? readFileSync(full, "latin1") : null;
+  };
+  const logs = existsSync(join(dir, ".git/logs"))
+    ? readdirSync(join(dir, ".git/logs"), { recursive: true }).map(String).toSorted()
+    : [];
+  return {
+    index: readFileSync(join(dir, ".git/index")),
+    refs: read("for-each-ref", "--format=%(refname) %(objectname)"),
+    head: meta("HEAD"),
+    origHead: meta("ORIG_HEAD"),
+    logs: logs.map((path) => [path, meta(join("logs", path))]),
+    files: files(dir),
+  };
+}
+
 for (const [name, setup] of gitlinkClashes)
   for (const argv of [["stash"], ["stash", "push"], ["stash", "push", "-u"]])
     test(`${argv.join(" ")} refuses a staged gitlink over ${name}`, async () => {
@@ -225,14 +268,19 @@ for (const [name, setup] of gitlinkClashes)
           const git = nativeIn(dir);
           git("init", "-q", "-b", "main");
           setup(git, dir);
-          const run =
-            who === "native"
-              ? spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" })
-              : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
-                  argv,
-                  cwd: dir,
-                  env: environment,
-                });
+          if (who === "native") {
+            const run = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
+            results.push(refusal(dir, run));
+            continue;
+          }
+          // Native rewrites its index's cached stat data, so only Waffle's is compared raw.
+          const before = untouchedState(dir);
+          const run = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+            argv,
+            cwd: dir,
+            env: environment,
+          });
+          assert.deepEqual(untouchedState(dir), before);
           results.push(refusal(dir, run));
         }
         // Bare `git stash` exits 1, `git stash push` 128.
