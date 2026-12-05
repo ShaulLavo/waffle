@@ -84,5 +84,5 @@ Install it with `await runtime.programs.onDemand(myTools)` or `installPrograms(r
 Separate repositories ship full shells, language runtimes, and applications that borrow a Waffle runtime:
 
 - **[Bash Web](https://github.com/ShaulLavo/bash-web):** Interactive POSIX/Bash shell (`installBash`, `startBash`, `runBash`, `createShell`) with pipelines, job control, and Ghostty / xterm.js terminal binding.
-- **[Bun in the browser](https://bun.shaulavo.dev/):** Browser build of Bun (`installBun`, `bunMemoryPolicy`) running TypeScript, JavaScript, package installs, and framework dev servers on Waffle.
+- **[Bun in the browser](https://bun.waffleos.dev/):** Browser build of Bun (`installBun`, `bunMemoryPolicy`) running TypeScript, JavaScript, package installs, and framework dev servers on Waffle.
 - **[Sprockt](https://sprockt.dev/):** Browser IDE combining Waffle storage, Bash Web, Git, dev servers, and live Service Worker previews.

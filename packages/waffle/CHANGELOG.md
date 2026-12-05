@@ -1,5 +1,27 @@
 # @waffle-os/runtime
 
+## 0.0.175
+
+### Patch Changes
+
+- 59e46f7: `runtime.dispose()` after a startup that an already-aborted `workspaceOwnership.signal` abandoned now resolves instead of rejecting with `EBADF`.
+- 69d0ea9: A running runtime now returns each process's filesystem lane once nothing can reach it: when its Worker physically stops, when the process-owner Worker reports its image dropped, or when a page-hosted command's filesystem work settles. Before, every spawn, exec or `runtime.run` charged lanes that came back only through a `FinalizationRegistry` callback, so a bounded `sharedMemory` budget could shrink with each process until spawns were refused. Memory group members still keep their lanes until the group's exit proof.
+- d54f968: Disposing a runtime now returns at once the shared-memory charges whose backing is provably unmapped: filesystem lanes and request arenas that went only to the runtime's own Workers, idle or retired groups whose every member proved its exit, and admission headroom. Before, they stayed charged until a `FinalizationRegistry` callback ran, and ECMAScript never promises one will. On a bounded `sharedMemory` declaration, a runtime disposed and created again could find its budget still full and refuse new allocations. Control buffers, pipe registries, buffers handed out beyond the runtime, each group buffer `MemoryGroupHandle.buffer()` returned, a group with a member that never proved its exit, and everything after the filesystem's Workers failed to stop, at disposal or at startup, keep their charges. A native allocation refusal still lowers the page cap while backing awaits collection, counting that backing, so its bytes come back below the cap once collected.
+- dfc0844: Preserve raw bytes in startup mount paths so they do not collide with UTF-8 names.
+- 84446b2: A Vite build of an app that uses the runtime now contains no raw TypeScript files. The default OPFS I/O Worker, which a page starts when it passes no filesystem Worker of its own, is now its own JavaScript Worker entry; before, a production build pointed it at a copied `fs-worker.ts` that the browser could not run. `VfsWorkerHostClient.create()` and `open()` now require `worker` and no longer take `workerUrl`; their unused default kernel Worker URL is gone, and so is `opfsIoWorkerUrl`.
+- 3e915a4: Known issue: on WebKit (Safari), spawning a child is slower than in 0.0.174, by about 1.5–2.5 ms with no inherited descriptors and more when a VFS file is inherited, because spawn requests now reach the process owner through a Worker message routed via the page. A shared request area with an `Atomics.waitAsync` doorbell, which brings spawn latency back to within about 0.1 ms of 0.0.174, is in progress for the next release.
+  
+  Spawning now runs in a dedicated process-owner Worker instead of a transaction inside the guest. A guest that is killed or stopped partway through a spawn, or whose filesystem Worker dies, no longer leaves a half-created child or a held pipe end behind.
+- fff1475: Attached iOS Safari sessions allow 60 seconds for WebDriverIO requests so the first navigation can complete after a cold boot. Set `native.connectionRetryTimeout` in the framework host options to override the timeout in milliseconds. The retry count stays at zero.
+- 2278e45: Browser workspace removal, including the background sweep that finishes interrupted removals, no longer deletes a volume whose IndexedDB control record names a newer schema. It fails with `UNSUPPORTED_FORMAT` before changing anything and leaves the tombstone for a build that can read the volume.
+- a79dfd3: Reject invalid disk mount paths before opening workspace storage.
+- 30b6548: Worker processes now finish correctly when their parent reaps and collects them mid-exit. `WorkerProcessClient.exit` takes a typed `{ kind: "exited" | "signaled", code }` request, validates it, and returns the outcome that won. It shares one completion path with `defaultSignal`. While the incarnation's observation is live, a collected process returns its selected outcome instead of throwing "process incarnation was collected". It never adopts a successor's exit from a recycled slot. The `revokeProcess` hook again receives the client's own transport, adapter data included, and a hook failure no longer suppresses the exit notice.
+- bc7c3c3: Browser workspaces now finish a removal that a closed page left queued: the next `list()` or `create()` deletes the workspace's database in the background, skipping any workspace another owner still holds. A workspace catalog store's `listRecords()` now returns `{ records, pendingRemovals }` from one read.
+
+### Known issues
+
+- On WebKit (Safari), a page that uses IndexedDB-backed workspaces can occasionally crash its WebContent process while disposing a second workspace in the same page. The crash comes from the browser engine, happens intermittently under heavy CPU load, and is being investigated.
+
 ## 0.0.174
 
 ### Patch Changes
