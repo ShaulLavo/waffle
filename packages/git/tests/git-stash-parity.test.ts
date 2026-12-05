@@ -1081,6 +1081,46 @@ function chmodTree(dir: string, mode: number) {
   chmodSync(dir, mode);
 }
 
+/**
+ * A stash that moves a submodule while the index has staged its deletion: native's merge records
+ * a modify/delete conflict, exits 1 and keeps the stash. Upstream's status lists no gitlink, so
+ * the deletion is read from the stash's base. Waffle refuses it as a real merge before writing
+ * anything, with exit 1, and keeps the index and the stash; it used to drop the stash and stage
+ * the old gitlink again.
+ */
+test("stash pop over a staged submodule deletion keeps the index and the stash, exiting as native Git does", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    git("init", "-q", "sub");
+    git("-C", "sub", "commit", "--allow-empty", "-qm", "first");
+    write(fixture, "f", "base\n");
+    git("add", "f", "sub");
+    git("commit", "-qm", "base");
+    git("-C", "sub", "commit", "--allow-empty", "-qm", "next");
+    git("add", "sub");
+    write(fixture, "f", "stashed\n");
+    git("stash", "push", "-qm", "review");
+    git("rm", "-q", "--cached", "sub");
+    rmSync(join(fixture, "sub"), { recursive: true, force: true });
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const before = { index: nativeIn(ours)("ls-files", "--stage"), worktree: worktree(ours) };
+    const result = await waffle(ours, ["stash", "pop"]);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.deepEqual([result.status, result.stderr], [native.status, "git: local changes would be overwritten: sub\n"]);
+    assert.equal(nativeIn(ours)("stash", "list"), nativeIn(theirs)("stash", "list"));
+    assert.deepEqual({ index: nativeIn(ours)("ls-files", "--stage"), worktree: worktree(ours) }, before);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {
   const counted = { calls: 0 };

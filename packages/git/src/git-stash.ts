@@ -462,21 +462,26 @@ function overwritten(paths: readonly string[]) {
 }
 
 /**
- * The paths whose index entry differs from HEAD's. Upstream's status lists no gitlink, so the
- * index's gitlinks are compared with HEAD's entries here.
+ * The paths whose index entry differs from HEAD's, among those that can clash with `changed`.
+ * Upstream's status lists no gitlink, so the index's gitlinks are compared with HEAD's entries
+ * here, and so is each gitlink of the stash's base, which is HEAD, at a path the stash changes:
+ * one the index no longer holds is a staged deletion.
  */
 async function stagedPaths(
   context: GitContext,
   head: string,
   rows: readonly git.StatusRow[],
   indexed: ReadonlyMap<string, TreeFile>,
+  changed: readonly StashChange[],
 ) {
   const staged = rows.filter(([, inHead, , stage]) => inHead !== stage).map(([path]) => path);
+  const deleted = changed.filter(({ path, base }) => base?.mode === GITLINK && !indexed.has(path));
+  const withDeleted = staged.concat(deleted.map(({ path }) => path));
   const links = Array.from(indexed).filter(([, { mode }]) => mode === GITLINK);
-  if (!links.length) return staged;
+  if (!links.length) return withDeleted;
   const committed = await treeFiles(context, head, links.map(([path]) => path));
   const moved = links.filter(([path, entry]) => !sameFile(committed.get(path), entry));
-  return staged.concat(moved.map(([path]) => path));
+  return withDeleted.concat(moved.map(([path]) => path));
 }
 
 /** A path whose index entry differs from HEAD's: either side is missing where it has none. */
@@ -1090,7 +1095,7 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const warnings = ownIndex ? requireIndexApplies(indexed, changes) : "";
   if (warnings) await warn(context, warnings);
   // A staged change of only a path's mode is no conflict: `mergeModes` merges it.
-  if (!ownIndex) requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
+  if (!ownIndex) requireBaseIndex(await stagedPaths(context, base, rows, indexed, changes), changes);
   const merged = ownIndex ? { writes, remoded: [] } : mergeModes(writes, indexed);
   const obstacles = await classifyWrites(context, rows, merged.writes);
   requireRemovable(obstacles);
