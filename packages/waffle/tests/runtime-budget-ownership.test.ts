@@ -1,5 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("rejected construction cannot disable the active bounded platform or its admission", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -21,7 +24,7 @@ test("rejected construction cannot disable the active bounded platform or its ad
   `;
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,6 +10,9 @@ import {
   type RuntimeSafariManifest,
 } from "./threads-runtime-safari-packet.ts";
 import { runtimeSafariCases, runtimeSafariScript } from "./threads-runtime-safari-runner.ts";
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 async function packetControl(
@@ -109,37 +112,41 @@ function git(directory: string, args: string[]): string {
   return result.stdout.toString().trim();
 }
 
-test("packet source binds current HEAD while allowing local harness edits", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "wt-source-"));
-  try {
-    await mkdir(join(directory, "packages/waffle/tests"), { recursive: true });
-    const production = join(directory, "packages/waffle/runtime.ts");
-    const harness = join(directory, "packages/waffle/tests/fixture.ts");
-    await Bun.write(production, "production");
-    await Bun.write(harness, "harness");
-    git(directory, ["init", "--quiet"]);
-    git(directory, ["add", "."]);
-    git(directory, [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--quiet",
-      "-m",
-      "fixture",
-    ]);
-    const source = runtimeProductionSource(directory);
-    await Bun.write(harness, "local harness");
-    expect(runtimeProductionSource(directory)).toBe(source);
-    await Bun.write(production, "changed production");
-    expect(() => runtimeProductionSource(directory)).toThrow("production source unchanged");
-    git(directory, ["add", "packages/waffle/runtime.ts"]);
-    expect(() => runtimeProductionSource(directory)).toThrow("production source unchanged");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+test(
+  "packet source binds current HEAD while allowing local harness edits",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "wt-source-"));
+    try {
+      await mkdir(join(directory, "packages/waffle/tests"), { recursive: true });
+      const production = join(directory, "packages/waffle/runtime.ts");
+      const harness = join(directory, "packages/waffle/tests/fixture.ts");
+      await Bun.write(production, "production");
+      await Bun.write(harness, "harness");
+      git(directory, ["init", "--quiet"]);
+      git(directory, ["add", "."]);
+      git(directory, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+      ]);
+      const source = runtimeProductionSource(directory);
+      await Bun.write(harness, "local harness");
+      expect(runtimeProductionSource(directory)).toBe(source);
+      await Bun.write(production, "changed production");
+      expect(() => runtimeProductionSource(directory)).toThrow("production source unchanged");
+      git(directory, ["add", "packages/waffle/runtime.ts"]);
+      expect(() => runtimeProductionSource(directory)).toThrow("production source unchanged");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+  testCap(4),
+);
 
 for (const path of [
   "runtime-page.js",
