@@ -4,7 +4,7 @@ import { controlStore } from "../proc/control.js";
 import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import type { AttachmentEntry, SpawnAttachment } from "../proc/owner/attachment.js";
 import {
@@ -24,6 +24,7 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { createOwnerHarness } from "./owner-harness.js";
+import { publishRaw } from "./owner-page-helpers.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const WRITE = 1n << 6n;
@@ -56,14 +57,9 @@ async function publish(
   channel: WorkerProcessOwner,
   body: OwnerSpawnRequest,
   attachment?: SpawnAttachment,
+  encode: (body: OwnerSpawnRequest) => Uint8Array = encodeOwnerRequest,
 ): Promise<number> {
-  const lane = new OwnerRequestLane(channel.lane);
-  if (attachment) {
-    channel.attachments.postMessage({ type: "attach", id: lane.nextId, attachment });
-    lane.markAttached(lane.nextId);
-  }
-  const id = lane.publish();
-  channel.port.postMessage({ id, request: body });
+  const { lane, id } = publishRaw(channel, encode(body), attachment);
   let result: number | undefined;
   await until(() => (result = lane.result(id)) !== undefined, "the owner's reply");
   return result!;
@@ -193,7 +189,10 @@ function fixture() {
      * pipe's reader, the pid the owner draws, and the owner's result. `shape` edits the
      * cloned body before it is sent, as an untrusted requester could.
      */
-    async spawn(shape?: (body: OwnerSpawnRequest) => void) {
+    async spawn(
+      shape?: (body: OwnerSpawnRequest) => void,
+      encode?: (body: OwnerSpawnRequest) => Uint8Array,
+    ) {
       const [reader, writer] = pipes.createPipe();
       const fd = descriptors.open(writer, WRITE, 0n);
       const plan = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
@@ -210,7 +209,7 @@ function fixture() {
       } as (typeof body.bindings)[number]);
       shape?.(body);
       const pid = identities.pid() + 1;
-      const result = await publish(channel, body, { entries });
+      const result = await publish(channel, body, { entries }, encode);
       // The parent closes its own writer once the spawn returned, as a shell would.
       descriptors.close(fd);
       return { reader, pid, result };
@@ -385,7 +384,7 @@ test("R1 #7: a shadowed array method in the request cannot fail the spawn after 
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
   f.owner.hold();
-  // A structured clone keeps own string-keyed properties, so `fds.map` arrives as data.
+  // The producer encodes only the fields it names: an own `fds.map` never reaches the owner.
   const spawned = await f.spawn((body) => Object.assign(body.fds, { map: 1 }));
   expect(spawned.result).toBe(spawned.pid);
   const payload = f.owner.payloads.get(spawned.pid)!;
@@ -411,10 +410,11 @@ test("R2 #5: an own `__proto__` environment entry reaches the child's launch req
   expect(Object.getPrototypeOf(launched)).toBe(Object.prototype);
 });
 
-test("R1 #7: a malformed fd mapping is refused before the owner retains the pipe end", async () => {
+test("R1 #7: a malformed request body is refused before the owner retains the pipe end", async () => {
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
-  const spawned = await f.spawn((body) => (body.fds as unknown[]).push(7));
+  // An untrusted producer's body ends mid-field: the owner refuses it before any prepare step.
+  const spawned = await f.spawn(undefined, (body) => encodeOwnerRequest(body).slice(0, -1));
   await expectRefused(f, spawned, slots, ProcessErrno.INVAL);
   // Refused in turn P: nothing was cloned for the inherited file.
   expect(f.kernel.cloned).toEqual([]);

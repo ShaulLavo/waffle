@@ -19,13 +19,22 @@ import {
 } from "../proc/owner/service.js";
 import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
-import type { SpawnRequest } from "../proc/types.js";
-import { allocateOwnerLane } from "../proc/owner/lane.js";
-import type {
-  WorkerDescriptorCodec,
-  WorkerProcessClient,
-  WorkerProcessOwner,
-  WorkerProcessTransport,
+import { ProcessError, type SpawnRequest } from "../proc/types.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+} from "../proc/owner/lane.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import type { SpawnAttachment } from "../proc/owner/attachment.js";
+import { waitAsync } from "../memory/wait-async.js";
+import {
+  ownerAttachmentPort,
+  type OwnerSpawnPlan,
+  type WorkerDescriptorCodec,
+  type WorkerProcessClient,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -141,6 +150,68 @@ export async function spawnFromRoot(
   return pid;
 }
 
+/**
+ * A command root's host spawn, as `runCommand` makes it: `client` publishes on the command
+ * image's own lane. `shape` rewrites the described plan before it is published.
+ */
+export function commandSpawn(
+  broker: BrowserProcessBroker,
+  root: WorkerProcessTransport,
+  client: WorkerProcessClient,
+  request: SpawnRequest,
+  shape?: (plan: OwnerSpawnPlan) => OwnerSpawnPlan,
+): Promise<number> {
+  return broker.commandSpawn(root, (owner) => {
+    client.options.processOwner = owner;
+    if (!shape) return client.spawnAsync(client.pid, request);
+    return publishPlan(client, shape(client.ownerRequest(client.pid, request)));
+  });
+}
+
+const testLanes = new WeakMap<SharedArrayBuffer, OwnerRequestLane>();
+
+/**
+ * Publish raw request bytes on `channel`'s lane, as an untrusted producer could: `attachment`
+ * goes on the image's attachment port first. One test lane per channel: never mix it with a
+ * client's own spawns on the same image.
+ */
+export function publishRaw(
+  channel: WorkerProcessOwner,
+  bytes: Uint8Array,
+  attachment?: SpawnAttachment,
+): { readonly lane: OwnerRequestLane; readonly id: number } {
+  let lane = testLanes.get(channel.lane);
+  if (!lane) {
+    lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
+    testLanes.set(channel.lane, lane);
+  }
+  const port = ownerAttachmentPort(channel);
+  const id = lane.publish(bytes, attachment ? (next) => port.postAttach(next, attachment) : undefined);
+  return { lane, id };
+}
+
+/** Publish an already described (possibly forged) plan for `client` and wait for its result. */
+export async function publishPlan(
+  client: WorkerProcessClient,
+  plan: OwnerSpawnPlan,
+): Promise<number> {
+  const { lane, id } = publishRaw(
+    client.options.processOwner!,
+    encodeOwnerRequest(plan.request),
+    plan.attachment,
+  );
+  for (;;) {
+    const sequence = Atomics.load(client.wake, 0);
+    const result = lane.result(id);
+    if (result !== undefined) {
+      if (result < 0) throw new ProcessError(-result, "spawn refused");
+      return result;
+    }
+    const wait = waitAsync(client.wake, 0, sequence, 60_000);
+    if (wait.async && (await wait.value) === "timed-out") throw new Error("owner spawn hung");
+  }
+}
+
 /** Give an adopted page root's client its process-owner channel. */
 export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessClient): void {
   client.options.processOwner ??= broker.processOwner(client.pid);
@@ -197,8 +268,8 @@ export class InProcessOwnerWorker {
   /** Every launch payload the owner posted, by child pid. */
   readonly payloads = new Map<number, OwnerLaunchPayload>();
   private held?: OwnerPageMessage[];
-  /** Ports the owner holds; a Worker's exit would free them, so `terminate` closes them. */
-  private readonly ports: MessagePort[] = [];
+  /** The doorbell the page sent; a test without a page gets its own on first use. */
+  private ownDoorbell?: SharedArrayBuffer;
 
   constructor(options: InProcessOwnerOptions = {}) {
     this.service = new ProcessOwnerService(
@@ -214,18 +285,21 @@ export class InProcessOwnerWorker {
 
   /** Hand `message` to the service now, as the owner Worker's message handler does. */
   handle(message: OwnerControlMessage): void {
-    const port = "port" in message ? message.port : undefined;
-    if (this.terminated) {
-      port?.close();
-      return;
-    }
-    if (port) this.ports.push(port);
+    if (this.terminated) return;
+    if (message.type === "doorbell") this.ownDoorbell ??= message.doorbell;
     this.service.handle(message);
+  }
+
+  /** The owner's doorbell, announced to the service if the page has not sent one yet. */
+  get doorbell(): SharedArrayBuffer {
+    if (this.ownDoorbell) return this.ownDoorbell;
+    this.handle({ type: "doorbell", doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES) });
+    return this.ownDoorbell!;
   }
 
   terminate(): void {
     this.terminated = true;
-    for (const port of this.ports.splice(0)) port.close();
+    this.service.stop();
   }
 
   addEventListener(): void {}
@@ -311,8 +385,8 @@ export function guestChannel(
   filesystem: { readonly pid: number; readonly caller: CallerContext },
   root = 1,
 ): WorkerProcessOwner {
-  const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
-  const { port1, port2 } = new MessageChannel();
+  const area = allocateOwnerRequestArea();
+  const doorbell = owner.doorbell;
   const attachments = new MessageChannel();
   owner.handle({
     type: "image",
@@ -326,10 +400,16 @@ export function guestChannel(
     caller: filesystem.caller,
     ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
     ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
-    lane,
-    port: port2,
+    lane: area.lane,
+    body: area.body,
   });
-  return { port: port1, lane, fault: owner.fault, attachments: attachments.port2 };
+  return {
+    lane: area.lane,
+    body: area.body,
+    doorbell,
+    fault: owner.fault,
+    attachments: attachments.port2,
+  };
 }
 
 /**

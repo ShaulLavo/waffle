@@ -12,6 +12,7 @@ import {
   encodeUtf8Prefix,
   isSharedArrayBuffer,
   objectDefineProperty,
+  objectHasOwn,
   objectGetPrototypeOf,
   objectKeys,
   reflectGet,
@@ -22,6 +23,7 @@ import {
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
+import type { WirePipe, WireResource } from "./attachment.ts";
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 
 /**
@@ -34,28 +36,6 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
  * Little-endian. A string is a u32 byte length and its UTF-8 bytes; an array is a u32 count and
  * its items; optional fields are announced by bits in the leading flags word.
  */
-
-/** A child descriptor's source, as plain data. Shared state travels in the attachment. */
-export type OwnerWireResource =
-  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
-  | OwnerWirePipe
-  | {
-      readonly kind: "pty";
-      readonly role: "master" | "slave";
-      readonly read: OwnerWirePipe;
-      readonly write: OwnerWirePipe;
-    }
-  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
-  /** A description with no shared state, such as a terminal or the null device. */
-  | { readonly kind: "plain"; readonly token: unknown };
-
-export interface OwnerWirePipe {
-  readonly kind: "pipe";
-  readonly pipeId: string;
-  readonly mode: "read" | "write";
-  readonly slot: number;
-  readonly incarnation: number;
-}
 
 export interface OwnerWireBinding {
   readonly fd: number;
@@ -78,7 +58,7 @@ export interface OwnerRequestBody {
   readonly worker?: Readonly<Record<string, unknown>>;
   readonly cgroup?: string;
   readonly bindings: OwnerWireBinding[];
-  readonly resources: OwnerWireResource[];
+  readonly resources: WireResource[];
   /** The executor's launch data travels in the attachment. */
   readonly launchData: boolean;
 }
@@ -116,6 +96,11 @@ const malformed = () => new ProcessError(ProcessErrno.INVAL, "malformed spawn re
 const unsupported = () =>
   new ProcessError(ProcessErrno.INVAL, "spawn worker data must be plain data");
 
+/** Operators only: `Number.isInteger` is a mutable builtin in the guest realm. */
+function isInteger(value: unknown): value is number {
+  return typeof value === "number" && value % 1 === 0;
+}
+
 class Writer {
   private bytes = new Uint8ArrayConstructor(1024);
   private view = new DataViewConstructor(typedArrayBuffer(this.bytes));
@@ -140,11 +125,14 @@ class Writer {
   u8(value: number): void {
     this.bytes[this.reserve(1)] = value;
   }
+  /** A value that does not fit is malformed, never wrapped. */
   u32(value: number): void {
-    dataViewSetUint32(this.view, this.reserve(4), value >>> 0, true);
+    if (!isInteger(value) || value < 0 || value > 0xffffffff) throw malformed();
+    dataViewSetUint32(this.view, this.reserve(4), value, true);
   }
   i32(value: number): void {
-    dataViewSetUint32(this.view, this.reserve(4), value | 0, true);
+    if (!isInteger(value) || value < -0x80000000 || value > 0x7fffffff) throw malformed();
+    dataViewSetUint32(this.view, this.reserve(4), value >>> 0, true);
   }
   u64(value: bigint): void {
     dataViewSetBigUint64(this.view, this.reserve(8), value, true);
@@ -216,12 +204,9 @@ class Reader {
 
 /** Define, never assign: an own `__proto__` key is a valid name. */
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-  objectDefineProperty(target, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
+  // A null-prototype descriptor: an inherited `get` or `set` can never join it.
+  const descriptor = { __proto__: null, value, enumerable: true, writable: true, configurable: true };
+  objectDefineProperty(target, key, descriptor as PropertyDescriptor);
 }
 
 function writeValue(writer: Writer, value: unknown, depth: number): void {
@@ -286,7 +271,7 @@ function readValue(reader: Reader, depth: number): unknown {
   return object;
 }
 
-function writePipe(writer: Writer, pipe: OwnerWirePipe): void {
+function writePipe(writer: Writer, pipe: WirePipe): void {
   writer.string(pipe.pipeId);
   if (pipe.mode !== "read" && pipe.mode !== "write") throw malformed();
   writer.u8(pipe.mode === "read" ? 0 : 1);
@@ -294,12 +279,11 @@ function writePipe(writer: Writer, pipe: OwnerWirePipe): void {
   writer.u32(pipe.incarnation);
 }
 
-function readPipe(reader: Reader): OwnerWirePipe {
+function readPipe(reader: Reader): WirePipe {
   const pipeId = reader.string();
   const mode = reader.u8();
   if (mode > 1) throw malformed();
   return {
-    kind: "pipe",
     pipeId,
     mode: mode === 0 ? "read" : "write",
     slot: reader.u32(),
@@ -307,12 +291,13 @@ function readPipe(reader: Reader): OwnerWirePipe {
   };
 }
 
-function writeResource(writer: Writer, resource: OwnerWireResource): void {
+function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind === "vfs") {
     if (resource.resource !== "file" && resource.resource !== "directory") throw malformed();
     writer.u8(RESOURCE_VFS);
     writer.u8(resource.resource === "file" ? 0 : 1);
-    return writer.u32(resource.kernelFd);
+    // Any non-negative integer: the owner, not the codec, refuses one SPAWN_FDS cannot carry.
+    return writeIndex(writer, resource.kernelFd);
   }
   if (resource.kind === "machine-id-file") {
     writer.u8(RESOURCE_MACHINE_ID_FILE);
@@ -335,16 +320,16 @@ function writeResource(writer: Writer, resource: OwnerWireResource): void {
   writePipe(writer, resource.write);
 }
 
-function readResource(reader: Reader): OwnerWireResource {
+function readResource(reader: Reader): WireResource {
   const kind = reader.u8();
   if (kind === RESOURCE_VFS) {
     const resource = readEnum(reader, "file", "directory");
-    return { kind: "vfs", resource, kernelFd: reader.u32() };
+    return { kind: "vfs", resource, kernelFd: readIndex(reader) };
   }
   if (kind === RESOURCE_MACHINE_ID_FILE)
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
-  if (kind === RESOURCE_PIPE) return readPipe(reader);
+  if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_PTY) throw malformed();
   const role = reader.u8();
   if (role > 1) throw malformed();
@@ -369,17 +354,39 @@ function readRights(reader: Reader): bigint {
 }
 
 /** Throws E2BIG past the 128 KiB limit, before anything reaches the body region. */
+const MAX_INDEX = 2 ** 53 - 1;
+
+function writeIndex(writer: Writer, value: number): void {
+  if (!isInteger(value) || value < 0 || value > MAX_INDEX) throw malformed();
+  writer.f64(value);
+}
+
+function readIndex(reader: Reader): number {
+  const value = reader.f64();
+  if (!isInteger(value) || value < 0 || value > MAX_INDEX) throw malformed();
+  return value;
+}
+
+/** An optional field as the request owns it: an inherited property is never read. */
+function own(object: object, key: string): unknown {
+  return objectHasOwn(object, key) ? reflectGet(object, key) : undefined;
+}
+
 export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   const writer = new Writer();
+  const processKind = own(request, "processKind") as ProcessKind | undefined;
+  const jobLifetime = own(request, "jobLifetime") as JobLifetime | undefined;
+  const worker = own(request, "worker");
+  const cgroup = own(request, "cgroup") as string | undefined;
   const flags =
-    (request.processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
-    (request.jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
-    (request.worker === undefined ? 0 : FLAG_WORKER) |
-    (request.cgroup === undefined ? 0 : FLAG_CGROUP) |
-    (request.launchData ? FLAG_LAUNCH_DATA : 0);
+    (processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
+    (jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
+    (worker === undefined ? 0 : FLAG_WORKER) |
+    (cgroup === undefined ? 0 : FLAG_CGROUP) |
+    (own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0);
   writer.u32(flags);
   writer.string(request.executable);
-  if (request.processKind !== undefined) writer.u8(request.processKind === "thread" ? 1 : 0);
+  if (processKind !== undefined) writer.u8(processKind === "thread" ? 1 : 0);
   writer.u32(request.argv.length);
   for (let index = 0; index < request.argv.length; index++) writer.string(request.argv[index]!);
   const names = objectKeys(request.env);
@@ -390,24 +397,24 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   }
   writer.string(request.cwd);
   writer.i32(request.job);
-  if (request.jobLifetime !== undefined)
-    writer.u8(request.jobLifetime === "caller-fatal" ? 1 : 0);
+  if (jobLifetime !== undefined) writer.u8(jobLifetime === "caller-fatal" ? 1 : 0);
   writer.u32(request.fds.length);
   for (let index = 0; index < request.fds.length; index++) {
     writer.i32(request.fds[index]!.child);
     writer.i32(request.fds[index]!.parent);
   }
-  if (request.worker !== undefined) writeValue(writer, request.worker, 0);
-  if (request.cgroup !== undefined) writer.string(request.cgroup);
+  if (worker !== undefined) writeValue(writer, worker, 0);
+  if (cgroup !== undefined) writer.string(cgroup);
   writer.u32(request.bindings.length);
   for (let index = 0; index < request.bindings.length; index++) {
     const binding = request.bindings[index]!;
-    writer.u32(binding.preopen === undefined ? 0 : FLAG_PREOPEN);
+    const preopen = own(binding, "preopen") as string | undefined;
+    writer.u32(preopen === undefined ? 0 : FLAG_PREOPEN);
     writer.u32(binding.fd);
     writer.u32(binding.reference);
     writeRights(writer, binding.rightsBase);
     writeRights(writer, binding.rightsInheriting);
-    if (binding.preopen !== undefined) writer.string(binding.preopen);
+    if (preopen !== undefined) writer.string(preopen);
   }
   writer.u32(request.resources.length);
   for (let index = 0; index < request.resources.length; index++)
@@ -445,7 +452,7 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   const bindings: OwnerWireBinding[] = [];
   const bindingCount = reader.count(28);
   for (let index = 0; index < bindingCount; index++) arrayAppend(bindings, readBinding(reader));
-  const resources: OwnerWireResource[] = [];
+  const resources: WireResource[] = [];
   const resourceCount = reader.count(5);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
   reader.end();

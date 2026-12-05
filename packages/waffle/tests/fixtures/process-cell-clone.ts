@@ -38,7 +38,10 @@ import {
   directorySlots,
   reserveDirectoryProcess,
 } from "../../dist/proc/directory.js";
-import { allocateOwnerLane } from "../../dist/proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+} from "../../dist/proc/owner/lane.js";
 import { ProcessOwnerService } from "../../dist/proc/owner/service.js";
 import { PipePublicationRegistry } from "../../dist/proc/pipe/registry.js";
 import { SpawnReceipts } from "../../dist/browser/process-broker/spawn-receipts.js";
@@ -317,6 +320,8 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
       if (message.type === "fault") errors.push(new Error(message.message));
     },
   });
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  service.handle({ type: "doorbell", doorbell });
   const pipeRegistry = new PipePublicationRegistry().handle();
   root.data = { ...(root.data as object | undefined), pipeRegistry };
   const vfsAllocator = new SharedArrayBuffer(8);
@@ -329,8 +334,8 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     pipeRegistry,
     vfsAllocator,
   });
-  const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
-  const { port1, port2 } = new MessageChannel();
+  const area = allocateOwnerRequestArea();
+  const attachments = new MessageChannel();
   service.handle({
     type: "image",
     key: 2,
@@ -341,16 +346,22 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     generation: root.generation,
     vfsPid: 999,
     caller,
-    lane,
-    port: port2 as never,
+    lane: area.lane,
+    body: area.body,
   });
   return {
     errors,
-    channel: { port: port1, lane, fault: new SharedArrayBuffer(4) },
+    channel: {
+      ...area,
+      doorbell,
+      fault: new SharedArrayBuffer(4),
+      attachments: attachments.port2 as never,
+    },
     admitted: (pid: number) => receipts.admitted(pid),
     close() {
-      port1.close();
-      port2.close();
+      service.stop();
+      attachments.port1.close();
+      attachments.port2.close();
     },
   };
 }

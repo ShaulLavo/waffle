@@ -944,7 +944,6 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
-        processOwner?.port.close();
         processOwner?.attachments.close();
         this.disposeNetwork(child);
       },

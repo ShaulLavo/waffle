@@ -6,7 +6,7 @@ import { FilesystemError } from "../core/filesystem.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { createSignalState } from "../proc/signals.js";
 import { ProcessError } from "../proc/types.js";
-import { allocateOwnerLane } from "../proc/owner/lane.js";
+import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.js";
 import type { WorkerProcessOwner } from "../proc/worker-client.js";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
@@ -92,6 +92,7 @@ for (const [name, error, errno] of [
     const descriptors = new DescriptorTable();
     const fd = descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
     let posted = 0;
+    const owner = fakeOwner();
     const service = new WorkerProcessClient({
       transport,
       descriptors,
@@ -107,7 +108,7 @@ for (const [name, error, errno] of [
       postMessage() {
         posted++;
       },
-      processOwner: fakeOwner(() => posted++),
+      processOwner: owner,
     });
     const memory = new WebAssembly.Memory({ initial: 1 });
     const abi = new ProcessABI({
@@ -127,6 +128,7 @@ for (const [name, error, errno] of [
     try {
       expect(abi.imports.spawn!(64, bytes.length)).toBe(-errno);
       expect(posted).toBe(0);
+      expect(publications(owner)).toBe(0);
       expect(directorySlots(transport.directory)).toEqual([state.slot]);
       expect(directoryJobs(transport.directory)).toEqual([state.jobSlot]);
     } finally {
@@ -155,6 +157,7 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
     const transport = createWorkerProcessTransport(),
       state = workerProcessState(transport),
       descriptors = new DescriptorTable();
+    const owner = fakeOwner();
     const service = new WorkerProcessClient({
       transport,
       descriptors,
@@ -168,9 +171,7 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
         },
         discard() {},
       },
-      processOwner: fakeOwner(() => {
-        throw new Error("must not request a spawn");
-      }),
+      processOwner: owner,
       describeSpawn() {
         throw error;
       },
@@ -196,18 +197,28 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
         caught = value;
       }
       expect(caught).toBe(error);
+      expect(publications(owner)).toBe(0);
     } finally {
       descriptors.dispose();
     }
   });
 
-/** An owner channel whose port only reports posts; nothing serves its lane. */
-function fakeOwner(post: () => void): WorkerProcessOwner {
+/** An owner channel nothing serves; its doorbell counts the spawns published on its lane. */
+function fakeOwner(): WorkerProcessOwner {
   return {
-    port: { postMessage: post },
-    lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
+    ...allocateOwnerRequestArea(),
+    doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
     fault: new SharedArrayBuffer(4),
+    attachments: {
+      postMessage() {
+        throw new Error("must not post a launch attachment");
+      },
+    },
   };
+}
+
+function publications(owner: WorkerProcessOwner): number {
+  return Atomics.load(new Int32Array(owner.doorbell), 0);
 }
 
 const testFilesystems: TestVfs[] = [];

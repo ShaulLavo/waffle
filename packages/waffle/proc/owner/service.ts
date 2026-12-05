@@ -10,7 +10,9 @@ import { spawnError } from "../start-failure.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
-import { OwnerLaneView } from "./lane.js";
+import { OwnerDoorbell } from "./doorbell.js";
+import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js";
+import { decodeOwnerRequest } from "./request-codec.js";
 import { OwnerPipeDirectory } from "./pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
 import {
@@ -24,6 +26,8 @@ import {
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
+  /** The owner's doorbell: every image bumps it after publishing on its lane. Sent first. */
+  | { readonly type: "doorbell"; readonly doorbell: SharedArrayBuffer }
   /** The owner's authority lane on the VFS kernel, and the kernel epoch it serves. */
   | { readonly type: "kernel"; readonly lane: SharedArrayBuffer; readonly epoch: number }
   /** The kernel Worker is stopped: no record the lane cloned is live any more. */
@@ -63,19 +67,11 @@ export type OwnerControlMessage =
       readonly caller: CallerContext;
       readonly cgroup?: string;
       readonly commandTransfer?: SharedArrayBuffer;
-      /** A guest image's lane and port; a page-hosted image sends `spawn` instead. */
-      readonly lane?: SharedArrayBuffer;
-      /** The image's request body region; travels with `lane`. */
-      readonly body?: SharedArrayBuffer;
-      readonly port?: MessagePort;
+      /** The image's request lane and body region, charged when the page admitted it. */
+      readonly lane: SharedArrayBuffer;
+      readonly body: SharedArrayBuffer;
     }
-  | { readonly type: "retire-image"; readonly key: number }
-  | {
-      readonly type: "spawn";
-      readonly id: number;
-      readonly image: number;
-      readonly request: unknown;
-    };
+  | { readonly type: "retire-image"; readonly key: number };
 
 /** accepted: registered, or already registered; closed: registered and retired at once. */
 export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
@@ -83,7 +79,6 @@ export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
 /** Owner to page. */
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
-  | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
   /** The image's request `id` was claimed and refused: it commits no launch payload. */
   | { readonly type: "refused"; readonly key: number; readonly id: number }
   /**
@@ -100,12 +95,6 @@ export type OwnerPageMessage =
   /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
   | { readonly type: "kernel-released" };
 
-/** A guest's request on its own image port; the lane holds the same id. */
-export interface OwnerImageMessage {
-  readonly id: number;
-  readonly request: unknown;
-}
-
 export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void;
 }
@@ -118,8 +107,8 @@ export interface OwnerPage {
  */
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
-  private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
-  /** Accepted guest and host spawn turns by image key. */
+  private readonly images = new Map<number, OwnerImage>();
+  /** Accepted spawn turns by image key. */
   private readonly inflight = new Map<number, Set<Promise<unknown>>>();
   /** Released roots whose receipt waits until the final image finishes retirement. */
   private readonly releasedRoots = new Set<number>();
@@ -127,6 +116,7 @@ export class ProcessOwnerService {
   private readonly received = new Map<number, number>();
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
+  private doorbell?: OwnerDoorbell;
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false;
   private faulted = false;
@@ -144,9 +134,19 @@ export class ProcessOwnerService {
     });
   }
 
+  /** The realm is ending (a test's in-process owner): stop scanning lanes. */
+  stop(): void {
+    this.doorbell?.stop();
+  }
+
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
+      case "doorbell":
+        this.doorbell ??= new OwnerDoorbell(message.doorbell, (key, request) =>
+          this.serve(key, request),
+        );
+        return;
       case "kernel":
         this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier);
         if (this.kernelStopped) this.releaseKernel(this.kernel);
@@ -186,9 +186,6 @@ export class ProcessOwnerService {
         return;
       case "pipe-notice":
         this.noticeReceived(message.image, message.seq);
-        return;
-      case "spawn":
-        void this.hostSpawn(message);
     }
   }
 
@@ -202,10 +199,8 @@ export class ProcessOwnerService {
 
   private register(message: Extract<OwnerControlMessage, { type: "image" }>): void {
     const root = this.roots.get(message.root);
-    if (!root) {
-      message.port?.close();
-      return;
-    }
+    if (!root || !this.doorbell) return;
+    const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
     const image = {
       key: message.key,
       root,
@@ -215,20 +210,20 @@ export class ProcessOwnerService {
       caller: message.caller,
       ...(message.cgroup === undefined ? {} : { cgroup: message.cgroup }),
       ...(message.commandTransfer ? { commandTransfer: message.commandTransfer } : {}),
-      ...(message.lane ? { lane: new OwnerLaneView(message.lane) } : {}),
-      ...(message.port ? { port: message.port } : {}),
+      lane,
       retired: false,
     };
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
-    if (message.port)
-      message.port.onmessage = (event: MessageEvent) =>
-        this.serve(image, event.data as OwnerImageMessage);
+    // The image may have published before its registration arrived: adding it scans it.
+    this.doorbell.add(message.key, lane);
   }
 
-  private serve(image: OwnerImage, message: OwnerImageMessage): void {
-    if (image.retired) return;
-    this.track(image.key, this.imageRequest(image, message));
+  /** One claimed request from the doorbell's scan, served as its own task. */
+  private serve(key: number, request: OwnerRequestCopy): void {
+    const image = this.images.get(key);
+    if (!image || image.retired) return;
+    this.track(key, this.imageRequest(image, request));
   }
 
   private track(key: number, request: Promise<unknown>): void {
@@ -266,10 +261,8 @@ export class ProcessOwnerService {
   private retire(key: number): void {
     const image = this.images.get(key);
     if (image?.retired) return;
-    if (image) {
-      image.retired = true;
-      image.port?.close();
-    }
+    if (image) image.retired = true;
+    this.doorbell?.delete(key);
     // Ends the image's claimed fences: their sequence state goes with the image.
     this.received.delete(key);
     this.fence.changed();
@@ -282,14 +275,15 @@ export class ProcessOwnerService {
     });
   }
 
-  private async imageRequest(image: OwnerImage, message: OwnerImageMessage): Promise<void> {
-    if (this.faulted || image.retired || !image.lane || !this.live(image.root)) return;
-    // Bind the body to the exact pending request; a cancelled or stale id claims nothing.
-    if (!message || typeof message !== "object" || !image.lane.claim(message.id)) return;
-    const id = message.id;
+  private async imageRequest(image: OwnerImage, copy: OwnerRequestCopy): Promise<void> {
+    const lane = image.lane;
+    const id = copy.id;
     let result: number;
     try {
-      result = await this.claimedSpawn(image, image.lane, id, message.request);
+      if (this.faulted || !this.live(image.root))
+        throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
+      if ("errno" in copy) throw new ProcessError(copy.errno, "spawn request body is invalid");
+      result = await this.claimedSpawn(image, lane, id, decodeOwnerRequest(copy.body));
     } catch (error) {
       // A fault ends the turn with no disposition: the page drops the dead owner's messages.
       if (error instanceof OwnerFaulted) return;
@@ -298,7 +292,7 @@ export class ProcessOwnerService {
     if (this.faulted) return;
     // Every claimed request gets one disposition before DONE: a payload, or this refusal.
     if (result < 0) this.page.postMessage({ type: "refused", key: image.key, id });
-    image.lane.complete(id, result);
+    lane.complete(id, result);
     wakeDirectory(image.handle.directory);
   }
 
@@ -317,18 +311,6 @@ export class ProcessOwnerService {
     const named = namedPipeIds(request);
     if (named.length) await this.fence.wait(image, lane, named);
     return this.spawn(image, request, { id });
-  }
-
-  private async hostSpawn(message: Extract<OwnerControlMessage, { type: "spawn" }>): Promise<void> {
-    const image = this.images.get(message.image);
-    if (!image || image.retired || !this.live(image.root)) {
-      this.page.postMessage({ type: "spawn-reply", id: message.id, result: -ProcessErrno.SRCH });
-      return;
-    }
-    const pending = this.spawn(image, message.request, { hostRequest: message.id });
-    this.track(image.key, pending);
-    const result = await pending;
-    if (!this.faulted) this.page.postMessage({ type: "spawn-reply", id: message.id, result });
   }
 
   private spawn(image: OwnerImage, request: unknown, source: OwnerRequestSource): Promise<number> {
@@ -351,6 +333,7 @@ export class ProcessOwnerService {
       this.page.postMessage({ type: "launch", payload });
     } catch (error) {
       this.faulted = true;
+      this.doorbell?.stop();
       this.fence.changed();
       this.reportFault(error);
       throw error;
@@ -366,6 +349,7 @@ export class ProcessOwnerService {
       } catch (error) {
         // The page would keep the lane until it stops this owner: report that as the fault it is.
         this.faulted = true;
+        this.doorbell?.stop();
         this.reportFault(error);
       }
     });

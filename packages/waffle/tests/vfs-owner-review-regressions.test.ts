@@ -491,6 +491,7 @@ for (const stop of ["dispose", "fault"] as const) {
         release: (laneId) => fs.releaseSpawnLane(laneId),
       },
       allocate: (length) => new SharedArrayBuffer(length),
+      allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
       launch() {},
       fault: (_error, fence) => {
         fenced = fence;
@@ -547,6 +548,7 @@ test("a refused owner lane admission keeps its charge until the owner drops its 
       release: (laneId) => fs.releaseSpawnLane(laneId),
     },
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {},
   });
@@ -597,6 +599,7 @@ function recordedOwner(host: ConstructorParameters<typeof ProcessOwnerHost>[0]["
     worker: () => worker as unknown as Worker,
     kernel: host,
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {},
   });

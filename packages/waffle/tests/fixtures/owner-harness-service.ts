@@ -42,5 +42,4 @@ function observe(progress: OwnerProgress, message: OwnerControlMessage): void {
   if (message.type !== "image") return;
   progress.count(OWNER_PROGRESS.IMAGES);
   progress.directory(message.directory);
-  message.port?.addEventListener("message", () => progress.count(OWNER_PROGRESS.DELIVERED));
 }

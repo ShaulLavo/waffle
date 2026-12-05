@@ -75,8 +75,8 @@ describe("owner request codec", () => {
         {
           kind: "pty",
           role: "slave",
-          read: { kind: "pipe", pipeId: "a", mode: "read", slot: 0, incarnation: 1 },
-          write: { kind: "pipe", pipeId: "b", mode: "write", slot: 1, incarnation: 2 },
+          read: { pipeId: "a", mode: "read", slot: 0, incarnation: 1 },
+          write: { pipeId: "b", mode: "write", slot: 1, incarnation: 2 },
         },
         { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
         { kind: "machine-id-file", machineId: "abc", fdflags: 4 },
@@ -130,7 +130,7 @@ describe("owner request codec", () => {
     const bytes = encodeOwnerRequest(body());
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     // The resource list (count, vfs tag, kind, fd) follows the last binding's rights.
-    const offset = bytes.byteLength - 4 - 1 - 1 - 4 - 16;
+    const offset = bytes.byteLength - 4 - 1 - 1 - 8 - 16;
     view.setBigUint64(offset, 1n << 40n, true);
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
@@ -146,6 +146,19 @@ describe("owner request codec", () => {
     // argv's count follows the flags word and the executable string.
     new DataView(huge.buffer).setUint32(4 + 4 + 7, 0xffff_ffff, true);
     expect(errno(() => decodeOwnerRequest(huge))).toBe(ProcessErrno.INVAL);
+  });
+
+  test("a number that does not fit its field is refused, never wrapped", () => {
+    for (const fds of [[7], [{ child: 1.5, parent: 0 }], [{ child: 2 ** 31, parent: 0 }]])
+      expect(errno(() => encodeOwnerRequest(body({ fds: fds as never })))).toBe(ProcessErrno.INVAL);
+    expect(
+      errno(() =>
+        encodeOwnerRequest(
+          body({ resources: [{ kind: "vfs", resource: "file", kernelFd: -1 }] }),
+        ),
+      ),
+    ).toBe(ProcessErrno.INVAL);
+    expect(encodeOwnerRequest(body({ fds: [{ child: -1, parent: 0x7fff_ffff }] }))).toBeDefined();
   });
 
   test("a body over 128 KiB fails E2BIG; one at the limit encodes", () => {

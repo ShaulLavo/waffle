@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import { Int32Array as UnlistedView } from "./fixtures/intrinsics.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { ProcessSupervisor } from "../proc/supervisor.ts";
+import { decodeOwnerRequest } from "../proc/owner/request-codec.ts";
 import type * as Intrinsics from "../proc/intrinsics.ts";
 import {
   enforcedModules,
@@ -322,6 +323,8 @@ describe("private process authority builtin boundary", () => {
       receivers.length = 0;
       const transport = processAPI.createWorkerProcessTransport({ capacity: 4 });
       const posted = [];
+      const area = laneAPI.allocateOwnerRequestArea();
+      const doorbell = new SharedArrayBuffer(4);
       const unavailable = () => { throw Error('unexpected descriptor transfer'); };
       const client = new processAPI.WorkerProcessClient({
         transport,
@@ -329,24 +332,35 @@ describe("private process authority builtin boundary", () => {
         codec: { export: unavailable, import: unavailable, discard() {} },
         postMessage() {},
         processOwner: {
-          port: { postMessage: (message) => posted.push(message) },
-          lane: laneAPI.allocateOwnerLane(),
+          ...area,
+          doorbell,
           fault: new SharedArrayBuffer(4),
+          attachments: { postMessage: (message) => posted.push(message) },
         },
       });
       // The owner request a spawn publishes; nothing serves it, so it is cancelled unanswered.
       const ticket = client.requestSpawn(client.pid, { executable: 'fixture', argv: [], env: {}, cwd: '/', job: -1, fds: [] });
       ticket.cancel();
-      const message = posted[0];
+      const length = new Int32Array(area.lane)[5];
       JSON.stringify({
         observed,
-        spawned: posted.length === 1 && message.request.executable === 'fixture',
-        requestLabel: Object.hasOwn(message.request, 'cgroup'),
+        rung: new Int32Array(doorbell)[0],
+        attachments: posted.length,
+        body: Array.from(new Uint8Array(area.body, 0, length)),
       });
     `,
       context,
     );
-    expect(result).toBe('{"observed":0,"spawned":true,"requestLabel":false}');
+    const published = JSON.parse(result as string) as {
+      observed: number;
+      rung: number;
+      attachments: number;
+      body: number[];
+    };
+    expect(published).toMatchObject({ observed: 0, rung: 1, attachments: 0 });
+    const decoded = decodeOwnerRequest(new Uint8Array(published.body));
+    expect(decoded.executable).toBe("fixture");
+    expect(Object.hasOwn(decoded, "cgroup")).toBe(false);
   });
 
   test("capturing absent UUID allocation allows core imports but never uses a later replacement", async () => {

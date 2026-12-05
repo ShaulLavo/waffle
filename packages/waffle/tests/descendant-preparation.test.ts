@@ -650,7 +650,7 @@ for (const count of [1, 2])
       const worker = new Worker(new URL("./fixtures/terminal-control-worker.ts", import.meta.url), {
         workerData: data,
         transferList: data.processOwner
-          ? [data.processOwner.port as unknown as import("node:worker_threads").MessagePort]
+          ? [data.processOwner.attachments as unknown as import("node:worker_threads").MessagePort]
           : [],
       });
       workers.push(worker);

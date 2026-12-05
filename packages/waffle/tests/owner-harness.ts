@@ -3,7 +3,11 @@ import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
 import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
 import { findDirectoryJob, reserveDirectorySpawn, wakeDirectory } from "../proc/directory.js";
-import { allocateOwnerLane, OwnerLaneView } from "../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+} from "../proc/owner/lane.js";
 import {
   ProcessOwnerService,
   type OwnerControlMessage,
@@ -198,6 +202,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       );
   const service = owner.service;
   const send = owner.send;
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  send({ type: "doorbell", doorbell });
   const kernelLane = options.kernel ? fakeKernelLane(options.kernel) : undefined;
   if (kernelLane) send({ type: "kernel", lane: kernelLane.sab, epoch: kernelLane.ownerEpoch });
   send({
@@ -211,14 +217,22 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
 
   const bound = new WeakSet<WorkerProcessTransport>();
 
-  /** Register `transport` as a guest image; the result goes into its client's options. */
-  function openChannel(transport: WorkerProcessTransport): WorkerProcessOwner {
-    const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
-    const { port1, port2 } = new MessageChannel();
+  /**
+   * Register `transport` as a guest image; the result goes into its client's options. With
+   * `lost`, the owner registers the image on another area, so it never receives a request
+   * published on the channel's lane, which the watchdog still watches.
+   */
+  function openChannel(
+    transport: WorkerProcessTransport,
+    { lost = false }: { readonly lost?: boolean } = {},
+  ): WorkerProcessOwner {
+    const area = allocateOwnerRequestArea();
+    const lane = area.lane;
+    const registered = lost ? allocateOwnerRequestArea() : area;
     const attachments = new MessageChannel();
-    ports.push(port1, port2, attachments.port2);
+    ports.push(attachments.port2);
     const key = nextKey++;
-    lanes.set(key, new OwnerLaneView(lane));
+    lanes.set(key, new OwnerLaneView(area));
     joins.open(key, root.pid, attachments.port1);
     send(
       {
@@ -233,13 +247,19 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         caller,
         ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
         ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
-        lane,
-        port: port2,
+        lane: registered.lane,
+        body: registered.body,
       },
-      [port2],
+      [],
     );
     owner.watch?.lane(lane, transport.directory, `image ${key} (pid ${transport.pid})`);
-    const processOwner = { port: port1, lane, fault, attachments: attachments.port2 };
+    const processOwner = {
+      lane,
+      body: area.body,
+      doorbell,
+      fault,
+      attachments: attachments.port2,
+    };
     keys.set(processOwner, key);
     return processOwner;
   }
@@ -358,7 +378,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
      * only a thread that is not blocked receives the owner Worker's error event, and the
      * channel comes only from here, so a start nobody awaited opens nothing.
      */
-    async ready(): Promise<(transport: WorkerProcessTransport) => WorkerProcessOwner> {
+    async ready(): Promise<typeof openChannel> {
       await owner.watch?.started(OWNER_START_CAP_MS);
       return openChannel;
     },
@@ -407,7 +427,7 @@ function inProcessOwner(service: ProcessOwnerService): OwnerEndpoint & {
     service,
     send: (message) => service.handle(message),
     echo: () => new Promise((resolve) => setTimeout(resolve, 0)),
-    terminate() {},
+    terminate: () => service.stop(),
   };
 }
 

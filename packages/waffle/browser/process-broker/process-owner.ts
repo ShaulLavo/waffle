@@ -139,12 +139,16 @@ export class ProcessOwnerHost {
   >();
   /** Command-root areas, returned once the owner settles their image or stops. */
   private readonly commandAreas = new Map<number, OwnerRequestArea>();
+  /** Command images that take host spawns: registered and not yet retired. */
+  private readonly liveCommands = new Set<number>();
   /** Pending page host spawns by image key; rejected synchronously when they can never finish. */
   private readonly hostWaiters = new Map<number, Set<(error: unknown) => void>>();
   /** Every guest image's lane, read by its attachment join. */
   private readonly lanes = new Map<number, OwnerLaneView>();
   /** Attachments a page-held port sent, by `image:id`, for the ledger to alias. */
   private readonly sentAttachments = new Map<string, SharedArrayBuffer[]>();
+  /** The producer ends of page-held images' attachment ports, closed with their image. */
+  private readonly pageAttachmentPorts = new Map<number, MessagePort>();
   /** Every guest image's attachment join; see AttachmentJoins. */
   readonly joins: AttachmentJoins;
 
@@ -277,7 +281,8 @@ export class ProcessOwnerHost {
         lane: area.lane,
         body: area.body,
       });
-      this.start();
+      // A command image starts the owner with its first host spawn.
+      if (holder !== "command") this.start();
     } catch (error) {
       attachments.port2.close();
       this.commandAreas.delete(key);
@@ -288,6 +293,7 @@ export class ProcessOwnerHost {
       throw error;
     }
     if (holder !== "guest") this.trackPageAttachmentPort(key, attachments.port2);
+    if (holder === "command") this.liveCommands.add(key);
     return {
       key,
       channel: {
@@ -323,6 +329,8 @@ export class ProcessOwnerHost {
     // A page-held image has no Worker: its retirement is its stop. A launched one waits for
     // its real stop, reported through `imageStopped`.
     if (!this.guestLanes.has(key)) this.joins.stopSettled(key);
+    this.liveCommands.delete(key);
+    this.closePageAttachmentPorts(key);
     this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
     if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
   }
@@ -345,6 +353,14 @@ export class ProcessOwnerHost {
   hostSpawn(key: number, spawn: () => Promise<number>): Promise<number> {
     if (this.faulted) return Promise.reject(this.faulted);
     if (this.disposed) return Promise.reject(new ProcessError(29, "process owner is disposed"));
+    // The owner no longer scans a retired image's lane: a publication there would never end.
+    if (!this.liveCommands.has(key))
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command image has retired"));
+    try {
+      this.start();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const stopped = Promise.withResolvers<number>();
     const waiters = this.hostWaiters.get(key) ?? new Set<(error: unknown) => void>();
     this.hostWaiters.set(key, waiters);
@@ -362,6 +378,14 @@ export class ProcessOwnerHost {
     const result = Promise.race([running, stopped.promise]);
     void result.then(settled, settled);
     return result;
+  }
+
+  private closePageAttachmentPorts(key?: number): void {
+    const keys = key === undefined ? Array.from(this.pageAttachmentPorts.keys()) : [key];
+    for (const each of keys) {
+      this.pageAttachmentPorts.get(each)?.close();
+      this.pageAttachmentPorts.delete(each);
+    }
   }
 
   private rejectHostWaiters(error: unknown, key?: number): void {
@@ -388,16 +412,17 @@ export class ProcessOwnerHost {
     const error = new ProcessError(29, "process owner is disposed");
     this.joins.releaseAll(error);
     this.rejectHostWaiters(error);
+    this.closePageAttachmentPorts();
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
     // lane to the kernel Worker's stop.
-    void this.fenceKernel().catch(() => {});
+    void this.fenceAuthorityLane().catch(() => {});
   }
 
   /**
    * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
    * threw. At most once. The lane retires once the owner is also proven to have let go of it.
    */
-  private fenceKernel(): Promise<void> {
+  private fenceAuthorityLane(): Promise<void> {
     const lane = this.kernelLane;
     const kernel = this.options.kernel;
     this.kernelFence ??= lane === undefined || !kernel ? Promise.resolve() : kernel.fence(lane);
@@ -444,7 +469,7 @@ export class ProcessOwnerHost {
     root: number,
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
-  ): Extract<OwnerControlMessage, { type: "image" }> {
+  ): Omit<Extract<OwnerControlMessage, { type: "image" }>, "lane" | "body"> {
     return {
       type: "image",
       key,
@@ -465,6 +490,7 @@ export class ProcessOwnerHost {
    * the originals so the join can alias each clone to the charge it shares.
    */
   private trackPageAttachmentPort(key: number, port: MessagePort): void {
+    this.pageAttachmentPorts.set(key, port);
     const send = nativePortPost ?? port.postMessage;
     port.postMessage = (message: unknown, ...args: unknown[]) => {
       const attach = message as { type?: unknown; id?: unknown; attachment?: unknown } | null;
@@ -545,6 +571,8 @@ export class ProcessOwnerHost {
     this.queued = [];
     let attempted = 0;
     try {
+      // The doorbell precedes every image: the owner scans each image as it registers.
+      this.send(worker, { type: "doorbell", doorbell: this.doorbell }, []);
       if (this.options.kernel) this.openKernel(worker, this.options.kernel);
       for (const { message, transfer } of queued) {
         attempted++;
@@ -658,7 +686,8 @@ export class ProcessOwnerHost {
     for (const directory of directories) wakeDirectory(directory);
     // Fail every host spawn at once, before any teardown can join one of them.
     this.rejectHostWaiters(error);
-    this.options.fault(error, this.fenceKernel());
+    this.closePageAttachmentPorts();
+    this.options.fault(error, this.fenceAuthorityLane());
   }
 }
 
