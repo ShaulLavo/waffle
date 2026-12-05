@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { claimOutcome, markStarted, processOutcome, readOutcome } from "../proc/outcome.ts";
 import { readWaitRegistration } from "../interrupt/wait.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
 import { guestModule, i32, call, store, notify, wait32, wait64 } from "./threads-guest-module.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const writeImport = { name: "fd_write", params: [0x7f, 0x7f, 0x7f, 0x7f] };
 const exitImport = { name: "proc_exit", params: [0x7f], result: false };

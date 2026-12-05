@@ -1,5 +1,5 @@
 import { admitProcessObservation } from "../proc/observation.ts";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { createThreadLaneOwner, THREAD_LANE_BYTES } from "../thread/lane.ts";
 import { outcomeWord, serializeOutcome, readOutcome } from "../proc/outcome.ts";
@@ -7,6 +7,10 @@ import type { GuestWorkerRequest } from "../thread/guest-worker.ts";
 import type { FdstatAuthorityEvent } from "./threads-fdstat-authority-worker.ts";
 import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("actual guest fdstat has live native canaries and zero mutable-native observations", async () => {
   const fixture = await serviceFixture();

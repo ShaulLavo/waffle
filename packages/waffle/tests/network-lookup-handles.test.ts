@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { NetHelper, NetNamespace, type NetLookup } from "../browser/net/helper.js";
 import { NetHost } from "../browser/net/host.js";
 import { AGAIN, BADF, ERROR, OK, UNSUPPORTED, type NetRequest } from "../browser/net/protocol.js";
@@ -10,6 +10,10 @@ import {
   type RuntimeNetworkLookupResult,
 } from "../index.js";
 import type { LookupWorkerMessage } from "./network-lookup-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const noFetch = async () => {
   throw Error("Lookup must not use external fetch");

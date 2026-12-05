@@ -1,6 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { FileSizeLimitError } from "../vfs/runtime-bridge.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 describe("S17: bounded readFile({ maxBytes })", () => {
   test("memory runtime enforces exact maxBytes boundary, missing/dir/empty cases, and option validation", async () => {

@@ -1,10 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { adoptLinkPlan, instantiateLinkPlan, prepareLinkPlan } from "../link/index.js";
 
 import { source, coreSource, sideSource } from "./fixtures/link-initialization.js";
 import { withMemberWorkers } from "./fixtures/link-member-workers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function host(trace: number[], memory: WebAssembly.Memory, table: WebAssembly.Table) {
   const wasi = new Wasi({

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { createRing } from "../browser/net/ring.js";
 import { AGAIN, ERROR, OK, UNSUPPORTED } from "../browser/net/protocol.js";
@@ -7,6 +7,10 @@ import type { AttachedSocketScope } from "../browser/net/unix-paths.js";
 import type { SocketBinding } from "../core/filesystem.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { disposeLive, Guest, live, readEnd } from "./network-unix-support.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const noFetch = async () => {
   throw Error("External fetch forbidden");

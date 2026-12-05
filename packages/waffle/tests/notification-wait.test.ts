@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mixedNotificationCases } from "./notification-mixed-cases.js";
 import { guestWatchCase } from "./guest-watch-browser-cases.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("real blocked Worker composes filesystem, network and process notifications", async () => {
   const result = await mixedNotificationCases(

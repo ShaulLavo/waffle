@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.ts";
 import { TestVfs } from "./vfs-test-fs.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -25,6 +25,10 @@ import { createOwnerHarness } from "./owner-harness.js";
 import { spawnDiagnosticGuest, spawnDiagnosticSource } from "./fixtures/spawn-diagnostic-guest.ts";
 import { InterruptModuleCache } from "../interrupt/loader.ts";
 import { isolatedProcess } from "./fixtures/isolated-process.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
 const bytes = new TextEncoder().encode(JSON.stringify(request));

@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("an unmatched storage filter fails even with a huge repeat count", async () => {
   const child = Bun.spawn(

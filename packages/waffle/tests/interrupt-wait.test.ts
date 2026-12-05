@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import {
@@ -13,6 +13,10 @@ import {
   interruptFixtureMemory,
   interruptLoopFixture,
 } from "./fixtures/interrupt-browser-loops.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 type Reply =
   | { kind: "returned"; result: number; checks: number }

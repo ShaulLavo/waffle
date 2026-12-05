@@ -1,7 +1,7 @@
 import { assertDescriptorKinds } from "./fixtures/fd-kind-cases.js";
 import { controlWait, controlLoad, controlStore, controlExchange } from "../proc/control.js";
 
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { Worker } from "node:worker_threads";
 import type { PipeEndpointHandle } from "../proc/pipes.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
@@ -15,6 +15,10 @@ import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal } from "../proc/types.js";
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 type WakeRegisteringStream = Stream & {
   registerWake(wake: Int32Array): (() => void) | void;

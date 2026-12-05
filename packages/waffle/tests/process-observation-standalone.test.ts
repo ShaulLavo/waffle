@@ -2,7 +2,7 @@ import {
   observationModule,
   awaitObservationBarrier,
 } from "./fixtures/process-observation-controls.ts";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { ProcessIdentityAllocator } from "../proc/identity.ts";
@@ -19,6 +19,10 @@ import {
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const mode of ["held", "void", "promise", "rejected"] as const) {
   test(`direct-supervisor standalone native return uses its original canonical word: ${mode}`, async () => {

@@ -1,6 +1,6 @@
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
@@ -18,6 +18,10 @@ import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/worker.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 import { socketModule, scriptedSocket } from "./preview1-socket-support.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function launchReservations(bounded: boolean) {
   if (!bounded) return testReservations();

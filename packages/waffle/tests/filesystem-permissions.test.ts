@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { TestVfs } from "./vfs-test-fs.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
@@ -13,6 +13,10 @@ import {
   RIGHT_FD_WRITE,
   RIGHT_PATH_FILESTAT_SET_MODE,
 } from "../core/rights.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {

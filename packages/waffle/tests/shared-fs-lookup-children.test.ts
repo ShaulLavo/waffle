@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { SharedFilesystem, type Entry, type EntryMetadata } from "../browser/shared-fs.js";
 import type { WorkerSource } from "../browser/worker/source.js";
 import { decodePathBytes } from "../core/path-bytes.js";
@@ -9,6 +9,10 @@ import { VfsEngine } from "../vfs/engine.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { NAME_MAX, PATH_MAX } from "../vfs/types.js";
 import { lookupPath } from "../vfs/worker/path-metadata.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const workerUrl = new URL("../browser/fs-worker.ts", import.meta.url);
 const fixtureWorker = new URL("./fixtures/shared-fs-lookup-race-worker.ts", import.meta.url);

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   mkdtempSync,
   mkdirSync,
@@ -18,7 +18,10 @@ import {
   wireText,
 } from "./fixtures/navigation-wire-child.ts";
 import { CAPTURE_PHASES, CAPTURE_PHASE_MS } from "./process-navigation-observer.ts";
-import { testCap } from "./subprocess-caps.ts";
+import { testCap, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const fixture = fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url));
 const source = fileURLToPath(new URL("./process-navigation-observer.ts", import.meta.url));

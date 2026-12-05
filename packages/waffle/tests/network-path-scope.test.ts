@@ -1,10 +1,14 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntime, type ProcessService, type Runtime } from "../index.js";
 import { type RuntimeProcessContext } from "../adapter/host.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worker-client.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 let runtime: Runtime;

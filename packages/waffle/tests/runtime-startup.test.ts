@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemState } from "../browser/shared-fs.js";
 import { createRuntime } from "../runtime.js";
 import { type RuntimeStartupStage } from "../vfs/runtime-bridge.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Phase 5 removed timestamped per-backend startup milestones and the old IndexedDB epoch API.
 // The public contract now reports lifecycle stages and filesystem states instead.

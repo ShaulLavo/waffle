@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
 import {
@@ -15,6 +15,10 @@ import { bootstrap, type RuntimeWorkerRequest } from "../browser/worker.js";
 import type { ProcessContext } from "../proc/types.js";
 import { inspectProfile } from "../link/metadata.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const u32 = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)));

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { WorkerImage } from "../browser/process-broker/worker-image.js";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 import { initializeBootstrapClaim, retireBootstrap } from "../core/control/bootstrap-claim.ts";
@@ -13,6 +13,10 @@ import {
 } from "../proc/pipes.js";
 import { WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { workerMessage as message } from "./fixtures/worker-message.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 function worker() {
   return new Worker(new URL("./fixtures/pipe-reuse-worker.ts", import.meta.url));
 }

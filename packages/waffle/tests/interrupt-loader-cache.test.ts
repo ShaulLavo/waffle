@@ -1,10 +1,14 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { InterruptModuleCache } from "../interrupt/loader.js";
 import { emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js";
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal, type SpawnRequest } from "../proc/types.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const source = (id: number) => new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 3, 1, 120, id]);
 

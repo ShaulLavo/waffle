@@ -1,5 +1,5 @@
 import { outcomeWord } from "../proc/outcome.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -8,6 +8,10 @@ import { createSignalState } from "../proc/signals.js";
 import { ProcessError } from "../proc/types.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
 import type { WorkerProcessOwner } from "../proc/worker-client.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
 for (const [name, error, errno] of [

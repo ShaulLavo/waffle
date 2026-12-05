@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { GuestTerminal, guestProcExit, enterGuest, type GuestReport } from "../thread/entry.ts";
 import {
   outcomeWord,
@@ -17,6 +17,10 @@ import {
   isVfsIdentityRevoked,
   wakeVfsLaneLost,
 } from "../vfs/runtime-bridge.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function terminalFixture() {
   const outcome = outcomeWord();

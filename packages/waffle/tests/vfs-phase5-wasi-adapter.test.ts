@@ -1,6 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { AdmittedGuestLane } from "../vfs/worker/protocol.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
   test("drives full WASI Preview1 + runtime_fs operations over a real Worker SAB lane", async () => {

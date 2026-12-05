@@ -1,10 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { adoptLinkPlan, instantiateLinkPlan, prepareLinkPlan } from "../link/index.js";
 import { inspectProfile } from "../link/metadata.js";
 import { PAGE_BYTES } from "../group/protocol.js";
 import { MemoryGroups, type MemberLease } from "../group/state.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const leb = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(leb(Math.floor(n / 128)));

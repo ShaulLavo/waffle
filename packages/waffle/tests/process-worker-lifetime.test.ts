@@ -1,8 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntime } from "../runtime.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WorkerProcessClient, createWorkerProcessTransport } from "../proc/worker-client.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
 

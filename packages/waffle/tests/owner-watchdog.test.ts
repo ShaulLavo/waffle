@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.ts";
 import { allocateOwnerLane, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.ts";
 import { ProcessError } from "../proc/types.ts";
@@ -12,6 +12,10 @@ import { fixtureSpawnRequest } from "./fixtures/spawn-request.ts";
 import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
 import { readRecord } from "./owner-record.js";
 import { OWNER_PROGRESS, watchdogRunning, type OwnerWatchMessage } from "./owner-watch.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 /**
  * The spawn hang cap these tests give the watchdog: short enough to keep them quick (it polls

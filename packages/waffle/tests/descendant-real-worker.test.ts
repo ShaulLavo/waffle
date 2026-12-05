@@ -1,5 +1,5 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   BrowserProcessBroker,
   type RuntimeDescendant,
@@ -37,6 +37,10 @@ import {
 import { leb, section, text } from "./fixtures/publication-wasm.js";
 import type { DescendantWorkerRequest } from "./fixtures/descendant-real-worker.js";
 import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Use the existing TypeScript Wasm encoder: _start marks actual guest entry; fd_read
 // has a real Wasm call body, so the input assertion goes through the production WASI ABI.

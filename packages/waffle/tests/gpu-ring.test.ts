@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { RecordRing, RECORD_RING_HEADER_BYTES, type RingWriter } from "../browser/gpu/ring.js";
 import type { RingWorkerRequest } from "./fixtures/gpu/ring-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function setup(capacity = 32, header: 8 | 16 = 8) {
   const backing = new SharedArrayBuffer(RECORD_RING_HEADER_BYTES + capacity);

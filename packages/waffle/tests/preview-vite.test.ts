@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,10 @@ import type { PreviewReply } from "../browser/preview-protocol.js";
 import type { PreviewHostRelay } from "../browser/preview-host.js";
 import { previewNetworkFixture } from "./preview-network-fixture.js";
 import { startPreviewReferenceHost } from "./preview-host-reference.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

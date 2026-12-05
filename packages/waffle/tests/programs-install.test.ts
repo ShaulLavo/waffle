@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntime, type Runtime } from "../index.js";
 import {
   installPrograms,
@@ -10,6 +10,10 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { preview1CommandBytes } from "./fixtures/preview1-command.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const requests = new Map<string, number>();
 const server = Bun.serve({

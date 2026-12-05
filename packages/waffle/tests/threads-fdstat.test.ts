@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import type { Resource, Stream } from "../core/descriptors.ts";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { markStarted, readOutcome, claimOutcome, processOutcome } from "../proc/outcome.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
 import { guestModule, i32, call, store } from "./threads-guest-module.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;

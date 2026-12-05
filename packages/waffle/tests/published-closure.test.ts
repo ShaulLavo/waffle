@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 import {
@@ -9,6 +9,10 @@ import {
   trackedTypeScript,
   type PackageListing,
 } from "./published-closure-scan.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // The package listing (`bun pm pack --dry-run` and the manifest) and the two package scans read
 // package files: the scans read every published or tracked TypeScript file, about 13 MB, which

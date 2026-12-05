@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   copyFileSync,
   existsSync,
@@ -14,7 +14,10 @@ import { join, resolve } from "node:path";
 import { startOwned } from "../scripts/owned-command.ts";
 import { waitForPidFile } from "./pid-file.ts";
 import { installStorageBudget } from "./browser-matrix-fixture.ts";
-import { testCap } from "./subprocess-caps.ts";
+import { testCap, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const realTest =
   process.platform === "linux" && process.env.WAFFLE_REAL_BROWSER_CLEANUP === "1"

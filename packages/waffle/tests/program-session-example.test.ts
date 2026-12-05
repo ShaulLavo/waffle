@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import type { RuntimeOptions } from "../index.js";
 import * as sdk from "../index.js";
 import { defineProgramPackage } from "../programs/catalog.js";
@@ -6,6 +6,10 @@ import { ProgramSession } from "../examples/program-session.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const session = new ProgramSession();
 const releases: Array<() => void> = [];

@@ -1,10 +1,14 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import {
   pipeRingOffset,
   pipeSharedPagesInUse,
   type PipeController as ProductionPipeController,
 } from "../proc/pipes.js";
 import { isolatedPipes } from "./fixtures/pipes-intrinsics.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Every page outside a ring's unread window must return to the pipe's shared pool, whichever
 // path left it behind: a failed publication, a reader stopped after its consuming CAS, a slot

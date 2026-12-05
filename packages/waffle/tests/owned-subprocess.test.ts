@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -13,6 +13,10 @@ import { join, resolve } from "node:path";
 import { CommandCleanupError, OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { generate } from "../tooling/gpu-stream.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Scaled-down probes for each way a subprocess used to outlive its test. Each uses its own
 // budget, because the deadline it provokes on purpose would spend a shared one.

@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { admissionControl, releaseSection } from "./fixtures/thread-admission-control.js";
 import { awaitObservationBarrier } from "./fixtures/process-observation-controls.js";
 import { captureProcessObserver } from "../proc/observation.js";
 import { ProcessError, ProcessErrno } from "../proc/types.js";
 import { readOutcome } from "../proc/outcome.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("directory denial precedes Worker acquisition while an owned child retirement is incomplete", async () => {
   const f = await admissionControl(4);

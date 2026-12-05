@@ -4,7 +4,7 @@ import {
   openFdCount,
   setProcessCaller,
 } from "./fixtures/dispatcher-probes.js";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import {
   DevfsDriver,
   Errno,
@@ -64,6 +64,10 @@ import {
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

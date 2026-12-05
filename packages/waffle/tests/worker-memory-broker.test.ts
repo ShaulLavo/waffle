@@ -21,7 +21,7 @@ import {
   spawnFromRoot,
 } from "./owner-page-helpers.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker, type WorkerLaunchOptions } from "../browser/process-broker.js";
 import type { ProcessStartStep } from "../browser/process-start.js";
@@ -40,6 +40,10 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { memoryObservationGuest } from "./fixtures/memory-observation-guest.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function until(predicate: () => boolean) {
   const deadline = Date.now() + 2000;

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { readFileSync } from "node:fs";
 import { desktopSchedule, desktopMeasurements } from "./fixtures/gpu/desktop-fairness-contract.js";
 import { desktopRetired } from "./fixtures/gpu/desktop-arm-contract.js";
@@ -16,6 +16,10 @@ import {
 } from "../tooling/gpu-measure.js";
 import { defaultMeasurementOptions } from "./fixtures/gpu/measurement-contract.js";
 import { GpuQualificationLifecycle } from "./gpu-browser-qualification.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("desktop schedule pairs both workloads and counterbalances arms without sorting samples", () => {
   expect(desktopSchedule(2).map(({ pair, caps, draws }) => `${pair}:${caps}:${draws}`)).toEqual([

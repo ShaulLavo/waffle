@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { createRing } from "../browser/net/ring.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
@@ -7,6 +7,10 @@ import { SharedFilesystem } from "../browser/shared-fs.js";
 import { ERROR } from "../browser/net/protocol.js";
 import { EBADF, ECANCELED, ECONNREFUSED } from "../browser/net/unix-status.js";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function fixture() {
   const gate = Promise.withResolvers<void>();

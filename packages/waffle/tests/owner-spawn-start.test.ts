@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import wabt from "wabt";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
@@ -8,6 +8,10 @@ import type { OwnerImage, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { requestSignal } from "../proc/signals.js";
 import { createRuntime } from "../runtime.js";
 import { inProcessOwner, type InProcessOwnerWorker } from "./owner-page-helpers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // §7 spawn barriers for a spawn issued while the parent is still starting: from a Wasm start
 // section, which runs during instantiation, before the worker commits entry (`markStarted`).

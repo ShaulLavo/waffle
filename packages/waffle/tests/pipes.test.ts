@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessError } from "../proc/types.js";
 import type { PipeController as ProductionPipeController } from "../proc/pipes.js";
 import { isolatedPipes } from "./fixtures/pipes-intrinsics.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const { pipes, atomics: Atomics, hooks } = isolatedPipes();
 const {

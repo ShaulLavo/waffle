@@ -1,10 +1,14 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { browserRuntimeDiagnostic } from "./child-diagnostic-browser.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
 import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function diagnosticDeadline<T>(
   operation: Promise<T>,

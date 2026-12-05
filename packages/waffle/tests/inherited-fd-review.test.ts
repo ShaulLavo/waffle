@@ -1,5 +1,5 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import {
   bootstrap,
   preview1Executor,
@@ -20,6 +20,10 @@ import {
 } from "../proc/worker-client.js";
 import type { ProcessOwnerChannel } from "../browser/process-broker/process-owner.js";
 import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 const filesystems: MemFS[] = [];
 const owners: OwnerHarness[] = [];
 afterEach(() => {

@@ -2,7 +2,7 @@ import {
   observationModule,
   awaitObservationBarrier,
 } from "./fixtures/process-observation-controls.ts";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.ts";
 import type { RuntimeWorkerRequest } from "../browser/worker.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
@@ -27,6 +27,10 @@ import type { OwnerPageMessage } from "../proc/owner/service.ts";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.ts";
 import { OutcomeCell, readOutcome } from "../proc/outcome.ts";
 import { testReservations } from "../tests/fixtures/shared-memory-platform.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function settleDisposal(disposal: Promise<void>, expectedFailure: boolean): Promise<void> {
   try {
