@@ -81,6 +81,12 @@ function pipeDescription(onRelease?: () => void): OpenDescription {
       read() {
         return 0;
       },
+      write() {
+        return 0;
+      },
+      readiness() {
+        return { readable: false, writable: false, hangup: true };
+      },
     },
     onRelease,
   );
