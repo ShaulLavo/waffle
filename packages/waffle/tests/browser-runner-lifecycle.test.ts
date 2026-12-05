@@ -523,6 +523,18 @@ test("a failed start reports only the last 4096 characters of each stream", asyn
   }
 });
 
+test("a failed pipe read holds the child join until the child exits", async () => {
+  const readFailure = new Error("stderr read failed");
+  const exit = Promise.withResolvers<number>();
+  const join = joinChild([Promise.resolve(), Promise.reject(readFailure)], exit.promise);
+  const outcome = join.catch((error: unknown) => error);
+  // A macrotask turn: both drains have settled and every microtask after them has run.
+  await Bun.sleep(0);
+  expect(Bun.peek.status(join)).toBe("pending");
+  exit.resolve(137);
+  expect(await outcome).toBe(readFailure);
+});
+
 test("a failed pipe read still reaps the child before removing its scratch directory", async () => {
   const scratch = await mkdtemp(resolve(tmpdir(), "vfs-read-"));
   const child = spawnEval("await Bun.stdin.text();");
