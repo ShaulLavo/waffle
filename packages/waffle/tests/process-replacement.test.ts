@@ -79,10 +79,11 @@ function deferred() {
   return Promise.withResolvers<void>();
 }
 /**
- * Releases what an abandoned fixture still holds. Bun abandons a timed-out test body without
- * running its `finally`, so the real owner Worker, the filesystem ports and the swapped
- * `globalThis.Worker` would outlive the test: every later fixture would build its owner from the
- * fake constructor, and the live owner Worker would keep the process from exiting.
+ * Releases what an abandoned test still holds. Bun abandons a timed-out test body without
+ * running its `finally`, so a fixture's real owner Worker, its filesystem ports, the swapped
+ * `globalThis.Worker` and a `setTimeout` spy would outlive the test: every later fixture would
+ * build its owner from the fake constructor, the live owner Worker would keep the process from
+ * exiting, and the next test would count the spied timers.
  */
 const abandoned = new Set<() => void>();
 afterEach(() => {
@@ -452,22 +453,39 @@ async function fixture(
 }
 
 /**
- * After the broker publishes a physical stop's SIGKILL, the stopped image's fake guest reports
- * its exit from another task, as a guest polling its signal word would. Test-only reflection.
+ * After a physical stop, the stopped image's fake guest reports its exit from another task, as a
+ * guest polling its outcome would: the SIGKILL the stop published, or the outcome already
+ * selected before it. A stop that published no outcome leaves the guest running into the
+ * broker's bounded wait. Test-only reflection.
  */
 function unwindOnStop(
   broker: BrowserProcessBroker,
   workers: readonly { request?: RuntimeWorkerRequest; stops: number; emit(data: unknown): void }[],
 ): void {
   const signals: { signalStop(pid: number): void } = Reflect.get(broker, "signals");
-  const publish = signals.signalStop.bind(signals);
+  const signalStop = signals.signalStop.bind(signals);
   signals.signalStop = (pid) => {
-    publish(pid);
+    signalStop(pid);
     const guest = workers.findLast(
       (worker) => worker.request?.runtimeProcess?.pid === pid && worker.stops === 0,
     );
-    if (guest) setTimeout(() => guest.emit({ type: "exit", code: 137, signal: 9 }));
+    if (!guest) return;
+    const outcome = guestOutcome(guest.request!.runtimeProcess!);
+    if (!outcome) return;
+    const signal = outcome.kind === "signaled" ? outcome.code : undefined;
+    setTimeout(() => guest.emit({ type: "exit", code: outcome.status, signal }));
   };
+}
+
+/** The guest's own outcome word, as it reads it through its transport; null once collected. */
+function guestOutcome(transport: WorkerProcessTransport) {
+  try {
+    return readOutcome(workerProcessState(transport).signals.outcome);
+  } catch (error) {
+    // A reaped incarnation already ended its guest; there is nothing left to report.
+    if (error instanceof ProcessError) return null;
+    throw error;
+  }
 }
 
 interface HeldLaunches {
@@ -2343,11 +2361,11 @@ test("SIGKILL is selected before terminate(), except for an exec-replaced image"
 
 // docs/host-abi.md, "Stop polling": terminate() landing while a guest still calls host imports
 // in a loop can crash a WebKit page, so a started guest gets a bounded time to unwind first.
-async function stopTimed(options: { shared?: boolean; stop?: () => void } = {}) {
+async function stopTimed(options: { shared?: boolean; stop?: () => void; unwinds?: boolean } = {}) {
   const handles: import("../proc/types.js").ProcessHandle[] = [];
   const f = await fixture({
-    ...options,
     unwinds: false,
+    ...options,
     wrap: (handle) => {
       handles.push(handle);
       return handle;
@@ -2379,12 +2397,16 @@ test("a physical stop selects SIGKILL, then terminates only after the guest repo
 
 test("a started guest that never reports exit is still terminated after the bounded wait", async () => {
   const { f, worker, stop } = await stopTimed();
-  const timers = unwindTimers();
+  const timers = unwindTimers({ hold: true });
   try {
-    const waited = await stop();
+    const stopping = stop();
+    await until(() => timers.held() === 1);
+    await Bun.sleep(0);
+    // The broker is waiting for the guest: no terminate() before the wait runs out.
+    expect(worker.stops).toBe(0);
+    timers.expire();
+    await stopping;
     expect(worker.stops).toBe(1);
-    // A lower bound only: the broker waited for the guest before terminate().
-    expect(waited).toBeGreaterThanOrEqual(900);
     // Control for the parked test below: a real wait schedules one unwind timer.
     expect(timers.count()).toBe(1);
   } finally {
@@ -2472,6 +2494,65 @@ test("a physical stop whose SIGKILL publication throws still terminates the work
   }
 });
 
+// The fixture's fake guest stands in for one polling its outcome: it may report exit only for a
+// SIGKILL the stop actually published, or a lost publication would pass unnoticed.
+for (const publication of ["published", "disabled"] as const)
+  test(`the fake guest reports exit only for a published SIGKILL (${publication})`, async () => {
+    const { f, worker, stop } = await stopTimed({ unwinds: true });
+    const signals: { publishStopSignal(pid: number): void } = Reflect.get(f.broker, "signals");
+    const publish = spyOn(signals, "publishStopSignal");
+    if (publication === "disabled") publish.mockImplementation(() => {});
+    const timers = unwindTimers({ hold: true });
+    try {
+      const stopping = stop();
+      await until(() => timers.held() === 1);
+      if (publication === "published") {
+        // The guest's report ends the wait; the held unwind timer never has to run out.
+        await until(() => worker.stops === 1);
+        await stopping;
+        expect(worker.stops).toBe(1);
+        expect(readOutcome(f.table.require(f.pid).outcome)).toMatchObject({
+          kind: "signaled",
+          code: 9,
+        });
+        return;
+      }
+      await Bun.sleep(20);
+      expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+      expect(worker.stops).toBe(0);
+      timers.expire();
+      await stopping;
+      expect(worker.stops).toBe(1);
+    } finally {
+      timers.restore();
+      publish.mockRestore();
+      await f.close();
+    }
+  });
+
+// Bun abandons a timed-out test without running its `finally`. The first test below leaves its
+// fixture and timer spy in place the same way; the second must still start from the real globals.
+const realWorker = globalThis.Worker;
+const realSetTimeout = globalThis.setTimeout;
+test("an abandoned fixture and timer spy stay installed until the test ends", async () => {
+  await fixture();
+  unwindTimers();
+  expect(globalThis.Worker).not.toBe(realWorker);
+  expect(globalThis.setTimeout).not.toBe(realSetTimeout);
+});
+
+test("the next test after an abandoned fixture gets the real Worker, setTimeout and owner", async () => {
+  expect(globalThis.Worker).toBe(realWorker);
+  expect(globalThis.setTimeout).toBe(realSetTimeout);
+  // Its first spawn blocks on a real owner Worker; a fake one would never answer.
+  const f = await fixture();
+  try {
+    expect(f.table.get(f.pid)).toBeDefined();
+  } finally {
+    await f.close();
+  }
+});
+
 test("a physical stop selects SIGKILL before its quiesce fence revokes the process", async () => {
   const atQuiesce: unknown[] = [];
   let outcome = (): unknown => undefined;
@@ -2497,11 +2578,32 @@ test("a physical stop selects SIGKILL before its quiesce fence revokes the proce
   }
 });
 
-/** Counts the broker's unwind waits: setTimeout calls with STOP_UNWIND_MS (1000). */
-function unwindTimers() {
+/**
+ * Counts the broker's unwind waits: setTimeout calls with STOP_UNWIND_MS (1000). With `hold`, an
+ * unwind timer is kept until `expire()` instead of being scheduled, so a test decides when the
+ * wait runs out. The spy is restored even if the test is abandoned.
+ */
+function unwindTimers(options: { hold?: boolean } = {}) {
+  const schedule = globalThis.setTimeout;
+  const held: (() => void)[] = [];
   const spy = spyOn(globalThis, "setTimeout");
+  if (options.hold)
+    spy.mockImplementation(((callback: () => void, delay?: number) => {
+      if (delay !== 1000) return schedule(callback, delay);
+      held.push(callback);
+      return schedule(() => {}, 0);
+    }) as typeof setTimeout);
+  const restore = () => {
+    abandoned.delete(restore);
+    spy.mockRestore();
+  };
+  abandoned.add(restore);
   return {
     count: () => spy.mock.calls.filter((call) => call[1] === 1000).length,
-    restore: () => spy.mockRestore(),
+    held: () => held.length,
+    expire: () => {
+      for (const callback of held.splice(0)) callback();
+    },
+    restore,
   };
 }

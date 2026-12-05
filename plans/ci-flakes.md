@@ -709,35 +709,39 @@ earlier acquisition without waiting for its row to be consumed`. In a local `bun
 four other suites on the machine, the test hit Bun's 5 s per-test timeout, and the run then hung
 with no further output until it was stopped. The test passed when run alone.
 
-Why the run hung (confirmed): Bun abandons a timed-out test body and never runs its `finally`. The
-fixture swaps `globalThis.Worker` for a fake and starts the real process-owner Worker, and only its
-`close()` restored them. After a timeout, every later fixture captured the fake as its "original"
-constructor and built its owner from it. The fixture's first `spawn` is the blocking one: it parks
-the test thread in an untimed `atomicsWait` until the owner answers, and Bun's timeout cannot
-interrupt that. The live owner Worker also kept the process alive. Running the test with
-`--timeout 300` on main reproduces it: the run hangs until killed. With the fix it ends at once and
-reports the timed-out tests. The fixture now registers its teardown, and an `afterEach` terminates
-the owner Worker, closes its ports and restores `Worker` for any fixture the test did not close.
+Why the run hung (confirmed and fixed): Bun abandons a timed-out test body and never runs its
+`finally`. The fixture swaps `globalThis.Worker` for a fake and starts the real process-owner
+Worker, and only its `close()` restored them. After a timeout, every later fixture captured the
+fake as its "original" constructor and built its owner from it. The fixture's first `spawn` is the
+blocking one: it parks the test thread in an untimed `atomicsWait` until the owner answers, and
+Bun's timeout cannot interrupt that. The live owner Worker also kept the process alive. Running the
+test with `--timeout 300` on main reproduces it: the run hangs until killed. The fixture and the
+`setTimeout` spy of the unwind-timer tests now register their teardown, and an `afterEach`
+terminates the owner Worker, closes the ports and restores `Worker` and `setTimeout` for anything
+the test left behind. A pair of tests abandons a fixture and a spy on purpose and checks that the
+next test starts from the real globals.
 
-Why it was slow (fixed): the fake guest Worker never reported exit, so each SIGKILL physical stop
-waited the full 1 s guest-unwind cap (`STOP_UNWIND_MS`). 33 of the file's 78 tests paid it, often
-next to a 2 s `until` cap, and the file took 34.6 s idle. A real guest answers the stop's SIGKILL
-by posting `{ type: "exit", code: 137, signal: 9 }`. The fixture now does the same from another
-task once the broker publishes the stop signal. The three tests that model a guest that never
-reports opt out with `unwinds: false` and keep covering the bounded wait. The file takes 4.6 s
-idle.
+Why it was slow (fixed): the fake guest Worker never reported exit, so each physical stop waited
+the full 1 s guest-unwind cap (`STOP_UNWIND_MS`). 33 of the file's 78 tests paid it, often next to
+a 2 s `until` cap, and the file took 34.6 s idle. A real guest polls its outcome word and, once the
+stop has published one (normally SIGKILL), posts its exit. The fixture's fake guest now does the
+same from another task, reading its own outcome word, and reports nothing when no outcome was
+published. A test checks both cases, so a lost publication fails it. Seven tests opt out with
+`unwinds: false` and keep covering the bounded wait: the five `stopTimed` tests and the two
+fenced-stop tests for never-reported successors. The "never reports exit" test now holds the unwind
+timer and expires it itself instead of measuring elapsed time. The file takes about 4 s idle.
 
-Not reproduced: the original 5 s timeout, whose log was not kept. Attempts:
+What the load runs proved: the whole file, before and after the fix interleaved on the same cores
+(four lanes of two pinned cores, each shared with four `stress-ng` workers). Before: 100 of 100
+passed, 38.5 s average, 43 s at most. After: 100 of 100 passed, 8.4 s average, 10 s at most. In one
+heavier pass (six `stress-ng` workers per two cores, the fixed file on slower cores, about 21×
+slower), one fixed-file run timed out in a different test, `dispose during terminal handoff`, at
+5.7 s. The run still finished and reported it instead of hanging.
 
-- The test alone on one core shared with four `stress-ng` workers (about a 5× slowdown): 3 of 3
-  passed. An expired 2 s `until` cap fails cleanly at about 1 s instead of timing out.
-- The whole file, before and after the fix interleaved on the same cores: four lanes of two
-  cores, each shared with four `stress-ng` workers. Before: 100 of 100 passed, 38.5 s average and
-  43 s at most. After: 100 of 100 passed, 8.4 s average and 10 s at most.
-- One heavier pass, with six `stress-ng` workers per two cores and the fixed file on slower
-  cores, slowed the file about 21× (97 s). One fixed-file run timed out in a different test,
-  `dispose during terminal handoff`, at 5.7 s. The run still finished and reported it instead of
-  hanging. That is overload, not a race, and it confirms the teardown fix.
+Still unknown: why the original test hit its 5 s timeout. It never reproduced, and its log was not
+kept. The test alone on one core shared with four `stress-ng` workers passed 3 of 3, an expired 2 s
+`until` cap fails cleanly at about 1 s, and both 100-run loads passed. The removed 1 s waits made a
+timeout under load plausible, but that is not proven.
 
 Other test files swap `globalThis.Worker` the same way and restore it only in `finally`. They have
-the same hazard after a timeout, but none of them has a recorded failure.
+the same hang after a timeout. A shared restore mechanism for them is the next change.
