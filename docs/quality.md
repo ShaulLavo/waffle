@@ -21,13 +21,13 @@ pull request merge base.
   JS/TS, including tests, workers, tooling and site scripts. Warnings and stale
   suppression comments fail the command. Unqualified browser-global `name` references
   are forbidden so a misspelled local parameter cannot silently read a worker/window name.
-  `oxlint.config.ts` adds a `no-restricted-imports` ban for each retired import in
-  [the owners map](architecture/owners.md), resolved per directory, with one override per
-  allowed importer.
-- `check:owners` checks [the owners map](architecture/owners.md): owner paths exist, owner
-  modules are imported only by their allowed callers, no production module outside an owner
-  declares a name matching the concept's state pattern or constructs the owner's store, and
-  every retired-import exemption is still used. The map's known violations may only shrink.
+- `check:owners` checks [the owners map](architecture/owners.md) against production imports,
+  each resolved to a file, so path spellings, re-exports, namespace and side-effect imports and
+  literal dynamic `import()` all count. Owner paths must exist; owner modules may be imported
+  only by their allowed callers; a retired import may be loaded only where an exemption names
+  that importer, entry and name, and every exemption must still match a load. Known violations
+  and exemptions may only shrink against the pull request merge base. A declaration outside the
+  owner that matches a concept's state pattern is printed as advisory and never fails.
 - `format:check` runs pinned Oxfmt across owned supported formats, including Astro.
   `bun run format` applies the same configuration.
 - `check:source` rejects tracked and untracked `.js`, `.mjs` and `.cjs` files across
@@ -111,9 +111,11 @@ same PR. Do not increase thresholds or refresh a baseline simply to clear CI.
 failures for lint, handwritten JavaScript, accidental browser-global `name` references,
 formatting, strict TypeScript, checked JavaScript test inputs, site types, unused files,
 unused exports in test entries, exact clones, structural clones and empty duplicate scans,
-a new import of a retired module, a disallowed owner import, a second store, an owner store
-constructed elsewhere, a missing owner path, a stale exemption and a fixed known violation. A
-store declared inside its owner must pass. It checks diagnostic evidence as well as exit status, so a
+and for the owners check: a retired import through another path spelling, a literal dynamic
+import and a nested `runtime.ts`; a second retired name from an importer with an exemption for
+one; an exemption or a known violation added in the same change as its import; a disallowed
+owner import; a missing owner path; a stale exemption; and a fixed known violation. An existing
+exemption, an already recorded violation and an advisory state name must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every

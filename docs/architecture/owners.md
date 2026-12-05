@@ -4,11 +4,12 @@ Each kernel concept has one owning module. Only the owner defines or changes the
 other code calls the owner's API. A descriptor slot, an open description's engine state and a
 transport token are separate concepts, each with one owner.
 
-`bun run quality` reads this file. `tooling/owners/check.ts` fails when an owner path is missing,
-when a production file imports an owner module without being an allowed caller, when a module
-outside an owner declares or constructs the concept's state, or when a retired import exemption no
-longer matches the code. `oxlint.config.ts` turns the retired imports below
-into `no-restricted-imports` errors. Change this file and the code in the same pull request.
+`bun run quality` reads this file. `tooling/owners/check.ts` resolves every production import to a
+file and fails when an owner path is missing, when an owner module is imported by a file outside its
+allowed callers, when a production file loads a retired import without an exemption for that exact
+importer, entry and name, when an exemption or known violation no longer matches the code, or when a
+change adds a known violation or an exemption. Change this file and the code in the same pull
+request.
 
 Paths are relative to `packages/waffle/`. A path ending in `/` names a directory. Production files
 are the package's source directories; `tests/`, `tooling/` and `scripts/` are not production.
@@ -26,7 +27,6 @@ that lists the party. An owner's own files may always import each other.
 | `shim`      | `adapter/worker.ts`, `browser/worker.ts`, `browser/worker/**`, `browser/preview1-*.ts`, `browser/notification-*.ts`, `proc/abi.ts`, `core/**`, `link/**`, `thread/**`, `vfs/wasi/**` |
 | `node`      | `adapter/node.ts`                                                                                                                                                                    |
 | `fs-kernel` | `vfs/**`, `browser/fs-worker.ts`, `browser/shared-fs.ts`                                                                                                                             |
-| `root`      | `runtime.ts`, `browser/process-owner-worker.ts`, `browser/fs-worker.ts`, `vfs/worker/kernel-worker.ts`, `vfs/engine.ts`                                                              |
 | `network`   | `adapter/net.ts`, `browser/net/**`, `browser/preview1-network.ts`, `browser/preview1-socket.ts`                                                                                      |
 
 ## Owners
@@ -34,41 +34,52 @@ that lists the party. An owner's own files may always import each other.
 `Owner` names today's module. When a planned change moves the concept, `Change` names it and the
 `Changes` table says where the concept goes.
 
-`State` names the concept's state. A `/pattern/` matches the names of classes, interfaces, type
-aliases, enums and exported constants that hold it: a production module outside the owner that
-declares a matching name is a second store and fails. A plain class name is the owner's store:
-only the owner and the `root` party may construct it.
+`State` is advisory: the check reports production declarations outside the owner whose names match
+the pattern, as candidates for a second store, but never fails on them. A second store can always
+be spelled differently; the gates are the caller rule, which keeps the owner's state types inside
+the owner and its callers, and conformance tests that read every production path from the owner's
+rows, such as `tests/procfs-owner-rows.test.ts`.
 
-| Concept                                        | Owner                                                                                                        | Callers                                                                                               | State                                                                      | Change                |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | --------------------- |
-| Process and job ids                            | `proc/identity.ts`                                                                                           | `process`, `owner`, `page`, `node`                                                                    | `/IdentityAllocator$/`                                                     | `procfs-from-owner`   |
-| Process table, tree, zombies, jobs             | `proc/table.ts`, `proc/directory.ts`, `proc/owner/`                                                          | `process`, `owner`, `page`, `shim`, `node`                                                            | `/Process(Table\|Directory)$/`, `ProcessTable`                             | `procfs-from-owner`   |
-| Process groups, sessions, controlling terminal | `proc/table.ts`, `proc/directory.ts`                                                                         | `process`, `owner`, `page`, `shim`, `node`                                                            |                                                                            | `tty-owner`           |
-| Spawn, exec, exit                              | `proc/owner/spawn.ts`, `proc/owner/service.ts`                                                               | `process`, `owner`, `page`                                                                            | `ProcessOwnerService`                                                      | `node-host-owner`     |
-| Threads: membership and Worker lifetime        | `proc/owner/`, `thread/runtime-owner.ts`                                                                     | `process`, `owner`, `page`                                                                            |                                                                            | `thread-lanes`        |
-| Signals: dispositions, mask, pending set       | `proc/signals.ts`                                                                                            | `process`, `owner`, `page`, `shim`, `node`                                                            | `/^Signal(State\|Disposition)$/`                                           | `signal-delivery`     |
-| Signal handler dispatch                        | `proc/abi.ts`                                                                                                | `process`, `shim`, `node`                                                                             |                                                                            | `signal-delivery`     |
-| Descriptor table, close-on-exec                | `core/descriptors.ts`                                                                                        | `process`, `shim`, `page`, `node`                                                                     | `/(Fd\|Descriptor)Table$/`                                                 | `kernel-descriptors`  |
-| Open descriptions, references, cursor          | `core/descriptors.ts`, `core/open-file.ts`                                                                   | `process`, `shim`, `page`, `node`                                                                     |                                                                            | `kernel-descriptors`  |
-| Pipe data plane and holders                    | `proc/pipes.ts`, `proc/pipe/`, `proc/worker-pipes.ts`                                                        | `process`, `owner`, `page`, `shim`, `node`                                                            | `/PipeEnd$/`                                                               | `retire-test-engines` |
-| Terminals: pairs, termios, line discipline     | `proc/pty.ts`                                                                                                | `process`, `page`                                                                                     | `/Pty(Endpoint\|Manager\|Pair)$/`                                          | `tty-owner`           |
-| `poll` and readiness                           | `core/wasi/poll-locks.ts`                                                                                    | `shim`                                                                                                |                                                                            | `signal-delivery`     |
-| Sockets                                        | `network/src/`, `browser/net/namespace.ts`, `vfs/worker/socket-scopes.ts`                                    | `network`, `fs-kernel`                                                                                | `/UnixSocket(Registry\|Endpoint)$/`, `NetNamespace`, `SocketScopeRegistry` | `retire-test-engines` |
-| Connector and name resolution                  | `browser/net/host.ts`                                                                                        | `network`, `browser/notification-wait.ts`                                                             |                                                                            |                       |
-| Current directory                              | `proc/worker-client.ts`, `patches/wasi-libc/`                                                                | `process`, `owner`, `page`, `shim`, `node`                                                            |                                                                            | `kernel-descriptors`  |
-| Command startup                                | `proc/worker-client.ts`                                                                                      | `process`, `owner`, `page`, `shim`, `node`                                                            |                                                                            | `kernel-descriptors`  |
-| umask, credentials                             | `vfs/types.ts`, `vfs/permissions.ts`, `vfs/kernel/process-table.ts`                                          | `fs-kernel`, `process`, `page`, `workspaces.ts`, `testing/**`                                         |                                                                            |                       |
-| File locks                                     | `vfs/locks.ts`                                                                                               | `fs-kernel`                                                                                           | `/LockManager$/`, `VfsLockManager`                                         |                       |
-| `/proc`, `/dev`                                | `vfs/procfs.ts`, `vfs/devfs.ts`                                                                              | `vfs/index.ts`, `vfs/worker/kernel-worker.ts`, `vfs/engine.ts`, `vfs/engine-helpers.ts`, `vfs/ofd.ts` |                                                                            | `procfs-from-owner`   |
-| Executables, launch authority                  | `proc/registry.ts`                                                                                           | `process`, `owner`, `page`, `node`, `programs/**`                                                     | `/ExecutableRegistry$/`, `ExecutableRegistry`                              | `exec-leases`         |
-| Path and descriptor operations                 | `vfs/transport/kernel-ops-wasi.ts`, `vfs/transport/kernel-ops-wasi-ext.ts`, `vfs/transport/kernel-ops-p2.ts` | `vfs/transport/**`, `vfs/wasi/adapter.ts`                                                             |                                                                            | `kernel-descriptors`  |
-| Request transport                              | `vfs/transport/lane-layout.ts`, `proc/owner/lane.ts`, `thread/lane.ts`                                       | `fs-kernel`, `owner`, `process`, `page`, `shim`                                                       |                                                                            | `thread-lanes`        |
-| Preview 1 imports                              | `core/wasi.ts`                                                                                               | `shim`, `node`, `adapter/host.ts`                                                                     | `/^Wasi$/`                                                                 | `thread-lanes`        |
-| Errno                                          | `core/wasi/constants.ts`, `vfs/wasi/errno-map.ts`                                                            | `shim`, `fs-kernel`, `process`                                                                        | `/^[A-Z][a-z]+Errno$/`                                                     | `retire-test-engines` |
-| Memory groups                                  | `group/`                                                                                                     | `page`, `shim`, `link/**`                                                                             | `/^MemoryGroup(s\|Owner)$/`, `MemoryGroups`                                |                       |
-| Shared-memory ledger                           | `memory/reservations.ts`                                                                                     | `memory/**`, `page`, `group/**`, `thread/runtime-owner.ts`, `fs-kernel`                               | `/SharedMemoryLedger$/`, `SharedMemoryLedger`                              |                       |
-| C sysroot and libc profile                     | `scripts/build-wasi-libc.sh`, `patches/wasi-libc/`                                                           |                                                                                                       |                                                                            |                       |
-| Rust binding                                   | `../program-support/`, `../process-consumer/`                                                                |                                                                                                       |                                                                            | `shared-rust-binding` |
+| Concept                                        | Owner                                                                                                        | Callers                                                                                               | State                               | Change                |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- | ----------------------------------- | --------------------- |
+| Process and job ids                            | `proc/identity.ts`                                                                                           | `process`, `owner`, `page`, `node`                                                                    | `/IdentityAllocator$/`              | `procfs-from-owner`   |
+| Process table, tree, zombies, jobs             | `proc/table.ts`, `proc/directory.ts`, `proc/owner/`                                                          | `process`, `owner`, `page`, `shim`, `node`                                                            | `/Process(Table\|Directory)$/`      | `procfs-from-owner`   |
+| Process groups, sessions, controlling terminal | `proc/table.ts`, `proc/directory.ts`                                                                         | `process`, `owner`, `page`, `shim`, `node`                                                            |                                     | `tty-owner`           |
+| Spawn, exec, exit                              | `proc/owner/spawn.ts`, `proc/owner/service.ts`                                                               | `process`, `owner`, `page`                                                                            |                                     | `node-host-owner`     |
+| Threads: membership and Worker lifetime        | `proc/owner/`, `thread/runtime-owner.ts`                                                                     | `process`, `owner`, `page`                                                                            |                                     | `thread-lanes`        |
+| Signals: dispositions, mask, pending set       | `proc/signals.ts`                                                                                            | `process`, `owner`, `page`, `shim`, `node`                                                            | `/^Signal(State\|Disposition)$/`    | `signal-delivery`     |
+| Signal handler dispatch                        | `proc/abi.ts`                                                                                                | `process`, `shim`, `node`                                                                             |                                     | `signal-delivery`     |
+| Descriptor table, close-on-exec                | `core/descriptors.ts`, `vfs/kernel/ofd.ts`                                                                   | `process`, `shim`, `page`, `node`, `fs-kernel`                                                        | `/(Fd\|Descriptor)Table$/`          | `kernel-descriptors`  |
+| Open descriptions, references, cursor          | `core/descriptors.ts`, `core/open-file.ts`                                                                   | `process`, `shim`, `page`, `node`                                                                     |                                     | `kernel-descriptors`  |
+| Pipe data plane and holders                    | `proc/pipes.ts`, `proc/pipe/`, `proc/worker-pipes.ts`                                                        | `process`, `owner`, `page`, `shim`, `node`                                                            | `/PipeEnd$/`                        | `retire-test-engines` |
+| Terminals: pairs, termios, line discipline     | `proc/pty.ts`, `vfs/kernel/pty.ts`                                                                           | `process`, `page`, `fs-kernel`                                                                        | `/Pty(Endpoint\|Manager\|Pair)$/`   | `tty-owner`           |
+| `poll` and readiness                           | `core/wasi/poll-locks.ts`                                                                                    | `shim`                                                                                                |                                     | `signal-delivery`     |
+| Sockets                                        | `network/src/`, `browser/net/namespace.ts`, `vfs/worker/socket-scopes.ts`                                    | `network`, `fs-kernel`                                                                                | `/UnixSocket(Registry\|Endpoint)$/` | `retire-test-engines` |
+| Connector and name resolution                  | `browser/net/host.ts`                                                                                        | `network`, `browser/notification-wait.ts`                                                             |                                     |                       |
+| Current directory                              | `proc/worker-client.ts`, `patches/wasi-libc/`, `vfs/kernel/process-table.ts`                                 | `process`, `owner`, `page`, `shim`, `node`, `fs-kernel`                                               |                                     | `kernel-descriptors`  |
+| Command startup                                | `proc/worker-client.ts`                                                                                      | `process`, `owner`, `page`, `shim`, `node`                                                            |                                     | `kernel-descriptors`  |
+| umask, credentials                             | `vfs/types.ts`, `vfs/permissions.ts`, `vfs/kernel/process-table.ts`                                          | `fs-kernel`, `process`, `page`, `workspaces.ts`, `testing/**`                                         |                                     |                       |
+| File locks                                     | `vfs/locks.ts`                                                                                               | `fs-kernel`                                                                                           | `/LockManager$/`                    |                       |
+| `/proc`, `/dev`                                | `vfs/procfs.ts`, `vfs/devfs.ts`                                                                              | `vfs/index.ts`, `vfs/worker/kernel-worker.ts`, `vfs/engine.ts`, `vfs/engine-helpers.ts`, `vfs/ofd.ts` |                                     | `procfs-from-owner`   |
+| Executables, launch authority                  | `proc/registry.ts`                                                                                           | `process`, `owner`, `page`, `node`, `programs/**`                                                     | `/ExecutableRegistry$/`             | `exec-leases`         |
+| Path and descriptor operations                 | `vfs/transport/kernel-ops-wasi.ts`, `vfs/transport/kernel-ops-wasi-ext.ts`, `vfs/transport/kernel-ops-p2.ts` | `vfs/transport/**`, `vfs/wasi/adapter.ts`                                                             |                                     | `kernel-descriptors`  |
+| Request transport                              | `vfs/transport/lane-layout.ts`, `proc/owner/lane.ts`, `thread/lane.ts`                                       | `fs-kernel`, `owner`, `process`, `page`, `shim`                                                       |                                     | `thread-lanes`        |
+| Preview 1 imports                              | `core/wasi.ts`                                                                                               | `shim`, `node`, `adapter/host.ts`                                                                     | `/^Wasi$/`                          | `thread-lanes`        |
+| Errno                                          | `core/wasi/constants.ts`, `vfs/wasi/errno-map.ts`                                                            | `shim`, `fs-kernel`, `process`                                                                        | `/^[A-Z][a-z]+Errno$/`              | `retire-test-engines` |
+| Memory groups                                  | `group/`                                                                                                     | `page`, `shim`, `link/**`                                                                             | `/^MemoryGroup(s\|Owner)$/`         |                       |
+| Shared-memory ledger                           | `memory/reservations.ts`                                                                                     | `memory/**`, `page`, `group/**`, `thread/runtime-owner.ts`, `fs-kernel`                               | `/SharedMemoryLedger$/`             |                       |
+| C sysroot and libc profile                     | `scripts/build-wasi-libc.sh`, `patches/wasi-libc/`                                                           |                                                                                                       |                                     |                       |
+| Rust binding                                   | `../program-support/`, `../process-consumer/`                                                                |                                                                                                       |                                     | `shared-rust-binding` |
+
+Rows with more than one owner split the concept today:
+
+- Descriptor table: `core/descriptors.ts` owns the guest's slots; the close-on-exec bit of the
+  filesystem kernel's descriptors lives in `vfs/kernel/ofd.ts`.
+- Terminals: `proc/pty.ts` owns the endpoints; termios and line discipline live in
+  `vfs/kernel/pty.ts` until `tty-owner`.
+- Current directory: `proc/worker-client.ts` passes the launch value and libc keeps the guest's
+  live value; `KernelProcessState.cwdRef` in `vfs/kernel/process-table.ts` resolves the filesystem
+  kernel's own relative lookups. `kernel-descriptors` makes the filesystem context the one owner.
 
 Concepts with no implementation yet, such as FIFOs, interval timers, resource limits and the
 per-thread park word, get a row when their owner lands.
@@ -89,41 +100,52 @@ per-thread park word, get a row when their owner lands.
 
 ## Retired imports
 
-Production code may not import these names from these entry points. `Names` empty means the whole
-module. Each allowed importer is one existing edge; it is removed with the change that deletes it.
+Production code may not load these names from these entry points. `Names` empty means the whole
+module. A namespace import, an `export *`, a side-effect import or a dynamic `import()` of an entry
+loads every name it retires.
 
-| Entry                         | Names                                                   | Change                | Allowed importers                                                                                               |
-| ----------------------------- | ------------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `vfs/kernel/process-table.ts` | `KernelProcessTable`                                    | `procfs-from-owner`   | `vfs/kernel/index.ts`, `vfs/worker/kernel-worker.ts`, `vfs/worker/socket-scopes.ts`, `vfs/worker/spawn-host.ts` |
-| `vfs/kernel/index.ts`         | `KernelProcessTable`                                    | `procfs-from-owner`   | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-p2.ts`                                          |
-| `vfs/kernel/pty.ts`           |                                                         | `tty-owner`           | `vfs/kernel/index.ts`, `vfs/kernel/process-table.ts`                                                            |
-| `vfs/kernel/index.ts`         | `KernelPtyEndpoint`, `TermiosLFlag`, `TermiosState`     | `tty-owner`           | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-p2.ts`                                          |
-| `vfs/kernel/unix-socket.ts`   |                                                         | `retire-test-engines` | `vfs/kernel/index.ts`, `vfs/kernel/process-table.ts`                                                            |
-| `vfs/kernel/index.ts`         | `SCM_MAX_FD`, `SocketShutdownHow`, `UnixSocketEndpoint` | `retire-test-engines` | `vfs/transport/kernel-ops-p2.ts`                                                                                |
-| `vfs/kernel/ofd.ts`           | `KernelPipeEnd`, `createKernelPipe`                     | `retire-test-engines` | `vfs/kernel/index.ts`                                                                                           |
-| `vfs/kernel/index.ts`         | `createKernelPipe`                                      | `retire-test-engines` | `vfs/transport/kernel-ops-p2.ts`                                                                                |
-| `proc/stub.ts`                |                                                         | `retire-test-engines` | `proc/index.ts`                                                                                                 |
-| `proc/node-wasi.ts`           |                                                         | `node-host-owner`     | `adapter/node.ts`                                                                                               |
+| Entry                         | Names                                                   | Change                |
+| ----------------------------- | ------------------------------------------------------- | --------------------- |
+| `vfs/kernel/process-table.ts` | `KernelProcessTable`                                    | `procfs-from-owner`   |
+| `vfs/kernel/index.ts`         | `KernelProcessTable`                                    | `procfs-from-owner`   |
+| `vfs/kernel/pty.ts`           |                                                         | `tty-owner`           |
+| `vfs/kernel/index.ts`         | `KernelPtyEndpoint`, `TermiosLFlag`, `TermiosState`     | `tty-owner`           |
+| `vfs/kernel/unix-socket.ts`   |                                                         | `retire-test-engines` |
+| `vfs/kernel/index.ts`         | `SCM_MAX_FD`, `SocketShutdownHow`, `UnixSocketEndpoint` | `retire-test-engines` |
+| `vfs/kernel/ofd.ts`           | `KernelPipeEnd`, `createKernelPipe`                     | `retire-test-engines` |
+| `vfs/kernel/index.ts`         | `createKernelPipe`                                      | `retire-test-engines` |
+| `proc/stub.ts`                |                                                         | `retire-test-engines` |
+| `proc/node-wasi.ts`           |                                                         | `node-host-owner`     |
+
+## Retired import exemptions
+
+Each row is one existing edge: the importer may load exactly the listed names from the entry, or the
+whole module when `Names` is empty. A row goes with the change that retires its entry.
+
+| Importer                             | Entry                         | Names                                                                                                             |
+| ------------------------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `vfs/kernel/index.ts`                | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
+| `vfs/worker/kernel-worker.ts`        | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
+| `vfs/worker/socket-scopes.ts`        | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
+| `vfs/worker/spawn-host.ts`           | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
+| `vfs/transport/kernel-dispatcher.ts` | `vfs/kernel/index.ts`         | `KernelProcessTable`, `KernelPtyEndpoint`                                                                         |
+| `vfs/transport/kernel-ops-p2.ts`     | `vfs/kernel/index.ts`         | `KernelProcessTable`, `KernelPtyEndpoint`, `TermiosState`, `SCM_MAX_FD`, `UnixSocketEndpoint`, `createKernelPipe` |
+| `vfs/kernel/index.ts`                | `vfs/kernel/pty.ts`           |                                                                                                                   |
+| `vfs/kernel/process-table.ts`        | `vfs/kernel/pty.ts`           |                                                                                                                   |
+| `vfs/kernel/index.ts`                | `vfs/kernel/unix-socket.ts`   |                                                                                                                   |
+| `vfs/kernel/process-table.ts`        | `vfs/kernel/unix-socket.ts`   |                                                                                                                   |
+| `vfs/kernel/index.ts`                | `vfs/kernel/ofd.ts`           | `createKernelPipe`                                                                                                |
+| `proc/index.ts`                      | `proc/stub.ts`                |                                                                                                                   |
+| `adapter/node.ts`                    | `proc/node-wasi.ts`           |                                                                                                                   |
 
 ## Known violations
 
-What the owners check reports today: second stores and disallowed imports. Each row goes with its
-change; a row that no longer occurs fails the check until it is removed. `ProcessFdTable` is the
-descriptor table's destination: `kernel-descriptors` moves the owner to it rather than deleting it.
+Disallowed owner imports the check reports today. Each row goes with its change; a row that no
+longer occurs fails the check until it is removed.
+`tests/procfs-owner-rows.test.ts` is the conformance test for the process table: it is known to fail
+until `procfs-from-owner` makes `/proc` render the owner's rows.
 
-| Violation                                                 | Change                |
-| --------------------------------------------------------- | --------------------- |
-| `vfs/kernel/process-table.ts declares KernelProcessTable` | `procfs-from-owner`   |
-| `vfs/kernel/process-table.ts imports vfs/procfs.ts`       | `procfs-from-owner`   |
-| `vfs/kernel/ofd.ts declares ProcessFdTable`               | `kernel-descriptors`  |
-| `vfs/kernel/ofd.ts declares KernelPipeEnd`                | `retire-test-engines` |
-| `vfs/kernel/unix-socket.ts declares UnixSocketRegistry`   | `retire-test-engines` |
-| `vfs/kernel/unix-socket.ts declares UnixSocketEndpoint`   | `retire-test-engines` |
-| `vfs/kernel/pty.ts declares KernelPtyPair`                | `tty-owner`           |
-| `vfs/kernel/pty.ts declares KernelPtyEndpoint`            | `tty-owner`           |
-| `vfs/kernel/pty.ts declares KernelPtyManager`             | `tty-owner`           |
-| `vfs/kernel/pty.ts imports vfs/devfs.ts`                  | `tty-owner`           |
-| `proc/supervisor.ts constructs ProcessTable`              | `node-host-owner`     |
-| `core/control/errors.ts declares ProcessErrno`            | `retire-test-engines` |
-| `group/protocol.ts declares GroupErrno`                   | `retire-test-engines` |
-| `proc/pipe/control.ts declares PipeErrno`                 | `retire-test-engines` |
+| Violation                                           | Change              |
+| --------------------------------------------------- | ------------------- |
+| `vfs/kernel/process-table.ts imports vfs/procfs.ts` | `procfs-from-owner` |
+| `vfs/kernel/pty.ts imports vfs/devfs.ts`            | `tty-owner`         |

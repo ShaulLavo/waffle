@@ -644,7 +644,7 @@ jobs:
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
       - name: Check native preparation tooling
         run: |
-          packages/waffle/node_modules/.bin/oxlint --config packages/waffle/oxlint.config.ts --deny-warnings packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
+          packages/waffle/node_modules/.bin/oxlint --config packages/waffle/.oxlintrc.json --deny-warnings packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
           packages/waffle/node_modules/.bin/oxfmt --check --config packages/waffle/.oxfmtrc.json packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
       - name: Select artifact size baseline
         id: artifact-size-base
@@ -915,7 +915,7 @@ jobs:
       - name: Lint procps
         if: steps.select.outputs.procps == 'true'
         working-directory: packages/procps
-        run: ../waffle/node_modules/.bin/oxlint --config ../waffle/oxlint.config.ts --deny-warnings --report-unused-disable-directives src tests scripts
+        run: ../waffle/node_modules/.bin/oxlint --config ../waffle/.oxlintrc.json --deny-warnings --report-unused-disable-directives src tests scripts
       - name: Check procps formatting
         if: steps.select.outputs.procps == 'true'
         working-directory: packages/procps

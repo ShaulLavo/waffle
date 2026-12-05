@@ -1,5 +1,5 @@
 import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
 
@@ -45,9 +45,10 @@ async function mustFail(label: string, args: string[], evidence: string): Promis
   console.log(`PASS quality probe: ${label}`);
 }
 
-async function mustPass(label: string, args: string[]): Promise<void> {
+async function mustPass(label: string, args: string[], evidence = ""): Promise<void> {
   const { exit, output } = await runGate(args);
-  if (exit !== 0) throw new Error(`${label}: expected the gate to pass\n${output}`);
+  if (exit !== 0 || !output.includes(evidence))
+    throw new Error(`${label}: expected a passing gate mentioning ${evidence}\n${output}`);
   console.log(`PASS quality probe: ${label}`);
 }
 
@@ -65,11 +66,12 @@ const probe = join(directory, "probe.ts");
 const entry = join(root, "tests", `${basename(directory)}.test.ts`);
 const javascript = entry.replace(/\.ts$/, ".js");
 const site = join(repository, "site", "scripts", `${basename(directory)}.ts`);
-// Ownership probes need production paths: a filesystem-kernel file and a process-owner file.
+// Ownership probes need production paths: a filesystem-kernel file and a nested browser directory.
 const kernelSeed = join(root, "vfs", "worker", `${basename(directory)}.ts`);
-const pageSeed = join(root, "browser", `${basename(directory)}.ts`);
-const ownerSeed = join(root, "proc", "owner", `${basename(directory)}.ts`);
+// A nested directory whose `runtime.ts` must not escape checks meant for the root `runtime.ts`.
+const nestedSeed = join(root, "browser", basename(directory));
 const ownersMap = join(directory, "owners.md");
+const realMap = join(repository, "docs", "architecture", "owners.md");
 try {
   await writeFile(probe, "var qualityProbe = 1;\nconsole.log(qualityProbe);\n");
   await mustFail("lint", ["lint"], "no-var");
@@ -109,8 +111,7 @@ try {
   await ownershipProbes();
 } finally {
   await rm(kernelSeed, { force: true });
-  await rm(pageSeed, { force: true });
-  await rm(ownerSeed, { force: true });
+  await rm(nestedSeed, { recursive: true, force: true });
   await rm(directory, { recursive: true, force: true });
   await rm(entry, { force: true });
   await rm(javascript, { force: true });
@@ -119,74 +120,129 @@ try {
   process.removeListener("SIGTERM", stop);
 }
 
-/** Copies the owners map with one row added to the table under `heading`. */
-async function seededMap(heading: string, row: string): Promise<string[]> {
-  const lines = (
-    await readFile(join(repository, "docs", "architecture", "owners.md"), "utf8")
-  ).split("\n");
-  const section = lines.indexOf(`## ${heading}`);
-  const separator = lines.findIndex(
-    (line, index) => index > section && /^\|[\s:|-]+\|$/.test(line),
-  );
-  lines.splice(separator + 1, 0, row);
+/** Copies the owners map with rows added to the table under each heading. */
+async function seededMap(rows: Record<string, string>): Promise<string> {
+  const lines = (await readFile(realMap, "utf8")).split("\n");
+  for (const [heading, row] of Object.entries(rows)) {
+    const section = lines.indexOf(`## ${heading}`);
+    const separator = lines.findIndex(
+      (line, index) => index > section && /^\|[\s:|-]+\|$/.test(line),
+    );
+    lines.splice(separator + 1, 0, row);
+  }
   await writeFile(ownersMap, lines.join("\n"));
-  return ["check:owners", "--map", ownersMap];
+  return ownersMap;
+}
+
+/** The owners check against `map`, compared with `base` instead of the merge-base map. */
+function ownersCheck(map: string, base = map): string[] {
+  return ["check:owners", "--map", map, "--base-map", base];
+}
+
+async function retiredImportProbes(): Promise<void> {
+  const seed = `vfs/worker/${basename(kernelSeed)}`;
+  // Each spelling resolves to vfs/kernel/process-table.ts.
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from ".././/kernel/./process-table.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustFail(
+    "retired name through another path spelling",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+  );
+  await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
+  await mustFail(
+    "retired module through a literal dynamic import",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+  );
+  await rm(kernelSeed);
+  await mkdir(nestedSeed);
+  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/stub.js";\n');
+  await mustFail(
+    "retired module re-exported from a nested runtime.ts",
+    ["check:owners"],
+    `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/stub.ts`,
+  );
+  await rm(nestedSeed, { recursive: true });
+  // An exemption covers one importer and the names it lists, and nothing else.
+  const exempted = await seededMap({
+    "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`KernelProcessTable\` |`,
+  });
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustPass("an existing exemption for one retired name", ownersCheck(exempted));
+  await writeFile(
+    kernelSeed,
+    'import { createKernelPipe, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = createKernelPipe;\n',
+  );
+  await mustFail(
+    "another retired name from the same importer",
+    ownersCheck(exempted),
+    `${seed}:1 loads createKernelPipe from vfs/kernel/index.ts`,
+  );
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustFail(
+    "an exemption added in the same change as its import",
+    ownersCheck(exempted, realMap),
+    `retired import exemptions may only shrink; added: ${seed} imports KernelProcessTable from vfs/kernel/index.ts`,
+  );
+  await rm(kernelSeed);
+  const stale = await seededMap({
+    "Retired import exemptions": "| `proc/abi.ts` | `proc/stub.ts` | |",
+  });
+  await mustFail(
+    "stale retired-import exemption",
+    ownersCheck(stale),
+    "exemption matches no retired load; remove it: proc/abi.ts imports proc/stub.ts",
+  );
 }
 
 async function ownershipProbes(): Promise<void> {
-  await writeFile(
-    kernelSeed,
-    'export type { KernelProcessTable } from "../kernel/process-table.js";\n',
-  );
-  await mustFail("new import of a retired module", ["lint"], "retired by `procfs-from-owner`");
-  await rm(kernelSeed);
-  // A retired name through the barrel entry, from a directory that sorts before the root files.
-  await writeFile(pageSeed, 'export type { KernelProcessTable } from "../vfs/kernel/index.js";\n');
-  await mustFail(
-    "retired name through its barrel",
-    ["lint"],
-    "import from '../vfs/kernel/index.js'",
-  );
-  await rm(pageSeed);
+  await retiredImportProbes();
+  const seed = `vfs/worker/${basename(kernelSeed)}`;
   await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
   await mustFail(
     "import from a caller the owners map does not allow",
     ["check:owners"],
-    "imports proc/table.ts",
+    `${seed}:1 imports proc/table.ts`,
+  );
+  const recorded = await seededMap({
+    "Known violations": `| \`${seed} imports proc/table.ts\` | \`procfs-from-owner\` |`,
+  });
+  await mustPass("a violation the comparison base already records", ownersCheck(recorded));
+  await mustFail(
+    "a violation recorded in the same change that adds it",
+    ownersCheck(recorded, realMap),
+    `known violations may only shrink; added: ${seed} imports proc/table.ts`,
   );
   await writeFile(kernelSeed, "export class QualityProbeProcessTable {}\n");
-  await mustFail(
-    "second store outside the owner",
+  await mustPass(
+    "a state name outside its owner is advisory",
     ["check:owners"],
-    "declares QualityProbeProcessTable",
-  );
-  await writeFile(
-    kernelSeed,
-    'import { ProcessTable } from "../../proc/table.js";\nexport const probe = new ProcessTable();\n',
-  );
-  await mustFail(
-    "owner store constructed outside its owner",
-    ["check:owners"],
-    "constructs ProcessTable",
+    `advisory: ${seed}:1 declares QualityProbeProcessTable`,
   );
   await rm(kernelSeed);
-  await writeFile(ownerSeed, "export class QualityProbeProcessTable {}\n");
-  await mustPass("a store the owner itself declares", ["check:owners"]);
-  await rm(ownerSeed);
-  const missing = await seededMap("Owners", "| Probe | `proc/quality-probe-missing.ts` | | | |");
+  const missing = await seededMap({
+    Owners: "| Probe | `proc/quality-probe-missing.ts` | | | |",
+  });
   await mustFail(
     "owners map row naming a missing module",
-    missing,
+    ownersCheck(missing),
     "proc/quality-probe-missing.ts does not exist",
   );
-  const stale = await seededMap(
-    "Retired imports",
-    "| `proc/stub.ts` | | `retire-test-engines` | `proc/abi.ts` |",
+  const fixed = await seededMap({
+    "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
+  });
+  await mustFail(
+    "known violation that no longer occurs",
+    ownersCheck(fixed),
+    "known violation no longer occurs; remove its row: proc/abi.ts imports proc/table.ts",
   );
-  await mustFail("stale retired-import exemption", stale, "proc/abi.ts no longer imports it");
-  const fixed = await seededMap(
-    "Known violations",
-    "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
-  );
-  await mustFail("known violation that no longer occurs", fixed, "no longer occurs");
 }

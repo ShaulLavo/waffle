@@ -1,10 +1,11 @@
 // Reads docs/architecture/owners.md, the one machine-readable map of concept owners.
-// The owners check and the import bans in oxlint.config.ts both read this file.
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 
 export const packageRoot = join(import.meta.dirname, "../..");
 export const ownersPath = join(packageRoot, "../../docs/architecture/owners.md");
+/** The map's path from the repository root, for reading it at another revision. */
+export const ownersRepositoryPath = "docs/architecture/owners.md";
 
 /** Production source; tests, tooling, scripts and the root build and config files are not. */
 const productionGlobs: readonly string[] = [
@@ -39,19 +40,23 @@ export interface OwnerRow {
   readonly concept: string;
   readonly owners: readonly string[];
   readonly callers: readonly string[];
-  /** Names that declare this concept's state; a match outside the owner is a second store. */
+  /** Advisory: names that would declare this concept's state somewhere else. */
   readonly markers: readonly RegExp[];
-  /** The owner's store classes; only the owner and the `root` party construct them. */
-  readonly stores: readonly string[];
   readonly change: string;
 }
 
 export interface RetiredImport {
   readonly entry: string;
-  /** Empty means every name the entry exports. */
+  /** Empty means the whole module. */
   readonly names: readonly string[];
   readonly change: string;
-  readonly importers: readonly string[];
+}
+
+/** One allowed edge: `importer` may import `names` (or, when empty, the whole module) from `entry`. */
+export interface Exemption {
+  readonly importer: string;
+  readonly entry: string;
+  readonly names: readonly string[];
 }
 
 interface KnownViolation {
@@ -64,6 +69,7 @@ export interface OwnersMap {
   readonly owners: readonly OwnerRow[];
   readonly changes: ReadonlyMap<string, string>;
   readonly retired: readonly RetiredImport[];
+  readonly exemptions: readonly Exemption[];
   readonly violations: readonly KnownViolation[];
 }
 
@@ -105,7 +111,7 @@ function table(tables: Map<string, string[][]>, heading: string, columns: number
 
 const isPattern = (token: string) => token.startsWith("/") && token.endsWith("/");
 
-function parseOwners(markdown: string): OwnersMap {
+export function parseOwners(markdown: string): OwnersMap {
   const tables = sections(markdown);
   const parties = new Map(
     table(tables, "Parties", 2).map(([party, files]) => [ticks(party!)[0]!, ticks(files!)]),
@@ -117,23 +123,28 @@ function parseOwners(markdown: string): OwnersMap {
     markers: ticks(state!)
       .filter(isPattern)
       .map((token) => new RegExp(token.slice(1, -1))),
-    stores: ticks(state!).filter((token) => !isPattern(token)),
     change: ticks(change!)[0] ?? "",
   }));
   const changes = new Map(
     table(tables, "Changes", 2).map(([change, effect]) => [ticks(change!)[0]!, effect!]),
   );
-  const retired = table(tables, "Retired imports", 4).map(([entry, names, change, importers]) => ({
+  const retired = table(tables, "Retired imports", 3).map(([entry, names, change]) => ({
     entry: ticks(entry!)[0]!,
     names: ticks(names!),
     change: ticks(change!)[0] ?? "",
-    importers: ticks(importers!),
   }));
+  const exemptions = table(tables, "Retired import exemptions", 3).map(
+    ([importer, entry, names]) => ({
+      importer: ticks(importer!)[0]!,
+      entry: ticks(entry!)[0]!,
+      names: ticks(names!),
+    }),
+  );
   const violations = table(tables, "Known violations", 2).map(([violation, change]) => ({
     violation: violation!.replaceAll("`", ""),
     change: ticks(change!)[0] ?? "",
   }));
-  return { parties, owners, changes, retired, violations };
+  return { parties, owners, changes, retired, exemptions, violations };
 }
 
 export function readOwners(path = ownersPath): OwnersMap {

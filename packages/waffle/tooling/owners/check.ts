@@ -1,25 +1,35 @@
-// Checks docs/architecture/owners.md against the code:
-// - every owner path exists, and every change, party and retired entry the map names is defined;
-// - every production import of an owner module comes from an allowed caller;
-// - every allowed importer of a retired entry still imports it, so exemptions only shrink.
-// Known violations are listed in the map; a new violation fails, and so does a listed one that
-// no longer occurs. Name patterns are advisory and never fail the check.
-// Usage: bun tooling/owners/check.ts [--map <owners.md>] [--no-baseline]
+// Checks docs/architecture/owners.md against the code. Every import below is resolved to a file
+// first, so any spelling of a path, a re-export, a namespace import, a side-effect import or a
+// literal dynamic import counts.
+// - Every owner path exists, and every change the map names is defined.
+// - Every production import of an owner module comes from an allowed caller.
+// - No production file loads a retired import unless an exemption names that importer, entry and
+//   name; every exemption still matches a load, and every listed name is retired.
+// - Allowances only shrink: no known violation or exemption may be added relative to the
+//   comparison base (see scripts/quality-duplicates.ts), except in a table the base lacks.
+// State-name patterns are advisory: a match outside the owner is reported and never fails.
+// Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md>] [--no-baseline]
 import { parseSync } from "oxc-parser";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
+import { resolveBaseRef } from "../../scripts/quality-duplicates.ts";
 import {
   callerGlobs,
   globPattern,
   ownersPath,
+  ownersRepositoryPath,
   packageRoot,
+  parseOwners,
   productionFiles,
   readOwners,
+  type Exemption,
   type OwnerRow,
   type OwnersMap,
   type RetiredImport,
 } from "./map.ts";
 
+/** One import edge. `*` in `names` means the importer loads every export of `target`. */
 interface ImportEdge {
   readonly target: string;
   readonly line: number;
@@ -35,17 +45,21 @@ interface SourceFile {
   readonly path: string;
   readonly edges: readonly ImportEdge[];
   readonly declarations: readonly Named[];
-  readonly constructions: readonly Named[];
 }
 
 const argv = process.argv.slice(2);
-const mapArgument = argv.indexOf("--map");
-const map = readOwners(mapArgument >= 0 ? argv[mapArgument + 1] : ownersPath);
+const option = (name: string) => {
+  const index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : undefined;
+};
+const mapPath = option("--map") ?? ownersPath;
+const map = readOwners(mapPath);
 const useBaseline = !argv.includes("--no-baseline");
 
+/** Resolves a relative specifier to a package-relative `.ts` path. */
 function resolveSpecifier(from: string, specifier: string): string | undefined {
   if (!specifier.startsWith(".")) return undefined;
-  const target = normalize(join(dirname(from), specifier));
+  const target = normalize(join(dirname(from), specifier)).replace(/\/$/, "");
   if (target.endsWith(".ts")) return target;
   if (target.endsWith(".js")) return target.slice(0, -3) + ".ts";
   if (existsSync(join(packageRoot, `${target}.ts`))) return `${target}.ts`;
@@ -56,6 +70,35 @@ function lineAt(source: string, offset: number): number {
   return source.slice(0, offset).split("\n").length;
 }
 
+type Parsed = ReturnType<typeof parseSync>;
+type ImportName = { readonly kind: string; readonly name?: string | null };
+
+/** A named import or re-export loads that name; anything else loads the whole module. */
+const loaded = (importName: ImportName) =>
+  importName.kind === "Name" && importName.name ? importName.name : "*";
+
+function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
+  const edges: ImportEdge[] = [];
+  const add = (specifier: string, start: number, names: readonly string[]) => {
+    const target = resolveSpecifier(path, specifier);
+    if (target) edges.push({ target, line: lineAt(source, start), names });
+  };
+  for (const item of parsed.module.staticImports) {
+    const names = item.entries.map((entry) => loaded(entry.importName));
+    add(item.moduleRequest.value, item.start, names.length ? names : ["*"]);
+  }
+  for (const item of parsed.module.staticExports)
+    for (const entry of item.entries)
+      if (entry.moduleRequest)
+        add(entry.moduleRequest.value, item.start, [loaded(entry.importName)]);
+  for (const item of parsed.module.dynamicImports) {
+    const text = source.slice(item.moduleRequest.start, item.moduleRequest.end);
+    const literal = /^["'`]([^"'`$]+)["'`]$/.exec(text);
+    if (literal) add(literal[1]!, item.start, ["*"]);
+  }
+  return edges;
+}
+
 const declarationTypes = new Set([
   "ClassDeclaration",
   "TSInterfaceDeclaration",
@@ -63,42 +106,9 @@ const declarationTypes = new Set([
   "TSEnumDeclaration",
 ]);
 
-function readSource(path: string): SourceFile {
-  const source = readFileSync(join(packageRoot, path), "utf8");
-  const parsed = parseSync(path, source);
-  const edges: ImportEdge[] = [];
-  const add = (specifier: string, start: number, names: readonly string[]) => {
-    const target = resolveSpecifier(path, specifier);
-    if (target) edges.push({ target, line: lineAt(source, start), names });
-  };
-  for (const item of parsed.module.staticImports)
-    add(
-      item.moduleRequest.value,
-      item.start,
-      item.entries.map((entry) => entry.importName.name ?? "*"),
-    );
-  for (const item of parsed.module.staticExports)
-    for (const entry of item.entries)
-      if (entry.moduleRequest)
-        add(entry.moduleRequest.value, item.start, [entry.importName.name ?? "*"]);
-  for (const item of parsed.module.dynamicImports) {
-    const text = source.slice(item.moduleRequest.start, item.moduleRequest.end);
-    const literal = /^["'`]([^"'`$]+)["'`]$/.exec(text);
-    if (literal) add(literal[1]!, item.start, ["*"]);
-  }
-  const declarations = parsed.program.body.flatMap((statement) =>
-    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(source, start) })),
-  );
-  const constructions = Array.from(source.matchAll(/\bnew\s+([A-Z]\w*)\s*[(<]/g), (match) => ({
-    name: match[1]!,
-    line: lineAt(source, match.index),
-  }));
-  return { path, edges, declarations, constructions };
-}
+type Statement = Parsed["program"]["body"][number];
 
-type Statement = ReturnType<typeof parseSync>["program"]["body"][number];
-
-/** Top-level classes, interfaces, type aliases, enums and exported constant tables. */
+/** Top-level classes, interfaces, type aliases, enums and exported constants. */
 function declaredNames(statement: Statement): { name: string; start: number }[] {
   const exported = statement.type === "ExportNamedDeclaration";
   const declaration = exported ? statement.declaration : statement;
@@ -110,6 +120,15 @@ function declaredNames(statement: Statement): { name: string; start: number }[] 
   if (!declarationTypes.has(declaration.type) || !("id" in declaration)) return [];
   const id = declaration.id as { name?: string } | null;
   return id?.name ? [{ name: id.name, start: declaration.start }] : [];
+}
+
+function readSource(path: string): SourceFile {
+  const source = readFileSync(join(packageRoot, path), "utf8");
+  const parsed = parseSync(path, source);
+  const declarations = parsed.program.body.flatMap((statement) =>
+    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(source, start) })),
+  );
+  return { path, edges: importEdges(path, source, parsed), declarations };
 }
 
 function owns(owner: string, path: string): boolean {
@@ -158,75 +177,115 @@ function callerViolations(files: readonly SourceFile[]): Map<string, string> {
   return new Map(files.flatMap((file) => file.edges.flatMap((edge) => edgeViolations(file, edge))));
 }
 
-function importsRetired(file: SourceFile | undefined, retired: RetiredImport): boolean {
-  return (
-    file?.edges.some(
-      (edge) =>
-        edge.target === retired.entry &&
-        (retired.names.length === 0 || edge.names.some((name) => retired.names.includes(name))),
-    ) ?? false
-  );
+/** The retired names an edge loads: every name of a whole-module row, or the named ones. */
+function retiredNames(row: RetiredImport, edge: ImportEdge): string[] {
+  if (row.names.length === 0) return ["*"];
+  if (edge.names.includes("*")) return Array.from(row.names);
+  return row.names.filter((name) => edge.names.includes(name));
 }
 
-function staleExemptions(byPath: ReadonlyMap<string, SourceFile>): string[] {
-  return map.retired.flatMap((retired) =>
-    retired.importers
-      .filter((importer) => !importsRetired(byPath.get(importer), retired))
-      .map(
-        (importer) =>
-          `retired import ${retired.entry}: ${importer} no longer imports it; remove the exemption`,
+const exemptionKey = (importer: string, entry: string, name: string) =>
+  name === "*" ? `${importer} imports ${entry}` : `${importer} imports ${name} from ${entry}`;
+
+function allowedEdges(exemptions: readonly Exemption[]): Set<string> {
+  return new Set(
+    exemptions.flatMap((exemption) =>
+      (exemption.names.length ? exemption.names : ["*"]).map((name) =>
+        exemptionKey(exemption.importer, exemption.entry, name),
       ),
+    ),
   );
 }
 
-function secondStores(row: OwnerRow, file: SourceFile): (readonly [string, string])[] {
+/** The retired loads of one edge, keyed per importer, entry and name. */
+function edgeLoads(file: SourceFile, edge: ImportEdge): [string, string][] {
+  return map.retired
+    .filter((retired) => retired.entry === edge.target)
+    .flatMap((row) =>
+      retiredNames(row, edge).map((name): [string, string] => [
+        exemptionKey(file.path, row.entry, name),
+        `${file.path}:${edge.line} loads ${name === "*" ? row.entry : `${name} from ${row.entry}`}, retired by ${row.change}`,
+      ]),
+    );
+}
+
+/** Every retired load in production, keyed per importer, entry and name. */
+function retiredLoads(files: readonly SourceFile[]): Map<string, string> {
+  return new Map(files.flatMap((file) => file.edges.flatMap((edge) => edgeLoads(file, edge))));
+}
+
+function retiredFailures(files: readonly SourceFile[]): string[] {
+  const loads = retiredLoads(files);
+  const allowed = allowedEdges(map.exemptions);
+  const unexempted = Array.from(loads)
+    .filter(([key]) => !allowed.has(key))
+    .map(([, message]) => message);
+  const stale = Array.from(allowed)
+    .filter((key) => !loads.has(key))
+    .map((key) => `exemption matches no retired load; remove it: ${key}`);
+  return unexempted.concat(stale);
+}
+
+/** Declarations in `file` that match `row`'s state patterns, unless `file` is its owner. */
+function strayNames(row: OwnerRow, file: SourceFile): string[] {
+  if (row.owners.some((owner) => owns(owner, file.path))) return [];
   return file.declarations
     .filter(({ name }) => row.markers.some((marker) => marker.test(name)))
-    .map(({ name, line }) => [
-      `${file.path} declares ${name}`,
-      `${file.path}:${line} declares ${name}, a second store for ${row.concept}; owner is ${row.owners.join(", ")}`,
-    ]);
+    .map(({ name, line }) => `advisory: ${file.path}:${line} declares ${name} (${row.concept})`);
 }
 
-function foreignConstructions(row: OwnerRow, file: SourceFile): (readonly [string, string])[] {
-  return file.constructions
-    .filter(({ name }) => row.stores.includes(name))
-    .map(({ name, line }) => [
-      `${file.path} constructs ${name}`,
-      `${file.path}:${line} constructs ${name}; only ${row.owners.join(", ")} and the root party may`,
-    ]);
+function advisoryNames(files: readonly SourceFile[]): string[] {
+  return map.owners.flatMap((row) => files.flatMap((file) => strayNames(row, file)));
 }
 
-function stateViolations(files: readonly SourceFile[]): Map<string, string> {
-  const roots = callerGlobs(map, ["root"]).map(globPattern);
-  const isRoot = (file: SourceFile) => roots.some((pattern) => pattern.test(file.path));
-  const entries = map.owners.flatMap((row) =>
-    files
-      .filter((file) => !row.owners.some((owner) => owns(owner, file.path)))
-      .flatMap((file) =>
-        secondStores(row, file).concat(isRoot(file) ? [] : foreignConstructions(row, file)),
-      ),
-  );
-  return new Map(entries);
-}
-
-function baselineFailures(violations: ReadonlyMap<string, string>, map: OwnersMap): string[] {
+function baselineFailures(violations: ReadonlyMap<string, string>): string[] {
   const known = new Set(map.violations.map((entry) => entry.violation));
   const fresh = Array.from(violations).filter(([key]) => !useBaseline || !known.has(key));
-  const fixed = useBaseline
-    ? Array.from(known).filter((key) => !violations.has(key))
-    : ([] as string[]);
+  const fixed = useBaseline ? Array.from(known).filter((key) => !violations.has(key)) : [];
   return fresh
     .map(([, message]) => message)
     .concat(fixed.map((key) => `known violation no longer occurs; remove its row: ${key}`));
 }
 
+/** The comparison base's map, or undefined when the base has none yet. */
+function baseMap(): OwnersMap | undefined {
+  const explicit = option("--base-map");
+  if (explicit) return readOwners(explicit);
+  const repository = join(packageRoot, "../..");
+  const ref = resolveBaseRef(repository, process.env);
+  try {
+    const source = execFileSync("git", ["show", `${ref}:${ownersRepositoryPath}`], {
+      cwd: repository,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseOwners(source);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Allowances may only shrink: nothing may be added to a table the base already has. */
+function growthFailures(): string[] {
+  const base = baseMap();
+  if (!base) return [];
+  const known = new Set(base.violations.map((entry) => entry.violation));
+  const addedViolations = map.violations
+    .filter((entry) => !known.has(entry.violation))
+    .map((entry) => `known violations may only shrink; added: ${entry.violation}`);
+  const baseEdges = allowedEdges(base.exemptions);
+  const addedEdges = Array.from(allowedEdges(map.exemptions))
+    .filter((key) => !baseEdges.has(key))
+    .map((key) => `retired import exemptions may only shrink; added: ${key}`);
+  return addedViolations.concat(addedEdges);
+}
+
 const files = productionFiles().map(readSource);
-const byPath = new Map(files.map((file) => [file.path, file]));
-const violations = new Map([...callerViolations(files), ...stateViolations(files)]);
 const failures = structureFailures()
-  .concat(baselineFailures(violations, map))
-  .concat(staleExemptions(byPath));
+  .concat(baselineFailures(callerViolations(files)))
+  .concat(retiredFailures(files))
+  .concat(growthFailures());
+for (const line of advisoryNames(files)) console.log(line);
 for (const line of failures) console.error(`owners: ${line}`);
 console.log(
   `owners check: ${map.owners.length} concepts, ${files.length} production files, ${failures.length} failures`,

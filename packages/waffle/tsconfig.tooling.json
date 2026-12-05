@@ -8,7 +8,6 @@
   "include": [
     "prepare.ts",
     "build.ts",
-    "oxlint.config.ts",
     "scripts/**/*.ts",
     "tooling/**/*.ts",
     "tests/**/*.ts",
