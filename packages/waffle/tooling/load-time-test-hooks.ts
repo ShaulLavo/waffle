@@ -6,11 +6,13 @@ import ts from "typescript-api";
  * once per process, so such a hook belongs to the first test file that imports the helper and every
  * later file skips it. A helper exports a function that each test file calls once instead.
  *
- * Calls resolve through the type checker, so a hook reached through a re-export, a namespace import
- * or another name counts, and a local that shadows an imported hook does not. From a module's
- * load-time code the search follows every call into a function declared in the repository, an
- * immediately invoked function, and a function passed to a call made at load. A function that is
- * only declared, exported or stored is not followed until something calls it.
+ * Calls resolve through the type checker, so a hook reached through a re-export, a namespace import,
+ * another name or a local alias (`const register = afterEach`) counts, and a local that shadows an
+ * imported hook does not. From a module's load-time code the search follows every call into a
+ * function declared in the repository and every immediately invoked function. A function passed to
+ * a call is followed when the callee is outside the repository, or when a repository callee calls
+ * that parameter or hands it to another call; one the callee only returns or stores is not. A
+ * function that is only declared, exported or stored is not followed until something calls it.
  */
 export interface LoadTimeHookSources {
   /** Repository root that reported paths are relative to. */
@@ -111,6 +113,8 @@ class LoadWalk {
   readonly #modules: ReadonlySet<string>;
   readonly #visited = new Set<ts.Node>();
   readonly #found: ts.CallExpression[] = [];
+  /** Functions passed to a call made at load that the callee may run. */
+  readonly #run = new Set<ts.Node>();
   #declaresTests = false;
 
   constructor(checker: ts.TypeChecker, file: ts.SourceFile, modules: ReadonlySet<string>) {
@@ -126,33 +130,60 @@ class LoadWalk {
   }
 
   #walk(node: ts.Node): void {
-    if (ts.isFunctionLike(node) && !invokedInPlace(node)) return;
+    if (ts.isFunctionLike(node) && !invokedInPlace(node) && !this.#run.has(node)) return;
     if (ts.isCallExpression(node)) this.#call(node);
     ts.forEachChild(node, (child) => this.#walk(child));
   }
 
   #call(call: ts.CallExpression): void {
     const symbol = this.#resolve(call.expression);
-    if (!symbol) return;
-    const exported = bunTestExport(symbol);
+    const exported = symbol && bunTestExport(symbol);
     if (exported && lifecycleHooks.has(exported)) this.#found.push(call);
     if (exported && testDeclarations.has(exported) && call.getSourceFile() === this.#file)
       this.#declaresTests = true;
-    for (const body of functionBodies(symbol, this.#modules)) {
+    const callees = symbol ? repositoryFunctions(symbol, this.#modules) : [];
+    call.arguments.forEach((argument, index) => {
+      const value = skipParentheses(argument);
+      if (!ts.isArrowFunction(value) && !ts.isFunctionExpression(value)) return;
+      if (!callees.length || callees.some((callee) => this.#mayRun(callee, index)))
+        this.#run.add(value);
+    });
+    for (const { body } of callees) {
       if (this.#visited.has(body)) continue;
       this.#visited.add(body);
       this.#walk(body);
     }
   }
 
-  /** The callee's symbol, with import and re-export aliases followed. */
-  #resolve(expression: ts.Expression): ts.Symbol | undefined {
+  /** Whether `callee` calls its parameter `index`, or hands it to another call. */
+  #mayRun(callee: RepositoryFunction, index: number): boolean {
+    const parameter = callee.declaration.parameters[index];
+    if (!parameter || !ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) return true;
+    const target = this.#checker.getSymbolAtLocation(parameter.name);
+    const names = (node: ts.Node) =>
+      ts.isIdentifier(node) && this.#checker.getSymbolAtLocation(node) === target;
+    const uses = (node: ts.Node): boolean => {
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        if (names(skipParentheses(node.expression))) return true;
+        if (node.arguments?.some((argument) => names(skipParentheses(argument)))) return true;
+      }
+      return ts.forEachChild(node, uses) ?? false;
+    };
+    return uses(callee.body);
+  }
+
+  /** The callee's symbol, with import, re-export and local variable aliases followed. */
+  #resolve(expression: ts.Expression, seen = new Set<ts.Symbol>()): ts.Symbol | undefined {
     const callee = skipParentheses(expression);
-    const symbol = this.#checker.getSymbolAtLocation(
+    const named = this.#checker.getSymbolAtLocation(
       ts.isPropertyAccessExpression(callee) ? callee.name : callee,
     );
-    if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return symbol;
-    return this.#checker.getAliasedSymbol(symbol);
+    const symbol =
+      named && named.flags & ts.SymbolFlags.Alias ? this.#checker.getAliasedSymbol(named) : named;
+    if (!symbol || seen.has(symbol)) return symbol;
+    seen.add(symbol);
+    const aliased = aliasedValue(symbol);
+    return aliased ? this.#resolve(aliased, seen) : symbol;
   }
 }
 
@@ -166,25 +197,46 @@ function bunTestExport(symbol: ts.Symbol): string | undefined {
   return undefined;
 }
 
-/** Bodies of the functions `symbol` names in the repository's modules. */
-function functionBodies(symbol: ts.Symbol, modules: ReadonlySet<string>): ts.Node[] {
+interface RepositoryFunction {
+  readonly declaration: ts.SignatureDeclaration;
+  readonly body: ts.Node;
+}
+
+/** The functions `symbol` names in the repository's modules. */
+function repositoryFunctions(
+  symbol: ts.Symbol,
+  modules: ReadonlySet<string>,
+): RepositoryFunction[] {
   return (symbol.declarations ?? []).flatMap((declaration) => {
     if (!modules.has(declaration.getSourceFile().fileName)) return [];
     if (ts.isFunctionLike(declaration) && "body" in declaration && declaration.body)
-      return [declaration.body as ts.Node];
+      return [{ declaration, body: declaration.body as ts.Node }];
     if (!ts.isVariableDeclaration(declaration) || !declaration.initializer) return [];
     const value = skipParentheses(declaration.initializer);
-    return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? [value.body] : [];
+    if (!ts.isArrowFunction(value) && !ts.isFunctionExpression(value)) return [];
+    return [{ declaration: value, body: value.body }];
   });
 }
 
-/** An inline function that runs where it stands: invoked at once, or handed to a call. */
+/** The name a variable copies (`const register = afterEach`), else undefined. */
+function aliasedValue(symbol: ts.Symbol): ts.Expression | undefined {
+  const declaration = symbol.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer)
+    return undefined;
+  const value = skipParentheses(declaration.initializer);
+  return ts.isIdentifier(value) || ts.isPropertyAccessExpression(value) ? value : undefined;
+}
+
+/**
+ * An inline function that runs where it stands: invoked at once, or handed to a constructor.
+ * Functions handed to a call are decided with the callee, in `#call`.
+ */
 function invokedInPlace(node: ts.SignatureDeclaration): boolean {
   if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return false;
   let child: ts.Node = node;
   while (ts.isParenthesizedExpression(child.parent)) child = child.parent;
   const parent = child.parent;
-  if (ts.isCallExpression(parent)) return true;
+  if (ts.isCallExpression(parent)) return parent.expression === child;
   return ts.isNewExpression(parent) && parent.expression !== child;
 }
 

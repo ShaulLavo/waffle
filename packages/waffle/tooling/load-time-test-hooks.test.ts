@@ -100,3 +100,57 @@ afterEach(() => {});`,
   ]);
   expect(loadTimeTestHooks({ repository, sources })).toEqual([]);
 });
+
+test("follows a hook through local aliases", () => {
+  expect(
+    findings({
+      "alias.ts": `import { afterEach } from "bun:test";
+const register = afterEach;
+const again = (register);
+register(() => {});
+again(() => {});`,
+      "exported.ts": `import { beforeEach } from "bun:test";
+export const hook = beforeEach;`,
+      "importer.ts": `import { hook } from "./exported.ts";
+hook(() => {});`,
+    }),
+  ).toEqual([
+    "alias.ts:4 (as alias.ts loads)",
+    "alias.ts:5 (as alias.ts loads)",
+    "importer.ts:2 (as importer.ts loads)",
+  ]);
+});
+
+test("a callback a local function only returns or stores does not run as the module loads", () => {
+  expect(
+    findings({
+      "defer.ts": `import { afterEach } from "bun:test";
+const defer = (fn: () => void) => fn;
+const saved: (() => void)[] = [];
+function keep(fn: () => void) {
+  saved.push;
+  const later = fn;
+  return later;
+}
+export const install = defer(() => afterEach(() => {}));
+export const kept = keep(() => afterEach(() => {}));`,
+      "calls.ts": `import { afterEach } from "bun:test";
+const now = (fn: () => void) => fn();
+function relay(fn: () => void) {
+  now(fn);
+}
+now(() => afterEach(() => {}));
+relay(() => afterEach(() => {}));`,
+    }),
+  ).toEqual(["calls.ts:6 (as calls.ts loads)", "calls.ts:7 (as calls.ts loads)"]);
+});
+
+test("a callback handed to a callee the checker cannot name still runs", () => {
+  expect(
+    findings({
+      "computed.ts": `import { afterEach } from "bun:test";
+const pick = () => (fn: () => void) => fn();
+pick()(() => afterEach(() => {}));`,
+    }),
+  ).toEqual(["computed.ts:3 (as computed.ts loads)"]);
+});
