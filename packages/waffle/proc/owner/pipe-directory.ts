@@ -7,21 +7,29 @@ import { SharedPipe, type PipeSharedHandle } from "../pipes.js";
  * it, which needs a registration the owner already holds. Entries outlive the image that
  * created the pipe; they go on the pipe's retire, and on root release, disposal and fault.
  */
+/** Entries a directory holds before its first sweep for closed pipes. */
+const FIRST_SWEEP = 64;
+
 export class OwnerPipeDirectory {
   private readonly pipes = new Map<string, SharedPipe>();
+  /** The size at which the next insert sweeps: twice what the last sweep left. */
+  private sweepAt = FIRST_SWEEP;
 
   get size(): number {
     return this.pipes.size;
   }
 
   /**
-   * Record a pipe, then drop every entry whose shared state already reports it closed, so a
-   * retire forward still in flight cannot let the directory accumulate rings.
+   * Record a pipe. Once the directory has doubled since its last sweep, drop every entry whose
+   * shared state already reports it closed, so retire forwards still in flight cannot let it
+   * accumulate rings: it holds at most twice its live pipes, at amortized constant cost.
    */
   register(handle: PipeSharedHandle): void {
     if (typeof handle?.id !== "string" || this.pipes.has(handle.id)) return;
     this.pipes.set(handle.id, new SharedPipe(handle));
+    if (this.pipes.size < this.sweepAt) return;
     for (const [id, pipe] of this.pipes) if (pipe.closed) this.pipes.delete(id);
+    this.sweepAt = Math.max(FIRST_SWEEP, this.pipes.size * 2);
   }
 
   retire(id: string): void {

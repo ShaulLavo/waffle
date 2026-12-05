@@ -28,6 +28,8 @@ export interface AttachmentJoinsHost {
   published(image: number): number;
   /** The image's `settlePorts` step: terminate a Worker that never claimed its bootstrap. */
   settlePorts(image: number): void;
+  /** The join released: nothing reads the image's lane for it any more. */
+  released?(image: number): void;
   /** An attachment arrived on the port; the page-side sender's originals can be aliased. */
   received?(image: number, id: number, attachment: SpawnAttachment): void;
   report(error: unknown): void;
@@ -234,6 +236,8 @@ export class AttachmentJoins {
 
   private violate(join: Join): void {
     join.state = "violated";
+    // Nothing more is joined, so a drain has nothing left to wait for.
+    this.endDrain(join);
     const error = violation(join.key);
     const waiting = Array.from(join.waiting.values());
     join.waiting.clear();
@@ -278,6 +282,7 @@ export class AttachmentJoins {
     join.port.close();
     const refusal = error ?? new ProcessError(ProcessErrno.SRCH, "attachment join is released");
     for (const entry of waiting) entry.reject(refusal);
+    this.host.released?.(join.key);
   }
 
   /**

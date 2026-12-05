@@ -159,6 +159,8 @@ export class ProcessOwnerHost {
       attached: (key) => this.lanes.get(key)?.attached() ?? 0,
       published: (key) => this.lanes.get(key)?.published() ?? 0,
       settlePorts: (key) => options.settlePorts?.(key),
+      // The lane outlives image-settled: the stop drain and the join release read its counts.
+      released: (key) => this.lanes.delete(key),
       received: (key, id, attachment) => this.aliasAttachment(key, id, attachment),
       report: (error) => options.report(error),
     });
@@ -265,6 +267,7 @@ export class ProcessOwnerHost {
       this.imageStopped(key, true);
       // Nothing was published: the owner never settles an image it never registered.
       this.joins.ownerSettled(key);
+      this.lanes.delete(key);
       throw error;
     }
     this.trackPageImagePort(key, port1);
@@ -675,7 +678,6 @@ export class ProcessOwnerHost {
       return;
     }
     if (message.type === "image-settled") {
-      this.lanes.delete(message.key);
       this.joins.ownerSettled(message.key);
       const hold = this.ownerBackings.get(message.key);
       if (hold && "registration" in hold)

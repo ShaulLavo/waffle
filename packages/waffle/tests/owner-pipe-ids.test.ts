@@ -326,6 +326,17 @@ test("a drain that runs out refuses the missing ids at once, without the loss ba
   expect(f.reports).toEqual([]);
 });
 
+test("a protocol violation ends a running drain at once", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, published: 1 });
+  const draining = f.joins.drain(7, 60_000)!;
+  // A malformed id breaks the port without moving it on, so nothing more can arrive.
+  f.post({ type: "attach", id: 0, attachment: attachment("malformed") });
+  await draining;
+  expect(join7(f).state).not.toBe("open");
+  expect(join7(f).drain).toBeUndefined();
+});
+
 /** An owner image on a real directory row, with its own lane and root pipe directory. */
 function fenceFixture() {
   const transport = createWorkerProcessTransport();
@@ -374,6 +385,14 @@ test("a name the page never counted a notice for is refused at once", async () =
   const f = fenceFixture();
   await expect(f.fence.wait(f.image, f.view, [f.id])).rejects.toMatchObject({
     errno: ProcessErrno.BADF,
+  });
+});
+
+test("a request from an image whose retirement the page processed is refused as gone", async () => {
+  const f = fenceFixture();
+  f.host.received = undefined;
+  await expect(f.fence.wait(f.image, f.view, [f.id])).rejects.toMatchObject({
+    errno: ProcessErrno.SRCH,
   });
 });
 
@@ -449,8 +468,8 @@ test("the pipe directory stays bounded across 10,000 created and closed pipes", 
     reader.close();
     pipe.dispose();
   }
-  // Each insert prunes every entry whose shared state reports it closed.
-  expect(directory.size).toBeLessThanOrEqual(1);
+  // A sweep drops every closed entry once the directory doubled since the last one.
+  expect(directory.size).toBeLessThan(64);
 });
 
 test("the first registration of a pipe id wins", () => {

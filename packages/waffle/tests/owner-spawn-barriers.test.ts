@@ -492,3 +492,20 @@ test("a released root with no work in flight is reported dropped once its images
   f.owner.retire(f.rootChannel);
   await until(() => f.owner.rootDropped(), "the owner's root drop report");
 });
+
+test("an image's attachment still in flight never holds another image's child out of admission", async () => {
+  const f = fixture();
+  // The spawning image's attach(1) is posted but not yet delivered to the page.
+  const port = f.spawnChannel.attachments;
+  const post = port.postMessage.bind(port);
+  const inFlight: Parameters<typeof post>[0][] = [];
+  port.postMessage = (message) => void inFlight.push(message);
+  await f.spawn();
+  // The root's own image spawns a child that needs no attachment.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(inFlight.length).toBeGreaterThan(0);
+  for (const message of inFlight) post(message);
+});

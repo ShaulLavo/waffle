@@ -5,7 +5,8 @@ import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import type { SpawnReceipt } from "../proc/worker-broker.js";
 import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
-import { spawnableFilesystem } from "./owner-page-helpers.js";
+import { guestRequest, spawnableFilesystem } from "./owner-page-helpers.js";
+import type { PipeEndpointHandle, PipeReservation } from "../proc/pipes.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
 test("a fence never refuses a waiter whose child registered before its receipt settled", async () => {
@@ -76,4 +77,66 @@ test("a fence never refuses a waiter whose child registered before its receipt s
   expect(await admitted).toBe("admitted");
   expect(errors).toEqual([]);
   revokeVfsIdentity(template);
+});
+
+test("a pipe end whose bind throws is released with the rest of the receipt", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 4 });
+  const pid = transport.pid;
+  const first: PipeReservation = { pipeId: "a", pid, mode: "write", slot: 0, incarnation: 1 };
+  const second: PipeReservation = { pipeId: "b", pid, mode: "write", slot: 0, incarnation: 1 };
+  transport.resources = [
+    { kind: "pipe", reservation: first },
+    { kind: "pipe", reservation: second },
+  ];
+  const released: PipeReservation[] = [];
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      attachSpawned: async () => ({
+        identity: {},
+        kernelFds: [],
+        publish() {},
+        rollback: async () => {},
+      }),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    admit: async (_transport, _request, receipt) => {
+      await receipt.attached;
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => false,
+    registered: () => false,
+    join: async () => ({
+      entries: [
+        { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
+        { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
+      ],
+    }),
+    bindPipe: (reservation) => {
+      // The second end's lifetime charge fails.
+      if (reservation === second) throw new RangeError("shared memory budget exhausted");
+      return {} as PipeEndpointHandle;
+    },
+    releasePipe: (reservation) => void released.push(reservation),
+    report: () => {},
+  });
+  receipts.receive({
+    root: 1,
+    transport,
+    id: 1,
+    sourceImage: 2,
+    attachment: true,
+    request: guestRequest,
+    vfsPid: 1000,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: {} as never,
+    stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+  } as OwnerLaunchPayload);
+  await receipts.admitted(pid).catch(() => {});
+  const deadline = performance.now() + 2000;
+  while (receipts.size > 0 && performance.now() < deadline) await Bun.sleep(1);
+  expect(receipts.size).toBe(0);
+  expect(released).toContain(second);
 });

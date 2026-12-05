@@ -60,6 +60,7 @@ import {
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { bytes } from "../memory/reservations.js";
 import { PipePublicationRegistry, type PipeEndpointHandle } from "../proc/pipes.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
@@ -2498,3 +2499,72 @@ function unwindTimers() {
     restore: () => spy.mockRestore(),
   };
 }
+
+/** The guest image's attachment join, through the production broker's owner host. */
+function guestJoin(f: Awaited<ReturnType<typeof fixture>>) {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const images: object = Reflect.get(f.broker, "images");
+  const children: unknown = Reflect.get(images, "children");
+  if (!(children instanceof Map)) throw new Error("missing child ownership map");
+  const key: unknown = Reflect.get(children.get(f.pid) as object, "ownerImage");
+  if (typeof key !== "number") throw new Error("the guest image has no owner registration");
+  const joins = owners.host.joins;
+  const join = () =>
+    (Reflect.get(joins, "joins") as Map<number, { drain?: unknown; portThrough: number }>).get(key);
+  const worker = f.workers.at(-1)!;
+  return { joins, key, join, worker, channel: worker.request.processOwner! };
+}
+
+// The production stop: the kill retires the image, whose image-settled reaches the page before
+// the physical stop; ProcessImages then drains the fenced image's port before terminate().
+test("a stopped image's counted attachment that arrives during its drain is dispatched before terminate()", async () => {
+  const atTerminate: number[] = [];
+  let probe = (): number => -1;
+  const f = await fixture({ stop: () => void atTerminate.push(probe()) });
+  try {
+    const { join, worker, channel } = guestJoin(f);
+    probe = () => join()?.portThrough ?? -1;
+    const lane = new OwnerRequestLane(channel.lane);
+    const id = lane.nextId;
+    // Counted now; on the port only once the stop drains, as a slow delivery would be.
+    lane.markAttached(id);
+    const posting = setInterval(() => {
+      if (!join()?.drain) return;
+      clearInterval(posting);
+      channel.attachments.postMessage({ type: "attach", id, attachment: { entries: [] } });
+    }, 0);
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    await until(() => worker.stops === 1);
+    clearInterval(posting);
+    expect(atTerminate).toEqual([id]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a stopped image's counted attachment that never arrives is refused at once after terminate()", async () => {
+  const f = await fixture();
+  try {
+    const { joins, key, worker, channel } = guestJoin(f);
+    const lane = new OwnerRequestLane(channel.lane);
+    const id = lane.nextId;
+    // Counted, then lost: an engine dropped it when the Worker was terminated.
+    lane.markAttached(id);
+    lane.announce();
+    const payload = joins.payload(key, id, true).then(
+      () => "delivered",
+      (error: unknown) => error,
+    );
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    // Within the test's hang cap, far below the 60 s loss backstop.
+    expect(await payload).toMatchObject({ errno: ProcessErrno.SRCH });
+    await until(() => !joins.has(key));
+    expect(f.diagnostics.filter((error) => String(error).includes("attachment port lost"))).toEqual(
+      [],
+    );
+  } finally {
+    await f.close();
+  }
+});

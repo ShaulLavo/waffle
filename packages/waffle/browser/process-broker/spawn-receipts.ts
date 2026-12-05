@@ -188,8 +188,10 @@ export class SpawnReceipts {
           if (failedUndo) throw failedUndo.error;
         },
       ));
-    // The admission waits on the attachment join together with the filesystem attach, the
-    // way it already waited on the attach alone: disposal still finds the receipt admitted.
+    // The attachment join settles before the receipt enters the broker's shared admission
+    // queue, so that queue never waits on one image's attachment. The admission still waits
+    // on the filesystem attach inside its turn, where a stopped command can refuse the child
+    // first. The receipt stays received meanwhile: a fault or disposal refuses the join.
     const joined = this.host.join(payload);
     joined.catch(() => {});
     const ready = Promise.allSettled([joined, attached]).then(([attachment, filesystem]) => {
@@ -209,6 +211,7 @@ export class SpawnReceipts {
       executable: this.host.executableName(parentPid, payload.request.executable),
     };
     try {
+      await Promise.allSettled([joined]);
       await this.host.admit(payload.transport, request, {
         attached: ready,
         open: () => this.host.open(),
@@ -245,9 +248,11 @@ export class SpawnReceipts {
     const bound: PipeEndpointHandle[] = [];
     try {
       transport.resources = joinSpawnResources(committed, attachment, (reservation, fdflags) => {
-        if (!entry.reservations.delete(reservation))
+        if (!entry.reservations.has(reservation))
           throw new ProcessError(ProcessErrno.INVAL, "reservation is not held by this receipt");
+        // A bind that throws leaves its reservation raw, for the refusal to release.
         const handle = this.host.bindPipe(reservation, fdflags);
+        entry.reservations.delete(reservation);
         bound.push(handle);
         return handle;
       });

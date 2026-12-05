@@ -66,7 +66,10 @@ export class NamedPipeFence {
     // The image counts a notice after posting it and publishes a request naming the pipe only
     // after creating it: once the page dispatched this many, a missing name was never sent.
     const announced = lane.announced();
-    if ((this.host.received(image.key) ?? announced) >= announced) throw missing();
+    const received = this.host.received(image.key);
+    if (received === undefined)
+      throw new ProcessError(ProcessErrno.SRCH, "spawning image has retired");
+    if (received >= announced) throw missing();
     const wake = new Int32ArrayConstructor(image.handle.directory, 4, 1);
     for (;;) {
       // Sample before every terminal check, so one published after it fails the arm.
