@@ -29,6 +29,8 @@ interface GitCommandHooks {
    * which the status walk lists as one untracked entry and never enters.
    */
   nestedRepository(path: string): Promise<boolean>;
+  /** Whether `path`'s `diff` attribute makes its content binary or text, or undefined to look. */
+  diffBinary(path: string): Promise<boolean | undefined>;
 }
 
 /** The caller's filesystem as `commandFilesystem` returns it. */
@@ -67,6 +69,7 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
     index,
     toGit: convert,
     nestedRepository: (path) => nestedRepository(context.fs, path, context.gitdir),
+    diffBinary: async (path) => driverBinary((await attributes.of(path)).get("diff"), entries),
     async check(path) {
       if (settings.safecrlf === "off") return;
       const absolute = `${context.dir === "/" ? "" : context.dir}/${path}`;
@@ -121,6 +124,32 @@ export function ignoresCase(fs: GitFilesystem) {
 /** Give the command's conversion the index its preflight read, for `has_crlf_in_index`. */
 export function recordIndex(fs: GitFilesystem, entries: ReadonlyMap<string, string>) {
   (fs as CommandFilesystem).waffleCommand?.index.record(entries);
+}
+
+/**
+ * Whether `diff` and friends treat `path` as binary because its `diff` attribute says so: true
+ * for `-diff` (as the `binary` macro sets), false for `diff`, and undefined where native looks
+ * at the bytes.
+ */
+export function declaresBinary(fs: GitFilesystem, path: string) {
+  return (fs as CommandFilesystem).waffleCommand?.diffBinary(path) ?? Promise.resolve(undefined);
+}
+
+/**
+ * Native `userdiff_find_by_path` (userdiff.c, Git v2.56.0): a set `diff` is the text driver and an
+ * unset one the binary driver. A named driver is binary or text by its last `diff.<name>.binary`,
+ * and with none, or with no attribute, the content decides.
+ */
+function driverBinary(diff: AttributeValue | undefined, entries: readonly ConfigEntry[]) {
+  if (diff === undefined) return undefined;
+  if (typeof diff === "boolean") return !diff;
+  const key = `diff.${diff}.binary`;
+  let binary: boolean | undefined;
+  for (const { path, value } of entries) {
+    if (path !== key || value === undefined || value === null) continue;
+    binary = bool(key, value);
+  }
+  return binary;
 }
 
 /** Every config assignment in file order, before upstream's schema converts it. */

@@ -88,8 +88,16 @@ function comparedMessages(stderr: string) {
   });
 }
 
-const CACHED_REFUSAL =
-  /^error: (?:.+: (?:wrong type|does not exist in index|already exists in index)|conflicts in index\. Try without --index\.)$/u;
+const CACHED_REFUSAL = new RegExp(
+  [
+    "^error: (?:.+: (?:wrong type|does not exist in index|already exists in index|patch does not apply)",
+    "patch failed: .+:\\d+",
+    "the patch applies to '.+' \\([0-9a-f]{40}\\), which does not match the current contents\\.",
+    "removal patch leaves file contents",
+    "conflicts in index\\. Try without --index\\.)$",
+  ].join("|"),
+  "u",
+);
 
 /** What a command left behind, read by native Git and from the work tree. */
 function state(dir: string, exit: number | null, stderr: string) {
@@ -158,6 +166,29 @@ function stagedModeOver(git: Native, dir: string, from: number, to: number) {
   git("stash", "-q");
   chmodSync(join(dir, "f"), to);
   git("add", "f");
+}
+
+/**
+ * `f` committed as `committed`, a stash whose index holds `stashed` there, then `staged` staged.
+ * Without `committed`, `base`'s own `f`.
+ */
+function stagedOverIndexPatch(git: Native, dir: string, stashed: string, staged: string, committed?: string) {
+  base(git, dir, () => committed !== undefined && write(dir, "f", committed));
+  write(dir, "f", stashed);
+  git("add", "f");
+  git("stash", "-q");
+  write(dir, "f", staged);
+  git("add", "f");
+}
+
+/** Twenty numbered lines, with `edits` replacing some by line number. */
+function numbered(edits: Readonly<Record<number, string>>) {
+  return Array.from({ length: 20 }, (_, at) => `${edits[at + 1] ?? at + 1}\n`).join("");
+}
+
+/** Each word on a line of its own. */
+function lines(words: readonly string[]) {
+  return words.map((word) => `${word}\n`).join("");
 }
 
 const cases: Record<string, Case> = {
@@ -304,6 +335,111 @@ const cases: Record<string, Case> = {
   },
   // Native's `apply --cached` checks each path the stash's index changes against its index entry
   // and fails before the reset, so the index keeps what it holds.
+  // Native's `apply --cached` applies the stash's index patch to what the index holds, three lines
+  // of context to a hunk and no fuzz, and refuses with the index kept when a hunk does not apply.
+  "stash pop --index refuses a staged edit the stash's index patch does not apply to": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, "f\nstashed\n", "f\nstaged\n");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged edit the patch does not apply to and keeps the untracked files stashed": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "f\nstashed\n");
+      git("add", "f");
+      write(dir, "n", "n\n");
+      git("stash", "-q", "--include-untracked");
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies its index patch over a staged edit elsewhere, then refuses as native's merge does": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, numbered({ 2: "two" }), numbered({ 18: "eighteen" }), numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies its index patch where staged lines moved it": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, numbered({ 10: "ten" }), `a\nb\nc\n${numbered({})}`, numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a hunk at the first line that staged lines moved": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, numbered({ 1: "one" }), `top\n${numbered({})}`, numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index names the hunk of its index patch that does not apply": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, numbered({ 2: "two", 15: "fifteen" }), numbered({ 16: "sixteen" }), numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged binary file the stash's index changed from another": {
+    setup(git, dir) {
+      stagedOverIndexPatch(git, dir, "a\0c", "a\0d", "a\0b");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  // Among repeated lines, the hunk's context is where xdiff's Myers and its sliding place the change.
+  "stash pop --index refuses an edit among repeated lines whose context a staged edit changed": {
+    setup(git, dir) {
+      const committed = ["p", "q", "r"].concat(Array<string>(8).fill("x"), ["s", "t", "u", "v"]);
+      const edit = (line: number, word: string) => lines(committed.with(line - 1, word));
+      stagedOverIndexPatch(git, dir, edit(4, "NEW"), edit(7, "STAGED"), lines(committed));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies an edit among repeated lines past a staged edit outside its context": {
+    setup(git, dir) {
+      const committed = ["p", "q", "r", "x", "x", "x", "y", "s", "t", "u", "v"];
+      const edit = (line: number, word: string) => lines(committed.with(line - 1, word));
+      stagedOverIndexPatch(git, dir, edit(4, "NEW"), edit(8, "STAGED"), lines(committed));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a text file the diff attribute makes binary": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f -diff\n");
+      stagedOverIndexPatch(git, dir, numbered({ 5: "five" }), numbered({ 17: "seventeen" }), numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies a text patch to a file with a NUL that the diff attribute makes text": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f diff\n");
+      const nul = { 11: "z\0z" };
+      stagedOverIndexPatch(git, dir, numbered({ ...nul, 3: "three" }), numbered({ ...nul, 17: "seventeen" }), numbered(nul));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged edit to a file the stash's index deletes": {
+    setup(git, dir) {
+      base(git, dir);
+      git("rm", "-q", "f");
+      git("stash", "-q");
+      write(dir, "f", "f\nstaged\n");
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a staged gitlink other than its index patch's": {
+    setup(git, dir) {
+      const gitlink = (oid: string) => git("update-index", "--add", "--cacheinfo", `160000,${oid},sub`);
+      base(git, dir);
+      gitlink("1".repeat(40));
+      git("commit", "-qm", "submodule");
+      gitlink("2".repeat(40));
+      write(dir, "f", "f\nstashed\n");
+      git("stash", "-q");
+      gitlink("3".repeat(40));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
   "stash pop --index refuses a staged gitlink where the stash's index edits a file": {
     setup(git, dir) {
       base(git, dir);

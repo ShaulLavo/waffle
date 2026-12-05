@@ -37,6 +37,7 @@ for (const directory of Array.from(packages).sort()) {
   for (const file of files)
     notices += `\n## ${manifest.name} ${manifest.version} / ${file}\n\n${await readFile(resolve(directory, file), "utf8")}\n`;
 }
+notices += await adaptedSourceNotices(inputs);
 await mkdir("dist", { recursive: true });
 await writeFile("dist/git.NOTICES.txt", notices);
 console.log(
@@ -53,6 +54,21 @@ async function embeddedNotices(directory: string, packageName: string) {
     const prefix = source.match(/^(?:\/\/[^\n]*\n)+|^\/\*[\s\S]*?\*\//)?.[0];
     assert.ok(prefix?.includes("Permission is hereby granted"), `No embedded license in ${file}`);
     output += `\n## diff3 0.0.3 / ${file} source license\n\n${prefix}\n`;
+  }
+  return output;
+}
+
+/**
+ * The bundled sources of this package that carry their own licence, the LGPL of Git's xdiff,
+ * rather than the package's MIT: each one's header comment, then the licence text.
+ */
+async function adaptedSourceNotices(bundled: readonly unknown[]) {
+  let output = "";
+  for (const input of bundled) {
+    if (typeof input !== "string" || !input.startsWith("src/")) continue;
+    const header = (await readFile(input, "utf8")).match(/^\/\*[\s\S]*?\*\//)?.[0];
+    if (!header?.includes("GNU Lesser General Public License")) continue;
+    output += `\n## ${input} source license\n\n${header}\n\n${await readFile("third-party/git/LGPL-2.1.txt", "utf8")}\n`;
   }
   return output;
 }
