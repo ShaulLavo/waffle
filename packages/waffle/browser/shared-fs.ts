@@ -1,5 +1,6 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
+import { RECHECK_MS } from "../core/lifetime.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -169,6 +170,14 @@ export class FilesystemStartupStopError extends AggregateError {
  * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
  * reports that failure.
  */
+/**
+ * How long a caller of `dispose()` waits for the kernel's exit proof once its stop is requested.
+ * It bounds only that caller's wait, measured in elapsed time because it limits how long an
+ * active page asks its caller to wait: the proof is still checked afterwards, a late proof
+ * finishes the cleanup, and a later `dispose()` joins it again with a fresh bound.
+ */
+const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
+
 function attemptStop(stop: () => void | Promise<void>): void {
   try {
     void stop()?.catch(() => {});
@@ -465,7 +474,9 @@ export class SharedFilesystem {
   private sealed = false;
   /** The kernel's exit is proven and the OPFS Worker has stopped. */
   private kernelStopped = false;
-  private kernelStop?: Promise<void>;
+  /** The kernel's exit proof, once its stop is requested; it alone finishes the stop. */
+  private kernelExit?: Promise<void>;
+  private readonly kernelStopRequested = Promise.withResolvers<void>();
   private readonly kernelRetirement = Promise.withResolvers<void>();
   /**
    * The kernel refused startup. The host client is fenced with the startup error: nothing the
@@ -1052,10 +1063,35 @@ export class SharedFilesystem {
     this.activeWatches.clear();
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposal) return this.disposal;
-    this.disposal = this.performDispose();
+  /** Dispose, reporting an unproven kernel exit once it is overdue. A later call joins again. */
+  dispose(): Promise<void> {
+    return this.boundedByKernelExit(this.retire());
+  }
+
+  /** The whole disposal, which waits as long as the kernel's exit proof can still come. */
+  retire(): Promise<void> {
+    this.disposal ??= this.performDispose();
     return this.disposal;
+  }
+
+  /**
+   * `pending`, or a rejection once the kernel's exit has been unproven for `KERNEL_EXIT_WAIT_MS`
+   * since the later of its stop request and this call. Charges, the page guard and the wait
+   * itself stay as they are: only this caller stops waiting.
+   */
+  boundedByKernelExit<T>(pending: Promise<T>): Promise<T> {
+    const overdue = Promise.withResolvers<never>();
+    void this.kernelStopRequested.promise.then(() => {
+      const exit = this.kernelExit;
+      if (!exit || this.kernelStopped) return;
+      const timer = setTimeout(
+        () => overdue.reject(new Error("Kernel Worker exit is unproven")),
+        KERNEL_EXIT_WAIT_MS,
+      );
+      const clear = () => clearTimeout(timer);
+      exit.then(clear, clear);
+    });
+    return Promise.race([pending, overdue.promise]);
   }
 
   private async performDispose(): Promise<void> {
@@ -1113,7 +1149,7 @@ export class SharedFilesystem {
    */
   private stopWorkers(): void | Promise<void> {
     if (this.kernelStopped) return;
-    if (this.kernelStop) return this.kernelStop;
+    if (this.kernelExit) return this.kernelExit;
     // A failed OPFS stop leaves the kernel, and the workspace lock it holds, alive (#911): the
     // I/O Worker may still hold the workspace's handles.
     this.opfsIo?.stop();
@@ -1131,8 +1167,10 @@ export class SharedFilesystem {
       this.chargedLanes.clear();
       unprovenKernelStops.delete(this);
     };
-    if (proof) return (this.kernelStop = proof.then(stopped));
-    stopped();
+    if (!proof) return stopped();
+    this.kernelExit = proof.then(stopped);
+    this.kernelStopRequested.resolve();
+    return this.kernelExit;
   }
 
   /** Whether the kernel's exit is proven and the OPFS I/O Worker stopped. */

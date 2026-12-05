@@ -3,7 +3,7 @@ import {
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
-import { LifetimeAnchors, lifetimeLocks, RECHECK_MS } from "../../core/lifetime.js";
+import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
@@ -64,9 +64,6 @@ interface KernelLifetimeWatch {
   readonly ready: ReturnType<typeof Promise.withResolvers<void>>;
   readonly exited: ReturnType<typeof Promise.withResolvers<void>>;
 }
-
-/** Let the lifetime watch make multiple backstop checks before reporting an unproven stop. */
-const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
 
 class MountTableChangedError extends Error {
   constructor(readonly original: Error) {
@@ -308,26 +305,11 @@ export class VfsWorkerHostClient {
       this.stopExitWatch();
       return;
     }
-    if (!this.lifetimeWatch) throw new Error("Kernel Worker exit is unproven");
-    return this.waitForExit(this.lifetimeWatch);
-  }
-
-  /**
-   * The lifetime proof normally comes within the Worker's last turn. A wait that cannot be proven
-   * in a few backstop re-checks, such as when the lock manager stops answering, reports an unproven
-   * stop and keeps every charge and the page guard, as a refused lock request does.
-   */
-  private async waitForExit(watch: KernelLifetimeWatch): Promise<void> {
+    const watch = this.lifetimeWatch;
+    if (!watch) throw new Error("Kernel Worker exit is unproven");
+    // Settles only on proof or once no proof can come; a caller bounds its own wait on it.
     watch.anchors.expectExit();
-    const deadline = setTimeout(() => {
-      watch.anchors.release();
-      watch.exited.reject(new Error("Kernel Worker exit is unproven"));
-    }, KERNEL_EXIT_WAIT_MS);
-    try {
-      await watch.exited.promise;
-    } finally {
-      clearTimeout(deadline);
-    }
+    return watch.exited.promise;
   }
 
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {

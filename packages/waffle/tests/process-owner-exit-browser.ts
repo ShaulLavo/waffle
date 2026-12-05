@@ -283,7 +283,10 @@ export async function kernelStartupWithoutHandshake() {
   }
 }
 
-/** @browserEntry The kernel's caller gets a failure even if the lock manager stops replying. */
+/**
+ * @browserEntry The kernel's caller gets a failure even if the lock manager stops replying, and
+ * the proof that arrives later still finishes disposal: a later `dispose()` joins it again.
+ */
 export async function kernelExitWithoutProof() {
   const { platform, ledger } = boundedLedger();
   const worker = new Worker("/fs-worker.js", { type: "module" });
@@ -299,25 +302,36 @@ export async function kernelExitWithoutProof() {
   };
   const guard = Symbol.for("waffle.runtime.owner");
   const pageOwner = Reflect.get(globalThis, guard);
-  const before = ledger
-    .snapshot()
-    .holders.filter(({ label }) => label === "filesystem-root").length;
+  const lanes = () =>
+    ledger.snapshot().holders.filter(({ label }) => label === "filesystem-root").length;
+  const before = lanes();
+  const settled = (pending: Promise<void>) => {
+    const outcome: { done?: boolean; error?: unknown } = {};
+    void pending.then(
+      () => (outcome.done = true),
+      (error: unknown) => Object.assign(outcome, { done: true, error }),
+    );
+    return outcome;
+  };
   const disposed = runtime.dispose();
-  let outcome: { error?: unknown } | undefined;
-  void disposed.then(
-    () => (outcome = {}),
-    (error: unknown) => (outcome = { error }),
-  );
+  const first = settled(disposed);
   try {
-    await until(() => !!outcome, "Disposal waited indefinitely for kernel exit proof");
-    return {
-      stopReportedUnproven: /Kernel Worker exit is unproven/.test(String(outcome?.error)),
-      chargesHeld:
-        before > 0 &&
-        ledger.snapshot().holders.filter(({ label }) => label === "filesystem-root").length ===
-          before,
+    await until(() => !!first.done, "Disposal waited indefinitely for kernel exit proof");
+    const unproven = {
+      stopReportedUnproven: /Kernel Worker exit is unproven/.test(String(first.error)),
+      chargesHeld: before > 0 && lanes() === before,
       guardHeld: Reflect.get(globalThis, guard) === pageOwner,
     };
+    // The first rejection lets the lock manager answer: the proof is late, not lost.
+    const again = settled(runtime.dispose());
+    locks.query = query;
+    reply.resolve();
+    await until(
+      () => lanes() === 0 && !Reflect.has(globalThis, guard),
+      "A late kernel exit proof did not finish disposal",
+    );
+    await until(() => !!again.done, "A later disposal did not join the late proof");
+    return { ...unproven, lateProofFinished: true, laterDisposeJoined: !again.error };
   } finally {
     locks.query = query;
     reply.resolve();

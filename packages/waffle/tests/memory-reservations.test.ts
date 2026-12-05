@@ -984,8 +984,11 @@ test("a disposed runtime can return its private buffer once it has the proof", (
   runtime.release("pipe-registry", kept);
   runtime.release("control", handed);
   expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  // The proof itself returns the charge, before any finalization receipt.
   runtime.release("control", kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
   runtime.release("control", kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
   collect(kept);
   expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
   collect(handed);
