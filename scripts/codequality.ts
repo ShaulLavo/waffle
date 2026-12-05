@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
-import { parseReport, renderReport, type Report } from "./codequality-report.ts";
+import { summarizeBreakdowns } from "./codequality-breakdown.ts";
+import { summarizeChanges } from "./codequality-changes.ts";
+import { readGitComparison, readLineMaps } from "./codequality-git.ts";
+import { renderReport, renderSummary, type Comparison } from "./codequality-render.ts";
+import { parseReport, type Report } from "./codequality-report.ts";
 
 const execute = promisify(execFile);
 const version = "1.9.1";
@@ -58,14 +62,7 @@ async function removeCheckout(root: string, checkout: string, temporary: string)
   await rm(temporary, { recursive: true, force: true });
 }
 
-async function compare(binary: string, root: string, config: string, ref: string) {
-  const revision = await command(
-    "git",
-    ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
-    root,
-  );
-  const merge = await command("git", ["merge-base", "HEAD", revision.stdout.trim()], root);
-  const mergeBase = merge.stdout.trim();
+async function compare(binary: string, root: string, config: string, mergeBase: string) {
   const temporary = await realpath(await mkdtemp(join(tmpdir(), "codequality-")));
   const checkout = join(temporary, "base");
   let report: Report | undefined;
@@ -95,7 +92,13 @@ async function compare(binary: string, root: string, config: string, ref: string
     throw new AggregateError(errors, messages.join("\n"));
   }
   if (!report) throw new Error("Base analysis did not produce a report");
-  return { mergeBase, report };
+  return report;
+}
+
+async function saveReports(directory: string, json: string, markdown: string): Promise<void> {
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "codequality.json"), json + "\n");
+  await writeFile(join(directory, "codequality.md"), markdown);
 }
 
 async function main() {
@@ -104,12 +107,15 @@ async function main() {
       base: { type: "string" },
       root: { type: "string" },
       json: { type: "boolean", default: false },
+      "report-dir": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
     strict: true,
   });
   if (values.help) {
-    console.log("Usage: bun run codequality [--base <git-ref>] [--json] [--root <repository>]");
+    console.log(
+      "Usage: bun run codequality [--base <git-ref>] [--json] [--report-dir <directory>] [--root <repository>]",
+    );
     console.log(
       `Measures source with cccc ${version}; scores are advisory, reported read/parse errors fail.`,
     );
@@ -118,18 +124,36 @@ async function main() {
   const root = resolve(values.root || join(import.meta.dirname, ".."));
   const config = join(root, "cccc.toml");
   const binary = await analyzer();
+  const git = async (args: string[]) =>
+    (await command("git", ["--no-pager", ...args], root)).stdout;
+  const metadata = values.base ? await readGitComparison(git, values.base) : undefined;
   const current = await scan(binary, root, config);
-  const base = values.base ? await compare(binary, root, config, values.base) : undefined;
-  if (values.json) {
-    const report = base ? { current, base: base.report, mergeBase: base.mergeBase } : current;
-    console.log(JSON.stringify(report));
-    return;
+  let comparison: Comparison | undefined;
+  if (metadata) {
+    const base = await compare(binary, root, config, metadata.mergeBase);
+    const files = await readLineMaps(git, metadata, current, base);
+    comparison = {
+      base,
+      changes: summarizeChanges(base, current, files),
+      sources: metadata.sources,
+    };
   }
-  console.log(renderReport(current, base?.report));
-  if (base)
-    console.log(
-      `\nCompared with merge base \`${base.mergeBase}\` using cccc ${version} and the current configuration.`,
-    );
+  const report = comparison
+    ? {
+        current,
+        ...comparison,
+        mergeBase: metadata?.mergeBase,
+        breakdowns: {
+          current: summarizeBreakdowns(current),
+          base: summarizeBreakdowns(comparison.base),
+        },
+      }
+    : current;
+  const json = JSON.stringify(report);
+  if (values["report-dir"]) {
+    await saveReports(resolve(values["report-dir"]), json, renderReport(current, comparison));
+  }
+  console.log(values.json ? json : renderSummary(current, comparison));
 }
 
 process.once("SIGINT", stop);

@@ -117,8 +117,20 @@ these properties; do not assume a metric improvement also improves performance.
 1. Read the affected implementation and run `bun run codequality` before editing.
 2. Make the behavior change or meaningful simplification, then run the relevant
    tests and existing quality gates.
-3. Run `bun run codequality` again. Inspect the changed functions and explain large
-   score changes in context; use `bun run codequality --base origin/main` for the
-   aggregate branch comparison.
+3. Run `bun run codequality --base origin/main` after editing. Start with functions
+   in changed files: inspect matched before/after scores, then new, removed and
+   unmatched functions. The section includes unchanged bodies in changed files;
+   matching does not infer renames or extractions. Explain material score changes
+   in the context of the actual diff, and use the production/test/tooling,
+   language/module breakdowns and project trends as background. For a dirty tree,
+   inspect current paths locally; commit-pinned current links are unavailable.
+   If a preview is abbreviated, read the full `codequality-report` CI artifact or
+   save the complete tables locally with `--report-dir <directory>`.
 4. Keep justified complexity visible. Do not weaken gates, exclude owned files,
    add allowances or create pointless abstractions to improve the report.
+
+A lower score is a review prompt, not proof of better code. Check behavior,
+architecture, lifecycle transitions, cleanup, storage consistency, resource
+accounting and test usefulness with the relevant existing checks and runtime
+budgets. Consider additional test techniques only when they address a concrete
+gap; the complexity report does not establish those properties.

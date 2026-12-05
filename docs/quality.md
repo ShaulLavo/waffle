@@ -74,23 +74,64 @@ requires version 1.9.1. From the repository root:
 bun run codequality
 bun run codequality:json
 bun run codequality --base origin/main
+bun run codequality --base origin/main --report-dir /tmp/waffle-codequality
 ```
 
-The first command prints a Markdown scorecard with aggregate cognitive and
-cyclomatic complexity and the highest-scoring functions. The JSON command retains
-the complete function report. The comparison command resolves the merge base of
-`HEAD` and `origin/main`, then measures that revision and the working tree with the
-same pinned analyzer and current configuration. Fetch the base ref before comparing
-if it is unavailable locally.
+The first command prints a Markdown scorecard with cognitive and cyclomatic
+complexity, source-area/language/module breakdowns and the highest-scoring
+functions. The JSON command retains the complete function report. The comparison
+command resolves the merge base of `HEAD` and `origin/main`, then measures that
+revision and the working tree with the same pinned analyzer and current
+configuration. Fetch the base ref before comparing if it is unavailable locally.
+
+Comparisons lead with **functions in changed files**, including committed, staged,
+unstaged and untracked source changes. Every measured function in those files is
+accounted for as a matched pair or a current-only/base-only entry. Matched rows show
+both scores before and after the change. New, removed and unmatched functions stay
+visible separately; a missing counterpart is not a zero score or evidence of an
+improvement. Whole-project trends and current hotspots follow as context. An edit
+from cognitive complexity 3 to 25 therefore stays visible even when it does not
+change the repository maximum, P95 or top twenty functions.
+
+Terminal and CI Markdown previews show up to 100 rows per table, with smaller
+previews when needed to fit the output budget. Abbreviated tables explicitly show
+their displayed and total row counts. `--report-dir <directory>` saves complete
+changed-function tables in `codequality.md` and the full data in `codequality.json`
+from the same measurements, without running the analyzer again. `--json` also
+retains complete data regardless of the Markdown preview size. The top twenty
+repository hotspots remain a bounded background view.
+
+Matching is deliberately conservative. A pair needs the same file path, a unique
+named function with the same kind and ancestor chain, an unchanged declaration
+line mapped through the Git diff, and matched parents. Anonymous functions,
+ambiguous names and changed declaration lines remain unmatched. File renames are
+shown as additions and deletions; movement, extraction and stable symbol identity
+are not inferred. cccc does not report complete function source ranges, so the
+section includes all functions in a changed file, including functions whose bodies
+did not change. It does not claim that every listed function was edited.
+The analyzer also omits enclosing class, impl and receiver identities; a matched
+row records source continuity, not a semantic symbol identifier.
+
+When `origin` is a recognized GitHub HTTPS or SSH URL, source links use the exact
+measured commits. Base links point to the merge-base SHA. Current links point to
+`HEAD` only when the index and working tree are clean, including untracked files.
+A dirty comparison explicitly describes working-tree source and leaves current
+locations as plain paths and lines, because a committed link would not represent
+that source. Locations remain readable when no supported repository URL is found.
 
 The separate **Code quality report** workflow runs these checks on pull requests,
-including drafts, and on pushes to `main`. Its job summary contains the comparison;
+including drafts, and on pushes to `main`. Its job summary contains the comparison
+preview, and the `codequality-report` artifact contains the full Markdown and JSON;
 manual runs report the selected revision. It does not build or execute the base
 revision. `bun run test:codequality` checks the runner with actual TS, Rust and Go
 fixtures. No runtime dependency is added to published packages.
 
 `bun run codequality:json --base origin/main` emits an object with `current`,
-`base`, and `mergeBase`; without `--base`, JSON is the full cccc report directly.
+`base`, `mergeBase`, `changes`, `sources` and `breakdowns`. `changes` retains the
+changed-file inventory, matched pairs and both unmatched populations, with matching
+evidence or a reason a counterpart was not matched. `sources` records the exact
+base revision and, for a clean tree, the current revision; `breakdowns` contains
+both measured populations. Without `--base`, JSON is the full cccc report directly.
 
 The analyzer is [cccc v1.9.1](https://github.com/moznion/cccc/tree/v1.9.1).
 `cccc.toml` selects TypeScript/JavaScript, Rust and Go. The current repository has
@@ -99,6 +140,16 @@ tests, fixtures, tooling and site scripts are included. Vendored implementations
 provenance snapshots, upstream copies, generated source, dependencies and build
 artifacts are excluded by the configuration. The generators and owned adapters
 remain in scope. Keep these exclusions tied to source ownership, not score size.
+
+The breakdowns retain production code, tests and tooling, then separate languages
+and modules. These are file-path conventions, not semantic ownership analysis:
+test/spec files and test/fixture directories are tests; tooling and build/config
+paths are tooling; the remaining files are production. Test classification takes
+precedence over tooling. Embedded Rust test modules stay in their source file's
+area. Modules use Waffle's package/subsystem paths, other package names or the
+top-level directory, with a separate group for root files. All measured files and
+nested functions contribute to every breakdown dimension. Inspect the relevant
+group instead of treating a mixed TS/Rust/Go distribution as a universal scale.
 
 Complexity scores are report-only: a larger number does not introduce a new CI
 threshold or an exception baseline. Missing tools, invalid or truncated reports,
@@ -114,14 +165,26 @@ The report measures two source-level proxies, not correctness or total code
 quality. It does not provide BAML's NPath, nesting-depth or exit-count metrics.
 Rust macros are not expanded, and language constructs map differently to the
 shared scoring engine. There is no universal score that makes a function good or
-bad. The base comparison shows aggregate changes and current hotspots; it is not
-a per-function ratchet or a stable-symbol rename tracker. Changing the population
-of functions can change totals and percentiles without simplifying existing code.
+bad. The base comparison reports functions in changed files before aggregate
+changes and current hotspots; it is not a per-function ratchet or a stable-symbol
+rename tracker. Its matched deltas are evidence to inspect, not proof that code
+became easier to maintain. Changing the population of functions can change totals
+and percentiles without simplifying existing code.
 
 Read [Maintainable code](maintainable-code.md), run the scorecard before and after
 an edit, then inspect the affected code. Preserve behavior, resource lifetimes and
 browser runtime performance. Prefer a clear operation with a justified score over
 unnecessary helpers, hidden branches or extra allocations that improve a metric.
+Review design, lifecycle transitions, cleanup, storage consistency, resource
+accounting and the usefulness of the relevant tests separately from complexity.
+Use applicable runtime budgets as direct evidence for allocation-sensitive work.
+
+Optional follow-up experiments include a small mutation-testing pilot for a
+critical module with an identified test gap, and representative agent tasks
+compared with the same model and budget under different feedback. Judge those
+outputs on behavior, architecture, readability, unnecessary abstractions and
+applicable performance budgets. This scorecard does not implement those experiments
+or add new blocking thresholds.
 
 ## Duplicate baseline
 

@@ -1,8 +1,19 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import type { Breakdowns } from "./codequality-breakdown.ts";
+import type { ChangeSummary } from "./codequality-changes.ts";
 import type { Report } from "./codequality-report.ts";
 
 const cli = join(import.meta.dirname, "codequality.ts");
@@ -11,6 +22,23 @@ const configuration = 'languages = ["es", "rust", "go"]\nexclude = ["ignored/**"
 const simpleSource = "export function score(value: number): number { return value; }\n";
 const branchingSource =
   "export function score(value: number): number { if (value < 0) return 0; return value; }\n";
+
+interface Comparison {
+  current: Report;
+  base: Report;
+  mergeBase: string;
+  changes: ChangeSummary;
+  sources: { repositoryUrl?: string; baseRevision: string; currentRevision?: string };
+  breakdowns: { current: Breakdowns; base: Breakdowns };
+}
+
+function sourceWithBranches(name: string, count: number) {
+  const branches = Array.from(
+    { length: count },
+    (_, index) => `  if (value > ${index}) result += 1;`,
+  ).join("\n");
+  return `export function ${name}(value: number): number {\n  let result = 0;\n${branches}\n  return result;\n}\n`;
+}
 
 function fixture(run: (root: string) => void) {
   const root = mkdtempSync(join(tmpdir(), "waffle-codequality-test-"));
@@ -185,6 +213,285 @@ test("CLI compares both revisions with current configuration and removes its wor
     expect(comparison.base.summary.function_count).toBe(1);
     expect(comparison.current.summary.function_count).toBe(1);
     expect(repositoryState(root)).toEqual(before);
+  });
+});
+
+test("CLI leads with a 3 to 25 regression hidden below unchanged maximum, P95 and top twenty", () => {
+  fixture((root) => {
+    const path = "src/score #?[named].ts";
+    mkdirSync(join(root, "src"));
+    writeFileSync(
+      join(root, "unchanged.ts"),
+      Array.from({ length: 21 }, (_, index) => sourceWithBranches(`hotspot${index}`, 40)).join(
+        "\n",
+      ),
+    );
+    writeFileSync(join(root, path), sourceWithBranches("hiddenRegression", 3));
+    const base = commitFixture(root);
+    git(root, ["remote", "add", "origin", "git@github.com:quality-fixture/fixture.git"]);
+    writeFileSync(join(root, path), sourceWithBranches("hiddenRegression", 25));
+    const head = commitFixture(root);
+    const before = repositoryState(root);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const comparison: Comparison = JSON.parse(result.stdout);
+    expect(comparison.base.summary.cognitive.max).toBe(40);
+    expect(comparison.current.summary.cognitive.max).toBe(40);
+    expect(comparison.base.summary.cognitive.p95).toBe(40);
+    expect(comparison.current.summary.cognitive.p95).toBe(40);
+    expect(comparison.changes.files).toEqual([
+      {
+        path,
+        status: "modified",
+        baseMeasured: true,
+        currentMeasured: true,
+        baseFunctions: 1,
+        currentFunctions: 1,
+      },
+    ]);
+    expect(comparison.changes.matched).toHaveLength(1);
+    expect(comparison.changes.matched[0]).toMatchObject({
+      before: { name: "hiddenRegression", cognitive: 3, cyclomatic: 4 },
+      after: { name: "hiddenRegression", cognitive: 25, cyclomatic: 26 },
+      evidence: "unique-name-and-unchanged-start-line",
+    });
+    expect(comparison.changes.currentOnly).toEqual([]);
+    expect(comparison.changes.baseOnly).toEqual([]);
+    expect(comparison.sources).toEqual({
+      repositoryUrl: "https://github.com/quality-fixture/fixture",
+      baseRevision: base,
+      currentRevision: head,
+    });
+
+    const markdown = runCli(root, ["--base", base]);
+    expect(markdown.exitCode).toBe(0);
+    expect(markdown.stderr).toBe("");
+    expect(markdown.stdout.match(/^## .+$/gm)?.[0]).toBe("## Functions in changed files");
+    expect(markdown.stdout).toContain("3 → 25 (+22)");
+    expect(markdown.stdout).toContain("4 → 26 (+22)");
+    const projectContext = markdown.stdout.indexOf("| Maximum cognitive");
+    expect(projectContext).toBeGreaterThan(markdown.stdout.indexOf("hiddenRegression"));
+    expect(markdown.stdout.slice(projectContext)).not.toContain("hiddenRegression");
+    const sourcePath = "src/score%20%23%3F%5Bnamed%5D.ts#L1";
+    expect(markdown.stdout).toContain(
+      `https://github.com/quality-fixture/fixture/blob/${base}/${sourcePath}`,
+    );
+    expect(markdown.stdout).toContain(
+      `https://github.com/quality-fixture/fixture/blob/${head}/${sourcePath}`,
+    );
+    expect(repositoryState(root)).toEqual(before);
+
+    writeFileSync(join(root, path), sourceWithBranches("hiddenRegression", 26));
+    const dirtyBefore = repositoryState(root);
+    const dirty = runCli(root, ["--base", base]);
+    expect(dirty.exitCode).toBe(0);
+    expect(dirty.stderr).toBe("");
+    expect(dirty.stdout).toContain("3 → 26 (+23)");
+    expect(dirty.stdout.toLowerCase()).toContain("working tree");
+    expect(dirty.stdout).not.toContain(`/blob/${head}/`);
+    expect(dirty.stdout).toContain(`/blob/${base}/${sourcePath}`);
+    expect(repositoryState(root)).toEqual(dirtyBefore);
+  });
+});
+
+test("CLI includes staged, unstaged and untracked source without treating movement as improvement", () => {
+  fixture((root) => {
+    for (const name of ["staged", "unstaged", "both"]) {
+      writeFileSync(join(root, `${name}.ts`), sourceWithBranches(name, 0));
+    }
+    writeFileSync(join(root, "removed.ts"), sourceWithBranches("removed", 2));
+    writeFileSync(join(root, "old-name.ts"), sourceWithBranches("moved", 1));
+    writeFileSync(join(root, "renamed-function.ts"), sourceWithBranches("beforeRename", 3));
+    const base = commitFixture(root);
+    git(root, ["remote", "add", "origin", "https://github.com/quality-fixture/fixture.git"]);
+    writeFileSync(join(root, "staged.ts"), sourceWithBranches("staged", 1));
+    git(root, ["add", "staged.ts"]);
+    writeFileSync(join(root, "unstaged.ts"), sourceWithBranches("unstaged", 2));
+    writeFileSync(join(root, "both.ts"), sourceWithBranches("both", 1));
+    git(root, ["add", "both.ts"]);
+    writeFileSync(join(root, "both.ts"), sourceWithBranches("both", 3));
+    rmSync(join(root, "removed.ts"));
+    git(root, ["mv", "old-name.ts", "new-name.ts"]);
+    writeFileSync(join(root, "renamed-function.ts"), sourceWithBranches("afterRename", 1));
+    writeFileSync(join(root, "staged-add.ts"), sourceWithBranches("added", 4));
+    git(root, ["add", "staged-add.ts"]);
+    mkdirSync(join(root, "tests"));
+    writeFileSync(join(root, "tests", "untracked.test.ts"), sourceWithBranches("testValue", 2));
+    mkdirSync(join(root, "tools"));
+    writeFileSync(
+      join(root, "tools", "untracked.go"),
+      "package main\nfunc GoValue() int { return 1 }\n",
+    );
+    writeFileSync(join(root, "untracked.rs"), "fn rust_value() -> i32 { 1 }\n");
+    const before = repositoryState(root);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const comparison: Comparison = JSON.parse(result.stdout);
+    expect(
+      Object.fromEntries(comparison.changes.files.map((file) => [file.path, file.status])),
+    ).toEqual({
+      "both.ts": "modified",
+      "new-name.ts": "added",
+      "old-name.ts": "deleted",
+      "removed.ts": "deleted",
+      "renamed-function.ts": "modified",
+      "staged-add.ts": "added",
+      "staged.ts": "modified",
+      "tests/untracked.test.ts": "untracked",
+      "tools/untracked.go": "untracked",
+      "unstaged.ts": "modified",
+      "untracked.rs": "untracked",
+    });
+    expect(comparison.changes.files).toHaveLength(11);
+    expect(
+      Object.fromEntries(
+        comparison.changes.matched.map(({ after }) => [after.name, after.cognitive]),
+      ),
+    ).toEqual({ staged: 1, unstaged: 2, both: 3 });
+    expect(comparison.changes.matched.every(({ before: entry }) => entry.cognitive === 0)).toBe(
+      true,
+    );
+    expect(comparison.changes.currentOnly.map(({ entry }) => entry.name).sort()).toEqual([
+      "GoValue",
+      "added",
+      "afterRename",
+      "moved",
+      "rust_value",
+      "testValue",
+    ]);
+    expect(comparison.changes.baseOnly.map(({ entry }) => entry.name).sort()).toEqual([
+      "beforeRename",
+      "moved",
+      "removed",
+    ]);
+    expect(comparison.sources.repositoryUrl).toBe("https://github.com/quality-fixture/fixture");
+    expect(comparison.sources.baseRevision).toBe(base);
+    expect(comparison.sources.currentRevision).toBeUndefined();
+    expect(comparison.breakdowns.current.areas.map(({ label }) => label).sort()).toEqual([
+      "production",
+      "tests",
+      "tooling",
+    ]);
+    expect(comparison.breakdowns.current.languages.map(({ label }) => label).sort()).toEqual([
+      "Go",
+      "Rust",
+      "TypeScript",
+    ]);
+    for (const groups of [
+      comparison.breakdowns.current.areas,
+      comparison.breakdowns.current.languages,
+      comparison.breakdowns.current.modules,
+    ]) {
+      expect(groups.reduce((total, group) => total + group.fileCount, 0)).toBe(
+        comparison.current.summary.file_count,
+      );
+      expect(groups.reduce((total, group) => total + group.functionCount, 0)).toBe(
+        comparison.current.summary.function_count,
+      );
+    }
+    expect(repositoryState(root)).toEqual(before);
+  });
+});
+
+test("CLI distinguishes unmeasured documentation changes and measured type-only source", () => {
+  fixture((root) => {
+    writeFileSync(join(root, "example.ts"), simpleSource);
+    writeFileSync(join(root, "types.ts"), 'export type State = "running";\n');
+    writeFileSync(join(root, "README.md"), "Fixture documentation.\n");
+    const base = commitFixture(root);
+    writeFileSync(join(root, "README.md"), "Updated fixture documentation.\n");
+
+    const documentation = runCli(root, ["--base", base, "--json"]);
+    expect(documentation.exitCode).toBe(0);
+    expect(documentation.stderr).toBe("");
+    const documentationComparison: Comparison = JSON.parse(documentation.stdout);
+    expect(documentationComparison.changes.matched).toEqual([]);
+    expect(documentationComparison.changes.currentOnly).toEqual([]);
+    expect(documentationComparison.changes.baseOnly).toEqual([]);
+    expect(documentationComparison.sources.currentRevision).toBeUndefined();
+    expect(documentationComparison.changes.files).toContainEqual({
+      path: "README.md",
+      status: "modified",
+      baseMeasured: false,
+      currentMeasured: false,
+      baseFunctions: 0,
+      currentFunctions: 0,
+    });
+
+    writeFileSync(join(root, "types.ts"), 'export type State = "running" | "stopped";\n');
+    const types = runCli(root, ["--base", base, "--json"]);
+    expect(types.exitCode).toBe(0);
+    expect(types.stderr).toBe("");
+    const typeComparison: Comparison = JSON.parse(types.stdout);
+    expect(typeComparison.changes.files).toContainEqual({
+      path: "types.ts",
+      status: "modified",
+      baseMeasured: true,
+      currentMeasured: true,
+      baseFunctions: 0,
+      currentFunctions: 0,
+    });
+    expect(typeComparison.changes.matched).toEqual([]);
+    expect(typeComparison.changes.currentOnly).toEqual([]);
+    expect(typeComparison.changes.baseOnly).toEqual([]);
+    const markdown = runCli(root, ["--base", base]);
+    expect(markdown.exitCode).toBe(0);
+    expect(markdown.stderr).toBe("");
+    const changedSection = markdown.stdout.split("\n## ")[1] ?? "";
+    expect(changedSection).toContain("Functions in changed files");
+    expect(changedSection).toContain("types.ts");
+    expect(changedSection).not.toContain("| score |");
+  });
+});
+
+test("CLI saves complete comparison artifacts beyond the preview limit without rescanning", () => {
+  fixture((root) => {
+    const counter = join(root, "ignored", "scans.log");
+    const wrapper = join(root, "ignored", "counting-analyzer.ts");
+    const directory = join(root, "ignored", "reports");
+    mkdirSync(join(root, "ignored"));
+    writeFileSync(
+      wrapper,
+      `#!${process.execPath}\n` +
+        'import { appendFileSync } from "node:fs";\n' +
+        `if (process.argv.includes("--config")) appendFileSync(${JSON.stringify(counter)}, "scan\\n");\n` +
+        `const result = Bun.spawnSync({ cmd: [${JSON.stringify(analyzer)}, ...process.argv.slice(2)], stdout: "pipe", stderr: "pipe" });\n` +
+        "process.stdout.write(result.stdout);\nprocess.stderr.write(result.stderr);\nprocess.exit(result.exitCode);\n",
+    );
+    chmodSync(wrapper, 0o755);
+    writeFileSync(join(root, "example.ts"), simpleSource);
+    const base = commitFixture(root);
+    writeFileSync(
+      join(root, "added.ts"),
+      Array.from({ length: 105 }, (_, index) =>
+        sourceWithBranches(`addedFunction${index}`, 0),
+      ).join("\n"),
+    );
+
+    const result = runCli(root, ["--base", base, "--report-dir", directory], wrapper);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("Showing 100 of 105 rows");
+    expect(result.stdout).toContain("codequality-report");
+    const fullMarkdown = readFileSync(join(directory, "codequality.md"), "utf8");
+    const comparison: Comparison = JSON.parse(
+      readFileSync(join(directory, "codequality.json"), "utf8"),
+    );
+    expect(comparison.current.summary.function_count).toBe(106);
+    expect(comparison.changes.currentOnly).toHaveLength(105);
+    expect(comparison.mergeBase).toBe(base);
+    const heading = "### Functions in added or untracked files (105)";
+    const fullTable = fullMarkdown.split(heading)[1]?.split("\n### ")[0] ?? "";
+    const previewTable = result.stdout.split(heading)[1]?.split("\n### ")[0] ?? "";
+    expect(fullTable.match(/^\| addedFunction\d+ /gm)).toHaveLength(105);
+    expect(previewTable.match(/^\| addedFunction\d+ /gm)).toHaveLength(100);
+    expect(fullMarkdown).not.toContain("Showing 100 of 105 rows");
+    expect(readFileSync(counter, "utf8")).toBe("scan\nscan\n");
+    expect(readdirSync(join(root, "temporary"))).toEqual([]);
   });
 });
 

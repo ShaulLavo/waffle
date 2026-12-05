@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import {
   flattenFunctions,
   parseReport,
-  renderReport,
   type FileReport,
   type FunctionReport,
   type Report,
 } from "./codequality-report.ts";
+import { summarizeChanges } from "./codequality-changes.ts";
+import { renderReport, renderSummary } from "./codequality-render.ts";
 
 function fixture() {
   const grandchild: FunctionReport = {
@@ -75,6 +76,10 @@ test("full reports retain raw fields and flatten every nested function exactly o
     "simple",
   ]);
   expect(flattenFunctions(parsed).every((entry) => entry.path === file.path)).toBe(true);
+  expect(flattenFunctions(parsed)[2]?.ancestors).toEqual([
+    { name: "parent", kind: "function", line: 1 },
+    { name: "child", kind: "arrow", line: 8 },
+  ]);
 });
 
 test("type-only files are retained when the project contains measurable functions", () => {
@@ -186,7 +191,7 @@ test("Markdown cells escape pipes, formatting, HTML, links and line breaks", () 
   expect(markdown).not.toContain("\nnext");
 });
 
-test("baseline comparisons report aggregate signed deltas without matching functions", () => {
+test("baseline comparisons keep project aggregates below changed-file evidence", () => {
   const current = fixture().report;
   const { report: base, grandchild } = fixture();
   grandchild.cognitive = 15;
@@ -202,14 +207,25 @@ test("baseline comparisons report aggregate signed deltas without matching funct
   current.summary.file_count = 2;
   current.summary.function_count = 5;
   current.summary.cyclomatic.sum = 14;
-  const markdown = renderReport(
-    parseReport(JSON.stringify(current)),
-    parseReport(JSON.stringify(base)),
-  );
+  const parsedCurrent = parseReport(JSON.stringify(current));
+  const parsedBase = parseReport(JSON.stringify(base));
+  const markdown = renderReport(parsedCurrent, {
+    base: parsedBase,
+    changes: summarizeChanges(parsedBase, parsedCurrent, [
+      { path: "src/example.ts", status: "modified", hunks: [] },
+      { path: "new.ts", status: "added" },
+    ]),
+    sources: { baseRevision: "base", currentRevision: "head" },
+  });
   expect(markdown).toContain("| Functions | 4 | 5 | +1 |");
   expect(markdown).toContain("| Maximum cognitive | 15 | 11 | -4 |");
   expect(markdown).toContain("| P95 cyclomatic | 6 | 5 | -1 |");
-  expect(markdown).toContain("without matching functions between revisions");
+  expect(markdown).toContain("15 → 11 (-4)");
+  expect(markdown.indexOf("## Functions in changed files")).toBeLessThan(
+    markdown.indexOf("## Project summary"),
+  );
+  expect(markdown).toContain("Functions in added or untracked files (1)");
+  expect(markdown).toContain("| production | 1 → 2 | 4 → 5 |");
 });
 
 test("the current scorecard is bounded to the twenty highest functions", () => {
@@ -228,4 +244,52 @@ test("the current scorecard is bounded to the twenty highest functions", () => {
   expect(markdown.match(/^\| function\d+ /gm)).toHaveLength(20);
   expect(markdown).toContain("| function24 |");
   expect(markdown).not.toContain("| function4 |");
+});
+
+test("bounded previews prioritize increases and retain every row in the complete report", () => {
+  const base = fixture().report;
+  const file = base.files[0];
+  if (!file) throw new Error("Fixture file missing");
+  file.functions = Array.from({ length: 130 }, (_, index) => ({
+    name: `measured${index}`,
+    kind: "function",
+    line: index + 1,
+    cognitive: 3,
+    cyclomatic: 4,
+  }));
+  const current = structuredClone(base);
+  const regression = current.files[0]?.functions[129];
+  if (!regression) throw new Error("Fixture function missing");
+  regression.cognitive = 25;
+  const comparison = {
+    base,
+    changes: summarizeChanges(base, current, [{ path: file.path, status: "modified", hunks: [] }]),
+    sources: { baseRevision: "base", currentRevision: "head" },
+  };
+  const preview = renderSummary(current, comparison);
+  const full = renderReport(current, comparison);
+  expect(preview).toContain("Showing 100 of 130 rows");
+  expect(preview).toContain("3 → 25 (+22)");
+  expect(preview.indexOf("| measured129 |")).toBeLessThan(preview.indexOf("| measured0 |"));
+  expect(full).not.toContain("Showing 100 of 130 rows");
+  expect(full.split("### Functions in added")[0]?.match(/^\| measured\d+ /gm)).toHaveLength(130);
+  expect(preview).toContain("codequality-report");
+});
+
+test("UTF-8 preview budget survives exceptionally long names without truncating the full artifact", () => {
+  const { report, grandchild } = fixture();
+  grandchild.name = "漢".repeat(310_000);
+  const comparison = {
+    base: report,
+    changes: summarizeChanges(report, report, [
+      { path: "src/example.ts", status: "modified", hunks: [] },
+    ]),
+    sources: { baseRevision: "base" },
+  };
+  const preview = renderSummary(report, comparison);
+  expect(Buffer.byteLength(preview, "utf8")).toBeLessThanOrEqual(900_000);
+  expect(preview).toContain("Matched functions (4)");
+  expect(preview).toContain("Showing 0 of 4 rows");
+  expect(preview).toContain("## Area, language and module breakdowns");
+  expect(renderReport(report, comparison)).toContain(grandchild.name);
 });

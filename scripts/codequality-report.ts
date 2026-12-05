@@ -45,6 +45,7 @@ export interface FunctionEntry {
   line: number;
   cognitive: number;
   cyclomatic: number;
+  ancestors: Array<{ name: string; kind: string; line: number }>;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -131,7 +132,12 @@ function assertReport(value: unknown): asserts value is Report {
   validateMetric(summary.cyclomatic, "summary.cyclomatic");
 }
 
-function addFunctions(entries: FunctionEntry[], path: string, functions: FunctionReport[]): void {
+function addFunctions(
+  entries: FunctionEntry[],
+  path: string,
+  functions: FunctionReport[],
+  ancestors: FunctionEntry["ancestors"],
+): void {
   for (const entry of functions) {
     entries.push({
       path,
@@ -140,14 +146,20 @@ function addFunctions(entries: FunctionEntry[], path: string, functions: Functio
       line: entry.line,
       cognitive: entry.cognitive,
       cyclomatic: entry.cyclomatic,
+      ancestors,
     });
-    addFunctions(entries, path, entry.children ?? []);
+    addFunctions(entries, path, entry.children ?? [], [
+      ...ancestors,
+      { name: entry.name, kind: entry.kind, line: entry.line },
+    ]);
   }
 }
 
 export function flattenFunctions(report: Report): FunctionEntry[] {
   const entries: FunctionEntry[] = [];
-  for (const file of report.files) addFunctions(entries, file.path, file.functions);
+  for (const file of report.files) {
+    addFunctions(entries, file.path.replace(/^(?:\.\/)+/, ""), file.functions, []);
+  }
   return entries;
 }
 
@@ -208,67 +220,4 @@ export function parseReport(text: string): Report {
   assertReport(value);
   verifyComplete(value);
   return value;
-}
-
-function escapeCell(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("|", "&#124;")
-    .replace(/[\r\n]/g, " ")
-    .replace(/([\\`*_[\]])/g, "\\$1");
-}
-
-function summaryRow(label: string, current: number, base?: number): string {
-  if (base === undefined) return `| ${label} | ${current} |`;
-  const delta = current - base;
-  const change = delta > 0 ? `+${delta}` : String(delta);
-  return `| ${label} | ${base} | ${current} | ${change} |`;
-}
-
-function compareEntries(left: FunctionEntry, right: FunctionEntry): number {
-  if (left.cognitive !== right.cognitive) return right.cognitive - left.cognitive;
-  if (left.path !== right.path) return left.path < right.path ? -1 : 1;
-  if (left.line !== right.line) return left.line - right.line;
-  return left.name < right.name ? -1 : Number(left.name > right.name);
-}
-
-export function renderReport(current: Report, base?: Report): string {
-  const summary = current.summary;
-  const previous = base?.summary;
-  const lines = [
-    "# Code quality",
-    "",
-    "Informational complexity metrics; no complexity threshold is enforced.",
-    "",
-    "## Project summary",
-    "",
-    base ? "| Metric | Base | Current | Change |" : "| Metric | Current |",
-    base ? "| --- | ---: | ---: | ---: |" : "| --- | ---: |",
-    summaryRow("Files", summary.file_count, previous?.file_count),
-    summaryRow("Functions", summary.function_count, previous?.function_count),
-    summaryRow("Maximum cognitive", summary.cognitive.max, previous?.cognitive.max),
-    summaryRow("P95 cognitive", summary.cognitive.p95, previous?.cognitive.p95),
-    summaryRow("Maximum cyclomatic", summary.cyclomatic.max, previous?.cyclomatic.max),
-    summaryRow("P95 cyclomatic", summary.cyclomatic.p95, previous?.cyclomatic.p95),
-    "",
-    "Functions include nested functions, each scored independently. P95 uses the nearest rank.",
-    base
-      ? "Changes compare project aggregates, without matching functions between revisions; changes in scope or function count affect the distribution."
-      : "No baseline was supplied; this is the current project scorecard.",
-    "",
-    "## Highest cognitive complexity (current top 20)",
-    "",
-    "| Function | Kind | Location | Cognitive | Cyclomatic |",
-    "| --- | --- | --- | ---: | ---: |",
-  ];
-  const entries = flattenFunctions(current).sort(compareEntries).slice(0, 20);
-  for (const entry of entries) {
-    const location = escapeCell(`${entry.path}:${entry.line}`);
-    lines.push(
-      `| ${escapeCell(entry.name)} | ${escapeCell(entry.kind)} | ${location} | ${entry.cognitive} | ${entry.cyclomatic} |`,
-    );
-  }
-  return lines.join("\n") + "\n";
 }
