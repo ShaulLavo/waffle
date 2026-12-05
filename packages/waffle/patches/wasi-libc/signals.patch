@@ -10,6 +10,20 @@ index c0ba026..3ca8d94 100644
    sources/__cabi_realloc_wrapper.S
  )
  
+diff --git c/libc-bottom-half/crt/waffle-command-cwd.c i/libc-bottom-half/crt/waffle-command-cwd.c
+index fa46639..d5e744a 100644
+--- c/libc-bottom-half/crt/waffle-command-cwd.c
++++ i/libc-bottom-half/crt/waffle-command-cwd.c
+@@ -90,3 +90,9 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
+   buf[ulen] = '\0';
+   __wasilibc_set_initial_cwd(buf);
+ }
++
++// A Waffle command ends abort() with SIGABRT. This reference pulls libc's signal object, whose
++// __waffle_abort resolves abort's weak hook. Nothing reads it, so the linker drops it again, and
++// the signal imports stay only when the program reaches abort() or a signal call.
++extern void __waffle_abort(void);
++__attribute__((__visibility__("hidden"))) void (*const __waffle_abort_link)(void) = __waffle_abort;
 diff --git c/libc-bottom-half/headers/public/__typedef_sigset_t.h i/libc-bottom-half/headers/public/__typedef_sigset_t.h
 index f7e4867..3211922 100644
 --- c/libc-bottom-half/headers/public/__typedef_sigset_t.h
@@ -212,14 +226,15 @@ index ff946aa..0000000
 -extern __typeof(signal) bsd_signal __attribute__((weak, alias("signal")));
 -extern __typeof(signal) __sysv_signal __attribute__((weak, alias("signal")));
 diff --git c/libc-bottom-half/sources/abort.c i/libc-bottom-half/sources/abort.c
-index 9db9e1b..43e91d0 100644
+index 9db9e1b..0493096 100644
 --- c/libc-bottom-half/sources/abort.c
 +++ i/libc-bottom-half/sources/abort.c
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,12 @@
  #include <stdlib.h>
  
-+// Defined with the signal calls in waffle-signal.c. A program that links any of them gets
-+// abort's SIGABRT semantics; one that links none keeps no runtime_proc import and traps.
++// Defined with the signal calls in waffle-signal.c. A Waffle command, which links
++// waffle-command-cwd.o, and any program that links a signal call get abort's SIGABRT semantics.
++// A stock link of neither keeps no runtime_proc import, and abort traps.
 +extern void __waffle_abort(void) __attribute__((__weak__));
 +
  void abort(void) {
@@ -230,16 +245,17 @@ index 9db9e1b..43e91d0 100644
  }
 diff --git c/libc-bottom-half/sources/waffle-signal.c i/libc-bottom-half/sources/waffle-signal.c
 new file mode 100644
-index 0000000..f105cda
+index 0000000..bcce453
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-signal.c
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,176 @@
 +// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
 +//
 +// The kernel owns each signal's disposition, its pending delivery and whether the process
-+// mask blocks it. libc keeps the handlers, since the kernel cannot call into the image: it
-+// dequeues deliverable handled signals through `runtime_proc.signal(0, 0)` and runs them
-+// before sigprocmask, raise and sigaction return. WebAssembly has no preemption, so an
++// mask blocks it; sigaction reads the disposition back from it, so one inherited across exec
++// is reported. libc keeps only the handler data, since the kernel cannot call into the image:
++// it dequeues deliverable handled signals through `runtime_proc.signal(0, 0)` and runs them
++// before sigprocmask, pthread_sigmask and raise return. WebAssembly has no preemption, so an
 +// asynchronous signal reaches a handler only at those calls. The mask is per process; images
 +// that call these functions are single-threaded.
 +
@@ -251,7 +267,8 @@ index 0000000..f105cda
 +#define WAFFLE_IMPORT(name) \
 +  __attribute__((__import_module__("runtime_proc"), __import_name__(#name)))
 +
-+// mode 0 default, 1 ignore, 2 handle, 3 raise; signal(0, 0) dequeues a handled delivery.
++// mode 0 default, 1 ignore, 2 handle, 3 raise, 5 read the disposition (0, 1 or 2);
++// signal(0, 0) dequeues a handled delivery.
 +WAFFLE_IMPORT(signal) int __waffle_runtime_signal(int signal, int mode);
 +// sigprocmask over 64-bit sets, bit `signal - 1`; a null set only reads the mask.
 +WAFFLE_IMPORT(signal_mask)
@@ -341,6 +358,16 @@ index 0000000..f105cda
 +    return -1;
 +  }
 +  struct sigaction previous = actions[sig];
++  if (!stop_signal(sig)) {
++    int disposition = __waffle_runtime_signal(sig, 5);
++    if (disposition < 0) return fail(disposition);
++    // A disposition this image did not install, such as one inherited across exec, has no
++    // handler data here.
++    if (disposition != kernel_mode(previous.sa_handler)) {
++      memset(&previous, 0, sizeof previous);
++      previous.sa_handler = disposition == 1 ? SIG_IGN : SIG_DFL;
++    }
++  }
 +  if (sa) {
 +    actions[sig] = *sa;
 +    int result = stop_signal(sig) ? 0 : __waffle_runtime_signal(sig, kernel_mode(sa->sa_handler));

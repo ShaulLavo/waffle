@@ -24,7 +24,6 @@ import {
   requestSignal,
   signalMask,
   type SignalTransport,
-  type SpawnSignalAttributes,
 } from "./signals.js";
 import {
   arrayAppend,
@@ -778,7 +777,6 @@ export function reserveDirectorySpawn(
   foreground: boolean,
   jobLifetime: JobLifetime,
   processKind: ProcessKind,
-  signals: SpawnSignalAttributes,
 ): ReturnType<typeof reserveDirectoryProcessIntent> {
   return reserveDirectoryProcessIntent(
     parent,
@@ -790,7 +788,6 @@ export function reserveDirectorySpawn(
     foreground,
     jobLifetime,
     processKind,
-    signals,
   );
 }
 
@@ -804,7 +801,6 @@ function reserveDirectoryProcessIntent(
   foreground = true,
   jobLifetime: JobLifetime = "independent",
   processKind: ProcessKind = "process",
-  signals: SpawnSignalAttributes = {},
 ): DirectoryHandle & { readonly kind: "directory"; readonly lifetime: SharedArrayBuffer } {
   const kind = checkedProcessKind(processKind);
   const parent = parentPid === 0 ? undefined : directoryState(handle);
@@ -851,11 +847,11 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
-    // Spawn attributes and the inherited mask take effect before anyone can signal the child.
+    // The child's cells are initialized here, once: it inherits the mask before anyone can
+    // signal it, and adoption takes the published cells unchanged.
     initializeSpawnSignals(
       cells(raw, pid, 6, 65),
       parent ? signalMask(parent.signals.signalState) : 0n,
-      signals,
     );
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, parent);

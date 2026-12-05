@@ -127,6 +127,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-abort-command",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["abort-command"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/abort-guest.c"],
+    note: "abort() alone linked as a Waffle command: waffle-command-cwd.o resolves abort's __waffle_abort hook, so abort ends with SIGABRT.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",
@@ -184,7 +195,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     status: "standalone-stock-wasi",
     admissionProfile: "patched-libc-capped",
     reason:
-      "Calls abort() without any signal call: the weak __waffle_abort hook stays unresolved, so abort traps and the guest imports nothing from runtime_proc.",
+      "Calls abort() without any signal call or waffle-command-cwd.o: the weak __waffle_abort hook stays unresolved, so abort traps and the guest imports nothing from runtime_proc.",
   },
   {
     id: "waffle-signal-guest",

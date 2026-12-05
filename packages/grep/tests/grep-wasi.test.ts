@@ -12,6 +12,7 @@ import {
   type LaunchRequest,
 } from "../../../tools/family-acceptance.ts";
 import { grep } from "../src/index.ts";
+import { commandSignalImports } from "../../../tools/program-wasi-command.ts";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -1106,6 +1107,10 @@ function runDirectGrepWithFaultyStdin(
     stdio: { 0: createFaultyReadPipe(payload, errno) },
     namespaces: {
       runtime_proc: {
+        ...commandSignalImports(() => {
+          if (!memory) throw new Error("grep memory is required before runtime_proc");
+          return memory;
+        }),
         cwd: (ptr: number, cap: number) => {
           if (cap === 0) return 1;
           if (!memory || cap < 1) return -68;

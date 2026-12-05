@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { DescriptorTable } from "../core/descriptors.js";
+import { ProcessABI } from "../proc/abi.js";
+import { TestVfs } from "./vfs-test-fs.js";
 import { TaggedCells, controlLoad } from "../proc/control.js";
 import { outcomeWord, readOutcome } from "../proc/outcome.js";
 import {
@@ -15,7 +18,6 @@ import {
   resetImageSignals,
   setSignalDisposition,
   signalMask,
-  snapshotSpawnSignals,
   signalPending,
   takeSignal,
   type SignalTransport,
@@ -48,6 +50,10 @@ class SteppedCells extends TaggedCells {
     const result = run();
     expect(this.pending).toBeUndefined();
     return result;
+  }
+  /** From inside a step: run `step` before the writer's following CAS on `cell` too. */
+  next(cell: number, step: () => void): void {
+    this.pending = { cell, step };
   }
 }
 
@@ -199,19 +205,39 @@ test("a publisher retrying across discard, restore and re-block sees the current
   expect(changeSignalMask(state, UNBLOCK, set(2)).fatal).toBe(2);
 });
 
-test("the unblock and the publication interleave in either order with one claim", () => {
-  // Unblock lands between the publisher's load and CAS: the publisher's retry claims.
-  const early = transport();
-  changeSignalMask(early.signalState, BLOCK, set(15));
-  const published = early.signalState.interleave(
+test("a default-fatal publication claims only through its own CAS", () => {
+  // The unblock lands between the publisher's load and CAS, and a re-block lands before its
+  // retry CAS. The retry that would claim fails, and the delivery stays pending and blocked.
+  const reblocked = transport();
+  const state = reblocked.signalState;
+  changeSignalMask(state, BLOCK, set(15));
+  const published = state.interleave(
     15,
-    () => expect(changeSignalMask(early.signalState, UNBLOCK, set(15)).fatal).toBe(0),
-    () => requestSignal(early, 15),
+    () => {
+      expect(changeSignalMask(state, UNBLOCK, set(15)).fatal).toBe(0);
+      state.next(15, () => expect(changeSignalMask(state, BLOCK, set(15)).fatal).toBe(0));
+    },
+    () => requestSignal(reblocked, 15),
   );
-  expect(published.action).toBe("default");
-  expect(readOutcome(early.outcome)).toMatchObject({ kind: "signaled", code: 15 });
+  expect(published).toEqual({ action: "blocked", outcome: null });
+  expect(controlLoad(state, 15)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
+  expect(changeSignalMask(state, UNBLOCK, set(15)).fatal).toBe(15);
+  expect(changeSignalMask(state, UNBLOCK, set(15)).fatal).toBe(0);
 
-  // Publication lands between the unblock's load and CAS: the unblock's retry claims.
+  // Without the re-block, the retry's CAS claims and consumes the delivery.
+  const unblocked = transport();
+  changeSignalMask(unblocked.signalState, BLOCK, set(15));
+  const claimed = unblocked.signalState.interleave(
+    15,
+    () => expect(changeSignalMask(unblocked.signalState, UNBLOCK, set(15)).fatal).toBe(0),
+    () => requestSignal(unblocked, 15),
+  );
+  expect(claimed.action).toBe("default");
+  expect(readOutcome(unblocked.outcome)).toMatchObject({ kind: "signaled", code: 15 });
+  expect(controlLoad(unblocked.signalState, 15)).toBe(DEFAULT);
+});
+
+test("the unblock's retry claims a publication that lands between its load and CAS", () => {
   const late = transport();
   changeSignalMask(late.signalState, BLOCK, set(15));
   const change = late.signalState.interleave(
@@ -222,6 +248,40 @@ test("the unblock and the publication interleave in either order with one claim"
   expect(change.fatal).toBe(15);
   expect(readOutcome(late.outcome)).toBeNull();
   expect(controlLoad(late.signalState, 15)).toBe(DEFAULT);
+});
+
+test("a publisher held before its claiming CAS claims nothing once the cell changes", () => {
+  // The publisher loads an unblocked default SIGTERM, which it would claim.
+  const ignored = transport();
+  const ignoredResult = ignored.signalState.interleave(
+    15,
+    () => setSignalDisposition(ignored.signalState, 15, IGNORE),
+    () => requestSignal(ignored, 15),
+  );
+  expect(ignoredResult).toEqual({ action: "ignore", outcome: null });
+  expect(controlLoad(ignored.signalState, 15)).toBe(IGNORE);
+
+  const handled = transport();
+  const handledResult = handled.signalState.interleave(
+    15,
+    () => setSignalDisposition(handled.signalState, 15, HANDLE, handled.interrupt),
+    () => requestSignal(handled, 15),
+  );
+  expect(handledResult).toEqual({ action: "handled", outcome: null });
+  expect(takeSignal(handled.signalState, handled.interrupt)).toBe(15);
+
+  const blocked = transport();
+  const blockedResult = blocked.signalState.interleave(
+    15,
+    () => changeSignalMask(blocked.signalState, BLOCK, set(15)),
+    () => requestSignal(blocked, 15),
+  );
+  expect(blockedResult).toEqual({ action: "blocked", outcome: null });
+  expect(controlLoad(blocked.signalState, 15)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
+  expect(changeSignalMask(blocked.signalState, UNBLOCK, set(15)).fatal).toBe(15);
+  expect(changeSignalMask(blocked.signalState, UNBLOCK, set(15)).fatal).toBe(0);
+
+  for (const { outcome } of [ignored, handled, blocked]) expect(readOutcome(outcome)).toBeNull();
 });
 
 test("exec keeps a handled blocked pending signal pending and blocked, with no claim", () => {
@@ -268,20 +328,82 @@ test("exec of an unblocked handled pending terminating signal claims at once", (
   expect(controlLoad(state, 15)).toBe(DEFAULT);
 });
 
-test("spawn attributes set the child's mask or inherit the parent's", () => {
+test("a spawned child inherits the parent's mask with default dispositions", () => {
   const parent = createSignalState();
   changeSignalMask(parent, SETMASK, set(2, 3));
-  const inherited = createSignalState();
-  initializeSpawnSignals(inherited, signalMask(parent), {});
-  expect(signalMask(inherited)).toBe(set(2, 3));
-  const chosen = createSignalState();
-  initializeSpawnSignals(chosen, signalMask(parent), {
-    signalMask: [15, 64],
-    signalDefaults: [2, 10],
+  setSignalDisposition(parent, 15, IGNORE);
+  const child = createSignalState();
+  initializeSpawnSignals(child, signalMask(parent));
+  expect(signalMask(child)).toBe(set(2, 3));
+  expect(controlLoad(child, 2)).toBe(DEFAULT | SIGNAL_BLOCKED);
+  expect(controlLoad(child, 15)).toBe(DEFAULT);
+});
+
+function processABI(threadMember: boolean) {
+  const signals = transport();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const descriptors = new DescriptorTable();
+  const unused = (): never => {
+    throw new Error("unexpected service operation");
+  };
+  const abi = new ProcessABI({
+    processIdentity: { pid: 1, parentPid: 0 },
+    memory,
+    descriptors,
+    fs: new TestVfs(),
+    pid: 1,
+    signals,
+    threadMember,
+    service: {
+      cwd: unused,
+      spawn: unused,
+      startStatus: unused,
+      waitJob: unused,
+      jobEmpty: unused,
+      jobCleanupReady: unused,
+      wait: unused,
+      childExited: unused,
+      kill: unused,
+      killJob: unused,
+      jobOf: unused,
+      defaultSignal: unused,
+    },
   });
-  expect(signalMask(chosen)).toBe(set(15, 64));
-  expect(controlLoad(chosen, 2)).toBe(DEFAULT);
-  expect(controlLoad(chosen, 15)).toBe(DEFAULT | SIGNAL_BLOCKED);
-  expect(() => snapshotSpawnSignals({ signalDefaults: [32] })).toThrow("invalid signal");
-  expect(() => snapshotSpawnSignals({ signalMask: [0] })).toThrow("invalid signal");
+  return { abi, signals, words: new BigUint64Array(memory.buffer), descriptors };
+}
+
+test("runtime_proc.signal mode 5 reads the kernel disposition", () => {
+  const f = processABI(false);
+  try {
+    expect(f.abi.imports.signal!(15, 5)).toBe(DEFAULT);
+    setSignalDisposition(f.signals.signalState, 15, IGNORE);
+    setSignalDisposition(f.signals.signalState, 10, HANDLE, f.signals.interrupt);
+    expect(f.abi.imports.signal!(15, 5)).toBe(IGNORE);
+    expect(f.abi.imports.signal!(10, 5)).toBe(HANDLE);
+    expect(f.abi.imports.signal!(9, 5)).toBe(DEFAULT);
+    expect(f.abi.imports.signal!(32, 5)).toBe(-28);
+    expect(f.abi.imports.signal!(65, 5)).toBe(-28);
+    // Reading changes nothing.
+    expect(controlLoad(f.signals.signalState, 15)).toBe(IGNORE);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("signal_mask answers ENOSYS on a typed-thread member's row and leaves the mask alone", () => {
+  const member = processABI(true);
+  const leader = processABI(false);
+  try {
+    member.words[1] = set(2);
+    expect(member.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(-52);
+    expect(member.abi.imports.signal_mask!(BLOCK, 0, 16)).toBe(-52);
+    expect(signalMask(member.signals.signalState)).toBe(0n);
+    leader.words[1] = set(2);
+    expect(leader.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(0);
+    expect(leader.words[2]).toBe(0n);
+    expect(signalMask(leader.signals.signalState)).toBe(set(2));
+  } finally {
+    member.descriptors.dispose();
+    leader.descriptors.dispose();
+  }
 });

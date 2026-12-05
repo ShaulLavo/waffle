@@ -1,6 +1,7 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   atomicsLoad,
+  BigIntConstructor,
   isInstance,
   isSharedArrayBuffer,
   isInt32Array,
@@ -24,17 +25,20 @@ import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } f
 /** Shared ABI: cell zero is reserved; signal numbers 1..64 index their own cell. Each cell holds
  * the signal's disposition, its one pending delivery, and whether the process's signal mask
  * blocks it. All three share the cell so a single CAS observes them together: no stale view
- * of one can authorize a terminal claim on another. */
+ * of one can authorize a terminal claim on another. Every delivery, disposition change, mask
+ * change and exec reset goes through `updateCell`; only SIGKILL and the explicit
+ * `default_signal` import end a process without it. */
 export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2 });
 export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
 const DISPOSITION_MASK = 3;
-/** Signals that own a cell, in delivery order. */
-const SIGNALS: readonly number[] = objectFreeze(
-  Array.from({ length: 64 }, (_, index) => index + 1).filter(
-    (signal) => signal < 32 || signal > 33,
-  ),
-);
+/** 32 and 33 own no signal; mask scans skip them. */
+function signalCell(signal: number): boolean {
+  return signal !== 32 && signal !== 33;
+}
+function signalBit(signal: number): bigint {
+  return 1n << BigIntConstructor(signal - 1);
+}
 export const SignalMaskHow = objectFreeze({ BLOCK: 0, UNBLOCK: 1, SETMASK: 2 });
 
 export function createSignalState(source?: ControlCells | SharedArrayBuffer): ControlCells {
@@ -94,7 +98,10 @@ function claimsDefaultAction(signal: number, cell: number): boolean {
 /**
  * Replace one cell with `update(previous)` in a single CAS. When the updated cell meets
  * `claimsDefaultAction`, the same CAS consumes the delivery and `fatal` tells the caller to
- * claim the default outcome, so a delivery authorizes at most one claim.
+ * claim the default outcome, so a delivery authorizes at most one claim. A claiming CAS runs
+ * even when it leaves the bits as they were (a send that publishes and consumes in one step):
+ * the claim rests on that CAS, never on the load before it. A change that neither alters the
+ * cell nor claims needs no CAS.
  */
 function updateCell(
   state: ControlCells,
@@ -106,7 +113,7 @@ function updateCell(
     const updated = update(previous);
     const fatal = claimsDefaultAction(signal, updated);
     const next = fatal ? updated & ~SIGNAL_PENDING : updated;
-    if (next === previous || controlCas(state, signal, previous, next) === previous)
+    if ((next === previous && !fatal) || controlCas(state, signal, previous, next) === previous)
       return { previous, next, fatal };
   }
 }
@@ -144,16 +151,18 @@ export function setSignalDisposition(
 /** The process's signal mask as a 64-bit set, bit `signal - 1`, read from the cells. */
 export function signalMask(state: ControlCells): bigint {
   let mask = 0n;
-  for (const signal of SIGNALS)
-    if (controlLoad(state, signal) & SIGNAL_BLOCKED) mask |= 1n << BigInt(signal - 1);
+  for (let signal = 1; signal <= 64; signal++)
+    if (signalCell(signal) && controlLoad(state, signal) & SIGNAL_BLOCKED)
+      mask |= signalBit(signal);
   return mask;
 }
 /** Signals that are both blocked and pending, as sigpending reports them. */
 export function blockedPendingSignals(state: ControlCells): bigint {
   let pending = 0n;
   const both = SIGNAL_PENDING | SIGNAL_BLOCKED;
-  for (const signal of SIGNALS)
-    if ((controlLoad(state, signal) & both) === both) pending |= 1n << BigInt(signal - 1);
+  for (let signal = 1; signal <= 64; signal++)
+    if (signalCell(signal) && (controlLoad(state, signal) & both) === both)
+      pending |= signalBit(signal);
   return pending;
 }
 export interface SignalMaskChange {
@@ -180,8 +189,9 @@ export function changeSignalMask(
     throw new ProcessError(ProcessErrno.INVAL, "invalid signal mask operation");
   let previousMask = 0n,
     fatal = 0;
-  for (const signal of SIGNALS) {
-    const bit = 1n << BigInt(signal - 1);
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal)) continue;
+    const bit = signalBit(signal);
     const blocked = blockedAfter(how, (set & bit) !== 0n);
     const unblockable = signal === Signal.SIGKILL || signal === Signal.SIGSTOP;
     const {
@@ -209,54 +219,10 @@ function unblockedCell(signal: number, cell: number): number {
   const next = cell & ~SIGNAL_BLOCKED;
   return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_PENDING;
 }
-/** Spawn attributes, applied to a child's fresh cells before the child is published. The mask
- * is the parent's unless `mask` replaces it (POSIX_SPAWN_SETSIGMASK); `defaults` names
- * signals whose disposition starts at its default (POSIX_SPAWN_SETSIGDEF). */
-export interface SpawnSignalAttributes {
-  readonly signalMask?: readonly number[];
-  readonly signalDefaults?: readonly number[];
-}
-/** Validate a spawn request's signal list: Linux signal numbers, as `checkedSignal` accepts
- * plus the stop signals, which a mask may name. */
-export function checkedSpawnSignals(value: unknown): readonly number[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value))
-    throw new ProcessError(ProcessErrno.INVAL, "spawn signal sets must be arrays");
-  const signals: number[] = [];
-  for (let index = 0; index < value.length; index++) {
-    const signal: unknown = value[index];
-    if (typeof signal !== "number" || !SIGNALS.includes(signal))
-      throw new ProcessError(ProcessErrno.INVAL, "invalid signal in a spawn signal set");
-    signals.push(signal);
-  }
-  return signals;
-}
-/** An owned, checked copy of a spawn request's signal attributes. */
-export function snapshotSpawnSignals(request: SpawnSignalAttributes): SpawnSignalAttributes {
-  const mask = checkedSpawnSignals(request.signalMask);
-  const defaults = checkedSpawnSignals(request.signalDefaults);
-  return {
-    ...(mask === undefined ? {} : { signalMask: mask }),
-    ...(defaults === undefined ? {} : { signalDefaults: defaults }),
-  };
-}
-function signalSet(signals: readonly number[]): bigint {
-  let set = 0n;
-  for (const signal of signals) set |= 1n << BigInt(signal - 1);
-  return set;
-}
-/**
- * Set an unpublished child's mask: the spawn's `signalMask`, else the parent's. Its cells
- * already hold default dispositions with nothing pending, so `signalDefaults` (checked by
- * `snapshotSpawnSignals`) has nothing left to reset.
- */
-export function initializeSpawnSignals(
-  child: ControlCells,
-  parentMask: bigint,
-  attributes: SpawnSignalAttributes,
-): void {
-  const mask = attributes.signalMask ? signalSet(attributes.signalMask) : parentMask;
-  changeSignalMask(child, SignalMaskHow.SETMASK, mask);
+/** Give an unpublished child its parent's mask; its cells already hold default dispositions
+ * with nothing pending. Only the cells' creator calls this, once, before publication. */
+export function initializeSpawnSignals(child: ControlCells, parentMask: bigint): void {
+  changeSignalMask(child, SignalMaskHow.SETMASK, parentMask);
 }
 
 /** Exec keeps ignored signals and restores handled signals to their default action. */
@@ -294,29 +260,27 @@ export function execDefaultSignal(
 function signalDispositionUnchecked(state: ControlCells, signal: number): number {
   return controlLoad(state, signal) & DISPOSITION_MASK;
 }
-/** Classification and pending publication share one CAS, so registration cannot race delivery.
- * The same atomic read sees the blocked bit, so the classification it returns held at one
- * instant. A blocked signal stays pending whatever its disposition, as on Linux, since the
- * disposition may change before it is unblocked; an unblocked ignored one is discarded. */
+/** Publish one delivery through `updateCell`. A blocked signal stays pending whatever its
+ * disposition, as on Linux, since the disposition may change before it is unblocked; an
+ * unblocked ignored one is discarded. An unblocked terminating default is published and
+ * consumed by the same CAS, which authorizes the caller's claim. SIGKILL is not a cell
+ * delivery: it cannot be blocked, ignored or handled, and always claims. */
 export function publishSignal(
   state: ControlCells,
   signal: number,
 ): "default" | "ignore" | "handled" | "blocked" {
   checkedSignalNumber(signal);
   if (signal === Signal.SIGKILL) return "default";
-  for (;;) {
-    const previous = controlLoad(state, signal);
-    const disposition = previous & DISPOSITION_MASK;
+  const { previous, fatal } = updateCell(state, signal, (cell) => {
+    const disposition = cell & DISPOSITION_MASK;
     if (disposition > SignalDisposition.HANDLE)
       throw new ProcessError(ProcessErrno.INVAL, "invalid shared signal disposition");
-    const blocked = (previous & SIGNAL_BLOCKED) !== 0;
-    if (!blocked && !keepsPending(signal, disposition)) return "ignore";
-    // A terminating default that is not blocked acts at once; `claimsDefaultAction` is this
-    // load with this delivery pending.
-    if (!blocked && disposition === SignalDisposition.DEFAULT) return "default";
-    if (controlCas(state, signal, previous, previous | SIGNAL_PENDING) !== previous) continue;
-    return blocked ? "blocked" : "handled";
-  }
+    if (!(cell & SIGNAL_BLOCKED) && !keepsPending(signal, disposition)) return cell;
+    return cell | SIGNAL_PENDING;
+  });
+  if (fatal) return "default";
+  if (previous & SIGNAL_BLOCKED) return "blocked";
+  return (previous & DISPOSITION_MASK) === SignalDisposition.HANDLE ? "handled" : "ignore";
 }
 /** Clear before dispatch: removing a once handler must not reinterpret its delivered pending bit.
  * Keep the wake hint armed while another authoritative pending bit remains, including for WASI

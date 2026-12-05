@@ -31,7 +31,6 @@ import {
   type ProcessKind,
   type SpawnRequest,
 } from "../types.js";
-import { snapshotSpawnSignals } from "../signals.js";
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
 import { retainChildToken } from "../worker-pipes.js";
 import type { OwnerLaneView } from "./lane.js";
@@ -75,8 +74,6 @@ export interface OwnerSpawnRequest {
   readonly fds: DescriptorBinding[];
   readonly worker?: Readonly<Record<string, unknown>>;
   readonly cgroup?: string;
-  readonly signalMask?: readonly number[];
-  readonly signalDefaults?: readonly number[];
   /** One per child fd: which description it names and the guest-side rights to apply. */
   readonly bindings: WorkerDescriptorBinding[];
   /** One description per distinct source: a kernel fd, a pipe or PTY end, or a data token. */
@@ -359,7 +356,6 @@ function commit(
     prepared.request.job === 0,
     prepared.jobLifetime,
     prepared.processKind,
-    prepared.request,
   );
   const resources = prepared.resources.slice();
   for (let index = 0; index < prepared.kernelResources.length; index++) {
@@ -398,7 +394,6 @@ function snapshotRequest(
     fds: request.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
-    ...snapshotSpawnSignals(request),
   };
 }
 
@@ -482,7 +477,6 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     fds: copiedArray(request.fds, checkedFd),
     ...snapshotSpawnWorker(request.worker),
     ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
-    ...snapshotSpawnSignals(request),
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
     cells: copiedArray(request.cells, checkedCell),

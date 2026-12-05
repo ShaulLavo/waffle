@@ -1337,6 +1337,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         signals: runtimeProcess.signals,
         wake: runtimeProcess.wake,
         futexReady: groupMember.watchReady,
+        threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),
         createPty: (cols, rows) => runtimeProcess!.createPty(cols, rows),
         wait,

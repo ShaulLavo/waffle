@@ -50,8 +50,8 @@ import {
   defaultSignalTerminates,
   requestSignal,
   setSignalDisposition,
+  signalDisposition,
   signalMask,
-  snapshotSpawnSignals,
   signalPending,
   takeSignal,
   type SignalTransport,
@@ -166,6 +166,10 @@ export interface ProcessABIOptions {
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
+  /** A typed-thread member's row. Signal masks are per process and images that use them are
+   * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
+   * of its own. */
+  threadMember?: boolean;
 }
 
 /** Explicit default-action unwind; an unrelated WASM trap must never be treated as a signal. */
@@ -333,7 +337,9 @@ export class ProcessABI {
       signal: (signal, mode) => this.signal(signal!, mode!),
       default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
       signal_mask: (how, setPtr, oldPtr) =>
-        this.result(() => this.signalMask(how!, setPtr!, oldPtr!)),
+        this.result(() =>
+          options.threadMember ? -NOSYS : this.signalMask(how!, setPtr!, oldPtr!),
+        ),
       signal_pending: (ptr) =>
         this.result(() => {
           dataViewSetBigUint64(
@@ -474,14 +480,9 @@ export class ProcessABI {
         objectHasOwn(request, "jobLifetime") ||
         objectHasOwn(request, "worker") ||
         objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup") ||
-        objectHasOwn(request, "signalMask") ||
-        objectHasOwn(request, "signalDefaults")
+        objectHasOwn(request, "cgroup")
       )
-        throw new ProcessError(
-          ProcessErrno.INVAL,
-          "exec cannot select a job, worker, cgroup or spawn signal attributes",
-        );
+        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
       request = { ...request, job: 0 };
     }
     const object = request as Partial<SpawnRequest> | null;
@@ -514,7 +515,6 @@ export class ProcessABI {
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
     checkedCgroup(ownCgroup(object));
-    snapshotSpawnSignals(object);
     return object as SpawnRequest;
   }
   private exec(ptr: number, length: number): number {
@@ -919,6 +919,9 @@ export class ProcessABI {
     }
     try {
       checkedSignalNumber(signal);
+      // Mode 5 reads the disposition, so libc reports what an earlier image left, such as an
+      // ignore that exec kept.
+      if (mode === 5) return signalDisposition(this.options.signals.signalState, signal);
       if (
         !Number.isInteger(mode) ||
         mode < 0 ||

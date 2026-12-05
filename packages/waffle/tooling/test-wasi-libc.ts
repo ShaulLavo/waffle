@@ -154,7 +154,7 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "reactor-cwd.wasm"),
   ]);
-  await buildSignalFixtures(sysroot);
+  await buildSignalFixtures(sysroot, commandCwdObject);
   for (const name of ["command-cwd-c", "command-cwd-rust"]) {
     optimizeProgram(
       {
@@ -167,10 +167,11 @@ async function buildFixtures(): Promise<void> {
   }
 }
 
-// The signal guest links libc's signal calls; the abort guest calls abort alone. A guest still
-// built for the old emulation, with `-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal`, links the
-// same libc.a implementations: the define changes nothing and the archive is empty.
-async function buildSignalFixtures(sysroot: string): Promise<void> {
+// The signal guest links libc's signal calls; the abort guest calls abort alone, once as a
+// stock link and once as a Waffle command. A guest still built for the old emulation, with
+// `-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal`, links the same libc.a implementations: the
+// define changes nothing and the archive is empty.
+async function buildSignalFixtures(sysroot: string, commandCwdObject: string): Promise<void> {
   const clang = [
     join(sdk, "bin/clang"),
     "--target=wasm32-wasip1",
@@ -205,6 +206,14 @@ async function buildSignalFixtures(sysroot: string): Promise<void> {
       join(root, "abort-guest.wasm"),
     ]),
   );
+  await run(
+    clang.concat([
+      join(repo, "tests/fixtures/abort-guest.c"),
+      commandCwdObject,
+      "-o",
+      join(root, "abort-command.wasm"),
+    ]),
+  );
 }
 
 // The same source natively on Linux states the semantics the Waffle runs must match.
@@ -224,7 +233,7 @@ function runNativeSignalCases(): void {
   }
 }
 
-// Without a signal call, abort stays a trap on a stock WASI host.
+// Linked without waffle-command-cwd.o or a signal call, abort stays a trap on a stock WASI host.
 function runAbortGuest(path: string): void {
   const result = spawnSync(
     process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
@@ -331,6 +340,7 @@ const fixtureNames = [
   "reactor-cwd.wasm",
   "signal-guest.wasm",
   "abort-guest.wasm",
+  "abort-command.wasm",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -355,6 +365,7 @@ try {
       { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
       { routeId: "waffle-signal-guest", wasmPath: join(fixtures, "signal-guest.wasm") },
       { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
+      { routeId: "waffle-abort-command", wasmPath: join(fixtures, "abort-command.wasm") },
     ],
     { sdk },
   );

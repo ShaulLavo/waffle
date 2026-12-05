@@ -70,8 +70,9 @@ export interface WasiGuestVerification {
    * Verify the guest's `runtime_proc` imports in the final linked binary:
    * - `"none"`: no `runtime_proc` import at all and no `__waffle_abort`, so the guest still runs
    *   on a stock WASI host and `abort()` stays a trap.
-   * - `"signals"`: libc's signal calls are linked, so `abort()` reaches `__waffle_abort` and the
-   *   guest imports `runtime_proc.signal`, `signal_mask` and `signal_pending`.
+   * - `"signals"`: `abort()` reaches `__waffle_abort`, which imports `runtime_proc.signal` and
+   *   `signal_mask`. A Waffle command link (`waffle-command-cwd.o`) or any libc signal call
+   *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
    */
   readonly runtimeProc?: RuntimeProcVerification;
 }
@@ -658,7 +659,7 @@ function verifyCommandCwd(
   verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
 }
 
-const signalImports = ["signal", "signal_mask", "signal_pending"];
+const signalImports = ["signal", "signal_mask"];
 
 function runtimeProcImports(module: WebAssembly.Module): string[] {
   return WebAssembly.Module.imports(module)
@@ -748,7 +749,10 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
   verifyCommandCwd(path, sdk, module, names, options.commandCwd);
-  verifyRuntimeProc(path, module, names, options.runtimeProc);
+  // A Waffle command link resolves abort's SIGABRT hook whenever abort is linked.
+  const commandAbort = options.commandCwd === "shared" && names.has("abort");
+  const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
+  verifyRuntimeProc(path, module, names, runtimeProc);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(

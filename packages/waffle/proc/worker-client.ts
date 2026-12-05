@@ -82,12 +82,7 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js";
-import {
-  defaultSignalTerminates,
-  requestSignal,
-  snapshotSpawnSignals,
-  type SignalTransport,
-} from "./signals.js";
+import { defaultSignalTerminates, requestSignal, type SignalTransport } from "./signals.js";
 import {
   ExitCompletionError,
   ProcessErrno,
@@ -398,7 +393,6 @@ function snapshotSpawnRequest(
     fds: request.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
-    ...snapshotSpawnSignals(request),
   };
 }
 /**

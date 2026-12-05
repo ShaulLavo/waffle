@@ -142,15 +142,10 @@ export interface SpawnRequest {
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
   cgroup?: string;
-  /** The child's signal mask, as signal numbers. Omit to inherit the parent's
-   * (POSIX_SPAWN_SETSIGMASK). */
-  signalMask?: readonly number[];
-  /** Signals whose disposition starts at its default in the child (POSIX_SPAWN_SETSIGDEF). */
-  signalDefaults?: readonly number[];
 }
 export type ExecRequest = Omit<
   SpawnRequest,
-  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup" | "signalMask" | "signalDefaults"
+  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup"
 >;
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {

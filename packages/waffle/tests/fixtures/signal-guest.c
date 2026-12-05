@@ -12,6 +12,7 @@
 #define WAFFLE_IMPORT(name) \
   __attribute__((__import_module__("runtime_proc"), __import_name__(#name)))
 WAFFLE_IMPORT(spawn) int waffle_spawn(const char *request, int length);
+WAFFLE_IMPORT(exec) int waffle_exec(const char *request, int length);
 WAFFLE_IMPORT(job_of) int waffle_job_of(int pid);
 WAFFLE_IMPORT(wait_job) int waffle_wait_job(int job, int flags, int32_t *out);
 #else
@@ -30,7 +31,7 @@ static void count(int sig) {
 static void announce(int sig) {
   (void)sig;
   // A handler that returns: abort must still end the process with SIGABRT.
-  write(1, "handler\n", 8);
+  if (write(1, "handler\n", 8) != 8) _exit(4);
 }
 
 static void line(const char *text) {
@@ -127,27 +128,43 @@ static int abort_with(const char *how) {
   abort();
 }
 
-// The child reports its mask, then raises SIGTERM, whose disposition must be the default.
+// The child reports the mask it inherited, then raises SIGTERM, whose default ends it.
 static int spawned_child(void) {
   sigset_t set;
   sigprocmask(SIG_BLOCK, 0, &set);
-  printf("child int %d usr2 %d term %d\n", sigismember(&set, SIGINT), sigismember(&set, SIGUSR2),
-         sigismember(&set, SIGTERM));
+  printf("child usr2 %d term %d\n", sigismember(&set, SIGUSR2), sigismember(&set, SIGTERM));
   fflush(stdout);
   raise(SIGTERM);
   return 0;
 }
 
+// The replacement image reads the SIG_IGN it inherited, overrides it with a handler, restores
+// what it read, and the signal is still ignored.
+static int exec_ignore_child(void) {
+  struct sigaction inherited, previous;
+  if (sigaction(SIGTERM, 0, &inherited)) return 3;
+  printf("inherited %s\n", inherited.sa_handler == SIG_IGN ? "ignore" : "other");
+  struct sigaction action;
+  memset(&action, 0, sizeof action);
+  action.sa_handler = count;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGTERM, &action, &previous) || sigaction(SIGTERM, &previous, 0)) return 3;
+  raise(SIGTERM);
+  printf("still ignored %d\n", (int)handled);
+  return 0;
+}
+
 #ifdef __wasi__
-// One child of this program with argv[1] "child", optionally with an explicit mask of SIGINT,
-// and SIGTERM reset to its default. Returns how it ended: positive exit code or -signal.
-static int spawn_child(const char *self, int set_mask) {
+#define CHILD_FDS "\"fds\":[{\"child\":1,\"parent\":1},{\"child\":2,\"parent\":2}]"
+
+// One child of this program with argv[1] "child". Returns how it ended: positive exit code or
+// -signal.
+static int spawn_child(const char *self) {
   char request[512];
-  int length = snprintf(
-      request, sizeof request,
-      "{\"executable\":\"%s\",\"argv\":[\"%s\",\"child\"],\"env\":{},\"cwd\":\"/\",\"job\":-1,"
-      "\"fds\":[{\"child\":1,\"parent\":1},{\"child\":2,\"parent\":2}],%s\"signalDefaults\":[15]}",
-      self, self, set_mask ? "\"signalMask\":[2]," : "");
+  int length = snprintf(request, sizeof request,
+                        "{\"executable\":\"%s\",\"argv\":[\"%s\",\"child\"],\"env\":{},"
+                        "\"cwd\":\"/\",\"job\":-1," CHILD_FDS "}",
+                        self, self);
   int pid = waffle_spawn(request, length);
   if (pid <= 0) return 1000 - pid;
   int32_t out[2];
@@ -156,43 +173,47 @@ static int spawn_child(const char *self, int set_mask) {
   if (result) return 2000 - result;
   return out[0] == 1 ? -out[1] : out[1];
 }
+
+static void exec_self(const char *self, const char *mode) {
+  char request[512];
+  int length = snprintf(request, sizeof request,
+                        "{\"executable\":\"%s\",\"argv\":[\"%s\",\"%s\"],\"env\":{},"
+                        "\"cwd\":\"/\"," CHILD_FDS "}",
+                        self, self, mode);
+  waffle_exec(request, length);
+}
 #else
-static int spawn_child(const char *self, int set_mask) {
+static int spawn_child(const char *self) {
   (void)self;
-  posix_spawnattr_t attributes;
-  posix_spawnattr_init(&attributes);
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGTERM);
-  posix_spawnattr_setsigdefault(&attributes, &set);
-  short flags = POSIX_SPAWN_SETSIGDEF;
-  if (set_mask) {
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    posix_spawnattr_setsigmask(&attributes, &set);
-    flags |= POSIX_SPAWN_SETSIGMASK;
-  }
-  posix_spawnattr_setflags(&attributes, flags);
   char *argv[] = {"signal-guest", "child", 0};
   pid_t pid;
-  if (posix_spawn(&pid, "/proc/self/exe", 0, &attributes, argv, environ)) return 1000;
+  if (posix_spawn(&pid, "/proc/self/exe", 0, 0, argv, environ)) return 1000;
   int status;
   waitpid(pid, &status, 0);
   return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
 }
+
+static void exec_self(const char *self, const char *mode) {
+  (void)self;
+  char *argv[] = {"signal-guest", (char *)mode, 0};
+  execv("/proc/self/exe", argv);
+}
 #endif
 
-// Spawn attributes: SETSIGMASK replaces the inherited mask, otherwise the child inherits the
-// parent's; SETSIGDEF resets SIGTERM, which the parent ignores.
-static int spawn_attributes(const char *self) {
+// A spawned child inherits the parent's mask.
+static int spawn_inherits_mask(const char *self) {
   mask(SIG_BLOCK, SIGUSR2);
-  handle(SIGTERM, SIG_IGN);
-  int chosen = spawn_child(self, 1);
-  printf("chosen ended %d\n", chosen);
-  fflush(stdout);
-  int inherited = spawn_child(self, 0);
-  printf("inherited ended %d\n", inherited);
+  int ended = spawn_child(self);
+  printf("child ended %d\n", ended);
   return 0;
+}
+
+// An ignored signal stays ignored across exec.
+static int exec_keeps_ignore(const char *self) {
+  handle(SIGTERM, SIG_IGN);
+  exec_self(self, "exec-ignore-child");
+  line("exec failed");
+  return 1;
 }
 
 int main(int argc, char **argv) {
@@ -201,8 +222,10 @@ int main(int argc, char **argv) {
   if (!strcmp(mode, "blocked-handler")) return blocked_handler();
   if (!strcmp(mode, "disposition-change")) return disposition_change();
   if (!strncmp(mode, "abort-", 6)) return abort_with(mode + 6);
-  if (!strcmp(mode, "spawn")) return spawn_attributes(argv[0]);
+  if (!strcmp(mode, "spawn")) return spawn_inherits_mask(argv[0]);
   if (!strcmp(mode, "child")) return spawned_child();
+  if (!strcmp(mode, "exec-ignore")) return exec_keeps_ignore(argv[0]);
+  if (!strcmp(mode, "exec-ignore-child")) return exec_ignore_child();
   fprintf(stderr, "unknown case %s\n", mode);
   return 2;
 }

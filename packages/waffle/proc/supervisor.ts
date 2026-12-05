@@ -24,7 +24,6 @@ import {
   createSignalState,
   initializeSpawnSignals,
   signalMask,
-  snapshotSpawnSignals,
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
@@ -145,7 +144,6 @@ function snapshot(
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(spec.worker),
-    ...snapshotSpawnSignals(spec),
   };
 }
 
@@ -697,7 +695,10 @@ export class ProcessSupervisor {
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
-    initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n, request);
+    // An admitted child's cells were initialized and published by its directory owner, and
+    // may already hold a delivery: adoption takes them unchanged.
+    if (!admitted)
+      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
