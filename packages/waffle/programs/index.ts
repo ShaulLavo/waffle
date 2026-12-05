@@ -313,7 +313,7 @@ function programPaths(
   // Read the hook once: the route classified here is the route that runs.
   const hook = program.launch;
   const script = program.script;
-  const launch = script ? scriptLaunch(script, hook, options) : hook;
+  const launch = script ? scriptLaunch(program, script, hook, options) : hook;
   const interpreterDispatch =
     script !== undefined &&
     hook === undefined &&
@@ -535,6 +535,7 @@ function parentDirectory(path: string): string {
 }
 
 function scriptLaunch(
+  program: PackageProgram,
   script: NonNullable<PackageProgram["script"]>,
   hook: ProgramLaunch | undefined,
   options: InstallProgramsOptions,
@@ -543,8 +544,12 @@ function scriptLaunch(
   if (!launchInterpreter) throw new TypeError("Script programs require an interpreter launcher");
   const interpreter = script.interpreter;
   return (context, service) => {
-    const fallback: GuestLauncher = (next, host) => launchInterpreter(interpreter, next, host);
-    return hook ? hook(context, service, fallback) : fallback(context, service);
+    // The fallback runs the interpreter admitted for this launch, whatever context a hook forwards.
+    const admitted = context.interpreter;
+    const fallback: GuestLauncher = (next, host) =>
+      launchInterpreter(interpreter, { ...next, interpreter: admitted }, host);
+    if (!hook) return fallback(context, service);
+    return hook.call(program, context, service, fallback);
   };
 }
 

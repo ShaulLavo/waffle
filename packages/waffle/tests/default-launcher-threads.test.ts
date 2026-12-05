@@ -1,9 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createRuntime, type Runtime } from "../index.js";
+import { ExecutableRegistry } from "../proc/registry.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
-import { defineProgramPackage, installPrograms, type GuestLauncher } from "../programs/index.js";
+import {
+  defineProgramPackage,
+  installPrograms,
+  type GuestLauncher,
+  type PackageProgram,
+  type ProgramLaunch,
+} from "../programs/index.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
+import { wasiCat } from "./fixtures/wasi-cat.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
 
 const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const;
@@ -126,4 +134,72 @@ test("a package script with its own launch hook keeps that route", async () => {
   const shell = await createProgramShell(runtime, tables);
   expect(await shell.exec("/bin/hooked-script", ["hooked-script"])).toEqual(refused);
   expect(used).toEqual(["hook"]);
+});
+
+const ok = { kind: "exited", code: 0, status: 0 } as const;
+/** An ordinary interpreter and a script naming it, with the script's `launch` hook. */
+async function hookedScript(owner: Runtime, launch: ProgramLaunch) {
+  await owner.programs.onDemand(
+    defineProgramPackage({
+      name: "hooked",
+      programs: [
+        { path: "/bin/interpreter", source: async () => wasiCat() },
+        {
+          path: "/bin/hooked",
+          launch,
+          script: { interpreter: "/bin/interpreter", source: async () => "script payload\n" },
+        },
+      ],
+    }),
+  );
+  const shell = await createProgramShell(owner, tables);
+  return { exit: await shell.exec("/bin/hooked", ["hooked"]), output: shell.output.join("") };
+}
+
+test("a method-style script hook runs with its program as receiver", async () => {
+  runtime = createRuntime();
+  const seen: string[] = [];
+  const { exit, output } = await hookedScript(
+    runtime,
+    {
+      launch(this: PackageProgram, context, service, fallback) {
+        seen.push(this.path);
+        return fallback(context, service);
+      },
+    }.launch,
+  );
+  expect(exit).toEqual(ok);
+  expect(output).toContain("script payload");
+  expect(seen).toEqual(["/bin/hooked"]);
+});
+
+test("a script hook that builds a fresh context still runs the admitted interpreter", async () => {
+  runtime = createRuntime();
+  const { exit, output } = await hookedScript(runtime, (context, service, fallback) =>
+    // The forwarded context changes the launch, not which registration runs it.
+    fallback(
+      {
+        ...context,
+        request: { ...context.request, env: { GREETING: "hi" } },
+        interpreter: undefined,
+      },
+      service,
+    ),
+  );
+  expect(exit).toEqual(ok);
+  expect(output).toContain("script payload");
+});
+
+test("a standalone registry admits custom module and script registrations without launchers", async () => {
+  const registry = new ExecutableRegistry();
+  const module = await WebAssembly.compile(wasiCat());
+  registry.register("custom-module", { adapter: "custom", module, interruptible: false });
+  registry.register("custom-script", {
+    adapter: "custom-script",
+    script: { interpreter: "custom-module", prepare: async () => {} },
+  });
+  const checked = await registry.check("custom-script");
+  expect(checked).toMatchObject({ adapter: "custom-script", module });
+  const resolved = await registry.resolve("custom-script");
+  expect(resolved).toMatchObject({ kind: "module", adapter: "custom-script", module });
 });

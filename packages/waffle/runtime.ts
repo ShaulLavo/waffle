@@ -1391,6 +1391,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (!selected)
         throw new Error(`Interpreter was not admitted with this script: ${interpreter}`);
       const { adapter, execution } = selected;
+      if (!execution) throw new Error(`Unbound interpreter adapter: ${adapter}`);
       // A nested script's own dispatch takes the next admitted interpreter, if any.
       return execution.launch({
         ...context,

@@ -58,7 +58,8 @@ function symlinkExpansionBlocked(
 /** The registered interpreter that admission selected for a script, carried to its launch. */
 export interface AdmittedInterpreter {
   readonly adapter: string;
-  readonly execution: AdapterExecution;
+  /** Unset for a standalone registry's named adapter; only built-in dispatch requires it. */
+  readonly execution?: AdapterExecution;
   /** Set when the interpreter is itself a registered script. */
   readonly interpreter?: AdmittedInterpreter;
 }
@@ -514,7 +515,11 @@ export class ExecutableRegistry {
       ...selected,
       adapter: executable.adapter,
       execution: scriptExecution(executable.execution, selected.execution),
-      interpreter: admittedInterpreter(selected),
+      interpreter: Object.freeze({
+        adapter: selected.adapter,
+        execution: selected.execution,
+        interpreter: selected.interpreter,
+      }),
     });
     if (mode === "access") return { ...admitted, entry };
     const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
@@ -544,16 +549,6 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
-}
-
-/** Admission only selects guest interpreters, which always carry an execution. */
-function admittedInterpreter(selected: RegisteredModule): AdmittedInterpreter {
-  if (!selected.execution) throw new Error(`Unbound interpreter adapter: ${selected.adapter}`);
-  return Object.freeze({
-    adapter: selected.adapter,
-    execution: selected.execution,
-    ...(selected.interpreter ? { interpreter: selected.interpreter } : {}),
-  });
 }
 
 /** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
