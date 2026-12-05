@@ -11,7 +11,7 @@ import type { ServiceWorkerEntry } from "../storage-allocation.js";
 import { writeResult } from "./result-file.js";
 export { writeResult } from "./result-file.js";
 import { readReportBody, dispatchReports } from "./collector-fetch.js";
-import { HostDrive, type Every } from "./host-drive.js";
+import { HostDrive, type Every, type HostRun } from "./host-drive.js";
 import { HostConsumers } from "./owned-consumers.js";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -309,7 +309,8 @@ export type SuiteHost = {
   /** The wait between a document's state polls. */
   readonly pause: (ms: number) => Promise<void>;
 };
-const processSuiteHost: SuiteHost = {
+/** The process's own facilities. Tests spread it and replace the one they step. */
+export const processSuiteHost: SuiteHost = {
   timeout: (ms) => AbortSignal.timeout(ms),
   every: (ms, tick) => {
     const interval = setInterval(tick, ms);
@@ -666,6 +667,7 @@ export async function runPageSuiteWith<R>(
   };
   const execution: Execution = {
     decide,
+    every,
     conclude: (kind) => {
       if (executing) verdict ??= kind;
     },
@@ -795,7 +797,7 @@ export async function runPageSuiteWith<R>(
             },
             fixture.assetOwner,
             observation,
-            documentExecution && { decide, every },
+            documentExecution,
           )
         : undefined;
       if (host) hostCases.push(host);
@@ -1086,9 +1088,7 @@ function overdueCategory(category: string, overdue: string): string {
   return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
 /** The run's single terminal expiry decision, shared by every poller of an executing run. */
-type Execution = {
-  /** Settles the expiry once from the deadlines that have passed; later calls read it. */
-  readonly decide: () => string | undefined;
+type Execution = HostRun & {
   /** Settles a document deadline as the expiry unless one is already settled. */
   readonly conclude: (kind: string) => void;
   /** Arms the awaited document's result deadline until the returned disarm. */

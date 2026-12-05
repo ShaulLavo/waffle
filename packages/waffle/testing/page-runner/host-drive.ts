@@ -28,8 +28,12 @@ const everyInterval: Every = (ms, tick) => {
 };
 /** The run that owns a host case. */
 export type HostRun = {
-  /** Settles the run's terminal expiry; a passed run deadline aborts the case's signal. */
+  /**
+   * Settles the run's terminal expiry once from the deadlines that have passed, and returns it;
+   * later calls read it. A passed run deadline aborts the case's signal.
+   */
   readonly decide: () => string | undefined;
+  /** The run's periodic poll. */
   readonly every: Every;
 };
 function scriptPhases(mode: ScriptMode): string[] {
