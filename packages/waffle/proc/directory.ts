@@ -442,6 +442,8 @@ export function peekDirectoryProcess(
   directory: SharedArrayBuffer,
   pid: number,
 ): ReturnType<typeof directoryState> | undefined {
+  // Embedders can probe any number; one that is not an identity names no row.
+  if (!Number.isInteger(pid)) return undefined;
   const table = slotTable(directory, false);
   for (let slot = 0; slot < table.used; slot++) {
     if (slotToken(table, slot) !== packedControl(pid, 1)) continue;
@@ -561,6 +563,7 @@ export function peekDirectoryJob(
   directory: SharedArrayBuffer,
   id: number,
 ): ReturnType<typeof directoryJob> | undefined {
+  if (!Number.isInteger(id)) return undefined;
   const table = slotTable(directory, true);
   for (let slot = 0; slot < table.used; slot++) {
     if (slotToken(table, slot) !== packedControl(id, 1)) continue;

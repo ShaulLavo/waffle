@@ -789,7 +789,7 @@ export class WorkerProcessBroker {
     if (!supervisor) return;
     for (const root of this.directories.values()) {
       settleDirectoryJobLifetimes(root.directory);
-      // The group walk also finishes every sealed job it passes, claimant or not.
+      // The group walk also finishes every job already sealed when it passes, claimant or not.
       for (const group of directoryGroups(root.directory)) {
         const local = supervisor.job(group.id);
         const lifetime = local ? loadUnlessCollected(group.lifetime) : undefined;

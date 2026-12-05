@@ -1280,3 +1280,19 @@ test("a page pump finishes a sealed job whose consuming claimant never returned"
   f.broker.pump();
   expect(directoryJobs(f.transport.directory)).not.toContain(sealed.slot);
 });
+test("a page pump mirrors a shared ordinary disarm into the host job record", async () => {
+  const f = sharedFixture();
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerTransport = await f.admit();
+  const owner = f.client(ownerTransport);
+  await owner.spawnAsync(ownerPid, spec(true));
+  const child = await f.admit();
+  const job = workerProcessState(child).job;
+  expect(f.s.job(job)?.lifetimeState).toBe("attached");
+  // The owner's ordinary exit is published in the shared row; its exit notice is not routed.
+  claimOutcome(workerProcessState(ownerTransport).signals.outcome, { kind: "exited", code: 0 });
+  f.broker.pump();
+  expect(controlLoad(findDirectoryJob(f.transport.directory, job)!.lifetime)).toBe(2);
+  expect(f.s.job(job)?.lifetimeState).toBe("disarmed");
+  expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull();
+});
