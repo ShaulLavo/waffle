@@ -111,14 +111,29 @@ The unchanged line alone does not prove the owner: Git can keep a method's lines
 while rewriting the class boundary around it, so a method moved from one class to
 the next keeps its declaration line. For TypeScript and JavaScript the runner
 parses both revisions of each changed file with the TypeScript compiler API and
-records the classes, object literals and namespaces between each function and its
-parent function. An owner is the same when its own declaration line is unchanged,
-or when it keeps a name that no other owner of its kind has in either revision.
-A different owner, such as a renamed class, never pairs. When an owner cannot be
-proven, for example an anonymous object literal whose opening line changed, the
-pair is kept only for a name declared once in the file on each side. Rust and Go
-owners are not parsed, so there a repeated name, including closures, stays
-unmatched. These rows carry `unmatched-owner`.
+records the classes, object literals, namespaces and assignment targets between
+each function and its parent function. `X.prototype.run = function () {}` is owned
+by the target text `X.prototype.run`. Owners must keep their kind and name; a
+different name, such as a renamed class or an object bound to another variable
+above an unchanged opening brace, never pairs. A same-named owner is the same when
+its own declaration line is unchanged, or when no other owner of its kind has that
+name in either revision. When an owner cannot be proven, for example an anonymous
+object literal whose opening line changed, or a line where cccc reports more
+functions of one name than the parser finds there, the pair is kept only for a
+name declared once in the file on each side. Rust and Go owners are not parsed, so
+there a repeated name, including closures, stays unmatched. These rows carry
+`unmatched-owner`.
+
+Both revisions' text is read from the checkouts cccc scanned: the base from its
+temporary worktree before removal, the current side from the working tree. Lines
+are counted at `\n` only, as Git and cccc count them, so a U+2028 or U+2029 inside
+a string or comment does not shift the parser's lines.
+
+Known limits of the owner check: assignment targets are compared as written (`this.x` and `self.x` are different owners). Members added through
+`Object.defineProperty`, `Object.assign` or decorators that rename them are not
+attributed. Checkout filters that add or remove lines (smudge filters,
+`working-tree-encoding`) can shift the lines Git diffs from the lines cccc scans,
+which affects line pairing as a whole, not only owners.
 
 A declaration inside a changed hunk is never paired, even with a lone same-named
 function in the same hunk. cccc omits the class, object or impl that owns a member

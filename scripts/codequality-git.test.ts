@@ -222,11 +222,16 @@ test("line maps use literal text diffs only for modified paths with measured fun
   );
   const calls: string[][] = [];
   const read: string[] = [];
+  const readBase: string[] = [];
   const before = JSON.stringify({ comparison, current, base });
   const files = await readLineMaps(
     async (args) => {
       calls.push(args);
-      return args[0] === "cat-file" ? "base source" : "@@ -4 +4 @@\n-before\n+after\n";
+      return "@@ -4 +4 @@\n-before\n+after\n";
+    },
+    async (name) => {
+      readBase.push(name);
+      return "base source";
     },
     async (name) => {
       read.push(name);
@@ -251,11 +256,8 @@ test("line maps use literal text diffs only for modified paths with measured fun
     name,
   ];
   // Only TypeScript and JavaScript sources are read; their owners can be parsed.
-  expect(calls).toEqual([
-    diff(path),
-    ["cat-file", "--filters", `${baseRevision}:${path}`],
-    diff("src/base-only.rs"),
-  ]);
+  expect(calls).toEqual([diff(path), diff("src/base-only.rs")]);
+  expect(readBase).toEqual([path]);
   expect(read).toEqual([path]);
   expect(files.slice(0, 2).map(({ hunks }) => hunks)).toEqual([
     [{ oldStart: 4, oldCount: 1, newStart: 4, newCount: 1 }],
@@ -313,7 +315,8 @@ test("real Git preserves unusual names and maps NUL-containing source as text", 
     expect(comparison.sources.currentRevision).toBeUndefined();
     const measured = report(measuredFile(path));
     const readCurrent = (name: string) => readFile(join(directory, name), "utf8");
-    const files = await readLineMaps(git, readCurrent, comparison, measured, measured);
+    const readBase = (name: string) => git(["show", `${revision}:${name}`]);
+    const files = await readLineMaps(git, readBase, readCurrent, comparison, measured, measured);
     const mapped = files.find((entry) => entry.path === path);
     expect(mapped?.hunks).toEqual([{ oldStart: 3, oldCount: 1, newStart: 3, newCount: 1 }]);
     expect(mapped?.sources?.base).toContain("return 1;");

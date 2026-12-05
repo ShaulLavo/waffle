@@ -1,8 +1,11 @@
 import ts from "typescript-api";
 
-/** A class, object literal or namespace between a function and its nearest enclosing function. */
+/**
+ * A class, object literal, namespace or assignment target between a function and its nearest
+ * enclosing function. `X.prototype.run = function () {}` is owned by `X.prototype.run`.
+ */
 export interface OwnerSegment {
-  kind: "class" | "object" | "namespace";
+  kind: "class" | "object" | "namespace" | "assignment";
   /** Absent for an anonymous class expression or an object literal not bound to a name. */
   name?: string;
   /** Line of the owner's name, or of its opening token when it has none. */
@@ -58,6 +61,18 @@ function propertyName(name: ts.Node | undefined): string | undefined {
   return undefined;
 }
 
+/** The target a function, class or object literal is assigned to, past any parentheses. */
+function assignmentTarget(node: ts.Node): ts.Expression | undefined {
+  let value = node;
+  while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+  const parent = value.parent;
+  if (!ts.isBinaryExpression(parent) || parent.right !== value) return undefined;
+  const operator = parent.operatorToken.kind;
+  const assigns =
+    operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
+  return assigns ? parent.left : undefined;
+}
+
 /** The declaration that names an anonymous function or object literal, as cccc names it. */
 function bindingName(node: ts.Node): ts.Node | undefined {
   const parent = node.parent;
@@ -108,6 +123,22 @@ function sameSegments(left: OwnerPath, right: OwnerPath): boolean {
   );
 }
 
+/** Git and cccc count only `\n` as a line break; the parser also counts `\r`, U+2028 and U+2029. */
+function newlineLines(source: string): (position: number) => number {
+  const breaks: number[] = [];
+  for (let at = source.indexOf("\n"); at !== -1; at = source.indexOf("\n", at + 1)) breaks.push(at);
+  return (position) => {
+    let low = 0;
+    let high = breaks.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (breaks[middle]! < position) low = middle + 1;
+      else high = middle;
+    }
+    return low + 1;
+  };
+}
+
 interface Candidate {
   name: string | undefined;
   owners: OwnerPath;
@@ -121,15 +152,18 @@ export class SourceOwners {
 
   constructor(path: string, source: string, kind: ts.ScriptKind) {
     const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, kind);
-    const line = (node: ts.Node) =>
-      file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
-    const visit = (node: ts.Node, owners: OwnerPath): void => {
+    const lineAt = newlineLines(source);
+    const line = (node: ts.Node) => lineAt(node.getStart(file));
+    const assignment = (node: ts.Node): OwnerSegment | undefined => {
+      const target = assignmentTarget(node);
+      if (target === undefined) return undefined;
+      return { kind: "assignment", name: target.getText(file), line: line(target) };
+    };
+    const visit = (node: ts.Node, outer: OwnerPath): void => {
       const segment = ownerSegment(node, line);
-      if (segment?.name !== undefined) {
-        const key = JSON.stringify([segment.kind, segment.name]);
-        this.ownerNames.set(key, (this.ownerNames.get(key) ?? 0) + 1);
-      }
-      let inner = segment ? owners.concat(segment) : owners;
+      const owned = segment !== undefined || isFunctionNode(node);
+      const owners = owned ? this.within(outer, assignment(node)) : outer;
+      let inner = this.within(owners, segment);
       if (isFunctionNode(node)) {
         this.add(node, owners, line);
         inner = [];
@@ -137,6 +171,16 @@ export class SourceOwners {
       ts.forEachChild(node, (child) => visit(child, inner));
     };
     visit(file, []);
+  }
+
+  /** Extend a path by an owner, counting its name. */
+  private within(owners: OwnerPath, segment: OwnerSegment | undefined): OwnerPath {
+    if (segment === undefined) return owners;
+    if (segment.name !== undefined) {
+      const key = JSON.stringify([segment.kind, segment.name]);
+      this.ownerNames.set(key, (this.ownerNames.get(key) ?? 0) + 1);
+    }
+    return owners.concat(segment);
   }
 
   /** cccc reports a function on its name line; index the start line too for unnamed ones. */
@@ -151,11 +195,14 @@ export class SourceOwners {
     }
   }
 
-  /** The owners of the function cccc reports on this line, unless that is ambiguous. */
-  at(line: number, name: string): OwnerPath | undefined {
+  /**
+   * The owners of a function cccc reports on this line, given how many functions of this name it
+   * reports there. Each report needs its own parsed function, and all of them the same owners.
+   */
+  at(line: number, name: string, reports: number): OwnerPath | undefined {
     const found = (this.candidates.get(line) ?? []).filter((item) => item.name === name);
     const first = found[0];
-    if (first === undefined) return undefined;
+    if (first === undefined || found.length !== reports) return undefined;
     return found.every((item) => sameSegments(item.owners, first.owners))
       ? first.owners
       : undefined;
@@ -174,18 +221,21 @@ function compareSegment(
   unchanged: (line: number) => number | undefined,
 ): OwnerVerdict {
   if (before.kind !== after.kind) return "different";
+  // An object's line is its opening brace, which can stay unchanged while its name changes.
+  if (before.name !== after.name) {
+    return before.name === undefined || after.name === undefined ? "unproven" : "different";
+  }
   // The owner's own declaration line is unchanged text at the mapped position.
   if (unchanged(before.line) === after.line) return "same";
-  if (before.name === undefined || after.name === undefined) return "unproven";
-  if (before.name !== after.name) return "different";
+  if (before.name === undefined) return "unproven";
   const unique = baseOwners.uniqueName(before) && currentOwners.uniqueName(after);
   return unique ? "same" : "unproven";
 }
 
 /**
- * Whether two functions sit in the same classes, object literals and namespaces below their
- * matched parents. An owner is the same when its declaration line is unchanged, or when it keeps
- * a name no other owner of its kind has on either side.
+ * Whether two functions sit in the same classes, object literals, namespaces and assignment
+ * targets below their matched parents. An owner is the same when it keeps its kind and name and
+ * either its declaration line is unchanged or no other owner of its kind has that name.
  */
 export function compareOwners(
   before: OwnerPath,

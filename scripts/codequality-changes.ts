@@ -265,6 +265,20 @@ function repeatedNames(before: readonly FunctionEntry[], after: readonly Functio
   return repeated;
 }
 
+function lineKey({ line, name }: FunctionEntry): string {
+  return JSON.stringify([line, name]);
+}
+
+/** How many functions of each name cccc reports on each line. */
+function reportsPerLine(entries: readonly FunctionEntry[]): Map<string, number> {
+  const reports = new Map<string, number>();
+  for (const entry of entries) {
+    const key = lineKey(entry);
+    reports.set(key, (reports.get(key) ?? 0) + 1);
+  }
+  return reports;
+}
+
 class FileMatcher {
   readonly matched: FunctionMatch[] = [];
   readonly baseOnly: UnmatchedFunction[] = [];
@@ -272,6 +286,8 @@ class FileMatcher {
   private readonly base: Children;
   private readonly current: Children;
   private readonly repeated: Set<string>;
+  private readonly baseReports: Map<string, number>;
+  private readonly currentReports: Map<string, number>;
 
   constructor(
     before: readonly FunctionEntry[],
@@ -282,6 +298,8 @@ class FileMatcher {
     this.base = childrenOf(before);
     this.current = childrenOf(after);
     this.repeated = repeatedNames(before, after);
+    this.baseReports = reportsPerLine(before);
+    this.currentReports = reportsPerLine(after);
   }
 
   /** Match siblings under an already-matched pair of parents, then descend into each pair. */
@@ -334,8 +352,12 @@ class FileMatcher {
   private ownerVerdict(before: FunctionEntry, after: FunctionEntry): OwnerVerdict {
     if (this.owners === undefined) return "unproven";
     const { base, current } = this.owners;
-    const beforeOwners = base.at(before.line, before.name);
-    const afterOwners = current.at(after.line, after.name);
+    const beforeOwners = base.at(before.line, before.name, this.baseReports.get(lineKey(before))!);
+    const afterOwners = current.at(
+      after.line,
+      after.name,
+      this.currentReports.get(lineKey(after))!,
+    );
     if (beforeOwners === undefined || afterOwners === undefined) return "unproven";
     return compareOwners(beforeOwners, afterOwners, base, current, (line) =>
       this.lines.unchanged(line),

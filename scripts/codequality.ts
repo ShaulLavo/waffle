@@ -65,10 +65,17 @@ async function removeCheckout(root: string, checkout: string, temporary: string)
   await rm(temporary, { recursive: true, force: true });
 }
 
-async function compare(binary: string, root: string, config: string, mergeBase: string) {
+/** Scan the base in a temporary checkout and read from it before the checkout is removed. */
+async function compare<T>(
+  binary: string,
+  root: string,
+  config: string,
+  mergeBase: string,
+  inspect: (report: Report, checkout: string) => Promise<T>,
+) {
   const temporary = await realpath(await mkdtemp(join(tmpdir(), "codequality-")));
   const checkout = join(temporary, "base");
-  let report: Report | undefined;
+  let result: { report: Report; inspected: T } | undefined;
   const errors: unknown[] = [];
   try {
     await command(
@@ -77,7 +84,8 @@ async function compare(binary: string, root: string, config: string, mergeBase: 
       root,
     );
     // Only analyze the base's source. Run the current binary and configuration on both revisions.
-    report = await scan(binary, checkout, config);
+    const report = await scan(binary, checkout, config);
+    result = { report, inspected: await inspect(report, checkout) };
   } catch (error) {
     errors.push(error);
   }
@@ -94,8 +102,8 @@ async function compare(binary: string, root: string, config: string, mergeBase: 
     );
     throw new AggregateError(errors, messages.join("\n"));
   }
-  if (!report) throw new Error("Base analysis did not produce a report");
-  return report;
+  if (!result) throw new Error("Base analysis did not produce a report");
+  return result;
 }
 
 /** The base checkout always covers the whole repository, so the current scan must too. */
@@ -142,9 +150,17 @@ async function main() {
   const current = await scan(binary, root, config);
   let comparison: Comparison | undefined;
   if (metadata) {
-    const base = await compare(binary, root, config, metadata.mergeBase);
     const readCurrent = (path: string) => readFile(join(root, path), "utf8");
-    const files = await readLineMaps(git, readCurrent, metadata, current, base);
+    const { report: base, inspected: files } = await compare(
+      binary,
+      root,
+      config,
+      metadata.mergeBase,
+      (report, checkout) => {
+        const readBase = (path: string) => readFile(join(checkout, path), "utf8");
+        return readLineMaps(git, readBase, readCurrent, metadata, current, report);
+      },
+    );
     comparison = {
       base,
       changes: summarizeChanges(base, current, files),

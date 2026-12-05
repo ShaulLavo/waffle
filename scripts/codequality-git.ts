@@ -93,13 +93,16 @@ export async function readGitComparison(git: ReadGit, ref: string): Promise<GitC
   };
 }
 
+type ReadSource = (path: string) => Promise<string>;
+
 /**
  * Read each measured modified file's hunks and, where owners can be parsed, both revisions' text.
- * The base text goes through the same checkout filters as the scanned base worktree.
+ * Each side's text comes from the checkout cccc scanned, so both share its lines.
  */
 export async function readLineMaps(
   git: ReadGit,
-  readCurrent: (path: string) => Promise<string>,
+  readBase: ReadSource,
+  readCurrent: ReadSource,
   comparison: GitComparison,
   current: Report,
   base: Report,
@@ -136,7 +139,7 @@ export async function readLineMaps(
       continue;
     }
     const [baseSource, currentSource] = await Promise.all([
-      git(["cat-file", "--filters", `${comparison.mergeBase}:${file.path}`]),
+      readBase(file.path),
       readCurrent(file.path),
     ]);
     files.push({ ...file, hunks, sources: { base: baseSource, current: currentSource } });
