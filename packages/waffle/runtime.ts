@@ -151,6 +151,7 @@ export type RuntimeFilesystem = Omit<
   | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "endRuntimeDispose"
   | "drainForDisposal"
   | "stopWatches"
   | "mounts"
@@ -849,6 +850,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           throw error;
         },
       )
+      // A disposal that kept the filesystem keeps its kernel too: no deadline stops it later.
+      .finally(() => filesystem.endRuntimeDispose())
       .then(
         () => {
           disposalPreparation = undefined;

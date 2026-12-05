@@ -82,6 +82,11 @@ takeover leaves the owner running and returns `{ status: "busy", reason: "declin
 request asks again. Without a handler, a takeover releases at once. Give `requestTakeover` a
 `timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
 
+Disposing a runtime gives its filesystem kernel `filesystem.shutdownTimeoutMs` (default 10,000 ms)
+to finish, final flush included. A kernel still running then is terminated, which releases its
+workspace locks, and `dispose()` rejects saying writes it had not synced may be lost. Raise it for a
+workspace whose final flush takes longer.
+
 Requests that arrive while the owner is deciding join that decision, so the handler runs once per
 round. A runtime gives up all its workspaces together, so its handler is called once for each
 mounted workspace, in mount order, and one decline keeps them all. From the moment a request
