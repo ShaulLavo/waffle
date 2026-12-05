@@ -204,6 +204,7 @@ if (process.env.MATRIX_FAIL.split("|").includes("bootstrap-arrival:" + engines))
 const matrixEntry = `
 import { writeFileSync } from "node:fs";
 let failures = [];
+await Bun.sleep(Number(process.env.MATRIX_START_DELAY_MS ?? 0));
 try {
   await import("./test-browser.ts");
 } catch (error) {
@@ -374,11 +375,21 @@ class DiscoveryTimeout extends Error {
   }
 }
 
+/** Settles once the entry's failure report exists; rejects if none appears within `ms`. */
+async function reportWritten(root: string, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!(await Bun.file(join(root, "failures.json")).exists())) {
+    if (Date.now() >= deadline) throw Error(`no failure report within ${ms} ms`);
+    await Bun.sleep(10);
+  }
+}
+
 async function discoverCommands(
   group: string | undefined,
   failingRunner?: string,
   extraEnv?: Record<string, string | undefined>,
-  limitMs = MATRIX_LIMIT_MS,
+  /** Stall the entry after its report and stop it this long after that report exists. */
+  stallAfterReportMs?: number,
 ): Promise<{
   commands: string[];
   failures: unknown;
@@ -423,8 +434,12 @@ export async function runBrowserSuite(command) {
         WAFFLE_BROWSER_GROUP: group,
         MATRIX_FAIL: failingRunner ?? "",
         ...extraEnv,
+        MATRIX_STALL_AFTER_REPORT: stallAfterReportMs === undefined ? undefined : "1",
       },
-      timeoutMs: limitMs,
+      timeoutMs: stallAfterReportMs ?? MATRIX_LIMIT_MS,
+      // A stall's short deadline starts at its report, so a slow start cannot expire it first.
+      timeoutStartsAfter:
+        stallAfterReportMs === undefined ? undefined : reportWritten(root, MATRIX_LIMIT_MS),
     });
     const result = await entry.result.catch((error: unknown) => {
       if (error instanceof CommandCleanupError) cleanupError = error;
@@ -435,7 +450,7 @@ export async function runBrowserSuite(command) {
     if (result.timedOut) {
       const report = Bun.file(join(root, "failures.json"));
       throw new DiscoveryTimeout(
-        limitMs,
+        stallAfterReportMs ?? MATRIX_LIMIT_MS,
         (await report.exists()) ? await report.json() : undefined,
       );
     }
@@ -569,15 +584,20 @@ test("an unknown CI shard fails before dispatch", async () => {
   expect(result.failures).toEqual(["Error: Unknown WAFFLE_BROWSER_GROUP: unknown"]);
 });
 
-/** The deliberate deadline for a stand-in entry that never exits; it bounds a hang, not a speed. */
-const STALLED_ENTRY_LIMIT_MS = 2_000;
+/**
+ * The deliberate deadline for a stand-in entry that never exits, counted from its report; it
+ * bounds a hang, not a speed. The entry's start is held back longer than this, so a deadline
+ * counted from spawn would expire before the report and fail the test.
+ */
+const STALL_AFTER_REPORT_MS = 2_000;
+const STALLED_START_DELAY_MS = 3_000;
 
 test("discovery rejects an entry that hangs after writing the expected failure report", async () => {
   const stalled = discoverCommands(
     "unknown",
     undefined,
-    { MATRIX_STALL_AFTER_REPORT: "1" },
-    STALLED_ENTRY_LIMIT_MS,
+    { MATRIX_START_DELAY_MS: String(STALLED_START_DELAY_MS) },
+    STALL_AFTER_REPORT_MS,
   );
   const error = await stalled.then(
     () => undefined,
