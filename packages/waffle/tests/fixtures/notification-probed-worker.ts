@@ -1,5 +1,5 @@
 import "../../browser/notification-worker.js";
-import type { NotificationConnection } from "../../browser/notification-relay.js";
+import type { NotificationRelayControl } from "../../browser/notification-relay.js";
 import type { NotificationBlockingRequest } from "../../browser/notification-blocking-wait.js";
 
 // Keep the production handler, including its real blocking child Workers. Probes
@@ -20,10 +20,14 @@ Worker.prototype.postMessage = function (
   }
   return Reflect.apply(send, this, [message, options]);
 };
-/** Source-wait completions held from the relay while `holding`, in arrival order. */
+/** While `holding`, source-wait completions are held from the relay in arrival order. */
 let holding = false;
 const held: { worker: Worker; event: MessageEvent }[] = [];
 const handlers = new WeakMap<Worker, ((event: MessageEvent) => void) | null>();
+/** The relay connection whose blocking waits each child Worker serves. */
+const owners = new WeakMap<Worker, number>();
+/** The connection whose port message the relay is handling; it creates children lazily there. */
+let handling: number | undefined;
 const workerHandler = workerOnmessage();
 Object.defineProperty(Worker.prototype, "onmessage", {
   configurable: true,
@@ -31,16 +35,20 @@ Object.defineProperty(Worker.prototype, "onmessage", {
     return handlers.get(this) ?? null;
   },
   set(this: Worker, value: ((event: MessageEvent) => void) | null) {
+    if (handling !== undefined && !owners.has(this)) owners.set(this, handling);
     handlers.set(this, value);
     workerHandler.set!.call(this, value ? (event: MessageEvent) => deliver(this, event) : null);
   },
 });
 
-/** Passes a blocking child Worker's completion to the relay, or holds it for `release`. */
+/** Passes a blocking child Worker's completion to the relay, or holds it. The first completion
+ * held for each connection is announced as `held-<connection>`. */
 function deliver(worker: Worker, event: MessageEvent): void {
   if (!holding) return handlers.get(worker)?.(event);
+  const owner = owners.get(worker);
+  if (!held.some((entry) => owners.get(entry.worker) === owner))
+    globalThis.postMessage({ type: `held-${owner}` });
   held.push({ worker, event });
-  if (held.length === 1) globalThis.postMessage({ type: "held" });
 }
 
 function workerOnmessage(): PropertyDescriptor {
@@ -57,11 +65,11 @@ globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
 }) as typeof setTimeout;
 
 globalThis.onmessage = (
-  event: MessageEvent<NotificationConnection | NotificationBlockingRequest | { probe: string }>,
+  event: MessageEvent<NotificationRelayControl | NotificationBlockingRequest | { probe: string }>,
 ) => {
   const data = event.data;
   if (!("probe" in data)) {
-    if ("port" in data) answerSyncs(data.port);
+    if ("port" in data) answerSyncs(data.id, data.port);
     if (production) Reflect.apply(production, globalThis, [event]);
     return;
   }
@@ -72,19 +80,29 @@ globalThis.onmessage = (
     return;
   }
   if (data.probe === "hold") holding = true;
-  if (data.probe === "release") return report("release", undefined, release());
+  if (data.probe === "drain") return report("drain", undefined, drain());
+  if (data.probe === "open") open();
   report(data.probe);
 };
 
-/** Delivers every held completion and returns how many there were. */
-function release(): number {
+/** Stops holding and delivers everything still held. */
+function open(): void {
   holding = false;
-  const released = held.splice(0);
-  for (const { worker, event } of released) handlers.get(worker)?.(event);
-  return released.length;
+  drain();
 }
 
-function report(type: string, elapsed?: number, released?: number): void {
+/** Delivers the completions held so far, by connection, while later ones stay held. */
+function drain(): Record<string, number> {
+  const delivered: Record<string, number> = {};
+  for (const { worker, event } of held.splice(0)) {
+    const owner = String(owners.get(worker));
+    delivered[owner] = (delivered[owner] ?? 0) + 1;
+    handlers.get(worker)?.(event);
+  }
+  return delivered;
+}
+
+function report(type: string, elapsed?: number, delivered?: Record<string, number>): void {
   globalThis.postMessage({
     type,
     registrations,
@@ -92,7 +110,7 @@ function report(type: string, elapsed?: number, released?: number): void {
     sources: Array.from(sources.values()),
     elapsed,
     held: held.length,
-    released,
+    delivered,
   });
 }
 
@@ -100,7 +118,7 @@ const portHandler = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onme
 
 /** Answers `{ type: "probe-sync" }` on a connection's own port, in order with its other
  * requests: the reply proves the production relay has handled every earlier message. */
-function answerSyncs(port: MessagePort): void {
+function answerSyncs(id: number, port: MessagePort): void {
   let handler: ((event: MessageEvent) => void) | null = null;
   Object.defineProperty(port, "onmessage", {
     configurable: true,
@@ -109,16 +127,31 @@ function answerSyncs(port: MessagePort): void {
       handler = value;
       portHandler.set!.call(
         port,
-        syncing(port, () => handler),
+        syncing(id, port, () => handler),
       );
     },
   });
 }
 
 /** Forwards every message except a sync request, which it answers on the same port. */
-function syncing(port: MessagePort, handler: () => ((event: MessageEvent) => void) | null) {
+function syncing(
+  id: number,
+  port: MessagePort,
+  handler: () => ((event: MessageEvent) => void) | null,
+) {
   return (event: MessageEvent) => {
-    if ((event.data as { type?: unknown } | null)?.type !== "probe-sync") return handler()?.(event);
+    if ((event.data as { type?: unknown } | null)?.type !== "probe-sync")
+      return owned(id, handler(), event);
     port.postMessage({ type: "synced", registrations });
   };
+}
+
+/** Runs a connection's port handler, tagging any blocking child Worker it creates. */
+function owned(id: number, handler: ((event: MessageEvent) => void) | null, event: MessageEvent) {
+  handling = id;
+  try {
+    handler?.(event);
+  } finally {
+    handling = undefined;
+  }
 }

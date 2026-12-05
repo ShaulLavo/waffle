@@ -213,11 +213,11 @@ async function relayTraffic(
     const initialSources = values();
     second = await secondGuest(worker, sources);
     const sequence = Atomics.load(state, 0);
-    // Hold the relay's source-wait completions, so a wake is in flight while traffic and both
-    // probes make progress. Neither may stand in for the relay's publication.
+    // Hold the relay's source-wait completions, so a wake for this guest is in flight while
+    // traffic and both probes make progress. Neither may stand in for the relay's publication.
     await probe(worker, notices, "hold");
     await start();
-    await notices.wait("held");
+    await notices.wait("held-1");
     const initialOps = Atomics.load(progress, 3);
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
@@ -226,12 +226,15 @@ async function relayTraffic(
     const control = await notices.wait("control");
     const controlMs = performance.now() - controlStart;
     const timer = await notices.wait("timer");
-    await moved(progress, 3, initialOps, "traffic did not remain active during probes");
+    await moved(progress, 3, initialOps, "traffic made no further progress before release");
     check(Atomics.load(state, 0) === sequence, "relay published without a source completion");
-    const released = await probe(worker, notices, "release");
-    check(Number(released.released) > 0, "relay held no source completion");
-    // Traffic keeps running until the released completion wakes the parked guest.
+    // Deliver only the completions held so far; later ones stay held, so the wake must come
+    // from a completion that was held through the probes.
+    const drained = await probe(worker, notices, "drain");
+    const delivered = drained.delivered as Record<string, number>;
+    check((delivered["1"] ?? 0) > 0, "relay held no source completion for this guest");
     await moved(state, 0, sequence, "actual relay did not forward sustained traffic");
+    await probe(worker, notices, "open");
     check(
       sources.every(
         (cells, index) => Atomics.load(cells, index === 0 ? 3 : 0) !== initialSources[index],
@@ -264,7 +267,7 @@ async function relayTraffic(
       controlMs,
       disposeMs,
       timer,
-      released: released.released,
+      delivered,
       idle: quiet,
       coverage,
     };
