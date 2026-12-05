@@ -373,6 +373,19 @@ const cases: Record<string, Case> = {
     },
     argv: ["stash", "pop"],
   },
+  // Both sides deleted the gitlink, so native's merge leaves the deletion staged and applies `f`.
+  "stash pop keeps a gitlink deletion staged that the stash made too": {
+    setup(git, dir) {
+      base(git, dir);
+      git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},sub`);
+      git("commit", "-qm", "submodule");
+      git("rm", "-q", "--cached", "sub");
+      write(dir, "f", "f\nstashed\n");
+      git("stash", "-q");
+      git("rm", "-q", "--cached", "sub");
+    },
+    argv: ["stash", "pop"],
+  },
   "stash push resets a retargeted symbolic link": {
     setup(git, dir) {
       base(git, dir, () => symlinkSync("f", join(dir, "link")));
@@ -1120,6 +1133,46 @@ test("stash pop over a staged submodule deletion keeps the index and the stash, 
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+/**
+ * Native's checkout writes a path whose mode the merge takes from the index once, unlinked and
+ * created with that mode. Waffle checks the merged tree out the same way, so an error on a second
+ * write of the file, which it used to make, cannot leave the file missing or unstage its mode.
+ */
+test("stash pop over a staged chmod +x writes the file once, as native Git does", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    stagedModeOver(git, fixture, 0o644, 0o755);
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const failing = failingSecondWrite(join(ours, "f"));
+    const result = await waffle(ours, ["stash", "pop"], failing.filesystem);
+    const native = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(failing.written.count, 1);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** `nodeGitFilesystem` failing a second write of `file` with EIO, counting the writes. */
+function failingSecondWrite(file: string) {
+  const written = { count: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.writeFile = (path, data, options) => {
+    if (path !== file) return nodeGitFilesystem.promises.writeFile(path, data, options);
+    written.count++;
+    if (written.count > 1) return Promise.reject(Object.assign(new Error(`EIO: ${path}`), { code: "EIO" }));
+    return nodeGitFilesystem.promises.writeFile(path, data, options);
+  };
+  return { written, filesystem: { ...nodeGitFilesystem, promises } };
+}
 
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {
