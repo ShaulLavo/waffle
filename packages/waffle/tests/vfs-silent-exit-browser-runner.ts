@@ -81,6 +81,7 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
       await fixture.kernelExit({ forgedHint: true }),
       await fixture.kernelExit({ embedder: true }),
       await fixture.kernelStartupWithoutHandshake(),
+      await fixture.refusedStartupDisposal(),
       fixture.kernelStartupWithoutExitProof(),
     ];
   });
@@ -95,6 +96,7 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "forged kernel exit hint",
     "embedder kernel keeps its lanes",
     "cancel kernel admission",
+    "refused startup disposal",
     "kernel startup without exit proof",
     "kernel exit proof deadline",
   ];

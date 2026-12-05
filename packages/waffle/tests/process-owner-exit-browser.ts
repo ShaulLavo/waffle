@@ -283,6 +283,42 @@ export async function kernelExit({ forgedHint = false, embedder = false } = {}) 
   }
 }
 
+/**
+ * @browserEntry A kernel that refused startup is terminated at once. Disposal must not ask it to
+ * shut down: a terminated Worker never answers, even before its exit is proven.
+ */
+export async function refusedStartupDisposal() {
+  const { platform } = boundedLedger();
+  // The real kernel refuses `init` with EINVAL for a negative tmpfs budget.
+  const runtime = createRuntime({
+    sharedMemory: platform,
+    workers: { fs: "/fs-worker.js" },
+    filesystemBudget: { tmpfsBytes: -1 },
+  });
+  const guard = Symbol.for("waffle.runtime.owner");
+  const startupError: unknown = await runtime.filesystem.ready().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  const outcome: { done?: boolean; error?: unknown } = {};
+  const disposed = runtime.dispose();
+  void disposed.then(
+    () => (outcome.done = true),
+    (error: unknown) => Object.assign(outcome, { done: true, error }),
+  );
+  try {
+    await until(() => !!outcome.done, "Disposal waited on a refused, terminated kernel");
+    return {
+      startupRefused: /Invalid tmpfs memory budget/.test(String(startupError)),
+      disposalSettled: outcome.error === undefined || outcome.error === startupError,
+      guardReleased: !Reflect.has(globalThis, guard),
+    };
+  } finally {
+    await disposed.catch(() => {});
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
 /** @browserEntry Dispose a live kernel whose initial lifetime handshake never arrived. */
 export async function kernelStartupWithoutHandshake() {
   const { platform } = boundedLedger();

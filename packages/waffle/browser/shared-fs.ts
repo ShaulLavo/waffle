@@ -901,7 +901,7 @@ export class SharedFilesystem {
 
   /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
   exitSpawned(pid: number): Promise<void> {
-    if (this.kernelStopped) return Promise.resolve();
+    if (this.kernelHalted) return Promise.resolve();
     return this.released(this.track(this.kernelReleasing(pid, this.host.exitProcess(pid))));
   }
 
@@ -918,7 +918,7 @@ export class SharedFilesystem {
 
   /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
   fenceSpawnPort(tag: number): Promise<void> {
-    if (this.kernelStopped) return Promise.resolve();
+    if (this.kernelHalted) return Promise.resolve();
     return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
@@ -1066,7 +1066,7 @@ export class SharedFilesystem {
     this.cancelUnsentStartup();
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
-    if (!this.kernelStopped && !this.ownershipLost) {
+    if (!this.kernelHalted && !this.ownershipLost) {
       void this.host.cancelLockWaits().catch(() => {});
     }
   }
@@ -1124,9 +1124,9 @@ export class SharedFilesystem {
     // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
     const abandoned = this.startupPending() ? this.host.dispose() : undefined;
     await this.joinAdmitted();
-    // A lost owner cannot be asked; a refused startup's kernel, if still live, still can.
+    // A lost owner or a terminated kernel cannot be asked; a refused startup's live kernel can.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped && !this.ownershipLost) await this.host.dispose();
+    else if (!this.kernelHalted && !this.ownershipLost) await this.host.dispose();
   }
 
   /**
@@ -1148,7 +1148,7 @@ export class SharedFilesystem {
   }
 
   private startupPending(): boolean {
-    return this.vfs.persistent && this._state.status === "opening" && !this.kernelStopped;
+    return this.vfs.persistent && this._state.status === "opening" && !this.kernelHalted;
   }
 
   /**
@@ -1182,6 +1182,14 @@ export class SharedFilesystem {
     const settled = () => deadline.settled();
     this.kernelExit.then(settled, settled);
     return this.kernelExit;
+  }
+
+  /**
+   * The kernel was terminated: it answers no request any more, even while its exit is unproven.
+   * Only `kernelStopped` lets backing go.
+   */
+  private get kernelHalted(): boolean {
+    return this.kernelStopped || this.kernelExit !== undefined;
   }
 
   /** Whether the kernel's exit is proven and the OPFS I/O Worker stopped. */
