@@ -163,11 +163,9 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
-  for (const path of untracked)
-    if (path.endsWith("/")) await warn(context, `Ignoring path ${path}\n`);
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const savedUntracked = includeUntracked ? files : undefined;
+  const savedUntracked = includeUntracked ? untracked : undefined;
   const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
@@ -195,7 +193,10 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
-  /** The untracked files to save, with `-u`; even none give the stash its third parent. */
+  /**
+   * The untracked rows, with `-u`; even none give the stash its third parent. A repository's
+   * row, `sub/`, is only reported, as native's `update-index` ignores it.
+   */
   untracked: readonly string[] | undefined,
   message: string,
   /** The exit status of a refusal: 1 for bare `git stash`, 128 for `git stash push`. */
@@ -208,10 +209,16 @@ async function snapshot(
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
   const parent = [head, index];
-  // Native saves the untracked files first, then adds the tracked ones in index order.
+  // Native saves the untracked files first, then adds the tracked ones in index order. Its
+  // `update-index` takes the untracked paths in order, so a refusal before `sub/` stops it
+  // without the `Ignoring path` line, and a warning comes first.
   if (untracked) {
     const files = new Map<string, TreeFile>();
     for (const filepath of untracked.toSorted(byteOrder)) {
+      if (filepath.endsWith("/")) {
+        await warn(context, `Ignoring path ${filepath}\n`);
+        continue;
+      }
       const refused = "Cannot save the untracked files";
       files.set(filepath, await savedBlob(context, filepath, undefined, refused, failure));
     }

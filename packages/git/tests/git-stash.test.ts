@@ -185,6 +185,17 @@ const mixedBeside = (path: string, safecrlf: string) => (git: Native, dir: strin
   write(dir, path, "a\r\nb\n");
 };
 
+/**
+ * `setup` with an untracked repository `z-nested` beside it. Native's `update-index` takes the
+ * untracked paths in order, so `loose`'s refusal stops it before `Ignoring path z-nested/`, and
+ * `loose`'s warning comes first.
+ */
+const besideNested = (setup: (git: Native, dir: string) => void) => (git: Native, dir: string) => {
+  setup(git, dir);
+  git("init", "-q", "-b", "main", "z-nested");
+  git("-C", "z-nested", "commit", "-q", "--allow-empty", "-m", "nested");
+};
+
 const gitlinkClashes: readonly (readonly [string, (git: Native, dir: string) => void])[] = [
   ["HEAD's file left by rm --cached", cachedClash],
   ["mixed line endings with core.safecrlf true", mixedEndings("true")],
@@ -193,6 +204,14 @@ const gitlinkClashes: readonly (readonly [string, (git: Native, dir: string) => 
   ["a tracked sub.a with mixed endings and core.safecrlf warn", mixedBeside("sub.a", "warn")],
   ["an untracked loose with mixed endings and core.safecrlf true", mixedBeside("loose", "true")],
   ["an untracked loose with mixed endings and core.safecrlf warn", mixedBeside("loose", "warn")],
+  [
+    "an untracked loose before a nested z-nested and core.safecrlf true",
+    besideNested(mixedBeside("loose", "true")),
+  ],
+  [
+    "an untracked loose before a nested z-nested and core.safecrlf warn",
+    besideNested(mixedBeside("loose", "warn")),
+  ],
   [
     "HEAD's file the nested repository tracks and edits",
     (git, dir) => {
@@ -256,36 +275,36 @@ function untouchedState(dir: string) {
   };
 }
 
+/** A repository at `scratch/who` that `setup` prepared. */
+function clashRepository(scratch: string, who: string, setup: (git: Native, dir: string) => void) {
+  const dir = join(scratch, who);
+  mkdirSync(dir);
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  setup(git, dir);
+  return dir;
+}
+
 for (const [name, setup] of gitlinkClashes)
   for (const argv of [["stash"], ["stash", "push"], ["stash", "push", "-u"]])
     test(`${argv.join(" ")} refuses a staged gitlink over ${name}`, async () => {
       const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-"));
       try {
-        const results = [];
-        for (const who of ["native", "waffle"]) {
-          const dir = join(scratch, who);
-          mkdirSync(dir);
-          const git = nativeIn(dir);
-          git("init", "-q", "-b", "main");
-          setup(git, dir);
-          if (who === "native") {
-            const run = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
-            results.push(refusal(dir, run));
-            continue;
-          }
-          // Native rewrites its index's cached stat data, so only Waffle's is compared raw.
-          const before = untouchedState(dir);
-          const run = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
-            argv,
-            cwd: dir,
-            env: environment,
-          });
-          assert.deepEqual(untouchedState(dir), before);
-          results.push(refusal(dir, run));
-        }
+        const native = clashRepository(scratch, "native", setup);
+        const ran = spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
+        const expected = refusal(native, ran);
         // Bare `git stash` exits 1, `git stash push` 128.
-        assert.equal(results[0]!.status, argv.length === 1 ? 1 : 128);
-        assert.deepEqual(results[1], results[0]);
+        assert.equal(expected.status, argv.length === 1 ? 1 : 128);
+        const ours = clashRepository(scratch, "waffle", setup);
+        // Native rewrites its index's cached stat data, so only Waffle's is compared raw.
+        const before = untouchedState(ours);
+        const run = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+          argv,
+          cwd: ours,
+          env: environment,
+        });
+        assert.deepEqual(untouchedState(ours), before);
+        assert.deepEqual(refusal(ours, run), expected);
       } finally {
         rmSync(scratch, { recursive: true, force: true });
       }
