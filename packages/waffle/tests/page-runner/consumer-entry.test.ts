@@ -421,23 +421,25 @@ test("a completed run stops its execution watchdog before slow bounded teardown"
     expect(result.failures).toEqual([]);
     expect(d.stopCalls).toBe(1);
   }));
+/** The late report the host refused, by kind. */
+type LateRejection = { kind: string; error: string };
 /**
  * A page whose result arrives after a mocked-clock delay. Its late report can race the host's
  * deadline: the host may cut the document off first and reject it with 410, which is the
  * outcome under test, so the rejection is recorded, never left unhandled to end the test while
- * its run continues. Once the host navigates away, the old page reports nothing more.
+ * its run continues. Once the host navigates away or the fake halts, the old page's requests are
+ * aborted and it reports nothing more.
  *
- * With `holdUntilNavigation`, the page sends `doc-complete` only as the host navigates away. The
- * host navigates to its cleanup document only after it has cut the case document off, so that
- * report always meets the cutoff.
+ * With `holdUntilNavigation`, the page sends `case-end` before the clock can reach the cutoff,
+ * then holds `doc-complete` until the host navigates away. The host navigates to its cleanup
+ * document only after it has cut the case document off, so that report always meets the cutoff.
  */
 class ClockDriver extends FakeDriver {
   pending: Promise<void> | undefined;
-  lateRejection: unknown;
+  lateRejection: LateRejection | undefined;
+  private reporting = "";
   private generation = 0;
-  private ended = false;
-  private readonly cancelled = Promise.withResolvers<void>();
-  private held: PromiseWithResolvers<void> | undefined;
+  private gate: PromiseWithResolvers<void> | undefined;
   constructor(
     readonly clock: { now: number },
     readonly navigation: number,
@@ -446,42 +448,48 @@ class ClockDriver extends FakeDriver {
   ) {
     super("pass", { list: { ids: [id] }, result: true });
   }
-  /** Ends the page in real time: it reports nothing more, and `pending` settles now. */
-  cancel(): void {
-    this.ended = true;
-    this.cancelled.resolve();
+  override halt(): void {
+    super.halt();
+    this.gate?.resolve();
   }
-  override async navigate(url: string): Promise<void> {
-    if (this.held) {
-      this.held.resolve();
+  override async navigate(url: string, signal?: AbortSignal): Promise<void> {
+    // A page holding its report sends it as the host navigates away, then the page is left.
+    if (this.gate) {
+      this.gate.resolve();
       await this.pending;
     }
     this.generation++;
-    return super.navigate(url);
+    return super.navigate(url, signal);
   }
   protected override async run(role: unknown, request: unknown): Promise<void> {
     if (role !== "case") return super.run(role, request);
     await this.send({ kind: "case-start", caseId: id });
     this.clock.now += this.navigation;
-    const published = this.publish(this.generation).catch((error: unknown) => {
-      this.lateRejection = error;
+    // The gate is armed before the clock can reach the cutoff.
+    if (this.holdUntilNavigation) this.gate = Promise.withResolvers<void>();
+    this.pending = this.publish(this.generation).catch((error: unknown) => {
+      // A left page's aborted request is not a refusal by the host.
+      if (error instanceof Error && error.name === "AbortError") return;
+      this.lateRejection = { kind: this.reporting, error: String(error) };
     });
-    this.pending = Promise.race([published, this.cancelled.promise]);
   }
-  private live(generation: number): boolean {
-    return !this.ended && generation === this.generation;
+  private async report(body: Body): Promise<void> {
+    this.reporting = body.kind;
+    await this.send(body);
   }
   private async publish(generation: number): Promise<void> {
     await Bun.sleep(35);
-    this.clock.now += this.resultDelay;
-    if (!this.live(generation)) return;
-    await this.send({ kind: "case-end", caseId: id, status: "pass", result: true });
-    if (this.holdUntilNavigation) {
-      this.held = Promise.withResolvers<void>();
-      await Promise.race([this.held.promise, this.cancelled.promise]);
-      this.held = undefined;
-      if (this.ended) return;
-    } else if (!this.live(generation)) return;
+    if (this.gate) {
+      await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
+      this.clock.now += this.resultDelay;
+      await this.gate.promise;
+    } else {
+      this.clock.now += this.resultDelay;
+      if (generation !== this.generation) return;
+      await this.report({ kind: "case-end", caseId: id, status: "pass", result: true });
+    }
+    if (generation !== this.generation) return;
+    this.reporting = "doc-complete";
     await this.completeDocument();
   }
   override async stop() {
@@ -490,10 +498,16 @@ class ClockDriver extends FakeDriver {
   }
 }
 /**
- * A hang cap in real time, not a speed check: the mocked clock never advances on its own, so a
- * stuck run is cancelled and joined here, well inside the test's own timeout.
+ * Hang caps in real time, not speed checks: the mocked clock never advances on its own. When the
+ * run cap fires, the run is aborted and the fake halts, so no navigation starts again. A cleanup
+ * document already open is bounded by the suite's 15 s cleanup operation allowance, and driver
+ * stop by `cleanupTimeoutMs`. The test timeout sits above their sum, so the test always joins
+ * the run itself.
  */
 const clockRunCapMs = 10_000;
+const suiteCleanupAllowanceMs = 15_000;
+const clockCleanupTimeoutMs = 1_000;
+const clockTestTimeoutMs = clockRunCapMs + suiteCleanupAllowanceMs + clockCleanupTimeoutMs + 10_000;
 for (const [navigation, resultDelay, exit, hold] of [
   [20_000, 85_000, 0, false],
   [20_000, 91_000, 2, false],
@@ -520,22 +534,24 @@ for (const [navigation, resultDelay, exit, hold] of [
         const cancel = new AbortController();
         const cap = setTimeout(() => {
           cancel.abort(new Error("Clock run hang cap"));
-          d.cancel();
+          d.halt();
         }, clockRunCapMs);
         try {
           const result = await runPageSuite(
             a,
             () => d,
-            options(root, { cleanupTimeoutMs: 1000, signal: cancel.signal }),
+            options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
           );
           expect(result.exit).toBe(exit);
           // Only an expired run may refuse the late report, and only as an expired document.
-          if (exit === 0 || d.lateRejection !== undefined)
-            expect(String(d.lateRejection)).toBe(
-              exit === 0 ? "undefined" : "Error: Fake reporter rejected 410",
-            );
+          if (exit === 0) expect(d.lateRejection).toBeUndefined();
+          if (d.lateRejection)
+            expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
           if (hold) {
-            expect(String(d.lateRejection)).toBe("Error: Fake reporter rejected 410");
+            expect(d.lateRejection).toEqual({
+              kind: "doc-complete",
+              error: "Error: Fake reporter rejected 410",
+            });
             expect(d.stopCalls).toBe(1);
             expect(result.cleanup.session.status).toBe("confirmed");
             expect(result.cleanup.storage.status).toBe("confirmed");
@@ -547,12 +563,12 @@ for (const [navigation, resultDelay, exit, hold] of [
             );
         } finally {
           clearTimeout(cap);
-          d.cancel();
+          d.halt();
           await d.pending;
           now.mockRestore();
         }
       }),
-    clockRunCapMs * 3,
+    clockTestTimeoutMs,
   );
 }
 

@@ -25,6 +25,26 @@ export type FakeCommand = {
   result?: unknown;
   allocation?: StorageEntry;
 };
+function blankObservation(doc = ""): Observation {
+  return { doc, ackedThrough: -1, failure: null, pending: 0, retired: false, controlFailure: null };
+}
+/**
+ * One document the fake driver shows: its observation, its requests in flight and its retirement
+ * poll. Leaving it, when navigation begins or the driver stops, aborts those requests and starts
+ * nothing more for it, as a real page's script dies with its document.
+ */
+class FakePage {
+  readonly requests = new AbortController();
+  retirement: ReturnType<typeof setInterval> | undefined;
+  constructor(public observation: Observation) {}
+  get left(): boolean {
+    return this.requests.signal.aborted;
+  }
+  leave(): void {
+    clearInterval(this.retirement);
+    this.requests.abort(new DOMException("Fake page left", "AbortError"));
+  }
+}
 /** Deterministic host/lifecycle control. Never used to claim browser suite coverage. */
 export class FakeDriver implements Driver {
   uncertain = false;
@@ -34,16 +54,8 @@ export class FakeDriver implements Driver {
   currentURL = "";
   currentDoc = "";
   closed = false;
-  private observation: Observation = {
-    doc: "",
-    ackedThrough: -1,
-    failure: null,
-    pending: 0,
-    retired: false,
-    controlFailure: null,
-  };
-  /** Retirement polls, each bound to the document that started it. */
-  private readonly retirements = new Set<ReturnType<typeof setInterval>>();
+  private page = new FakePage(blankObservation());
+  private halted = false;
   protected configuration: Record<string, unknown> = {};
   constructor(
     readonly mode: FakeMode,
@@ -65,25 +77,29 @@ export class FakeDriver implements Driver {
   async closeWindow(): Promise<void> {
     throw new Error("Unexpected fake close");
   }
-  async navigate(url: string): Promise<void> {
-    this.stopRetirements();
+  /** Ends the fake in real time: the current page is left and no navigation starts again. */
+  halt(): void {
+    this.halted = true;
+    this.page.leave();
+  }
+  async navigate(url: string, signal?: AbortSignal): Promise<void> {
+    this.page.leave();
+    if (this.halted) throw new DOMException("Fake driver halted", "AbortError");
+    const page = new FakePage(blankObservation());
+    this.page = page;
     this.navigations++;
     this.currentURL = url;
     this.origin = new URL(url).origin;
-    const html = await (await fetch(url)).text();
+    const requests = signal
+      ? AbortSignal.any([page.requests.signal, signal])
+      : page.requests.signal;
+    const html = await (await fetch(url, { signal: requests })).text();
     const encoded = /window\.__suiteConfiguration=(.+?)<\/script>/.exec(html)?.[1];
     const config: unknown = JSON.parse(encoded ?? "null");
     if (!record(config)) throw new Error("Missing fake page configuration");
     this.configuration = config;
     this.currentDoc = crypto.randomUUID();
-    this.observation = {
-      doc: this.currentDoc,
-      ackedThrough: -1,
-      failure: null,
-      pending: 0,
-      retired: false,
-      controlFailure: null,
-    };
+    page.observation = blankObservation(this.currentDoc);
     await this.send({ kind: "hello", token: String(config.token), group: String(config.group) });
     await this.run(config.role, config.request);
   }
@@ -93,7 +109,7 @@ export class FakeDriver implements Driver {
         await this.send({ kind: "error", message: "finish failed without active case" });
       await this.send({ kind: "run-complete", remaining: [] });
       if (this.mode === "final-ack-loss") {
-        this.observation.failure = "Final acknowledgement lost";
+        this.page.observation.failure = "Final acknowledgement lost";
         return;
       }
     } else if (role === "list") {
@@ -107,39 +123,30 @@ export class FakeDriver implements Driver {
     await this.completeDocument();
   }
   protected async completeDocument(): Promise<void> {
-    const observation = this.observation;
+    const page = this.page;
     await this.send({ kind: "doc-complete" });
-    // A page the host navigated away from while its report was in flight starts nothing more.
-    if (this.observation !== observation) return;
+    if (page.left) return;
     let busy = false;
-    const timer = setInterval(() => {
+    page.retirement = setInterval(() => {
       if (busy) return;
       busy = true;
-      void this.pollRetirement(observation, () => this.endRetirement(timer)).finally(() => {
+      void this.pollRetirement(page).finally(() => {
         busy = false;
       });
     }, 1);
-    this.retirements.add(timer);
   }
-  private endRetirement(timer: ReturnType<typeof setInterval>): void {
-    clearInterval(timer);
-    this.retirements.delete(timer);
-  }
-  private stopRetirements(): void {
-    for (const timer of this.retirements) clearInterval(timer);
-    this.retirements.clear();
-  }
-  /** Polls the retirement of `observation`'s document and never reports into a newer one. */
-  private async pollRetirement(observation: Observation, end: () => void): Promise<void> {
+  /** Polls `page`'s retirement; a left page's poll is aborted and reports nothing. */
+  private async pollRetirement(page: FakePage): Promise<void> {
     if (this.mode === "unretired" && this.configuration.role === "case") return;
     try {
-      const url = `${this.origin}/retire?run=${String(this.configuration.run)}&doc=${observation.doc}`;
-      const response = await fetch(url);
+      const url = `${this.origin}/retire?run=${String(this.configuration.run)}&doc=${page.observation.doc}`;
+      const response = await fetch(url, { signal: page.requests.signal });
       const command: unknown = await response.json();
       if (!response.ok || !hostReply(command)) throw new Error("Invalid retirement reply");
-      if (this.observation !== observation || command.kind === "cancelled") return end();
+      if (page.left) return;
+      if (command.kind === "cancelled") return clearInterval(page.retirement);
       if (!command.retire) return;
-      end();
+      clearInterval(page.retirement);
       await this.send({ kind: "retire-ready" });
     } catch {}
   }
@@ -159,8 +166,8 @@ export class FakeDriver implements Driver {
     if (this.mode === "driver-lost") this.uncertain = true;
   }
   protected async send(body: Body): Promise<void> {
-    // Acknowledge on the document that sent the report, even if a navigation replaced it since.
-    const observation = this.observation;
+    // The report belongs to the page that sent it: leaving that page aborts it.
+    const { observation, requests } = this.page;
     const response = await fetch(`${this.origin}/report`, {
       method: "POST",
       body: JSON.stringify({
@@ -169,6 +176,7 @@ export class FakeDriver implements Driver {
         seq: observation.ackedThrough + 1,
         ...body,
       }),
+      signal: requests.signal,
     });
     if (!response.ok) throw new Error(`Fake reporter rejected ${response.status}`);
     observation.ackedThrough++;
@@ -188,12 +196,12 @@ export class FakeDriver implements Driver {
     if (this.uncertain) throw new Error("driver-lost");
     // The fixture's fake document can be changed independently of report identity.
     if (source === "return window.__pageRunner || null")
-      return { ...this.observation, doc: this.currentDoc };
-    return new Function("window", source)({ __pageRunner: this.observation });
+      return { ...this.page.observation, doc: this.currentDoc };
+    return new Function("window", source)({ __pageRunner: this.page.observation });
   }
   stop(): Promise<DriverCleanup> {
     this.stopCalls++;
-    this.stopRetirements();
+    this.page.leave();
     if (this.mode === "hang-delete") return new Promise(() => {});
     return Promise.resolve({
       session: {
