@@ -28,7 +28,9 @@ export {
   isInstance,
   arrayAppend,
   BigIntConstructor,
+  bigIntAsIntN,
   NumberConstructor,
+  numberIsInteger,
 } from "./intrinsics/core.ts";
 export {
   MessageChannelConstructor,
