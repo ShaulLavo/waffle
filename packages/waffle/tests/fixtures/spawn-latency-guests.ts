@@ -89,6 +89,13 @@ function checkWindow(logAt: number): string {
       unreachable)`;
 }
 
+/** The parent fd the child's stdout inherits: the log file, the pipe, or none. */
+function childStdout(workload: SpawnLatencyWorkload, piped: boolean) {
+  if (workload === "file") return [{ parent: FILE_FD, child: 1 }];
+  if (piped) return [{ parent: PIPE_WRITE_FD, child: 1 }];
+  return [];
+}
+
 /**
  * The parent spawns the child `count` times through `runtime_proc.spawn` and waits for each
  * child's job. For every spawn it records two u64 nanosecond spans, spawn return and spawn to
@@ -96,12 +103,7 @@ function checkWindow(logAt: number): string {
  */
 function parentWat(count: number, workload: SpawnLatencyWorkload): string {
   const piped = workload === "pipe-cold" || workload === "pipe-steady";
-  const fds =
-    workload === "file"
-      ? [{ parent: FILE_FD, child: 1 }]
-      : piped
-        ? [{ parent: PIPE_WRITE_FD, child: 1 }]
-        : [];
+  const fds = childStdout(workload, piped);
   const child = request(SPAWN_LATENCY_CHILD, [SPAWN_LATENCY_CHILD], fds);
   // The chain keeps the `/` preopen so it can log each exec.
   const chain = request(SPAWN_LATENCY_CHAIN, [SPAWN_LATENCY_CHAIN], [{ parent: 3, child: 3 }]);
