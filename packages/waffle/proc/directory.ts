@@ -49,9 +49,9 @@ import {
 } from "./intrinsics.ts";
 
 const HEADER_BYTES = 32;
-/** Int32 high-water marks: one past the highest process and job slot ever claimed. */
-const PROCESS_SLOTS_USED = 6;
-const JOB_SLOTS_USED = 7;
+/** Header word whose low and high halves are one past the highest process and job slot ever
+ * claimed. Both halves only grow. */
+const SLOTS_USED = 3;
 const PROCESS_ID = 79 + START_DIAGNOSTIC_WORDS;
 const PROCESS_PARENT = PROCESS_ID + 1;
 const PROCESS_KIND = PROCESS_ID + 2;
@@ -173,38 +173,42 @@ interface SlotTable {
   readonly capacity: number;
   readonly used: number;
   readonly stride: number;
+  /** Word index of slot 0's row in `words`, a view over the whole directory. */
+  readonly base: number;
   readonly words: BigInt64Array;
 }
 function slotTable(directory: SharedArrayBuffer, job: boolean): SlotTable {
   const capacity = directoryCapacity(directory);
-  const stride = job ? JOB_WORDS : PROCESS_WORDS;
-  const start = HEADER_BYTES + (job ? capacity * PROCESS_WORDS * 8 : 0);
-  const used = atomicsLoad(slotsUsed(directory), job ? JOB_SLOTS_USED : PROCESS_SLOTS_USED);
+  const words = new BigInt64ArrayConstructor(directory);
+  const used = slotsUsed(atomicsLoad(words, SLOTS_USED), job);
   return {
     capacity,
     used: used < capacity ? used : capacity,
-    stride,
-    words: new BigInt64ArrayConstructor(directory, start, capacity * stride),
+    stride: job ? JOB_WORDS : PROCESS_WORDS,
+    base: HEADER_BYTES / 8 + (job ? capacity * PROCESS_WORDS : 0),
+    words,
   };
 }
-function slotsUsed(directory: SharedArrayBuffer): Int32Array {
-  return new Int32ArrayConstructor(directory, 0, HEADER_BYTES / 4);
+function slotsUsed(marks: bigint, job: boolean): number {
+  return Number(job ? marks >> 32n : marks & 0xffffffffn);
 }
 /** Marks only grow, so a stale read bounds a scan below rows published after it began. */
-function markSlotUsed(directory: SharedArrayBuffer, job: boolean, slot: number): void {
-  const words = slotsUsed(directory);
-  const index = job ? JOB_SLOTS_USED : PROCESS_SLOTS_USED;
+function markSlotUsed(table: SlotTable, job: boolean, slot: number): void {
   for (;;) {
-    const used = atomicsLoad(words, index);
-    if (used > slot || atomicsCompareExchange(words, index, used, slot + 1) === used) return;
+    const marks = atomicsLoad(table.words, SLOTS_USED);
+    if (slotsUsed(marks, job) > slot) return;
+    const next = job
+      ? (BigInt(slot + 1) << 32n) | (marks & 0xffffffffn)
+      : (marks & ~0xffffffffn) | BigInt(slot + 1);
+    if (atomicsCompareExchange(table.words, SLOTS_USED, marks, next) === marks) return;
   }
 }
 function slotToken(table: SlotTable, slot: number): bigint {
-  return atomicsLoad(table.words, slot * table.stride);
+  return atomicsLoad(table.words, table.base + slot * table.stride);
 }
 /** A tagged word's value, or undefined once the row no longer carries this identity's tag. */
 function slotWord(table: SlotTable, slot: number, index: number, id: number): number | undefined {
-  const word = atomicsLoad(table.words, slot * table.stride + index);
+  const word = atomicsLoad(table.words, table.base + slot * table.stride + index);
   if (Number(word >> 32n) !== id) return undefined;
   return Number(BigInt.asIntN(32, word));
 }
@@ -249,12 +253,12 @@ function allocate(
     if (!job) helpProcessCollection(directory, slot, slotToken(table, slot));
     const claimed = atomicsCompareExchange(
       table.words,
-      slot * table.stride,
+      table.base + slot * table.stride,
       0n,
       packedControl(id, 2),
     );
     if (claimed !== 0n) continue;
-    markSlotUsed(directory, job, slot);
+    markSlotUsed(table, job, slot);
     return { slot, raw: row(directory, slot, job) };
   }
   throw new ProcessError(
