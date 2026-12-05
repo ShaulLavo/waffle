@@ -238,9 +238,14 @@ exit 1
   }
 }
 
-test("automatic fixture cancellation remains live and joins its producer before scratch removal", () =>
-  cancelFixtureCompile(0));
+// Serial: the fixture build reads WASI_SDK_PATH from this process's environment, so two
+// cancellations at once would each point the other's build at its own fake compiler.
+test.serial(
+  "automatic fixture cancellation remains live and joins its producer before scratch removal",
+  () => cancelFixtureCompile(0),
+);
 
 // A loaded host can take seconds to start the compiler; cancellation must still reach it live.
-test("automatic fixture cancellation reaches a compiler that starts late", () =>
-  cancelFixtureCompile(2.5));
+test.serial("automatic fixture cancellation reaches a compiler that starts late", () =>
+  cancelFixtureCompile(2.5),
+);

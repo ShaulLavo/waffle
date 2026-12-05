@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { expect, onTestFinished, setDefaultTimeout, test } from "bun:test";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -126,36 +126,61 @@ const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
  * would stall it, then releases it. The control reads a pipe private to this stall until end of
  * file, and this test holds its only write end (close-on-exec, so no child inherits it). Closing
  * it releases this control and no other; if the test dies, the kernel closes it.
+ *
+ * Only serial tests stall: Bun allows `onTestFinished` only there, and runs it when the test
+ * ends, including when Bun times it out, so the stall never outlives its own test. Callers bind
+ * it with `using` before spawning, so a failed spawn releases it too.
  */
 function ownStall(resultPath: string, ms: number) {
-  if (ms <= 0) return { env: {}, held: Promise.resolve(), dispose() {} };
-  const pipe = `${resultPath}.stall-pipe`;
-  const made = Bun.spawnSync(["mkfifo", pipe]);
-  if (!made.success) throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
-  // Opening read-write never blocks; this descriptor is the pipe's only writer.
-  let writer: number | undefined = openSync(pipe, "r+");
+  if (ms <= 0)
+    return { env: {}, hold: async (_exited: Promise<unknown>) => {}, [Symbol.dispose]() {} };
+  let writer: number | undefined;
   const release = () => {
     if (writer === undefined) return;
     closeSync(writer);
     writer = undefined;
   };
-  const hold = async () => {
-    const start = performance.now();
-    while (!existsSync(`${resultPath}.controls.json.stalled-pid`)) {
-      if (writer === undefined) return;
-      if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(ms);
+  onTestFinished(release);
+  const pipe = `${resultPath}.stall-pipe`;
+  const made = Bun.spawnSync(["mkfifo", pipe]);
+  if (!made.success) throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
+  // Opening read-write never blocks; this descriptor is the pipe's only writer.
+  writer = openSync(pipe, "r+");
+  return {
+    env: { BROWSER_CONTROLS_STALL_FIFO: pipe },
+    /** Holds the stall until `ms` after the checkpoint, or until the stalled process tree exits. */
+    async hold(exited: Promise<unknown>) {
+      let gone = false;
+      const done = () => {
+        gone = true;
+      };
+      exited.then(done, done);
+      try {
+        if (await reachedCheckpoint(resultPath, () => gone || writer === undefined))
+          await Bun.sleep(ms);
+      } finally {
+        release();
+      }
+    },
+    [Symbol.dispose]: release,
   };
-  const held = hold().finally(release);
-  held.catch(() => {});
-  return { env: { BROWSER_CONTROLS_STALL_FIFO: pipe }, held, dispose: release };
+}
+
+/** Waits for the control's checkpoint marker; false once `stop` says it can no longer come. */
+async function reachedCheckpoint(resultPath: string, stop: () => boolean): Promise<boolean> {
+  const marker = `${resultPath}.controls.json.stalled-pid`;
+  const start = performance.now();
+  while (!existsSync(marker)) {
+    if (stop()) return false;
+    if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
+    await Bun.sleep(5);
+  }
+  return true;
 }
 
 async function synthetic(root: string, mode: string, stallMs = 0) {
   const resultPath = join(root, "result.json");
-  const stall = ownStall(resultPath, stallMs);
+  using stall = ownStall(resultPath, stallMs);
   const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
     env: testEnv({
       ...(mode === "native-diagnostics" ? { DEBUG: "pw:protocol", DEBUG_COLORS: "1" } : {}),
@@ -170,7 +195,7 @@ async function synthetic(root: string, mode: string, stallMs = 0) {
       child.exited,
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
-      stall.held,
+      stall.hold(child.exited),
     ]);
     const summary = await Bun.file(resultPath).json();
     expect(summary.process.exitCode).toBe(mode === "forwarded-signal" ? 0 : code);
@@ -182,7 +207,6 @@ async function synthetic(root: string, mode: string, stallMs = 0) {
     expect(summary.controls).toHaveLength(1);
     return { code, stdout, stderr, summary };
   } finally {
-    stall.dispose();
     if (child.exitCode === null) child.kill();
     await child.exited;
   }
@@ -242,13 +266,14 @@ for (const [mode, expected] of [
 }
 
 // A loaded host can stall the control process for seconds; its outcome must still be reported.
-test("a control process stalled past four seconds still reports its passing outcome", () =>
+test.serial("a control process stalled past four seconds still reports its passing outcome", () =>
   temporary(async (root) => {
     const { code, summary } = await synthetic(root, "pass", 5_000);
     expect(code).toBe(0);
     expect(summary.process).toEqual({ kind: "exited", exitCode: 0, signalCode: null });
     expect(summary.controls).toEqual([{ engine: "synthetic", control: "pass", status: "pass" }]);
-  }));
+  }),
+);
 
 test("failed control verdict and its original error remain blocking", async () => {
   await temporary(async (root) => {
@@ -309,7 +334,7 @@ function expectStopped(pid: number): void {
 function orphanStderr(stallMs: number): Promise<void> {
   return temporary(async (root) => {
     const resultPath = join(root, "result.json");
-    const stall = ownStall(resultPath, stallMs);
+    using stall = ownStall(resultPath, stallMs);
     const child = Bun.spawn(
       [
         process.execPath,
@@ -337,7 +362,7 @@ function orphanStderr(stallMs: number): Promise<void> {
         child.exited,
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
-        stall.held,
+        stall.hold(child.exited),
       ]);
       expect(code).toBe(1);
       const summary = await Bun.file(resultPath).json();
@@ -355,7 +380,6 @@ function orphanStderr(stallMs: number): Promise<void> {
       expectStopped(descendant);
       expect((await readdir(root)).some((name) => name.startsWith("wb-"))).toBe(false);
     } finally {
-      stall.dispose();
       if (child.exitCode === null) child.kill();
       await child.exited;
     }
@@ -369,7 +393,7 @@ test.skipIf(process.platform !== "linux")(
 
 // The outer supervisor's own deadline is not the test's: a stall must not turn the orphan's
 // pipe outcome into a supervisor stop.
-test.skipIf(process.platform !== "linux")(
+test.serial.skipIf(process.platform !== "linux")(
   "a stalled control under the outer supervisor still reports its descendant-held stderr pipe",
   () => orphanStderr(5_000),
 );
