@@ -11,7 +11,7 @@ import {
   rig,
   ROOT,
 } from "./fixtures/gpu/core-fixture.ts";
-import { publishReplayed } from "./fixtures/gpu/publish.ts";
+import { publicationBound, publishReplayed } from "./fixtures/gpu/publish.ts";
 
 // A one-byte budget ends every slice after one step, as the 4 ms clock does on a loaded runner.
 const oneStep: SliceBudget = { bytes: 1, milliseconds: 1, now: () => 0 };
@@ -151,6 +151,31 @@ test("an acquire that never resumes fails clearly unless the caller stops there"
       "GPU fixture publication stayed suspended past its bound",
     );
     expect(created(target)).toBe(0);
+  } finally {
+    connection.close();
+  }
+});
+
+test("a final slice that expires before any work still reports the suspension", async () => {
+  const { connection } = await surfaceRig(() => false);
+  // With a one-byte budget each slice reads the clock twice: at its start and before its one
+  // step. Only the last slice's second read has expired, so that slice does no work.
+  let reads = 0;
+  const finalSliceExpires: SliceBudget = {
+    bytes: 1,
+    milliseconds: 1,
+    now: () => {
+      const read = reads++;
+      return read === publicationBound * 2 - 1 ? 1 : 0;
+    },
+  };
+  try {
+    const batch = joinRecords(acquireTexture(), encoder(10));
+    expect(publishReplayed(connection, batch, { stopAtSuspension: true })).toBe("suspended");
+    expect(() => publishReplayed(connection, encoder(11), { budget: finalSliceExpires })).toThrow(
+      "GPU fixture publication stayed suspended past its bound",
+    );
+    expect(reads).toBe(publicationBound * 2);
   } finally {
     connection.close();
   }

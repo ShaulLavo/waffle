@@ -10,7 +10,8 @@ export interface PublishOptions {
   readonly stopAtSuspension?: boolean;
 }
 
-const bound = 100_000;
+/** Slices one publication may take before it fails. */
+export const publicationBound = 100_000;
 
 /**
  * The reader found the ring empty with no call in progress. A slice also ends with "await"
@@ -37,11 +38,13 @@ export function publishReplayed(
   let outcome: Publication | undefined;
   let suspended = false;
   try {
-    for (let turn = 0; turn < bound; turn++) {
+    for (let turn = 0; turn < publicationBound; turn++) {
       const state = append.advance();
       const slice = connection.slice(options.budget);
       if (state === "terminal" || slice.kind === "terminal") return (outcome = "terminal");
-      suspended = connection.replay.busy && slice.kind === "await";
+      // A zero-byte yield did no work, so the suspension seen before it still holds.
+      if (slice.kind !== "yield" || slice.bytes > 0)
+        suspended = connection.replay.busy && slice.kind === "await";
       if (state !== "done") continue;
       if (suspended && options.stopAtSuspension) return (outcome = "suspended");
       if (drained(connection, slice)) return (outcome = "replayed");
