@@ -1,3 +1,9 @@
+import {
+  compareOwners,
+  ownerScriptKind,
+  SourceOwners,
+  type OwnerVerdict,
+} from "./codequality-owners.ts";
 import { flattenFunctions, type FunctionEntry, type Report } from "./codequality-report.ts";
 
 export interface DiffHunk {
@@ -12,6 +18,8 @@ export interface ChangedFile {
   /** `replaced`: present on both sides without a usable line map (type change, or deleted then recreated untracked). */
   status: "modified" | "replaced" | "added" | "deleted" | "untracked";
   hunks?: DiffHunk[];
+  /** Both revisions' text, read for TypeScript and JavaScript files that have a line map. */
+  sources?: { base: string; current: string };
 }
 
 export interface FileChangeSummary {
@@ -26,7 +34,10 @@ export interface FileChangeSummary {
 export interface FunctionMatch {
   before: FunctionEntry;
   after: FunctionEntry;
-  /** Same kind and name under matched parents, declared on a line the diff leaves unchanged. */
+  /**
+   * Same kind and name under matched parents and in the same class, object or namespace, declared
+   * on a line the diff leaves unchanged.
+   */
   evidence: "unchanged-declaration-line";
 }
 
@@ -38,6 +49,7 @@ export type UnmatchedReason =
   | "ambiguous-name"
   | "changed-declaration"
   | "unmatched-parent"
+  | "unmatched-owner"
   | "no-counterpart"
   | "no-line-map";
 
@@ -226,20 +238,50 @@ function unmatchedReason(
   return isAnonymous(entry.name) ? "anonymous" : "ambiguous-name";
 }
 
+interface FileOwners {
+  base: SourceOwners;
+  current: SourceOwners;
+}
+
+function readFileOwners(path: string, sources: ChangedFile["sources"]): FileOwners | undefined {
+  const kind = ownerScriptKind(path);
+  if (sources === undefined || kind === undefined) return undefined;
+  return {
+    base: new SourceOwners(path, sources.base, kind),
+    current: new SourceOwners(path, sources.current, kind),
+  };
+}
+
+/** Names declared more than once on either side of one file. */
+function repeatedNames(before: readonly FunctionEntry[], after: readonly FunctionEntry[]) {
+  const repeated = new Set<string>();
+  for (const side of [before, after]) {
+    const seen = new Set<string>();
+    for (const { name } of side) {
+      if (seen.has(name)) repeated.add(name);
+      seen.add(name);
+    }
+  }
+  return repeated;
+}
+
 class FileMatcher {
   readonly matched: FunctionMatch[] = [];
   readonly baseOnly: UnmatchedFunction[] = [];
   readonly currentOnly: UnmatchedFunction[] = [];
   private readonly base: Children;
   private readonly current: Children;
+  private readonly repeated: Set<string>;
 
   constructor(
     before: readonly FunctionEntry[],
     after: readonly FunctionEntry[],
     private readonly lines: LineMap,
+    private readonly owners: FileOwners | undefined,
   ) {
     this.base = childrenOf(before);
     this.current = childrenOf(after);
+    this.repeated = repeatedNames(before, after);
   }
 
   /** Match siblings under an already-matched pair of parents, then descend into each pair. */
@@ -265,13 +307,39 @@ class FileMatcher {
   /** An unchanged line holds the same text, so its functions pair in source order. */
   private settle({ base, current, changed }: Bucket): void {
     if (!changed && base.length === current.length) {
-      base.forEach((before, index) => this.pair(before, current[index]!));
+      base.forEach((before, index) => this.pairOwned(before, current[index]!));
       return;
     }
     for (const entry of base) this.unmatchedBase(entry, unmatchedReason(entry, current, changed));
     for (const entry of current) {
       this.unmatchedCurrent(entry, unmatchedReason(entry, base, changed));
     }
+  }
+
+  /**
+   * Git can keep a member's line while rewriting the class around it, so an unchanged line does not
+   * prove the owner. A proven different owner never pairs; an unproven one pairs only a name that
+   * appears once in the file on each side.
+   */
+  private pairOwned(before: FunctionEntry, after: FunctionEntry): void {
+    const verdict = this.ownerVerdict(before, after);
+    if (verdict === "same" || (verdict === "unproven" && !this.repeated.has(before.name))) {
+      this.pair(before, after);
+      return;
+    }
+    this.unmatchedBase(before, "unmatched-owner");
+    this.unmatchedCurrent(after, "unmatched-owner");
+  }
+
+  private ownerVerdict(before: FunctionEntry, after: FunctionEntry): OwnerVerdict {
+    if (this.owners === undefined) return "unproven";
+    const { base, current } = this.owners;
+    const beforeOwners = base.at(before.line, before.name);
+    const afterOwners = current.at(after.line, after.name);
+    if (beforeOwners === undefined || afterOwners === undefined) return "unproven";
+    return compareOwners(beforeOwners, afterOwners, base, current, (line) =>
+      this.lines.unchanged(line),
+    );
   }
 
   private pair(before: FunctionEntry, after: FunctionEntry): void {
@@ -320,16 +388,18 @@ function inSourceOrder<T>(
 }
 
 function compareModifiedFile(
+  path: string,
   before: readonly FunctionEntry[],
   after: readonly FunctionEntry[],
-  hunks: readonly DiffHunk[] | undefined,
+  file: ChangedFile,
   summary: ChangeSummary,
 ): void {
-  if (hunks === undefined) {
+  if (file.hunks === undefined) {
     reportWithoutLineMap(before, after, summary);
     return;
   }
-  const matcher = new FileMatcher(before, after, new LineMap(hunks));
+  const owners = readFileOwners(path, file.sources);
+  const matcher = new FileMatcher(before, after, new LineMap(file.hunks), owners);
   matcher.matchChildren();
   summary.matched.push(...inSourceOrder(before, matcher.matched, (match) => match.before));
   summary.baseOnly.push(...inSourceOrder(before, matcher.baseOnly, (item) => item.entry));
@@ -367,7 +437,7 @@ export function summarizeChanges(
       currentFunctions: after.length,
     });
     if (file.status === "modified" || file.status === "replaced") {
-      compareModifiedFile(before, after, file.hunks, summary);
+      compareModifiedFile(path, before, after, file, summary);
       continue;
     }
     for (const entry of before) {

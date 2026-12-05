@@ -64,7 +64,8 @@ cargo install cccc-cli --version 1.9.1 --locked
 ```
 
 Put `cccc` on `PATH`, or set `CCCC` to its absolute executable path. The wrapper
-requires version 1.9.1. From the repository root:
+requires version 1.9.1. Comparisons also need the root `bun install`, which provides
+the TypeScript parser used to check member owners. From the repository root:
 
 ```sh
 bun run codequality
@@ -101,10 +102,23 @@ Matching walks each changed file from the top level down. Functions are compared
 only with functions of the same kind and name under the parent they already
 matched (or at the top level). A function declared on a line the Git diff leaves
 unchanged pairs with the function declared on the mapped line
-(`unchanged-declaration-line`). An unchanged line holds the same text, so this
-anchors anonymous callbacks and repeated names such as class constructors and
-overloads. Several on one line pair in source order, only when both sides have the
-same number.
+(`unchanged-declaration-line`), provided it still sits in the same class, object
+literal or namespace. An unchanged line holds the same text, so this anchors
+anonymous callbacks and repeated names such as class constructors and overloads.
+Several on one line pair in source order, only when both sides have the same number.
+
+The unchanged line alone does not prove the owner: Git can keep a method's lines
+while rewriting the class boundary around it, so a method moved from one class to
+the next keeps its declaration line. For TypeScript and JavaScript the runner
+parses both revisions of each changed file with the TypeScript compiler API and
+records the classes, object literals and namespaces between each function and its
+parent function. An owner is the same when its own declaration line is unchanged,
+or when it keeps a name that no other owner of its kind has in either revision.
+A different owner, such as a renamed class, never pairs. When an owner cannot be
+proven, for example an anonymous object literal whose opening line changed, the
+pair is kept only for a name declared once in the file on each side. Rust and Go
+owners are not parsed, so there a repeated name, including closures, stays
+unmatched. These rows carry `unmatched-owner`.
 
 A declaration inside a changed hunk is never paired, even with a lone same-named
 function in the same hunk. cccc omits the class, object or impl that owns a member
@@ -116,17 +130,14 @@ kind and name in the same place on the other side), `ambiguous-name` or
 `anonymous` (unequal counts on one unchanged line), or `no-line-map` (a same-named
 function exists but the file has no line map).
 
-For the same reason, a member whose declaration line Git keeps unchanged while
-the surrounding class lines are rewritten, moving it to another class, still pairs
-by that line.
-
 File renames are shown as additions and deletions. Type changes, and files removed from the index
 but recreated in the working tree, are reported as `replaced` and stay unmatched.
 Extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
 section includes all functions in a changed file, including functions whose bodies
 did not change. It does not claim that every listed function was edited.
-The analyzer also omits enclosing class, impl and receiver identities; a matched
-row records source continuity, not a semantic symbol identifier.
+The analyzer also omits enclosing class, impl and receiver identities; the owner check
+above recovers them for TypeScript and JavaScript only. A matched row records source
+continuity, not a semantic symbol identifier.
 
 When `origin` is a recognized GitHub HTTPS or SSH URL, source links use the exact
 measured commits. Base links point to the merge-base SHA. Current links point to

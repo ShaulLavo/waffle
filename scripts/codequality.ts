@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
@@ -143,7 +143,8 @@ async function main() {
   let comparison: Comparison | undefined;
   if (metadata) {
     const base = await compare(binary, root, config, metadata.mergeBase);
-    const files = await readLineMaps(git, metadata, current, base);
+    const readCurrent = (path: string) => readFile(join(root, path), "utf8");
+    const files = await readLineMaps(git, readCurrent, metadata, current, base);
     comparison = {
       base,
       changes: summarizeChanges(base, current, files),

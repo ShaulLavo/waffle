@@ -34,8 +34,14 @@ function report(...files: FileReport[]): Report {
   };
 }
 
-function changed(hunks: string): ChangedFile[] {
-  return [{ path: "src/main.ts", status: "modified", hunks: parseDiffHunks(hunks) }];
+function changed(hunks: string, sources?: ChangedFile["sources"]): ChangedFile[] {
+  return [{ path: "src/main.ts", status: "modified", hunks: parseDiffHunks(hunks), sources }];
+}
+
+/** Source text with each listed line at its number; other lines are blank. */
+function lines(text: Record<number, string>): string {
+  const last = Math.max(...Object.keys(text).map(Number));
+  return Array.from({ length: last }, (_, index) => text[index + 1] ?? "").join("\n") + "\n";
 }
 
 test("diff headers retain insertions, deletions, omitted counts and accumulated line shifts", () => {
@@ -153,10 +159,37 @@ test("a function removed in one hunk never pairs with one added in another", () 
     file("src/main.ts", [ctor(5), ctor(7), fn("run", 12, 1, { children: [arrow(17), arrow(20)] })]),
   );
   // Lines 2-4 and 13 are deleted; lines 6-8 and 17 are inserted.
+  const sources = {
+    base: lines({
+      1: "class Gone {",
+      2: "  constructor() { if (gone) stop(); }",
+      5: "}",
+      6: "class Kept {",
+      8: "  constructor() {}",
+      9: "}",
+      12: "function run() {",
+      13: "  first(() => { if (ready) go(); });",
+      20: "  last(() => 0);",
+      21: "}",
+    }),
+    current: lines({
+      1: "class Gone {",
+      2: "}",
+      3: "class Kept {",
+      5: "  constructor() {}",
+      6: "}",
+      7: "class Added { constructor() {}",
+      9: "}",
+      12: "function run() {",
+      17: "  next(() => 0);",
+      20: "  last(() => 0);",
+      21: "}",
+    }),
+  };
   const summary = summarizeChanges(
     base,
     current,
-    changed("@@ -2,3 +1,0 @@\n@@ -8,0 +6,3 @@\n@@ -13 +12,0 @@\n@@ -17,0 +17 @@"),
+    changed("@@ -2,3 +1,0 @@\n@@ -8,0 +6,3 @@\n@@ -13 +12,0 @@\n@@ -17,0 +17 @@", sources),
   );
   expect(
     summary.matched.map(({ before, after }) => [before.name, before.line, after.line]),
@@ -221,7 +254,46 @@ test("repeated names in one scope pair by declaration line: constructors and ove
       ctor(32, 4),
     ]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -15,0 +16,2 @@\n@@ -24 +26 @@"));
+  const overloads = {
+    1: "function over(value: string): void;",
+    2: "function over(value: number): void;",
+    3: "function over(value: unknown) { if (value) return; }",
+    9: "class First {",
+    10: "  constructor() { if (first) start(); }",
+    11: "}",
+  };
+  const third = (line: number) => ({
+    [line - 1]: "class Third {",
+    [line]: "  constructor() { if (third) start(); }",
+    [line + 1]: "}",
+  });
+  const sources = {
+    base: lines({
+      ...overloads,
+      19: "class Second {",
+      20: "  constructor() {",
+      24: "    if (second) start();",
+      25: "  }",
+      26: "}",
+      ...third(30),
+    }),
+    current: lines({
+      ...overloads,
+      16: "// Inserted",
+      17: "// lines",
+      21: "class Second {",
+      22: "  constructor() {",
+      26: "    if (second) start(); else if (late) wait(); else stop();",
+      27: "  }",
+      28: "}",
+      ...third(32),
+    }),
+  };
+  const summary = summarizeChanges(
+    base,
+    current,
+    changed("@@ -15,0 +16,2 @@\n@@ -24 +26 @@", sources),
+  );
   expect(
     summary.matched.map(({ before, after, evidence }) => [
       before.name,
@@ -239,6 +311,67 @@ test("repeated names in one scope pair by declaration line: constructors and ove
     ["constructor", 30, 32, 4, "unchanged-declaration-line"],
   ]);
   expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("an unchanged line pairs a repeated name only when its class or object is proven the same", () => {
+  const method = (name: string, line: number) => fn(name, line, 1, { kind: "method" });
+  // Line 1 changes: the class is renamed, or the anonymous object's call is rewritten.
+  const header = (first: string) => ({
+    1: first,
+    2: "  run() {}",
+    3: "  stop() {}",
+    4: "}",
+    5: "class Other {",
+    6: "  run() {}",
+    7: "}",
+  });
+  for (const [before, after] of [
+    ["class Reader {", "class Loader {"],
+    ["register({", "register(options, {"],
+  ] as const) {
+    const base = report(
+      file("src/main.ts", [method("run", 2), method("stop", 3), method("run", 6)]),
+    );
+    const sources = { base: lines(header(before)), current: lines(header(after)) };
+    const summary = summarizeChanges(base, base, changed("@@ -1 +1 @@", sources));
+    const renamed = before.startsWith("class");
+    // A renamed class is a different owner; an edited anonymous one is unproven, so only the
+    // repeated `run` stays apart.
+    expect(summary.matched.map(({ before }) => [before.name, before.line])).toEqual(
+      renamed
+        ? [["run", 6]]
+        : [
+            ["stop", 3],
+            ["run", 6],
+          ],
+    );
+    const unmatched: Array<[string, number]> = renamed
+      ? [
+          ["run", 2],
+          ["stop", 3],
+        ]
+      : [["run", 2]];
+    for (const entries of [summary.baseOnly, summary.currentOnly]) {
+      expect(entries.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual(
+        unmatched.map(([name, line]) => [name, line, "unmatched-owner"]),
+      );
+    }
+  }
+});
+
+test("without parsed owners, as in Rust, an unchanged line pairs only names unique in the file", () => {
+  const method = (name: string, line: number) => fn(name, line, 1, { kind: "method" });
+  const entries = [method("new", 2), method("parse", 3), method("new", 7)];
+  const base = report(file("src/main.rs", entries));
+  const files: ChangedFile[] = [
+    { path: "src/main.rs", status: "modified", hunks: parseDiffHunks("@@ -1 +1 @@") },
+  ];
+  const summary = summarizeChanges(base, base, files);
+  expect(summary.matched.map(({ before }) => before.name)).toEqual(["parse"]);
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.line, reason])).toEqual([
+    [2, "unmatched-owner"],
+    [7, "unmatched-owner"],
+  ]);
 });
 
 test("same-named declarations in a changed hunk are reported, never guessed", () => {
@@ -259,7 +392,16 @@ test("same-named declarations in a changed hunk are reported, never guessed", ()
       fn("run", 10, 25, { kind: "method" }),
     ]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@\n@@ -10 +10 @@"));
+  const over = "function over(value: string): void;";
+  const sources = {
+    base: lines({ 1: over, 2: over, 3: over, 9: "class A {", 10: "  run() {}", 20: "  run() {}" }),
+    current: lines({ 1: over, 2: over, 3: over, 9: "class A {", 10: "  run() {}" }),
+  };
+  const summary = summarizeChanges(
+    base,
+    current,
+    changed("@@ -2,2 +2,2 @@\n@@ -10 +10 @@", sources),
+  );
   expect(summary.matched.map(({ before }) => [before.name, before.line])).toEqual([["over", 1]]);
   expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
     ["over", 2, "changed-declaration"],
@@ -295,7 +437,30 @@ test("same-named object-literal members under one parent pair by declaration lin
   const current = report(
     file("src/main.ts", [fn("borrow", 1, 1, { children: [getter(6), getter(13, 4)] })]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -3,0 +4 @@"));
+  // Two anonymous object literals, each identified by its unchanged opening line.
+  const getters = (offset: number) => ({
+    [11 + offset]: '    Object.defineProperty(target, "second", {',
+    [12 + offset]: "      get: () => (ready ? 2 : 3),",
+    [13 + offset]: "    }),",
+    [14 + offset]: "  ];",
+    [15 + offset]: "}",
+  });
+  const head = {
+    1: "function borrow() {",
+    2: "  return [",
+    3: '    Object.defineProperty(target, "first", {',
+  };
+  const sources = {
+    base: lines({ ...head, 5: "      get: () => 1,", 6: "    }),", ...getters(0) }),
+    current: lines({
+      ...head,
+      4: "      enumerable: true,",
+      6: "      get: () => 1,",
+      7: "    }),",
+      ...getters(1),
+    }),
+  };
+  const summary = summarizeChanges(base, current, changed("@@ -3,0 +4 @@", sources));
   expect(
     summary.matched.map(({ before, after }) => [before.name, before.line, after.line]),
   ).toEqual([
@@ -321,7 +486,21 @@ test("anonymous callbacks, including several on one line, pair in source order",
       arrow(12, 0, [arrow(13, 5)]),
     ]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -5,0 +6,2 @@"));
+  const chain = {
+    1: "function chain(values: number[]) {",
+    2: "  return values.map((value) => value).filter((value) => value > 0);",
+    3: "}",
+  };
+  const callbacks = (line: number) => ({
+    [line]: "[1].forEach(() => {",
+    [line + 1]: "  [2].forEach(() => {});",
+    [line + 2]: "});",
+  });
+  const sources = {
+    base: lines({ ...chain, ...callbacks(10) }),
+    current: lines({ ...chain, 6: "// Inserted", 7: "// lines", ...callbacks(12) }),
+  };
+  const summary = summarizeChanges(base, current, changed("@@ -5,0 +6,2 @@", sources));
   expect(
     summary.matched.map(({ before, after }) => [before.line, after.line, after.cognitive]),
   ).toEqual([
@@ -434,7 +613,21 @@ test("anonymous callbacks pair on unchanged lines and are reported inside change
   const current = report(
     file("src/main.ts", [fn("run", 1, 1, { children: [arrow(2, 4), arrow(3, 5), arrow(4)] })]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@"));
+  const sources = {
+    base: lines({
+      1: "function run() {",
+      2: "  a(() => 1);",
+      3: "  b(() => 2);",
+      4: "  c(() => 3);",
+    }),
+    current: lines({
+      1: "function run() {",
+      2: "  a(() => 4);",
+      3: "  b(() => 5);",
+      4: "  c(() => 3);",
+    }),
+  };
+  const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@", sources));
   expect(summary.matched.map(({ after }) => [after.name, after.line])).toEqual([
     ["run", 1],
     ["<anonymous>", 4],
@@ -460,7 +653,17 @@ test("distinct matched function parents disambiguate repeated child names", () =
       fn("second", 10, 1, { children: [fn("work", 12, 2)] }),
     ]),
   );
-  const summary = summarizeChanges(base, current, changed("@@ -5 +5 @@\n@@ -14 +14 @@"));
+  const parent = (name: string, line: number, value: string) => ({
+    [line]: `function ${name}() {`,
+    [line + 2]: "  function work() {}",
+    [line + 4]: `  return ${value};`,
+    [line + 5]: "}",
+  });
+  const sources = {
+    base: lines({ ...parent("first", 1, "work"), ...parent("second", 10, "work") }),
+    current: lines({ ...parent("first", 1, "work()"), ...parent("second", 10, "work()") }),
+  };
+  const summary = summarizeChanges(base, current, changed("@@ -5 +5 @@\n@@ -14 +14 @@", sources));
   expect(summary.matched.map(({ before, after }) => [before.name, after.cognitive])).toEqual([
     ["first", 1],
     ["work", 8],

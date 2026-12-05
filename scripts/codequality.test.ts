@@ -545,6 +545,60 @@ test("CLI keeps real additions and removals apart when Git preserves only a decl
   });
 });
 
+test("CLI does not pair a repeated method name that Git keeps while it moves to another class", () => {
+  fixture((root) => {
+    const write = (name: string, source: readonly string[]) =>
+      writeFileSync(join(root, name), `${source.join("\n")}\n`);
+    const method = ["  run() {", "    return 1;", "  }", "}"];
+    const directoryReader = ["export class DirectoryReader {", "  run() {", "    return 2;"].concat(
+      "  }",
+      "}",
+    );
+    const fileReader = ["export class FileReader {", '  path = "";', "  size = 0;"];
+    write("owners.ts", fileReader.concat(method, directoryReader));
+    // A header edit keeps each class name, so the constructors keep their owners.
+    const writer = ["export class Writer {", "  constructor() {}", "}"];
+    write("headers.ts", ["export class Reader {", "  constructor() {}", "}"].concat(writer));
+    const base = commitFixture(root);
+    const socketWriter = ["}", "export class SocketWriter {", "  port = 0;", "  open = false;"];
+    write("owners.ts", fileReader.concat(socketWriter, method, directoryReader));
+    write(
+      "headers.ts",
+      ["export class Reader extends EventTarget {", "  constructor() {}", "}"].concat(writer),
+    );
+    const patch = git(root, ["diff", "--unified=0", base, "--", "owners.ts"]);
+    // Git keeps the moved method's lines and reports only the inserted class boundary.
+    expect(patch).toContain("@@ -3,0 +4,4 @@");
+    expect(patch.split("\n").filter((line) => /^[-+](?![-+]{2} )/.test(line))).toEqual([
+      "+}",
+      "+export class SocketWriter {",
+      "+  port = 0;",
+      "+  open = false;",
+    ]);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const { changes }: Comparison = JSON.parse(result.stdout);
+    const rows = (entries: ChangeSummary["currentOnly"]) =>
+      entries.map(({ entry, reason }) => [entry.path, entry.name, entry.line, reason]);
+    expect(
+      changes.matched.map(({ before, after }) => [
+        before.path,
+        before.name,
+        before.line,
+        after.line,
+      ]),
+    ).toEqual([
+      ["headers.ts", "constructor", 2, 2],
+      ["headers.ts", "constructor", 5, 5],
+      ["owners.ts", "run", 9, 13],
+    ]);
+    expect(rows(changes.baseOnly)).toEqual([["owners.ts", "run", 4, "unmatched-owner"]]);
+    expect(rows(changes.currentOnly)).toEqual([["owners.ts", "run", 8, "unmatched-owner"]]);
+  });
+});
+
 test("CLI reports a symlink replaced by source as present on both sides without a line map", () => {
   fixture((root) => {
     writeFileSync(join(root, "target.ts"), simpleSource);
