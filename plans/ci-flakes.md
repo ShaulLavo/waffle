@@ -597,15 +597,13 @@ the batch. Run 44729859695 (job 136266989067, 2026-11-20) shows the same 10-minu
 Cause: the link fixtures' compiler-observer controls awaited
 `WebAssembly.compile(<empty module>)` (and `compileStreaming` in the relay worker) inside a
 fresh Worker, only to prove the patched function counted the call. On Playwright's WebKit 2370
-that promise sometimes never settles. On the PC, under four pinned cores shared with
-the WebKit storage and guest-watch runners, the link runner hung in 5 of about 750 runs.
+that promise sometimes never settles. With four CPU cores shared with the WebKit storage and
+guest-watch runners, the link runner hung in 5 of about 750 runs.
 Page and worker step logs placed all three instrumented hangs after the second member worker
 logged `launch` and before it logged `compiled`. A standalone page with no Waffle code
 reproduced it: awaited compiles in a fresh Worker never settled in 27 of 15,000 rounds, while
 synchronous `new WebAssembly.Module` (3,000 rounds) and a compile started without awaiting
-it, followed by a timer and a fetch (6,000 rounds), never hung. The upstream report and
-script are in `/work/reports/upstream-bugs/webkit-worker-async-compile-unsettled-20261205/`.
-Production compiles happen on the page and hand modules to workers, so only the fixtures used
+it, followed by a timer and a fetch (6,000 rounds), never hung. Production compiles happen on the page and hand modules to workers, so only the fixtures used
 this path.
 
 Fixed by the PR that adds this entry. The controls still call the patched functions, so the
@@ -632,7 +630,6 @@ browser jobs since 2026-11-06.
 Lead: in the `nested` stage the shell-like parent collects the failing grandchild. A late
 host-side path then reports the expected `SRCH process incarnation was collected` as a second
 host diagnostic instead of treating the collected incarnation as benign, as
-`browser/worker.ts` does for a delayed Worker. Owner: the 2026-12-05 CI flake lane (Claude).
-Next step: loop
+`browser/worker.ts` does for a delayed Worker. Not fixed yet. Next step: loop
 `bun tests/process-recycling-browser-runner.ts firefox` filtered to the quiet startup cases
-under pinned-core contention, and record which path raised the second diagnostic.
+under CPU contention, and record which path raised the second diagnostic.

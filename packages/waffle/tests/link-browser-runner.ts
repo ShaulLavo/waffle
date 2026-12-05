@@ -4,6 +4,7 @@ import { chromium, firefox, webkit, type Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { boundWebKitError, observeWebKitPage } from "../testing/webkit-diagnostics.js";
 import { captureWebKitDiagnostics } from "./capture-webkit-diagnostics.js";
+import { LinkPageSteps } from "./link-page-steps.js";
 
 const root = process.env.PROCESS_SCRATCH_ROOT;
 if (!root) throw new Error("PROCESS_SCRATCH_ROOT must name an owned data-drive directory");
@@ -13,8 +14,7 @@ const names = requested.length ? requested : Object.keys(engines);
 const profiles: string[] = [];
 let server: ReturnType<typeof Bun.serve> | undefined;
 const interrupted = new AbortController();
-const pageSteps: string[] = [];
-const stepPrefix = "link step: ";
+const pageSteps = new LinkPageSteps();
 
 async function cleanup() {
   const errors: unknown[] = [];
@@ -69,7 +69,12 @@ async function evaluateLink(
   }
 }
 
-async function runLink(engine: keyof typeof engines, url: string, scratch: string) {
+async function runLink(
+  engine: keyof typeof engines,
+  url: string,
+  scratch: string,
+  steps: ReturnType<LinkPageSteps["begin"]>,
+) {
   const signal = interrupted.signal;
   signal.throwIfAborted();
   const restore = engine === "webkit" ? captureWebKitDiagnostics() : undefined;
@@ -96,12 +101,8 @@ async function runLink(engine: keyof typeof engines, url: string, scratch: strin
     const page = await browser.newPage();
     signal.throwIfAborted();
     if (engine === "webkit") diagnostics = observeWebKitPage(page, "link");
-    pageSteps.length = 0;
-    page.on("console", (message) => {
-      const text = message.text();
-      if (text.startsWith(stepPrefix))
-        pageSteps.push(`${engine}: ${text.slice(stepPrefix.length)}`);
-    });
+    steps.opened();
+    page.on("console", (message) => steps.observe(message.text()));
     return await evaluateLink(page, url, signal, diagnostics);
   } finally {
     if (!signal.aborted) diagnostics?.shutdown("runner cleanup");
@@ -146,11 +147,12 @@ try {
     },
   });
   for (const name of names) {
+    const steps = pageSteps.begin(name);
     if (name !== "chromium" && name !== "firefox" && name !== "webkit")
       throw new Error(`unknown browser ${name}`);
     const scratch = await mkdtemp(join(root, "link-"));
     profiles.push(scratch);
-    const result = await runLink(name, `http://127.0.0.1:${server.port}/`, scratch).catch(
+    const result = await runLink(name, `http://127.0.0.1:${server.port}/`, scratch, steps).catch(
       (error: unknown) => {
         if (name === "webkit") boundWebKitError(error);
         throw error;
@@ -171,7 +173,6 @@ if (failure !== undefined) {
   process.exitCode = 1;
   // Use the same stream as live browser diagnostics so pending writes stay ahead of this report.
   await new Promise<void>((resolve) => {
-    const steps = pageSteps.length ? `Last page step: ${pageSteps.at(-1)}\n` : "";
-    process.stderr.write(`Link browser failed\n${failure}\n${steps}`, () => resolve());
+    process.stderr.write(`Link browser failed\n${failure}\n${pageSteps.report()}`, () => resolve());
   });
 }

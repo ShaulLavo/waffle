@@ -3,6 +3,7 @@ import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { prepareLinkPlan } from "../link/index.js";
 import type { LinkedWorkerRequest } from "../link/worker.js";
 import { relayProgram } from "./fixtures/link-relay-program.js";
+import { linkStep } from "./link-page-steps.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import {
@@ -10,11 +11,6 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
-
-/** The runner prints these only when the page fails, to name the step a hang stopped in. */
-export function linkStep(name: string): void {
-  console.log(`link step: ${name}`);
-}
 
 export async function linkedRelayBrowser() {
   linkStep("relay prepare");

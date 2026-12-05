@@ -2,7 +2,8 @@ import { prepareLinkPlan } from "../link/index.js";
 import { MemoryGroups } from "../group/state.js";
 import { source } from "./fixtures/link-initialization.js";
 import { withMemberWorkers } from "./fixtures/link-member-workers.js";
-import { linkedRelayBrowser, linkStep } from "./link-relay-browser.js";
+import { linkedRelayBrowser } from "./link-relay-browser.js";
+import { linkStep } from "./link-page-steps.js";
 
 function reply(worker: Worker): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
