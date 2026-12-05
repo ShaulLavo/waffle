@@ -76,6 +76,8 @@ import {
   ENOTSUP,
   ESPIPE,
   FT_CHAR,
+  FILESTAT_MODE_OFFSET,
+  FILESTAT_MODE_PRESENT,
   FT_DIR,
   FT_FILE,
   FT_SOCKET,
@@ -552,6 +554,11 @@ export class Wasi {
     view.setBigUint64(ptr, 0n, true); // dev
     view.setBigUint64(ptr + 8, BigInt(node?.ino ?? 0), true);
     view.setUint8(ptr + 16, node ? filetype(node.kind) : streamType);
+    view.setUint32(
+      ptr + FILESTAT_MODE_OFFSET,
+      node?.mode === undefined ? 0 : FILESTAT_MODE_PRESENT | (node.mode & 0o7777),
+      true,
+    );
     view.setBigUint64(ptr + 24, BigInt(node?.nlink ?? 1), true); // nlink
     view.setBigUint64(ptr + 32, BigInt(node?.size ?? 0), true);
     view.setBigUint64(ptr + 40, node?.atime ?? 0n, true);

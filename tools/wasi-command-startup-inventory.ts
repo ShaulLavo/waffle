@@ -125,6 +125,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-proof-c-posix-modes",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["posix-modes"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/posix-modes-guest.c"],
+    note: "File modes, umask, identity and mkstemp proof linked against patched sysroot + waffle-command-cwd.o; the same source also builds natively.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",

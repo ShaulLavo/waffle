@@ -330,7 +330,7 @@ for (const [source, ending] of [
       identify("probe",probe);
       const id=new OwnerRequestLane(owner.lane).publish();
       owner.port.postMessage({id,request:{
-        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],cells:[],worker:{probe},
+        executable:"/bin/cat",argv:[],env:{},cwd:"/",umask:0o022,job:-1,fds:[],bindings:[],resources:[],cells:[],worker:{probe},
       }});
     }
     try {

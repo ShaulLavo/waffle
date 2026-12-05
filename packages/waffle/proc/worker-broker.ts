@@ -30,6 +30,7 @@ import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
+  checkedProcessUmask,
   type ProcessExit,
   type SpawnRequest,
 } from "./types.js";
@@ -231,6 +232,7 @@ export class WorkerProcessBroker {
     if (transport.generation !== 1)
       throw new ProcessError(ProcessErrno.INVAL, "root image generation must be one");
     checkedProcessCwd(transport.cwd);
+    checkedProcessUmask(transport.umask);
     const state = workerProcessState(transport);
     if (state.parentPid !== 0) throw new TypeError("root process has a parent");
     const existing = this.get(state.pid);
@@ -1036,6 +1038,7 @@ export class WorkerProcessBroker {
         bindings: [],
         resources: [],
         cwd: transport.cwd,
+        umask: transport.umask,
       };
       try {
         confirmDisposedProcess(

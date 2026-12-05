@@ -167,6 +167,41 @@ test("guest fchmod acts on a retained file after unlink and respects stripped ri
   expect(fs.stat(target).mode).toBe(0o640);
 });
 
+const statModule = guestModule("wasi_snapshot_preview1", [
+  { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
+  { name: "fd_filestat_get", parameters: ["i32", "i32"] },
+]);
+
+test("Preview 1 filestat carries permission bits in its padding word after chmod", () => {
+  const fs = newFs();
+  file(fs, "/target");
+  const link = fs.resolveAbsolute("/link");
+  if (typeof link === "number") throw new Error(`resolve errno ${link}`);
+  expect(fs.symlink(link, "target")).toBe(0);
+  const host = modeHost(fs);
+  const instance = new WebAssembly.Instance(statModule, host.wasi.imports(statModule));
+  const pathStat = guestFunction(instance, "path_filestat_get");
+  const fdStat = guestFunction(instance, "fd_filestat_get");
+  const marked = (mode: number) => 0x8000_0000 + mode;
+  const modeWord = (path: string, flags: number) => {
+    const bytes = new TextEncoder().encode(path);
+    new Uint8Array(host.memory.buffer).set(bytes, 1024);
+    new Uint8Array(host.memory.buffer, 2048, 64).fill(0);
+    expect(pathStat(3, flags, 1024, bytes.length, 2048)).toBe(0);
+    return new DataView(host.memory.buffer).getUint32(2048 + 20, true);
+  };
+  expect(modeWord("target", 1)).toBe(marked(0o600));
+  expect(host.setPathMode("target", 0o754)).toBe(0);
+  expect(modeWord("link", 1)).toBe(marked(0o754));
+  expect(modeWord("link", 0)).toBe(marked(0o777));
+  const base = RIGHTS_ALL | RIGHT_FD_FILESTAT_SET_MODE;
+  const opened = host.openRaw(3, "target", { base, inheriting: 0n });
+  expect(opened.errno).toBe(0);
+  expect(host.setFdMode(opened.fd, 0o640)).toBe(0);
+  expect(fdStat(opened.fd, 2048)).toBe(0);
+  expect(new DataView(host.memory.buffer).getUint32(2048 + 20, true)).toBe(marked(0o640));
+});
+
 test.each(["dev/fd", "proc/self/fd", "dev//fd"])(
   "regular-file %s opens with the libc rights request and an independent offset",
   (directory) => {

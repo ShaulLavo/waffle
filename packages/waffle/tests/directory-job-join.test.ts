@@ -158,6 +158,7 @@ async function refusedOwnerSpawn(
     argv: [],
     env: {},
     cwd: "/",
+    umask: 0o022,
     job,
     fds: [],
     bindings: [],

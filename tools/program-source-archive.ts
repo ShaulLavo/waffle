@@ -60,6 +60,7 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/patches/wasi-libc/preopen-scan.patch",
   "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
+  "packages/waffle/patches/wasi-libc/posix-modes.patch",
 ] as const;
 
 export interface FileDigestRecord {
@@ -117,6 +118,7 @@ export interface ToolchainIdentity {
     readonly builderSha256: string;
     readonly patchSha256: string;
     readonly commandCwdPatchSha256: string;
+    readonly posixModesPatchSha256: string;
   };
   readonly optimizer: {
     readonly policy: string;
@@ -1063,6 +1065,7 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
   const commandCwdPatchBytes = fileBytes.get(
     "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
   );
+  const posixModesPatchBytes = fileBytes.get("packages/waffle/patches/wasi-libc/posix-modes.patch");
   const fallbackTransformer = transformationSourceIdentity();
   const buildToolsBytes = fileBytes.get("tools/program-build-tools.ts");
   const optimizerBytes = fileBytes.get("tools/program-optimize.ts");
@@ -1083,7 +1086,7 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
           },
         }
       : {}),
-    ...(builderBytes && patchBytes && commandCwdPatchBytes
+    ...(builderBytes && patchBytes && commandCwdPatchBytes && posixModesPatchBytes
       ? {
           wasiSdk: {
             version: "34.0",
@@ -1091,6 +1094,7 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
             builderSha256: sha256(builderBytes),
             patchSha256: sha256(patchBytes),
             commandCwdPatchSha256: sha256(commandCwdPatchBytes),
+            posixModesPatchSha256: sha256(posixModesPatchBytes),
           },
         }
       : {}),
@@ -2177,7 +2181,9 @@ function assertToolchainIdentityMatchesArchive(
     );
     assert.ok(builderBytes, `${packageName}: missing archived build-wasi-libc.sh`);
     assert.ok(patchBytes, `${packageName}: missing archived preopen-scan.patch`);
+    const posixModesBytes = entries.get("repo/packages/waffle/patches/wasi-libc/posix-modes.patch");
     assert.ok(commandCwdBytes, `${packageName}: missing archived command-cwd-startup.patch`);
+    assert.ok(posixModesBytes, `${packageName}: missing archived posix-modes.patch`);
     assert.equal(
       sdk.builderSha256,
       sha256(builderBytes),
@@ -2192,6 +2198,11 @@ function assertToolchainIdentityMatchesArchive(
       sdk.commandCwdPatchSha256,
       sha256(commandCwdBytes),
       `${packageName}: wasiSdk.commandCwdPatchSha256 differs from archived command-cwd-startup.patch`,
+    );
+    assert.equal(
+      sdk.posixModesPatchSha256,
+      sha256(posixModesBytes),
+      `${packageName}: wasiSdk.posixModesPatchSha256 differs from archived posix-modes.patch`,
     );
   }
   const rustBytes = entries.get("repo/rust-toolchain.toml");

@@ -124,6 +124,13 @@ export interface VfsWasiFileSystemOptions {
  * batched `probe`, transient lookup handles (0 FDs opened for `stat`/`unlink`/`rename`), and
  * genuine kernel OFDs promoted on `retain()`/`create()`.
  */
+/**
+ * Preview 1 creation carries no mode. New entries get the modes Wasmtime and Node give them under
+ * the usual 022 umask; libc applies any other requested mode with `runtime_fs` (docs/host-abi.md).
+ */
+const PREVIEW1_FILE_MODE = 0o644;
+const PREVIEW1_DIRECTORY_MODE = 0o755;
+
 export class VfsWasiFileSystem implements FileSystem {
   readonly locks: FileLockSystem;
   readonly watches: WatchFileSystem;
@@ -795,7 +802,7 @@ export class VfsWasiFileSystem implements FileSystem {
         VfsOpcode.MKDIR_AT,
         loc.rooted ? StatFlagBit.ROOTED : 0,
         BigInt(loc.dirFd),
-        BigInt(0o700),
+        BigInt(PREVIEW1_DIRECTORY_MODE),
         0n,
         encodePathBytes(loc.relPath),
       );
@@ -857,7 +864,7 @@ export class VfsWasiFileSystem implements FileSystem {
       VfsOpcode.OPENAT,
       flags,
       BigInt(loc.dirFd),
-      BigInt(0o600),
+      BigInt(PREVIEW1_FILE_MODE),
       0n,
       encodePathBytes(loc.relPath),
     );

@@ -95,6 +95,9 @@ import {
   ownCgroup,
   type JobLifetime,
   checkedProcessCwd,
+  checkedProcessUmask,
+  DEFAULT_PROCESS_UMASK,
+  requestedUmask,
   snapshotSpawnWorker,
   checkedProcessKind,
   type ProcessKind,
@@ -140,6 +143,8 @@ export interface WorkerProcessTransport {
   resources: unknown[];
   /** Immutable initial request metadata, copied with the existing process transport. */
   readonly cwd: string;
+  /** Initial file-creation mask, kept or replaced by exec and inherited by children. */
+  readonly umask: number;
   /** Resolved process-tree label, kept across exec and inherited by children. */
   readonly cgroup?: string;
   /** Host adapter context, such as an independently reserved filesystem identity. */
@@ -221,6 +226,7 @@ function reserveRecord(
   foreground = true,
   jobLifetime: JobLifetime = "independent",
   cwd = "/",
+  umask = DEFAULT_PROCESS_UMASK,
   processKind: ProcessKind = "process",
   cgroup?: string,
 ): WorkerProcessTransport {
@@ -241,6 +247,7 @@ function reserveRecord(
     bindings: [],
     resources: [],
     cwd,
+    umask,
     ...(cgroup === undefined ? {} : { cgroup }),
   };
   if (!transport.commandTransfer) return reserved;
@@ -280,6 +287,7 @@ export function createWorkerProcessTransport(
     bindings: [],
     resources: [],
     cwd,
+    umask: DEFAULT_PROCESS_UMASK,
   };
   return reserveRecord(
     transport,
@@ -380,14 +388,16 @@ function snapshotSpawnRequest(
   job: number,
   jobLifetime: JobLifetime | undefined,
   cwd: string,
+  umask: number,
   cgroup?: string,
-): SpawnRequest {
+): SpawnRequest & { readonly umask: number } {
   return {
     executable: request.executable,
     processKind: checkedProcessKind(request.processKind),
     argv: request.argv.slice(),
     env: { ...request.env },
     cwd,
+    umask,
     job,
     ...(jobLifetime === undefined ? {} : { jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
@@ -432,6 +442,7 @@ function completionContext(
     bindings: [],
     resources: [],
     cwd: live.cwd,
+    umask: live.umask,
   });
   const post = options.postMessage;
   const revoke = options.revokeProcess;
@@ -478,6 +489,7 @@ export class WorkerProcessClient {
   private readonly identities: ProcessIdentityAllocator;
   private readonly completion: CompletionContext;
   private readonly initialCwd: string;
+  private readonly initialUmask: number;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
   private nextAccess = 1;
@@ -494,6 +506,7 @@ export class WorkerProcessClient {
     this.completion = completionContext(options, state);
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
+    this.initialUmask = checkedProcessUmask(options.transport.umask);
     this.cgroup = checkedCgroup(ownCgroup(options.transport));
     if (options.registerRevocation)
       this.registerRevocation = (pid, hook) => {
@@ -507,6 +520,10 @@ export class WorkerProcessClient {
     // Recheck the captured incarnation as well as its terminal outcome.
     workerProcessState(this.options.transport);
     return this.initialCwd;
+  }
+  umask(pid: number): number {
+    this.cwd(pid);
+    return this.initialUmask;
   }
   installBindings(): void {
     installWorkerBindings(this.options.transport, this.options.descriptors, this.options.codec);
@@ -531,6 +548,7 @@ export class WorkerProcessClient {
       this.job,
       undefined,
       checkedProcessCwd(request.cwd),
+      requestedUmask(request, this.initialUmask),
     );
     const sources = this.spawnSources(snapshot);
     const completion = allocateSharedControl(EXEC_COMPLETION_BYTES);
@@ -541,6 +559,7 @@ export class WorkerProcessClient {
       ...this.options.transport,
       generation: this.options.transport.generation + 1,
       cwd: snapshot.cwd,
+      umask: snapshot.umask,
       bindings: [],
       resources: [],
     };
@@ -568,6 +587,7 @@ export class WorkerProcessClient {
           argv: snapshot.argv,
           env: snapshot.env,
           cwd: snapshot.cwd,
+          umask: snapshot.umask,
           fds: snapshot.fds,
         },
         completion,
@@ -834,6 +854,7 @@ export class WorkerProcessClient {
       request.job,
       request.jobLifetime,
       cwd,
+      requestedUmask(request, this.initialUmask),
       checkedCgroup(ownCgroup(request)),
     );
     const described: WorkerProcessTransport = {

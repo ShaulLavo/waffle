@@ -21,6 +21,7 @@ import {
   checkedCgroup,
   checkedJobLifetime,
   checkedProcessCwd,
+  checkedProcessUmask,
   checkedProcessKind,
   inheritedCgroup,
   ProcessErrno,
@@ -69,6 +70,8 @@ export interface OwnerSpawnRequest {
   readonly argv: string[];
   readonly env: Record<string, string>;
   readonly cwd: string;
+  /** The child's initial umask, resolved by the requester from its own when the spawn omits it. */
+  readonly umask: number;
   readonly job: number;
   readonly jobLifetime?: JobLifetime;
   readonly fds: DescriptorBinding[];
@@ -125,6 +128,7 @@ interface Prepared {
   readonly job: number;
   readonly jobLifetime: JobLifetime;
   readonly cwd: string;
+  readonly umask: number;
   readonly cgroup: string | undefined;
   readonly vfsPid: number;
   readonly bindings: WorkerDescriptorBinding[];
@@ -272,8 +276,9 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     throw fail(ProcessErrno.INVAL, "invalid job selection");
   const jobLifetime = checkedJobLifetime(selector, request.jobLifetime);
   const cwd = checkedProcessCwd(request.cwd);
+  const umask = checkedProcessUmask(request.umask);
   const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind);
-  const snapshot = snapshotRequest(request, processKind, cwd, cgroup);
+  const snapshot = snapshotRequest(request, processKind, cwd, umask, cgroup);
   joinedJob(image, selector);
   const root = image.root;
   const job = selector > 0 ? selector : root.identities.job();
@@ -297,6 +302,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     job,
     jobLifetime,
     cwd,
+    umask,
     cgroup,
     vfsPid,
     bindings: request.bindings,
@@ -369,6 +375,7 @@ function commit(
     bindings: prepared.bindings,
     resources,
     cwd: prepared.cwd,
+    umask: prepared.umask,
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
     data: { ...prepared.data, pipeRegistry: image.root.pipeRegistry },
@@ -381,6 +388,7 @@ function snapshotRequest(
   request: OwnerSpawnRequest,
   processKind: ProcessKind,
   cwd: string,
+  umask: number,
   cgroup: string | undefined,
 ): SpawnRequest {
   return {
@@ -389,6 +397,7 @@ function snapshotRequest(
     argv: request.argv.slice(),
     env: { ...request.env },
     cwd,
+    umask,
     job: request.job,
     ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
@@ -472,6 +481,7 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     argv: copiedArray(request.argv, checkedString),
     env: checkedEnv(request.env),
     cwd: request.cwd,
+    umask: request.umask,
     job: request.job,
     ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
     fds: copiedArray(request.fds, checkedFd),

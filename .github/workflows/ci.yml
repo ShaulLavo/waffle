@@ -1606,7 +1606,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1710,6 +1710,12 @@ jobs:
       - name: Install Playwright browsers and system dependencies
         if: steps.select.outputs.browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      - name: Run the libc file-mode fixture in Chromium, Firefox and WebKit
+        if: steps.select.outputs.libc == 'true' && steps.select.outputs.browser == 'true'
+        env:
+          WAFFLE_LIBC_FIXTURES: ${{ runner.temp }}/libc-fixtures
+          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun packages/waffle/tests/posix-modes-browser-runner.ts chromium firefox webkit
       - name: Verify C pthread control debt in Chromium
         if: steps.select.outputs.browser == 'true'
         env:

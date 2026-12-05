@@ -444,6 +444,7 @@ export function reserveOwnerChild(
     bindings: [],
     resources: [],
     cwd: "/",
+    umask: 0o022,
     ...(parent.commandTransfer ? { commandTransfer: parent.commandTransfer } : {}),
   };
   initializeCommandExec(transport);

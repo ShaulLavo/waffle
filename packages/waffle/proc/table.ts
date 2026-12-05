@@ -22,6 +22,8 @@ export interface ProcessImage {
   execution?: import("./registry.js").AdapterExecution;
   readonly generation: number;
   readonly cwd: string;
+  /** Initial file-creation mask; guest libc holds the live one. */
+  readonly umask: number;
   readonly descriptors: DescriptorTable;
   readonly request: Readonly<SpawnRequest> | null;
   nativeAcquisition:
@@ -56,6 +58,7 @@ function throwFirstFailure(results: readonly PromiseSettledResult<void>[]): void
 export function createProcessImage(
   generation: number,
   cwd: string,
+  umask: number,
   descriptors: DescriptorTable,
   request: Readonly<SpawnRequest> | null,
   revocations = new Set<() => void>(),
@@ -63,6 +66,7 @@ export function createProcessImage(
   return {
     generation,
     cwd,
+    umask,
     descriptors,
     request,
     revocations,
@@ -111,7 +115,7 @@ export interface ProcessRecord {
 export interface ProcessReplacement {
   admission?: { rollback(): void };
   readonly image: ProcessImage;
-  readonly request: Readonly<SpawnRequest>;
+  readonly request: Readonly<SpawnRequest> & { readonly umask: number };
   readonly descriptors: DescriptorTable;
   state:
     | { phase: "resolving" | "launching" | "done" | "cancelled" }

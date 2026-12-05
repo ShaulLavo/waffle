@@ -1,0 +1,752 @@
+diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
+index c0ba026..8f1215d 100644
+--- c/libc-bottom-half/CMakeLists.txt
++++ i/libc-bottom-half/CMakeLists.txt
+@@ -146,6 +146,9 @@ if (WASI STREQUAL "p1")
+     cloudlibc/src/libc/sys/socket/shutdown.c
+     sources/accept-wasip1.c
+     sources/__waffle_command_cwd_default.c
++    sources/waffle_chmod.c
++    sources/waffle_identity.c
++    sources/waffle_modes.c
+   )
+ else()
+   list(APPEND bottom_half_sources
+diff --git c/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstat.c i/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstat.c
+index 393652a..e4a7cf4 100644
+--- c/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstat.c
++++ i/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstat.c
+@@ -15,6 +15,7 @@
+ int fstat(int fildes, struct stat *buf) {
+ #if defined(__wasip1__)
+   __wasi_filestat_t internal_stat;
++  __builtin_memset(&internal_stat, 0, sizeof internal_stat);
+   __wasi_errno_t error = __wasi_fd_filestat_get(fildes, &internal_stat);
+   if (error != 0) {
+     errno = error;
+diff --git c/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstatat.c i/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstatat.c
+index da52634..4d1eda4 100644
+--- c/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstatat.c
++++ i/libc-bottom-half/cloudlibc/src/libc/sys/stat/fstatat.c
+@@ -27,6 +27,7 @@ int __wasilibc_nocwd_fstatat(int fd, const char *restrict path, struct stat *res
+ 
+   // Perform system call.
+   __wasi_filestat_t internal_stat;
++  __builtin_memset(&internal_stat, 0, sizeof internal_stat);
+   __wasi_errno_t error =
+       __wasi_path_filestat_get(fd, lookup_flags, path, &internal_stat);
+   if (error != 0) {
+diff --git c/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h i/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
+index c55075f..b66dba8 100644
+--- c/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
++++ i/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
+@@ -10,6 +10,8 @@
+ #include <assert.h>
+ #include <wasi/api.h>
+ #include <stdbool.h>
++#include <stdint.h>
++#include <wasi/waffle_posix.h>
+ 
+ static_assert(S_ISBLK(S_IFBLK), "Value mismatch");
+ static_assert(S_ISCHR(S_IFCHR), "Value mismatch");
+@@ -64,6 +66,16 @@ static inline void to_public_stat(const __wasi_filestat_t *in,
+        out->st_mode |= S_IFLNK;
+        break;
+    }
++  // Waffle carries the inode's permission bits in the record's padding. Callers
++  // zero the record first, so a host that leaves the padding alone reports none.
++  uint32_t mode;
++  __builtin_memcpy(&mode, (const unsigned char *)in + __WAFFLE_FILESTAT_MODE_OFFSET,
++                   sizeof mode);
++  if ((mode & __WAFFLE_FILESTAT_MODE_PRESENT) != 0) {
++    out->st_mode |= mode & 07777;
++    out->st_uid = __WAFFLE_PRINCIPAL_UID;
++    out->st_gid = __WAFFLE_PRINCIPAL_GID;
++  }
+ }
+ #elif defined(__wasip2__) || defined(__wasip3__)
+ #ifdef __wasip3__
+diff --git c/libc-bottom-half/crt/crt1-command.c i/libc-bottom-half/crt/crt1-command.c
+index 8c736a3..8abcad9 100644
+--- c/libc-bottom-half/crt/crt1-command.c
++++ i/libc-bottom-half/crt/crt1-command.c
+@@ -7,6 +7,7 @@
+ 
+ #if defined(__wasip1__)
+ extern void __waffle_init_command_cwd(void);
++extern void __waffle_init_command_umask(void);
+ #endif
+ extern void __wasm_call_ctors(void);
+ extern int __main_void(void);
+@@ -55,6 +56,8 @@ __attribute__((export_name("wasi:cli/run@0.3.0#run"))) int _start(void)
+   // stock WASI commands do not import runtime_proc.cwd unless they link
+   // waffle-command-cwd.o.
+   __waffle_init_command_cwd();
++  // Likewise install the umask the kernel recorded at spawn or exec.
++  __waffle_init_command_umask();
+ #endif
+ 
+   // The linker synthesizes this to call constructors.
+diff --git c/libc-bottom-half/crt/waffle-command-cwd.c i/libc-bottom-half/crt/waffle-command-cwd.c
+index fa46639..c2452b0 100644
+--- c/libc-bottom-half/crt/waffle-command-cwd.c
++++ i/libc-bottom-half/crt/waffle-command-cwd.c
+@@ -2,16 +2,22 @@
+ #if !defined(__wasip1__)
+ #error "waffle-command-cwd.c is only built for WASI preview 1"
+ #endif
++#include <fcntl.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
+ #include <sysexits.h>
+ #include <unistd.h>
++#include <wasi/waffle_posix.h>
+ 
+ __attribute__((import_module("runtime_proc"), import_name("cwd")))
+ extern int32_t __waffle_runtime_proc_cwd(char *buf, uint32_t capacity);
+ 
+ extern void __wasilibc_set_initial_cwd(char *new_cwd);
+ 
++__attribute__((import_module("runtime_proc"), import_name("umask")))
++extern int32_t __waffle_runtime_proc_umask(void);
++
+ static uint32_t utf8_step(const unsigned char *buf, uint32_t i, uint32_t len) {
+   unsigned char c = buf[i];
+   if (c == 0) {
+@@ -90,3 +96,19 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
+   buf[ulen] = '\0';
+   __wasilibc_set_initial_cwd(buf);
+ }
++
++__attribute__((noinline)) void __waffle_init_command_umask(void) {
++  int32_t mask = __waffle_runtime_proc_umask();
++  if (mask < 0 || mask > 0777) {
++    _Exit(EX_OSERR);
++  }
++  __waffle_set_initial_umask((mode_t)mask);
++}
++
++// Creation hooks for libc's open and mkdir: a Waffle command applies the
++// requested mode after a Preview 1 creation.
++int __waffle_fd_creation_mode(int fd, mode_t mode) { return fchmod(fd, mode); }
++
++int __waffle_path_creation_mode(int dirfd, const char *path, mode_t mode) {
++  return __waffle_nocwd_fchmodat(dirfd, path, mode, AT_SYMLINK_NOFOLLOW);
++}
+diff --git c/libc-bottom-half/headers/private/wasi/waffle_posix.h i/libc-bottom-half/headers/private/wasi/waffle_posix.h
+new file mode 100644
+index 0000000..4e34c4b
+--- /dev/null
++++ i/libc-bottom-half/headers/private/wasi/waffle_posix.h
+@@ -0,0 +1,32 @@
++#ifndef __wasi_waffle_posix_h
++#define __wasi_waffle_posix_h
++
++// Waffle's POSIX file-mode, umask and identity support. See docs/wasi-libc.md
++// in the Waffle repository.
++
++#include <sys/types.h>
++
++// The single virtual principal that owns every Waffle inode.
++#define __WAFFLE_PRINCIPAL_UID 1000
++#define __WAFFLE_PRINCIPAL_GID 1000
++#define __WAFFLE_PRINCIPAL_NAME "user"
++
++// Preview 1 filestat padding word carrying the inode's permission bits.
++#define __WAFFLE_FILESTAT_MODE_OFFSET 20
++#define __WAFFLE_FILESTAT_MODE_PRESENT 0x80000000u
++
++// Modes a Waffle Preview 1 path_open or path_create_directory gives a new
++// entry. Creation with any other requested mode sets it afterwards.
++#define __WAFFLE_PREVIEW1_FILE_MODE 0644
++#define __WAFFLE_PREVIEW1_DIRECTORY_MODE 0755
++
++// Installs the kernel's initial umask before constructors run.
++void __waffle_set_initial_umask(mode_t mask);
++
++int __waffle_chmod(const char *path, mode_t mode, int flag);
++int __waffle_nocwd_fchmodat(int dirfd, const char *path, mode_t mode, int flag);
++int __waffle_nocwd_openat_mode(int dirfd, const char *path, int oflag,
++                               mode_t mode);
++int __waffle_nocwd_mkdirat_mode(int dirfd, const char *path, mode_t mode);
++
++#endif
+diff --git c/libc-bottom-half/sources/__waffle_command_cwd_default.c i/libc-bottom-half/sources/__waffle_command_cwd_default.c
+index fbc5b1c..dbea82b 100644
+--- c/libc-bottom-half/sources/__waffle_command_cwd_default.c
++++ i/libc-bottom-half/sources/__waffle_command_cwd_default.c
+@@ -1,5 +1,7 @@
+ #include <wasi/api.h>
+ #if defined(__wasip1__)
+-// Weak no-op default so stock WASI commands do not import runtime_proc.cwd.
++// Weak no-op defaults so stock WASI commands import neither runtime_proc.cwd
++// nor runtime_proc.umask.
+ __attribute__((__weak__)) void __waffle_init_command_cwd(void) {}
++__attribute__((__weak__)) void __waffle_init_command_umask(void) {}
+ #endif
+diff --git c/libc-bottom-half/sources/at_fdcwd.c i/libc-bottom-half/sources/at_fdcwd.c
+index 3e9bac0..b74ab5f 100644
+--- c/libc-bottom-half/sources/at_fdcwd.c
++++ i/libc-bottom-half/sources/at_fdcwd.c
+@@ -8,12 +8,14 @@
+ 
+ #include <dirent.h>
+ #include <fcntl.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <wasi/libc-nocwd.h>
+ #include <wasi/libc.h>
++#include <wasi/waffle_posix.h>
+ 
+ // If the platform doesn't define O_TMPFILE, we don't need to worry about it.
+ #ifndef O_TMPFILE
+@@ -21,11 +23,19 @@
+ #endif
+ 
+ int openat(int dirfd, const char *pathname, int flags, ...) {
+-  if (dirfd == AT_FDCWD || pathname[0] == '/') {
+-    return open(pathname, flags);
++  mode_t mode = 0;
++  if ((flags & O_CREAT) != 0) {
++    va_list ap;
++    va_start(ap, flags);
++    mode = va_arg(ap, mode_t);
++    va_end(ap);
+   }
+ 
+-  return __wasilibc_nocwd_openat_nomode(dirfd, pathname, flags);
++  if (dirfd == AT_FDCWD || pathname[0] == '/') {
++    return open(pathname, flags, mode);
++  }
++
++  return __waffle_nocwd_openat_mode(dirfd, pathname, flags, mode);
+ }
+ 
+ int symlinkat(const char *target, int dirfd, const char *linkpath) {
+@@ -50,7 +60,15 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
+     return mkdir(pathname, mode);
+   }
+ 
+-  return __wasilibc_nocwd_mkdirat_nomode(dirfd, pathname);
++  return __waffle_nocwd_mkdirat_mode(dirfd, pathname, mode);
++}
++
++int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
++  if (dirfd == AT_FDCWD || pathname[0] == '/') {
++    return __waffle_chmod(pathname, mode, flags);
++  }
++
++  return __waffle_nocwd_fchmodat(dirfd, pathname, mode, flags);
+ }
+ 
+ DIR *opendirat(int dirfd, const char *path) {
+diff --git c/libc-bottom-half/sources/posix.c i/libc-bottom-half/sources/posix.c
+index 47761d7..29dda7b 100644
+--- c/libc-bottom-half/sources/posix.c
++++ i/libc-bottom-half/sources/posix.c
+@@ -4,6 +4,7 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdarg.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
+@@ -12,6 +13,7 @@
+ #include <wasi/libc-find-relpath.h>
+ #include <wasi/libc-nocwd.h>
+ #include <wasi/libc.h>
++#include <wasi/waffle_posix.h>
+ 
+ static int find_relpath2(const char *path, char **relative,
+                          size_t *relative_len) {
+@@ -45,14 +47,7 @@ static int find_relpath_alt(const char *path, char **relative) {
+   return fd;
+ }
+ 
+-int open(const char *path, int oflag, ...) {
+-  // WASI libc's `openat` ignores the mode argument, so call a special
+-  // entrypoint which avoids the varargs calling convention.
+-  return __wasilibc_open_nomode(path, oflag);
+-}
+-
+-// See the documentation in libc.h
+-int __wasilibc_open_nomode(const char *path, int oflag) {
++static int open_mode(const char *path, int oflag, mode_t mode) {
+   char *relative_path;
+   int dirfd = find_relpath(path, &relative_path);
+ 
+@@ -62,7 +57,23 @@ int __wasilibc_open_nomode(const char *path, int oflag) {
+     return -1;
+   }
+ 
+-  return __wasilibc_nocwd_openat_nomode(dirfd, relative_path, oflag);
++  return __waffle_nocwd_openat_mode(dirfd, relative_path, oflag, mode);
++}
++
++int open(const char *path, int oflag, ...) {
++  mode_t mode = 0;
++  if ((oflag & O_CREAT) != 0) {
++    va_list ap;
++    va_start(ap, oflag);
++    mode = va_arg(ap, mode_t);
++    va_end(ap);
++  }
++  return open_mode(path, oflag, mode);
++}
++
++// See the documentation in libc.h. Creation uses fopen's mode, 0666.
++int __wasilibc_open_nomode(const char *path, int oflag) {
++  return open_mode(path, oflag, 0666);
+ }
+ 
+ int access(const char *path, int amode) {
+@@ -212,7 +223,6 @@ int remove(const char *path) {
+ }
+ 
+ int mkdir(const char *path, mode_t mode) {
+-  (void)mode;
+   char *relative_path;
+   int dirfd = find_relpath(path, &relative_path);
+ 
+@@ -222,7 +232,7 @@ int mkdir(const char *path, mode_t mode) {
+     return -1;
+   }
+ 
+-  return __wasilibc_nocwd_mkdirat_nomode(dirfd, relative_path);
++  return __waffle_nocwd_mkdirat_mode(dirfd, relative_path, mode);
+ }
+ 
+ DIR *opendir(const char *dirname) {
+@@ -303,36 +313,20 @@ int rename(const char *old, const char *new) {
+   return -1;
+ }
+ 
+-int chmod(const char *path, mode_t mode) {
+-  (void)path;
+-  (void)mode;
+-  // TODO: We plan to support this eventually in WASI, but not yet.
+-  // Meanwhile, we provide a stub so that libc++'s `<filesystem>`
+-  // implementation will build unmodified.
+-  errno = ENOSYS;
+-  return -1;
+-}
++int chmod(const char *path, mode_t mode) { return __waffle_chmod(path, mode, 0); }
+ 
+-int fchmod(int fd, mode_t mode) {
+-  (void)fd;
+-  (void)mode;
+-  // TODO: We plan to support this eventually in WASI, but not yet.
+-  // Meanwhile, we provide a stub so that libc++'s `<filesystem>`
+-  // implementation will build unmodified.
+-  errno = ENOSYS;
+-  return -1;
+-}
++// Like `fchmodat`, but without the `at` part.
++int __waffle_chmod(const char *path, mode_t mode, int flag) {
++  char *relative_path;
++  int dirfd = find_relpath(path, &relative_path);
+ 
+-int fchmodat(int fd, const char *path, mode_t mode, int flag) {
+-  (void)fd;
+-  (void)path;
+-  (void)mode;
+-  (void)flag;
+-  // TODO: We plan to support this eventually in WASI, but not yet.
+-  // Meanwhile, we provide a stub so that libc++'s `<filesystem>`
+-  // implementation will build unmodified.
+-  errno = ENOSYS;
+-  return -1;
++  // If we can't find a preopen for it, fail as if we can't find the path.
++  if (dirfd == -1) {
++    errno = ENOENT;
++    return -1;
++  }
++
++  return __waffle_nocwd_fchmodat(dirfd, relative_path, mode, flag);
+ }
+ 
+ int statvfs(const char *__restrict path, struct statvfs *__restrict buf) {
+diff --git c/libc-bottom-half/sources/waffle_chmod.c i/libc-bottom-half/sources/waffle_chmod.c
+new file mode 100644
+index 0000000..2246efe
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle_chmod.c
+@@ -0,0 +1,48 @@
++// Waffle: fchmod and fchmodat over Waffle's runtime_fs mode imports.
++//
++// These imports exist only on Waffle, so only programs that change modes
++// import them; see docs/host-abi.md in the Waffle repository.
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <wasi/api.h>
++#include <wasi/waffle_posix.h>
++
++__attribute__((import_module("runtime_fs"), import_name("fd_filestat_set_mode")))
++extern uint32_t __waffle_runtime_fs_fd_filestat_set_mode(uint32_t fd,
++                                                         uint32_t mode);
++
++__attribute__((import_module("runtime_fs"),
++               import_name("path_filestat_set_mode"))) extern uint32_t
++__waffle_runtime_fs_path_filestat_set_mode(uint32_t dirfd, const char *path,
++                                           uint32_t path_len,
++                                           uint32_t lookupflags, uint32_t mode);
++
++static int result(uint32_t error) {
++  if (error == 0)
++    return 0;
++  errno = (int)error;
++  return -1;
++}
++
++int fchmod(int fd, mode_t mode) {
++  return result(
++      __waffle_runtime_fs_fd_filestat_set_mode((uint32_t)fd, mode & 07777));
++}
++
++int __waffle_nocwd_fchmodat(int dirfd, const char *path, mode_t mode,
++                            int flag) {
++  if ((flag & ~AT_SYMLINK_NOFOLLOW) != 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  uint32_t lookupflags = (flag & AT_SYMLINK_NOFOLLOW) != 0
++                             ? 0
++                             : __WASI_LOOKUPFLAGS_SYMLINK_FOLLOW;
++  return result(__waffle_runtime_fs_path_filestat_set_mode(
++      (uint32_t)dirfd, path, (uint32_t)strlen(path), lookupflags,
++      mode & 07777));
++}
+diff --git c/libc-bottom-half/sources/waffle_identity.c i/libc-bottom-half/sources/waffle_identity.c
+new file mode 100644
+index 0000000..fb397b5
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle_identity.c
+@@ -0,0 +1,89 @@
++// Waffle: user identity from the single virtual principal.
++//
++// Waffle has one principal that owns every inode. It reports uid and gid 1000
++// and the name "user"; its home directory is $HOME, or / when HOME is unset or
++// not absolute.
++
++#include <errno.h>
++#include <pwd.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <wasi/waffle_posix.h>
++
++uid_t getuid(void) { return __WAFFLE_PRINCIPAL_UID; }
++uid_t geteuid(void) { return __WAFFLE_PRINCIPAL_UID; }
++gid_t getgid(void) { return __WAFFLE_PRINCIPAL_GID; }
++gid_t getegid(void) { return __WAFFLE_PRINCIPAL_GID; }
++
++static const char *home(void) {
++  const char *value = getenv("HOME");
++  return value && value[0] == '/' ? value : "/";
++}
++
++static void fill(struct passwd *pw, char *name, char *dir) {
++  *pw = (struct passwd){
++      .pw_name = name,
++      .pw_passwd = "x",
++      .pw_uid = __WAFFLE_PRINCIPAL_UID,
++      .pw_gid = __WAFFLE_PRINCIPAL_GID,
++      .pw_gecos = "",
++      .pw_dir = dir,
++      .pw_shell = "/bin/sh",
++  };
++}
++
++static struct passwd *principal(void) {
++  static struct passwd pw;
++  fill(&pw, __WAFFLE_PRINCIPAL_NAME, (char *)home());
++  return &pw;
++}
++
++static int principal_r(struct passwd *pw, char *buf, size_t size,
++                       struct passwd **result) {
++  static const char name[] = __WAFFLE_PRINCIPAL_NAME;
++  const char *dir = home();
++  size_t dir_size = strlen(dir) + 1;
++  *result = NULL;
++  if (size < sizeof name + dir_size)
++    return ERANGE;
++  memcpy(buf, name, sizeof name);
++  memcpy(buf + sizeof name, dir, dir_size);
++  fill(pw, buf, buf + sizeof name);
++  *result = pw;
++  return 0;
++}
++
++struct passwd *getpwuid(uid_t uid) {
++  return uid == __WAFFLE_PRINCIPAL_UID ? principal() : NULL;
++}
++
++struct passwd *getpwnam(const char *name) {
++  return strcmp(name, __WAFFLE_PRINCIPAL_NAME) == 0 ? principal() : NULL;
++}
++
++int getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t size,
++               struct passwd **result) {
++  *result = NULL;
++  return uid == __WAFFLE_PRINCIPAL_UID ? principal_r(pw, buf, size, result) : 0;
++}
++
++int getpwnam_r(const char *name, struct passwd *pw, char *buf, size_t size,
++               struct passwd **result) {
++  *result = NULL;
++  return strcmp(name, __WAFFLE_PRINCIPAL_NAME) == 0
++             ? principal_r(pw, buf, size, result)
++             : 0;
++}
++
++static int enumerated;
++
++void setpwent(void) { enumerated = 0; }
++void endpwent(void) { enumerated = 0; }
++
++struct passwd *getpwent(void) {
++  if (enumerated)
++    return NULL;
++  enumerated = 1;
++  return principal();
++}
+diff --git c/libc-bottom-half/sources/waffle_modes.c i/libc-bottom-half/sources/waffle_modes.c
+new file mode 100644
+index 0000000..5938e13
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle_modes.c
+@@ -0,0 +1,83 @@
++// Waffle: umask and creation modes for open and mkdir.
++//
++// Preview 1 creation carries no mode, so a new entry gets Waffle's fixed
++// Preview 1 mode. When a Waffle command links waffle-command-cwd.o, these
++// functions apply `mode & ~umask` afterwards through its creation hooks.
++// Stock-WASI programs link no hook, import nothing extra, and keep the host's
++// default modes.
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdatomic.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <wasi/libc-nocwd.h>
++#include <wasi/waffle_posix.h>
++
++// Defined only by waffle-command-cwd.o; null in stock-WASI programs.
++extern int __waffle_fd_creation_mode(int fd, mode_t mode)
++    __attribute__((__weak__));
++extern int __waffle_path_creation_mode(int dirfd, const char *path,
++                                       mode_t mode) __attribute__((__weak__));
++
++static _Atomic(mode_t) current_umask = 022;
++
++mode_t umask(mode_t mask) { return atomic_exchange(&current_umask, mask & 0777); }
++
++void __waffle_set_initial_umask(mode_t mask) {
++  atomic_store(&current_umask, mask & 0777);
++}
++
++// A filesystem without mode support, or a descriptor without the mode right,
++// keeps the default mode, as Linux does on filesystems without modes.
++static int mode_unsupported(void) {
++  return errno == ENOTSUP || errno == ENOTCAPABLE;
++}
++
++static int finish_created_file(int fd, int dirfd, const char *path,
++                               mode_t mode) {
++  if (__waffle_fd_creation_mode(fd, mode) == 0 || mode_unsupported())
++    return fd;
++  int saved = errno;
++  close(fd);
++  (void)__wasilibc_nocwd___wasilibc_unlinkat(dirfd, path);
++  errno = saved;
++  return -1;
++}
++
++int __waffle_nocwd_openat_mode(int dirfd, const char *path, int oflag,
++                               mode_t mode) {
++  if ((oflag & O_CREAT) == 0 || !__waffle_fd_creation_mode)
++    return __wasilibc_nocwd_openat_nomode(dirfd, path, oflag);
++  mode_t wanted = mode & ~atomic_load(&current_umask) & 0777;
++  if (wanted == __WAFFLE_PREVIEW1_FILE_MODE)
++    return __wasilibc_nocwd_openat_nomode(dirfd, path, oflag);
++  // Only a creation this call made may take the requested mode.
++  int fd = __wasilibc_nocwd_openat_nomode(dirfd, path, oflag | O_EXCL);
++  if (fd >= 0)
++    return finish_created_file(fd, dirfd, path, wanted);
++  if (errno != EEXIST || (oflag & O_EXCL) != 0)
++    return -1;
++  fd = __wasilibc_nocwd_openat_nomode(dirfd, path, oflag & ~O_CREAT);
++  if (fd >= 0 || errno != ENOENT)
++    return fd;
++  // A dangling symbolic link: creating its target keeps the default mode.
++  return __wasilibc_nocwd_openat_nomode(dirfd, path, oflag);
++}
++
++int __waffle_nocwd_mkdirat_mode(int dirfd, const char *path, mode_t mode) {
++  if (__wasilibc_nocwd_mkdirat_nomode(dirfd, path) != 0)
++    return -1;
++  if (!__waffle_path_creation_mode)
++    return 0;
++  mode_t wanted = mode & ~atomic_load(&current_umask) & 01777;
++  if (wanted == __WAFFLE_PREVIEW1_DIRECTORY_MODE)
++    return 0;
++  if (__waffle_path_creation_mode(dirfd, path, wanted) == 0 ||
++      mode_unsupported())
++    return 0;
++  int saved = errno;
++  (void)__wasilibc_nocwd___wasilibc_rmdirat(dirfd, path);
++  errno = saved;
++  return -1;
++}
+diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
+index 39c175b..c181387 100644
+--- c/libc-top-half/CMakeLists.txt
++++ i/libc-top-half/CMakeLists.txt
+@@ -97,10 +97,7 @@ list(REMOVE_ITEM globbed_headers
+   musl/include/net/route.h
+   musl/include/netinet/ether.h
+   musl/include/netinet/if_ether.h
+-  musl/include/paths.h
+   musl/include/pty.h
+-  musl/include/pwd.h
+-  musl/include/pwd.h
+   musl/include/resolv.h
+   musl/include/scsi/scsi.h
+   musl/include/scsi/scsi_ioctl.h
+@@ -196,6 +193,13 @@ set(top_half_sources
+   musl/src/exit/exit.c
+   musl/src/exit/quick_exit.c
+   musl/src/fcntl/creat.c
++  musl/src/temp/__randname.c
++  musl/src/temp/mkdtemp.c
++  musl/src/temp/mkostemp.c
++  musl/src/temp/mkostemps.c
++  musl/src/temp/mkstemp.c
++  musl/src/temp/mkstemps.c
++  musl/src/temp/mktemp.c
+   musl/src/fenv/fegetexceptflag.c
+   musl/src/fenv/feholdexcept.c
+   musl/src/fenv/fenv.c
+diff --git c/libc-top-half/musl/include/stdlib.h i/libc-top-half/musl/include/stdlib.h
+index c5b6cd2..eae532e 100644
+--- c/libc-top-half/musl/include/stdlib.h
++++ i/libc-top-half/musl/include/stdlib.h
+@@ -115,11 +115,9 @@ size_t __ctype_get_mb_cur_max(void);
+ int posix_memalign (void **, size_t, size_t);
+ int setenv (const char *, const char *, int);
+ int unsetenv (const char *);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no temp directories */
+ int mkstemp (char *);
+ int mkostemp (char *, int);
+ char *mkdtemp (char *);
+-#endif
+ int getsubopt (char **, char *const *, char **);
+ int rand_r (unsigned *);
+ 
+@@ -156,11 +154,9 @@ void lcong48 (unsigned short [7]);
+ 
+ #if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+ #include <alloca.h>
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no temp directories */
+ char *mktemp (char *);
+ int mkstemps (char *, int);
+ int mkostemps (char *, int, int);
+-#endif
+ #ifdef __wasilibc_unmodified_upstream /* WASI libc doesn't build the legacy functions */
+ void *valloc (size_t);
+ void *memalign(size_t, size_t);
+@@ -189,7 +185,6 @@ double strtod_l(const char *__restrict, char **__restrict, struct __locale_struc
+ long double strtold_l(const char *__restrict, char **__restrict, struct __locale_struct *);
+ #endif
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no temp directories */
+ #if defined(_LARGEFILE64_SOURCE)
+ #define mkstemp64 mkstemp
+ #define mkostemp64 mkostemp
+@@ -198,7 +193,6 @@ long double strtold_l(const char *__restrict, char **__restrict, struct __locale
+ #define mkostemps64 mkostemps
+ #endif
+ #endif
+-#endif
+ 
+ #ifdef __wasilibc_unmodified_upstream /* Declare arc4random functions */
+ #else
+diff --git c/libc-top-half/musl/include/sys/stat.h i/libc-top-half/musl/include/sys/stat.h
+index 8ada6f6..ec39315 100644
+--- c/libc-top-half/musl/include/sys/stat.h
++++ i/libc-top-half/musl/include/sys/stat.h
+@@ -88,9 +88,7 @@ int fstatat(int, const char *__restrict, struct stat *__restrict, int);
+ int chmod(const char *, mode_t);
+ int fchmod(int, mode_t);
+ int fchmodat(int, const char *, mode_t, int);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no umask */
+ mode_t umask(mode_t);
+-#endif
+ int mkdir(const char *, mode_t);
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no fifo */
+ int mkfifo(const char *, mode_t);
+diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/unistd.h
+index 55d4509..82b7891 100644
+--- c/libc-top-half/musl/include/unistd.h
++++ i/libc-top-half/musl/include/unistd.h
+@@ -173,11 +173,11 @@ pid_t tcgetpgrp(int);
+ int tcsetpgrp(int, pid_t);
+ #endif
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no getuid etc. */
+ uid_t getuid(void);
+ uid_t geteuid(void);
+ gid_t getgid(void);
+ gid_t getegid(void);
++#ifdef __wasilibc_unmodified_upstream /* WASI has no setuid etc. */
+ int getgroups(int, gid_t []);
+ int setuid(uid_t);
+ int seteuid(uid_t);
+diff --git c/libc-top-half/musl/src/temp/__randname.c i/libc-top-half/musl/src/temp/__randname.c
+index e9b970f..285177d 100644
+--- c/libc-top-half/musl/src/temp/__randname.c
++++ i/libc-top-half/musl/src/temp/__randname.c
+@@ -1,12 +1,17 @@
+ #include <time.h>
+ #include <stdint.h>
++#ifdef __wasilibc_unmodified_upstream /* WASI has no thread ids; use random_get */
+ #include "pthread_impl.h"
++#else
++#include <wasi/api.h>
++#endif
+ 
+ /* This assumes that a check for the
+    template size has already been made */
+ char *__randname(char *template)
+ {
+ 	int i;
++#ifdef __wasilibc_unmodified_upstream /* WASI has no thread ids; use random_get */
+ 	struct timespec ts;
+ 	unsigned long r;
+ 
+@@ -14,6 +19,13 @@ char *__randname(char *template)
+ 	r = ts.tv_sec + ts.tv_nsec + __pthread_self()->tid * 65537UL;
+ 	for (i=0; i<6; i++, r>>=5)
+ 		template[i] = 'A'+(r&15)+(r&16)*2;
+-
++#else
++	/* Processes share one filesystem and often start in the same tick, so a
++	   clock-derived name would collide; draw each character from random_get. */
++	unsigned char r[6];
++	if (__wasi_random_get(r, sizeof r) != 0) __builtin_trap();
++	for (i=0; i<6; i++)
++		template[i] = 'A'+(r[i]&15)+(r[i]&16)*2;
++#endif
+ 	return template;
+ }

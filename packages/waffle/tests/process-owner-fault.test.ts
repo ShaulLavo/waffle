@@ -35,6 +35,7 @@ import { createTestVfsIdentity } from "./vfs-test-fs.js";
 /** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */
 const vfsRequest = {
   ...request,
+  umask: 0o022,
   bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
   resources: [{ kind: "filesystem", resource: "file", kernelFd: 4 }],
   cells: [],
@@ -698,7 +699,13 @@ test("a failed startup flush drops later spawn backing it never sent", async () 
   const before = reservations.snapshot().reservedBytes;
   const spawn = () => {
     const cell = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(4) });
-    return host.spawn(image, { ...request, bindings: [], resources: [], cells: [cell] });
+    return host.spawn(image, {
+      ...request,
+      umask: 0o022,
+      bindings: [],
+      resources: [],
+      cells: [cell],
+    });
   };
   try {
     await expect(spawn()).rejects.toMatchObject({ name: "ProcessOwnerFault" });

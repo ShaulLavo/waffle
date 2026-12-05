@@ -52,6 +52,10 @@ export const FT_CHAR = 2;
 export const FT_DIR = 3;
 export const FT_FILE = 4;
 export const FT_SOCKET = 6;
+/** Preview 1 filestat padding word carrying the inode's permission bits (docs/host-abi.md). */
+export const FILESTAT_MODE_OFFSET = 20;
+/** Set in the mode word when it carries a mode; a zeroed record has no mode. */
+export const FILESTAT_MODE_PRESENT = 0x8000_0000;
 const FILETYPES: Readonly<Partial<Record<FileStat["kind"], number>>> = {
   directory: FT_DIR,
   symlink: 7,

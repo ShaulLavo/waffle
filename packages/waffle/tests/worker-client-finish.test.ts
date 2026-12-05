@@ -64,6 +64,7 @@ function childClient(
     bindings: [],
     resources: [],
     cwd: "/",
+    umask: 0o022,
     data: { filesystem: "child-filesystem" },
   });
   const transport = spawn();

@@ -83,6 +83,8 @@ export default {
         "tests/network-listener-browser{,-runner}.ts",
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
+        // CI runs the libc file-mode fixture in each engine after test:libc builds it.
+        "tests/posix-modes-browser-runner.ts",
         "tests/link-browser-runner.ts",
         // Local passive WebKit/native-wait control, bundled and served by its runner.
         "tests/group-futex-browser-runner.ts",

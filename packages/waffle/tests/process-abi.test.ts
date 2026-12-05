@@ -583,6 +583,7 @@ test("poll timeout, invalid subscriptions and filesystem completion do not corru
   expect(f.abi.imports.poll!(256, 1, 0, 65528)).toBe(-21);
   const service = {
     cwd: f.supervisor.cwd.bind(f.supervisor),
+    umask: f.supervisor.umask.bind(f.supervisor),
     startStatus: f.supervisor.startStatus.bind(f.supervisor),
     waitJob: f.supervisor.waitJob.bind(f.supervisor),
     jobEmpty: f.supervisor.jobEmpty.bind(f.supervisor),

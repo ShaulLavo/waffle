@@ -131,6 +131,30 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
+  // File modes, umask, identity and mkstemp: the same C source for Waffle and for Linux.
+  const posixModes = join(repo, "tests/fixtures/posix-modes-guest.c");
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-Wl,--max-memory=268435456",
+    posixModes,
+    commandCwdObject,
+    "-o",
+    join(root, "posix-modes.wasm"),
+  ]);
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    posixModes,
+    "-o",
+    join(root, "posix-modes-native"),
+  ]);
   await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
@@ -249,6 +273,8 @@ const fixtureNames = [
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
+  "posix-modes.wasm",
+  "posix-modes-native",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -267,6 +293,7 @@ try {
         wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
       },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
+      { routeId: "waffle-proof-c-posix-modes", wasmPath: join(fixtures, "posix-modes.wasm") },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
@@ -275,10 +302,16 @@ try {
     { sdk },
   );
   await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
-  await run(["bun", "test", "./tests/wasi-libc.test.ts", "./tests/preview1-socket-libc.test.ts"], {
-    ...process.env,
-    WAFFLE_LIBC_FIXTURES: fixtures,
-  });
+  await run(
+    [
+      "bun",
+      "test",
+      "./tests/wasi-libc.test.ts",
+      "./tests/preview1-socket-libc.test.ts",
+      "./tests/posix-modes-libc.test.ts",
+    ],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+  );
   writeFileSync(join(root, "fixture"), "fixture");
   writeFileSync(join(root, "rel.txt"), "root-decoy");
   mkdirSync(join(root, "forged"), { recursive: true });

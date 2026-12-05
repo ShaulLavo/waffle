@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WASI } from "node:wasi";
-import { commandCwdImport } from "../../../tools/program-wasi-command.ts";
+import {
+  commandRuntimeProc,
+  unsupportedRuntimeFsModes,
+} from "../../../tools/program-wasi-command.ts";
 import { releaseDirectory } from "../scripts/build-findutils.ts";
 
 const wasmPath = process.env.WAFFLE_FIND_WASM ?? join(releaseDirectory, "find.wasm");
@@ -34,13 +37,14 @@ async function runFind(
     returnOnExit: true,
   });
   const state: { memory?: WebAssembly.Memory } = {};
-  const cwdImport = commandCwdImport(() => {
+  const runtimeProc = commandRuntimeProc(() => {
     assert.ok(state.memory, "WASI command memory is required before cwd");
     return state.memory;
   }, options.cwd ?? "/");
   const instance = await WebAssembly.instantiate(module, {
     ...wasi.getImportObject(),
-    runtime_proc: { cwd: cwdImport },
+    runtime_proc: runtimeProc,
+    runtime_fs: unsupportedRuntimeFsModes,
   });
   assert.ok(instance.exports.memory instanceof WebAssembly.Memory);
   state.memory = instance.exports.memory;

@@ -408,6 +408,7 @@ const supervisorCapabilities = {
   job: "method",
   jobOf: "method",
   cwd: "method",
+  umask: "method",
   canSignal: "method",
   canProbe: "method",
   canSignalJob: "method",

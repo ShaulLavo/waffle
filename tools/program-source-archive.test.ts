@@ -629,6 +629,8 @@ describe("content-addressed corresponding source archive", () => {
       true,
     );
     expect(manifest.toolchain.wasiSdk?.commandCwdPatchSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-modes.patch")).toBe(true);
+    expect(manifest.toolchain.wasiSdk?.posixModesPatchSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),
     ).toBe(true);
