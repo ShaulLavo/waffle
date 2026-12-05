@@ -165,6 +165,21 @@ static void wait_for(const char *label, pid_t pid) {
   describe(label, status);
 }
 
+// An existing regular file that is not a program: the start failure reads as 126.
+static void wait_not_executable(void) {
+  const char *directory = getenv("TMPDIR");
+  char path[256];
+  snprintf(path, sizeof path, "%s/libc-process-not-executable",
+           directory && *directory ? directory : "");
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  check(fd >= 0, "create non-executable file");
+  check(write(fd, "data\n", 5) == 5, "write non-executable file");
+  close(fd);
+  char *argv[] = {"not-executable", NULL};
+  wait_for("  non-executable file", spawn_path(path, argv));
+  check(unlink(path) == 0, "unlink non-executable file");
+}
+
 static char *number(int value) {
   static char buffers[8][16];
   static int next;
@@ -214,12 +229,15 @@ static int role_exec_fds(void) {
   check(pipe2(pipe_fds, O_CLOEXEC) == 0, "pipe2");
   int plain = dup(1);
   check(plain >= 0, "dup");
+  int opened = open(self_path, O_RDONLY | O_CLOEXEC);
+  check(opened >= 0, "open O_CLOEXEC");
   char *argv[] = {(char *)self_path, "fds", named("F_DUPFD_CLOEXEC", high),
                   named("pipe2 read", pipe_fds[0]), named("pipe2 write", pipe_fds[1]),
-                  named("dup", plain), NULL};
-  say("  before exec: close-on-exec %d %d %d %d\n",
+                  named("open O_CLOEXEC", opened), named("dup", plain), NULL};
+  say("  before exec: close-on-exec %d %d %d %d %d\n",
       fcntl(high, F_GETFD) & FD_CLOEXEC, fcntl(pipe_fds[0], F_GETFD) & FD_CLOEXEC,
-      fcntl(pipe_fds[1], F_GETFD) & FD_CLOEXEC, fcntl(plain, F_GETFD) & FD_CLOEXEC);
+      fcntl(pipe_fds[1], F_GETFD) & FD_CLOEXEC, fcntl(opened, F_GETFD) & FD_CLOEXEC,
+      fcntl(plain, F_GETFD) & FD_CLOEXEC);
   exec_self(argv);
   return 1;
 }
@@ -355,14 +373,25 @@ static void case_cloexec_spawn(void) {
   check(pipe2(pipe_fds, O_CLOEXEC) == 0, "pipe2");
   int plain = fcntl(1, F_DUPFD, 30);
   check(plain >= 30, "F_DUPFD");
+  int opened = open(self_path, O_RDONLY | O_CLOEXEC);
+  check(opened >= 0, "open O_CLOEXEC");
+  say("  open O_CLOEXEC sets FD_CLOEXEC: %d\n", fcntl(opened, F_GETFD) == FD_CLOEXEC);
+  // A flagged source duplicated with dup2: only the new, unflagged binding reaches the child.
+  int copy = dup2(high, 40);
+  check(copy == 40, "dup2 flagged source");
+  say("  dup2 of a flagged source: source %d, copy %d\n", fcntl(high, F_GETFD) & FD_CLOEXEC,
+      fcntl(copy, F_GETFD) & FD_CLOEXEC);
   char *argv[] = {(char *)self_path, "fds", named("F_DUPFD_CLOEXEC", high),
                   named("pipe2 read", pipe_fds[0]), named("pipe2 write", pipe_fds[1]),
-                  named("F_DUPFD", plain), NULL};
+                  named("open O_CLOEXEC", opened), named("F_DUPFD", plain),
+                  named("dup2 copy", copy), NULL};
   wait_for("  child", spawn_child(argv));
   close(high);
   close(pipe_fds[0]);
   close(pipe_fds[1]);
   close(plain);
+  close(opened);
+  close(copy);
 }
 
 static void case_cloexec_exec(void) {
@@ -392,6 +421,7 @@ static void case_statuses(void) {
 
   char *missing_argv[] = {"missing", NULL};
   wait_for("  missing executable", spawn_path("/no/such/program", missing_argv));
+  wait_not_executable();
 
   char *identity_argv[] = {(char *)self_path, "identity", number(getpid()), NULL};
   wait_for("  identity", spawn_child(identity_argv));

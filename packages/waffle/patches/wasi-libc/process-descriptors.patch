@@ -182,10 +182,10 @@ index 0000000..d0428cc
 +#endif
 diff --git c/libc-bottom-half/sources/waffle-process.c i/libc-bottom-half/sources/waffle-process.c
 new file mode 100644
-index 0000000..47d25c3
+index 0000000..b56f32f
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-process.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,226 @@
 +// Waffle's POSIX process surface over the runtime_proc kernel imports.
 +// Linking waffle-process.o replaces libc.a's stock WASI pipe, dup and
 +// close-on-exec behaviour and adds getpid, getppid, kill and waitpid.
@@ -248,8 +248,9 @@ index 0000000..47d25c3
 +  return result < 0 ? fail(result) : result;
 +}
 +
++// Only O_CLOEXEC is supported. O_NONBLOCK is refused before anything is allocated.
 +int pipe2(int fd[2], int flags) {
-+  if ((flags & ~(O_CLOEXEC | O_NONBLOCK)) != 0) {
++  if ((flags & ~O_CLOEXEC) != 0) {
 +    errno = EINVAL;
 +    return -1;
 +  }
@@ -258,18 +259,6 @@ index 0000000..47d25c3
 +      __waffle_rp_pipe2(pair, (flags & O_CLOEXEC) != 0 ? RP_CLOEXEC : 0);
 +  if (result < 0)
 +    return fail(result);
-+  if ((flags & O_NONBLOCK) != 0) {
-+    for (int i = 0; i < 2; i++) {
-+      __wasi_errno_t error =
-+          __wasi_fd_fdstat_set_flags(pair[i], __WASI_FDFLAGS_NONBLOCK);
-+      if (error == 0)
-+        continue;
-+      (void)__wasi_fd_close(pair[0]);
-+      (void)__wasi_fd_close(pair[1]);
-+      errno = error;
-+      return -1;
-+    }
-+  }
 +  fd[0] = pair[0];
 +  fd[1] = pair[1];
 +  return 0;

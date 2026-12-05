@@ -30,6 +30,7 @@ import { ProcessReplaced, readExecCompletion } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
 import {
   MAX_DESCRIPTOR,
+  describeResource,
   type Descriptor,
   type DescriptorTable,
   type Readiness,
@@ -507,7 +508,7 @@ export class ProcessABI {
     const kept: DescriptorBinding[] = [];
     for (let index = 0; index < fds.length; index++) {
       const binding = fds[index]!;
-      if (!this.options.descriptors.get(binding.parent)?.cloexec) arrayAppend(kept, binding);
+      if (this.options.descriptors.closeOnExec(binding.parent) !== true) arrayAppend(kept, binding);
     }
     return kept;
   }
@@ -623,15 +624,19 @@ export class ProcessABI {
     // Validate before retaining endpoints or mutating the descriptor namespace.
     this.span(ptr, 8);
     const endpoints = this.options.createPipe?.() ?? this.localPipeEndpoints();
+    const cloexec = (flags & DESCRIPTOR_CLOEXEC) !== 0;
     let read: number | undefined, write: number | undefined;
     try {
-      read = this.options.descriptors.open(endpoints[0], READ | FILESTAT_GET | POLL, 0n);
-      write = this.options.descriptors.open(endpoints[1], WRITE | FILESTAT_GET | POLL, 0n);
-      // Both flags land inside this call, before any spawn or exec can read the table.
-      if (flags & DESCRIPTOR_CLOEXEC) {
-        this.options.descriptors.setCloexec(read, true);
-        this.options.descriptors.setCloexec(write, true);
-      }
+      read = this.options.descriptors.add(describeResource(endpoints[0]), {
+        rightsBase: READ | FILESTAT_GET | POLL,
+        rightsInheriting: 0n,
+        cloexec,
+      });
+      write = this.options.descriptors.add(describeResource(endpoints[1]), {
+        rightsBase: WRITE | FILESTAT_GET | POLL,
+        rightsInheriting: 0n,
+        cloexec,
+      });
       const output = this.view(ptr, 8);
       dataViewSetUint32(output, 0, read, true);
       dataViewSetUint32(output, 4, write, true);
@@ -662,11 +667,12 @@ export class ProcessABI {
   }
   /** Mode 0 clears, 1 sets, 2 queries (returns 0 or 1). */
   private fdCloexec(fd: number, mode: number): number {
-    const entry = this.options.descriptors.get(fd >>> 0);
-    if (!entry) return -ProcessErrno.BADF;
-    if (mode === 2) return entry.cloexec ? 1 : 0;
+    const descriptors = this.options.descriptors;
+    const cloexec = descriptors.closeOnExec(fd >>> 0);
+    if (cloexec === undefined) return -ProcessErrno.BADF;
+    if (mode === 2) return cloexec ? 1 : 0;
     if (mode !== 0 && mode !== 1) return -ProcessErrno.INVAL;
-    entry.cloexec = mode === 1;
+    descriptors.setCloexec(fd >>> 0, mode === 1);
     return 0;
   }
   private ptyOpen(cols: number, rows: number, ptr: number): number {

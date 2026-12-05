@@ -1772,6 +1772,10 @@ test("pipe2 and fd_dup set close-on-exec atomically; dup and dup2 clear it", () 
   expect(f.abi.imports.fd_dup!(plain, 0x80000000, 2)).toBe(-8);
   expect(f.abi.imports.fd_dup!(plain, 0x80000000, 0)).toBe(-28);
   expect(f.abi.imports.fd_dup!(plain, 3, 4)).toBe(-28);
+  // A valid minimum with no free descriptor at or above it is EMFILE, not ENOMEM.
+  expect(f.abi.imports.fd_dup!(plain, 0x7fffffff, 0)).toBe(0x7fffffff);
+  expect(f.abi.imports.fd_dup!(plain, 0x7fffffff, 0)).toBe(-33);
+  expect(f.abi.imports.fd_dup!(plain, 0x7fffffff, 1)).toBe(-33);
 
   expect(f.abi.imports.fd_cloexec!(plain, 1)).toBe(0);
   expect(cloexec(plain)).toBe(1);
@@ -1804,7 +1808,7 @@ test("spawn drops bindings whose parent descriptor is close-on-exec", () => {
     false,
   ]);
   // A child binding starts without close-on-exec.
-  expect(image.descriptors.get(5)!.cloexec).toBeUndefined();
+  expect(image.descriptors.closeOnExec(5)).toBe(false);
   // The parent keeps its own flagged descriptors.
   expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1);
 });

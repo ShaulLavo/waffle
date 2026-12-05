@@ -211,6 +211,7 @@ async function runProcessFixtures(): Promise<void> {
   const native = spawnSync(join(fixtures, "libc-process-native"), {
     encoding: "utf8",
     timeout: 60_000,
+    env: { ...process.env, TMPDIR: temporary },
   });
   assert.ifError(native.error);
   assert.equal(native.status, 0, native.stderr);

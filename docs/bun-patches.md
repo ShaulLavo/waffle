@@ -896,11 +896,11 @@ Two files created by the patch are original Waffle code:
 
 Three files created by the patch are original Waffle code:
 
-- `libc-bottom-half/sources/waffle-process.c`: the leaf calls `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `__dup3`, `getpid`, `getppid`, `kill` and `waitpid`, and the strong `__waffle_fd_cloexec` and `__waffle_fd_dupfd`, over `runtime_proc.pipe2`, `fd_dup`, `fd_cloexec`, `process_id`, `parent_process_id`, `kill`, `probe_process`, `signal`, `wait` and `poll`. It encodes wait statuses in the Linux layout that musl's macros decode.
+- `libc-bottom-half/sources/waffle-process.c`: defines `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `__dup3`, `getpid`, `getppid`, `kill` and `waitpid`, and the strong `__waffle_fd_cloexec` and `__waffle_fd_dupfd`, over `runtime_proc.pipe2`, `fd_dup`, `fd_cloexec`, `process_id`, `parent_process_id`, `kill`, `probe_process`, `signal`, `wait` and `poll`. It encodes wait statuses in the Linux layout that musl's macros decode.
 - `libc-bottom-half/sources/__waffle_process_default.c`: weak `__waffle_fd_cloexec` and `__waffle_fd_dupfd` with upstream's Preview 1 behaviour, so guests without the object import nothing from `runtime_proc`.
 - `libc-bottom-half/headers/private/wasi/waffle_process.h`: the private prototypes the two share with `fcntl.c` and `openat.c`.
 
-musl's syscall wrappers in `src/unistd` and `src/process` were not copied; each Waffle leaf calls one kernel import. The fixtures `packages/waffle/tests/fixtures/libc-process.c` and `libc-cloexec-stock.c` and the runner `packages/waffle/tests/libc-process-browser-runner.ts` are original Waffle tests.
+musl's syscall wrappers in `src/unistd` and `src/process` were not copied; Waffle's definitions call the kernel imports directly, and `kill` and `waitpid` combine several. The fixtures `packages/waffle/tests/fixtures/libc-process.c` and `libc-cloexec-stock.c` and the runner `packages/waffle/tests/libc-process-browser-runner.ts` are original Waffle tests.
 
 ## Native Git line endings and work-tree cleanup
 

@@ -14,16 +14,21 @@ dup2 onto itself
   dup2 of a closed fd: -1, EBADF
   dup3(fd, fd): -1, EINVAL
 close-on-exec descriptors after spawn
+  open O_CLOEXEC sets FD_CLOEXEC: 1
+  dup2 of a flagged source: source 1, copy 0
   F_DUPFD_CLOEXEC: closed
   pipe2 read: closed
   pipe2 write: closed
+  open O_CLOEXEC: closed
   F_DUPFD: open
+  dup2 copy: open
   child: exited 0
 close-on-exec descriptors after exec
-  before exec: close-on-exec 1 1 1 0
+  before exec: close-on-exec 1 1 1 1 0
   F_DUPFD_CLOEXEC: closed
   pipe2 read: closed
   pipe2 write: closed
+  open O_CLOEXEC: closed
   dup: open
   successor: exited 0
 wait statuses
@@ -31,6 +36,7 @@ wait statuses
   kill(getpid(), SIGTERM): signaled 15
   kill(child, SIGINT): signaled 2
   missing executable: exited 127
+  non-executable file: exited 126
   child: getppid matches 1
   identity: exited 0
 WNOHANG and a null status

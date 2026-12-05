@@ -1,5 +1,6 @@
 import {
   arrayAppend,
+  descriptor,
   MapConstructor,
   mapGet,
   mapSet,
@@ -56,7 +57,7 @@ export type Resource =
   | { kind: "directory"; handle: FileHandle }
   | Stream;
 
-function describeResource(resource: Resource, release?: () => void): OpenDescription {
+export function describeResource(resource: Resource, release?: () => void): OpenDescription {
   return new OpenDescription(
     resource,
     release ??
@@ -95,20 +96,24 @@ export interface Descriptor {
   rightsBase: bigint;
   rightsInheriting: bigint;
   preopen?: string;
-  /** Close-on-exec: spawn and exec drop a binding whose parent descriptor has it set. */
-  cloexec?: boolean;
 }
 /** Per-binding attributes a new descriptor starts with. */
 export interface DescriptorRights {
   rightsBase: bigint;
   rightsInheriting: bigint;
   preopen?: string;
+  /** Close-on-exec: spawn and exec drop a binding whose parent descriptor has it set. */
   cloexec?: boolean;
+}
+/** A table entry. The close-on-exec flag is an own boolean on every binding, and only the table
+ * reads or writes it, so no inherited accessor ever receives a binding as its receiver. */
+interface Binding extends Descriptor {
+  cloexec: boolean;
 }
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
 export class DescriptorTable {
-  private entries = new MapConstructor<number, Descriptor>();
+  private entries = new MapConstructor<number, Binding>();
   private next = 0;
   private cleanupFailures: unknown[] = [];
   #onClose?: (entry: Descriptor) => void;
@@ -195,9 +200,21 @@ export class DescriptorTable {
     if (mapHas(this.entries, fd)) throw new Error(`descriptor ${fd} is already open`);
     if (mapSize(this.entries) > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
     description.retain();
-    mapSet(this.entries, fd, { ...rights, description, resource: description.resource });
-    if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
+    this.#bind(fd, description, rights);
     return fd;
+  }
+  /** The one place a binding is constructed. The caller has already retained `description`. */
+  #bind(fd: number, description: OpenDescription, rights: DescriptorRights): void {
+    const binding: Binding = {
+      description,
+      resource: description.resource,
+      rightsBase: rights.rightsBase,
+      rightsInheriting: rights.rightsInheriting,
+      cloexec: rights.cloexec === true,
+    };
+    if (rights.preopen !== undefined) binding.preopen = rights.preopen;
+    mapSet(this.entries, fd, binding);
+    if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
   }
   open(
     resource: Resource,
@@ -222,50 +239,61 @@ export class DescriptorTable {
       preopen,
     });
   }
+  /** Plain dup: the lowest free descriptor, found from the allocator cursor. */
   dup(fd: number): number {
-    const entry = mapGet(this.entries, fd);
-    if (!entry) return -8;
-    // Preopen discovery belongs to the binding, not the shared description.
-    return this.add(entry.description, {
-      rightsBase: entry.rightsBase,
-      rightsInheriting: entry.rightsInheriting,
-    });
+    return this.dupFrom(fd, 0, false);
   }
-  /** F_DUPFD: bind the lowest free descriptor at or above `minimum`. Returns -EBADF. */
+  /** F_DUPFD: bind the lowest free descriptor at or above `minimum`. Returns -EBADF, or -EMFILE
+   * when no descriptor at or above `minimum` is free. */
   dupFrom(fd: number, minimum: number, cloexec: boolean): number {
     const entry = mapGet(this.entries, fd);
     if (!entry) return -8;
-    let target = minimum;
-    while (mapHas(this.entries, target)) {
-      if (target === MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
-      target++;
-    }
-    return this.addAt(target, entry.description, {
+    // Preopen discovery belongs to the binding, not the shared description.
+    const rights = {
       rightsBase: entry.rightsBase,
       rightsInheriting: entry.rightsInheriting,
       cloexec,
-    });
+    };
+    // Every descriptor below the cursor is open, so the cursor is the lowest free one.
+    if (minimum <= this.next) return this.add(entry.description, rights);
+    let target = minimum;
+    while (mapHas(this.entries, target)) {
+      if (target === MAX_DESCRIPTOR) return -33;
+      target++;
+    }
+    return this.addAt(target, entry.description, rights);
   }
-  /** dup2/dup3 onto a different descriptor. Closing the replaced binding never fails the
-   * duplication; its release error goes to the table's teardown owner, as on Linux. */
+  /** dup2/dup3 onto a different descriptor. The duplicate is bound at `target` before the
+   * replaced binding's close hook and release run, and each of those runs even if the other
+   * throws. Neither fails the duplication; errors go to the table's teardown owner, as on Linux. */
   dupTo(fd: number, target: number, cloexec: boolean): number {
     const entry = mapGet(this.entries, fd);
     if (!entry) return -8;
+    const replaced = mapGet(this.entries, target);
     entry.description.retain();
-    try {
-      this.close(target);
-    } catch (error) {
-      this.recordCleanupFailure(error);
-    }
-    mapSet(this.entries, target, {
-      description: entry.description,
-      resource: entry.resource,
+    this.#bind(target, entry.description, {
       rightsBase: entry.rightsBase,
       rightsInheriting: entry.rightsInheriting,
       cloexec,
     });
-    if (target === this.next) this.next = target === MAX_DESCRIPTOR ? 0 : target + 1;
+    if (replaced) this.#releaseReplaced(replaced);
     return target;
+  }
+  #releaseReplaced(entry: Binding): void {
+    try {
+      this.#onClose?.(entry);
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+    try {
+      entry.description.drop();
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+  }
+  /** Close-on-exec for `fd`, or undefined when the descriptor is not open. */
+  closeOnExec(fd: number): boolean | undefined {
+    return mapGet(this.entries, fd)?.cloexec;
   }
   /** Set or clear one binding's close-on-exec flag. False means the descriptor is not open. */
   setCloexec(fd: number, cloexec: boolean): boolean {
@@ -280,13 +308,10 @@ export class DescriptorTable {
       throw new RangeError("invalid descriptor number");
     source.description.retain();
     this.close(fd);
-    mapSet(this.entries, fd, {
-      description: source.description,
-      resource: source.resource,
+    this.#bind(fd, source.description, {
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });
-    if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
   }
   /** Restore a complete descriptor binding, including preopen metadata, after a failed transaction. */
   restore(fd: number, source: Descriptor): void {
@@ -294,8 +319,13 @@ export class DescriptorTable {
       throw new RangeError("invalid descriptor number");
     source.description.retain();
     this.close(fd);
-    mapSet(this.entries, fd, { ...source, resource: source.description.resource });
-    if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
+    this.#bind(fd, source.description, {
+      rightsBase: source.rightsBase,
+      rightsInheriting: source.rightsInheriting,
+      preopen: source.preopen,
+      // A source this table handed out carries its own flag; any other source restores unflagged.
+      cloexec: descriptor(source, "cloexec")?.value === true,
+    });
   }
   close(fd: number): boolean {
     const entry = mapGet(this.entries, fd);

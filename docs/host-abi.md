@@ -161,10 +161,11 @@ Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`
 before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
 
 `fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
-descriptor at or above `target`, as `F_DUPFD` does, and a `target` above `0x7fffffff` returns
-`-EINVAL`. With EXACT it binds exactly `target`, as `dup3` does. It first closes any binding at
-`target`; a release failure there goes to the table's teardown owner and does not fail the
-call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+descriptor at or above `target`, as `F_DUPFD` does. A `target` above `0x7fffffff` returns
+`-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
+(`-33`). With EXACT it binds exactly `target`, as `dup3` does. The new binding is in place at
+`target` before the replaced binding's close cleanup and release run; both always run, and a
+failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
 `-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
 binding has the flag only when bit 0 is set. It shares the source's description and rights,
 but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
@@ -178,7 +179,10 @@ flag, before anything else reads the request. A program that wants such a descri
 new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
 bindings in the child or successor start without the flag. The flag is set inside the call
 that creates or duplicates the binding, and a process's table has one guest thread, so no
-`spawn` or `exec` can see a binding before its flag.
+`spawn` or `exec` can see a binding before its flag. `path_open` takes no close-on-exec
+flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on the new descriptor straight after it.
+That is atomic in effect on the Preview 1 image route, because no guest code runs between the
+two imports. The typed thread route supplies neither `path_open` nor these three imports.
 
 ## Inherited descriptor list
 
@@ -439,7 +443,7 @@ and its memory charge. This transition does not cancel descendants or change PID
 
 ### Descriptors and preopens across exec
 
-Aliases retain one shared open description, file offset, and descriptor flags.
+Aliases retain one shared open description, file offset, and file status flags.
 Pipes retain an independent same-PID lifetime for the successor, so rollback cannot
 close the caller and successful replacement introduces no EOF gap. Every unlisted
 descriptor closes. The successor also removes unlisted bootstrap stdio and preopens;

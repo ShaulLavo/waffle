@@ -20,7 +20,9 @@ The shared sysroot applies three patches against wasi-libc revision `2e6fb9d8ee0
 
 `waitpid` waits for one positive PID; other PIDs return `ENOTSUP`, and options other than `WNOHANG` return `EINVAL`. There is no `wait`, `waitid`, `wait3` or `wait4`. It reports statuses in Linux layout, so `WIFEXITED`, `WEXITSTATUS`, `WIFSIGNALED` and `WTERMSIG` work. A child that never started reports exit status 127 when its executable was missing (`ENOENT`) and 126 for any other start failure. The status pointer may be null. With `WNOHANG` a running child returns 0. Without it, `waitpid` blocks on the child's poll readiness. A handled signal pending for the caller ends the wait with `EINTR`; the signal stays pending until the program takes it, and the child stays waitable. A collected or unknown child returns `ECHILD`.
 
-`pipe2` accepts `O_CLOEXEC` and `O_NONBLOCK`. `dup2(fd, fd)` checks `fd` and changes nothing, so close-on-exec stays as it was. `dup` and `dup2` clear close-on-exec on the new descriptor, and `dup3` sets it when asked. `open` sets the flag right after `path_open`, in the same libc call.
+`pipe2` accepts only `O_CLOEXEC`; any other flag, `O_NONBLOCK` included, returns `EINVAL` before a pipe is created. `dup2(fd, fd)` checks `fd` and changes nothing, so close-on-exec stays as it was. `dup` and `dup2` clear close-on-exec on the new descriptor, and `dup3` sets it when asked. `fcntl(F_DUPFD)` returns `EMFILE` when no descriptor at or above the minimum is free.
+
+`open` with `O_CLOEXEC` sets the flag with `runtime_proc.fd_cloexec` right after `path_open` returns, in the same libc call. That is atomic in effect for a Preview 1 image: no guest code runs between the two imports, so no `spawn` or `exec` can see the descriptor without its flag. Threads started on the typed thread route are given neither `path_open` nor the descriptor-flag imports.
 
 ## Build and link
 
