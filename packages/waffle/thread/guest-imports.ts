@@ -68,6 +68,9 @@ class GuestMemory {
     this.span(pointer, 8);
     dataViewSetBigUint64(this.view(), pointer >>> 0, value, true);
   }
+  u64Number(pointer: number, value: number): void {
+    this.u64(pointer, bigint(value));
+  }
   iovecs(pointer: number, count: number): GuestSpan[] {
     const size = count >>> 0;
     this.span(pointer, size * 8);

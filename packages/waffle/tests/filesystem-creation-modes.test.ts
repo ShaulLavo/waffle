@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import type { FileSystem } from "../core/filesystem.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
@@ -44,10 +45,10 @@ interface ExtStat {
   readonly gid: number;
 }
 
-function profileHost() {
+function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
   const fs = new TestVfs();
   cleanup.push(() => fs.close());
-  const host = createPathOpenHost(fs);
+  const host = createPathOpenHost(wrap(fs));
   cleanup.push(() => host.wasi.descriptors.dispose());
   const instance = new WebAssembly.Instance(profileModule, host.wasi.imports(profileModule));
   const stats = new WebAssembly.Instance(statModule, host.wasi.imports(statModule));
@@ -154,6 +155,38 @@ test("the open that creates a read-only file may still write it; a later open ma
   expect(openMode(3, "readonly", 0, 0, RIGHT_FD_READ).errno).toBe(0);
   expect(openMode(3, "zero", O_CREAT | O_EXCL, 0, RIGHT_FD_WRITE).errno).toBe(0);
   expect(pathExt("zero").mode).toBe(0);
+});
+
+test("a creating open that races a create and unlink gets the kernel's one answer", () => {
+  // Another process creates the name with 0444 after this open saw it missing, then unlinks it
+  // before the open reaches the kernel. The open then creates its own 0444 file and may write it.
+  const exclusive: (boolean | undefined)[] = [];
+  const { fs, host, umask, openMode, pathExt } = profileHost((inner) => {
+    const create = inner.create.bind(inner);
+    inner.create = (...args) => {
+      const creates = exclusive.push(args[2]);
+      if (creates === 1) {
+        expect(typeof create(inner.resolveAbsolute("/race"), "file", true, undefined, 0o444)).toBe(
+          "number",
+        );
+        expect(inner.remove("/race")).toBe(true);
+      }
+      return create(...args);
+    };
+    return inner;
+  });
+  umask(0o022);
+  const opened = openMode(3, "race", O_CREAT, 0o444, RIGHT_FD_WRITE);
+  expect(opened.errno).toBe(0);
+  // One nonexclusive kernel open decides creation and access; there is no probe to lose.
+  expect(exclusive).toEqual([false]);
+  const descriptor = host.wasi.descriptors.get(opened.fd)!.resource as { handle: number };
+  expect(fs.write(descriptor.handle, [new TextEncoder().encode("mine")], 0)).toBe(4);
+  expect(new TextDecoder().decode(fs.readFile("/race"))).toBe("mine");
+  expect(pathExt("race").mode).toBe(0o444);
+  // A rival file that stays is an existing file: the same open is refused and leaves it alone.
+  expect(openMode(3, "race", O_CREAT, 0o444, RIGHT_FD_WRITE).errno).toBe(EACCES);
+  expect(new TextDecoder().decode(fs.readFile("/race"))).toBe("mine");
 });
 
 test("creation through a dangling link gives the target the requested mode", () => {

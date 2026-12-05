@@ -54,7 +54,7 @@ import {
   encodeFilestatExt,
   FILESTAT_BYTES,
   FILESTAT_EXT_BYTES,
-  viewWriter,
+  DataViewFilestatWriter,
 } from "./wasi/filestat.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
@@ -487,6 +487,13 @@ export class Wasi {
     return this.state.memory.view();
   }
 
+  private readonly statWriter = new DataViewFilestatWriter();
+
+  /** The one filestat writer, pointed at the current memory view. */
+  private filestatWriter(): DataViewFilestatWriter {
+    return this.statWriter.at(this.view());
+  }
+
   private bytes(): Uint8Array {
     return this.state.memory.bytes();
   }
@@ -598,7 +605,7 @@ export class Wasi {
     if (ptr + (ext ? FILESTAT_EXT_BYTES : FILESTAT_BYTES) > this.bytes().length) return EFAULT;
     const encode = ext ? encodeFilestatExt : encodeFilestat;
     if (resource.kind === "device" && resource.virtualFile) {
-      encode(viewWriter(this.view()), ptr, this.virtualMachineIdStat(), FT_CHAR);
+      encode(this.filestatWriter(), ptr, this.virtualMachineIdStat(), FT_CHAR);
       return SUCCESS;
     }
     let streamType = FT_CHAR;
@@ -608,7 +615,7 @@ export class Wasi {
       resource.kind === "file" || resource.kind === "directory"
         ? this.opts.fs.stat(resource.handle)
         : null;
-    encode(viewWriter(this.view()), ptr, node, streamType);
+    encode(this.filestatWriter(), ptr, node, streamType);
     return SUCCESS;
   }
 
@@ -636,10 +643,10 @@ export class Wasi {
       const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
       if (typeof virtual === "number") return virtual;
       if (virtual !== "machine-id") return ENOENT;
-      encode(viewWriter(this.view()), buf, this.virtualMachineIdStat(), FT_CHAR);
+      encode(this.filestatWriter(), buf, this.virtualMachineIdStat(), FT_CHAR);
       return SUCCESS;
     }
-    encode(viewWriter(this.view()), buf, this.opts.fs.stat(path.node), FT_CHAR);
+    encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR);
     return SUCCESS;
   }
 

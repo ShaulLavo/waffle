@@ -13,20 +13,32 @@ const FILESTAT_EXT_MODE = 1;
 const FILESTAT_EXT_OWNER = 2;
 
 /**
- * Little-endian stores into guest memory. The thread guest worker passes its own captured
- * intrinsics, so this module imports nothing at runtime.
+ * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
+ * guest worker can use its own captured intrinsics and this module calls no global at runtime.
  */
 export interface FilestatWriter {
   u32(pointer: number, value: number): void;
   u64(pointer: number, value: bigint): void;
+  /** Store a non-negative safe integer as a u64. */
+  u64Number(pointer: number, value: number): void;
 }
 
-/** A {@link FilestatWriter} over `view`. */
-export function viewWriter(view: DataView): FilestatWriter {
-  return {
-    u32: (pointer, value) => view.setUint32(pointer, value, true),
-    u64: (pointer, value) => view.setBigUint64(pointer, value, true),
-  };
+/** A reusable {@link FilestatWriter}: {@link at} points it at the current memory per record. */
+export class DataViewFilestatWriter implements FilestatWriter {
+  private view: DataView<ArrayBufferLike> = new DataView(new ArrayBuffer(0));
+  at(view: DataView<ArrayBufferLike>): this {
+    this.view = view;
+    return this;
+  }
+  u32(pointer: number, value: number): void {
+    this.view.setUint32(pointer, value, true);
+  }
+  u64(pointer: number, value: bigint): void {
+    this.view.setBigUint64(pointer, value, true);
+  }
+  u64Number(pointer: number, value: number): void {
+    this.view.setBigUint64(pointer, BigInt(value), true);
+  }
 }
 
 function filetype(kind: FileStat["kind"]): number {
@@ -47,11 +59,11 @@ export function encodeFilestat(
   streamType: number,
 ): void {
   write.u64(ptr, 0n); // dev
-  write.u64(ptr + 8, BigInt(node?.ino ?? 0));
+  write.u64Number(ptr + 8, node?.ino ?? 0);
   // filetype is one byte, followed by seven padding bytes.
-  write.u64(ptr + 16, BigInt(node ? filetype(node.kind) : streamType));
-  write.u64(ptr + 24, BigInt(node?.nlink ?? 1));
-  write.u64(ptr + 32, BigInt(node?.size ?? 0));
+  write.u64Number(ptr + 16, node ? filetype(node.kind) : streamType);
+  write.u64Number(ptr + 24, node?.nlink ?? 1);
+  write.u64Number(ptr + 32, node?.size ?? 0);
   write.u64(ptr + 40, node?.atime ?? 0n);
   write.u64(ptr + 48, node?.mtime ?? 0n);
   write.u64(ptr + 56, node?.ctime ?? 0n);

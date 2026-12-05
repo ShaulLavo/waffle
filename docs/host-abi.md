@@ -1503,7 +1503,8 @@ mutation support returns `ENOTSUP`, errno 58.
 Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
 inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
-alone.
+alone. Threaded programs cannot import them yet (see
+[Threaded program imports](#threaded-program-imports)).
 
 ```text
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
@@ -1521,12 +1522,22 @@ mask. A spawned child starts with its parent's mask at the moment of the spawn, 
 it, including after a failed exec. A root process starts with `022`.
 
 `path_open_mode` and `path_create_directory_mode` are Preview 1's `path_open` and
-`path_create_directory` with a requested mode. The kernel creates the inode with
-`mode & 07777 & ~umask` in the same operation, so no observer sees another mode and no second
-call needs the set-mode right. An existing file keeps its mode. A creation through a dangling
-final symbolic link gives the target the requested mode. Preview 1's own `path_open` and
-`path_create_directory` request `0666` for files and `0777` for directories, so under the default
-umask they create `0644` and `0755`, as Wasmtime and Node do.
+`path_create_directory` with a requested mode. The kernel sets the new inode's mode in the same
+operation, so no observer sees another mode and no second call needs the set-mode right:
+
+- the permission bits are `mode & 0777 & ~umask`;
+- a file never gets set-user-ID, set-group-ID or sticky bits from the request;
+- a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
+  together with the parent's group.
+
+An existing file keeps its mode. A creation through a dangling final symbolic link gives the
+target the requested mode. The open that creates a file gets the access it asked for whatever the
+new mode is; the kernel's one open decides whether it created the file, so an entry that appears
+or disappears during the call is either opened as an existing file or replaced by the caller's.
+
+Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
+directories. A program linked without the profile therefore creates private files and
+directories, which keeps the `0600` and `0700` that `mkstemp` and `mkdtemp` promise.
 
 The extended filestat is 80 bytes: the 64-byte Preview 1 record, then four little-endian u32
 words. Preview 1's own record and its padding are unchanged.
@@ -1542,6 +1553,19 @@ words. Preview 1's own record and its padding are unchanged.
 A descriptor with no inode, such as a pipe, terminal stream or socket, reports flags zero and
 zero words. The rights, lookup flags and errors are those of `fd_filestat_get` and
 `path_filestat_get`.
+
+## Threaded program imports
+
+A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
+import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
+signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
+`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
+`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
+
+The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
+Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
+the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
+`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
 
 ## Canonical path query
 

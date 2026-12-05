@@ -130,11 +130,11 @@ export function openInode(
   base: bigint,
   inheriting: bigint,
   stat: FileStat = fs.stat(handle),
-  created = false,
+  opened = false,
 ): number {
   if (stat.kind === "socket") return -60;
-  // The open that creates a file gets the access it asked for, whatever mode the file has.
-  if (!created && deniesAccess(fs, handle, base)) return -2;
+  // A filesystem create already decided access, including the creator's right to any new mode.
+  if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & 2 && kind !== "directory") return -54;
   if (oflags & 8) {
     if (kind === "directory") return -31;

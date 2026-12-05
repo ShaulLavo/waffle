@@ -77,6 +77,10 @@ export interface RetainIntent {
   readonly sync?: boolean;
   readonly nonblock?: boolean;
 }
+/** How `create` opens a file. `truncate` empties a file that already existed; a new one is empty. */
+export interface CreateIntent extends RetainIntent {
+  readonly truncate?: boolean;
+}
 export interface DirectoryEntry {
   name: string;
   ino: number;
@@ -222,16 +226,18 @@ export interface FileSystem {
   /** Preview1 bytes after cookie, bounded by unsigned 32-bit byteLength, including a partial dirent. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array;
   /** Atomically create at parent/name; exclusive rejects existing entries. Nonexclusive file
-   * creation returns the current entry, even if it appeared after resolve. A file opened this way
-   * takes `intent`'s access and flags (read-write without one), since its later retain only
-   * counts a reference. `mode` is the permission bits the caller asked for; the filesystem
-   * applies the process umask when it creates the entry. Without one, a file asks 0666 and a
-   * directory 0777, as Preview 1 creation carries no mode. */
+   * creation opens the current entry, even if it appeared after resolve. A file is opened in the
+   * same step with `intent`'s access and flags (read-write without one), and its later retain only
+   * counts a reference. That one open is the access decision: it checks an existing file's mode,
+   * gives a file it created the access it asked for, and truncates only an existing file.
+   * `mode` is the permission bits the caller asked for; the filesystem applies the process umask
+   * when it creates the entry. Without one, a file asks 0600 and a directory 0700, as Preview 1
+   * creation carries no mode. */
   create(
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive?: boolean,
-    intent?: RetainIntent,
+    intent?: CreateIntent,
     mode?: number,
   ): FileHandle | { error: number };
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };

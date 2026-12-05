@@ -18,6 +18,7 @@ import {
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
+  type CreateIntent,
   type RetainIntent,
   type SocketBinding,
   type WatchBatch,
@@ -125,12 +126,12 @@ export interface VfsWasiFileSystemOptions {
  * genuine kernel OFDs promoted on `retain()`/`create()`.
  */
 /**
- * Preview 1 creation carries no mode, so it asks what POSIX `creat` and `mkdir -p` ask. The kernel
- * applies the process umask, so the usual 022 gives the 0644 and 0755 other Preview 1 hosts give.
+ * Preview 1 creation carries no mode, so it asks for a private file or directory. A stock-linked
+ * `mkstemp` or `mkdtemp` relies on this to get the 0600 or 0700 POSIX promises.
  * `runtime_fs.path_open_mode` and `path_create_directory_mode` ask another mode (docs/host-abi.md).
  */
-const PREVIEW1_FILE_MODE = 0o666;
-const PREVIEW1_DIRECTORY_MODE = 0o777;
+const PREVIEW1_FILE_MODE = 0o600;
+const PREVIEW1_DIRECTORY_MODE = 0o700;
 
 export class VfsWasiFileSystem implements FileSystem {
   readonly locks: FileLockSystem;
@@ -795,7 +796,7 @@ export class VfsWasiFileSystem implements FileSystem {
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive = false,
-    intent?: RetainIntent,
+    intent?: CreateIntent,
     mode?: number,
   ): FileHandle | { error: number } {
     if (!canonical(path.name)) return { error: 28 };
@@ -863,6 +864,7 @@ export class VfsWasiFileSystem implements FileSystem {
       (access === "read" ? 0 : OpenFlagBit.WRITE) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
+      (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0) |
       (intent?.sync ? OpenFlagBit.SYNC : 0) |
       (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);

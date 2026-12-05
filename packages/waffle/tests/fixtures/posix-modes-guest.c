@@ -250,7 +250,8 @@ static void report_umask(const char *dir, const char *label) {
 }
 
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
-// change, a fixed 022 umask, and the host's default creation modes.
+// change, a fixed 022 umask, and the host's default creation modes, which the
+// test reads from the host.
 static void plain_case(const char *dir) {
   int fd = create(at(0, dir, "plain"), O_EXCL, 0600);
   int changed = fchmod(fd, 0640);
@@ -267,6 +268,8 @@ static void plain_case(const char *dir) {
   snprintf(name, sizeof name, "%s/plain.XXXXXX", dir);
   fd = mkstemp(name);
   printf("plain-mkstemp %d\n", fd >= 0);
+  snprintf(name, sizeof name, "%s/plain-dir.XXXXXX", dir);
+  printf("plain-mkdtemp %d\n", mkdtemp(name) != NULL);
   printf("plain-uid %u\n", (unsigned)getuid());
 }
 

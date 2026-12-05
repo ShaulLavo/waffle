@@ -68,6 +68,7 @@ function runPreview1(
   module: WebAssembly.Module,
   args: readonly string[],
   randomGet?: RandomGet,
+  profile = true,
 ): { exit: number; lines: string[] } {
   const stdout: string[] = [];
   let memory: WebAssembly.Memory | undefined;
@@ -84,6 +85,8 @@ function runPreview1(
   });
   try {
     const imports = wasi.imports(module);
+    // A host without the profile answers each of its imports with ENOSYS.
+    if (!profile) for (const name in imports.runtime_fs) imports.runtime_fs[name] = () => ENOSYS;
     if (randomGet) {
       imports.wasi_snapshot_preview1!.random_get = (ptr: number, length: number) =>
         randomGet(new Uint8Array(memory!.buffer, ptr >>> 0, length >>> 0));
@@ -109,6 +112,17 @@ function constantRandom(value: number, calls: { count: number }): RandomGet {
 describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp", () => {
   const fs = fixtures ? new TestVfs() : undefined;
   afterAll(() => fs?.close());
+
+  /** The host-side modes of DIRECTORY's entries whose names match, by kind. */
+  function entryModes(directory: string, names: RegExp): Record<string, number[]> {
+    const modes: Record<string, number[]> = { file: [], directory: [] };
+    for (const entry of fs!.readdir(fs!.lookupHandle(directory)!)) {
+      if (!names.test(entry.name)) continue;
+      const stat = fs!.stat(fs!.lookupHandle(`${directory}/${entry.name}`, false)!);
+      modes[stat.kind]!.push(stat.mode!);
+    }
+    return modes;
+  }
 
   test("every case prints its expected lines on real Waffle Workers", async () => {
     const source = new Uint8Array(
@@ -137,8 +151,43 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
     const modules = new Set(WebAssembly.Module.imports(module).map((entry) => entry.module));
     expect(Array.from(modules)).toEqual(["wasi_snapshot_preview1"]);
     fs!.mkdirp("/plain");
+    fs!.umask(0o022);
     const result = runPreview1(fs!, module, ["plain", "/plain"]);
     expect(result).toEqual({ exit: 0, lines: Array.from(plainPosixModeLines) });
+    // Preview 1 carries no mode; Waffle's Preview 1 creation is private, so the temporary
+    // file and directory still get the modes mkstemp and mkdtemp promise.
+    expect(entryModes("/plain", /^plain\.|^plain-dir\./)).toEqual({
+      file: [0o600],
+      directory: [0o700],
+    });
+  });
+
+  test("the profile creates temporary files 0600 and directories 0700 whatever the umask", async () => {
+    const module = await fixtureModule("posix-modes.wasm");
+    fs!.mkdirp("/private");
+    fs!.umask(0);
+    const result = runPreview1(fs!, module, ["mkstemp", "/private"]);
+    expect(result.exit).toBe(0);
+    expect(result.lines).toEqual(Array.from(portablePosixModeCases.mkstemp));
+    expect(entryModes("/private", /\./)).toEqual({
+      file: [0o600, 0o600, 0o600, 0o600],
+      directory: [0o700],
+    });
+  });
+
+  test("profile hooks that return ENOSYS fall back to Preview 1's private creation", async () => {
+    const module = await fixtureModule("posix-modes.wasm");
+    fs!.mkdirp("/fallback");
+    const calls = { count: 0 };
+    const result = runPreview1(
+      fs!,
+      module,
+      ["mkstemp-once", "/fallback"],
+      constantRandom(2, calls),
+      false,
+    );
+    expect(result).toEqual({ exit: 0, lines: ["mkstemp-once once.CCCCCC"] });
+    expect(fs!.stat(fs!.lookupHandle("/fallback/once.CCCCCC", true)!).mode).toBe(0o600);
   });
 
   test("mkstemp retries a name collision and leaves the existing file alone", async () => {

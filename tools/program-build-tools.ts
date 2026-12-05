@@ -65,6 +65,11 @@ export interface WasiGuestVerification {
    *   Waffle's libc profile ({@link waffleLibcProfileImports}).
    */
   readonly commandCwd?: CommandCwdVerification;
+  /**
+   * Function imports, as `module.name`, that the artifact's contract needs in the final link.
+   * The linker strips hooks a program never calls, so only the artifact can say which must stay.
+   */
+  readonly requiredImports?: readonly string[];
 }
 
 export const wasiLibcBuildInputs = [
@@ -650,6 +655,20 @@ function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
   }
 }
 
+function verifyRequiredImports(
+  path: string,
+  imports: readonly WebAssembly.ModuleImportDescriptor[],
+  required: readonly string[] = [],
+) {
+  const present = new Set(
+    imports
+      .filter((entry) => entry.kind === "function")
+      .map((entry) => `${entry.module}.${entry.name}`),
+  );
+  for (const name of required)
+    assert.ok(present.has(name), `${path}: missing required import ${name}`);
+}
+
 function verifyCommandCwd(
   path: string,
   sdk: string,
@@ -726,6 +745,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
   verifyCommandCwd(path, sdk, module, names, options.commandCwd);
+  verifyRequiredImports(path, imports, options.requiredImports);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(

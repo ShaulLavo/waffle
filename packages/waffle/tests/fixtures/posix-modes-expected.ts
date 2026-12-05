@@ -83,6 +83,7 @@ export const plainPosixModeLines = [
   "plain-umask 0022 0022",
   "plain-stat regular=1",
   "plain-mkstemp 1",
+  "plain-mkdtemp 1",
   "plain-uid 1000",
 ] as const;
 
