@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -15,6 +15,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
+import { RECHECK_MS } from "../group/lifetime.js";
 import { holdMemberLifetime } from "../group/member.js";
 import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
 import { FakeLocks } from "./fixtures/fake-locks.js";
@@ -27,8 +28,32 @@ beforeEach(() => {
   locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
 });
-afterEach(() => {
+afterEach(async () => {
+  // Some cases end with a member whose exit was never proven, and the owner re-checks it every
+  // RECHECK_MS for as long as it waits. Its agents exit now, so every proof lands and no owner timer
+  // outlives the case.
+  locks.exitOthers();
+  await until(
+    () => !locks.names("page").some((name) => name.includes("-exit-")),
+    "every owner exit wait in this case settles",
+  );
   Reflect.deleteProperty(globalThis.navigator, "locks");
+});
+// The next test file may replace `setTimeout`, as the page-runner reporter tests do. No owner timer
+// from this file may still be scheduling then.
+afterAll(async () => {
+  const scheduled: string[] = [];
+  const schedule = globalThis.setTimeout;
+  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+    scheduled.push(new Error("timer scheduled after the last test").stack ?? "");
+    return schedule(handler, ms);
+  }) as typeof setTimeout;
+  try {
+    await Bun.sleep(RECHECK_MS + 500);
+  } finally {
+    globalThis.setTimeout = schedule;
+  }
+  expect(scheduled).toEqual([]);
 });
 
 /** Settles microtasks and timers until `done`; the cap only catches a hang. */

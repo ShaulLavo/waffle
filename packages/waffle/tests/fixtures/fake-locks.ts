@@ -98,6 +98,24 @@ export class FakeLocks {
       if (entry.client === client) this.release(name, entry);
   }
 
+  /** Every client but the one making requests now exits, as at the end of a test. */
+  exitOthers(): void {
+    const clients = new Set(
+      Array.from(this.queues.values())
+        .flat()
+        .concat(Array.from(this.held.values()))
+        .map((entry) => entry.client),
+    );
+    clients.delete(this.client);
+    for (const client of clients) this.exit(client);
+  }
+
+  /** Names `client` holds or has queued on. */
+  names(client: string): string[] {
+    const all = Array.from(this.queues.values()).flat().concat(Array.from(this.held.values()));
+    return all.filter((entry) => entry.client === client).map((entry) => entry.name);
+  }
+
   /** The client holding `name` now, if any. */
   holder(name: string): string | undefined {
     return this.held.get(name)?.client;
