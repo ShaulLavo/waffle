@@ -1,5 +1,7 @@
 # Loopback Fetch contracts
 
+An `http:` fetch reaches a virtual HTTP listener when its host names this machine by the same rule `connect` uses: `localhost`, `localhost.`, 127.0.0.0/8, `::1`, IPv4-mapped 127.0.0.0/8, `0.0.0.0` or `::`, and a listener holds the port. Any other fetch goes to the injected `NetFetch`.
+
 `NetHelper` applies Fetch redirect policy before publishing a response head to `NetHost`.
 The same policy handles virtual HTTP listeners and injected `NetFetch` responses.
 

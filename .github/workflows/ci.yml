@@ -959,12 +959,6 @@ jobs:
       - name: Run curl gate
         if: steps.select.outputs.curl == 'true'
         run: bun run programs:curl
-      - name: Save only a validated curl oracle after the curl gate passes
-        if: steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.curl-native-key.outputs.directory }}
-          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - name: Remove native curl build scratch
         if: always() && steps.select.outputs.curl == 'true'
         env:
@@ -1347,8 +1341,15 @@ jobs:
             echo '::error::Complete CI requires a successful site build and site typecheck.'
             exit 1
           fi
+      # Caches are saved last, once every gate above has passed.
+      - name: Save only a validated curl oracle after the job passes
+        if: success() && steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.curl-native-key.outputs.directory }}
+          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   browser:
     name: Browser and libc
@@ -1780,7 +1781,7 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate
@@ -1977,4 +1978,4 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           bun tools/ci-relay-oci.ts cleanup "$out"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
