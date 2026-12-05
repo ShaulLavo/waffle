@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type Server, type Socket } from "node:net";
-import { launchWith, type RunningServer } from "../../waffle-relay/conformance/launcher.ts";
+import {
+  launchWith,
+  type Launcher,
+  type RunningServer,
+} from "../../waffle-relay/conformance/launcher.ts";
 import { binaryLauncher } from "../../waffle-relay/conformance/launchers/native.ts";
 import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 import { mintRelayToken } from "../../waffle-relay/src/token.js";
+import type { LogEvent } from "../../waffle-relay/conformance/contract.ts";
 import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js";
 import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
 
@@ -12,7 +17,12 @@ import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
 // other listener; this one is never handed out, and loading fails if something listens on it.
 const REFUSED_PORT = await refusedPort();
 
-export function createRelayBrowserFixture() {
+export interface RelayBrowserFixtureOptions {
+  /** Starts the relay server; the default runs the built release binary. */
+  readonly launcher?: () => Launcher;
+}
+
+export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = {}) {
   const sockets = new Set<Socket>();
   const servers = new Set<Server>();
   const received = { echo: 0, ssl: 0 };
@@ -70,7 +80,7 @@ export function createRelayBrowserFixture() {
     signal?: AbortSignal,
   ): Promise<RelayBrowserConfig> {
     signal?.throwIfAborted();
-    const launcher = binaryLauncher(relayServerBinary());
+    const launcher = options.launcher?.() ?? binaryLauncher(relayServerBinary());
     const echoPort = await listen(echo);
     signal?.throwIfAborted();
     const sslPort = await listen(ssl);
@@ -110,12 +120,21 @@ export function createRelayBrowserFixture() {
       return (starting = start(origin, webtransport, signal));
     },
     async idle(signal?: AbortSignal): Promise<Response> {
+      // Diagnostics can report no active stream before the relay's `close` line reaches stdout,
+      // so idle also waits for every logged open to have its close.
       await waitFor(
-        async () => sockets.size === 0 && (await relay?.diagnostics())?.activeStreams === 0,
+        async () =>
+          sockets.size === 0 &&
+          (await relay?.diagnostics())?.activeStreams === 0 &&
+          everyOpenClosed(relay?.logs ?? []),
         "relay and target disposal",
         signal,
       );
       return Response.json({ sockets: 0, active: 0 });
+    },
+    /** The relay's log events so far. */
+    logs(): readonly LogEvent[] {
+      return relay?.logs ?? [];
     },
     verify(carriers: readonly RelayModeResult["carrier"][]): void {
       assert.ok(config && relay);
@@ -153,6 +172,14 @@ export function createRelayBrowserFixture() {
       );
     },
   };
+}
+
+/** Whether every stream the relay logged as opened has also logged its close. */
+function everyOpenClosed(logs: readonly LogEvent[]): boolean {
+  const closed = new Set(
+    logs.flatMap((entry) => (entry.event === "close" ? [String(entry.id)] : [])),
+  );
+  return logs.every((entry) => entry.event !== "open" || closed.has(String(entry.id)));
 }
 
 async function listen(server: Server): Promise<number> {
