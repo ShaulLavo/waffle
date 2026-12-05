@@ -16,6 +16,9 @@ import { testCap } from "../subprocess-caps.ts";
 const launcherCapMs = 30_000;
 setDefaultTimeout(testCap(1, launcherCapMs));
 
+// Every test here replaces process-wide state: the `child_process.spawn` spy, `process.platform`
+// and `IOS_UDID`. They stay serial, so `bun test --concurrent` cannot run one inside another's.
+
 const udid = "C4D2FFD4-A0D2-4608-B180-35854521B830";
 const output = "owned launcher stdout\nowned launcher stderr\n";
 const launcherFailure = "LOCAL_LAUNCHER_BOUNDARY";
@@ -126,38 +129,44 @@ function launcherOutputSurvives(startDelayMs: number): Promise<void> {
   });
 }
 
-test("native launcher output survives actual SDK scratch removal beside a newly nested result", () =>
-  launcherOutputSurvives(0));
+test.serial(
+  "native launcher output survives actual SDK scratch removal beside a newly nested result",
+  () => launcherOutputSurvives(0),
+);
 
 // A loaded host can stall the launcher for seconds before it writes; its output must still land.
-test("native launcher output survives a launcher stalled before it writes", () =>
-  launcherOutputSurvives(2_500));
+test.serial("native launcher output survives a launcher stalled before it writes", () =>
+  launcherOutputSurvives(2_500),
+);
 
-test("retained diagnostics tighten an existing file without changing the parent directory", () =>
-  withRoot(async (root) => {
-    const resultPath = join(root, "result.json");
-    const log = `${resultPath}.safaridriver.log`;
-    await chmod(root, 0o750);
-    const before = await stat(root);
-    await writeFile(log, "previous run\n", { mode: 0o644 });
-    const boundary = launcherBoundary();
-    try {
-      expect(await nativeControl(resultPath, join(root, "scratch"))).toBe(2);
-      const result = await Bun.file(resultPath).json();
-      expect(
-        result.failures.some((item: { detail: string }) => item.detail.includes(launcherFailure)),
-      ).toBe(true);
-      expect(await readFile(log, "utf8")).toBe(output);
-      expect((await stat(log)).mode & 0o777).toBe(0o600);
-      const after = await stat(root);
-      expect([after.uid, after.gid, after.mode]).toEqual([before.uid, before.gid, before.mode]);
-      boundary.closed();
-    } finally {
-      boundary.spawn.mockRestore();
-    }
-  }));
+test.serial(
+  "retained diagnostics tighten an existing file without changing the parent directory",
+  () =>
+    withRoot(async (root) => {
+      const resultPath = join(root, "result.json");
+      const log = `${resultPath}.safaridriver.log`;
+      await chmod(root, 0o750);
+      const before = await stat(root);
+      await writeFile(log, "previous run\n", { mode: 0o644 });
+      const boundary = launcherBoundary();
+      try {
+        expect(await nativeControl(resultPath, join(root, "scratch"))).toBe(2);
+        const result = await Bun.file(resultPath).json();
+        expect(
+          result.failures.some((item: { detail: string }) => item.detail.includes(launcherFailure)),
+        ).toBe(true);
+        expect(await readFile(log, "utf8")).toBe(output);
+        expect((await stat(log)).mode & 0o777).toBe(0o600);
+        const after = await stat(root);
+        expect([after.uid, after.gid, after.mode]).toEqual([before.uid, before.gid, before.mode]);
+        boundary.closed();
+      } finally {
+        boundary.spawn.mockRestore();
+      }
+    }),
+);
 
-test("unopenable native log returns nonzero before any launcher and keeps SDK cleanup", () =>
+test.serial("unopenable native log returns nonzero before any launcher and keeps SDK cleanup", () =>
   withRoot(async (root) => {
     const resultPath = join(root, "result.json");
     const scratch = join(root, "scratch");
@@ -176,9 +185,10 @@ test("unopenable native log returns nonzero before any launcher and keeps SDK cl
     } finally {
       boundary.spawn.mockRestore();
     }
-  }));
+  }),
+);
 
-test("SafariDriver rejects a missing destination parent before launch", () =>
+test.serial("SafariDriver rejects a missing destination parent before launch", () =>
   withRoot(async (root) => {
     const boundary = launcherBoundary();
     const driver = new SafariDriver(udid, root, undefined, undefined, join(root, "absent", "log"));
@@ -190,9 +200,10 @@ test("SafariDriver rejects a missing destination parent before launch", () =>
       await driver.stop();
       boundary.spawn.mockRestore();
     }
-  }));
+  }),
+);
 
-test("callers without a destination still log to scratch and SDK removes that log", () =>
+test.serial("callers without a destination still log to scratch and SDK removes that log", () =>
   withRoot(async (root) => {
     let scratch = "";
     const boundary = launcherBoundary(() => {
@@ -217,4 +228,5 @@ test("callers without a destination still log to scratch and SDK removes that lo
     } finally {
       boundary.spawn.mockRestore();
     }
-  }));
+  }),
+);
