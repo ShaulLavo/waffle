@@ -73,7 +73,9 @@ for (const { mismatch, message, expectedCalls } of [
 ]) {
   test(`actual Safari observation ${mismatch} refusal keeps short-circuit command order`, async () => {
     const calls: string[] = [];
-    const driver = new SafariDriver("cpu-device", "unused", undefined, "unused-receipt");
+    const driver = new SafariDriver("cpu-device", "unused", undefined, {
+      inspectorReceipt: "unused-receipt",
+    });
     Reflect.set(driver, "descriptor", { capabilities: { "safari:deviceUDID": "cpu-device" } });
     driver.handle = async () => {
       calls.push("handle");

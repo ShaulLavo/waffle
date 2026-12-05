@@ -74,7 +74,7 @@ function observeExitHint(prefix: string) {
 /**
  * A runtime whose `workers.fs` fixture stands in for the kernel Worker the runtime starts by
  * itself: the fixture runs the real kernel, so its lanes went only to the runtime's own Worker.
- * An embedder's `workers.fs` hands every lane out (#982); `embedder` keeps that rule.
+ * An embedder's `workers.fs` keeps every process lane charged (#982); `embedder` keeps that rule.
  */
 function runtimeWithKernel(
   worker: Worker,

@@ -51,7 +51,7 @@ self.onmessage = ({ data: request }: MessageEvent<InheritedBackingRequest>) => {
         throw new Error("Grandchild was never released");
       Atomics.store(request.markers, 3, Atomics.load(new Int32Array(probe), 0));
     }
-    client.exit(0);
+    client.exit({ kind: "exited", code: 0 });
     self.postMessage({ type: "exit", code: 0, sleep: "atomics" });
   } finally {
     descriptors.dispose();

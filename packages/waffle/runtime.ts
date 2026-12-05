@@ -21,6 +21,7 @@ import {
 } from "./memory/reservations.js";
 import {
   ProgramCollection,
+  type ProgramHost,
   type ProgramsOptions,
   type RuntimePrograms,
 } from "./programs/collection.js";
@@ -146,6 +147,7 @@ export type RuntimeFilesystem = Omit<
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
+  | "abandon"
   | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
@@ -260,8 +262,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   filesystem?: Omit<SharedFilesystemOptions, "worker">;
   readonly workers?: {
     /**
-     * The VFS kernel Worker. An embedder's own receives every process's filesystem lane, so
-     * none of those lanes is refunded before its receipt. See docs/shared-memory.md.
+     * The VFS kernel Worker. An embedder's own receives each spawned or exec'd process's
+     * filesystem lane, so the runtime then keeps every process lane charged until its receipt,
+     * including a command root's lane, which is never posted to it. Command roots' process
+     * directories and pipe registries still return. See docs/shared-memory.md.
      */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
@@ -603,6 +607,46 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (owners[ownerKey] === token) delete owners[ownerKey];
     throw error;
   }
+  const releaseConstruction = () => {
+    reservations.dispose();
+    restoreControlAllocator();
+    if (owners[ownerKey] === token) delete owners[ownerKey];
+  };
+  const releaseOnceStopped = () => {
+    if (filesystem.stopped) releaseConstruction();
+  };
+  /** Release once the filesystem's whole disposal, not a caller's bounded wait on it, settles. */
+  const releaseOnceRetired = () => {
+    void filesystem
+      .retire()
+      .catch(() => {})
+      .then(releaseOnceStopped);
+  };
+  /**
+   * A construction failed after the filesystem started: stop its Workers and free this page, as a
+   * failed startup does. Workers that cannot be stopped keep the charges and the page guard until
+   * the filesystem's own disposal proves them stopped, whatever else that disposal reports.
+   */
+  const abandonConstruction = (failure: unknown): never => {
+    try {
+      filesystem.abandon(failure);
+    } catch (kept) {
+      releaseOnceRetired();
+      throw kept;
+    }
+    // A requested stop is not a proven one: an unproven kernel exit keeps the page until its proof.
+    if (filesystem.stopped) releaseConstruction();
+    else releaseOnceRetired();
+    throw failure;
+  };
+  /** A construction step after the filesystem started; see `abandonConstruction`. */
+  const constructing = <T>(step: () => T): T => {
+    try {
+      return step();
+    } catch (error) {
+      return abandonConstruction(error);
+    }
+  };
   const adapters = new Map<string, AdapterExecution>();
   const programs = new Map<string, Executable | ScriptExecutable | CommandExecutable>();
   let registryActivation: Promise<ExecutableRegistry> | undefined;
@@ -768,10 +812,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     );
     return pending;
   };
-  const borrowedFilesystem = borrow<RuntimeFilesystem>(
-    filesystem,
-    filesystemCapabilities,
-    assertLive,
+  const borrowedFilesystem = constructing(() =>
+    borrow<RuntimeFilesystem>(filesystem, filesystemCapabilities, assertLive),
   );
   const registerAdapter = (
     name: string,
@@ -1325,33 +1367,32 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
-  const programCollection = new ProgramCollection(
-    runtime,
-    {
-      path: () =>
-        Array.from(
-          new Set(
-            Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/"),
-          ),
-        ),
-      load: async (path) => {
-        assertLive();
-        return (await getRegistry()).resolve(path, "/", assertLive);
-      },
-      launchInterpreter: async (interpreter, context, _service) => {
-        const executable = await (await getRegistry()).check(interpreter);
-        if ("command" in executable) {
-          const { ExecutableFormatError } = await import("./proc/start-failure.js");
-          throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-        }
-        const execution = executable.execution;
-        if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-        return execution.launch({ ...context, adapter: executable.adapter, execution });
-      },
+  const programHost: ProgramHost = {
+    path: () =>
+      Array.from(
+        new Set(Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/")),
+      ),
+    load: async (path) => {
+      assertLive();
+      return (await getRegistry()).resolve(path, "/", assertLive);
     },
-    options.programs,
-  );
-  programCollection.initialize();
+    launchInterpreter: async (interpreter, context, _service) => {
+      const executable = await (await getRegistry()).check(interpreter);
+      if ("command" in executable) {
+        const { ExecutableFormatError } = await import("./proc/start-failure.js");
+        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
+      }
+      const execution = executable.execution;
+      if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
+      return execution.launch({ ...context, adapter: executable.adapter, execution });
+    },
+  };
+  // The embedder's program options are read here, and their getters may throw.
+  const programCollection = constructing(() => {
+    const collection = new ProgramCollection(runtime, programHost, options.programs);
+    collection.initialize();
+    return collection;
+  });
   // `runtime.run` reaches the process owner here, never through `processes()`.
   commandOwners.set(runtime, async () => {
     await activateProcesses();

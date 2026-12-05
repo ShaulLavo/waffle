@@ -53,6 +53,7 @@ import {
   type SignalTransport,
 } from "./signals.js";
 import {
+  ExitCompletionError,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -389,10 +390,12 @@ export class ProcessABI {
   private result(operation: () => number): number {
     try {
       return operation();
-    } catch (error) {
+    } catch (caught) {
+      // When both exit completion callbacks fail, the guest sees the notice's errno.
+      const error = caught instanceof ExitCompletionError ? caught.notice : caught;
       if (error instanceof ProcessError || error instanceof FilesystemError) return -error.errno;
       if (error instanceof RangeError) return -48; // ENOMEM, including host buffer allocation.
-      throw error;
+      throw caught;
     }
   }
   private memory(): WebAssembly.Memory {

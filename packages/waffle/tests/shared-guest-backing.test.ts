@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import {
   bytes,
@@ -25,6 +25,15 @@ import {
 } from "../vfs/runtime-bridge.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { createTestIdentity } from "./fixtures/vfs-test-identity.js";
+import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
+
+/**
+ * Each owned backing Worker compiles `core/filesystem-section.ts` as it starts, which a loaded host
+ * can stretch to seconds. Every reply it owes gets `CHILD_LIMIT_MS`, and a test covers the most
+ * replies any test here waits for in turn: L1 launches three Workers and idles each before its stop.
+ */
+const WORKER_REPLIES = 6;
+setDefaultTimeout(testCap(WORKER_REPLIES));
 
 const owner = { directory: "ledger-test-directory", pid: 1, generation: 1 };
 const thread = { ...owner, tid: 1 };
@@ -102,7 +111,10 @@ parentPort.on("message", message => {
 `;
 function message(worker: Worker): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error("Owned backing Worker deadline")), 5000);
+    const timer = setTimeout(
+      () => finish(new Error("Owned backing Worker deadline")),
+      CHILD_LIMIT_MS,
+    );
     const cleanup = () => {
       clearTimeout(timer);
       worker.off("message", receive);
