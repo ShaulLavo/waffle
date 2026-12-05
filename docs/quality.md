@@ -21,6 +21,14 @@ pull request merge base.
   JS/TS, including tests, workers, tooling and site scripts. Warnings and stale
   suppression comments fail the command. Unqualified browser-global `name` references
   are forbidden so a misspelled local parameter cannot silently read a worker/window name.
+- `check:owners` checks [the owners map](architecture/owners.md) against production imports,
+  each resolved to a file, so path spellings, re-exports, namespace and side-effect imports and
+  literal dynamic `import()` (with its literal decoded) and inline `import("…").Type` all count. Owner paths must exist; owner modules may be imported
+  only by their allowed callers; a retired import may be loaded only where an exemption names
+  that importer, entry and name, and every exemption must still match a load. Known violations
+  and exemptions may only shrink against the pull request merge base. A base commit without the map
+  is the bootstrap; a missing base ref or a base map that fails to read or parse fails the check. A declaration outside the
+  owner that matches a concept's state pattern is printed as advisory and never fails.
 - `lint:structure` runs pinned unknot with its default rules and requires zero
   structural findings. Local `.unknot.allow` and `.unknot.json` files fail the
   command; do not introduce exemptions or weaker configurations.
@@ -225,7 +233,16 @@ same PR. Do not increase thresholds or refresh a baseline simply to clear CI.
 `tooling/quality-probes.ts` creates fresh synthetic files and verifies actual gate
 failures for lint, handwritten JavaScript, accidental browser-global `name` references,
 formatting, strict TypeScript, checked JavaScript test inputs, site types, unused files,
-unused exports in test entries, exact clones, structural clones and empty duplicate scans. It checks diagnostic evidence as well as exit status, so a
+unused exports in test entries, exact clones, structural clones and empty duplicate scans,
+and for the owners check: a retired import through another path spelling, a literal dynamic
+import, an escaped dynamic import literal, an inline import type and a nested `runtime.ts`; an owner
+import through an inline import type; a missing comparison base ref, an unparseable base map and a
+known violation added against the Git comparison base; a second retired name from an importer with an exemption for
+one; an exemption or a known violation added in the same change as its import; a disallowed
+owner import; a missing owner path; a stale exemption; and a fixed known violation. An existing
+exemption, an already recorded violation, an advisory state name and a comparison base commit
+without the map must pass. The comparison-base probes build their commits in a disposable Git
+repository with a fixed identity, so they need no history, depth or Git identity from the checkout. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every
