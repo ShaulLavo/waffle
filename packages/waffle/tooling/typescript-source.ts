@@ -30,7 +30,7 @@ export function findHandwrittenJavaScript(
 }
 
 /**
- * The process owner's spawn transport is shared memory end to end (Addendum C R5 §5). These
+ * The process owner's spawn transport is shared memory end to end. These
  * identifiers named the per-spawn message path it replaced and must not come back.
  */
 export const DELETED_OWNER_TRANSPORT = [
