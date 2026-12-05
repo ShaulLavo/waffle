@@ -13,6 +13,7 @@ import {
   stopBrowserResource,
   type BrowserResourceOwner,
 } from "../testing/process-recycling-browser-runner-control.ts";
+import { navigateTestPage } from "../testing/browser-navigation.ts";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
@@ -178,7 +179,7 @@ for (const [name, engine] of [
       );
       const context = await creation;
       try {
-        await (await context.newPage()).goto("about:blank");
+        await navigateTestPage(await context.newPage(), "about:blank");
         expect(processes.recorded).toBe(true);
         expect(processes.members().length).toBeGreaterThan(1);
         processes.kill();
@@ -215,7 +216,7 @@ linuxTest.skipIf(!existsSync(webkit.executablePath()))(
         "webkit",
         await lifecycle.directory(lifecycle.scratch, "profile-"),
       );
-      await (await context.newPage()).goto("about:blank");
+      await navigateTestPage(await context.newPage(), "about:blank");
       const leaders = children().filter((pid) => !before.has(pid));
       expect(leaders).toHaveLength(1);
       leader = leaders[0]!;
