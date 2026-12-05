@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { relative, resolve } from "node:path";
 import { describeWorkerError } from "../browser/worker.js";
@@ -15,6 +15,9 @@ import {
   type WasmSymbolSidecar,
 } from "../interrupt/symbols.js";
 import { MemoryAdmittedStore, emptyWasm } from "./interrupt-admitted-fixture.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });

@@ -1,8 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import type { ProcessContext, SpawnRequest } from "../proc/index.js";
 type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -1216,7 +1219,7 @@ test("shared signal helper imports directly under Node strip-only TypeScript", (
   `;
   const result = spawnSync("node", ["--input-type=module", "-e", script], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

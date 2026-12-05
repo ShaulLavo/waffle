@@ -13,6 +13,7 @@ import {
 } from "./fixtures/catalog-mount-harness.js";
 import type { FakeIndexedDb } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { testCap } from "./subprocess-caps.ts";
 
 const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 
@@ -527,7 +528,7 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
  */
 const PROBE_HANG_CAP_MS = 60_000;
 /** Each probe test's own timeout, above the probe's hang cap so the probe's exit is reported. */
-const PROBE_TEST_TIMEOUT_MS = PROBE_HANG_CAP_MS + 10_000;
+const PROBE_TEST_TIMEOUT_MS = testCap(1, PROBE_HANG_CAP_MS);
 
 /**
  * Run one scenario of the OPFS backend probe, or every default probe with none, in its own
