@@ -24,7 +24,7 @@ import {
 } from "@waffle-os/runtime/testing/page-runner/page";
 import { Collector, type CollectorPolicy } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
-import { serveCollector } from "../../testing/page-runner/suite-host.js";
+import { serveCollector, type SuiteResult } from "../../testing/page-runner/suite-host.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
 
 const id = "consumer: default";
@@ -508,6 +508,24 @@ const clockRunCapMs = 10_000;
 const suiteCleanupAllowanceMs = 15_000;
 const clockCleanupTimeoutMs = 1_000;
 const clockTestTimeoutMs = clockRunCapMs + suiteCleanupAllowanceMs + clockCleanupTimeoutMs + 10_000;
+/** What a clock row's joined run must show. */
+function expectClockRun(result: SuiteResult, d: ClockDriver, exit: number, hold: boolean): void {
+  expect(result.exit).toBe(exit);
+  // Only an expired run may refuse the late report, and only as an expired document.
+  if (exit === 0) expect(d.lateRejection).toBeUndefined();
+  if (d.lateRejection) expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
+  if (exit === 2)
+    expect(result.failures.some((f) => /result-timeout|run-timeout/.test(f.category))).toBe(true);
+  if (!hold) return;
+  expect(d.lateRejection).toEqual({
+    kind: "doc-complete",
+    error: "Error: Fake reporter rejected 410",
+  });
+  expect(d.stopCalls).toBe(1);
+  expect(result.cleanup.session.status).toBe("confirmed");
+  expect(result.cleanup.storage.status).toBe("confirmed");
+  expect(result.cleanup.scratch.status).toBe("confirmed");
+}
 for (const [navigation, resultDelay, exit, hold] of [
   [20_000, 85_000, 0, false],
   [20_000, 91_000, 2, false],
@@ -532,7 +550,9 @@ for (const [navigation, resultDelay, exit, hold] of [
         });
         const d = new ClockDriver(clock, navigation, resultDelay, hold);
         const cancel = new AbortController();
+        let capped = false;
         const cap = setTimeout(() => {
+          capped = true;
           cancel.abort(new Error("Clock run hang cap"));
           d.halt();
         }, clockRunCapMs);
@@ -542,25 +562,9 @@ for (const [navigation, resultDelay, exit, hold] of [
             () => d,
             options(root, { cleanupTimeoutMs: clockCleanupTimeoutMs, signal: cancel.signal }),
           );
-          expect(result.exit).toBe(exit);
-          // Only an expired run may refuse the late report, and only as an expired document.
-          if (exit === 0) expect(d.lateRejection).toBeUndefined();
-          if (d.lateRejection)
-            expect(d.lateRejection.error).toBe("Error: Fake reporter rejected 410");
-          if (hold) {
-            expect(d.lateRejection).toEqual({
-              kind: "doc-complete",
-              error: "Error: Fake reporter rejected 410",
-            });
-            expect(d.stopCalls).toBe(1);
-            expect(result.cleanup.session.status).toBe("confirmed");
-            expect(result.cleanup.storage.status).toBe("confirmed");
-            expect(result.cleanup.scratch.status).toBe("confirmed");
-          }
-          if (exit === 2)
-            expect(result.failures.some((f) => /result-timeout|run-timeout/.test(f.category))).toBe(
-              true,
-            );
+          // The cap only bounds a hang: a run it ended says nothing about the clock under test.
+          expect(capped).toBe(false);
+          expectClockRun(result, d, exit, hold);
         } finally {
           clearTimeout(cap);
           d.halt();
