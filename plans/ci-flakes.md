@@ -640,7 +640,7 @@ A reclaim on supervisor start was tried and withdrawn. It removed an orphan whos
 - Inside a PID namespace, creators outside it look dead.
 - The macOS entry point does not run the Linux supervisor.
 
-Any future cleanup has to prove a directory is unused, for example a lock the suite tree holds open for as long as it lives (`flock` on a file inside the directory, inherited by the suite), or a directory created inside the supervisor's own scratch so the owner that SIGKILLs it also removes it.
+Any future cleanup has to prove a directory is unused, for example a lock the suite tree holds open for as long as it lives (`flock` on a file inside the directory, inherited by the suite), or a directory created inside the scratch of the command that starts the supervisor, so the cleanup that follows a SIGKILL removes it too.
 
 ## Playwright temporary directories after a real Chromium run
 
