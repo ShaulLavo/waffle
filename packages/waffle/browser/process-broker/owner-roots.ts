@@ -1,6 +1,5 @@
 import { bytes } from "../../memory/reservations.js";
 import type { OwnerRequestArea } from "../../proc/owner/lane.js";
-import type { OwnerSpawnRequest } from "../../proc/owner/spawn.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
@@ -9,6 +8,14 @@ import type { BrowserProcessBrokerOptions } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
+
+/** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
+export interface HostOwnerChannel {
+  readonly lane: SharedArrayBuffer;
+  readonly body: SharedArrayBuffer;
+  readonly doorbell: SharedArrayBuffer;
+  readonly fault: SharedArrayBuffer;
+}
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
@@ -49,7 +56,11 @@ export class OwnerRoots {
   /** Runtime-root and command-root images, registered once per root. */
   private readonly images = new Map<
     number,
-    { readonly key: number; readonly channel?: ProcessOwnerChannel }
+    {
+      readonly key: number;
+      readonly channel?: ProcessOwnerChannel;
+      readonly area?: OwnerRequestArea;
+    }
   >();
   private failure?: unknown;
   private disposal?: Promise<void>;
@@ -143,7 +154,7 @@ export class OwnerRoots {
     this.templates.set(key, template);
   }
 
-  /** A command root's own image: the page spawns for it with `commandSpawn`. */
+  /** A command root's own image: the page spawns for it on its lane with `commandSpawn`. */
   registerCommandImage(transport: WorkerProcessTransport): void {
     const root = this.roots.get(transport.pid)!;
     const area = this.takeArea(transport.pid);
@@ -175,11 +186,18 @@ export class OwnerRoots {
     return image.channel;
   }
 
-  commandSpawn(pid: number, request: OwnerSpawnRequest): Promise<number> {
+  /**
+   * A command root's host spawn: `spawn` publishes on the command image's own request area,
+   * as a guest does, and waits on its directory. Rejected at once on an owner fault, disposal
+   * or the image's retirement.
+   */
+  commandSpawn(pid: number, spawn: (owner: HostOwnerChannel) => Promise<number>): Promise<number> {
     const image = this.images.get(pid);
-    if (!image)
+    if (!image?.area)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.host.spawn(image.key, request);
+    const { lane, body } = image.area;
+    const { doorbell, fault } = this.host;
+    return this.host.hostSpawn(image.key, () => spawn({ lane, body, doorbell, fault }));
   }
 
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */

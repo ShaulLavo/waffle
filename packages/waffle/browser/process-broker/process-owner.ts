@@ -135,6 +135,8 @@ export class ProcessOwnerHost {
     number,
     { resolve(result: number): void; reject(error: unknown): void }
   >();
+  /** Pending page host spawns by image key; rejected synchronously when they can never finish. */
+  private readonly hostWaiters = new Map<number, Set<(error: unknown) => void>>();
 
   constructor(private readonly options: ProcessOwnerHostOptions) {
     this.fault = options.allocate(4);
@@ -288,6 +290,7 @@ export class ProcessOwnerHost {
   }
 
   retireImage(key: number): void {
+    this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
     this.imagePorts.get(key)?.close();
     this.imagePorts.delete(key);
     if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
@@ -306,6 +309,43 @@ export class ProcessOwnerHost {
   private closeImagePorts(): void {
     for (const port of this.imagePorts.values()) port.close();
     this.imagePorts.clear();
+  }
+
+  /**
+   * A page host spawn on image `key`'s lane. It rejects synchronously, before anything can join
+   * it, on an owner fault, disposal, or the image's retirement; the caller keeps its source
+   * descriptors open until it settles.
+   */
+  hostSpawn(key: number, spawn: () => Promise<number>): Promise<number> {
+    if (this.faulted) return Promise.reject(this.faulted);
+    if (this.disposed) return Promise.reject(new ProcessError(29, "process owner is disposed"));
+    const stopped = Promise.withResolvers<number>();
+    const waiters = this.hostWaiters.get(key) ?? new Set<(error: unknown) => void>();
+    this.hostWaiters.set(key, waiters);
+    waiters.add(stopped.reject);
+    const settled = () => {
+      waiters.delete(stopped.reject);
+      if (!waiters.size && this.hostWaiters.get(key) === waiters) this.hostWaiters.delete(key);
+    };
+    let running: Promise<number>;
+    try {
+      this.start();
+      running = spawn();
+    } catch (error) {
+      running = Promise.reject(error);
+    }
+    const result = Promise.race([running, stopped.promise]);
+    void result.then(settled, settled);
+    return result;
+  }
+
+  private rejectHostWaiters(error: unknown, key?: number): void {
+    const keys = key === undefined ? Array.from(this.hostWaiters.keys()) : [key];
+    for (const each of keys) {
+      const waiters = Array.from(this.hostWaiters.get(each) ?? []);
+      this.hostWaiters.delete(each);
+      for (const reject of waiters) reject(error);
+    }
   }
 
   /** A host spawn. Resolves to the child pid; rejects with the spawn's errno or the fault. */
@@ -343,6 +383,7 @@ export class ProcessOwnerHost {
     this.rejectReleases();
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
+    this.rejectHostWaiters(error);
     for (const request of this.takeRequests()) request.reject(error);
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
     // lane to the kernel Worker's stop.
@@ -665,6 +706,7 @@ export class ProcessOwnerHost {
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);
     // Fail every internal request at once, before any teardown can join one of them.
+    this.rejectHostWaiters(error);
     for (const request of this.takeRequests()) request.reject(error);
     this.options.fault(error, this.fenceKernel());
   }

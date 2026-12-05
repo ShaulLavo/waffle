@@ -67,8 +67,7 @@ import type { OperationDiagnostics } from "./operations/types.js";
 
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
-import { OwnerRoots } from "./process-broker/owner-roots.js";
-import type { OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import { OwnerRoots, type HostOwnerChannel } from "./process-broker/owner-roots.js";
 
 export type {
   RootDescendantPreparation,
@@ -712,10 +711,13 @@ export class BrowserProcessBroker {
    * A command root's host spawn, served by the process owner. The caller keeps the source
    * descriptors alive until this settles.
    */
-  commandSpawn(root: WorkerProcessTransport, request: OwnerSpawnRequest): Promise<number> {
+  commandSpawn(
+    root: WorkerProcessTransport,
+    spawn: (owner: HostOwnerChannel) => Promise<number>,
+  ): Promise<number> {
     if (!this.commands.rootFor(root.pid))
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.owners.commandSpawn(root.pid, request);
+    return this.owners.commandSpawn(root.pid, spawn);
   }
   /** Resolves once a child spawned through the owner is registered or refused on the page. */
   admitted(pid: number): Promise<void> {

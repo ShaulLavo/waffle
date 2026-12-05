@@ -273,22 +273,26 @@ class Command {
         descriptors: this.descriptors,
         fallback: pipes.codec(),
       });
-      const client = new WorkerProcessClient({
-        transport: root,
-        descriptors: this.descriptors,
-        codec,
-        postMessage: post,
-      });
-      const request = client.ownerRequest(root.pid, {
+      const request = {
         executable: this.executable,
         argv: [this.executable].concat(this.options.args ?? []),
         env: { ...this.options.env },
         cwd: this.options.cwd ?? "/",
         job: -1,
-        jobLifetime: "caller-fatal",
+        jobLifetime: "caller-fatal" as const,
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
-      });
-      pid = await owner.commandSpawn(root, request);
+      };
+      // The page is the command image's producer: it publishes on the image's own lane and
+      // waits on its directory, as a guest does. No message carries the spawn.
+      pid = await owner.commandSpawn(root, (processOwner) =>
+        new WorkerProcessClient({
+          transport: root,
+          descriptors: this.descriptors,
+          codec,
+          postMessage: post,
+          processOwner,
+        }).spawnAsync(root.pid, request),
+      );
     } catch (error) {
       writer?.close();
       throw error;
