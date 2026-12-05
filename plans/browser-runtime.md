@@ -46,6 +46,20 @@ a logical outcome immediately; physical termination follows filesystem quiescenc
 cleanup. Disposal fences admitted consumers before closing the filesystem worker and releases the
 stable duplicate-bundle ownership guard last.
 
+### A filesystem disposal whose kernel never answers
+
+Status: Idea. Owner: Waffle runtime track. Found in review of the construction-cleanup PR
+(2026-12-05).
+
+`SharedFilesystem` disposal waits for the kernel's answer to its shutdown request before it
+stops the Workers (`performDispose` and `kernelAnswer` in `browser/shared-fs.ts`). A kernel that
+finished but whose reply never arrives leaves disposal waiting for good, so a stop that failed
+before it is never retried and the runtime keeps its charges and page guard. This reaches
+`runtime.dispose()` after a failed startup and a runtime construction that could not stop its
+filesystem Worker. Ownership must not be released before the stop is proven, so the fix is a
+lost-reply deadline after which disposal terminates and retries the stop anyway, not an earlier
+release. Decide the deadline with the kernel's own takeover and shutdown deadlines.
+
 ### Codec-construction failure ownership
 
 Status: **Merged in [PR41](https://github.com/ShaulLavo/waffle/pull/41)**. Reproduced on 2026-10-21 against main

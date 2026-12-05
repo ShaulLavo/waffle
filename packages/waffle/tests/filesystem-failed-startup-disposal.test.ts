@@ -515,31 +515,78 @@ test("a view port requested during a startup that fails settles its handshake", 
   expect(await settled(connectRuntimeView(port))).toMatchObject({ errno: Errno.EACCES });
 }, 30_000);
 
-test("a runtime whose construction fails after its filesystem started stops it and frees the page", () => {
-  let stops = 0;
-  const Kernel = kernelWorkerClass({ onStop: () => stops++ });
-  const failure = new Error("programs unavailable");
-  const programs = {
-    get onDemand(): never {
-      throw failure;
+/** Runtime options whose getter throws `failure` once the filesystem's kernel Worker started. */
+const throwingAfterStart = {
+  "a programs option": (failure: Error) => ({
+    programs: {
+      get onDemand(): never {
+        throw failure;
+      },
     },
-  };
+  }),
+  "a workspaceOwnership signal": (failure: Error) => ({
+    workspaceOwnership: {
+      get signal(): never {
+        throw failure;
+      },
+    },
+  }),
+};
+
+test.each(Object.entries(throwingAfterStart))(
+  "a runtime whose construction fails at %s stops its filesystem and frees the page",
+  (_option, throwing) => {
+    let starts = 0;
+    let stops = 0;
+    const Kernel = kernelWorkerClass({ onStart: () => starts++, onStop: () => stops++ });
+    const failure = new Error("option unavailable");
+    expect(() =>
+      createRuntime({
+        filesystem: { storage: "memory" },
+        workers: { fs: () => new Kernel() as unknown as Worker },
+        ...throwing(failure),
+      }),
+    ).toThrow(failure);
+    // Every kernel Worker it started is stopped, and the page has no owner left.
+    expect(stops).toBe(starts);
+    expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
+    const next = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+    });
+    cleanup.push(() => next.dispose());
+  },
+);
+
+test("a runtime whose construction fails and whose stop succeeds on retry frees the page", async () => {
+  let stops = 0;
+  const stopped = Promise.withResolvers<void>();
+  const Kernel = kernelWorkerClass({
+    onStop: () => {
+      if (++stops === 1) throw new Error("terminate failed once");
+      stopped.resolve();
+    },
+  });
+  const failure = new Error("programs unavailable");
   expect(() =>
     createRuntime({
       filesystem: { storage: "memory" },
       workers: { fs: () => new Kernel() as unknown as Worker },
-      programs,
+      ...throwingAfterStart["a programs option"](failure),
     }),
-  ).toThrow(failure);
-  // The kernel Worker it started is stopped, and the page has no owner left.
-  expect(stops).toBe(1);
-  expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
+  ).toThrow(FilesystemStartupStopError);
+  // The Worker may still map its lanes until the filesystem's disposal retries the stop.
+  expect(Reflect.get(globalThis, pageOwner)).toBeDefined();
+  await stopped.promise;
+  // The retry proved it stopped: the runtime returns its charges and frees the page.
+  while (Reflect.get(globalThis, pageOwner) !== undefined) await Bun.sleep(1);
+  expect(stops).toBe(2);
   const next = createRuntime({
     filesystem: { storage: "memory" },
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
   cleanup.push(() => next.dispose());
-});
+}, 30_000);
 
 test("a runtime whose construction fails and whose filesystem cannot stop keeps the page", async () => {
   expect(await keptPage("construction")).toEqual({

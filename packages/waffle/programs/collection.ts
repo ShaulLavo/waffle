@@ -52,7 +52,7 @@ interface PackageOwner {
   readonly members: Set<Member>;
   readonly dispose: ProgramPackage["dispose"];
 }
-interface ProgramHost {
+export interface ProgramHost {
   load(path: string): Promise<unknown>;
   path(): readonly string[];
   launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>;
