@@ -61,10 +61,34 @@ function propertyName(name: ts.Node | undefined): string | undefined {
   return undefined;
 }
 
-/** The target a function, class or object literal is assigned to, past any parentheses. */
-function assignmentTarget(node: ts.Node): ts.Expression | undefined {
+/** Parentheses, `satisfies`, `as`, `<T>` assertions and `!`, which wrap a value without changing it. */
+function isValueWrapper(
+  node: ts.Node,
+): node is
+  | ts.ParenthesizedExpression
+  | ts.SatisfiesExpression
+  | ts.AsExpression
+  | ts.TypeAssertion
+  | ts.NonNullExpression {
+  return (
+    ts.isParenthesizedExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertionExpression(node) ||
+    ts.isNonNullExpression(node)
+  );
+}
+
+/** The outermost expression that only wraps this value, so `{} satisfies T` is named like `{}`. */
+function outermostValue(node: ts.Node): ts.Node {
   let value = node;
-  while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+  while (isValueWrapper(value.parent) && value.parent.expression === value) value = value.parent;
+  return value;
+}
+
+/** The target a function, class or object literal is assigned to, past any value wrappers. */
+function assignmentTarget(node: ts.Node): ts.Expression | undefined {
+  const value = outermostValue(node);
   const parent = value.parent;
   if (!ts.isBinaryExpression(parent) || parent.right !== value) return undefined;
   const operator = parent.operatorToken.kind;
@@ -107,7 +131,8 @@ function ownerSegment(node: ts.Node, line: (node: ts.Node) => number): OwnerSegm
     return { kind: "namespace", name: propertyName(node.name), line: line(node.name) };
   }
   if (!ts.isObjectLiteralExpression(node)) return undefined;
-  const binding = bindingName(node);
+  // cccc names only a bare initializer function; an object's name also looks past `satisfies` and `as`.
+  const binding = bindingName(outermostValue(node));
   return { kind: "object", name: propertyName(binding), line: line(node) };
 }
 

@@ -642,6 +642,51 @@ test("CLI does not pair members of objects that swap names above an unchanged op
   });
 });
 
+for (const wrapper of ["satisfies Handler", "as const"]) {
+  test(`CLI does not pair members of objects that swap names above an unchanged \`} ${wrapper}\``, () => {
+    fixture((root) => {
+      const body = (value: number) => [
+        "  {",
+        "    run() {",
+        `      return ${value};`,
+        "    },",
+        `  } ${wrapper};`,
+      ];
+      const objects = (first: string, second: string) =>
+        [`export const ${first} =`].concat(body(1), `export const ${second} =`, body(2));
+      writeLines(root, "objects.ts", objects("reader", "writer"));
+      const base = commitFixture(root);
+      writeLines(root, "objects.ts", objects("writer", "reader"));
+      expect(changeRows(root, base)).toEqual(movedOwner([3, 9]));
+    });
+  });
+}
+
+test("CLI pairs wrapped assigned functions only while their assignment target keeps its text", () => {
+  fixture((root) => {
+    const assignments = (first: string) => [
+      "export function A() {}",
+      "export function B() {}",
+      `${first}.prototype.run =`,
+      "  function run() { return 1; } as Run;",
+      "B.prototype.run =",
+      "  (function run() { return 2; })!;",
+    ];
+    writeLines(root, "prototypes.ts", assignments("A"));
+    const base = commitFixture(root);
+    writeLines(root, "prototypes.ts", assignments("C"));
+    expect(changeRows(root, base)).toEqual({
+      matched: [
+        ["A", 1, 1],
+        ["B", 2, 2],
+        ["run", 6, 6],
+      ],
+      baseOnly: [["run", 4, "unmatched-owner"]],
+      currentOnly: [["run", 4, "unmatched-owner"]],
+    });
+  });
+});
+
 test("CLI does not give two reports on one line the owners of the one function parsed there", () => {
   fixture((root) => {
     // cccc reports a method whose name and parameters are split on the parameters' line.
