@@ -226,7 +226,7 @@ async function snapshot(
   }
   const work: Map<string, TreeFile> = new Map(staged);
   let held: Set<string> | undefined;
-  for (const [filepath, inHead, status, stage] of tracked.toSorted(([a], [b]) => byteOrder(a, b))) {
+  for (const [filepath, inHead, status, stage] of tracked.sort(([a], [b]) => byteOrder(a, b))) {
     // Native lists the work tree's changes with `diff-index HEAD` and stores only those
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
