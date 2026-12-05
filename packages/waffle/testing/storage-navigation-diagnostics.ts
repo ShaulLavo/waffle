@@ -1,3 +1,5 @@
+import { freemem, totalmem } from "node:os";
+import { stripVTControlCharacters } from "node:util";
 import {
   navigateTestPage,
   type NavigationPage as TestNavigationPage,
@@ -18,11 +20,49 @@ export type NavigationServerEvent =
   | { kind: "request-aborted"; path: string }
   | { kind: "server-error"; name: string };
 
+/** The newest browser log bytes a case keeps: a crash report or backtrace fits, a chatty run does not. */
+const browserLogLimit = 64 * 1024;
+
+/** A kept browser log line's bytes, with the newline that joins it into the report. */
+function storedBytes(line: string): number {
+  return Buffer.byteLength(line) + 1;
+}
+
+/** `text`, or its last `limit` UTF-8 bytes, marked as cut, when it is longer. */
+function newestBytes(text: string, limit: number): string {
+  const bytes = Buffer.from(text);
+  if (bytes.byteLength <= limit) return text;
+  const marker = "[cut] ";
+  let start = bytes.byteLength - (limit - marker.length);
+  // Start on a character: skip UTF-8 continuation bytes (0b10xxxxxx).
+  while ((bytes[start]! & 0xc0) === 0x80) start++;
+  return marker + bytes.subarray(start).toString();
+}
+
 export class NavigationDiagnostics {
   private events: string[] = [];
   private capacity = 96;
   private dropped = 0;
   private started = Date.now();
+  private browserLines: string[] = [];
+  private browserBytes = 0;
+  private browserDropped = 0;
+
+  /**
+   * Keep a browser log line, such as the browser's native stderr or its exit report, verbatim
+   * apart from color codes. Only the newest `browserLogLimit` bytes stay, counted as stored with
+   * their newline; a single longer line keeps its last bytes.
+   */
+  browserLog(line: string): void {
+    const clean = stripVTControlCharacters(line).trimEnd();
+    const stored = newestBytes(`+${Date.now() - this.started}ms ${clean}`, browserLogLimit - 1);
+    this.browserLines.push(stored);
+    this.browserBytes += storedBytes(stored);
+    while (this.browserBytes > browserLogLimit) {
+      this.browserBytes -= storedBytes(this.browserLines.shift()!);
+      this.browserDropped++;
+    }
+  }
 
   record(event: string): void {
     const clean = event.replace(/[\r\n]+/g, " ").slice(0, 240);
@@ -40,9 +80,22 @@ export class NavigationDiagnostics {
       [
         "response-constructed is local only; wire delivery and native cancellation reason remain unknown",
       ],
+      this.browserReport(),
     );
     return lines.join("\n");
   }
+
+  private browserReport(): string[] {
+    if (!this.browserLines.length) return [];
+    const dropped = this.browserDropped
+      ? [`${this.browserDropped} earlier browser log line(s) dropped`]
+      : [];
+    return [`Browser log (pw:browser) for this case:`].concat(dropped, this.browserLines);
+  }
+}
+
+function mebibytes(bytes: number): number {
+  return Math.round(bytes / (1024 * 1024));
 }
 
 export function formatNavigationServerEvent(event: NavigationServerEvent): string {
@@ -160,7 +213,11 @@ function observeNavigation(
   };
   const loaded = () => diagnostics.record("page load");
   const dom = () => diagnostics.record("page domcontentloaded");
-  const crashed = () => diagnostics.record("page crash");
+  // An out-of-memory kill leaves no browser output, so note how much memory the host had left.
+  const crashed = () =>
+    diagnostics.record(
+      `page crash (host free memory ${mebibytes(freemem())} of ${mebibytes(totalmem())} MiB)`,
+    );
   const pageClosed = () => diagnostics.record("page close");
   const errored = (error: Error) =>
     diagnostics.record(`page pageerror ${navigationErrorCategory(error)}`);

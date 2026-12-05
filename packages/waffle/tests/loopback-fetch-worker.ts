@@ -15,8 +15,10 @@ export type FetchCommand =
   | { op: "head" | "error" | "close" | "accept" | "shutdown"; handle: number }
   | { op: "write"; handle: number; bytes: Uint8Array }
   | { op: "read"; handle: number; cap: number }
-  | { op: "listen"; port: number }
-  | { op: "respond"; listener: number; bytes: Uint8Array };
+  | { op: "listen"; port: number; host?: string }
+  | { op: "connect"; host: string; port: number }
+  | { op: "respond"; listener: number; bytes: Uint8Array }
+  | { op: "reply"; handle: number; bytes: Uint8Array };
 export type FetchMessage =
   | { kind: "net"; request: NetRequest }
   | { kind: "ready" }
@@ -40,6 +42,10 @@ function respond(host: NetHost, listener: number, bytes: Uint8Array) {
     handle = host.accept(listener);
   }
   if (handle < 0) throw Error(`accept: ${handle}`);
+  return reply(host, handle, bytes);
+}
+
+function reply(host: NetHost, handle: number, bytes: Uint8Array) {
   let request = "";
   let length = Infinity;
   while (request.length < length) {
@@ -85,9 +91,13 @@ function execute(host: NetHost, command: FetchCommand): unknown {
     case "read":
       return host.read(command.handle, command.cap);
     case "listen":
-      return host.listen("localhost", command.port);
+      return host.listen(command.host ?? "localhost", command.port);
+    case "connect":
+      return host.connect(command.host, command.port);
     case "respond":
       return respond(host, command.listener, command.bytes);
+    case "reply":
+      return reply(host, command.handle, command.bytes);
   }
 }
 let host: NetHost;
