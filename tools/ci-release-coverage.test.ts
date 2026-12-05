@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { startOwned } from "../packages/waffle/scripts/owned-command.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -265,7 +266,78 @@ function npmClosureFixture(cwd: string) {
   return { directory, archive, receipt, receiptBytes, digest };
 }
 
-test("program release publishes source assets first and resumes safely across release pages", () => {
+function traceTail(cwd: string): string {
+  const trace = join(cwd, "release-trace.log");
+  try {
+    return readFileSync(trace, "utf8").split("\n").slice(-80).join("\n");
+  } catch {
+    return "(trace unavailable)";
+  }
+}
+
+async function releaseShell(
+  command: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number },
+) {
+  const { BASH_ENV: _bashEnv, ...env } = options.env;
+  const prefix = `exec 9>>"$RELEASE_TRACE"
+BASH_XTRACEFD=9
+PS4='+ \${EPOCHREALTIME} \${BASH_SOURCE}:\${LINENO}: '
+set -x
+`;
+  let state = "(process state unavailable)";
+  const script = join(options.cwd, "release-step.sh");
+  writeFileSync(script, prefix + command[2]);
+  const child = startOwned(["bash", script], {
+    cwd: options.cwd,
+    env: { ...env, RELEASE_TRACE: join(options.cwd, "release-trace.log") },
+    output: "pipe",
+    timeoutMs: options.timeoutMs ?? 20_000,
+    onDeadline: () => {
+      try {
+        const ps = Bun.spawnSync(["ps", "-eo", "pid,ppid,pgid,stat,etime,cmd"]);
+        const rows = ps.stdout.toString().split("\n");
+        state = rows
+          .filter((line, index) => index === 0 || Number(line.trim().split(/\s+/)[2]) === child.pid)
+          .join("\n");
+      } catch (error) {
+        state = `process snapshot failed: ${error}`;
+      }
+    },
+  });
+  const result = await child.result;
+  if (result.timedOut)
+    throw new Error(
+      `Release shell timed out.\nProcess state:\n${state}\nTrace tail:\n${traceTail(options.cwd)}\n${result.stderr}`,
+    );
+  return result;
+}
+
+test("release shell reports startup stalls and retires descendants", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-release-stall-"));
+  try {
+    const pidFile = join(cwd, "child.pid");
+    let failure = "";
+    try {
+      await releaseShell(["bash", "-c", `sleep 300 & echo $! > "${pidFile}"; wait`], {
+        cwd,
+        env: { ...process.env, BASH_ENV: "/nonexistent" },
+        timeoutMs: 500,
+      });
+    } catch (error) {
+      failure = String(error);
+    }
+    expect(failure).toContain("Trace tail:");
+    expect(failure).toContain("sleep 300");
+    expect(failure).toContain("Process state:");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("program release publishes source assets first and resumes safely across release pages", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-first-release-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
@@ -315,7 +387,7 @@ gh() {
   fi
   return 1
 }`;
-    const result = Bun.spawnSync(
+    const result = await releaseShell(
       [
         "bash",
         "-c",
@@ -333,7 +405,7 @@ gh() {
         },
       },
     );
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.exitCode, result.stderr).toBe(0);
     expect(readFileSync(join(cwd, ".build/program-release/existing-receipt.json"), "utf8")).toBe(
       npm.receiptBytes,
     );
@@ -344,7 +416,7 @@ gh() {
       `cat "${join(assetsDir, sourceFile)}"`,
       `printf 'tampered-bytes\\n'`,
     );
-    const tampered = Bun.spawnSync(
+    const tampered = await releaseShell(
       [
         "bash",
         "-c",
@@ -363,13 +435,18 @@ gh() {
       },
     );
     expect(tampered.exitCode).not.toBe(0);
-    expect(tampered.stderr.toString()).toContain("Existing uploaded source asset differs");
+    expect(tampered.stderr).toContain("Existing uploaded source asset differs");
+  } catch (error) {
+    throw new Error(
+      `Release test failed.\nProcess state: shell already retired unless shown below.\nTrace tail:\n${traceTail(cwd)}`,
+      { cause: error },
+    );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 }, 60_000);
 
-test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", () => {
+test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
@@ -415,7 +492,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       assets: [starterSource, starterReceipt],
     };
 
-    const resume = Bun.spawnSync(
+    const resume = await releaseShell(
       [
         "bash",
         "-c",
@@ -428,8 +505,8 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       ],
       { cwd, env: { ...env, RELEASES: JSON.stringify([[releaseObj]]) } },
     );
-    expect(resume.exitCode, resume.stderr.toString()).toBe(0);
-    const calls = resume.stderr.toString().split("\n").filter(Boolean);
+    expect(resume.exitCode, resume.stderr).toBe(0);
+    const calls = resume.stderr.split("\n").filter(Boolean);
     expect(calls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/120");
     expect(calls).toContain(
       `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
@@ -444,7 +521,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     })
       .trim()
       .split(/\s+/)[0]!;
-    const attach = Bun.spawnSync(
+    const attach = await releaseShell(
       [
         "bash",
         "-c",
@@ -476,14 +553,19 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
         },
       },
     );
-    expect(attach.exitCode, attach.stderr.toString()).toBe(0);
-    const attachCalls = attach.stderr.toString().split("\n").filter(Boolean);
+    expect(attach.exitCode, attach.stderr).toBe(0);
+    const attachCalls = attach.stderr.split("\n").filter(Boolean);
     expect(attachCalls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125");
     expect(attachCalls).not.toContain(
       "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
     );
     for (const file of [npm.archive, npm.receipt, "SHA256SUMS"])
       expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${npm.directory}/${file}`);
+  } catch (error) {
+    throw new Error(
+      `Release test failed.\nProcess state: shell already retired unless shown below.\nTrace tail:\n${traceTail(cwd)}`,
+      { cause: error },
+    );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
