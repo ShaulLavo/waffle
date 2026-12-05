@@ -846,7 +846,7 @@ function parseBuffer(buffer) {
 
         // Waffle: a repository inside the work tree; see GitWalkerFs#readdir. Ignore rules hide
         // its row as they hide an untracked directory, whatever HEAD has under it.
-        const stagedLink = stage && (await stage.type()) === 'commit';
+        const stagedLink = workdir?._nested && stage && (await stage.type()) === 'commit';
         const ignoredRepository = async () =>
           !shouldIgnore &&
           (await GitIgnoreManager.isIgnored({
