@@ -7,7 +7,6 @@ import {
   embeddedLicenseMarkers,
   licenseMarkers,
   resolvePackageLicensePolicy,
-  scriptComments,
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
 
@@ -371,49 +370,43 @@ describe("artifact-level SPDX license closure", () => {
     expect(collect("GPL-2.0-or-later").selectedBranches).toEqual(["Apache-2.0", "GPL-2.0-or-later"]);
   });
 
-  test("licence markers come from comments only, compact or spaced, and free-form @license text is a notice", () => {
+  test("licence markers come from parsed comments, compact or spaced, and other @license text is a notice", () => {
     const marker = "SPDX-License-Identifier: Apache-2.0";
-    expect(licenseMarkers(`/* ${marker} */`)).toEqual(["Apache-2.0"]);
-    expect(licenseMarkers(`// ${marker}\nconst a = 1;`)).toEqual(["Apache-2.0"]);
-    expect(licenseMarkers("/*!SPDX-License-Identifier:Apache-2.0*/var a=1;")).toEqual(["Apache-2.0"]);
-    expect(licenseMarkers("/**\n * SPDX-License-Identifier: MIT OR Apache-2.0\n */")).toEqual([
-      "MIT OR Apache-2.0",
+    const markers = (text: string, path = "a.js") => licenseMarkers(path, text);
+    expect(markers(`/* ${marker} */`)).toEqual(["Apache-2.0"]);
+    expect(markers(`// ${marker}\nconst a = 1;`)).toEqual(["Apache-2.0"]);
+    expect(markers("/*!SPDX-License-Identifier:Apache-2.0*/var a=1;")).toEqual(["Apache-2.0"]);
+    expect(markers("/**\n * SPDX-License-Identifier: MIT OR Apache-2.0\n */")).toEqual([
+      "(MIT OR Apache-2.0)",
     ]);
-    expect(licenseMarkers("/** @license LGPL-3.0-or-later */")).toEqual(["LGPL-3.0-or-later"]);
-    expect(licenseMarkers("/**\n * @license Apache-2.0\n * Copyright Google\n */")).toEqual([
-      "Apache-2.0",
-    ]);
-    // An SPDX marker always names an expression, so text that is not one is refused later.
-    expect(licenseMarkers(`// ${marker} and more`)).toEqual(["Apache-2.0 and more"]);
-    // Free-form notices.
-    expect(licenseMarkers("/*! @license React v17.0.2 */")).toEqual([]);
-    expect(licenseMarkers("/**\n * @license\n * Lodash <https://lodash.com/>\n */")).toEqual([]);
-    // Markers inside strings, templates and regular expressions are code, not comments.
-    expect(licenseMarkers(`export const s = "// ${marker}";`)).toEqual([]);
-    expect(licenseMarkers(`const s = '/* ${marker} */';`)).toEqual([]);
-    expect(licenseMarkers(`const t = \`\${"x"} // ${marker}\`;`)).toEqual([]);
-    expect(licenseMarkers(`const r = /\\/\\/ ${marker}/;`)).toEqual([]);
-  });
-
-  test("comments are found past strings, templates, regular expressions and divisions", () => {
-    expect(scriptComments("const t = `a ${ {b: '/*'}.b } // text ${x}`; /* one */")).toEqual([" one "]);
-    expect(scriptComments("if(a)/[\"']/.test(b);// two")).toEqual([" two"]);
-    expect(scriptComments("a = b / c / d; // three")).toEqual([" three"]);
-    expect(scriptComments("x = y++ / 2 /* four */")).toEqual([" four "]);
-    expect(scriptComments("x = (a) / 2 / (b) // five")).toEqual([" five"]);
-    expect(scriptComments("return /\\/*[\\]/]/.test(s) // six")).toEqual([" six"]);
-    expect(scriptComments("const s = 'it\\'s' // seven")).toEqual([" seven"]);
+    expect(markers("/** @license LGPL-3.0-or-later */")).toEqual(["LGPL-3.0-or-later"]);
+    expect(markers("/**\n * @license Apache-2.0\n * Copyright Google\n */")).toEqual(["Apache-2.0"]);
+    // SPDX ids are recognised from the SPDX list, not from the release policy.
+    expect(markers("/*! @license Beerware */")).toEqual(["Beerware"]);
+    // Notices, not SPDX expressions.
+    expect(markers("/*! @license React v17.0.2 */")).toEqual([]);
+    expect(markers("/*! @license React-17.0.2 */")).toEqual([]);
+    expect(markers("/**\n * @license\n * Lodash <https://lodash.com/>\n */")).toEqual([]);
+    // A division, a regular expression after a block, a string and JSX text are code.
+    expect(markers("obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;")).toEqual(["Apache-2.0"]);
+    expect(markers(`if(x){}/[/*] ${marker}*/.test(x);`)).toEqual([]);
+    expect(markers(`export const s = "// ${marker}";`)).toEqual([]);
+    expect(markers(`const p = <p>// ${marker}</p>;`, "a.jsx")).toEqual([]);
+    expect(markers(`// ${marker}\nexport const one: number = 1;`, "a.ts")).toEqual(["Apache-2.0"]);
+    expect(markers(`// ${marker}\nmodule.exports = 1;`, "a.cjs")).toEqual(["Apache-2.0"]);
+    // An SPDX line must hold an SPDX expression, and a script must parse.
+    expect(() => markers(`// ${marker} and more`)).toThrow(
+      /a\.js declares SPDX-License-Identifier "Apache-2\.0 and more", which is not an SPDX expression/,
+    );
+    expect(() => markers("const = ;")).toThrow(/a\.js does not parse, so its licence comments cannot be read/);
   });
 
   test("a shipped script that embeds code under a licence the closure lacks is refused", () => {
     const root = resolve(scratch, "embedded-marker");
     mkdirSync(resolve(root, "dist"), { recursive: true });
     cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
-    const collect = (marker: string) => {
-      writeFileSync(
-        resolve(root, "dist/bundle.js"),
-        `/*!\n * Copied from elsewhere.\n * SPDX-License-Identifier: ${marker}\n */\nexport const x = 1;\n`,
-      );
+    const collectScript = (text: string) => {
+      writeFileSync(resolve(root, "dist/bundle.js"), text);
       return collectPackageSpdxClosure({
         repoRoot: root,
         packageName: "@waffle-os/embedded-marker",
@@ -426,6 +419,10 @@ describe("artifact-level SPDX license closure", () => {
         allowCopyleftFamilies: new Set(["embedded-marker"]),
       });
     };
+    const collect = (marker: string) =>
+      collectScript(
+        `/*!\n * Copied from elsewhere.\n * SPDX-License-Identifier: ${marker}\n */\nexport const x = 1;\n`,
+      );
     expect(() => collect("LGPL-3.0-or-later")).toThrow(
       /dist\/bundle\.js embeds code marked LGPL-3\.0-or-later, and no closure component declares LGPL-3\.0-or-later/,
     );
@@ -434,6 +431,19 @@ describe("artifact-level SPDX license closure", () => {
     expect(embeddedLicenseMarkers(root)).toEqual([
       { path: "dist/bundle.js", expression: "GPL-2.0-only" },
     ]);
+    // Only comments the parser finds count, and the policy decides the licences they name.
+    expect(() => collectScript("obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;\n")).toThrow(
+      /dist\/bundle\.js embeds code marked Apache-2\.0, and no closure component declares Apache-2\.0/,
+    );
+    expect(() => collectScript("/*! @license Beerware */\nexport const x = 1;\n")).toThrow(
+      /dist\/bundle\.js embeds code marked Beerware: no permitted SPDX branch/,
+    );
+    expect(() => collectScript("export const = ;\n")).toThrow(/dist\/bundle\.js does not parse/);
+    for (const text of [
+      "if(x){}/[/*] SPDX-License-Identifier:Apache-2.0*/.test(x);\n",
+      "/*! @license React-17.0.2 */\nexport const x = 1;\n",
+    ])
+      expect(collectScript(text).effectiveSpdx).toBe("GPL-2.0-only");
   });
 
   test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {

@@ -38,7 +38,7 @@ for (const { directory, manifest } of identified) {
 await mkdir("dist", { recursive: true });
 await writeFile("dist/git.NOTICES.txt", notices);
 console.log(
-  `Git browser dependency notices: ${packages.size} packages, ${Buffer.byteLength(notices)} bytes`,
+  `Git dependency notices for dist/git-command.js and dist/git-cli.js: ${packages.size} packages, ${Buffer.byteLength(notices)} bytes`,
 );
 
 async function identify(directory: string) {

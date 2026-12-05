@@ -49,13 +49,14 @@ test("rewrites names as Git's sanitizer does, then trims the ends Git refuses", 
 
 test("every suggestion for the corpus passes git check-ref-format", () => {
   for (const name of corpus) expect([name, gitAccepts(cleanRefName(name))]).toEqual([name, true]);
-});
+}, 120_000);
 
 const pieces = [
   "a", "b", "z9", ".", "..", "/", "//", "-", "@", "{", "@{", "}", ".lock", "lock", "~", "^",
   ":", "?", "*", "[", "\\", " ", "\t", "\x01", "\x7f", "é", "HEAD",
 ];
 
+// Each name runs native git check-ref-format, so these tests get a generous hang cap.
 test("every suggestion for random names passes git check-ref-format, and valid names stay", () => {
   let state = 0x2545f491;
   const next = () => {
@@ -70,7 +71,7 @@ test("every suggestion for random names passes git check-ref-format, and valid n
     expect([name, suggestion.startsWith("-"), gitAccepts(suggestion)]).toEqual([name, false, true]);
     if (!name.startsWith("-") && gitAccepts(name)) expect([name, suggestion]).toEqual([name, name]);
   }
-});
+}, 120_000);
 
 test("refuses a name that is not a string", () => {
   expect(() => cleanRefName(1 as unknown as string)).toThrow(TypeError);

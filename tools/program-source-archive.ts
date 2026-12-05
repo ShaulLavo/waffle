@@ -1697,7 +1697,10 @@ function npmArchiveMarkers(
   const files = readDeterministicTarGz(bytes, label);
   return Array.from(files).flatMap(([path, file]) =>
     SCRIPT_FILE.test(path)
-      ? Array.from(licenseMarkers(file.toString("utf8")), (expression) => ({ path, expression }))
+      ? Array.from(licenseMarkers(`${label} ${path}`, file.toString("utf8")), (expression) => ({
+          path,
+          expression,
+        }))
       : [],
   );
 }

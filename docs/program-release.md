@@ -83,10 +83,14 @@ The command:
    files against pinned upstream archives, enforces workspace-member and pinned upstream payload
    completeness (refusing manifest-only archives even with recomputed hashes), checks each
    `licenses/source/` text against its pin in the archived `source-licenses.json`, refuses an
-   archived npm script whose comments name a licence that has no text in the archive (an
-   `SPDX-License-Identifier:` line, or an `@license` tag whose value is an SPDX expression of
-   licence ids), and checks tracked git-tree contents when a repo root is available before writing
-   the manifest.
+   archived npm script whose comments name a licence that has no text in the archive, and checks
+   tracked git-tree contents when a repo root is available before writing the manifest. `oxc-parser`
+   reads the comments of `.js`, `.jsx`, `.ts` and `.tsx` files and their `.c`/`.m` variants, parsing
+   `.cjs` and `.cts` as CommonJS and the rest as modules, so a classic script's HTML-like `<!--`
+   comments are not read; a script that does not parse is refused. A comment names a licence with an
+   `SPDX-License-Identifier:` line, which must hold an SPDX expression, or with an `@license` tag
+   whose value is one. `spdx-expression-parse` recognises the expression against the full SPDX
+   licence list, and the release policy then decides whether each licence is allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

@@ -50,6 +50,25 @@ function git(root: string, args: string[]): string {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
 }
 
+/**
+ * Build Git's shipped files in an extracted source archive, with the checkout's esbuild as the
+ * compiler, since the archive holds sources and not the compiler.
+ */
+function rebuildGitFromArchive(
+  gitDir: string,
+  root: string,
+  artifacts: readonly { readonly path: string }[],
+): Record<string, Buffer> {
+  const pkg = resolve(root, "repo/packages/git");
+  symlinkSync(
+    realpathSync(resolve(gitDir, "node_modules/esbuild")),
+    resolve(pkg, "node_modules/esbuild"),
+  );
+  execFileSync("node", ["scripts/build-git.ts"], { cwd: pkg, timeout: 120_000 });
+  execFileSync("node", ["scripts/git-notices.ts"], { cwd: pkg, timeout: 120_000 });
+  return Object.fromEntries(artifacts.map(({ path }) => [path, readFileSync(resolve(pkg, path))]));
+}
+
 /** Re-seal a source archive after a test edits its entries and manifest, as a forger would. */
 function resealSourceArchive(
   entries: Map<string, Buffer>,
@@ -394,19 +413,9 @@ describe("content-addressed corresponding source archive", () => {
 
     // The archive holds upstream isomorphic-git, not the patched copy the bundles were built
     // from, and its build scripts rebuild all four shipped files from it, outside this checkout.
-    reconstructFromSourceArchive(archivePath, "@waffle-os/git", receipt, artifacts, (root) => {
-      const pkg = resolve(root, "repo/packages/git");
-      // esbuild compiles the bundles; the archive holds sources, not the compiler.
-      symlinkSync(
-        realpathSync(resolve(gitDir, "node_modules/esbuild")),
-        resolve(pkg, "node_modules/esbuild"),
-      );
-      execFileSync("node", ["scripts/build-git.ts"], { cwd: pkg, timeout: 120_000 });
-      execFileSync("node", ["scripts/git-notices.ts"], { cwd: pkg, timeout: 120_000 });
-      return Object.fromEntries(
-        artifacts.map(({ path }) => [path, readFileSync(resolve(pkg, path))]),
-      );
-    });
+    reconstructFromSourceArchive(archivePath, "@waffle-os/git", receipt, artifacts, (root) =>
+      rebuildGitFromArchive(gitDir, root, artifacts),
+    );
 
     // Negative gate: replacing a nested npm .tar.gz with spoofed package.json and recomputing all outer hashes fails closed.
     const entries = readDeterministicTarGz(readFileSync(archivePath));
@@ -535,16 +544,26 @@ describe("content-addressed corresponding source archive", () => {
       "extra/typed.ts": `// ${apache}\nexport const one: number = 1;\n`,
       "extra/compact.min.js": "/*!SPDX-License-Identifier:Apache-2.0*/var a=1;",
       "extra/tagged.js": "/** @license Apache-2.0 */\nexport default 1;\n",
+      "extra/division.js": "obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;\n",
     };
     for (const [file, text] of Object.entries(marked)) {
       expect(withScripts({ [file]: text })).toThrow(
         new RegExp(`${file.replaceAll(".", "\\.")} carries code marked Apache-2\\.0, and the archive has no licence text for it`),
       );
     }
+    expect(withScripts({ "extra/beerware.js": "/*! @license Beerware */\nexport default 1;\n" })).toThrow(
+      /extra\/beerware\.js carries code marked Beerware: no permitted SPDX branch/,
+    );
+    expect(withScripts({ "extra/broken.js": "export const = ;\n" })).toThrow(
+      /extra\/broken\.js does not parse, so its licence comments cannot be read/,
+    );
     expect(
       withScripts({
         "extra/string.js": `export const marker = "${apache}";\n`,
         "extra/notice.js": "/*! @license React v17.0.2 */\nexport default 1;\n",
+        "extra/versioned-notice.js": "/*! @license React-17.0.2 */\nexport default 1;\n",
+        "extra/regex.js": `if(x){}/[/*] ${apache}*/.test(x);\n`,
+        "extra/text.jsx": `export const p = <p>// ${apache}</p>;\n`,
       })(),
     ).toMatchObject({ packageName: "@waffle-os/git" });
   }, 60_000);
