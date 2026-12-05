@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -284,6 +285,19 @@ const cases: Record<string, Case> = {
       git("update-index", "--chmod=+x", "f");
     },
     argv: ["stash", "pop"],
+  },
+  // Native's `--index` applies the stash's index first, which deletes `f` with a warning that its
+  // mode is not the one expected, then resets the index to HEAD; its merge then refuses `f`, whose
+  // file is no longer the index's.
+  "stash pop --index refuses a stashed deletion of a file whose mode is staged": {
+    setup(git, dir) {
+      base(git, dir);
+      git("rm", "-q", "f");
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+    argv: ["stash", "pop", "--index"],
   },
   "stash push resets a retargeted symbolic link": {
     setup(git, dir) {
@@ -876,7 +890,7 @@ test("stash pop that deletes a file whose mode is staged keeps it, the mode and 
     git("add", "f");
     const stash = git("rev-parse", "stash@{0}");
     const result = await waffle(dir, ["stash", "pop"]);
-    assert.deepEqual([result.status, result.stderr], [1, "git: local changes would be overwritten\n"]);
+    assert.deepEqual([result.status, result.stderr], [1, "git: local changes would be overwritten: f\n"]);
     assert.equal(git("ls-files", "--stage", "f"), "100755 6a69f92020f5df77af6e8813ff1232493383b708 0\tf\n");
     assert.equal(lstatSync(join(dir, "f")).mode & 0o777, 0o755);
     assert.equal(readFileSync(join(dir, "f"), "utf8"), "f\n");
@@ -885,6 +899,63 @@ test("stash pop that deletes a file whose mode is staged keeps it, the mode and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * A stash whose own `chmod +x` the index has staged again: native's merge finds `f` already as it
+ * merges it and leaves the file alone, so a hard link to it stays one and, with `core.fileMode`
+ * false, its physical mode stays 0644.
+ */
+for (const [name, setup] of [
+  [
+    "the same chmod +x staged again",
+    (git: Native, dir: string) => {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      git("stash", "-q");
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+  ],
+  [
+    "the same chmod +x staged again under core.fileMode false",
+    (git: Native, dir: string) => {
+      base(git, dir);
+      git("config", "core.filemode", "false");
+      git("update-index", "--chmod=+x", "f");
+      git("stash", "-q");
+      git("update-index", "--chmod=+x", "f");
+    },
+  ],
+] as const)
+  test(`stash apply --index over ${name} leaves the file as native Git does`, async () => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+    try {
+      const fixture = join(scratch, "fixture");
+      mkdirSync(fixture);
+      const git = nativeIn(fixture);
+      git("init", "-q", "-b", "main");
+      setup(git, fixture);
+      const ours = join(scratch, "waffle");
+      const theirs = join(scratch, "native");
+      cpSync(fixture, ours, { recursive: true });
+      cpSync(fixture, theirs, { recursive: true });
+      linkSync(join(ours, "f"), join(scratch, "waffle-link"));
+      linkSync(join(theirs, "f"), join(scratch, "native-link"));
+      const argv = ["stash", "apply", "--index"];
+      const result = await waffle(ours, argv);
+      const native = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+      const file = (dir: string) => {
+        const stats = lstatSync(join(dir, "f"));
+        return { links: stats.nlink, mode: stats.mode & 0o777 };
+      };
+      assert.deepEqual(file(ours), file(theirs));
+      assert.equal(file(theirs).links, 2);
+      assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
 
 /** `nodeGitFilesystem` counting its `lstat` calls. */
 function countingLstat() {
