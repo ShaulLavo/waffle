@@ -416,7 +416,10 @@ failures return negative WASI errno before commit. The caller remains usable, an
 return `-EFAULT`. Unsupported socket bindings, roots, threaded images,
 and executors without an owned Worker return `-ENOTSUP`. A service without exec
 returns `-ENOSYS`; a missing common wake or revocation registration returns
-`-ENOTSUP`. Each attempt clears the previous diagnostic.
+`-ENOTSUP`. Each attempt clears the previous diagnostic. The `-ENOTSUP` for threaded
+images is about the calling image, which cannot be replaced while it runs threads. A
+threaded target whose selected launcher cannot start threads fails executable admission
+with `-ENOEXEC` instead, like any other image the launcher cannot run.
 
 Reservation, Worker construction, adapter setup, instantiation, and other failures
 after commit end the process with ordinary exit status 126 and a host diagnostic.
@@ -508,7 +511,7 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | EACCES  |        13 |                2 | Directory or existing file without its admitted executable registration                                   |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
 | ELOOP   |        40 |               32 | Bounded interpreter-script recursion or an interpreter cycle                                              |
-| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
+| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
