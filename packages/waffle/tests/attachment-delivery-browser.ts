@@ -6,7 +6,7 @@ export interface DeliveryOptions {
   readonly mode: DeliveryRun["mode"];
 }
 
-export interface DeliveryReport {
+interface DeliveryReport {
   readonly runs: number;
   readonly delivered: number;
   readonly failures: readonly string[];
