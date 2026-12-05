@@ -1000,3 +1000,63 @@ test("a command root whose admission fails returns its private lane", () => {
     await runtime.dispose();
   `);
 });
+
+test("a command whose request area is denied fails its run and installs nothing", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    // Deny exactly an image's request body region: a growable control buffer of 128 KiB.
+    let deny=false,denied=0;
+    const open=ledger.openRuntime.bind(ledger);
+    ledger.openRuntime=(value)=>{
+      const reservations=open(value);
+      const buffer=reservations.buffer.bind(reservations);
+      reservations.buffer=(label,shape)=>{
+        if(deny&&label==="control"&&shape.kind==="growable-buffer"&&Number(shape.maximum)===131072){
+          denied++;
+          throw new Error("request area denied");
+        }
+        return buffer(label,shape);
+      };
+      return reservations;
+    };
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    const run=()=>runtime.run("/usr/bin/cat",["/hello"]);
+    const first=await run();
+    assert.deepEqual(first.exit,{kind:"exited",code:0,status:0},JSON.stringify(first));
+    // Every image's request area: its 24-byte lane and its body region charged at 128 KiB. (The
+    // root's directory goes back with its transport, through finalization this script withholds.)
+    const charges=()=>{
+      const control=runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="control");
+      return {
+        lanes:control.filter((holder)=>Number(holder.declaredBytes)===24).length,
+        bodies:control.filter((holder)=>Number(holder.declaredBytes)===131072).length,
+      };
+    };
+    const settle=async(expected)=>{
+      const deadline=Date.now()+5000;
+      while(JSON.stringify(charges())!==JSON.stringify(expected)&&Date.now()<deadline)await new Promise((resolve)=>setTimeout(resolve,10));
+    };
+    const before={lanes:0,bodies:0};
+    await settle(before);
+    assert.deepEqual(charges(),before,"the first run returned its charges");
+    deny=true;
+    await assert.rejects(run(),/request area denied/);
+    assert.equal(denied,1);
+    await settle(before);
+    assert.deepEqual(charges(),before,"a denied admission returns every charge it took");
+    deny=false;
+    // The positive control: the next run is admitted and runs.
+    assert.deepEqual((await run()).exit,{kind:"exited",code:0,status:0});
+    await runtime.dispose();
+  `);
+}, 30_000);
