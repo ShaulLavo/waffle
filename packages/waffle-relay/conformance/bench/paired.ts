@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 //
 // Each side names exactly one server artifact, a binary (WAFFLE_RELAY_SERVER_BIN) or an image
 // (WAFFLE_RELAY_SERVER_IMAGE, pinned by digest). Artifact settings inherited from this process's
-// environment never reach a bench run, so they cannot replace either side. A candidate that is the
+// environment or a .env file never reach a bench run, so they cannot replace either side. A candidate that is the
 // same artifact as its baseline (equal binary contents or the same image reference) rejects the
 // session before any run: the comparison would measure the baseline against itself.
 //
@@ -212,7 +212,8 @@ function metrics(row: Row, label: string): [string, number][] {
 
 /** One bench run for `side`; throws when it cannot count as evidence for that side. */
 function bench(env: Record<string, string>, label: string, side: Side): Run {
-  const run = spawnSync("bun", [script].concat(benchArgs), {
+  // Without --no-env-file, Bun would load a .env file's artifact settings into each run.
+  const run = spawnSync("bun", ["--no-env-file", script].concat(benchArgs), {
     env: { ...inherited, ...env },
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,

@@ -6,7 +6,7 @@
 // both sides' measured values, which absolute targets are fixed from.
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
@@ -27,6 +27,7 @@ function session(
   baseline = "BENCH_STUB=good",
   env: Record<string, string> = {},
   baselineArtifact = BASELINE,
+  cwd?: string,
 ) {
   const run = spawnSync(
     "bun",
@@ -44,7 +45,7 @@ function session(
       "--scenarios",
       "up1,latency",
     ],
-    { encoding: "utf8", env: { ...process.env, ...env } },
+    { encoding: "utf8", env: { ...process.env, ...env }, cwd },
   );
   return { ...run, report: run.stdout ? JSON.parse(run.stdout) : undefined };
 }
@@ -197,6 +198,30 @@ test("an inherited image setting never replaces either side's binary", () => {
   expect(runs.filter((entry) => entry.bin === candidateBin)).toHaveLength(5);
   expect(runs.filter((entry) => entry.bin === baselineBin)).toHaveLength(15);
   expect(run.report.artifacts.candidate).not.toBe(run.report.artifacts.baseline);
+});
+
+test("an image setting in a .env file never replaces either side's binary", () => {
+  // Bun loads .env from the working directory into the session and into each bench run.
+  const project = join(scratch, "dotenv-project");
+  mkdirSync(project);
+  writeFileSync(join(project, ".env"), "WAFFLE_RELAY_SERVER_IMAGE=ghcr.io/example/relay:dotenv\n");
+  const log = join(scratch, "dotenv.jsonl");
+  const run = session(
+    `${NATIVE} BENCH_STUB=good`,
+    "BENCH_STUB=good",
+    { BENCH_STUB_LOG: log },
+    BASELINE,
+    project,
+  );
+  expect(run.status).toBe(0);
+  const runs = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { bin: string | null; image: string | null });
+  expect(runs).toHaveLength(20);
+  expect(runs.filter((entry) => entry.image !== null)).toEqual([]);
+  expect(runs.filter((entry) => entry.bin === candidateBin)).toHaveLength(5);
+  expect(runs.filter((entry) => entry.bin === baselineBin)).toHaveLength(15);
 });
 
 test("a candidate with the baseline's contents rejects the session before any run", () => {
