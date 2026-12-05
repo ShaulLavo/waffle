@@ -189,14 +189,25 @@ test("a workspaces.open session asks its release handler too", async () => {
   await reopened.close();
 });
 
-test("a negative or non-finite releaseTimeoutMs fails EINVAL", async () => {
+// A timer fires a delay above 2^31 - 1 ms at once: such a wait is refused, not shortened.
+test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, null, "1000"])(
+  "releaseTimeoutMs %p fails EINVAL",
+  async (releaseTimeoutMs) => {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "invalid" });
+    const refused = await api.open(id, { releaseTimeoutMs: releaseTimeoutMs as number }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  },
+);
+
+test("the longest timer delay is a valid releaseTimeoutMs", async () => {
   const api = createBrowserWorkspacesApi();
-  const { id } = await api.create({ name: "invalid" });
-  const refused = await api.open(id, { releaseTimeoutMs: -1 }).then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  const { id } = await api.create({ name: "longest" });
+  const session = await api.open(id, { releaseTimeoutMs: 2 ** 31 - 1 });
+  await session.close();
 });
 
 /** Resolves once owners have acknowledged `count` distinct takeover requests. */
@@ -277,7 +288,11 @@ interface TwoMounts {
 
 /** A runtime mounting two catalog workspaces, at `/` and `/second`. */
 async function twoMountRuntime(
-  handler: (workspaces: TwoMounts, workspace: string) => Promise<"release" | "decline">,
+  handler: (
+    workspaces: TwoMounts,
+    workspace: string,
+    signal: AbortSignal,
+  ) => Promise<"release" | "decline">,
 ): Promise<TwoMounts> {
   const api = createBrowserWorkspacesApi();
   const first = (await api.create({ name: "first" })).id;
@@ -296,7 +311,7 @@ async function twoMountRuntime(
       ],
       workspaceOwnership: {
         releaseTimeoutMs: 5_000,
-        onReleaseRequest: ({ workspace }) => handler(mounts, workspace),
+        onReleaseRequest: ({ workspace, signal }) => handler(mounts, workspace, signal),
       },
       workers: { fs: () => kernel as unknown as Worker },
     }),
@@ -342,6 +357,28 @@ test("the second mounted workspace checkpoints before either disk closes", async
   expect(asked).toEqual([owner.first, owner.second]);
   expect(owner.runtime.filesystem.ownershipLost).toBe(true);
   expect(await readFrom(owner.api, owner.second, "recovery.json")).toBe('{"draft":"second"}');
+});
+
+test("disposal ends the consent under way: the handler asked is aborted and no other is asked", async () => {
+  const asked: string[] = [];
+  const signals: AbortSignal[] = [];
+  const answer = Promise.withResolvers<"release">();
+  const first = Promise.withResolvers<void>();
+  const owner = await twoMountRuntime((_mounts, workspace, signal) => {
+    asked.push(workspace);
+    signals.push(signal);
+    first.resolve();
+    return answer.promise;
+  });
+  const takeover = owner.api.requestTakeover(owner.first, { timeoutMs: 10_000 });
+  await first.promise;
+  await owner.runtime.dispose();
+  expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+  // The page's late release reaches nobody: no other workspace is asked.
+  answer.resolve("release");
+  expect(await takeover).toEqual({ status: "busy", reason: "declined" });
+  await Bun.sleep(50);
+  expect(asked).toEqual([owner.first]);
 });
 
 /** Moves `Date.now` forward by `ms` from here on, without running any timer. */
