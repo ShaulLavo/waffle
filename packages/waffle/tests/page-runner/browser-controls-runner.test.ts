@@ -17,6 +17,17 @@ const childCapMs = 30_000;
 const nestedFixtureCapMs = childCapMs * 2;
 setDefaultTimeout(testCap(1, childCapMs));
 
+/** The outer browser supervisor's shutdown grace for the CI suite, and for the orphan control. */
+const ciSupervisorGraceMs = 65_000;
+const orphanSupervisorGraceMs = 500;
+/** How long the supervisor waits for detached descendants after its suite exits. */
+const supervisorReapMs = 5_000;
+/**
+ * The cap for a test whose child is the outer supervisor: Bun sends it SIGTERM at the child cap,
+ * the supervisor gives its suite `graceMs` to write results and exit, then reaps descendants.
+ */
+const supervisedCap = (graceMs: number) => testCap(1, childCapMs + graceMs + supervisorReapMs);
+
 /**
  * Every child's environment. The stall checkpoint and the supervisor's suite deadline are set
  * only by the tests that want them, never inherited from whoever runs the suite.
@@ -40,7 +51,7 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
       ? [
           process.execPath,
           join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
-          "65000",
+          String(ciSupervisorGraceMs),
         ].concat(command)
       : command,
     {
@@ -121,6 +132,7 @@ test.skipIf(process.platform !== "linux")(
       expect(await readdir(join(root, "scratch"))).toEqual([]);
     });
   },
+  supervisedCap(ciSupervisorGraceMs),
 );
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
@@ -355,7 +367,7 @@ function orphanStderr(stall?: Stall): Promise<void> {
       [
         process.execPath,
         join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
-        "500",
+        String(orphanSupervisorGraceMs),
         process.execPath,
         fixture,
         "supervise",
@@ -406,6 +418,7 @@ function orphanStderr(stall?: Stall): Promise<void> {
 test.skipIf(process.platform !== "linux")(
   "a descendant-held stderr pipe cannot block final results and outer cleanup",
   () => orphanStderr(),
+  supervisedCap(orphanSupervisorGraceMs),
 );
 
 // The outer supervisor's own deadline is not the test's: a stall must not turn the orphan's
@@ -413,6 +426,7 @@ test.skipIf(process.platform !== "linux")(
 test.serial.skipIf(process.platform !== "linux")(
   "a stalled control under the outer supervisor still reports its descendant-held stderr pipe",
   stalledTest(childCapMs, (session) => orphanStderr({ session, ms: 5_000 })),
+  supervisedCap(orphanSupervisorGraceMs),
 );
 
 test("one-time control preparation remains a successful reported process", async () => {

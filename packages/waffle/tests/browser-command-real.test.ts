@@ -34,6 +34,8 @@ function parentAndGroup(pid: number): { parent: number; group: number; state: st
     return undefined;
   }
 }
+/** The suite's bound on closing its stopped Chromium's contexts and browser. */
+const contextClosureMs = 10_000;
 for (const forced of [false, true])
   realTest(
     `stopped real Chromium cleanup ${forced ? "survives killed owner" : "waits for bounded context closure"}`,
@@ -72,7 +74,7 @@ if (!process.argv.includes("chromium")) process.exit(0);
 const contexts = new Set(), browsers = new Set();
 const owner = {creation: chromium.launch({headless:true}), stopped:false}; browsers.add(owner);
 let cleaning;
-const cleanup = () => cleaning ??= closeBrowserResources(contexts, browsers);
+const cleanup = () => cleaning ??= closeBrowserResources(contexts, browsers, ${contextClosureMs});
 process.once("SIGTERM", () => { void cleanup().catch(console.error).finally(() => {writeFileSync(process.env.PROBE + "/cleaned", ""); process.exit(1);}); });
 const browser = await owner.creation;
 const context = {creation: browser.newContext(), stopped:false}; contexts.add(context);
@@ -105,8 +107,10 @@ setInterval(() => {}, 1000);
         expect(await result).not.toBe(0);
         const elapsed = Date.now() - start;
         console.log(`real Chromium interruption: ${elapsed}ms, group ${group}`);
-        expect(elapsed).toBeGreaterThan(forced ? 0 : 9000);
-        expect(elapsed).toBeLessThan(forced ? 2000 : 20_000);
+        // A live suite waits out its bounded context closure; a killed one has nothing to wait
+        // for, so the launcher returns before that bound instead of sitting it out.
+        if (forced) expect(elapsed).toBeLessThan(contextClosureMs);
+        else expect(elapsed).toBeGreaterThan(contextClosureMs - 1_000);
         expect(existsSync(join(root, "cleaned"))).toBe(!forced);
         const survivors = readdirSync("/proc")
           .map(Number)

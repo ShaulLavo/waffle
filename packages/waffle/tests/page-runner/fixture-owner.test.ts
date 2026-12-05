@@ -103,13 +103,27 @@ test("startup join and close share a single decreasing cleanup budget", async ()
     signal: new AbortController().signal,
   });
   await Promise.resolve();
-  const before = performance.now();
-  const finishing = owner.finish(before + 30);
-  setTimeout(started.resolve, 15);
-  const cleanup = await finishing;
+  const deadline = performance.now() + 30;
+  // When each timer finish starts would fire: one budget ends at the deadline, while a fresh
+  // budget for the close would run past it. Asserted on the budgets, not on elapsed time.
+  const firesAt: number[] = [];
+  const schedule = globalThis.setTimeout;
+  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+    firesAt.push(performance.now() + (ms ?? 0));
+    return schedule(handler, ms);
+  }) as typeof setTimeout;
+  let cleanup: Awaited<ReturnType<typeof owner.finish>>;
+  try {
+    const finishing = owner.finish(deadline);
+    schedule(started.resolve, 15);
+    cleanup = await finishing;
+  } finally {
+    globalThis.setTimeout = schedule;
+  }
   await starting.catch(() => {});
   expect(cleanup.fixture.status).toBe("unconfirmed");
-  expect(performance.now() - before).toBeLessThan(60);
+  expect(firesAt.length).toBeGreaterThan(0);
+  for (const at of firesAt) expect(at).toBeLessThanOrEqual(deadline + 1);
   close.resolve();
   await owner.closed;
 });
