@@ -1,5 +1,5 @@
 import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
 
@@ -20,7 +20,7 @@ const stop = () => stopped.abort();
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
-async function mustFail(label: string, args: string[], evidence: string): Promise<void> {
+async function runGate(args: string[]): Promise<{ exit: number; output: string }> {
   const child = Bun.spawn([process.execPath, "run"].concat(args), {
     cwd: root,
     detached: true,
@@ -34,10 +34,20 @@ async function mustFail(label: string, args: string[], evidence: string): Promis
     new Response(child.stderr).text(),
     child.exited.finally(() => retireCommandGroup(child.pid)),
   ]);
-  const output = stdout + stderr;
+  return { exit, output: stdout + stderr };
+}
+
+async function mustFail(label: string, args: string[], evidence: string): Promise<void> {
+  const { exit, output } = await runGate(args);
   if (exit === 0 || !output.includes(evidence)) {
     throw new Error(`${label}: expected a failing gate mentioning ${evidence}\n${output}`);
   }
+  console.log(`PASS quality probe: ${label}`);
+}
+
+async function mustPass(label: string, args: string[]): Promise<void> {
+  const { exit, output } = await runGate(args);
+  if (exit !== 0) throw new Error(`${label}: expected the gate to pass\n${output}`);
   console.log(`PASS quality probe: ${label}`);
 }
 
@@ -55,6 +65,11 @@ const probe = join(directory, "probe.ts");
 const entry = join(root, "tests", `${basename(directory)}.test.ts`);
 const javascript = entry.replace(/\.ts$/, ".js");
 const site = join(repository, "site", "scripts", `${basename(directory)}.ts`);
+// Ownership probes need production paths: a filesystem-kernel file and a process-owner file.
+const kernelSeed = join(root, "vfs", "worker", `${basename(directory)}.ts`);
+const pageSeed = join(root, "browser", `${basename(directory)}.ts`);
+const ownerSeed = join(root, "proc", "owner", `${basename(directory)}.ts`);
+const ownersMap = join(directory, "owners.md");
 try {
   await writeFile(probe, "var qualityProbe = 1;\nconsole.log(qualityProbe);\n");
   await mustFail("lint", ["lint"], "no-var");
@@ -91,11 +106,87 @@ try {
     ["duplicates", "--pattern", "**/*.quality-never"],
     "no files",
   );
+  await ownershipProbes();
 } finally {
+  await rm(kernelSeed, { force: true });
+  await rm(pageSeed, { force: true });
+  await rm(ownerSeed, { force: true });
   await rm(directory, { recursive: true, force: true });
   await rm(entry, { force: true });
   await rm(javascript, { force: true });
   await rm(site, { force: true });
   process.removeListener("SIGINT", stop);
   process.removeListener("SIGTERM", stop);
+}
+
+/** Copies the owners map with one row added to the table under `heading`. */
+async function seededMap(heading: string, row: string): Promise<string[]> {
+  const lines = (
+    await readFile(join(repository, "docs", "architecture", "owners.md"), "utf8")
+  ).split("\n");
+  const section = lines.indexOf(`## ${heading}`);
+  const separator = lines.findIndex(
+    (line, index) => index > section && /^\|[\s:|-]+\|$/.test(line),
+  );
+  lines.splice(separator + 1, 0, row);
+  await writeFile(ownersMap, lines.join("\n"));
+  return ["check:owners", "--map", ownersMap];
+}
+
+async function ownershipProbes(): Promise<void> {
+  await writeFile(
+    kernelSeed,
+    'export type { KernelProcessTable } from "../kernel/process-table.js";\n',
+  );
+  await mustFail("new import of a retired module", ["lint"], "retired by `procfs-from-owner`");
+  await rm(kernelSeed);
+  // A retired name through the barrel entry, from a directory that sorts before the root files.
+  await writeFile(pageSeed, 'export type { KernelProcessTable } from "../vfs/kernel/index.js";\n');
+  await mustFail(
+    "retired name through its barrel",
+    ["lint"],
+    "import from '../vfs/kernel/index.js'",
+  );
+  await rm(pageSeed);
+  await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
+  await mustFail(
+    "import from a caller the owners map does not allow",
+    ["check:owners"],
+    "imports proc/table.ts",
+  );
+  await writeFile(kernelSeed, "export class QualityProbeProcessTable {}\n");
+  await mustFail(
+    "second store outside the owner",
+    ["check:owners"],
+    "declares QualityProbeProcessTable",
+  );
+  await writeFile(
+    kernelSeed,
+    'import { ProcessTable } from "../../proc/table.js";\nexport const probe = new ProcessTable();\n',
+  );
+  await mustFail(
+    "owner store constructed outside its owner",
+    ["check:owners"],
+    "constructs ProcessTable",
+  );
+  await rm(kernelSeed);
+  await writeFile(ownerSeed, "export class QualityProbeProcessTable {}\n");
+  await mustPass("a store the owner itself declares", ["check:owners"]);
+  await rm(ownerSeed);
+  const missing = await seededMap("Owners", "| Probe | `proc/quality-probe-missing.ts` | | | |");
+  await mustFail(
+    "owners map row naming a missing module",
+    missing,
+    "proc/quality-probe-missing.ts does not exist",
+  );
+  const stale = await seededMap(
+    "Retired imports",
+    "| `proc/stub.ts` | | `retire-test-engines` | `proc/abi.ts` |",
+  );
+  await mustFail("stale retired-import exemption", stale, "proc/abi.ts no longer imports it");
+  const fixed = await seededMap(
+    "Known violations",
+    "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
+  );
+  await mustFail("known violation that no longer occurs", fixed, "no longer occurs");
 }

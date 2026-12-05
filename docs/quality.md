@@ -21,6 +21,13 @@ pull request merge base.
   JS/TS, including tests, workers, tooling and site scripts. Warnings and stale
   suppression comments fail the command. Unqualified browser-global `name` references
   are forbidden so a misspelled local parameter cannot silently read a worker/window name.
+  `oxlint.config.ts` adds a `no-restricted-imports` ban for each retired import in
+  [the owners map](architecture/owners.md), resolved per directory, with one override per
+  allowed importer.
+- `check:owners` checks [the owners map](architecture/owners.md): owner paths exist, owner
+  modules are imported only by their allowed callers, no production module outside an owner
+  declares a name matching the concept's state pattern or constructs the owner's store, and
+  every retired-import exemption is still used. The map's known violations may only shrink.
 - `format:check` runs pinned Oxfmt across owned supported formats, including Astro.
   `bun run format` applies the same configuration.
 - `check:source` rejects tracked and untracked `.js`, `.mjs` and `.cjs` files across
@@ -103,7 +110,10 @@ same PR. Do not increase thresholds or refresh a baseline simply to clear CI.
 `tooling/quality-probes.ts` creates fresh synthetic files and verifies actual gate
 failures for lint, handwritten JavaScript, accidental browser-global `name` references,
 formatting, strict TypeScript, checked JavaScript test inputs, site types, unused files,
-unused exports in test entries, exact clones, structural clones and empty duplicate scans. It checks diagnostic evidence as well as exit status, so a
+unused exports in test entries, exact clones, structural clones and empty duplicate scans,
+a new import of a retired module, a disallowed owner import, a second store, an owner store
+constructed elsewhere, a missing owner path, a stale exemption and a fixed known violation. A
+store declared inside its owner must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every

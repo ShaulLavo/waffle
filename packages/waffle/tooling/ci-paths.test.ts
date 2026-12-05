@@ -251,7 +251,7 @@ for (const name of ["browser", "libc"]) {
       "site/bun.lock",
       "tooling/ci-paths.test.ts",
       "knip.config.ts",
-      ".oxlintrc.json",
+      "oxlint.config.ts",
     ])
       expect(selected(name, path), path).toBe(false);
   });

@@ -258,7 +258,7 @@
     "check:source": "bun test tooling/typescript-source.test.ts && bun tooling/typescript-source.ts && bun ../../tools/waffle-family-metadata.ts",
     "unused": "knip --no-progress",
     "duplicates": "bun test scripts/quality-duplicates.test.ts && bun scripts/quality-duplicates.ts && jscpd --fail-on-new-clones 0",
-    "quality": "bun run check:gpu-stream && bun run check:source && bun run check:exports && bun run lint && bun run lint:structure && bun run format:check && bun run check && bun run check:nodenext && bun run check:dom-consumer && bun run check:tooling && bun run unused && bun run duplicates && bun tooling/quality-probes.ts",
+    "quality": "bun run check:gpu-stream && bun run check:source && bun run check:exports && bun run lint && bun run check:owners && bun run lint:structure && bun run format:check && bun run check && bun run check:nodenext && bun run check:dom-consumer && bun run check:tooling && bun run unused && bun run duplicates && bun tooling/quality-probes.ts",
     "build:network": "bun tooling/build-network.ts",
     "size:network": "bun tooling/network-size.ts",
     "test:network:rust": "cargo test --release -p waffle-tcp --features module-tests --locked",
@@ -267,7 +267,8 @@
     "check:gpu-stream": "bun tooling/gpu-stream.ts --check",
     "size:gpu": "bun tooling/gpu-size.ts",
     "build:gpu-fixture": "bun tooling/build-gpu-fixture.ts",
-    "check:exports": "bun tooling/check-exports.ts"
+    "check:exports": "bun tooling/check-exports.ts",
+    "check:owners": "bun tooling/owners/check.ts"
   },
   "dependencies": {},
   "devDependencies": {
