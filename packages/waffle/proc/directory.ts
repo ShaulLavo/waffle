@@ -19,7 +19,12 @@ import {
   type ProcessExit,
   type JobLifetime,
 } from "./types.js";
-import { requestSignal, type SignalTransport } from "./signals.js";
+import {
+  initializeSpawnSignals,
+  requestSignal,
+  signalMask,
+  type SignalTransport,
+} from "./signals.js";
 import {
   arrayAppend,
   atomicsAdd,
@@ -842,6 +847,12 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
+    // The child's cells are initialized here, once: it inherits the mask before anyone can
+    // signal it, and adoption takes the published cells unchanged.
+    initializeSpawnSignals(
+      cells(raw, pid, 6, 65),
+      parent ? signalMask(parent.signals.signalState) : 0n,
+    );
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, parent);
     // A new job stays private until its leader owns an initialized process row.

@@ -1,6 +1,7 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   atomicsLoad,
+  BigIntConstructor,
   isInstance,
   isSharedArrayBuffer,
   isInt32Array,
@@ -21,10 +22,24 @@ import { type OutcomeWord, claimOutcome, readOutcome } from "./outcome.ts";
 
 import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } from "./types.ts";
 
-/** Shared ABI: cell zero is reserved; signal numbers 1..64 index their own cell. */
+/** Shared ABI: cell zero is reserved; signal numbers 1..64 index their own cell. Each cell holds
+ * the signal's disposition, its one pending delivery, and whether the process's signal mask
+ * blocks it. All three share the cell so a single CAS observes them together: no stale view
+ * of one can authorize a terminal claim on another. Every delivery, disposition change, mask
+ * change and exec reset goes through `updateCell`; only SIGKILL and the explicit
+ * `default_signal` import end a process without it. */
 export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2 });
 export const SIGNAL_PENDING = 4;
+export const SIGNAL_BLOCKED = 8;
 const DISPOSITION_MASK = 3;
+/** 32 and 33 own no signal; mask scans skip them. */
+function signalCell(signal: number): boolean {
+  return signal !== 32 && signal !== 33;
+}
+function signalBit(signal: number): bigint {
+  return 1n << BigIntConstructor(signal - 1);
+}
+export const SignalMaskHow = objectFreeze({ BLOCK: 0, UNBLOCK: 1, SETMASK: 2 });
 
 export function createSignalState(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const state =
@@ -44,6 +59,10 @@ export function checkedSignalNumber(signal: number): number {
 /** SIGCONT is a no-op for a running process; stopped processes are not supported. */
 export function defaultSignalTerminates(signal: number): boolean {
   checkedSignalNumber(signal);
+  return terminatesByDefault(signal);
+}
+/** Unchecked: `signal` names a cell. Stop signals have cells a mask may name. */
+function terminatesByDefault(signal: number): boolean {
   return (
     signal !== Signal.SIGCHLD &&
     signal !== Signal.SIGCONT &&
@@ -55,7 +74,58 @@ export function signalDisposition(state: ControlCells, signal: number): number {
   checkedSignalNumber(signal);
   return controlLoad(state, signal) & DISPOSITION_MASK;
 }
-/** The caller must synchronously claim the default terminal outcome when this returns true. */
+/** Whether a pending delivery survives at this disposition once it is not blocked: a handler
+ * or a terminating default keeps it; ignoring it, explicitly or by default, discards it. */
+function keepsPending(signal: number, disposition: number): boolean {
+  return (
+    disposition === SignalDisposition.HANDLE ||
+    (disposition === SignalDisposition.DEFAULT && terminatesByDefault(signal))
+  );
+}
+/**
+ * The one rule that authorizes a terminal claim. `cell` must be the value the claiming CAS
+ * installs: a terminating default with a pending delivery that is not blocked. A load, or any
+ * earlier classification, never authorizes a claim, because the image may have discarded the
+ * delivery and unblocked the signal since.
+ */
+function claimsDefaultAction(signal: number, cell: number): boolean {
+  return (
+    (cell & DISPOSITION_MASK) === SignalDisposition.DEFAULT &&
+    (cell & (SIGNAL_PENDING | SIGNAL_BLOCKED)) === SIGNAL_PENDING &&
+    terminatesByDefault(signal)
+  );
+}
+/**
+ * Replace one cell with `update(previous)` in a single CAS. When the updated cell meets
+ * `claimsDefaultAction`, the same CAS consumes the delivery and `fatal` tells the caller to
+ * claim the default outcome, so a delivery authorizes at most one claim. A claiming CAS runs
+ * even when it leaves the bits as they were (a send that publishes and consumes in one step):
+ * the claim rests on that CAS, never on the load before it. A change that neither alters the
+ * cell nor claims needs no CAS.
+ */
+function updateCell(
+  state: ControlCells,
+  signal: number,
+  update: (previous: number) => number,
+): { readonly previous: number; readonly next: number; readonly fatal: boolean } {
+  for (;;) {
+    const previous = controlLoad(state, signal);
+    const updated = update(previous);
+    const fatal = claimsDefaultAction(signal, updated);
+    const next = fatal ? updated & ~SIGNAL_PENDING : updated;
+    if ((next === previous && !fatal) || controlCas(state, signal, previous, next) === previous)
+      return { previous, next, fatal };
+  }
+}
+/** Remove only this signal's wake hint, never a racing signal or KILL, then re-arm the hint for
+ * any delivery still waiting. A publisher racing the clear retains its pending bit or wake. */
+function releaseHint(state: ControlCells, signal: number, interrupt: ControlCells): void {
+  controlCas(interrupt, 0, signal, 0);
+  rearmPendingSignal(state, interrupt);
+}
+/** The caller must synchronously claim the default terminal outcome when this returns true. A
+ * change to SIG_IGN, or to a default that ignores the signal, discards a pending delivery even
+ * while it is blocked; a handler or terminating default keeps it. */
 export function setSignalDisposition(
   state: ControlCells,
   signal: number,
@@ -71,23 +141,88 @@ export function setSignalDisposition(
   ) {
     throw new ProcessError(ProcessErrno.INVAL, "invalid signal disposition");
   }
-  for (;;) {
-    const previous = controlLoad(state, signal);
-    const next =
-      disposition | (disposition === SignalDisposition.HANDLE ? previous & SIGNAL_PENDING : 0);
-    if (controlCas(state, signal, previous, next) !== previous) continue;
-    if (interrupt && disposition !== SignalDisposition.HANDLE) {
-      // Remove only this discarded delivery's hint, never a racing signal or KILL.
-      // A publisher racing the clear retains either its pending bit or its wake.
-      controlCas(interrupt, 0, signal, 0);
-      rearmPendingSignal(state, interrupt);
-    }
-    return (
-      disposition === SignalDisposition.DEFAULT &&
-      (previous & SIGNAL_PENDING) !== 0 &&
-      defaultSignalTerminates(signal)
-    );
+  const kept = keepsPending(signal, disposition) ? SIGNAL_PENDING | SIGNAL_BLOCKED : SIGNAL_BLOCKED;
+  const { fatal } = updateCell(state, signal, (previous) => disposition | (previous & kept));
+  if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
+  else if (interrupt) rearmPendingSignal(state, interrupt);
+  return fatal;
+}
+
+/** The process's signal mask as a 64-bit set, bit `signal - 1`, read from the cells. */
+export function signalMask(state: ControlCells): bigint {
+  let mask = 0n;
+  for (let signal = 1; signal <= 64; signal++)
+    if (signalCell(signal) && controlLoad(state, signal) & SIGNAL_BLOCKED)
+      mask |= signalBit(signal);
+  return mask;
+}
+/** Signals that are both blocked and pending, as sigpending reports them. */
+export function blockedPendingSignals(state: ControlCells): bigint {
+  let pending = 0n;
+  const both = SIGNAL_PENDING | SIGNAL_BLOCKED;
+  for (let signal = 1; signal <= 64; signal++)
+    if (signalCell(signal) && (controlLoad(state, signal) & both) === both)
+      pending |= signalBit(signal);
+  return pending;
+}
+export interface SignalMaskChange {
+  /** The mask before the change. */
+  readonly previous: bigint;
+  /** A pending terminating signal this change unblocked; the caller claims its outcome. */
+  readonly fatal: number;
+}
+/**
+ * Change the mask as sigprocmask's `how` asks and return the previous one. The process's own
+ * image is the mask's only writer, so the per-signal updates form one change. The CAS that
+ * clears a signal's blocked bit also sees its disposition and pending delivery: it discards a
+ * delivery the disposition ignores, a handled one re-arms the wake hint for the image to
+ * dequeue, and a terminating default one is returned for the caller to claim. SIGKILL and
+ * SIGSTOP never take the bit.
+ */
+export function changeSignalMask(
+  state: ControlCells,
+  how: number,
+  set: bigint,
+  interrupt?: ControlCells,
+): SignalMaskChange {
+  if (how !== SignalMaskHow.BLOCK && how !== SignalMaskHow.UNBLOCK && how !== SignalMaskHow.SETMASK)
+    throw new ProcessError(ProcessErrno.INVAL, "invalid signal mask operation");
+  let previousMask = 0n,
+    fatal = 0;
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal)) continue;
+    const bit = signalBit(signal);
+    const blocked = blockedAfter(how, (set & bit) !== 0n);
+    const unblockable = signal === Signal.SIGKILL || signal === Signal.SIGSTOP;
+    const {
+      previous,
+      next,
+      fatal: claims,
+    } = updateCell(state, signal, (cell) => {
+      if (blocked === undefined || unblockable) return cell;
+      return blocked ? cell | SIGNAL_BLOCKED : unblockedCell(signal, cell);
+    });
+    if (previous & SIGNAL_BLOCKED) previousMask |= bit;
+    if (!(previous & SIGNAL_BLOCKED) || next & SIGNAL_BLOCKED) continue;
+    if ((next & PENDING_BITS) === HANDLED_PENDING && interrupt) controlCas(interrupt, 0, 0, signal);
+    if (claims) fatal ||= signal;
   }
+  return { previous: previousMask, fatal };
+}
+/** The signal's new blocked state, or undefined when this change leaves it alone. */
+function blockedAfter(how: number, named: boolean): boolean | undefined {
+  if (how === SignalMaskHow.SETMASK) return named;
+  if (!named) return undefined;
+  return how === SignalMaskHow.BLOCK;
+}
+function unblockedCell(signal: number, cell: number): number {
+  const next = cell & ~SIGNAL_BLOCKED;
+  return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_PENDING;
+}
+/** Give an unpublished child its parent's mask; its cells already hold default dispositions
+ * with nothing pending. Only the cells' creator calls this, once, before publication. */
+export function initializeSpawnSignals(child: ControlCells, parentMask: bigint): void {
+  changeSignalMask(child, SignalMaskHow.SETMASK, parentMask);
 }
 
 /** Exec keeps ignored signals and restores handled signals to their default action. */
@@ -95,33 +230,57 @@ export function resetImageSignals(state: ControlCells, interrupt: ControlCells):
   let terminating = 0;
   for (let signal = 1; signal <= 64; signal++) {
     if (signalDispositionUnchecked(state, signal) !== SignalDisposition.HANDLE) continue;
-    if (setSignalDisposition(state, signal, SignalDisposition.DEFAULT, interrupt))
-      terminating ||= signal;
+    if (execDefaultSignal(state, signal, interrupt)) terminating ||= signal;
   }
   return terminating;
+}
+/**
+ * Exec's step for one handled signal: its disposition becomes the default and its blocked bit
+ * stays. A pending delivery stays while it is blocked, as on Linux, and otherwise only when the
+ * default terminates; unblocking later applies the default then. The caller claims the outcome
+ * when this returns true.
+ */
+export function execDefaultSignal(
+  state: ControlCells,
+  signal: number,
+  interrupt: ControlCells,
+): boolean {
+  const { fatal } = updateCell(state, signal, (cell) => {
+    if ((cell & DISPOSITION_MASK) !== SignalDisposition.HANDLE) return cell;
+    const kept =
+      cell & SIGNAL_BLOCKED || terminatesByDefault(signal)
+        ? SIGNAL_PENDING | SIGNAL_BLOCKED
+        : SIGNAL_BLOCKED;
+    return SignalDisposition.DEFAULT | (cell & kept);
+  });
+  releaseHint(state, signal, interrupt);
+  return fatal;
 }
 
 function signalDispositionUnchecked(state: ControlCells, signal: number): number {
   return controlLoad(state, signal) & DISPOSITION_MASK;
 }
-/** Classification and pending publication share one CAS, so registration cannot race delivery. */
+/** Publish one delivery through `updateCell`. A blocked signal stays pending whatever its
+ * disposition, as on Linux, since the disposition may change before it is unblocked; an
+ * unblocked ignored one is discarded. An unblocked terminating default is published and
+ * consumed by the same CAS, which authorizes the caller's claim. SIGKILL is not a cell
+ * delivery: it cannot be blocked, ignored or handled, and always claims. */
 export function publishSignal(
   state: ControlCells,
   signal: number,
-): "default" | "ignore" | "handled" {
+): "default" | "ignore" | "handled" | "blocked" {
   checkedSignalNumber(signal);
   if (signal === Signal.SIGKILL) return "default";
-  for (;;) {
-    const previous = controlLoad(state, signal);
-    const disposition = previous & DISPOSITION_MASK;
-    if (disposition === SignalDisposition.DEFAULT)
-      return defaultSignalTerminates(signal) ? "default" : "ignore";
-    if (disposition === SignalDisposition.IGNORE) return "ignore";
-    if (disposition !== SignalDisposition.HANDLE)
+  const { previous, fatal } = updateCell(state, signal, (cell) => {
+    const disposition = cell & DISPOSITION_MASK;
+    if (disposition > SignalDisposition.HANDLE)
       throw new ProcessError(ProcessErrno.INVAL, "invalid shared signal disposition");
-    if (controlCas(state, signal, previous, previous | SIGNAL_PENDING) === previous)
-      return "handled";
-  }
+    if (!(cell & SIGNAL_BLOCKED) && !keepsPending(signal, disposition)) return cell;
+    return cell | SIGNAL_PENDING;
+  });
+  if (fatal) return "default";
+  if (previous & SIGNAL_BLOCKED) return "blocked";
+  return (previous & DISPOSITION_MASK) === SignalDisposition.HANDLE ? "handled" : "ignore";
 }
 /** Clear before dispatch: removing a once handler must not reinterpret its delivered pending bit.
  * Keep the wake hint armed while another authoritative pending bit remains, including for WASI
@@ -136,7 +295,8 @@ export function takeSignal(state: ControlCells, interrupt?: ControlCells): numbe
   if (interrupt) rearmPendingSignal(state, interrupt);
   return taken;
 }
-const PENDING_BITS = DISPOSITION_MASK | SIGNAL_PENDING;
+/** A handled delivery the image dequeues: pending and not blocked. */
+const PENDING_BITS = DISPOSITION_MASK | SIGNAL_PENDING | SIGNAL_BLOCKED;
 const HANDLED_PENDING = SignalDisposition.HANDLE | SIGNAL_PENDING;
 const TAGGED_PENDING_BITS = BigInt(PENDING_BITS);
 const TAGGED_HANDLED_PENDING = BigInt(HANDLED_PENDING);
@@ -156,13 +316,12 @@ function mayHoldTaggedPendingSignal(state: TaggedCells): boolean {
   state.check();
   return false;
 }
+function deliverable(state: ControlCells, signal: number): boolean {
+  return (controlLoad(state, signal) & PENDING_BITS) === HANDLED_PENDING;
+}
 function rearmPendingSignal(state: ControlCells, interrupt: ControlCells): void {
   for (let signal = 1; signal <= 64; signal++) {
-    if (
-      (controlLoad(state, signal) & (DISPOSITION_MASK | SIGNAL_PENDING)) !==
-      (SignalDisposition.HANDLE | SIGNAL_PENDING)
-    )
-      continue;
+    if (!deliverable(state, signal)) continue;
     controlCas(interrupt, 0, 0, signal);
     break;
   }
@@ -189,7 +348,7 @@ export interface SignalTransport {
   readonly outcome: OutcomeWord;
 }
 export interface SignalRequestResult {
-  readonly action: "default" | "ignore" | "handled" | "settled";
+  readonly action: "default" | "ignore" | "handled" | "blocked" | "settled";
   readonly outcome: ProcessExit | null;
 }
 // Preserve KILL across writers, including publication racing an already consumed wake hint.
@@ -213,8 +372,7 @@ function publishWake(transport: SignalTransport, signal: number): void {
   controlNotify(transport.interrupt, 0);
 }
 function reconcileHandledWake(transport: SignalTransport, signal: number): void {
-  const cell = controlLoad(transport.signalState, signal);
-  if ((cell & PENDING_BITS) === HANDLED_PENDING) return;
+  if (deliverable(transport.signalState, signal)) return;
   // Registration can discard the pending bit before this publisher reaches its wake.
   // Clear only our hint, then preserve re-registration and any terminal publication.
   controlCas(transport.interrupt, 0, signal, 0);
@@ -235,7 +393,9 @@ export function requestSignal(transport: SignalTransport, signal: number): Signa
   }
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) signal = Signal.SIGKILL;
   const action = publishSignal(transport.signalState, signal);
-  if (action === "ignore") return { action, outcome: readOutcome(transport.outcome) };
+  // A blocked signal stays pending with no wake and no outcome until its image unblocks it.
+  if (action === "ignore" || action === "blocked")
+    return { action, outcome: readOutcome(transport.outcome) };
   if (action === "default") {
     const outcome = claimOutcome(transport.outcome, { kind: "signaled", code: signal });
     if (outcome.kind !== "signaled" || outcome.code !== signal)
@@ -253,12 +413,7 @@ export function signalPending(transport: SignalTransport): boolean {
     readOutcome(transport.outcome)?.kind === "signaled"
   )
     return true;
-  for (let signal = 1; signal <= 64; signal++) {
-    if (
-      (controlLoad(transport.signalState, signal) & (DISPOSITION_MASK | SIGNAL_PENDING)) ===
-      (SignalDisposition.HANDLE | SIGNAL_PENDING)
-    )
-      return true;
-  }
+  for (let signal = 1; signal <= 64; signal++)
+    if (deliverable(transport.signalState, signal)) return true;
   return false;
 }

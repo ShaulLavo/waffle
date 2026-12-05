@@ -459,6 +459,9 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
@@ -1451,6 +1454,9 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
@@ -1624,7 +1630,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1720,7 +1726,7 @@ jobs:
       - name: Install Playwright browsers and system dependencies
         if: steps.select.outputs.libc_or_browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
-      # The libc gate runs its process fixture on Waffle Workers in all three engines.
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: steps.select.outputs.libc == 'true'
         env:
