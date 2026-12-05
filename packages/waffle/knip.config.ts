@@ -98,6 +98,9 @@ export default {
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Attachment port delivery conformance (scripts/test-browser.ts). Its runner bundles both.
+        "tests/attachment-delivery-browser{,-runner}.ts",
+        "tests/fixtures/attachment-delivery-worker.ts",
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",

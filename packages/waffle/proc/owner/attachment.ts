@@ -219,11 +219,6 @@ function checkedCell(value: unknown, bytes: number, label: string): SharedArrayB
   return value;
 }
 
-/** What a committed pipe end becomes once the page binds its reservation. */
-export interface BoundPipe {
-  readonly handle: PipeEndpointHandle;
-}
-
 /**
  * Join a committed resource list with its attachment, one entry per reference, of the right
  * kind and shape. `bind` turns one reservation into the child's endpoint handle; the caller
