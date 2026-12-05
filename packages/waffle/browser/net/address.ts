@@ -99,6 +99,12 @@ export function isPeerAddr(value: unknown, allowZeroPort = false): value is Peer
   );
 }
 
+/**
+ * The one rule for hosts that name this machine: `localhost` and `localhost.`, 127.0.0.0/8, ::1,
+ * IPv4-mapped 127.0.0.0/8, and the unspecified 0.0.0.0 and ::. It returns the canonical address a
+ * virtual socket uses, or undefined for any other host. `listen`, `connect` and `fetch` all
+ * classify hosts here.
+ */
 export function tcpAddress(host: string): TcpAddress | undefined {
   const normalized = host.toLowerCase();
   if (normalized === "localhost" || normalized === "localhost.")
