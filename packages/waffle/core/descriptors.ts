@@ -197,18 +197,19 @@ export class DescriptorTable {
     if (mapSize(this.entries) > MAX_DESCRIPTOR - reserved)
       throw new RangeError("descriptor table is full");
     let fd = this.next;
-    let skipped: number | undefined;
-    while (mapHas(this.entries, fd) || fd === excluded) {
-      if (!mapHas(this.entries, fd)) skipped = fd;
-      fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
-    }
+    while (mapHas(this.entries, fd) || fd === excluded) fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     this.addAt(fd, description, rights);
-    // The cursor is a lower bound on the lowest free descriptor. Every path that frees a slot
-    // lowers it, so the commit only ever lowers it too: a close during the insertion stays
-    // visible, and a failed insertion leaves it untouched. An excluded slot stays free.
-    const following = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
-    this.next = Math.min(this.next, skipped !== undefined && skipped < fd ? skipped : following);
+    this.#advance();
     return fd;
+  }
+  /** The cursor is a lower bound: every descriptor below it is open. Every path that frees a slot
+   * lowers it, so after an insertion it only walks forward over the open run it rests on. That
+   * stops at a slot freed during the insertion or an excluded slot, and keeps sequential
+   * allocation linear. A failed insertion never gets here and leaves the cursor untouched. */
+  #advance(): void {
+    let next = this.next;
+    while (next < MAX_DESCRIPTOR && mapHas(this.entries, next)) next++;
+    this.next = next;
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */
   addAt(fd: number, description: OpenDescription, rights: DescriptorRights): number {
@@ -286,7 +287,7 @@ export class DescriptorTable {
       rightsInheriting: entry.rightsInheriting,
       cloexec,
     };
-    // Every descriptor below the cursor is open, so the cursor is the lowest free one.
+    // Every descriptor below the cursor is open, so the lowest free one is found from it.
     if (minimum <= this.next) return this.add(entry.description, rights);
     let target = minimum;
     while (mapHas(this.entries, target)) {

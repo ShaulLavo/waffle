@@ -302,9 +302,8 @@ test("a close below the scan start during an insertion keeps the cursor on the f
 test("a close at the scan start during an insertion keeps the cursor on the freed slot", () => {
   const table = new DescriptorTable();
   table.addAt(1, pipeDescription(), rights);
-  const source = table.add(pipeDescription(), rights);
-  expect(source).toBe(0);
-  // The cursor now rests on the open fd 1, where the next scan starts.
+  const source = table.addAt(0, pipeDescription(), rights);
+  // Binding fd 0 moves the cursor only to the open fd 1, where the next scan starts.
   expect(
     table.add(
       reentrantDescription(() => table.close(1)),
@@ -324,3 +323,73 @@ test("a binding installed at the target during retain is neither overwritten nor
   expect(installed.references).toBe(1);
   expect(inserting.references).toBe(0);
 });
+/** The private cursor, which every lowest-free scan starts from. */
+function cursor(table: DescriptorTable): number {
+  return (table as unknown as { next: number }).next;
+}
+test("sequential dups after an exact bind each start their scan on a free descriptor", () => {
+  const table = new DescriptorTable();
+  table.addAt(1, pipeDescription(), rights);
+  const source = table.add(pipeDescription(), rights);
+  expect(source).toBe(0);
+  expect(cursor(table)).toBe(2);
+  // A cursor left on an open descriptor would make each dup rescan every earlier one.
+  for (let expected = 2; expected < 1002; expected++) {
+    expect(table.dup(source)).toBe(expected);
+    expect(cursor(table)).toBe(expected + 1);
+  }
+});
+test("dup2 replaces a target installed while the source was retained, releasing each once", () => {
+  const table = new DescriptorTable();
+  let onRetain = () => {};
+  const shared = reentrantDescription(() => onRetain());
+  const source = table.add(shared, rights);
+  const original = pipeDescription();
+  const installed = pipeDescription();
+  table.addAt(5, original, rights);
+  onRetain = () => {
+    onRetain = () => {};
+    table.close(5);
+    table.addAt(5, installed, rights);
+  };
+  expect(table.dupTo(source, 5, false)).toBe(5);
+  expect(table.get(5)!.description).toBe(shared);
+  expect(shared.references).toBe(2);
+  expect(original.references).toBe(0);
+  expect(installed.references).toBe(0);
+  table.dispose();
+});
+for (const method of ["inherit", "restore"] as const) {
+  test(`${method} keeps the source description it retained when target cleanup changes it`, () => {
+    const parent = new DescriptorTable();
+    const retained = pipeDescription();
+    const source = { ...parent.get(parent.add(retained, rights))! };
+    const swapped = pipeDescription();
+    const table = new DescriptorTable();
+    table.addAt(9, pipeDescription(), rights);
+    table.setOnClose(() => {
+      table.setOnClose(undefined);
+      source.description = swapped;
+    });
+    table[method](9, source);
+    expect(table.get(9)!.description).toBe(retained);
+    expect(retained.references).toBe(2);
+    expect(swapped.references).toBe(0);
+  });
+  test(`${method} keeps a target installed by the replaced binding's close hook`, () => {
+    const parent = new DescriptorTable();
+    const incoming = pipeDescription();
+    const source = parent.get(parent.add(incoming, rights))!;
+    const installed = pipeDescription();
+    const table = new DescriptorTable();
+    table.addAt(9, pipeDescription(), rights);
+    table.setOnClose(() => {
+      table.setOnClose(undefined);
+      table.addAt(9, installed, rights);
+    });
+    expect(() => table[method](9, source)).toThrow("descriptor 9 is already open");
+    expect(table.get(9)!.description).toBe(installed);
+    expect(installed.references).toBe(1);
+    expect(incoming.references).toBe(1);
+  });
+}
