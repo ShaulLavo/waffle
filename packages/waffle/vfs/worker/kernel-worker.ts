@@ -54,6 +54,7 @@ import {
 } from "./legacy-format.js";
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { mainThreadGrace } from "./main-thread-grace.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
   type HostResolvedPath,
@@ -237,7 +238,11 @@ export class VfsKernelWorkerHost {
     const task = response.then(async (handled) => {
       // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
       // closes and replies first.
-      if (req.type === "init" && !handled.response.ok) await this.takeover?.settled();
+      const failedInit = req.type === "init" && !handled.response.ok;
+      if (failedInit) await this.takeover?.settled();
+      // This reply lets the owner stop this Worker: let the main thread finish delivering every
+      // storage reply already observed first.
+      if (failedInit || req.type === "dispose") await mainThreadGrace();
       if (deliver) await deliver(handled);
       else if (handled.settle) await handled.settle(true);
       return handled;
@@ -973,7 +978,12 @@ export class VfsKernelWorkerHost {
         this.dispatcher.sealAdmission(false);
       },
       closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
-      reportLost: (message) => this.reportOwnerLost(message),
+      // The page stops this Worker on hearing of the loss: the main thread first finishes
+      // delivering every storage reply the closing disks observed.
+      reportLost: async (message) => {
+        await mainThreadGrace();
+        this.reportOwnerLost(message);
+      },
     });
   }
 

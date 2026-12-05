@@ -260,15 +260,18 @@ export class BrowserRunnerLifecycle {
     this.assertLive();
     return browser;
   }
+  /** `env` adds to this process's environment for the browser, never replaces it. */
   async persistent(
     name: keyof typeof engines,
     profile: string,
     args?: readonly string[],
+    env?: Readonly<Record<string, string>>,
   ): Promise<BrowserContext> {
     this.assertLive();
     const options = {
       ...this.launchOptions(),
       ...(args === undefined ? {} : { args: Array.from(args) }),
+      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
     };
     const { creation, processes } = launchTracked(name, options, (tagged) =>
       engines[name].launchPersistentContext(profile, tagged),
