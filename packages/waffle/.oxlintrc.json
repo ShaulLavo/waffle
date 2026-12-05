@@ -38,12 +38,7 @@
     "no-nested-ternary": "error",
     "no-else-return": "error"
   },
-  "ignorePatterns": [
-    "**/dist/**",
-    "**/.astro/**",
-    "**/.wrangler/**",
-    "site/src/scripts/waffle-scene.ts"
-  ],
+  "ignorePatterns": ["**/dist/**", "**/.astro/**", "**/.wrangler/**"],
   "overrides": [
     {
       "files": ["tooling/quality*.ts"],
