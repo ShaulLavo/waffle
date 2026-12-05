@@ -706,9 +706,9 @@ export class SharedFilesystem {
   /**
    * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
    * posted, so the lane is never refunded or reused before its receipt. A lane that never reaches
-   * it, such as a command root's, an exec successor's whose clone was refused, or one whose post
-   * the host refuses after disposal or a kernel failure, stays the runtime's own. Callers post in
-   * the same synchronous step, so `accepting` is exact.
+   * it, such as a command root's, the lane of an exec successor whose clone was refused, or one
+   * whose post the host refuses after disposal or a kernel failure, stays the runtime's own.
+   * Callers post in the same synchronous step, so `accepting` is exact.
    */
   private postingLane(identity: VfsIdentity): void {
     if (!this.embedderKernel || !this.host.accepting) return;

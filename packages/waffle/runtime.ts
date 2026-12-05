@@ -261,9 +261,9 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
     /**
      * The VFS kernel Worker. An embedder's own receives each spawned or exec'd process's
      * filesystem lane and each lane the page connects; those keep their charges until their
-     * receipts. A lane never posted to it, such as a command root's or a successor's whose
-     * descriptor clone was refused, still returns, as do command roots' process directories and
-     * pipe registries. See docs/shared-memory.md.
+     * receipts. A lane never posted to it, such as a command root's or the lane of a successor
+     * whose descriptor clone was refused, still returns, as do command roots' process directories
+     * and pipe registries. See docs/shared-memory.md.
      */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
