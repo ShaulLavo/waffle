@@ -1,0 +1,592 @@
+diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
+index c0ba026..3ca8d94 100644
+--- c/libc-bottom-half/CMakeLists.txt
++++ i/libc-bottom-half/CMakeLists.txt
+@@ -135,6 +135,7 @@ set(bottom_half_sources
+   sources/reallocarray.c
+   sources/sbrk.c
+   sources/truncate.c
++  sources/waffle-signal.c
+   sources/__cabi_realloc_wrapper.S
+ )
+ 
+diff --git c/libc-bottom-half/headers/public/__typedef_sigset_t.h i/libc-bottom-half/headers/public/__typedef_sigset_t.h
+index f7e4867..3211922 100644
+--- c/libc-bottom-half/headers/public/__typedef_sigset_t.h
++++ i/libc-bottom-half/headers/public/__typedef_sigset_t.h
+@@ -1,7 +1,7 @@
+ #ifndef __wasilibc___typedef_sigset_t_h
+ #define __wasilibc___typedef_sigset_t_h
+ 
+-/* TODO: This is just a placeholder for now. Keep this in sync with musl. */
+-typedef unsigned char sigset_t;
++/* musl's layout: bit `signal - 1` of a 1024-bit set. */
++typedef struct __sigset_t { unsigned long __bits[128/sizeof(long)]; } sigset_t;
+ 
+ #endif
+diff --git c/libc-bottom-half/signal/CMakeLists.txt i/libc-bottom-half/signal/CMakeLists.txt
+index dbf4784..6a8dc6a 100644
+--- c/libc-bottom-half/signal/CMakeLists.txt
++++ i/libc-bottom-half/signal/CMakeLists.txt
+@@ -1,20 +1,13 @@
+-add_compile_options(-Wno-unused-function)
+-add_internal_object_library(top-half-emulated-signal
+-    ../../libc-top-half/musl/src/signal/psignal.c
+-    ../../libc-top-half/musl/src/string/strsignal.c)
+-foreach(obj top-half-emulated-signal-shared top-half-emulated-signal-static)
+-  target_compile_definitions(${obj} PRIVATE _WASI_EMULATED_SIGNAL)
+-endforeach()
+-
+-add_object_library(bottom-half-emulated-signal signal.c)
++# Signals live in libc (libc-bottom-half/sources/waffle-signal.c and musl's signal sets).
++# libwasi-emulated-signal stays as an empty archive so the conventional wasi-sdk link flag
++# keeps working without a second implementation.
++add_object_library(bottom-half-emulated-signal empty.c)
+ 
+ add_internal_shared_library(wasi-emulated-signal
+-    $<TARGET_OBJECTS:bottom-half-emulated-signal-shared>
+-    $<TARGET_OBJECTS:top-half-emulated-signal-shared>)
++    $<TARGET_OBJECTS:bottom-half-emulated-signal-shared>)
+ 
+ add_library(wasi-emulated-signal-static STATIC
+-    $<TARGET_OBJECTS:bottom-half-emulated-signal-static>
+-    $<TARGET_OBJECTS:top-half-emulated-signal-static>)
++    $<TARGET_OBJECTS:bottom-half-emulated-signal-static>)
+ 
+ sysroot_lib(wasi-emulated-signal-static libwasi-emulated-signal.a)
+ sysroot_lib(wasi-emulated-signal libwasi-emulated-signal.so)
+diff --git c/libc-bottom-half/signal/empty.c i/libc-bottom-half/signal/empty.c
+new file mode 100644
+index 0000000..3e9ddc7
+--- /dev/null
++++ i/libc-bottom-half/signal/empty.c
+@@ -0,0 +1,3 @@
++/* Signals live in libc. This archive is intentionally empty: builds that pass the
++ * conventional wasi-sdk flags -D_WASI_EMULATED_SIGNAL and -lwasi-emulated-signal (CPython's
++ * configure among them) link libc's one implementation unchanged. */
+diff --git c/libc-bottom-half/signal/signal.c i/libc-bottom-half/signal/signal.c
+deleted file mode 100644
+index ff946aa..0000000
+--- c/libc-bottom-half/signal/signal.c
++++ /dev/null
+@@ -1,141 +0,0 @@
+-// Userspace emulation of `raise` and `signal`.
+-//
+-// WebAssembly doesn't support asynchronous signal delivery, so we can't
+-// support it in WASI libc. But we can make things like `raise` work.
+-
+-#define _WASI_EMULATED_SIGNAL
+-#define _ALL_SOURCE
+-#define _GNU_SOURCE
+-#include <assert.h>
+-#include <errno.h>
+-#include <signal.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-
+-void __SIG_IGN(int sig) {
+-  (void)sig;
+-  // do nothing
+-}
+-
+-_Noreturn void __SIG_ERR(int sig) {
+-  (void)sig;
+-  __builtin_trap();
+-}
+-
+-_Noreturn static void core_handler(int sig) {
+-  fprintf(stderr, "Program received fatal signal: %s\n", strsignal(sig));
+-  abort();
+-}
+-
+-_Noreturn static void terminate_handler(int sig) {
+-  fprintf(stderr, "Program received termination signal: %s\n", strsignal(sig));
+-  abort();
+-}
+-
+-_Noreturn static void stop_handler(int sig) {
+-  fprintf(stderr, "Program received stop signal: %s\n", strsignal(sig));
+-  abort();
+-}
+-
+-static void continue_handler(int sig) {
+-  (void)sig;
+-  // do nothing
+-}
+-
+-static const sighandler_t default_handlers[_NSIG] = {
+-    // Default behavior: "core".
+-    [SIGABRT] = core_handler,
+-    [SIGBUS] = core_handler,
+-    [SIGFPE] = core_handler,
+-    [SIGILL] = core_handler,
+-#if SIGIOT != SIGABRT
+-    [SIGIOT] = core_handler,
+-#endif
+-    [SIGQUIT] = core_handler,
+-    [SIGSEGV] = core_handler,
+-    [SIGSYS] = core_handler,
+-    [SIGTRAP] = core_handler,
+-    [SIGXCPU] = core_handler,
+-    [SIGXFSZ] = core_handler,
+-#if defined(SIGUNUSED) && SIGUNUSED != SIGSYS
+-    [SIGUNUSED] = core_handler,
+-#endif
+-
+-    // Default behavior: ignore.
+-    [SIGCHLD] = SIG_IGN,
+-#if defined(SIGCLD) && SIGCLD != SIGCHLD
+-    [SIGCLD] = SIG_IGN,
+-#endif
+-    [SIGURG] = SIG_IGN,
+-    [SIGWINCH] = SIG_IGN,
+-
+-    // Default behavior: "continue".
+-    [SIGCONT] = continue_handler,
+-
+-    // Default behavior: "stop".
+-    [SIGSTOP] = stop_handler,
+-    [SIGTSTP] = stop_handler,
+-    [SIGTTIN] = stop_handler,
+-    [SIGTTOU] = stop_handler,
+-
+-    // Default behavior: "terminate".
+-    [SIGHUP] = terminate_handler,
+-    [SIGINT] = terminate_handler,
+-    [SIGKILL] = terminate_handler,
+-    [SIGUSR1] = terminate_handler,
+-    [SIGUSR2] = terminate_handler,
+-    [SIGPIPE] = terminate_handler,
+-    [SIGALRM] = terminate_handler,
+-    [SIGTERM] = terminate_handler,
+-    [SIGSTKFLT] = terminate_handler,
+-    [SIGVTALRM] = terminate_handler,
+-    [SIGPROF] = terminate_handler,
+-    [SIGIO] = terminate_handler,
+-#if SIGPOLL != SIGIO
+-    [SIGPOLL] = terminate_handler,
+-#endif
+-    [SIGPWR] = terminate_handler,
+-};
+-
+-static sighandler_t handlers[_NSIG];
+-
+-int raise(int sig) {
+-  if (sig < 0 || sig >= _NSIG) {
+-    errno = EINVAL;
+-    return -1;
+-  }
+-
+-  sighandler_t func = handlers[sig];
+-
+-  if (func == NULL) {
+-    default_handlers[sig](sig);
+-  } else {
+-    func(sig);
+-  }
+-
+-  return 0;
+-}
+-
+-void (*signal(int sig, void (*func)(int)))(int) {
+-  assert(SIG_DFL == NULL);
+-
+-  if (sig < 0 || sig >= _NSIG) {
+-    errno = EINVAL;
+-    return SIG_ERR;
+-  }
+-
+-  if (sig == SIGKILL || sig == SIGSTOP) {
+-    errno = EINVAL;
+-    return SIG_ERR;
+-  }
+-
+-  sighandler_t old = handlers[sig];
+-
+-  handlers[sig] = func;
+-
+-  return old;
+-}
+-
+-extern __typeof(signal) bsd_signal __attribute__((weak, alias("signal")));
+-extern __typeof(signal) __sysv_signal __attribute__((weak, alias("signal")));
+diff --git c/libc-bottom-half/sources/abort.c i/libc-bottom-half/sources/abort.c
+index 9db9e1b..43e91d0 100644
+--- c/libc-bottom-half/sources/abort.c
++++ i/libc-bottom-half/sources/abort.c
+@@ -1,6 +1,11 @@
+ #include <stdlib.h>
+ 
++// Defined with the signal calls in waffle-signal.c. A program that links any of them gets
++// abort's SIGABRT semantics; one that links none keeps no runtime_proc import and traps.
++extern void __waffle_abort(void) __attribute__((__weak__));
++
+ void abort(void) {
+-  // wasm doesn't support signals, so just trap to halt the program.
++  if (__waffle_abort) __waffle_abort();
++  // wasm has no other way to halt the program.
+   __builtin_trap();
+ }
+diff --git c/libc-bottom-half/sources/waffle-signal.c i/libc-bottom-half/sources/waffle-signal.c
+new file mode 100644
+index 0000000..f105cda
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle-signal.c
+@@ -0,0 +1,164 @@
++// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
++//
++// The kernel owns each signal's disposition, its pending delivery and whether the process
++// mask blocks it. libc keeps the handlers, since the kernel cannot call into the image: it
++// dequeues deliverable handled signals through `runtime_proc.signal(0, 0)` and runs them
++// before sigprocmask, raise and sigaction return. WebAssembly has no preemption, so an
++// asynchronous signal reaches a handler only at those calls. The mask is per process; images
++// that call these functions are single-threaded.
++
++#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <string.h>
++
++#define WAFFLE_IMPORT(name) \
++  __attribute__((__import_module__("runtime_proc"), __import_name__(#name)))
++
++// mode 0 default, 1 ignore, 2 handle, 3 raise; signal(0, 0) dequeues a handled delivery.
++WAFFLE_IMPORT(signal) int __waffle_runtime_signal(int signal, int mode);
++// sigprocmask over 64-bit sets, bit `signal - 1`; a null set only reads the mask.
++WAFFLE_IMPORT(signal_mask)
++int __waffle_runtime_signal_mask(int how, const uint64_t *set, uint64_t *old);
++// The signals that are both blocked and pending.
++WAFFLE_IMPORT(signal_pending) int __waffle_runtime_signal_pending(uint64_t *set);
++
++__attribute__((__visibility__("hidden"))) int __sigaction(int, const struct sigaction *,
++                                                          struct sigaction *);
++
++static struct sigaction actions[_NSIG];
++
++// Function pointer 1 is valid on wasm, so SIG_IGN and SIG_ERR name these instead. Neither is
++// ever called as a handler.
++void __SIG_IGN(int sig) { (void)sig; }
++void __SIG_ERR(int sig) {
++  (void)sig;
++  __builtin_trap();
++}
++
++static int fail(int result) {
++  if (result >= 0) return result;
++  errno = -result;
++  return -1;
++}
++
++static int valid_signal(int sig) {
++  return sig >= 1 && sig < _NSIG && (sig < 32 || sig > 33);
++}
++
++// Waffle has no stopped processes, so the kernel refuses these and can never deliver them.
++// Their actions are recorded here alone, as programs install them unconditionally.
++static int stop_signal(int sig) {
++  return sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
++}
++
++static uint64_t low_bits(const sigset_t *set) {
++  uint64_t bits;
++  memcpy(&bits, set, sizeof bits);
++  return bits;
++}
++
++static void store_bits(sigset_t *set, uint64_t bits) {
++  memset(set, 0, sizeof *set);
++  memcpy(set, &bits, sizeof bits);
++}
++
++static int kernel_mode(void (*handler)(int)) {
++  if (handler == SIG_DFL) return 0;
++  if (handler == SIG_IGN) return 1;
++  return 2;
++}
++
++static void run_handler(int sig) {
++  struct sigaction action = actions[sig];
++  if (action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN) return;
++  uint64_t block = low_bits(&action.sa_mask);
++  if (!(action.sa_flags & SA_NODEFER)) block |= UINT64_C(1) << (sig - 1);
++  if (action.sa_flags & SA_RESETHAND) {
++    actions[sig].sa_handler = SIG_DFL;
++    actions[sig].sa_flags &= ~SA_SIGINFO;
++    __waffle_runtime_signal(sig, 0);
++  }
++  uint64_t old;
++  __waffle_runtime_signal_mask(SIG_BLOCK, &block, &old);
++  if (action.sa_flags & SA_SIGINFO) {
++    siginfo_t info;
++    memset(&info, 0, sizeof info);
++    info.si_signo = sig;
++    info.si_code = SI_USER;
++    action.sa_sigaction(sig, &info, 0);
++  } else {
++    action.sa_handler(sig);
++  }
++  // Restoring the mask may unblock a pending terminating signal, which ends the process here.
++  __waffle_runtime_signal_mask(SIG_SETMASK, &old, 0);
++}
++
++// Run every handled signal that is pending and not blocked.
++static void dispatch(void) {
++  for (int sig; (sig = __waffle_runtime_signal(0, 0)) > 0;) run_handler(sig);
++}
++
++int __sigaction(int sig, const struct sigaction *restrict sa, struct sigaction *restrict old) {
++  if (!valid_signal(sig) || (sa && (sig == SIGKILL || sig == SIGSTOP))) {
++    errno = EINVAL;
++    return -1;
++  }
++  struct sigaction previous = actions[sig];
++  if (sa) {
++    actions[sig] = *sa;
++    int result = stop_signal(sig) ? 0 : __waffle_runtime_signal(sig, kernel_mode(sa->sa_handler));
++    if (result < 0) {
++      actions[sig] = previous;
++      return fail(result);
++    }
++  }
++  if (old) *old = previous;
++  return 0;
++}
++
++extern __typeof(__sigaction) sigaction __attribute__((__weak__, __alias__("__sigaction")));
++
++int pthread_sigmask(int how, const sigset_t *restrict set, sigset_t *restrict old) {
++  if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) return EINVAL;
++  uint64_t bits = set ? low_bits(set) : 0, previous;
++  int result = __waffle_runtime_signal_mask(how, set ? &bits : 0, &previous);
++  if (result < 0) return -result;
++  if (old) store_bits(old, previous);
++  // Deliver every handled signal this change unblocked before returning.
++  dispatch();
++  return 0;
++}
++
++int sigpending(sigset_t *set) {
++  uint64_t bits;
++  int result = __waffle_runtime_signal_pending(&bits);
++  if (result < 0) return fail(result);
++  store_bits(set, bits);
++  return 0;
++}
++
++int raise(int sig) {
++  if (!valid_signal(sig)) {
++    errno = EINVAL;
++    return -1;
++  }
++  // A terminating default ends the process inside the call. A handled signal runs here.
++  int result = __waffle_runtime_signal(sig, 3);
++  if (result < 0) return fail(result);
++  dispatch();
++  return 0;
++}
++
++// abort() calls this when a program links any signal call; otherwise abort traps. As musl's
++// abort.c: raise SIGABRT, then, if a handler returned or SIGABRT was blocked or ignored,
++// block every signal, restore SIGABRT's default, raise it again and unblock it.
++void __waffle_abort(void) {
++  raise(SIGABRT);
++  uint64_t all = ~UINT64_C(0), abrt = UINT64_C(1) << (SIGABRT - 1);
++  __waffle_runtime_signal_mask(SIG_BLOCK, &all, 0);
++  actions[SIGABRT].sa_handler = SIG_DFL;
++  __waffle_runtime_signal(SIGABRT, 0);
++  __waffle_runtime_signal(SIGABRT, 3);
++  __waffle_runtime_signal_mask(SIG_UNBLOCK, &abrt, 0);
++}
+diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
+index 39c175b..6bb55fd 100644
+--- c/libc-top-half/CMakeLists.txt
++++ i/libc-top-half/CMakeLists.txt
+@@ -437,11 +437,22 @@ list(REMOVE_ITEM globbed_sources
+   musl/src/stdio/tempnam.c
+   musl/src/stdio/tmpfile.c
+   musl/src/stdio/tmpnam.c
+-  musl/src/string/strsignal.c
+ )
+ 
+ list(APPEND top_half_sources ${globbed_sources})
+ 
++# Signal sets and the calls built on Waffle's sigaction and sigprocmask, unchanged from musl.
++list(APPEND top_half_sources
++  musl/src/signal/psignal.c
++  musl/src/signal/sigaddset.c
++  musl/src/signal/sigdelset.c
++  musl/src/signal/sigemptyset.c
++  musl/src/signal/sigfillset.c
++  musl/src/signal/sigismember.c
++  musl/src/signal/signal.c
++  musl/src/signal/sigprocmask.c
++)
++
+ if (NOT (WASI STREQUAL "p1"))
+   list(APPEND top_half_sources
+     musl/src/network/gai_strerror.c
+diff --git c/libc-top-half/musl/arch/wasm32/bits/signal.h i/libc-top-half/musl/arch/wasm32/bits/signal.h
+index 77e8d8c..054bb61 100644
+--- c/libc-top-half/musl/arch/wasm32/bits/signal.h
++++ i/libc-top-half/musl/arch/wasm32/bits/signal.h
+@@ -1,4 +1,3 @@
+-#ifdef _WASI_EMULATED_SIGNAL
+ 
+ #define SIGHUP    1
+ #define SIGINT    2
+@@ -37,4 +36,10 @@
+ 
+ #define _NSIG 65
+ 
+-#endif
++#define SA_NOCLDSTOP  1
++#define SA_NOCLDWAIT  2
++#define SA_SIGINFO    4
++#define SA_ONSTACK    0x08000000
++#define SA_RESTART    0x10000000
++#define SA_NODEFER    0x40000000
++#define SA_RESETHAND  0x80000000
+diff --git c/libc-top-half/musl/include/signal.h i/libc-top-half/musl/include/signal.h
+index 75b5e55..10bbe90 100644
+--- c/libc-top-half/musl/include/signal.h
++++ i/libc-top-half/musl/include/signal.h
+@@ -1,7 +1,3 @@
+-#ifndef _WASI_EMULATED_SIGNAL
+-#error "wasm lacks signal support; to enable minimal signal emulation, \
+-compile with -D_WASI_EMULATED_SIGNAL and link with -lwasi-emulated-signal"
+-#else
+ #ifndef _SIGNAL_H
+ #define _SIGNAL_H
+ 
+@@ -31,6 +27,17 @@ extern "C" {
+ #define __NEED_sigset_t
+ 
+ #include <bits/alltypes.h>
++#else
++/* Waffle implements the signal mask and sigaction over its kernel. */
++#define __NEED_size_t
++#define __NEED_pid_t
++#define __NEED_uid_t
++#define __NEED_pthread_t
++#define __NEED_clock_t
++#define __NEED_sigset_t
++
++#include <bits/alltypes.h>
++#endif
+ 
+ #define SIG_BLOCK     0
+ #define SIG_UNBLOCK   1
+@@ -47,7 +54,6 @@ extern "C" {
+ #define SI_KERNEL 128
+ 
+ typedef struct sigaltstack stack_t;
+-#endif
+ 
+ #endif
+ 
+@@ -57,8 +63,9 @@ typedef struct sigaltstack stack_t;
+  || defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) \
+  || defined(_BSD_SOURCE)
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no sigaction */
++#ifdef __wasilibc_unmodified_upstream /* 2 is a valid function pointer on wasm */
+ #define SIG_HOLD ((void (*)(int)) 2)
++#endif
+ 
+ #define FPE_INTDIV 1
+ #define FPE_INTOVF 2
+@@ -188,6 +195,7 @@ struct sigaction {
+ #define SA_UNSUPPORTED 0x00000400
+ #define SA_EXPOSE_TAGBITS 0x00000800
+ 
++#ifdef __wasilibc_unmodified_upstream /* WASI has no sigevent */
+ struct sigevent {
+ 	union sigval sigev_value;
+ 	int sigev_signo;
+@@ -220,9 +228,6 @@ int __libc_current_sigrtmax(void);
+ #define SIGRTMAX  (__libc_current_sigrtmax())
+ #endif
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
+-int kill(pid_t, int);
+-
+ int sigemptyset(sigset_t *);
+ int sigfillset(sigset_t *);
+ int sigaddset(sigset_t *, int);
+@@ -230,9 +235,15 @@ int sigdelset(sigset_t *, int);
+ int sigismember(const sigset_t *, int);
+ 
+ int sigprocmask(int, const sigset_t *__restrict, sigset_t *__restrict);
+-int sigsuspend(const sigset_t *);
+ int sigaction(int, const struct sigaction *__restrict, struct sigaction *__restrict);
+ int sigpending(sigset_t *);
++/* Waffle's mask is per process; images that call these are single-threaded. */
++int pthread_sigmask(int, const sigset_t *__restrict, sigset_t *__restrict);
++
++#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
++int kill(pid_t, int);
++
++int sigsuspend(const sigset_t *);
+ int sigwait(const sigset_t *__restrict, int *__restrict);
+ int sigwaitinfo(const sigset_t *__restrict, siginfo_t *__restrict);
+ int sigtimedwait(const sigset_t *__restrict, siginfo_t *__restrict, const struct timespec *__restrict);
+@@ -336,4 +347,3 @@ __REDIR(sigtimedwait, __sigtimedwait_time64);
+ #endif
+ 
+ #endif
+-#endif
+diff --git c/libc-top-half/musl/src/include/signal.h i/libc-top-half/musl/src/include/signal.h
+index 46de698..77b206a 100644
+--- c/libc-top-half/musl/src/include/signal.h
++++ i/libc-top-half/musl/src/include/signal.h
+@@ -3,9 +3,10 @@
+ 
+ #include "../../include/signal.h"
+ 
+-#ifdef __wasilibc_unmodified_upstream // WASI has no sigaction
+ hidden int __sigaction(int, const struct sigaction *, struct sigaction *);
+ 
++#ifdef __wasilibc_unmodified_upstream // WASI has no sigaction
++
+ hidden void __block_all_sigs(void *);
+ hidden void __block_app_sigs(void *);
+ hidden void __restore_sigs(void *);
+diff --git c/libc-top-half/musl/src/internal/locale_impl.h i/libc-top-half/musl/src/internal/locale_impl.h
+index 93d3de4..62cc229 100644
+--- c/libc-top-half/musl/src/internal/locale_impl.h
++++ i/libc-top-half/musl/src/internal/locale_impl.h
+@@ -27,15 +27,7 @@ extern hidden const struct __locale_struct __c_dot_utf8_locale;
+ hidden const struct __locale_map *__get_locale(int, const char *);
+ hidden const char *__mo_lookup(const void *, size_t, const char *);
+ hidden const char *__lctrans(const char *, const struct __locale_map *);
+-#ifdef __wasilibc_unmodified_upstream
+ hidden const char *__lctrans_cur(const char *);
+-#else
+-// We make this visible in the wasi-libc build because
+-// libwasi-emulated-signal.so needs to import it from libc.so.  If we ever
+-// decide to merge libwasi-emulated-signal.so into libc.so, this will no longer
+-// be necessary.
+-const char *__lctrans_cur(const char *);
+-#endif
+ hidden const char *__lctrans_impl(const char *, const struct __locale_map *);
+ hidden int __loc_is_allocated(locale_t);
+ hidden char *__gettextdomain(void);
+diff --git c/libc-top-half/musl/src/signal/psignal.c i/libc-top-half/musl/src/signal/psignal.c
+index 5b9dc38..138dbe0 100644
+--- c/libc-top-half/musl/src/signal/psignal.c
++++ i/libc-top-half/musl/src/signal/psignal.c
+@@ -3,13 +3,6 @@
+ #include <signal.h>
+ #include <errno.h>
+ 
+-#ifndef __wasilibc_unmodified_upstream
+-/* undef the macro to use the standard stderr instead of __stderr_FILE
+- * (the libc internal symbol) as this lives in a separate library,
+- * libwasi-emulated-signal.so. */
+-#undef stderr
+-#endif
+-
+ void psignal(int sig, const char *msg)
+ {
+ 	FILE *f = stderr;

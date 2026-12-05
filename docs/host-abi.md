@@ -346,8 +346,8 @@ Cancellation and process death do not publish a late completion.
 executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
-`-EINVAL`.
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `cgroup`,
+`signalMask` or `signalDefaults` returns `-EINVAL`.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -384,7 +384,10 @@ after commit end the process with ordinary exit status 126 and a host diagnostic
 A previously selected fatal signal keeps its outcome. Handled signal dispositions
 reset to default, ignored dispositions stay ignored, and a pending terminating
 signal prevents replacement launch. Handled signals are not consumed while the
-import waits.
+import waits. The signal mask and pending deliveries survive exec, as on Linux: a
+handled pending signal whose disposition resets to default stays pending while blocked or
+when its default terminates, and is discarded when unblocked with a default that ignores
+it. Only an unblocked pending signal whose new default terminates ends the process.
 
 A shared-memory caller can replace itself only with a fully resolved target registered
 through `Runtime.registerHostAdapter`. The exact current non-root Worker must be the
@@ -753,6 +756,40 @@ the caller has exited, or if `pid` is non-positive. Private thread execution han
 are not logical PIDs and therefore answer `-71` (`ESRCH`). `runtime_proc.signal(0, 1|2|3)`
 and `runtime_proc.default_signal(0)` continue to return `-28` (`EINVAL`). Every
 non-zero signal keeps its existing rules.
+
+### Signal mask
+
+Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
+changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), `set` and
+`old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
+mask is stored at `old` when it is not `0`. A `set` of `0` only reads the mask, whatever
+`how` is; otherwise an unknown `how` returns `-28` (`EINVAL`). Bits for invalid signal
+numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking for them is
+not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
+blocked and pending. Both return `0` or a negative WASI errno.
+
+Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
+transition below is one compare-and-swap of one cell:
+
+- A signal sent while blocked becomes pending whatever its disposition, as on Linux, and
+  neither wakes the process nor ends it. Repeated sends while it is pending coalesce.
+- Changing a disposition to ignore discards the pending delivery, even while blocked.
+  Restoring the default discards it when that default ignores the signal (`SIGCHLD`,
+  `SIGCONT`, `SIGURG`, `SIGWINCH`) and keeps it when the default terminates. Changing
+  between a handler and a terminating default keeps it.
+- Unblocking a pending handled signal makes it deliverable; `signal(0, 0)` dequeues it.
+  Waffle's libc runs its handler before `sigprocmask` returns.
+- A terminating default ends the process only when one observation of the cell shows the
+  default disposition, the pending bit and no blocked bit. That same compare-and-swap
+  consumes the pending bit, so one delivery claims at most one outcome. The caller whose
+  change unblocks it, or whose `signal` call restores the default, ends there.
+
+Spawn JSON accepts two optional signal lists, which take effect before the child is
+published. `signalMask: number[]` is the child's mask, as `POSIX_SPAWN_SETSIGMASK`; without
+it the child inherits the parent's mask. `signalDefaults: number[]` resets those signals to
+the default disposition, as `POSIX_SPAWN_SETSIGDEF`. A child already starts with default
+dispositions and no pending signals, so the list only validates. Both lists reject
+`0`, `32`, `33` and numbers outside `1..64` with `-28` (`EINVAL`).
 
 Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 `SIGCONT` (18), `SIGURG` (23) and `SIGWINCH` (28), which leave a running process alive.

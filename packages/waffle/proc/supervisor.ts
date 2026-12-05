@@ -22,6 +22,9 @@ import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
+  initializeSpawnSignals,
+  signalMask,
+  snapshotSpawnSignals,
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
@@ -142,6 +145,7 @@ function snapshot(
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(spec.worker),
+    ...snapshotSpawnSignals(spec),
   };
 }
 
@@ -693,6 +697,7 @@ export class ProcessSupervisor {
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
+    initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n, request);
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -1326,7 +1331,7 @@ export class ProcessSupervisor {
   private recordSignal(record: ProcessRecord, signal: number): void {
     if (record.result) return;
     const delivery = requestSignal(record, signal);
-    if (delivery.action !== "ignore" && delivery.action !== "settled") {
+    if (delivery.action === "default" || delivery.action === "handled") {
       record.signal = controlLoad(record.requestedSignal, 0);
     }
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)

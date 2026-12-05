@@ -457,6 +457,9 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve selected CI checks
@@ -1437,6 +1440,9 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
       - name: Resolve browser and libc checks
@@ -1606,7 +1612,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1669,14 +1675,6 @@ jobs:
           assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error")), "Compiled GPU fixture tests skipped or failed"
           print(f"Verified {len(cases)} compiled GPU fixture tests without skips")
           PYTHON
-      - run: bun run test:libc
-        if: steps.select.outputs.libc == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASMTIME: wasmtime
-          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
-          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
       - name: Build the real Rust threads fixture twice and verify receipts and tamper failures
         if: steps.select.outputs.browser == 'true'
         run: |
@@ -1693,7 +1691,7 @@ jobs:
 
       # Browser matrix (all runtime + reporter checks on this same runner).
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1701,15 +1699,24 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.browser == 'true'
+        if: steps.select.outputs.libc_or_browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      # Libc qualification runs its C signal guest in all three browser engines.
+      - run: bun run test:libc
+        if: steps.select.outputs.libc == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASMTIME: wasmtime
+          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
+          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
       - name: Verify C pthread control debt in Chromium
         if: steps.select.outputs.browser == 'true'
         env:

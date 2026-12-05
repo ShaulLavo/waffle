@@ -436,6 +436,7 @@ export function reserveOwnerChild(
     selector === 0,
     checkedJobLifetime(selector, undefined),
     options.processKind ?? "process",
+    {},
   );
   const transport: WorkerProcessTransport = {
     ...reserved,

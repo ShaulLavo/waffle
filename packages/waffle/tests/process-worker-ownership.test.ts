@@ -2262,6 +2262,7 @@ function ownerReserve(
     false,
     "independent",
     "process",
+    {},
   );
   return { ...parent, ...reserved, generation: 1, bindings: [], resources: [] };
 }

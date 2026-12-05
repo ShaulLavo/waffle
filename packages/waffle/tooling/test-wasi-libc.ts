@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { constants } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
@@ -12,6 +21,7 @@ import {
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
+import { signalCases } from "../tests/signal-libc-runtime.ts";
 import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -144,6 +154,7 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "reactor-cwd.wasm"),
   ]);
+  await buildSignalFixtures(sysroot);
   for (const name of ["command-cwd-c", "command-cwd-rust"]) {
     optimizeProgram(
       {
@@ -154,6 +165,75 @@ async function buildFixtures(): Promise<void> {
       { executable: wasmOptExecutable },
     );
   }
+}
+
+// The signal guest links libc's signal calls; the abort guest calls abort alone. A guest still
+// built for the old emulation, with `-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal`, links the
+// same libc.a implementations: the define changes nothing and the archive is empty.
+async function buildSignalFixtures(sysroot: string): Promise<void> {
+  const clang = [
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wl,--max-memory=268435456",
+  ];
+  const source = join(repo, "tests/fixtures/signal-guest.c");
+  // Same basename: the linker records the output's name in the name section.
+  const emulated = join(root, "emulated/signal-guest.wasm");
+  mkdirSync(join(root, "emulated"));
+  await run(clang.concat([source, "-o", join(root, "signal-guest.wasm")]));
+  await run(
+    clang.concat(["-D_WASI_EMULATED_SIGNAL", source, "-lwasi-emulated-signal", "-o", emulated]),
+  );
+  assert.deepEqual(
+    readFileSync(emulated),
+    readFileSync(join(root, "signal-guest.wasm")),
+    "-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal changed the signal guest",
+  );
+  const archive = join(sysroot, "lib/wasm32-wasip1/libwasi-emulated-signal.a");
+  const symbols = spawnSync(join(sdk, "bin/llvm-nm"), ["--format=just-symbols", archive], {
+    encoding: "utf8",
+  });
+  assert.equal(symbols.status, 0, symbols.stderr);
+  const defined = symbols.stdout.split("\n").filter((line) => line && !line.endsWith(":"));
+  assert.deepEqual(defined, [], `${archive} must stay empty`);
+  await run(
+    clang.concat([
+      join(repo, "tests/fixtures/abort-guest.c"),
+      "-o",
+      join(root, "abort-guest.wasm"),
+    ]),
+  );
+}
+
+// The same source natively on Linux states the semantics the Waffle runs must match.
+function runNativeSignalCases(): void {
+  const native = join(root, "signal-guest-native");
+  const compiled = spawnSync(
+    process.env.CC ?? "cc",
+    ["-O2", "-Wall", "-Werror", join(repo, "tests/fixtures/signal-guest.c"), "-o", native],
+    { encoding: "utf8" },
+  );
+  assert.equal(compiled.status, 0, compiled.stderr);
+  for (const { name, stdout, end } of signalCases) {
+    const result = spawnSync(native, [name], { encoding: "utf8", timeout: 10_000 });
+    assert.ifError(result.error);
+    const ended = result.signal ? -constants.signals[result.signal] : result.status;
+    assert.deepEqual({ name, stdout: result.stdout, end: ended }, { name, stdout, end });
+  }
+}
+
+// Without a signal call, abort stays a trap on a stock WASI host.
+function runAbortGuest(path: string): void {
+  const result = spawnSync(
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    ["run", path],
+    { encoding: "utf8", timeout: 10_000 },
+  );
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0, "abort returned");
+  assert.match(result.stderr, /unreachable/, "abort did not trap");
 }
 
 async function proveCommandStaging(sysroot: string, commandCwdObject: string) {
@@ -249,6 +329,8 @@ const fixtureNames = [
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
+  "signal-guest.wasm",
+  "abort-guest.wasm",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -271,13 +353,28 @@ try {
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
       { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
       { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
+      { routeId: "waffle-signal-guest", wasmPath: join(fixtures, "signal-guest.wasm") },
+      { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
     ],
     { sdk },
   );
   await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
-  await run(["bun", "test", "./tests/wasi-libc.test.ts", "./tests/preview1-socket-libc.test.ts"], {
+  await run(
+    [
+      "bun",
+      "test",
+      "./tests/wasi-libc.test.ts",
+      "./tests/preview1-socket-libc.test.ts",
+      "./tests/signal-libc.test.ts",
+    ],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures },
+  );
+  runNativeSignalCases();
+  runAbortGuest(join(fixtures, "abort-guest.wasm"));
+  await run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
     ...process.env,
     WAFFLE_LIBC_FIXTURES: fixtures,
+    WASI_LIBC_SCRATCH_ROOT: scratch,
   });
   writeFileSync(join(root, "fixture"), "fixture");
   writeFileSync(join(root, "rel.txt"), "root-decoy");
