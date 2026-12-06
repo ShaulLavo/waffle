@@ -321,3 +321,35 @@ test("already settled payload refusal retains the identical checkpoint", async (
     expect(state()).toEqual({ now: 14900, polls: 1 });
   });
 });
+
+test("a slice that yields before reading bytes still reschedules the next service turn", async () => {
+  const tasks = controlledTasks();
+  const open = openRecord();
+  const service = tasks.create({ requestAdapter: async () => ({}) }, () => {});
+  let reads = 0;
+  const origNow = performance.now.bind(performance);
+  // Second clock read simulates a >= 4 ms stall right after the first slice captures its start time.
+  const clock = spyOn(performance, "now").mockImplementation(() => {
+    reads++;
+    return reads === 2 ? origNow() + 10 : origNow();
+  });
+  try {
+    service.receive({ type: "open", grant: 1, open, surfaces: [] });
+    publish(
+      open,
+      command("instance.request_adapter", {
+        result: handle(2),
+        token: 1,
+        receiver: ROOT,
+        options: null,
+      }),
+    );
+    await tasks.until(() => ringSnapshot(open.replies).used > 0);
+    expect(service.snapshot().slices).toBeGreaterThanOrEqual(2);
+  } finally {
+    clock.mockRestore();
+    void service.dispose();
+    await settle();
+    tasks.clear();
+  }
+});
