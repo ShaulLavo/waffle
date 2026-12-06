@@ -1003,11 +1003,11 @@ function cachedSourceHost(session: OperationSession): ts.CompilerHost {
     _onError,
     shouldCreateNewSourceFile,
   ) => {
-    if (!existsSync(fileName)) {
+    const text = host.readFile(fileName);
+    if (text === undefined) {
       session.sourceFiles.delete(fileName);
       return undefined;
     }
-    const text = readFileSync(fileName, "utf8");
     const context = parseContext(languageVersionOrOptions);
     const cached = session.sourceFiles.get(fileName);
     if (

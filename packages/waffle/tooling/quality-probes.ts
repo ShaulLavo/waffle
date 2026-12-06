@@ -195,6 +195,7 @@ try {
   process.removeListener("SIGINT", stop);
   process.removeListener("SIGTERM", stop);
 }
+checkStopped();
 
 /** Copies the owners map with rows added to the table under each heading. */
 async function seededMap(rows: Record<string, string>): Promise<string> {
@@ -834,7 +835,9 @@ async function runtimeImportProbes(): Promise<void> {
   checkStopped();
   const documented = ["signal", "signal_mask", "spawn"];
   const standalone = await workerProcSnapshot(false, documented);
+  checkStopped();
   const managed = await workerProcSnapshot(true, documented);
+  checkStopped();
   const liveSites = attributeProcBindings(managed, standalone.afterLinked, documented);
   const hasSite = (sites: readonly { name: string; at: string }[], name: string, at: string) =>
     sites.some((site) => site.name === name && site.at === at);
@@ -1191,13 +1194,19 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     "handles ProbeOp.A with no production sender",
   );
 
-  // Restore the passing dependency before removing caller reachability from the manifest.
+  // Restore the passing dependency, verify UTF-16LE BOM decoding matches the default compiler host,
+  // then remove caller reachability from the manifest.
   await writeFile(
     join(modeDir, "package.json"),
     JSON.stringify({ name: "mode-dep", type: "module", types: "./index.d.ts" }),
   );
+  const utf16Declaration = 'export type { CondClient as DepClient } from "cond-dep";\n';
+  await writeFile(
+    join(modeDir, "index.d.ts"),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Declaration, "utf16le")]),
+  );
   await assertOwnersParity(
-    "restored reachable dependency before manifest flip",
+    "restored reachable dependency encoded as UTF-16LE with BOM",
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
     0,
   );
