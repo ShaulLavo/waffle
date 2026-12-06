@@ -2,6 +2,7 @@ import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { Wasi } from "../core/wasi.ts";
+import { installLibcProfile } from "../core/wasi/libc-profile.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
 import { DescriptorTable, type Stream } from "../core/descriptors.ts";
 import {
@@ -411,6 +412,7 @@ function runBadCwdStartupCase(
     sleep() {},
   });
   try {
+    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
     const instance = new WebAssembly.Instance(module, wasi.imports(module));
     instanceMemory = instance.exports.memory as WebAssembly.Memory;
     return { exit: wasi.start(instance), stdout: stdout.join("") };

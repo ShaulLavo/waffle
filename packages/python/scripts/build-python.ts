@@ -300,7 +300,7 @@ export function pythonAuditScript(
 import assert from "node:assert/strict";
 import {resolve} from "node:path";
 import {readFileSync} from "node:fs";
-import {Wasi,SharedFilesystem,VfsRuntimeClient} from ${JSON.stringify(pathToFileURL(bundle.api).href)};
+import {Wasi,installLibcProfile,SharedFilesystem,VfsRuntimeClient} from ${JSON.stringify(pathToFileURL(bundle.api).href)};
 import {installNodeWorkers,liveNodeWorkers,stopNodeWorkers} from ${JSON.stringify(pathToFileURL(nodeWorkerHost).href)};
 import {commandCwdImport} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
 const output=process.argv[1];
@@ -325,6 +325,7 @@ function run(fixture) {
   const env={PYTHONDONTWRITEBYTECODE:"1",...(fixture.env??{})};
   const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:{cwd:commandCwdImport(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc.cwd");return memory;},cwd)}},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
   try {
+    if(wasi.needsFilesystemExtension(module))installLibcProfile(wasi);
     const imports=wasi.imports(module);
     for(const entry of WebAssembly.Module.imports(module)) {
       assert.equal(entry.kind,"function");
@@ -373,6 +374,7 @@ export async function bundlePythonAudit(work: string): Promise<PythonAuditBundle
     stdin: {
       contents: [
         `export { Wasi } from ${JSON.stringify(resolve(waffleSourceRoot, "core/wasi.ts"))};`,
+        `export { installLibcProfile } from ${JSON.stringify(resolve(waffleSourceRoot, "core/wasi/libc-profile.ts"))};`,
         `export { SharedFilesystem } from ${JSON.stringify(resolve(waffleSourceRoot, "browser/shared-fs.ts"))};`,
         `export { VfsRuntimeClient } from ${JSON.stringify(resolve(waffleSourceRoot, "vfs/runtime-bridge.ts"))};`,
       ].join("\n"),

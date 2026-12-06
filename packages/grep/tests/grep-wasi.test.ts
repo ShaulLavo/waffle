@@ -5,6 +5,7 @@ import { createRuntime } from "@waffle-os/runtime";
 import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import type { Stream } from "../../waffle/core/descriptors.ts";
 import { Wasi } from "../../waffle/core/wasi.ts";
+import { installLibcProfile } from "../../waffle/core/wasi/libc-profile.ts";
 import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
 import {
   runFamilyAcceptance,
@@ -1119,6 +1120,7 @@ function runDirectGrepWithFaultyStdin(
     sleep() {},
   });
   try {
+    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
     const instance = new WebAssembly.Instance(module, wasi.imports(module));
     memory = instance.exports.memory as WebAssembly.Memory;
     const status = wasi.start(instance);
