@@ -5,7 +5,7 @@ import { GpuConnection } from "../../../browser/gpu/scheduler.js";
 import { RecordRing } from "../../../browser/gpu/ring.js";
 import { PayloadDirectory } from "../../../browser/gpu/payload.js";
 import { ServiceCredit } from "../../../browser/gpu/protocol.js";
-import { LogicalAppend } from "../../../browser/gpu/transport.js";
+import { publishReplayed } from "./publish.js";
 import { nativeObject } from "../../../browser/gpu/lowering.js";
 import {
   WireReader,
@@ -70,17 +70,7 @@ class AsyncNativeRig {
     this.publish(encodeGpuCommand(gpuStream, name, fields));
   }
   publish(bytes: Uint8Array): void {
-    const append = new LogicalAppend(this.connection.commands, bytes);
-    try {
-      for (let turn = 0; turn < 100000; turn++) {
-        const state = append.advance();
-        this.connection.slice();
-        if (state === "terminal" || (state === "done" && !this.connection.replay.busy)) return;
-      }
-      throw new Error("Async control publication exceeded bound");
-    } finally {
-      if (this.connection.state.kind === "terminal") append.cancel();
-    }
+    publishReplayed(this.connection, bytes);
   }
   buffer(id: number, usage: number, mapped = false): void {
     this.call("device.create_buffer", {

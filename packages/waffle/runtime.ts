@@ -145,6 +145,7 @@ export type RuntimeFilesystem = Omit<
   | "bindSpawnPort"
   | "fenceSpawnPort"
   | "releaseLanes"
+  | "reapProcess"
   | "createPrivateIdentity"
   | "exposeProcess"
   | "abandon"
@@ -892,7 +893,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
-          reap: (identity) => filesystem.reap(identity),
+          reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
           stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),

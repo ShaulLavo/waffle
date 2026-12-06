@@ -15,9 +15,114 @@ import { shutdownDeadlinePagePath } from "./fixtures/shutdown-deadline-page.js";
 /** A deadline no other timer in these runtimes uses, so the spy below sees only its own. */
 const DEADLINE_MS = 37;
 const ownerKey = Symbol.for("waffle.runtime.owner");
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const restore of restores.splice(0).reverse()) restore();
+const initialGlobals = {
+  indexedDB: Object.getOwnPropertyDescriptor(globalThis, "indexedDB"),
+  IDBKeyRange: Object.getOwnPropertyDescriptor(globalThis, "IDBKeyRange"),
+  navigatorDescriptor: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  navigator: globalThis.navigator,
+  navigatorLocks: globalThis.navigator?.locks,
+  setTimeout: globalThis.setTimeout,
+  clearTimeout: globalThis.clearTimeout,
+  broadcastAddEventListener: Object.getOwnPropertyDescriptor(
+    BroadcastChannel.prototype,
+    "addEventListener",
+  ),
+  broadcastClose: BroadcastChannel.prototype.close,
+};
+const TEARDOWN_STEP_MS = 1_500;
+const resourceRestores: (() => unknown)[] = [];
+const globalRestores: (() => void)[] = [];
+
+/** Verify every patched global, storage hook and runtime owner guard returned to its initial state. */
+function assertGlobalsRestored(): void {
+  expect(Object.getOwnPropertyDescriptor(globalThis, "indexedDB")).toEqual(
+    initialGlobals.indexedDB,
+  );
+  expect(Object.getOwnPropertyDescriptor(globalThis, "IDBKeyRange")).toEqual(
+    initialGlobals.IDBKeyRange,
+  );
+  expect(Object.getOwnPropertyDescriptor(globalThis, "navigator")).toEqual(
+    initialGlobals.navigatorDescriptor,
+  );
+  expect(globalThis.navigator).toBe(initialGlobals.navigator);
+  expect(globalThis.navigator?.locks).toBe(initialGlobals.navigatorLocks);
+  expect(globalThis.setTimeout).toBe(initialGlobals.setTimeout);
+  expect(globalThis.clearTimeout).toBe(initialGlobals.clearTimeout);
+  expect(Object.getOwnPropertyDescriptor(BroadcastChannel.prototype, "addEventListener")).toEqual(
+    initialGlobals.broadcastAddEventListener,
+  );
+  expect(BroadcastChannel.prototype.close).toBe(initialGlobals.broadcastClose);
+  expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
+}
+
+/** Bound one teardown step with the native timer so a hung disposer never skips outer restores. */
+function withTeardownCap(work: Promise<unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = initialGlobals.setTimeout(
+      () => reject(new Error(`teardown step exceeded ${TEARDOWN_STEP_MS} ms`)),
+      TEARDOWN_STEP_MS,
+    );
+    work.then(
+      () => {
+        initialGlobals.clearTimeout(timer);
+        resolve();
+      },
+      (error: unknown) => {
+        initialGlobals.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function runTeardownStep(errors: unknown[], restore: () => unknown): Promise<void> {
+  try {
+    await withTeardownCap(Promise.resolve().then(restore));
+  } catch (error) {
+    errors.push(error);
+  }
+}
+
+function runSyncStep(errors: unknown[], restore: () => void): void {
+  try {
+    restore();
+  } catch (error) {
+    errors.push(error);
+  }
+}
+
+/** Install fake browser storage for one test and register its teardown before any other work runs. */
+function useFakeBrowserStorage() {
+  const storage = installFakeBrowserStorage();
+  globalRestores.push(() => storage.restore());
+  return storage;
+}
+
+/** Dispose a runtime or standalone filesystem on teardown; only expected failures opt out. */
+function trackDispose<T extends { dispose(): Promise<void> }>(
+  resource: T,
+  options: { readonly allowFailure?: boolean } = {},
+): T {
+  resourceRestores.push(() =>
+    options.allowFailure ? resource.dispose().catch(() => undefined) : resource.dispose(),
+  );
+  return resource;
+}
+
+afterEach(async () => {
+  const errors: unknown[] = [];
+  try {
+    for (const restore of resourceRestores.splice(0).reverse()) {
+      await runTeardownStep(errors, restore);
+    }
+  } finally {
+    for (const restore of globalRestores.splice(0).reverse()) {
+      runSyncStep(errors, restore);
+    }
+  }
+  runSyncStep(errors, assertGlobalsRestored);
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "teardown failed");
 });
 
 /** Record every shutdown deadline armed and cleared while the test runs. */
@@ -34,7 +139,7 @@ function watchDeadlines() {
     cleared.add(timer);
     clear(timer);
   }) as typeof clearTimeout;
-  restores.push(() => {
+  globalRestores.push(() => {
     globalThis.setTimeout = set;
     globalThis.clearTimeout = clear;
   });
@@ -51,10 +156,13 @@ function deadlineRuntime(onDispose?: (dispose: () => Promise<void>) => Promise<v
       if (onDispose) this.kernel.dispose = () => onDispose(dispose);
     }
   }
-  return createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Shutdown() as unknown as Worker },
-  });
+  return trackDispose(
+    createRuntime({
+      filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+      workers: { fs: () => new Shutdown() as unknown as Worker },
+    }),
+    { allowFailure: onDispose !== undefined },
+  );
 }
 
 /** A healthy in-realm kernel that records its shutdown request, its watch reads and its stop. */
@@ -73,10 +181,12 @@ function recordingKernel(events: string[]): () => Worker {
 /** A runtime over a healthy kernel that records its shutdown request and its stop. */
 function recordedRuntime(filesystem: { storage?: "memory" | "indexeddb"; name?: string } = {}) {
   const events: string[] = [];
-  const runtime = createRuntime({
-    filesystem: { storage: "memory", ...filesystem, shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: recordingKernel(events) },
-  });
+  const runtime = trackDispose(
+    createRuntime({
+      filesystem: { storage: "memory", ...filesystem, shutdownTimeoutMs: DEADLINE_MS },
+      workers: { fs: recordingKernel(events) },
+    }),
+  );
   return { runtime, events };
 }
 
@@ -156,10 +266,12 @@ test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, null, "1000"])(
 
 test("the longest timer delay is a valid shutdownTimeoutMs", async () => {
   const Kernel = kernelWorkerClass();
-  const runtime = createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: 2 ** 31 - 1 },
-    workers: { fs: () => new Kernel() as unknown as Worker },
-  });
+  const runtime = trackDispose(
+    createRuntime({
+      filesystem: { storage: "memory", shutdownTimeoutMs: 2 ** 31 - 1 },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+    }),
+  );
   await runtime.filesystem.ready();
   await runtime.dispose();
 });
@@ -184,11 +296,19 @@ test("a filesystem section open past the deadline never stops the healthy kernel
   const section = new FilesystemSection(identity);
   runtime.retainConsumer({ filesystem: identity, revoke() {}, async stop() {} });
   section.enter();
+  let entered = true;
+  const exitSection = () => {
+    if (!entered) return;
+    entered = false;
+    section.exit();
+  };
+  // Release the section before LIFO teardown awaits `runtime.dispose()`.
+  resourceRestores.push(exitSection);
   const disposal = runtime.dispose();
   // Disposal waits on guest code here, with every kernel request answered.
   await pastDeadline();
   events.push("section closed");
-  section.exit();
+  exitSection();
   await disposal;
   expect(events).toEqual(["section closed", "shutdown", "stop"]);
   expect(runtime.filesystem.state.status).toBe("disposed");
@@ -196,17 +316,18 @@ test("a filesystem section open past the deadline never stops the healthy kernel
 
 /** Hold `workspace`'s lock as another tab would, until the test ends. */
 async function otherOwnerHolds(workspace: string) {
-  const storage = installFakeBrowserStorage();
+  const storage = useFakeBrowserStorage();
   const held = Promise.withResolvers<void>();
   const granted = Promise.withResolvers<void>();
-  void storage.locks.request(workspaceLockName(workspace), {}, () => {
+  const lock = storage.locks.request(workspaceLockName(workspace), {}, () => {
     granted.resolve();
     return held.promise;
   });
-  restores.push(
-    () => storage.restore(),
-    () => held.resolve(),
-  );
+  globalRestores.push(() => held.resolve());
+  resourceRestores.push(async () => {
+    held.resolve();
+    await lock.catch(() => undefined);
+  });
   await granted.promise;
   return { release: () => held.resolve() };
 }
@@ -268,10 +389,13 @@ test("a kernel that cannot be asked to end its parked waits is failed, and dispo
       super.postMessage(message);
     }
   }
-  const runtime = createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Refusing() as unknown as Worker },
-  });
+  const runtime = trackDispose(
+    createRuntime({
+      filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+      workers: { fs: () => new Refusing() as unknown as Worker },
+    }),
+    { allowFailure: true },
+  );
   await runtime.filesystem.ready();
   // The disk mount waits on the other owner's workspace lock.
   const mount = outcome(
@@ -323,26 +447,28 @@ test.each(["before disposal", "from a disposal hook"])(
 );
 
 test("an undecided takeover consent is declined at disposal and never spends the deadline", async () => {
-  installFakeBrowserStorage();
+  useFakeBrowserStorage();
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "consent" });
   const events: string[] = [];
   const asked = Promise.withResolvers<void>();
   const answer = Promise.withResolvers<"release">();
-  const runtime = createRuntime({
-    mounts: [{ at: "/", type: "diskfs", workspace: id }],
-    filesystem: { shutdownTimeoutMs: DEADLINE_MS },
-    workspaceOwnership: {
-      // The page never decides while disposal runs; its late answer changes nothing.
-      onReleaseRequest: () => {
-        asked.resolve();
-        return answer.promise;
+  const runtime = trackDispose(
+    createRuntime({
+      mounts: [{ at: "/", type: "diskfs", workspace: id }],
+      filesystem: { shutdownTimeoutMs: DEADLINE_MS },
+      workspaceOwnership: {
+        // The page never decides while disposal runs; its late answer changes nothing.
+        onReleaseRequest: () => {
+          asked.resolve();
+          return answer.promise;
+        },
+        releaseTimeoutMs: DEADLINE_MS * 100,
       },
-      releaseTimeoutMs: DEADLINE_MS * 100,
-    },
-    workers: { fs: recordingKernel(events) },
-  });
-  restores.push(() => answer.resolve("release"));
+      workers: { fs: recordingKernel(events) },
+    }),
+  );
+  globalRestores.push(() => answer.resolve("release"));
   await runtime.filesystem.ready();
   await runtime.filesystem.writeFile("/kept.txt", "kept");
   const takeover = api.requestTakeover(id);
@@ -352,11 +478,25 @@ test("an undecided takeover consent is declined at disposal and never spends the
   answer.resolve("release");
   expect(await takeover).toEqual({ status: "busy", reason: "declined" });
   // The final sync ran: a successor reads what the runtime wrote.
-  const session = await api.open(id, { writable: false });
+  const openSession = api.open(id, { writable: false });
+  let sessionClosed = false;
+  const closeSession = async () => {
+    if (sessionClosed) return;
+    sessionClosed = true;
+    const opened = await openSession.catch(() => undefined);
+    if (opened) await opened.close();
+  };
+  resourceRestores.push(closeSession);
+  const session = await openSession;
   expect(new TextDecoder().decode((await session.filesystem.readFile("kept.txt")).bytes)).toBe(
     "kept",
   );
-  await session.close();
+  await closeSession();
+});
+
+test("fake browser storage and navigator.locks are restored after takeover consent", () => {
+  assertGlobalsRestored();
+  expect(globalThis.navigator?.locks).toBe(initialGlobals.navigatorLocks);
 });
 
 test("a watch first read from a disposal hook ends, never failing on a released handle", async () => {
@@ -399,18 +539,20 @@ test("a standalone guest read parked on an empty pipe ends at disposal, never sp
   const events: string[] = [];
   const recording = recordingKernel(events);
   let started: KernelWorkerFake | undefined;
-  const filesystem = new SharedFilesystem({
-    storage: "memory",
-    shutdownTimeoutMs: DEADLINE_MS,
-    worker: () => {
-      const worker = recording();
-      started = worker as unknown as KernelWorkerFake;
-      return worker;
-    },
-  });
+  const filesystem = trackDispose(
+    new SharedFilesystem({
+      storage: "memory",
+      shutdownTimeoutMs: DEADLINE_MS,
+      worker: () => {
+        const worker = recording();
+        started = worker as unknown as KernelWorkerFake;
+        return worker;
+      },
+    }),
+  );
   await filesystem.ready();
   const guest = new VfsRuntimeClient(filesystem.fork());
-  restores.push(() => guest.dispose());
+  resourceRestores.push(() => guest.dispose());
   // The write end stays open, so only a write or a close could end this read.
   const [readFd] = await guest.client.pipe();
   const read = outcome(guest.client.readv(readFd, [new Uint8Array(1)]));

@@ -1,17 +1,23 @@
-# waffle-relay
+# Waffle relay
 
-An optional, authenticated outbound HTTP relay for Waffle, with one shared implementation for Node, Bun, and fixed-origin Cloudflare Workers.
+The Waffle relay lets browser guests open authenticated outbound TCP streams. The page supplies the connector and holds the relay token. The release server checks the page origin, token scope and destination policy before dialing.
 
-```ts
-import { createRelayFetch } from "waffle-relay";
-
-const relay = createRelayFetch({ endpoint, credential });
-const helper = network.createHelper({ ring, fetch: relay.fetch });
-// On shutdown, dispose the helper before closing the relay.
-helper.dispose();
-await relay.close();
+```sh
+npm install @waffle-os/relay
 ```
 
-`endpoint` and `credential` come from the trusted host application, never guest headers, environment variables, or URLs. No relay loads or runs unless the host explicitly imports and injects it.
+```ts
+import { createRelayConnect } from "@waffle-os/relay";
 
-See [configuration and limits](docs/reference.md) and [hosting](docs/hosting.md).
+const relay = createRelayConnect({
+  endpoint: "https://relay.example/",
+  getToken: () => requestScopedToken(),
+});
+const network = await runtime.network();
+const helper = network.createHelper({ ring, fetch: appFetch, connect: relay.connect });
+```
+
+Install the server from the [GitHub releases](https://github.com/ShaulLavo/waffle/releases) or use the published OCI image. The server carries TCP over WebSocket and optionally WebTransport.
+
+- [Client and server reference](docs/reference.md)
+- [Install and host the server](docs/hosting.md)

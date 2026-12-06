@@ -2,7 +2,7 @@ export type RelayMode = "selected" | "websocket" | "bad-certificate";
 export interface RelayBrowserConfig {
   readonly endpoint: string;
   readonly token: string;
-  readonly native: boolean;
+  readonly webtransport: boolean;
   readonly targets: Readonly<
     Record<"echo" | "ssl" | "refused" | "denied", { host: string; port: number }>
   >;

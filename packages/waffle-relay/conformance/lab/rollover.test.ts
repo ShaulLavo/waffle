@@ -70,12 +70,7 @@ row(
 const CHECKPOINT: Limits = checkpointLimits;
 
 /** Uses up a minute's attempts one stream at a time, then the next must be refused with its denial. */
-async function exhaust(
-  server: RunningServer,
-  token: string,
-  perMinute: number,
-  divergence: boolean,
-) {
+async function exhaust(server: RunningServer, token: string, perMinute: number) {
   const closes = () => server.logs.filter((entry) => entry.event === "close").length;
   const closed = closes();
   for (let i = 0; i < perMinute; i++) {
@@ -87,14 +82,13 @@ async function exhaust(
   const before = server.logs.length;
   expect((await attempt(server, token)).result, `attempt ${perMinute + 1}`).toBe("limit");
   await server.untilLog((logs) => logs.length > before, 5000);
-  expect(denialLogMismatch(server.logs.slice(before), "limit", divergence)).toBeUndefined();
+  expect(denialLogMismatch(server.logs.slice(before), "limit")).toBeUndefined();
 }
 
 row(
   "g3.a7-rollover",
   "A7 default (30 per minute) and checkpoint (12): the next attempt is refused undialled with its denial, and the next minute admits as many again",
   async (context) => {
-    const divergence = Boolean(context.divergence);
     const destination = await target(silent);
     const cases = [];
     for (const [label, limits, perMinute] of [
@@ -114,19 +108,16 @@ row(
     let firstAttempt = 0;
     for (const { server, token, perMinute } of cases) {
       firstAttempt = performance.now();
-      await exhaust(server, token, perMinute, divergence);
+      await exhaust(server, token, perMinute);
     }
     await Bun.sleep(Math.max(0, 61_000 - (performance.now() - firstAttempt)));
-    for (const { server, token, perMinute } of cases)
-      await exhaust(server, token, perMinute, divergence);
+    for (const { server, token, perMinute } of cases) await exhaust(server, token, perMinute);
     for (const { server } of cases) await expectClean(server);
     await expectClean(cases[0]!.server, [destination]);
     expect(destination.accepted).toHaveLength(2 * (30 + 12));
     for (const { server, perMinute } of cases) {
       await server.stop();
-      expect(
-        admissionLogMismatch(server.logs, 2 * perMinute, "limit", divergence, 2),
-      ).toBeUndefined();
+      expect(admissionLogMismatch(server.logs, 2 * perMinute, "limit", 2)).toBeUndefined();
     }
   },
   150_000,

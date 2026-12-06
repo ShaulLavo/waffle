@@ -124,7 +124,8 @@ test("consumer verifies the exact same-run artifact and never builds xargs or ne
 
 test("network and singular libc caches are shared exactly and native compilation stays one lane", () => {
   const gateSteps = steps(jobs.core);
-  const network = gateSteps.find((step) => step.id === "network-artifact");
+  const artifactSteps = steps(jobs.artifacts);
+  const network = artifactSteps.find((step) => step.id === "network-artifact");
   const libc = steps(producer).find((step) => step.id === "libc");
   const gateLibc = gateSteps.find((step) => step.id === "wasi-libc-cache");
   assert.equal(record(gateLibc?.with).path, record(libc?.with).path);

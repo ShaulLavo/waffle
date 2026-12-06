@@ -20,3 +20,6 @@ export function testCap(children = 1, limitMs = CHILD_LIMIT_MS): number {
 
 /** The default for every test in a file that starts subprocesses: one child at a time. */
 export const SUBPROCESS_TEST_MS = testCap();
+
+/** The cap for building the relay server once per test file; a cold release build takes minutes. */
+export const RELAY_BUILD_MS = 600_000;
