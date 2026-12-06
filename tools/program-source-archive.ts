@@ -41,7 +41,6 @@ import {
   programOptimizationPolicy,
   programOptimizer,
 } from "./program-optimize.ts";
-import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "./program-build-tools.ts";
 
 const localCommandTimeoutMs = 120_000;
 const defaultRepoUpstreamCache = resolve(import.meta.dirname, "../.build/upstream-cache");

@@ -83,7 +83,7 @@ test("WASI compile and link execution carries the shared exnref setjmp flags", (
   );
   assert.deepEqual(
     compileCall.args.slice(-expectedSjljLinkFlags.length - 1),
-    Array.from(expectedSjljLinkFlags).concat(["-lm"]),
+    Array.from<string>(expectedSjljLinkFlags).concat(["-lm"]),
   );
   assert.ok(compileCall.args.includes(fixture.config.commandCwdObject));
   assert.deepEqual(checks, [
