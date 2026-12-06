@@ -194,7 +194,6 @@ async function fixture(
     descriptors.dispose();
   });
   const dispose = async () => {
-    disarm();
     try {
       await broker.dispose().catch((error) => errors.push(error));
     } finally {
@@ -202,6 +201,7 @@ async function fixture(
       for (const connection of connections) connection.dispose();
       descriptors.dispose();
       restoreWorker();
+      disarm();
     }
   };
   restoreWorker = swapGlobalWorker(EmbeddingWorker);

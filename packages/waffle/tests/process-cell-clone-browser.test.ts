@@ -27,9 +27,9 @@ for (const job of [false, true]) {
       await browserStaleCellClone(job);
       expect(workers).toHaveLength(1);
     } finally {
-      disarm();
       restoreWorker();
       await stopWorkers();
+      disarm();
     }
   });
 }

@@ -33,8 +33,8 @@ test("the exact page-evaluate Worker wrapper has no module-scoped runtime depend
     expect(timer.mock.calls[0]?.[1]).toBe(storageWorkerTimeoutMs);
     expect(ReplyWorker.terminated).toBe(1);
   } finally {
-    disarmTimer();
     timer.mockRestore();
     restoreWorker();
+    disarmTimer();
   }
 });

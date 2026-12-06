@@ -2130,7 +2130,6 @@ for (const completion of [
         expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
       }
     } finally {
-      disarm();
       releaseAdapter();
       releaseFilesystem();
       releaseControllerFilesystem();
@@ -2140,6 +2139,7 @@ for (const completion of [
       } finally {
         for (const port of channels) port.close();
         restoreWorker();
+        disarm();
       }
     }
   });

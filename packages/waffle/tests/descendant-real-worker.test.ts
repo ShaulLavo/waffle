@@ -249,6 +249,7 @@ async function fixture() {
   let attachment: TerminalAttachment | undefined;
   let unsubscribe = () => {};
   let restoreWorker = () => {};
+  let disarm = () => {};
   function releaseResources() {
     for (const port of ports) port.close();
     descriptors.dispose();
@@ -256,8 +257,9 @@ async function fixture() {
     display.close("disposed");
     members.clear();
     restoreWorker();
+    disarm();
   }
-  const disarm = onAbandonedTest(async () => {
+  disarm = onAbandonedTest(() => {
     restoreWorker();
     fence.resolve();
     for (const index of [4, 5]) {
@@ -270,7 +272,6 @@ async function fixture() {
     releaseResources();
   });
   async function dispose() {
-    disarm();
     fence.resolve();
     for (const index of [4, 5]) {
       Atomics.store(markers, index, 1);

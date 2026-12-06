@@ -238,9 +238,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
     expect(tracked.closed.size).toBe(3);
     expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
-    disarmPorts();
     tracked.restore();
     restoreWorker();
+    disarmPorts();
   }
   expect(create().disposed).toBe(false);
 });

@@ -155,13 +155,13 @@ async function fixture(
   };
   const disarm = onAbandonedTest(releaseResources);
   async function dispose() {
-    disarm();
     restoreWorker();
     try {
       descriptors.dispose();
       await broker.dispose();
     } finally {
       for (const port of ports) port.close();
+      disarm();
     }
   }
   restoreWorker = swapGlobalWorker(TestWorker);

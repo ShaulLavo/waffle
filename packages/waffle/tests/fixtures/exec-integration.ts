@@ -401,7 +401,6 @@ export async function runExecIntegration(options: {
       budgetBytes: reservations.snapshot().budgetBytes,
     };
   } finally {
-    disarm();
     try {
       await broker.dispose();
     } finally {
@@ -411,6 +410,7 @@ export async function runExecIntegration(options: {
       for (const port of ports) port.close();
       reservations.dispose();
       restoreWorker();
+      disarm();
     }
   }
 }

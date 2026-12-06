@@ -201,9 +201,9 @@ test("termination of the last connection settles earlier unacknowledged drops wi
       { status: "rejected", reason: failure },
     ]);
   } finally {
-    disarmGate();
     gate.resolve();
     restoreNested();
+    disarmGate();
   }
 });
 

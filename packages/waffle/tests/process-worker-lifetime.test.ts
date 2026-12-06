@@ -97,16 +97,16 @@ for (const delayed of [false, true])
       },
     );
     let runtime: ReturnType<typeof createRuntime> | undefined;
-    const teardown = async () => {
+    const stopAllWorkers = () =>
+      Promise.all(
+        allWorkers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+      );
+    const disarm = onAbandonedTest(async () => {
       restoreWorker();
       release.resolve();
-      try {
-        await runtime?.dispose();
-      } finally {
-        await Promise.all(allWorkers.map((worker) => worker.terminate()));
-      }
-    };
-    const disarm = onAbandonedTest(teardown);
+      await stopAllWorkers();
+      await runtime?.dispose().catch(() => {});
+    });
     try {
       runtime = createRuntime({
         workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
@@ -128,7 +128,13 @@ for (const delayed of [false, true])
       expect(workers[0]!.onmessage).toBeNull();
       expect(workers[0]!.onerror).toBeNull();
     } finally {
-      disarm();
-      await teardown();
+      restoreWorker();
+      release.resolve();
+      try {
+        await runtime?.dispose();
+      } finally {
+        await stopAllWorkers();
+        disarm();
+      }
     }
   });

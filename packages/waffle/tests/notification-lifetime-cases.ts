@@ -201,8 +201,8 @@ function controlTermination(helperUrl: string, fail: boolean) {
       fence = value;
     },
     restore() {
-      disarm();
       restoreWorker();
+      disarm();
     },
   };
 }

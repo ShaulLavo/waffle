@@ -150,7 +150,6 @@ test("host callback failure confirms and physically closes a worker blocked in N
     expect(reaps).toBe(0);
     expect(controlLoad(workerProcessState(transport).confirmed, 0)).toBe(1);
   } finally {
-    disarm();
     try {
       descriptors.dispose();
       await broker.dispose();
@@ -158,6 +157,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
     } finally {
       for (const port of ports) port.close();
       restoreWorker();
+      disarm();
     }
   }
 });

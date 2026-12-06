@@ -117,13 +117,13 @@ async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void
   };
   const disarm = onAbandonedTest(releaseResources);
   const dispose = async () => {
-    disarm();
     try {
       for (const entry of descriptors) entry.dispose();
       await broker.dispose();
     } finally {
       for (const port of ports) port.close();
       restoreWorker();
+      disarm();
     }
   };
   const clientFor = (

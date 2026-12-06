@@ -274,7 +274,6 @@ export async function runCommandCwdIntegration(
     await bounded(record.stopping!.complete);
     return { result, output: chunks.join(""), errors };
   } finally {
-    disarmOwners();
     try {
       await broker.dispose();
     } finally {
@@ -283,6 +282,7 @@ export async function runCommandCwdIntegration(
       for (const dispose of disposals) dispose();
       reservations.dispose();
       restoreWorkers();
+      disarmOwners();
     }
   }
 }

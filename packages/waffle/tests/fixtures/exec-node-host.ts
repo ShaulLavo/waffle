@@ -33,7 +33,7 @@ export function installExecNodeWorkers(): () => void {
     Promise.all(Array.from(created, (worker) => worker.terminate())),
   );
   return () => {
-    disarm();
     restoreWorker();
+    disarm();
   };
 }

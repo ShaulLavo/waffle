@@ -1,56 +1,160 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
+import { drainGlobalWorkerRestores } from "./helpers/global-worker.js";
 import {
   onAbandonedTest,
   realGlobalWorker,
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 useGlobalWorkerRestore();
+
+const testWorkerHelperUrl = new URL("./helpers/test-worker.ts", import.meta.url).href;
+const globalWorkerHelperUrl = new URL("./helpers/global-worker.ts", import.meta.url).href;
 
 class FakeWorkerA {}
 class FakeWorkerB {}
 class FakeWorkerC {}
 
-let staleRestoreFromAbandoned: (() => void) | undefined;
-const abandonedEvents: string[] = [];
-
-test("abandoned swap and cleanup stay active until the test ends", () => {
-  staleRestoreFromAbandoned = swapGlobalWorker(FakeWorkerA);
-  onAbandonedTest(() => {
-    abandonedEvents.push("abandoned-cleanup");
+async function runTempBunTest(source: string): Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  const dir = await mkdtemp(join(tmpdir(), "waffle-worker-restore-"));
+  const file = join(dir, "case.test.ts");
+  await writeFile(file, source, "utf8");
+  const child = Bun.spawn([process.execPath, "test", file], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: CHILD_LIMIT_MS,
+    killSignal: "SIGKILL",
   });
-  expect(globalThis.Worker).toBe(FakeWorkerA as unknown as typeof Worker);
-});
-
-test("after an abandoned swap, the next test gets the real Worker and stale restore is a no-op", () => {
-  expect(globalThis.Worker).toBe(realGlobalWorker);
-  expect(abandonedEvents).toEqual(["abandoned-cleanup"]);
-
-  const restoreB = swapGlobalWorker(FakeWorkerB);
   try {
-    expect(globalThis.Worker).toBe(FakeWorkerB as unknown as typeof Worker);
-    // A zombie finally block from an abandoned test must not overwrite a later test's swap.
-    staleRestoreFromAbandoned?.();
-    expect(globalThis.Worker).toBe(FakeWorkerB as unknown as typeof Worker);
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr };
+  } finally {
+    child.kill();
+    await child.exited;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function runBunEval(script: string): Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  const child = Bun.spawn([process.execPath, "--eval", script], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: CHILD_LIMIT_MS,
+    killSignal: "SIGKILL",
+  });
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr };
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+}
+
+test("after an abandoned swap on timeout, the next test gets the real Worker and stale restore is a no-op", async () => {
+  const result = await runTempBunTest(`
+import { expect, test } from "bun:test";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from ${JSON.stringify(testWorkerHelperUrl)};
+
+useGlobalWorkerRestore();
+
+class FakeA {}
+class FakeB {}
+let staleRestore: (() => void) | undefined;
+let finallyRan = false;
+const events: string[] = [];
+
+test("times out without running finally", async () => {
+  staleRestore = swapGlobalWorker(FakeA);
+  onAbandonedTest(() => {
+    events.push("abandoned-cleanup");
+  });
+  expect(globalThis.Worker).toBe(FakeA as unknown as typeof Worker);
+  try {
+    await new Promise(() => {});
+  } finally {
+    finallyRan = true;
+  }
+}, 50);
+
+test("recovers real Worker and ignores stale restore", () => {
+  expect(finallyRan).toBe(false);
+  expect(globalThis.Worker).toBe(realGlobalWorker);
+  expect(events).toEqual(["abandoned-cleanup"]);
+  const restoreB = swapGlobalWorker(FakeB);
+  try {
+    expect(globalThis.Worker).toBe(FakeB as unknown as typeof Worker);
+    staleRestore?.();
+    expect(globalThis.Worker).toBe(FakeB as unknown as typeof Worker);
   } finally {
     restoreB();
   }
   expect(globalThis.Worker).toBe(realGlobalWorker);
 });
+`);
+  const combined = `${result.stdout}\n${result.stderr}`;
+  expect(result.exitCode).toBe(1);
+  expect(combined).toContain("timed out after 50ms");
+  expect(combined).toContain("recovers real Worker and ignores stale restore");
+  expect(combined).toContain("1 pass");
+  expect(combined).toContain("1 fail");
+});
 
-test("abandoned defineProperty swap stays installed until the test ends", () => {
-  swapGlobalWorker(FakeWorkerA, { defineProperty: true });
-  expect(globalThis.Worker).toBe(FakeWorkerA as unknown as typeof Worker);
+test("after an abandoned defineProperty swap, the next test gets the real writable Worker", async () => {
+  const result = await runTempBunTest(`
+import { expect, test } from "bun:test";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from ${JSON.stringify(testWorkerHelperUrl)};
+
+useGlobalWorkerRestore();
+
+class FakeDefined {}
+
+test("leaves defineProperty swap installed", () => {
+  swapGlobalWorker(FakeDefined, { defineProperty: true });
+  expect(globalThis.Worker).toBe(FakeDefined as unknown as typeof Worker);
   expect(Object.getOwnPropertyDescriptor(globalThis, "Worker")?.configurable).toBe(true);
 });
 
-test("after an abandoned defineProperty swap, the next test gets the real writable Worker", () => {
+test("starts from real writable Worker", () => {
   expect(globalThis.Worker).toBe(realGlobalWorker);
   expect(Object.getOwnPropertyDescriptor(globalThis, "Worker")?.writable).toBe(true);
+});
+`);
+  expect(result.exitCode).toBe(0);
+  expect(`${result.stdout}\n${result.stderr}`).toContain("2 pass");
 });
 
 test("nested, sequential, out-of-order and repeated restores keep the real Worker intact", () => {
@@ -82,9 +186,47 @@ test("nested, sequential, out-of-order and repeated restores keep the real Worke
   expect(Object.getOwnPropertyDescriptor(globalThis, "Worker")?.writable).toBe(true);
 });
 
-const orderingEvents: string[] = [];
+test("read-only outer descriptor under an inner swap restores exact descriptor and deletes absent Worker", async () => {
+  const result = await runBunEval(`
+import assert from "node:assert/strict";
+delete globalThis.Worker;
+assert.equal("Worker" in globalThis, false);
 
-test("abandoned cleanups can be disarmed and fail independently", () => {
+const { swapGlobalWorker } = await import(${JSON.stringify(globalWorkerHelperUrl)});
+class OuterWorker {}
+class InnerWorker {}
+
+const restoreOuter = swapGlobalWorker(OuterWorker, { defineProperty: true });
+const outerBefore = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+assert.equal(outerBefore?.value, OuterWorker);
+assert.equal(outerBefore?.writable, false);
+assert.equal(outerBefore?.enumerable, false);
+assert.equal(outerBefore?.configurable, true);
+
+const restoreInner = swapGlobalWorker(InnerWorker);
+const innerDesc = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+assert.equal(innerDesc?.value, InnerWorker);
+assert.equal(innerDesc?.writable, true);
+
+restoreInner();
+const outerAfter = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+assert.equal(outerAfter?.value, OuterWorker);
+assert.equal(outerAfter?.writable, false);
+assert.equal(outerAfter?.enumerable, false);
+assert.equal(outerAfter?.configurable, true);
+
+restoreOuter();
+assert.equal("Worker" in globalThis, false);
+assert.equal(Object.getOwnPropertyDescriptor(globalThis, "Worker"), undefined);
+`);
+  expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+    exitCode: 0,
+    stderr: "",
+  });
+});
+
+test("abandoned cleanups run in LIFO order, skip disarmed entries and isolate errors", async () => {
+  const orderingEvents: string[] = [];
   onAbandonedTest(() => {
     orderingEvents.push("first");
   });
@@ -100,16 +242,47 @@ test("abandoned cleanups can be disarmed and fail independently", () => {
     orderingEvents.push("async-last");
   });
   disarmSecond();
+
+  await drainGlobalWorkerRestores();
+  expect(orderingEvents).toEqual(["async-last", "throwing", "first"]);
 });
 
-test("abandoned cleanups run in LIFO order, skip disarmed entries and isolate errors", () => {
-  expect(orderingEvents).toEqual(["async-last", "throwing", "first"]);
+test("hung cleanup hits step cap without skipping older callbacks or Worker restoration when setTimeout is spied", async () => {
+  const events: string[] = [];
+  const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+    (() => 0) as unknown as typeof setTimeout,
+  );
+  try {
+    swapGlobalWorker(FakeWorkerA);
+    onAbandonedTest(() => {
+      events.push("older-cleanup");
+    });
+    onAbandonedTest(async () => {
+      events.push("hung-started");
+      await new Promise(() => {});
+    });
+
+    let caught: unknown;
+    try {
+      await drainGlobalWorkerRestores(40);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("timed out after 40ms");
+    expect(events).toEqual(["hung-started", "older-cleanup"]);
+    expect(globalThis.Worker).toBe(realGlobalWorker);
+  } finally {
+    timerSpy.mockRestore();
+  }
 });
 
 // Audit guard: catches accidental direct mutations of `globalThis.Worker` inside Bun test files
 // and in-process shared fixtures, and ensures every test file that swaps `globalThis.Worker`
-// directly or via a shared fixture calls `useGlobalWorkerRestore()`.
-// Non-goals: obfuscated or reflected spellings outside plain assignments and defineProperty calls.
+// directly or via a shared fixture calls `useGlobalWorkerRestore()` as a top-level statement.
+// Non-goals: computed strings or obfuscated reflection outside plain assignments, delete,
+// Object.defineProperty/defineProperties/assign and Reflect.defineProperty/set/deleteProperty.
 
 type AstNode = Record<string, unknown>;
 
@@ -128,73 +301,244 @@ function isNode(value: unknown): value is AstNode {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isGlobalWorkerMember(node: unknown): boolean {
-  if (!isNode(node) || node.type !== "MemberExpression") return false;
-  if (!isNode(node.object) || node.object.type !== "Identifier") return false;
-  if (node.object.name !== "globalThis") return false;
-  if (!node.computed) return isNode(node.property) && node.property.name === "Worker";
+function unwrapExpression(node: unknown): unknown {
+  let current = node;
+  while (isNode(current)) {
+    const kind = current.type;
+    if (
+      kind === "ParenthesizedExpression" ||
+      kind === "TSAsExpression" ||
+      kind === "TSSatisfiesExpression" ||
+      kind === "TSNonNullExpression"
+    ) {
+      current = current.expression;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function identifierName(node: unknown): string | undefined {
+  const inner = unwrapExpression(node);
+  if (!isNode(inner) || inner.type !== "Identifier") return undefined;
+  return typeof inner.name === "string" ? inner.name : undefined;
+}
+
+function isWorkerPropertyKey(node: unknown, computed: boolean): boolean {
+  if (!isNode(node)) return false;
+  if (!computed) {
+    return (
+      (node.type === "Identifier" && node.name === "Worker") ||
+      (node.type === "Literal" && node.value === "Worker")
+    );
+  }
+  return node.type === "Literal" && node.value === "Worker";
+}
+
+function isGlobalAlias(node: unknown, aliases: ReadonlySet<string>): boolean {
+  const target = identifierName(node);
+  return target !== undefined && aliases.has(target);
+}
+
+function isGlobalWorkerMember(node: unknown, aliases: ReadonlySet<string>): boolean {
+  const inner = unwrapExpression(node);
+  if (!isNode(inner) || inner.type !== "MemberExpression") return false;
+  if (!isGlobalAlias(inner.object, aliases)) return false;
+  return isWorkerPropertyKey(inner.property, inner.computed === true);
+}
+
+function objectLiteralHasWorkerKey(node: unknown): boolean {
+  if (!isNode(node) || node.type !== "ObjectExpression" || !Array.isArray(node.properties)) {
+    return false;
+  }
+  for (const prop of node.properties) {
+    if (!isNode(prop) || prop.type !== "Property") continue;
+    if (isWorkerPropertyKey(prop.key, prop.computed === true)) return true;
+  }
+  return false;
+}
+
+function staticMemberMethod(callee: unknown): { object: string; method: string } | undefined {
+  if (!isNode(callee) || callee.type !== "MemberExpression" || callee.computed) return undefined;
+  const object = identifierName(callee.object);
+  const method = identifierName(callee.property);
+  if (!object || !method) return undefined;
+  return { object, method };
+}
+
+function isSingleKeyGlobalWorkerCall(
+  member: { object: string; method: string },
+  args: readonly unknown[],
+  aliases: ReadonlySet<string>,
+): boolean {
+  const isSingleKey =
+    (member.object === "Object" && member.method === "defineProperty") ||
+    (member.object === "Reflect" &&
+      (member.method === "defineProperty" ||
+        member.method === "set" ||
+        member.method === "deleteProperty"));
+  if (!isSingleKey || args.length < 2) return false;
+  if (!isGlobalAlias(args[0], aliases)) return false;
+  return isNode(args[1]) && args[1].type === "Literal" && args[1].value === "Worker";
+}
+
+function isObjectBagGlobalWorkerCall(
+  member: { object: string; method: string },
+  args: readonly unknown[],
+  aliases: ReadonlySet<string>,
+): boolean {
+  if (member.object !== "Object") return false;
+  if (member.method !== "assign" && member.method !== "defineProperties") return false;
+  if (args.length < 2 || !isGlobalAlias(args[0], aliases)) return false;
+  for (let index = 1; index < args.length; index++) {
+    if (objectLiteralHasWorkerKey(args[index])) return true;
+  }
+  return false;
+}
+
+function isGlobalWorkerMutationCall(node: AstNode, aliases: ReadonlySet<string>): boolean {
+  if (node.type !== "CallExpression" || !Array.isArray(node.arguments)) return false;
+  const member = staticMemberMethod(node.callee);
+  if (!member) return false;
   return (
-    isNode(node.property) && node.property.type === "Literal" && node.property.value === "Worker"
+    isSingleKeyGlobalWorkerCall(member, node.arguments, aliases) ||
+    isObjectBagGlobalWorkerCall(member, node.arguments, aliases)
   );
 }
 
-function isGlobalWorkerDefineCall(node: AstNode): boolean {
-  if (node.type !== "CallExpression" || !isNode(node.callee)) return false;
-  if (node.callee.type !== "MemberExpression" || node.callee.computed) return false;
-  if (!isNode(node.callee.object) || node.callee.object.type !== "Identifier") return false;
-  if (!isNode(node.callee.property)) return false;
-  const target = node.callee.object.name;
-  const method = node.callee.property.name;
-  const isDefine =
-    (target === "Object" && method === "defineProperty") ||
-    (target === "Reflect" && (method === "defineProperty" || method === "set"));
-  if (!isDefine || !Array.isArray(node.arguments) || node.arguments.length < 2) return false;
-  const first = node.arguments[0];
-  const second = node.arguments[1];
+function isHelperSpecifier(specifier: string): boolean {
   return (
-    isNode(first) &&
-    first.type === "Identifier" &&
-    first.name === "globalThis" &&
-    isNode(second) &&
-    second.type === "Literal" &&
-    second.value === "Worker"
+    specifier.endsWith("/global-worker.js") ||
+    specifier.endsWith("/global-worker.ts") ||
+    specifier.endsWith("/test-worker.js") ||
+    specifier.endsWith("/test-worker.ts")
   );
-}
-
-function isCallTo(node: AstNode, calleeName: string): boolean {
-  if (node.type !== "CallExpression" || !isNode(node.callee)) return false;
-  return node.callee.type === "Identifier" && node.callee.name === calleeName;
 }
 
 interface SourceInspection {
   directMutation: boolean;
   callsSwap: boolean;
-  callsUseRestore: boolean;
+  hasTopLevelUseRestore: boolean;
   readonly valueImports: string[];
+  readonly globalAliases: Set<string>;
+  readonly swapNames: Set<string>;
+  readonly restoreHookNames: Set<string>;
+  readonly helperNamespaces: Set<string>;
 }
 
-function recordImport(node: AstNode, valueImports: string[]): void {
+function recordImportBindings(node: AstNode, info: SourceInspection): void {
   if (node.importKind === "type") return;
   if (!isNode(node.source) || typeof node.source.value !== "string") return;
-  valueImports.push(node.source.value);
+  const specifier = node.source.value;
+  info.valueImports.push(specifier);
+  if (!isHelperSpecifier(specifier) || !Array.isArray(node.specifiers)) return;
+  for (const spec of node.specifiers) {
+    if (!isNode(spec)) continue;
+    const local = identifierName(spec.local);
+    if (!local) continue;
+    if (spec.type === "ImportNamespaceSpecifier") {
+      info.helperNamespaces.add(local);
+      continue;
+    }
+    if (spec.type !== "ImportSpecifier") continue;
+    const imported = identifierName(spec.imported);
+    if (imported === "swapGlobalWorker") info.swapNames.add(local);
+    if (imported === "useGlobalWorkerRestore") info.restoreHookNames.add(local);
+  }
+}
+
+function recordLocalAliases(node: AstNode, info: SourceInspection): void {
+  if (node.type === "VariableDeclarator") {
+    const local = identifierName(node.id);
+    if (!local) return;
+    const init = identifierName(node.init);
+    if (!init) return;
+    if (info.globalAliases.has(init)) info.globalAliases.add(local);
+    if (info.swapNames.has(init)) info.swapNames.add(local);
+    if (info.restoreHookNames.has(init)) info.restoreHookNames.add(local);
+    return;
+  }
+  if (node.type !== "AssignmentExpression") return;
+  const target = identifierName(node.left);
+  const right = identifierName(node.right);
+  if (!target || !right) return;
+  if (info.globalAliases.has(right)) info.globalAliases.add(target);
+  if (info.swapNames.has(right)) info.swapNames.add(target);
+  if (info.restoreHookNames.has(right)) info.restoreHookNames.add(target);
+}
+
+function isHelperFunctionCall(
+  node: unknown,
+  directNames: ReadonlySet<string>,
+  namespaces: ReadonlySet<string>,
+  exportedName: string,
+): boolean {
+  if (!isNode(node) || node.type !== "CallExpression") return false;
+  const direct = identifierName(node.callee);
+  if (direct && directNames.has(direct)) return true;
+  const member = staticMemberMethod(node.callee);
+  if (!member) return false;
+  return namespaces.has(member.object) && member.method === exportedName;
+}
+
+function collectBindings(program: AstNode, info: SourceInspection): void {
+  const stack: unknown[] = [program];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      for (let index = current.length - 1; index >= 0; index--) stack.push(current[index]);
+      continue;
+    }
+    if (!isNode(current)) continue;
+    if (current.type === "ImportDeclaration") {
+      recordImportBindings(current, info);
+      continue;
+    }
+    recordLocalAliases(current, info);
+    const values = Object.values(current);
+    for (let index = values.length - 1; index >= 0; index--) {
+      const value = values[index];
+      if (isNode(value) || Array.isArray(value)) stack.push(value);
+    }
+  }
+}
+
+function hasTopLevelRestoreCall(program: AstNode, info: SourceInspection): boolean {
+  if (!Array.isArray(program.body)) return false;
+  for (const statement of program.body) {
+    if (!isNode(statement) || statement.type !== "ExpressionStatement") continue;
+    if (
+      isHelperFunctionCall(
+        statement.expression,
+        info.restoreHookNames,
+        info.helperNamespaces,
+        "useGlobalWorkerRestore",
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function visitNode(node: AstNode, info: SourceInspection, stack: unknown[]): void {
-  if (node.type === "ImportDeclaration") {
-    recordImport(node, info.valueImports);
-    return;
-  }
-  if (node.type === "AssignmentExpression" && isGlobalWorkerMember(node.left)) {
+  if (node.type === "ImportDeclaration") return;
+  if (node.type === "AssignmentExpression" && isGlobalWorkerMember(node.left, info.globalAliases)) {
     info.directMutation = true;
   }
-  if (isGlobalWorkerDefineCall(node)) {
+  if (
+    node.type === "UnaryExpression" &&
+    node.operator === "delete" &&
+    isGlobalWorkerMember(node.argument, info.globalAliases)
+  ) {
     info.directMutation = true;
   }
-  if (isCallTo(node, "swapGlobalWorker")) {
+  if (isGlobalWorkerMutationCall(node, info.globalAliases)) {
+    info.directMutation = true;
+  }
+  if (isHelperFunctionCall(node, info.swapNames, info.helperNamespaces, "swapGlobalWorker")) {
     info.callsSwap = true;
-  }
-  if (isCallTo(node, "useGlobalWorkerRestore")) {
-    info.callsUseRestore = true;
   }
   for (const value of Object.values(node)) {
     if (isNode(value) || Array.isArray(value)) stack.push(value);
@@ -209,10 +553,17 @@ function inspectSource(filename: string, source: string): SourceInspection {
   const info: SourceInspection = {
     directMutation: false,
     callsSwap: false,
-    callsUseRestore: false,
+    hasTopLevelUseRestore: false,
     valueImports: [],
+    globalAliases: new Set(["globalThis"]),
+    swapNames: new Set(["swapGlobalWorker"]),
+    restoreHookNames: new Set(["useGlobalWorkerRestore"]),
+    helperNamespaces: new Set(),
   };
-  const stack: unknown[] = [parsed.program];
+  const program = parsed.program as unknown as AstNode;
+  collectBindings(program, info);
+  info.hasTopLevelUseRestore = hasTopLevelRestoreCall(program, info);
+  const stack: unknown[] = [program];
   while (stack.length > 0) {
     const current = stack.pop();
     if (Array.isArray(current)) {
@@ -284,27 +635,82 @@ function auditTestFile(
   return reachesSwap;
 }
 
-test("guard logic flags direct globalThis.Worker writes and missing restore hooks", () => {
-  expect(
-    inspectSource("bad-assign.test.ts", "globalThis.Worker = class {} as any;").directMutation,
-  ).toBe(true);
-  expect(
-    inspectSource(
-      "bad-define.test.ts",
-      'Object.defineProperty(globalThis, "Worker", { value: class {} });',
-    ).directMutation,
-  ).toBe(true);
+test("guard logic flags direct globalThis.Worker mutations, aliases and non-top-level restore hooks", () => {
+  const directMutations = [
+    "globalThis.Worker = class {} as unknown as typeof Worker;",
+    'globalThis["Worker"] = class {} as unknown as typeof Worker;',
+    'Object.defineProperty(globalThis, "Worker", { value: class {} });',
+    "Object.defineProperties(globalThis, { Worker: { value: class {} } });",
+    'Object.defineProperties(globalThis, { ["Worker"]: { value: class {} } });',
+    "Object.assign(globalThis, { Worker: class {} });",
+    'Object.assign(globalThis, { "Worker": class {} });',
+    "delete (globalThis as { Worker?: unknown }).Worker;",
+    "delete globalThis.Worker;",
+    'delete globalThis["Worker"];',
+    'Reflect.deleteProperty(globalThis, "Worker");',
+    'Reflect.set(globalThis, "Worker", class {});',
+    "const alias = globalThis; alias.Worker = class {} as unknown as typeof Worker;",
+    "const alias = globalThis; Object.assign(alias, { Worker: class {} });",
+    "const alias = globalThis; delete alias.Worker;",
+    "const first = globalThis; const second = first; second.Worker = class {} as unknown as typeof Worker;",
+  ];
+  for (const snippet of directMutations) {
+    expect(inspectSource("bad.test.ts", snippet).directMutation).toBe(true);
+  }
+
   expect(
     inspectSource("eval-string.test.ts", "const s = `globalThis.Worker = class {};`;")
       .directMutation,
   ).toBe(false);
+
+  const aliasedSwap = inspectSource(
+    "aliased-swap.test.ts",
+    'import { swapGlobalWorker as mySwap } from "./helpers/test-worker.js"; mySwap(class {});',
+  );
+  expect(aliasedSwap.callsSwap).toBe(true);
+  expect(aliasedSwap.hasTopLevelUseRestore).toBe(false);
+
+  const namespaceSwap = inspectSource(
+    "ns-swap.test.ts",
+    'import * as wh from "./helpers/test-worker.js"; wh.swapGlobalWorker(class {});',
+  );
+  expect(namespaceSwap.callsSwap).toBe(true);
+  expect(namespaceSwap.hasTopLevelUseRestore).toBe(false);
+
+  const nestedHook = inspectSource(
+    "nested-hook.test.ts",
+    "function setup() { useGlobalWorkerRestore(); } swapGlobalWorker(class {});",
+  );
+  expect(nestedHook.callsSwap).toBe(true);
+  expect(nestedHook.hasTopLevelUseRestore).toBe(false);
+
+  const conditionalHook = inspectSource(
+    "conditional-hook.test.ts",
+    "if (true) { useGlobalWorkerRestore(); } swapGlobalWorker(class {});",
+  );
+  expect(conditionalHook.hasTopLevelUseRestore).toBe(false);
+
   const ok = inspectSource(
     "good.test.ts",
     "useGlobalWorkerRestore(); const r = swapGlobalWorker(class {}); r();",
   );
   expect(ok.directMutation).toBe(false);
   expect(ok.callsSwap).toBe(true);
-  expect(ok.callsUseRestore).toBe(true);
+  expect(ok.hasTopLevelUseRestore).toBe(true);
+
+  const okAliased = inspectSource(
+    "good-aliased.test.ts",
+    'import { useGlobalWorkerRestore as init, swapGlobalWorker as swap } from "./helpers/test-worker.js"; init(); swap(class {});',
+  );
+  expect(okAliased.callsSwap).toBe(true);
+  expect(okAliased.hasTopLevelUseRestore).toBe(true);
+
+  const okNamespace = inspectSource(
+    "good-ns.test.ts",
+    'import * as wh from "./helpers/test-worker.js"; wh.useGlobalWorkerRestore(); wh.swapGlobalWorker(class {});',
+  );
+  expect(okNamespace.callsSwap).toBe(true);
+  expect(okNamespace.hasTopLevelUseRestore).toBe(true);
 });
 
 test("every test file and in-process fixture under tests/ swaps globalThis.Worker through the shared helper", () => {
@@ -326,7 +732,7 @@ test("every test file and in-process fixture under tests/ swaps globalThis.Worke
 
   for (const testFile of testFiles) {
     const reachesSwap = auditTestFile(testFile, inspectFile, directMutationOffenders);
-    if (reachesSwap && !inspectFile(testFile).callsUseRestore) {
+    if (reachesSwap && !inspectFile(testFile).hasTopLevelUseRestore) {
       missingRestoreHook.push(relative(testsRoot, testFile));
     }
   }

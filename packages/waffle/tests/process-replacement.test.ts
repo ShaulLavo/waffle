@@ -190,8 +190,8 @@ async function fixture(
   };
   const disarm = onAbandonedTest(stopHeld);
   const release = () => {
-    disarm();
     stopHeld();
+    disarm();
   };
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
@@ -2641,8 +2641,8 @@ function unwindTimers(options: { hold?: boolean } = {}) {
   };
   const disarm = onAbandonedTest(cleanup);
   const restore = () => {
-    disarm();
     cleanup();
+    disarm();
   };
   return {
     count: () => spy.mock.calls.filter((call) => call[1] === 1000).length,

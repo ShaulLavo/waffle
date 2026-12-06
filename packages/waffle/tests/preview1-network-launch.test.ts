@@ -215,7 +215,6 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       if (!failure) expect(Buffer.concat(output).toString()).toBe("waffle echo\n");
       if (!failure) expect(diagnostics).toEqual([]);
     } finally {
-      disarm();
       await broker.dispose();
       await Promise.all(workers.map((worker) => worker.terminate()));
       network.dispose();
@@ -224,6 +223,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       lanes.forEach((lane) => lane.dispose());
       reservations.dispose();
       restoreWorker();
+      disarm();
     }
   });
 

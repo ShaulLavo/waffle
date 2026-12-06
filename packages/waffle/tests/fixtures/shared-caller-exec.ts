@@ -577,7 +577,6 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       }),
     ]);
   } finally {
-    disarm();
     releaseGates();
     try {
       const disposing = runtime?.dispose();
@@ -589,6 +588,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       descriptorPipe?.close();
       await stopRemainingWorkers();
       restoreWorker();
+      disarm();
     }
     assert.equal(stopped.size, workers.length);
     if (!debt || mode === "adapter-handle-failure" || mode === "adapter-before-worker-failure")

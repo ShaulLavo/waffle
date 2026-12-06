@@ -253,15 +253,23 @@ export async function admissionControl(capacity = 16) {
   const disarm = onAbandonedTest(async () => {
     restoreWorker();
     releaseActors();
-    await stopWorkers();
+    try {
+      await Promise.all(
+        workers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+      );
+    } finally {
+      for (const port of ports) port.close();
+      for (const fds of descriptors) fds.dispose();
+      reservations.dispose();
+    }
   });
   const dispose = async () => {
-    disarm();
     releaseActors();
     try {
       await broker.dispose();
     } finally {
       await stopWorkers();
+      disarm();
     }
   };
   async function stopWorkers() {

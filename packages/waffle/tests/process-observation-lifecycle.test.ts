@@ -287,7 +287,6 @@ for (const mode of [
       if (mode !== "dispose-orphan")
         expect(result).toEqual({ kind: "signaled", code: 9, status: 137 });
     } finally {
-      disarm();
       release(1);
       release(2);
       stop.resolve();
@@ -301,6 +300,7 @@ for (const mode of [
         for (const port of ports) port.close();
         descriptors.dispose();
         restoreWorker();
+        disarm();
       }
     }
   }, 15000);

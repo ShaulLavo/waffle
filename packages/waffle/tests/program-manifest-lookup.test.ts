@@ -136,8 +136,8 @@ async function metadataOnly(
     expect(counts).toEqual({ source: 0, prepare: 0, launch: 0 });
     expect(owner.programs.status().every((entry) => entry.state.kind === "registered")).toBe(true);
   } finally {
-    disarmSpies();
     restoreSpies();
     restoreWorker();
+    disarmSpies();
   }
 }
