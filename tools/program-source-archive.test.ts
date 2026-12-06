@@ -2052,16 +2052,16 @@ describe("content-addressed corresponding source archive", () => {
     const licenseBody = Buffer.from("Prepared crate MIT license text\n", "utf8");
     const licenseSha = sha256(licenseBody);
     const preparedTar = createDeterministicTarGz([
-      { path: "linked-src/real-docs/LICENSE", bytes: licenseBody, mode: 0o644 },
+      { path: "..vendor/real-docs/LICENSE", bytes: licenseBody, mode: 0o644 },
       {
-        path: "linked-src/docs-link",
+        path: "..vendor/docs-link",
         bytes: Buffer.alloc(0),
         mode: 0o777,
         linkname: "real-docs",
       },
     ]);
-    const preparedPath = "prepared/packages/sed/linked-src.tar.gz";
-    const refPath = "packages/sed/linked-src/docs-link/LICENSE";
+    const preparedPath = "prepared/packages/sed/..vendor.tar.gz";
+    const refPath = "packages/sed/..vendor/docs-link/LICENSE";
 
     const buildWithRefSha = (refSha: string) => {
       const nextSpdx: CorrespondingSourceManifest["spdx"] = {
@@ -2126,6 +2126,8 @@ describe("content-addressed corresponding source archive", () => {
         sedArtifacts,
         mismatched.nextSpdx,
       ),
-    ).toThrow(/corresponding source .* license hash differs: packages\/sed\/linked-src\/docs-link\/LICENSE/);
+    ).toThrow(
+      /corresponding source .* license hash differs: packages\/sed\/\.\.vendor\/docs-link\/LICENSE/,
+    );
   }, 60_000);
 });

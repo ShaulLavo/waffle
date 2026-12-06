@@ -2593,6 +2593,16 @@ function cachedPreparedArchiveFiles(
   return parsed;
 }
 
+function escapesArchiveRoot(relPath: string): boolean {
+  return (
+    !relPath ||
+    relPath === "." ||
+    relPath === ".." ||
+    relPath.startsWith("/") ||
+    relPath.startsWith("../")
+  );
+}
+
 function expandFirstPreparedSymlink(
   symlinks: ReadonlyMap<string, string>,
   relPath: string,
@@ -2605,7 +2615,7 @@ function expandFirstPreparedSymlink(
     if (target.startsWith("/")) return undefined;
     const baseDir = index === 0 ? "" : parts.slice(0, index).join("/");
     const resolvedPrefix = posix.normalize(baseDir ? `${baseDir}/${target}` : target);
-    if (resolvedPrefix === ".." || resolvedPrefix.startsWith("../")) return undefined;
+    if (escapesArchiveRoot(resolvedPrefix)) return undefined;
     const rest = parts.slice(index + 1).join("/");
     return rest ? posix.normalize(`${resolvedPrefix}/${rest}`) : resolvedPrefix;
   }
@@ -2618,9 +2628,7 @@ function resolvePreparedEntryBytes(
 ): Buffer | undefined {
   let current = posix.normalize(innerPath);
   for (let hops = 0; hops < 8; hops++) {
-    if (!current || current === "." || current.startsWith("/") || current.startsWith("..")) {
-      return undefined;
-    }
+    if (escapesArchiveRoot(current)) return undefined;
     const file = archive.files.get(current);
     if (file) return file;
     const expanded = expandFirstPreparedSymlink(archive.symlinks, current);
