@@ -12,4 +12,4 @@ await installGitProgram(runtime, { source: await (await fetch(GIT_CLI_URL)).text
 
 `installGit(runtime)` from `waffle-git` is the in-page API on the same backend.
 
-Details, limits and tests: [docs/git-local.md](docs/git-local.md). Dependency notices: `dist/git.NOTICES.txt`.
+Details, limits and tests: [docs/git-local.md](docs/git-local.md). Licence: GPL-2.0-only; see `LICENSE` and `NOTICE`. Dependency notices: `dist/git.NOTICES.txt`.

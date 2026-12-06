@@ -2,8 +2,8 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   BigInt64ArrayConstructor,
+  BigIntConstructor,
 } from "../../proc/intrinsics/core.js";
-import { BigIntConstructor } from "../../proc/intrinsics/host.js";
 import type { GuestOperationBinding, OperationBinding } from "./protocol.js";
 
 export const OPERATION_SLOTS = 16;

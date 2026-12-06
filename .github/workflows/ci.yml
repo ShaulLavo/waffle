@@ -89,6 +89,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
@@ -165,6 +166,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -194,6 +196,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -218,6 +221,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
@@ -262,6 +267,7 @@ jobs:
               - "packages/base/**"
               - "packages/python/**"
               - "packages/git/**"
+              - "docs/bun-patches.md"
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
@@ -277,6 +283,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -292,6 +300,7 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/gh/**"
@@ -309,6 +318,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
@@ -325,6 +336,7 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/curl/**"
             awk:
@@ -341,6 +353,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
@@ -362,6 +375,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -569,6 +584,12 @@ jobs:
         continue-on-error: true
         working-directory: site
         run: bun run typecheck
+      - name: Test the site Worker
+        id: site-test
+        if: steps.site-install.outcome == 'success'
+        continue-on-error: true
+        working-directory: site
+        run: bun run test
       - uses: actions/cache@v4
         id: network-artifact
         with:
@@ -956,12 +977,6 @@ jobs:
       - name: Run curl gate
         if: steps.select.outputs.curl == 'true'
         run: bun run programs:curl
-      - name: Save only a validated curl oracle after the curl gate passes
-        if: steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.curl-native-key.outputs.directory }}
-          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - name: Remove native curl build scratch
         if: always() && steps.select.outputs.curl == 'true'
         env:
@@ -1335,17 +1350,25 @@ jobs:
           PATHS_RESULT: ${{ steps.paths.outcome }}
           SITE_BUILD: ${{ steps.site-build.outcome }}
           SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
+          SITE_TEST: ${{ steps.site-test.outcome }}
         run: |
           if [[ "$PATHS_RESULT" != success ]]; then
             echo '::error::Complete CI requires successful change detection.'
             exit 1
           fi
-          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success ]]; then
-            echo '::error::Complete CI requires a successful site build and site typecheck.'
+          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success || "$SITE_TEST" != success ]]; then
+            echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
             exit 1
           fi
+      # Caches are saved last, once every gate above has passed.
+      - name: Save only a validated curl oracle after the job passes
+        if: success() && steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.curl-native-key.outputs.directory }}
+          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   browser:
     name: Browser and libc
@@ -1725,13 +1748,16 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
-          C_THREADS_RUNTIME_PORT: "4189"
         run: |
           c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
           trap 'rm -rf -- "$c_thread_root"' EXIT
           export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
           bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
           bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
+      - name: Escalate hung browser closes in the installed engines
+        if: steps.select.outputs.browser == 'true'
+        working-directory: packages/waffle
+        run: bun test tests/browser-close-escalation.test.ts -t "launch records the browser|WebKit whose close hangs"
       - name: Run complete browser matrix
         id: browser-tests
         if: steps.select.outputs.browser == 'true'
@@ -1774,7 +1800,7 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate
@@ -1971,4 +1997,4 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           bun tools/ci-relay-oci.ts cleanup "$out"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

@@ -14,6 +14,7 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 ## Core subsystems
 
 - [Architecture and package map](architecture.md): redesigned `@waffle-os/runtime` entry points, capability projections, WASI adapter, and subsystem boundaries.
+- [Concept owners](architecture/owners.md): the one owning module for each kernel concept, its allowed callers and retired imports; `bun run quality` checks it against the code.
 - [Filesystem storage](vfs.md): the VFS kernel worker, memory, IndexedDB and OPFS roots, workspace leases, formats and guest lanes.
 - [Storage ownership and lifecycle](storage.md): runtime workspace lifetime, the standalone workspaces API, takeover requests, and `WAFDA001` archive export and import.
 - [Processes and IPC](processes.md): PIDs, supervisor, jobs, POSIX signals, cooperative interrupt rewriting, shared-memory pipes, `AF_UNIX` sockets, guest PTYs, WASI threads, memory groups, and dynamic linking.
