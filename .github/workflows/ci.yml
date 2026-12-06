@@ -90,6 +90,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
@@ -166,6 +167,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -195,6 +197,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -219,6 +222,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
@@ -263,6 +268,7 @@ jobs:
               - "packages/base/**"
               - "packages/python/**"
               - "packages/git/**"
+              - "docs/bun-patches.md"
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
@@ -278,6 +284,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -293,6 +301,7 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/gh/**"
@@ -310,6 +319,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
@@ -326,6 +337,7 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/curl/**"
             awk:
@@ -342,6 +354,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
@@ -363,6 +376,8 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -1756,6 +1771,10 @@ jobs:
           export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
           bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
           bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
+      - name: Escalate hung browser closes in the installed engines
+        if: steps.select.outputs.browser == 'true'
+        working-directory: packages/waffle
+        run: bun test tests/browser-close-escalation.test.ts -t "launch records the browser|WebKit whose close hangs"
       - name: Run complete browser matrix
         id: browser-tests
         if: steps.select.outputs.browser == 'true'

@@ -913,6 +913,15 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("jq", "packages/coreutils/src/lib.rs")).toBe(false);
   expect(selected("diffutils", "packages/diffutils/src/index.ts")).toBe(true);
   expect(selected("diffutils", "packages/grep/src/index.ts")).toBe(false);
+  // The pack check reads the shared wasi-libc notice, so every family that packs selects it.
+  for (const group of ["coreutils", "sed", "findutils", "search", "diffutils", "jq", "awk", "tar"])
+    for (const path of ["tools/program-notices.ts", "tools/licenses/wasi-libc/LICENSE.txt"])
+      expect(selected(group, path), `${group} ${path}`).toBe(true);
+  // JavaScript-only families read the packer code but never the wasi-libc notice data.
+  for (const group of ["gh", "curl"]) {
+    expect(selected(group, "tools/program-package.ts"), group).toBe(true);
+    expect(selected(group, "tools/licenses/wasi-libc/LICENSE.txt"), group).toBe(false);
+  }
   expect(selected("checksums", "packages/coreutils/crates/checksums/src/bin/sha256sum.rs")).toBe(
     true,
   );

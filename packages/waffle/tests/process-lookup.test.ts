@@ -198,6 +198,10 @@ for (const capacity of [8, 64, 1024])
     );
     destination.set(raw);
     raw.fill(0n);
+    // Allocation would have raised the process table's high-water mark (the low half of header
+    // word 3) before publishing a row in that slot.
+    const marks = new BigInt64Array(f.root.directory, 24, 1);
+    Atomics.store(marks, 0, (Atomics.load(marks, 0) & ~0xffffffffn) | BigInt(capacity));
     Object.assign(f.child, { slot: capacity - 1 });
     const result = f.measure(() => f.client.wait(1, f.child.pid));
     expect(result.value).toBeNull();
@@ -293,10 +297,11 @@ for (const changed of ["target", "unrelated"] as const)
     const state = f.api.directory.directoryState(selected);
     const returned = f.api.observation.captureNativeReturn(selected);
     const raw = processRow(f, selected);
-    const scanIndex = f.child.slot * raw.length;
+    // The scan's load of the target slot's identity word, by its byte address.
+    const scanned = 32 + f.child.slot * raw.byteLength;
     let raced = false;
     f.hook((view, index) => {
-      if (view.buffer !== f.root.directory || view.byteOffset !== 32 || index !== scanIndex) return;
+      if (view.buffer !== f.root.directory || view.byteOffset + index * 8 !== scanned) return;
       f.hook();
       raced = true;
       f.api.outcome.claimOutcome(state.signals.outcome, { kind: "exited", code: 3 });
