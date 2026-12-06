@@ -941,6 +941,11 @@ test("a source killed while its successor's attach is held finishes retiring onl
   expect(f.pageLanes()).toBe(0);
 });
 
+/** Observe the first pooled spare lane in its own frame so the caller never holds the buffer. */
+function weakSpare(f: Fixture): WeakRef<SharedArrayBuffer> {
+  return new WeakRef(f.spareLanes()[0]!);
+}
+
 test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
   const f = await fixture();
   const { image, descriptors } = await keptSource(f);
@@ -951,10 +956,9 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
-  // A second refusal whose kernel exit is held until disposal has begun.
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
+  // A second refusal reuses that spare; its rollback exit is held until disposal has begun.
   const held = Promise.withResolvers<void>();
   cleanup.push(() => held.resolve());
   let successor = 0;
@@ -967,14 +971,19 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   };
   const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await until(() => exitHeld, "held rollback exit");
+  expect(f.spareLanes()).toHaveLength(0);
   f.processTable.claimSpawned = claim;
   const disposed = f.fs.dispose();
-  expect(spares()).toHaveLength(0);
   held.resolve();
   await late.admitted;
   await disposed;
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
   f.hooks.onRequest = undefined;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
@@ -991,11 +1000,15 @@ test("disposal releases an idle spare lane", async () => {
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   f.processTable.claimSpawned = claim;
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
   await f.fs.dispose();
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();

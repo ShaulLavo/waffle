@@ -1,9 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { TcpFlow, type FrameTransport, type CleanupBudget } from "../src/tcp-flow.js";
-import { StreamFrameDecoder, StreamTransport, encodeStreamFrame } from "../src/tcp-frame-stream.js";
+import { StreamFrameDecoder, encodeStreamFrame } from "../src/tcp-frame-stream.js";
 import { ByteChannel } from "../src/tcp-byte-channel.js";
 import { createRelayConnect } from "../src/tcp-client.js";
-import { tcpPolicy } from "../src/tcp-policy.js";
 import {
   TcpFailure,
   checkedWindow,
@@ -104,11 +103,6 @@ test("both local options and remote headers require an integer receive window", 
     expect(() =>
       createRelayConnect({ endpoint: "https://relay.example", getToken: () => "", windowBytes }),
     ).toThrow();
-    expect(() =>
-      tcpPolicy({ tokenSecret: new Uint8Array(32), destinations: [], limits: { windowBytes } }, [
-        "https://page.example",
-      ]),
-    ).toThrow();
   }
   expect(parseOpen(JSON.stringify({ ...request, window: 16384 })).window).toBe(16384);
   expect(parseReply(JSON.stringify({ v: 1, ok: true, remote, window: 65536 }))).toHaveProperty(
@@ -139,7 +133,7 @@ test("WT decodes every split and merged DATA, CREDIT and FIN without borrowed pa
   }
 });
 
-test("request header rest rejects before admission, client ok rest enters frames", async () => {
+test("payload merged with an open reply enters the client frame decoder", async () => {
   const payload = encodeStreamFrame({ kind: "data", bytes: Uint8Array.of(4, 5) });
   const channel = (bytes: Uint8Array) =>
     new ByteChannel(
@@ -155,13 +149,6 @@ test("request header rest rejects before admission, client ok rest enters frames
       (code) => ({ code }),
       16384,
     );
-  const server = channel(joined([encodeOpenHeader({ ...request, window: 16384 }), payload]));
-  try {
-    await expect(server.header(8192, false)).rejects.toBeInstanceOf(TcpFailure);
-  } finally {
-    await server.reset(3);
-    server.release();
-  }
   const client = channel(
     joined([
       encodeOpenHeader({ v: 1, ok: true, remote, window: 65536 }),
@@ -170,7 +157,7 @@ test("request header rest rejects before admission, client ok rest enters frames
     ]),
   );
   try {
-    expect(parseReply(await client.header(8192, true))).toHaveProperty("ok", true);
+    expect(parseReply(await client.header(8192))).toHaveProperty("ok", true);
     const flow = makeFlow();
     const decoder = new StreamFrameDecoder(flow);
     decoder.push((await client.read())!);
@@ -439,34 +426,4 @@ test("reset wins an in-flight FIN and its late completion cannot close twice", a
   expect(finishes).toBe(0);
   await flow.reset(new Error("again"), 4);
   expect(resets).toBe(1);
-});
-
-test("a WebTransport refusal sends the reply and FIN before any STOP_SENDING", async () => {
-  // Firefox before 160 discards the stream's unread input, the reply included, on STOP_SENDING.
-  const order: string[] = [];
-  const transport = new StreamTransport(
-    {
-      readable: new ReadableStream<Uint8Array>({
-        cancel(reason) {
-          order.push(`stop ${(reason as { code: number }).code}`);
-        },
-      }),
-      writable: new WritableStream<Uint8Array>({
-        write() {
-          order.push("reply");
-        },
-        close() {
-          order.push("fin");
-        },
-      }),
-    },
-    16384,
-    (code) => ({ code }),
-  );
-  // A started sink writes as soon as it is called; a fresh one queues until it starts, which can
-  // hide a stop issued a microtask after the reply write began.
-  await tick();
-  await transport.handoffHeader({ v: 1, ok: false, code: "destination-denied" }, () => {});
-  await tick();
-  expect(order).toEqual(["reply", "fin"]);
 });

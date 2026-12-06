@@ -1,6 +1,4 @@
 // Launches a relay server for one row and owns its process, scratch files and teardown.
-// WAFFLE_RELAY_CONFORMANCE_SERVER selects the server: `typescript` (default until cutover) or
-// `native` (spawns WAFFLE_RELAY_SERVER_BIN, never builds).
 import { refuseLate, Tracked, type Owner } from "./support/ownership.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -17,12 +15,7 @@ import type {
   Destination,
   Limits,
 } from "./contract.ts";
-import { typescriptLauncher } from "./launchers/typescript.ts";
 import { nativeLauncher } from "./launchers/native.ts";
-
-import { serverRole, type ServerKind } from "./support/role.ts";
-
-export type { ServerKind };
 
 export interface SpawnPlan {
   readonly command: string;
@@ -44,7 +37,7 @@ export interface ExitStatus {
 }
 
 export interface Launcher {
-  readonly kind: ServerKind;
+  readonly kind: "native";
   /** Turns the contract config into a process. Writes any server-specific files under `scratch`. */
   plan(config: ServerConfig, scratch: string): SpawnPlan;
 }
@@ -73,7 +66,7 @@ const KILL_MS = 5_000;
 const DRAIN_MS = 5_000;
 
 export interface RunningServer {
-  readonly kind: ServerKind;
+  readonly kind: "native";
   /** The spawned process, which may be a wrapper. */
   readonly pid: number;
   /** The server process to sample for CPU and RSS. Call after readiness. */
@@ -104,7 +97,7 @@ export interface RunningServer {
   /**
    * Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were
    * released. The exit status must equal `expected`: by default exit 0 for a graceful stop and death
-   * by SIGKILL for a SIGKILL stop. A row passes another status only for a recorded divergence.
+   * by SIGKILL for a SIGKILL stop.
    * Anything else (a crash, a nonzero exit) fails the stop, and an accepted stop still fails when a
    * reported port is not released.
    */
@@ -122,10 +115,6 @@ export function cleanExit(signal: NodeJS.Signals): ExitStatus {
   return signal === "SIGKILL" ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null };
 }
 
-function launcherFor(kind: ServerKind): Launcher {
-  return kind === "native" ? nativeLauncher() : typescriptLauncher();
-}
-
 export function scratchRoot(): string {
   return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 }
@@ -134,7 +123,7 @@ const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export function launch(spec: ServerSpec): Promise<RunningServer> {
-  return launchWith(spec, launcherFor(serverRole().server));
+  return launchWith(spec, nativeLauncher());
 }
 
 /** `launch` with a given launcher (meta tests use stub launchers). */
@@ -170,8 +159,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
   };
   const plan = launcher.plan(config, scratch);
   const child = spawn(plan.command, plan.args, {
-    // stdin stays open for the server's lifetime so the TypeScript wrapper can exit with its harness.
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
   return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan);
@@ -185,13 +173,13 @@ export async function stopAll(owner?: Owner): Promise<string[]> {
 }
 
 function attach(
-  kind: ServerKind,
+  kind: "native",
   child: ChildProcess,
   scratch: string,
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
-  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status" | "measurementPid">,
+  plan: Pick<SpawnPlan, "command" | "cleanup" | "signal" | "status" | "measurementPid">,
 ): Promise<RunningServer> {
   const pid = child.pid ?? 0;
   const cleanup = plan.cleanup ?? (() => {});
@@ -207,9 +195,20 @@ function attach(
   // The server process's own exit, and the end of its output: `close` fires once every pipe it
   // shared has closed, so a stopped server's log is complete. A process it started can hold the
   // pipes past its exit, so the two are waited for, and bounded, apart.
-  const exited = new Promise<ExitStatus>((resolve) =>
-    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
-  );
+  const exit = Promise.withResolvers<ExitStatus>();
+  const exited = exit.promise;
+  child.once("exit", (code, signal) => exit.resolve(status({ code, signal })));
+  // A process that never started (a missing or non-executable binary) emits `error` and `close`,
+  // never `exit`: startup fails with the cause, and the stop that follows finds it already ended.
+  // A later `error` (a failed signal delivery) is kept with the server's stderr.
+  child.on("error", (error) => {
+    if (child.pid !== undefined) {
+      err += `${error.message}\n`;
+      return;
+    }
+    readyLine.reject(new Error(`server failed to start ${plan.command}: ${error.message}`));
+    exit.resolve({ code: null, signal: null });
+  });
   const drained = new Promise<true>((resolve) => child.once("close", () => resolve(true)));
   void exited.then((status) =>
     readyLine.reject(

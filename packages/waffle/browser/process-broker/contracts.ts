@@ -84,7 +84,7 @@ export interface ProcessFilesystem {
   connectSibling?(identity: FilesystemIdentity, headroom?: Headroom | null): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
-  reap(identity: FilesystemIdentity): void;
+  reap(identity: FilesystemIdentity): void | Promise<void>;
   quiesce(identity: FilesystemIdentity): Promise<void>;
   /**
    * Every Worker that held the process's lanes has physically stopped. Called once per process,

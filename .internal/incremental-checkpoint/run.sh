@@ -57,6 +57,7 @@ run_cell() {
       cp "$here/crash-before-checkpoint.ts" packages/waffle/tooling/checkpoint-crash-before.ts
       cp "$here/control-runner.ts" packages/waffle/tooling/checkpoint-control-runner.ts
       if [[ "${WAFFLE_CHECKPOINT_TYPECHECK:-0}" == 1 ]]; then
+        # Waffle’s network fixture types include the relay launcher and binary build script.
         git -C "$repo" archive "$base" packages/waffle-relay packages/diffutils tools | tar -x -C "$source"
         ln -s -- "$repo/node_modules" "$source/node_modules"
         ln -s -- "$repo/packages/waffle/node_modules" "$source/packages/waffle/node_modules"
