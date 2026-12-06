@@ -6,6 +6,7 @@ import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
 import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
 import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
+import { launchTracked } from "./browser-processes.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
@@ -244,12 +245,14 @@ export class BrowserRunnerLifecycle {
         );
       this.assertLive();
     }
+    const { creation, processes } = launchTracked(name, this.launchOptions(), (options) =>
+      engines[name].launch(options),
+    );
     const owner: Owner<Browser> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,
-      creation: engines[name]
-        .launch(this.launchOptions())
-        .catch((error: unknown) => launchFailure(name, error)),
+      creation: creation.catch((error: unknown) => launchFailure(name, error)),
+      processes,
       stopped: false,
     };
     this.browsers.add(owner);
@@ -265,22 +268,25 @@ export class BrowserRunnerLifecycle {
     env?: Readonly<Record<string, string>>,
   ): Promise<BrowserContext> {
     this.assertLive();
+    const options = {
+      ...this.launchOptions(),
+      ...(args === undefined ? {} : { args: Array.from(args) }),
+      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+    };
+    const { creation, processes } = launchTracked(name, options, (tagged) =>
+      engines[name].launchPersistentContext(profile, tagged),
+    );
     const owner: Owner<BrowserContext> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
-      creation: engines[name]
-        .launchPersistentContext(profile, {
-          ...this.launchOptions(),
-          ...(args === undefined ? {} : { args: Array.from(args) }),
-          ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
-        })
-        .catch((error: unknown) => launchFailure(name, error)),
+      creation: creation.catch((error: unknown) => launchFailure(name, error)),
+      processes,
       stopped: false,
     };
     this.contexts.add(owner);
     const context = await owner.creation;
     const browser = context.browser();
     if (browser) {
-      owner.parent = { creation: Promise.resolve(browser), stopped: false };
+      owner.parent = { creation: Promise.resolve(browser), processes, stopped: false };
       this.browsers.add(owner.parent);
     }
     this.assertLive();

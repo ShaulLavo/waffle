@@ -48,13 +48,14 @@ export function boundWebKitError(error: unknown): void {
 
 export function observeWebKitPage(page: Page, control: string) {
   let phase = "opened";
-  let shuttingDown = false;
+  let shutdown: string | undefined;
   const report = (event: "close" | "crash" | "failure") => {
     console.error(
       JSON.stringify({
         webkitPage: control,
         event,
         phase,
+        shutdown,
         url: page.url().split("?")[0],
         closed: page.isClosed(),
         browserConnected: page.context().browser()?.isConnected() ?? null,
@@ -65,12 +66,11 @@ export function observeWebKitPage(page: Page, control: string) {
   page.once("crash", () => report("crash"));
   return {
     enter(next: string) {
-      if (shuttingDown) return;
-      phase = next;
+      if (shutdown === undefined) phase = next;
     },
-    shutdown(next: string) {
-      shuttingDown = true;
-      phase = next;
+    /** Keeps the phase the page was in, so a failure the shutdown causes still names it. */
+    shutdown(reason: string) {
+      shutdown = reason;
     },
     fail() {
       report("failure");
