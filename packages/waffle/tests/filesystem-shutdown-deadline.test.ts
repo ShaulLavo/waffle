@@ -302,7 +302,8 @@ test("a filesystem section open past the deadline never stops the healthy kernel
     entered = false;
     section.exit();
   };
-  globalRestores.push(exitSection);
+  // Release the section before LIFO teardown awaits `runtime.dispose()`.
+  resourceRestores.push(exitSection);
   const disposal = runtime.dispose();
   // Disposal waits on guest code here, with every kernel request answered.
   await pastDeadline();
