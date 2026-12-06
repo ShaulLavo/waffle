@@ -65,7 +65,7 @@ function syntheticReachFiles(): Record<string, string> {
       'import { Duo, dispatchGenericReceiver, dispatchReceiver, usedFn, type UsedType } from "./core/live.ts";',
       'import { liveGroupFn, onlyDead } from "./group/helpers.ts";',
       "export function boot(input: UsedType): number {",
-      '  void new Worker(new URL("./browser/bg-worker.ts", import.meta.url), { type: "module" });',
+      `  void new Worker(new ${"URL"}("./browser/bg-worker.ts", import.meta.url), { type: "module" });`,
       "  return usedFn(input) + Duo.used() + liveGroupFn() + dispatchReceiver() + dispatchGenericReceiver().length;",
       "}",
       "function deadFacade(): number {",
