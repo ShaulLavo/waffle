@@ -28,14 +28,30 @@ RUNTIME_PROC("signal") extern int __waffle_signal(int signal, int mode);
 
 static const char *self_path;
 
+static int take_signal(void);
+
 static void say(const char *format, ...) {
   char line[512];
   va_list args;
   va_start(args, format);
   int length = vsnprintf(line, sizeof line, format, args);
   va_end(args);
-  if (length > 0 && write(1, line, (size_t)length) != length)
+  if (length <= 0)
+    return;
+  size_t total = (size_t)length < sizeof line ? (size_t)length : sizeof line - 1;
+  size_t offset = 0;
+  while (offset < total) {
+    ssize_t written = write(1, line + offset, total - offset);
+    if (written > 0) {
+      offset += (size_t)written;
+      continue;
+    }
+    if (written < 0 && errno == EINTR) {
+      take_signal();
+      continue;
+    }
     _exit(90);
+  }
 }
 
 static void check(int ok, const char *what) {
@@ -105,6 +121,8 @@ static void exec_self(char *const argv[]) {
 
 static void watch_usr1(void) { check(__waffle_signal(SIGUSR1, 2) == 0, "handler"); }
 
+static void ignore_usr1(void) { check(__waffle_signal(SIGUSR1, 1) == 0, "ignore"); }
+
 static int take_signal(void) { return __waffle_signal(0, 0); }
 #else
 static volatile sig_atomic_t delivered;
@@ -131,6 +149,8 @@ static void watch_usr1(void) {
   action.sa_handler = on_signal;
   check(sigaction(SIGUSR1, &action, NULL) == 0, "handler");
 }
+
+static void ignore_usr1(void) { check(signal(SIGUSR1, SIG_IGN) != SIG_ERR, "ignore"); }
 
 static int take_signal(void) {
   int signal = delivered;
@@ -258,8 +278,10 @@ static int role_interrupted(int ready) {
   int status;
   pid_t result = waitpid(child, &status, 0);
   int error = errno;
+  int sig = take_signal();
+  ignore_usr1();
   say("  waitpid: %d, %s, signal %d\n", (int)result,
-      error == EINTR ? "EINTR" : strerror(error), take_signal());
+      error == EINTR ? "EINTR" : strerror(error), sig);
   close(pipe_fds[1]);
   while ((result = waitpid(child, &status, 0)) < 0 && errno == EINTR)
     take_signal();
