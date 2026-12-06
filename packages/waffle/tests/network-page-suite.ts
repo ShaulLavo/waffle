@@ -123,7 +123,7 @@ function verifyRelayMode(result: RelayModeResult): void {
   );
 }
 export function relayAdapter(inputs: NetworkInputs, target: NetworkTarget): SuiteAdapter<null> {
-  const native = target === "chromium" || target === "firefox";
+  const webtransport = target === "chromium" || target === "firefox";
   const fixture = createRelayBrowserFixture();
   let created = false;
   return {
@@ -138,7 +138,7 @@ export function relayAdapter(inputs: NetworkInputs, target: NetworkTarget): Suit
         created = true;
         return {
           async start({ origin, signal }) {
-            const config = await fixture.start(origin, native, signal);
+            const config = await fixture.start(origin, webtransport, signal);
             return [
               { path: "/relay-config", get: async () => config },
               {
@@ -159,14 +159,14 @@ export function relayAdapter(inputs: NetworkInputs, target: NetworkTarget): Suit
         const results = value.map(relayResult);
         assert.deepEqual(
           results.map((result) => result.mode),
-          native ? ["selected", "websocket", "bad-certificate"] : ["websocket"],
+          webtransport ? ["selected", "websocket", "bad-certificate"] : ["websocket"],
         );
         results.forEach(verifyRelayMode);
         fixture.verify(results.map((result) => result.carrier));
         console.log(
           JSON.stringify({
             browser: target,
-            profile: native ? "webtransport-and-websocket" : "websocket-only",
+            profile: webtransport ? "webtransport-and-websocket" : "websocket-only",
             ...(target === "ios-safari" && {
               deferred: {
                 modes: ["selected", "bad-certificate"],

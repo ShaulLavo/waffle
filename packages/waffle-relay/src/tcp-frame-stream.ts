@@ -1,10 +1,4 @@
-import {
-  TcpFailure,
-  frameCredit,
-  encodeOpenHeader,
-  type OpenReply,
-  type TcpFrame,
-} from "./tcp-protocol.js";
+import { TcpFailure, frameCredit, type TcpFrame } from "./tcp-protocol.js";
 import type { TcpFlow, FrameTransport } from "./tcp-flow.js";
 import { ByteChannel, type ByteStream, type ResetCode } from "./tcp-byte-channel.js";
 
@@ -72,9 +66,6 @@ export class StreamTransport implements FrameTransport {
   readonly inputEnded = Promise.withResolvers<void>();
   private closing: Promise<void> | undefined;
   private finished = false;
-  private opened = false;
-  private fault: (error: unknown) => void = () => {};
-  private firstInput: Promise<Uint8Array | undefined> | undefined;
   private resetReceipt: Promise<void> | undefined;
   constructor(
     stream: ByteStream,
@@ -85,30 +76,6 @@ export class StreamTransport implements FrameTransport {
   ) {
     this.channel = new ByteChannel(stream, resetReason, receiveWindow);
     void this.inputEnded.promise.catch(() => {});
-  }
-  setFault(callback: (error: unknown) => void): void {
-    this.fault = callback;
-  }
-  readHeader(maximum: number): Promise<string> {
-    return this.channel.header(maximum, false);
-  }
-  observeOpening(): void {
-    this.firstInput = this.channel.read().then((bytes) => {
-      if (!this.opened) {
-        const error = new TcpFailure("protocol");
-        this.fault(error);
-        throw error;
-      }
-      return bytes;
-    });
-    void this.firstInput.catch(() => {});
-  }
-  attach(_flow: TcpFlow): void {}
-  async handoffHeader(reply: OpenReply, handoff: () => void): Promise<void> {
-    this.opened = true;
-    handoff();
-    await this.channel.write(encodeOpenHeader(reply));
-    if (!reply.ok) await this.channel.close();
   }
   async write(frame: TcpFrame, handoff: () => void): Promise<void> {
     const bytes = encodeStreamFrame(frame);
@@ -135,13 +102,11 @@ export class StreamTransport implements FrameTransport {
     else await resetting;
     this.channel.release();
   }
-  async readFrames(flow: TcpFlow, first?: Promise<Uint8Array | undefined>): Promise<void> {
+  async readFrames(flow: TcpFlow): Promise<void> {
     const decoder = new StreamFrameDecoder(flow);
     try {
-      let pending = first ?? this.firstInput;
       for (;;) {
-        const bytes = await (pending ?? this.channel.read());
-        pending = undefined;
+        const bytes = await this.channel.read();
         if (!bytes) break;
         decoder.push(bytes);
       }

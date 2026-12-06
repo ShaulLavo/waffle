@@ -331,6 +331,12 @@ export interface LaunchedTicket {
   stopped(): void;
   failed(errors: readonly unknown[]): void;
 }
+export interface BufferCharge {
+  /** Mark the buffer handed out beyond this runtime without holding it strongly. */
+  expose(): void;
+  /** Return the buffer's charge if still live and unexposed, even after collection. */
+  release(): void;
+}
 export interface RuntimeReservations {
   readonly sizing: ReservationSizing;
   readonly arenas: ArenaSource;
@@ -359,6 +365,12 @@ export interface RuntimeReservations {
    * else, is ignored: only its own receipt can prove it unreachable.
    */
   release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
+  /**
+   * Captures a handle to a buffer this runtime constructed without holding it strongly, so
+   * finalization stays the backstop if the handle is never called while an explicit release or
+   * exposure still applies if collection happens before finalization runs.
+   */
+  charge(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): BufferCharge | undefined;
   admit(plan: ProcessPlan): Ticket;
   snapshot(): SharedMemorySnapshot;
   check(
@@ -536,6 +548,7 @@ export class SharedMemoryLedger {
         if (holder?.runtime === runtime) holder.exposed = true;
       },
       release: (label, buffer) => this.releaseLive(buffer, runtime, label),
+      charge: (label, buffer) => this.bufferCharge(runtime, label, buffer),
       retainAlias: (original, alias, exposed) => {
         const holder = this.values.get(original);
         if (holder?.runtime !== runtime || this.holders.get(holder.id) !== holder) return false;
@@ -1511,7 +1524,24 @@ export class SharedMemoryLedger {
   /** Return a live buffer's charge, if it is still live and matches the given owner. */
   private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
     const holder = this.values.get(buffer);
-    if (!holder || holder.state !== "live" || holder.exposed) return;
+    if (holder) this.releaseHolder(holder, runtime, label);
+  }
+  private bufferCharge(
+    runtime: symbol,
+    label: RuntimeBufferLabel,
+    buffer: SharedArrayBuffer,
+  ): BufferCharge | undefined {
+    const holder = this.values.get(buffer);
+    if (!holder || holder.runtime !== runtime || holder.label !== label) return undefined;
+    return {
+      expose: () => {
+        holder.exposed = true;
+      },
+      release: () => this.releaseHolder(holder, runtime, label),
+    };
+  }
+  private releaseHolder(holder: Holder, runtime?: symbol, label?: HolderLabel): void {
+    if (holder.state !== "live" || holder.exposed || this.holders.get(holder.id) !== holder) return;
     if (runtime !== undefined && holder.runtime !== runtime) return;
     if (label !== undefined && holder.label !== label) return;
     this.releaseOwned(holder);
