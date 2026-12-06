@@ -54,12 +54,13 @@ export interface GroupLifetimeAck {
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
 export const REPLY_WORDS = 9;
 
-/** Private to one incarnation: pending epoch, unsigned byte address, width, closed. */
+/** Private to one incarnation: pending epoch, unsigned byte address, width, closed, startup revoked. */
 export const WAIT_EPOCH = 9;
 export const WAIT_ADDR = REPLY_WORDS + 1;
 export const WAIT_WIDTH = REPLY_WORDS + 2;
 export const WAIT_CLOSED = REPLY_WORDS + 3;
-const WAIT_RECORD_WORDS = 4;
+export const STARTUP_REVOKED = REPLY_WORDS + 4;
+const WAIT_RECORD_WORDS = 5;
 export const MEMBER_CELL_WORDS = REPLY_WORDS + WAIT_RECORD_WORDS;
 
 /**

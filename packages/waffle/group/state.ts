@@ -16,6 +16,7 @@ import {
   MEMBER_CELL_WORDS,
   PAGE_BYTES,
   REPLY_WORDS,
+  STARTUP_REVOKED,
   WAIT_ADDR,
   WAIT_CLOSED,
   WAIT_EPOCH,
@@ -465,8 +466,10 @@ export class MemoryGroupOwner {
         if (member.phase === "released") return;
         member.phase = "retained";
         // Keep WAIT_CLOSED at 0 so an unattempted blocker gets no futex cancellation wake, and
-        // keep its pages retained. Notify its port so a Worker still waiting on acknowledgement
-        // refuses to start without treating the failed stop as exit proof.
+        // keep its pages retained. Set STARTUP_REVOKED and notify its port so a Worker still
+        // starting rejects even a queued `identified: true` without treating the failed stop as
+        // exit proof.
+        if (member.reply) Atomics.store(member.reply, STARTUP_REVOKED, 1);
         member.port?.postMessage(refused);
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();

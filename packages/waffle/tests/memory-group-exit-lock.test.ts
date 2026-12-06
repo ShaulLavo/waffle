@@ -21,6 +21,7 @@ import {
   GroupErrno,
   GroupOp,
   PAGE_BYTES,
+  STARTUP_REVOKED,
   WAIT_CLOSED,
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
@@ -573,6 +574,48 @@ test("a member whose stop failed while a sibling lives stops waiting for its ack
     exiting: 1,
     freeBytes: 0,
   });
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
+});
+
+test("a member whose stop failed after its acknowledgement was queued still refuses to start", async () => {
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  const received: unknown[] = [];
+  const onAck = request.port.onmessage!;
+  request.port.onmessage = (event) => {
+    received.push(event.data);
+    onAck.call(request.port, event);
+  };
+  // The owner accepts the lifetime report and queues `identified: true`, then `failed()` runs
+  // before the Worker receives it. WAIT_CLOSED stays 0 (no futex cancellation wake), while
+  // STARTUP_REVOKED makes the Worker reject the stale acknowledgement with SRCH.
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  lease.stopRequested();
+  lease.failed();
+  const cells = new Int32Array(request.reply);
+  expect(Atomics.load(cells, WAIT_CLOSED)).toBe(0);
+  expect(Atomics.load(cells, STARTUP_REVOKED)).toBe(1);
+  const result = await settled;
+  expect(received[0]).toEqual({ identified: true });
+  expect(result).toMatchObject({ errno: GroupErrno.SRCH });
+  expect(String(result)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  lease.stopped();
   locks.exit("agent-late");
   await until(() => exiting(owner) === 0, "the exit is proven");
   expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);

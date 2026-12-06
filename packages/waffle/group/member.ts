@@ -32,6 +32,7 @@ import {
   GroupOp,
   MEMBER_CELL_WORDS,
   PAGE_BYTES,
+  STARTUP_REVOKED,
   WAIT_ADDR,
   WAIT_CLOSED,
   WAIT_EPOCH,
@@ -140,23 +141,25 @@ interface Watch {
  * with every request withdrawn, when the lock manager refused one of its anchor requests.
  *
  * The wait for the acknowledgement ends with the startup: it rejects with `signal`'s reason once
- * the startup is cancelled, and refuses once the owner closed the cells, read again after the
- * acknowledgement so one sent just before the retirement starts nothing.
+ * the startup is cancelled, and refuses once the owner closed the cells or revoked startup
+ * (`STARTUP_REVOKED`, e.g. on a retained failed stop), read again after the acknowledgement so
+ * one queued just before retirement or a failed stop starts nothing.
  */
 export async function holdMemberLifetime(
   request: MemoryGroupMemberRequest,
   signal?: AbortSignal,
 ): Promise<void> {
   const reply = new Int32ArrayConstructor(request.reply);
-  const closed = () => atomicsLoad(reply, WAIT_CLOSED) !== 0;
-  const client = request.lifetime ? await holdLifetimeArm(request.lifetime, closed) : undefined;
-  if (client === undefined && (request.lifetime || closed())) throw retiredMember();
+  const revoked = () =>
+    atomicsLoad(reply, WAIT_CLOSED) !== 0 || atomicsLoad(reply, STARTUP_REVOKED) !== 0;
+  const client = request.lifetime ? await holdLifetimeArm(request.lifetime, revoked) : undefined;
+  if (client === undefined && (request.lifetime || revoked())) throw retiredMember();
   if (client === undefined) return;
   const report: GroupLifetimeMessage = { lifetime: client };
-  const identified = acknowledged(request.port, closed, signal);
+  const identified = acknowledged(request.port, revoked, signal);
   reflectApply(postPort, request.port, [report]);
   await identified;
-  if (closed()) throw retiredMember();
+  if (revoked()) throw retiredMember();
 }
 
 const retiredMember = () =>
