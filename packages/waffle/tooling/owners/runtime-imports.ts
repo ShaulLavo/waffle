@@ -4,7 +4,11 @@
 // broken guest namespaces and dynamic assignments are observed directly.
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { bootstrap } from "../../browser/worker.ts";
+import {
+  bootstrap,
+  type RuntimeWorkerRequest,
+  type WorkerSetupContext,
+} from "../../browser/worker.ts";
 import type { FileSystem } from "../../core/filesystem.ts";
 import { Wasi } from "../../core/wasi.ts";
 import { MEMBER_CELL_WORDS } from "../../group/protocol.ts";
@@ -77,10 +81,11 @@ export function linkedNames(
   const linked: string[] = [];
   for (const name of candidates) {
     try {
-      wasi.imports(importProbeModule(moduleName, [name]));
+      const probe = importProbeModule(moduleName, [name]);
+      new WebAssembly.Instance(probe, wasi.imports(probe));
       linked.push(name);
     } catch {
-      // Unlinked import is omitted so compare() reports it as missing a handler.
+      // Unlinked or non-callable import is omitted so compare() reports it as missing a handler.
     }
   }
   return linked;
@@ -121,6 +126,20 @@ function stubFilesystemIdentity() {
   });
 }
 
+function stubSetup<R extends RuntimeWorkerRequest>({ fs }: WorkerSetupContext<R>): void {
+  fs.preopen = () => 1;
+  fs.retain = () => {};
+  fs.release = () => {};
+  fs.dispose = () => {};
+}
+
+function stubRun(context: { finish(result: { code: number }): void }): number {
+  context.finish({ code: 0 });
+  return 0;
+}
+
+const stubHost = { postMessage() {}, crossOriginIsolated: true };
+
 /**
  * Runs the real browser/worker.ts bootstrap and snapshots `runtime_proc` both at `beforeBindings`
  * (before `installProcessImports`) and at `instantiate` (after installation).
@@ -153,12 +172,7 @@ export async function workerProcSnapshot(
         ...(transport ? { runtimeProcess: transport } : {}),
       },
       {
-        setup({ fs }) {
-          fs.preopen = () => 1;
-          fs.retain = () => {};
-          fs.release = () => {};
-          fs.dispose = () => {};
-        },
+        setup: stubSetup,
         beforeBindings({ wasi }) {
           const table = namespaceTable(wasi, "runtime_proc");
           beforeBindings = new Map(Object.entries(table));
@@ -171,12 +185,9 @@ export async function workerProcSnapshot(
           afterLinked = new Set(linkedNames(wasi, "runtime_proc", candidates));
           return new WebAssembly.Instance(emptyWasm);
         },
-        run(context) {
-          context.finish({ code: 0 });
-          return 0;
-        },
+        run: stubRun,
       },
-      { postMessage() {}, crossOriginIsolated: true },
+      stubHost,
     );
   } finally {
     channel.port1.close();
@@ -198,18 +209,14 @@ export function attributeProcBindings(
   const docSet = new Set(documented);
   const sites: RuntimeImportSite[] = [];
   for (const name of managed.afterLinked) {
-    if (!managed.beforeLinked.has(name)) {
-      sites.push({ name, at: "proc/abi.ts" });
-      continue;
-    }
-    sites.push({ name, at: "browser/worker.ts" });
-    if (managed.afterBindings.get(name) !== managed.beforeBindings.get(name))
-      sites.push({ name, at: "proc/abi.ts" });
+    const replaced =
+      !managed.beforeLinked.has(name) ||
+      managed.afterBindings.get(name) !== managed.beforeBindings.get(name);
+    if (standaloneLinked.has(name)) sites.push({ name, at: "browser/worker.ts" });
+    if (replaced) sites.push({ name, at: "proc/abi.ts" });
   }
   for (const name of standaloneLinked) {
     if (!managed.afterLinked.has(name) && !docSet.has(name))
-      sites.push({ name, at: "browser/worker.ts" });
-    else if (managed.afterLinked.has(name) && !managed.beforeLinked.has(name))
       sites.push({ name, at: "browser/worker.ts" });
   }
   return sites;
@@ -248,24 +255,16 @@ async function runtimeShmSites(documented: readonly string[]): Promise<RuntimeIm
         },
       },
       {
-        setup({ fs }) {
-          fs.preopen = () => 1;
-          fs.retain = () => {};
-          fs.release = () => {};
-          fs.dispose = () => {};
-        },
+        setup: stubSetup,
         beforeBindings({ wasi, finish }) {
           const table = namespaceTable(wasi, "runtime_shm");
           const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
           observed = linkedNames(wasi, "runtime_shm", candidates);
           finish({ code: 0 });
         },
-        run(context) {
-          context.finish({ code: 0 });
-          return 0;
-        },
+        run: stubRun,
       },
-      { postMessage() {}, crossOriginIsolated: true },
+      stubHost,
     );
   } finally {
     fsChannel.port1.close();

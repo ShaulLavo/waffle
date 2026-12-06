@@ -725,6 +725,33 @@ async function messageProbes(): Promise<void> {
     ownersCheck(map).concat(["--manifest", manifest]),
     "ProbeMessage.b is declared",
   );
+  await writeFile(
+    receiveFile,
+    [
+      'import type { ProbeMessage } from "./messages.ts";',
+      "export class Receiver {",
+      "  private readonly known = new Set<number>([1]);",
+      "  handle(message: ProbeMessage): void {",
+      "    switch (message.type) {",
+      '      case "a":',
+      "        this.known.add(2);",
+      "        return;",
+      '      case "b":',
+      "        if (!this.known.has(1)) return undefined;",
+      "        return;",
+      '      case "c":',
+      "        this.known.add(3);",
+      "    }",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await mustFail(
+    "a guard-only switch case returning undefined explicitly",
+    ownersCheck(map).concat(["--manifest", manifest]),
+    "ProbeMessage.b is declared",
+  );
   await writeFile(receiveFile, fullReceiver);
   const badSenderMap = await seededMap({
     "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
@@ -745,7 +772,7 @@ async function messageProbes(): Promise<void> {
 }
 
 async function runtimeImportProbes(): Promise<void> {
-  const documented = ["signal", "spawn"];
+  const documented = ["signal", "signal_mask", "spawn"];
   const standalone = await workerProcSnapshot(false, documented);
   const managed = await workerProcSnapshot(true, documented);
   const liveSites = attributeProcBindings(managed, standalone.afterLinked, documented);
@@ -754,10 +781,21 @@ async function runtimeImportProbes(): Promise<void> {
   if (
     !hasSite(liveSites, "signal", "browser/worker.ts") ||
     !hasSite(liveSites, "signal", "proc/abi.ts") ||
+    !hasSite(liveSites, "signal_mask", "browser/worker.ts") ||
+    !hasSite(liveSites, "signal_mask", "proc/abi.ts") ||
     !hasSite(liveSites, "spawn", "proc/abi.ts")
   )
     throw new Error("runtime_proc bootstrap snapshot did not attribute live signal/spawn bindings");
   console.log("PASS quality probe: live runtime_proc managed replacement attribution");
+
+  const missingStandaloneMask = new Set(standalone.afterLinked);
+  missingStandaloneMask.delete("signal_mask");
+  const missingStandaloneSites = attributeProcBindings(managed, missingStandaloneMask, documented);
+  if (hasSite(missingStandaloneSites, "signal_mask", "browser/worker.ts"))
+    throw new Error(
+      "runtime_proc credited browser/worker.ts when standalone signal_mask was missing",
+    );
+  console.log("PASS quality probe: missing standalone runtime_proc.signal_mask rejected");
 
   const skippedSignalAfter = new Map(managed.afterBindings);
   skippedSignalAfter.set("signal", managed.beforeBindings.get("signal"));
@@ -794,6 +832,20 @@ async function runtimeImportProbes(): Promise<void> {
   if (linkedNames(emptyShmWasi, "runtime_shm", ["parallelism"]).length !== 0)
     throw new Error("runtime_shm linked parallelism against an empty guest-facing namespace");
   console.log("PASS quality probe: empty runtime_shm guest namespace rejected");
+
+  const nonCallableShmWasi = new Wasi({
+    args: [],
+    env: {},
+    fs: { preopen: () => 0, retain: () => {} } as unknown as FileSystem,
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    namespaces: { runtime_shm: { parallelism: 0 as unknown as WebAssembly.ImportValue } },
+  });
+  if (linkedNames(nonCallableShmWasi, "runtime_shm", ["parallelism"]).length !== 0)
+    throw new Error("runtime_shm accepted non-callable parallelism: 0 as a function import");
+  console.log("PASS quality probe: non-callable runtime_shm value rejected at instantiation");
 
   const liveShm = await runtimeImportHandlers(
     "runtime_shm",

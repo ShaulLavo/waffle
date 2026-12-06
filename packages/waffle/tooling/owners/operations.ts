@@ -362,16 +362,16 @@ function expandLiveClientMethods(
   clientSymbol: ts.Symbol,
   checker: ts.TypeChecker,
 ): void {
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const method of methods) {
-      if (!live.has((method.name as ts.Identifier).text)) continue;
-      visitClientCalls(method.body!, clientSymbol, checker, (_call, name) => {
-        grew ||= !live.has(name);
-        live.add(name);
-      });
-    }
+  const byName = new Map(methods.map((method) => [(method.name as ts.Identifier).text, method]));
+  const queue = Array.from(live);
+  for (let i = 0; i < queue.length; i++) {
+    const method = byName.get(queue[i]!);
+    if (!method?.body) continue;
+    visitClientCalls(method.body, clientSymbol, checker, (_call, name) => {
+      if (live.has(name)) return;
+      live.add(name);
+      queue.push(name);
+    });
   }
 }
 
@@ -471,9 +471,16 @@ function stringLiteralText(expr: ts.Expression): string | undefined {
   return ts.isStringLiteralLike(node) ? node.text : undefined;
 }
 
+function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {
+  if (!expr) return true;
+  const node = unwrapExpr(expr);
+  if (ts.isIdentifier(node) && node.text === "undefined") return true;
+  return ts.isVoidExpression(node) && !ts.isCallExpression(unwrapExpr(node.expression));
+}
+
 function isExitOnlyStatement(stmt: ts.Statement): boolean {
   if (ts.isBreakStatement(stmt) || ts.isEmptyStatement(stmt)) return true;
-  if (ts.isReturnStatement(stmt)) return stmt.expression === undefined;
+  if (ts.isReturnStatement(stmt)) return isVoidReturnExpr(stmt.expression);
   if (ts.isBlock(stmt)) return stmt.statements.every(isExitOnlyStatement);
   if (ts.isIfStatement(stmt))
     return (
