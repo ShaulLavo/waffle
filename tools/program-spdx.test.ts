@@ -106,4 +106,12 @@ describe("SPDX expression parser and branch selector", () => {
     expect(evaluated.effectiveSpdx).toBe("BSD-2-Clause AND BSD-3-Clause AND ICU AND MIT");
     expect(evaluated.category).toBe("permissive");
   });
+
+  test("permits ncurses under its SPDX id and under the id published coreutils receipts record", () => {
+    for (const id of ["X11-distribute-modifications-variant", "MIT-open-group"]) {
+      const evaluated = evaluateSpdxExpression(`MIT AND ${id}`, "permissive", "@waffle-os/coreutils");
+      expect(evaluated.selectedBranches).toEqual(["MIT", id].sort());
+      expect(evaluated.category).toBe("permissive");
+    }
+  });
 });

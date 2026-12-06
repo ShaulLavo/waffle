@@ -24,13 +24,16 @@ import {
   cargoManifestLocalSourceRefsFromText,
   detectPreparedCargoWorkspacesFromTexts,
   extractNpmSpdx,
+  licenseMarkers,
   resolveFamilyCargoGraphs,
-  resolveFamilyNpmPackages,
+  resolveSourceNpmPackages,
+  SCRIPT_FILE,
   type LocalSourceReference,
   type PackageSpdxClosure,
   type ResolvedCargoManifest,
   type SpdxComponentRecord,
 } from "./program-license-closure.ts";
+import { evaluateSpdxExpression } from "./program-spdx.ts";
 import {
   programOptimizationEnvironment,
   programOptimizationFlags,
@@ -60,6 +63,7 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/patches/wasi-libc/preopen-scan.patch",
   "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
+  "packages/waffle/patches/wasi-libc/process-descriptors.patch",
 ] as const;
 
 export interface FileDigestRecord {
@@ -117,6 +121,7 @@ export interface ToolchainIdentity {
     readonly builderSha256: string;
     readonly patchSha256: string;
     readonly commandCwdPatchSha256: string;
+    readonly processDescriptorsPatchSha256: string;
   };
   readonly optimizer: {
     readonly policy: string;
@@ -162,11 +167,19 @@ export interface CorrespondingSourceManifest {
   readonly preparedFiles?: FileDigestRecord[];
   readonly preparedArchives?: FileDigestRecord[];
   readonly licenseFiles: FileDigestRecord[];
+  readonly sourceLicenseTexts?: SourceLicenseRecord[];
   readonly dependencyArchives: DependencyArchiveRecord[];
   readonly cargoVendorConfig: FileDigestRecord | null;
   readonly transformerReceipt: FileDigestRecord | null;
   readonly upstreamPayloads: UpstreamPayloadRecord[];
   readonly artifacts: FileDigestRecord[];
+}
+
+/** A licence text the archived sources need beyond the closure's, from `source-licenses.json`. */
+export interface SourceLicenseRecord extends FileDigestRecord {
+  /** The SPDX identifiers the text covers. */
+  readonly spdx: string[];
+  readonly sourceUrl: string;
 }
 
 export interface CorrespondingSourceReceipt {
@@ -1063,6 +1076,9 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
   const commandCwdPatchBytes = fileBytes.get(
     "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
   );
+  const processDescriptorsPatchBytes = fileBytes.get(
+    "packages/waffle/patches/wasi-libc/process-descriptors.patch",
+  );
   const fallbackTransformer = transformationSourceIdentity();
   const buildToolsBytes = fileBytes.get("tools/program-build-tools.ts");
   const optimizerBytes = fileBytes.get("tools/program-optimize.ts");
@@ -1083,7 +1099,7 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
           },
         }
       : {}),
-    ...(builderBytes && patchBytes && commandCwdPatchBytes
+    ...(builderBytes && patchBytes && commandCwdPatchBytes && processDescriptorsPatchBytes
       ? {
           wasiSdk: {
             version: "34.0",
@@ -1091,6 +1107,7 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
             builderSha256: sha256(builderBytes),
             patchSha256: sha256(patchBytes),
             commandCwdPatchSha256: sha256(commandCwdPatchBytes),
+            processDescriptorsPatchSha256: sha256(processDescriptorsPatchBytes),
           },
         }
       : {}),
@@ -1173,6 +1190,20 @@ function packDirectoryDeterministic(
   const packed = createDeterministicTarGz(entries);
   if (cacheKey) dependencyTarCache.set(cacheKey, packed);
   return packed;
+}
+
+/** Pack the listed package-relative files of `directory` under `prefixInTar`. */
+function packFilesDeterministic(
+  directory: string,
+  prefixInTar: string,
+  files: readonly string[],
+): Buffer {
+  const entries = files.toSorted(lexCompare).map((file) => {
+    const full = resolve(directory, file);
+    const mode = (lstatSync(full).mode & 0o111) !== 0 ? 0o755 : 0o644;
+    return { path: `${prefixInTar}/${file}`, bytes: readFileSync(full), mode };
+  });
+  return createDeterministicTarGz(entries);
 }
 
 function readFullCargoMetadata(repoRoot: string, manifestPath: string): unknown {
@@ -1474,7 +1505,7 @@ function collectNpmDependencyArchives(options: BuildCorrespondingSourceOptions):
       string,
       unknown
     >);
-  const packages = resolveFamilyNpmPackages(
+  const packages = resolveSourceNpmPackages(
     options.packageName,
     sourceRoot,
     options.repoRoot,
@@ -1486,12 +1517,14 @@ function collectNpmDependencyArchives(options: BuildCorrespondingSourceOptions):
   const entries: TarEntry[] = [];
   for (const pkg of packages) {
     const slug = npmArchiveSlug(pkg.name, pkg.version);
-    const bytes = packDirectoryDeterministic(
-      pkg.directory,
-      slug,
-      new Set([".git", "node_modules"]),
-      `npm|${resolve(pkg.directory)}|${slug}`,
-    );
+    const bytes = pkg.files
+      ? packFilesDeterministic(pkg.directory, slug, pkg.files)
+      : packDirectoryDeterministic(
+          pkg.directory,
+          slug,
+          new Set([".git", "node_modules"]),
+          `npm|${resolve(pkg.directory)}|${slug}`,
+        );
     const archivePath = `deps/npm/${slug}.tar.gz`;
     records.push({
       ecosystem: "npm",
@@ -1585,6 +1618,117 @@ function buildTransformerReceiptEntry(
   };
 }
 
+/**
+ * The licence texts that `source-licenses.json` in the package lists, which the archive carries
+ * under `licenses/source/`. An upstream file the build reads can hold code copied under a licence
+ * that none of the shipped files does, such as isomorphic-git's copy of ZenFS's `path.join`.
+ * `fileBytes` maps the package's tracked paths to their bytes, from the checkout when the archive
+ * is built and from the archive's `repo/` tree when it is verified; each text must match its pin.
+ */
+function sourceLicenseTexts(
+  packageName: string,
+  sourceDirectory: string,
+  fileBytes: ReadonlyMap<string, Buffer>,
+): { readonly records: SourceLicenseRecord[]; readonly entries: TarEntry[] } {
+  const list = fileBytes.get(`${sourceDirectory}/source-licenses.json`);
+  if (!list) return { records: [], entries: [] };
+  const parsed: unknown = JSON.parse(list.toString("utf8"));
+  assert.ok(
+    isRecord(parsed) && Array.isArray(parsed.texts),
+    `${packageName}: source-licenses.json needs a texts list`,
+  );
+  const records: SourceLicenseRecord[] = [];
+  const entries: TarEntry[] = [];
+  for (const text of parsed.texts as unknown[]) {
+    assert.ok(
+      isRecord(text) &&
+        typeof text.path === "string" &&
+        typeof text.sha256 === "string" &&
+        typeof text.sourceUrl === "string" &&
+        Array.isArray(text.spdx) &&
+        text.spdx.every((id) => typeof id === "string"),
+      `${packageName}: invalid source-licenses.json entry`,
+    );
+    const bytes = fileBytes.get(`${sourceDirectory}/${text.path}`);
+    assert.ok(bytes, `${packageName}: source licence ${text.path} is not tracked`);
+    assert.equal(sha256(bytes), text.sha256, `${packageName}: ${text.path} SHA-256 differs from its pin`);
+    const path = `licenses/source/${basename(text.path)}`;
+    records.push({
+      path,
+      bytes: bytes.length,
+      sha256: text.sha256,
+      spdx: text.spdx as string[],
+      sourceUrl: text.sourceUrl,
+    });
+    entries.push({ path, bytes, mode: 0o644 });
+  }
+  return { records, entries };
+}
+
+/**
+ * Refuse an archive whose source licence texts differ from the pins in its own
+ * `source-licenses.json`: a text the list pins must be in the archive, under `licenses/source/`
+ * and at its tracked path, with the pinned digest, and the manifest must list exactly those texts.
+ */
+function assertSourceLicenseTextsPinned(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+): void {
+  const prefix = `repo/${manifest.sourceDirectory}/`;
+  const repoFiles = new Map<string, Buffer>();
+  for (const [path, bytes] of entries)
+    if (path.startsWith(prefix)) repoFiles.set(path.slice("repo/".length), bytes);
+  const expected = sourceLicenseTexts(packageName, manifest.sourceDirectory, repoFiles);
+  assert.deepEqual(
+    manifest.sourceLicenseTexts ?? [],
+    expected.records,
+    `${packageName}: manifest.sourceLicenseTexts differs from source-licenses.json`,
+  );
+  for (const record of expected.records)
+    assertTarEntryRecord(entries, record.path, record, `${packageName} source licence`);
+}
+
+/** The licence markers in the scripts of one npm dependency archive. */
+function npmArchiveMarkers(
+  bytes: Buffer,
+  label: string,
+): { readonly path: string; readonly expression: string }[] {
+  const files = readDeterministicTarGz(bytes, label);
+  return Array.from(files).flatMap(([path, file]) =>
+    SCRIPT_FILE.test(path)
+      ? Array.from(licenseMarkers(`${label} ${path}`, file.toString("utf8")), (expression) => ({
+          path,
+          expression,
+        }))
+      : [],
+  );
+}
+
+/**
+ * Refuse an archive whose npm sources carry a licence marker that neither the closure nor a
+ * source licence text covers, so the archive holds the text of every licence its sources name.
+ */
+function assertArchivedMarkersCovered(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  spdx: PackageSpdxClosure,
+  packageName: string,
+): void {
+  const covered = new Set(
+    spdx.selectedBranches.concat((manifest.sourceLicenseTexts ?? []).flatMap((text) => text.spdx)),
+  );
+  const npm = manifest.dependencyArchives.filter((dep) => dep.ecosystem === "npm");
+  for (const dep of npm) {
+    for (const marker of npmArchiveMarkers(entries.get(dep.path)!, `${packageName} ${dep.path}`)) {
+      const context = `${packageName}: ${dep.path} ${marker.path} carries code marked ${marker.expression}`;
+      const branches = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
+      const missing = branches.selectedBranches.filter((branch) => !covered.has(branch));
+      assert.equal(missing.length, 0, `${context}, and the archive has no licence text for it`);
+    }
+  }
+}
+
 export function buildCorrespondingSourceArchive(
   options: BuildCorrespondingSourceOptions,
 ): CorrespondingSourceReceipt {
@@ -1648,6 +1792,9 @@ export function buildCorrespondingSourceArchive(
     tarEntries.push({ path: archivePath, bytes, mode: 0o644 });
   }
 
+  const sourceLicenses = sourceLicenseTexts(options.packageName, options.sourceDirectory, fileBytes);
+  tarEntries.push(...sourceLicenses.entries);
+
   const cargoDeps = collectCargoDependencyArchives(options);
   const prepared = collectPreparedProducerSources(options, cargoDeps.manifests, allTracked);
   const npmDeps = collectNpmDependencyArchives(options);
@@ -1702,6 +1849,7 @@ export function buildCorrespondingSourceArchive(
       ? { preparedArchives: prepared.preparedArchives }
       : {}),
     licenseFiles,
+    ...(sourceLicenses.records.length > 0 ? { sourceLicenseTexts: sourceLicenses.records } : {}),
     dependencyArchives,
     cargoVendorConfig: cargoDeps.vendorConfig?.record ?? null,
     transformerReceipt: transformer?.record ?? null,
@@ -2177,7 +2325,14 @@ function assertToolchainIdentityMatchesArchive(
     );
     assert.ok(builderBytes, `${packageName}: missing archived build-wasi-libc.sh`);
     assert.ok(patchBytes, `${packageName}: missing archived preopen-scan.patch`);
+    const processDescriptorsBytes = entries.get(
+      "repo/packages/waffle/patches/wasi-libc/process-descriptors.patch",
+    );
     assert.ok(commandCwdBytes, `${packageName}: missing archived command-cwd-startup.patch`);
+    assert.ok(
+      processDescriptorsBytes,
+      `${packageName}: missing archived process-descriptors.patch`,
+    );
     assert.equal(
       sdk.builderSha256,
       sha256(builderBytes),
@@ -2192,6 +2347,11 @@ function assertToolchainIdentityMatchesArchive(
       sdk.commandCwdPatchSha256,
       sha256(commandCwdBytes),
       `${packageName}: wasiSdk.commandCwdPatchSha256 differs from archived command-cwd-startup.patch`,
+    );
+    assert.equal(
+      sdk.processDescriptorsPatchSha256,
+      sha256(processDescriptorsBytes),
+      `${packageName}: wasiSdk.processDescriptorsPatchSha256 differs from archived process-descriptors.patch`,
     );
   }
   const rustBytes = entries.get("repo/rust-toolchain.toml");
@@ -2714,7 +2874,7 @@ function verifyParsedCorrespondingSource(
   for (const patch of manifest.patches) {
     assertTarEntryRecord(entries, `repo/${patch.path}`, patch, `${packageName} patch`);
   }
-  for (const license of manifest.licenseFiles) {
+  for (const license of manifest.licenseFiles.concat(manifest.sourceLicenseTexts ?? [])) {
     assertTarEntryRecord(entries, license.path, license, `${packageName} license`);
     accounted.add(license.path);
   }
@@ -2755,6 +2915,8 @@ function verifyParsedCorrespondingSource(
   assertBuildInputCompleteness(entries, manifest, packageName, sortedExpected);
   assertPreparedProducerCompleteness(entries, manifest, packageName, sortedExpected);
   assertLicenseAndDependencyCompleteness(entries, manifest, packageName, expectedSpdx);
+  assertSourceLicenseTextsPinned(entries, manifest, packageName);
+  assertArchivedMarkersCovered(entries, manifest, expectedSpdx ?? manifest.spdx, packageName);
   if (verifyContext) {
     assertGitTreeCompleteness(entries, manifest, receipt, packageName, verifyContext);
   }
@@ -2861,10 +3023,36 @@ function hydratePreparedSources(
   }
 }
 
+const npmPackageName = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+
+/**
+ * Unpacks each npm dependency archive at `<sourceDirectory>/node_modules/<name>`, where the
+ * package's build resolves it. A package bundles one version of each npm package, so one
+ * directory per name holds them all.
+ */
+function hydrateNpmDependencies(
+  destination: string,
+  repoRoot: string,
+  manifest: CorrespondingSourceManifest,
+): void {
+  for (const archive of manifest.dependencyArchives) {
+    if (archive.ecosystem !== "npm") continue;
+    assert.match(archive.name, npmPackageName, `${manifest.packageName}: npm archive name`);
+    const target = resolve(repoRoot, manifest.sourceDirectory, "node_modules", archive.name);
+    assert.ok(!existsSync(target), `${manifest.packageName}: two npm archives for ${archive.name}`);
+    mkdirSync(target, { recursive: true });
+    execFileSync(
+      "tar",
+      ["-xzf", resolve(destination, archive.path), "-C", target, "--strip-components=1"],
+      { timeout: localCommandTimeoutMs },
+    );
+  }
+}
+
 /**
  * Extracts a verified corresponding-source archive into an isolated directory and hydrates
- * vendored Cargo sources + offline `.cargo/config.toml` and prepared source directories so an
- * offline rebuild runs with zero network access and an empty CARGO_HOME.
+ * vendored Cargo sources + offline `.cargo/config.toml`, prepared source directories and npm
+ * dependencies so an offline rebuild runs with zero network access and an empty CARGO_HOME.
  */
 export function prepareExtractedOfflineBuild(
   archivePath: string,
@@ -2891,6 +3079,7 @@ export function prepareExtractedOfflineBuild(
   const repoRoot = resolve(destination, "repo");
   hydrateCargoVendorDir(destination, repoRoot, manifest);
   hydratePreparedSources(destination, repoRoot, manifest);
+  hydrateNpmDependencies(destination, repoRoot, manifest);
   return { repoRoot, upstreamRoot: resolve(destination, "upstream"), manifest };
 }
 

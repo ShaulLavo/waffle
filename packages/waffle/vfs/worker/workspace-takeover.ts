@@ -37,9 +37,9 @@ export interface RetiringKernel {
   /**
    * Ask the page for consent to release each of `workspaces`, one request per workspace, while
    * everything is still open; fails with a `"declined"` `TakeoverDeclinedError` when it keeps any
-   * or `expiresAt` passes first.
+   * or `expiresAt` passes first, or with `ended`'s reason once `ended` aborts.
    */
-  askRelease(workspaces: readonly string[], expiresAt: number): Promise<void>;
+  askRelease(workspaces: readonly string[], expiresAt: number, ended: AbortSignal): Promise<void>;
   /**
    * Fence every way in (page requests, guest lanes, RuntimeView ports), unwind what waits on
    * others (workspace locks, blocked guest calls) and settle what was admitted.
@@ -49,8 +49,11 @@ export interface RetiringKernel {
   resume(): void;
   /** Close every disk, mounted or detached. Each closes even when one fails. */
   closeDisks(): Promise<unknown[]>;
-  /** Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. */
-  reportLost(message: string): void;
+  /**
+   * Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. Resolves
+   * once the notification is posted.
+   */
+  reportLost(message: string): Promise<void>;
 }
 
 /** The one retirement every concurrent takeover request joins. */
@@ -74,12 +77,17 @@ export class WorkspaceTakeover {
   private retirement: Retirement | undefined;
   private closing = false;
   private readonly coordinator: TakeoverCoordinator;
+  /** Aborts once disposal ends every consent still waiting on the page. */
+  private readonly consentEnd = new AbortController();
+  /** Rejects as `consentEnd` aborts. */
+  private readonly consentEnded = Promise.withResolvers<never>();
 
   private constructor(
     private readonly kernel: RetiringKernel,
     private readonly channel: CoordinationChannel,
   ) {
     this.coordinator = new TakeoverCoordinator(channel);
+    this.consentEnded.promise.catch(() => {});
     this.coordinator.registerOwner({
       ownerId: crypto.randomUUID(),
       ownsVolume: (workspace) => this.owns(workspace),
@@ -96,6 +104,18 @@ export class WorkspaceTakeover {
   /** Resolves once the retirement under way, if any, has replied and reported any loss. */
   async settled(): Promise<void> {
     await this.retirement?.settled;
+  }
+
+  /**
+   * Disposal began: join no later request, and decline a consent the page has not decided, so no
+   * wait on the page's answer outlasts it. A retirement already committed to release goes on and
+   * replies to its requests.
+   */
+  endConsent(): void {
+    this.closing = true;
+    const declined = new TakeoverDeclinedError("declined", "The runtime is being disposed");
+    this.consentEnd.abort(declined);
+    this.consentEnded.reject(declined);
   }
 
   /**
@@ -149,7 +169,7 @@ export class WorkspaceTakeover {
     const answered = () => this.coordinator.answered();
     const settled = closed.then(async () => {
       await answered();
-      this.kernel.reportLost(`Workspace ${workspace} was taken over by another owner`);
+      await this.kernel.reportLost(`Workspace ${workspace} was taken over by another owner`);
     }, answered);
     const receipts = closed.then(({ receipts, failures }) => {
       if (failures.length > 0) throw new AggregateError(failures, "Closing workspaces failed");
@@ -165,10 +185,13 @@ export class WorkspaceTakeover {
    */
   private async consent(): Promise<readonly MountedDiskHandle[]> {
     const expiresAt = this.kernel.releaseDeadline();
+    const ended = this.consentEnded.promise;
     try {
-      await this.kernel.holdMounts(expiresAt);
+      await Promise.race([this.kernel.holdMounts(expiresAt), ended]);
       const owned = this.kernel.ownedDisks();
-      if (expiresAt !== undefined) await this.kernel.askRelease(workspacesOf(owned), expiresAt);
+      if (expiresAt !== undefined) {
+        await this.kernel.askRelease(workspacesOf(owned), expiresAt, this.consentEnd.signal);
+      }
       return owned;
     } catch (error) {
       this.kernel.resume();
@@ -239,14 +262,16 @@ function lastCommitOf(driver: DiskfsDriver): Promise<CommitReceipt> {
 /**
  * Ask the page, one workspace at a time, whether each of `workspaces` may go, while every disk
  * stays open for its checkpoint. `expiresAt` covers the whole round. The first answer other than
- * `"release"`, or none by the deadline, declines the round and asks no further workspace.
+ * `"release"`, or none by the deadline, declines the round and asks no further workspace. `ended`
+ * fails the round at once with its reason; the page, whose disposal ends it, stops its own handler.
  */
 export async function askPageRelease(
   post: KernelEventSink | undefined,
   workspaces: readonly string[],
   expiresAt: number,
+  ended?: AbortSignal,
 ): Promise<void> {
-  for (const workspace of workspaces) await askReleaseOf(post, workspace, expiresAt);
+  for (const workspace of workspaces) await askReleaseOf(post, workspace, expiresAt, ended);
 }
 
 /** `pending` settled before `expiresAt`, or a `"declined"` takeover when it is still pending then. */
@@ -274,23 +299,32 @@ export async function settleBefore(
 
 /**
  * One release request on its own reply port, closed once decided so a late answer is dropped. An
- * answer that arrives after `expiresAt` declines, even when the timer has yet to run.
+ * answer that arrives after `expiresAt` declines, even when the timer has yet to run, and one
+ * after `ended` aborts reaches nobody.
  */
-function askReleaseOf(
+async function askReleaseOf(
   post: KernelEventSink | undefined,
   workspace: string,
   expiresAt: number,
+  ended: AbortSignal | undefined,
 ): Promise<void> {
+  ended?.throwIfAborted();
   const { port1: answers, port2: reply } = new MessageChannelConstructor();
   const answered = Promise.withResolvers<unknown>();
   answers.onmessage = (event: MessageEvent) =>
     answered.resolve(Date.now() < expiresAt ? event.data : "decline");
   const timer = setTimeout(() => answered.resolve("decline"), Math.max(0, expiresAt - Date.now()));
+  const end = () => answered.reject(ended?.reason);
+  ended?.addEventListener("abort", end, { once: true });
   post?.({ type: "release-request", workspace, expiresAt, reply }, [reply]);
-  return answered.promise.then((answer) => {
+  let answer: unknown;
+  try {
+    answer = await answered.promise;
+  } finally {
     clearTimeout(timer);
+    ended?.removeEventListener("abort", end);
     answers.close();
-    if (answer === "release") return;
-    throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
-  });
+  }
+  if (answer === "release") return;
+  throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
 }

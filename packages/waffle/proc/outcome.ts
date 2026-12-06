@@ -30,6 +30,9 @@ import {
   sharedArrayBufferByteLength,
   Int32ArrayConstructor,
   Uint8ArrayConstructor,
+  numberIsSafeInteger,
+  BigIntConstructor,
+  NumberConstructor,
 } from "./intrinsics.ts";
 
 export interface OutcomeCellTransfer extends BootstrapClaimed {
@@ -62,7 +65,7 @@ export class OutcomeCell {
     this.pid = pid;
     this.validity = validity;
     this.diagnostic = diagnostic;
-    this.running = BigInt(pid) << 3n;
+    this.running = BigIntConstructor(pid) << 3n;
     this.identity = new BigInt64ArrayConstructor(validity.buffer, validity.byteOffset, 1);
   }
   get buffer(): SharedArrayBuffer {
@@ -183,7 +186,7 @@ export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
     );
   }
   if (source.type === "outcome-cell") {
-    if (source.running !== BigInt(source.pid) << 3n)
+    if (source.running !== BigIntConstructor(source.pid) << 3n)
       throw new TypeError("invalid outcome running sentinel");
     return new OutcomeCell(
       new BigInt64ArrayConstructor(source.buffer, source.byteOffset, 1),
@@ -206,7 +209,7 @@ function decode(encoded: bigint): ProcessExit {
   const nonExitKind = tag === 2n ? "signaled" : "start-failed";
   return processOutcome({
     kind: tag === 1n ? "exited" : nonExitKind,
-    code: Number(encoded >> 3n),
+    code: NumberConstructor(encoded >> 3n),
   });
 }
 function cells(word: OutcomeWord): BigInt64Array {
@@ -262,10 +265,10 @@ export function claimOutcome(
   onClaim?: () => void,
   diagnostic?: string,
 ): ProcessExit {
-  if (!Number.isSafeInteger(result.code))
+  if (!numberIsSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
   if (result.kind === "start-failed") startFailureName(result.code);
-  const value = (BigInt(result.code) << 3n) | outcomeTag(result.kind);
+  const value = (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind);
   for (;;) {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return decode(previous);
