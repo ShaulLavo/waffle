@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#ifndef WAFFLE_LIBC_FIXTURE_ON_EINTR
+#define WAFFLE_LIBC_FIXTURE_ON_EINTR() ((void)0)
+#endif
+
 // Writes all of the formatted line. A handled signal can interrupt a write
 // before it copies anything, so EINTR retries, as portable writers must.
 static void say(const char *format, ...) {
@@ -22,8 +26,10 @@ static void say(const char *format, ...) {
   int written = 0;
   while (written < length) {
     ssize_t result = write(1, line + written, (size_t)(length - written));
-    if (result < 0 && errno == EINTR)
+    if (result < 0 && errno == EINTR) {
+      WAFFLE_LIBC_FIXTURE_ON_EINTR();
       continue;
+    }
     if (result <= 0)
       _exit(90);
     written += (int)result;

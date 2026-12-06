@@ -18,6 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static int take_signal(void);
+#define WAFFLE_LIBC_FIXTURE_ON_EINTR() ((void)take_signal())
 #include "libc-fixture.h"
 
 #ifdef __wasi__
@@ -92,6 +94,8 @@ static void exec_self(char *const argv[]) {
 
 static void watch_usr1(void) { check(__waffle_signal(SIGUSR1, 2) == 0, "handler"); }
 
+static void ignore_usr1(void) { check(__waffle_signal(SIGUSR1, 1) == 0, "ignore"); }
+
 static int take_signal(void) { return __waffle_signal(0, 0); }
 #else
 static volatile sig_atomic_t delivered;
@@ -118,6 +122,8 @@ static void watch_usr1(void) {
   action.sa_handler = on_signal;
   check(sigaction(SIGUSR1, &action, NULL) == 0, "handler");
 }
+
+static void ignore_usr1(void) { check(signal(SIGUSR1, SIG_IGN) != SIG_ERR, "ignore"); }
 
 static int take_signal(void) {
   int signal = delivered;
@@ -280,8 +286,10 @@ static int role_interrupted(int ready) {
   int status;
   pid_t result = waitpid(child, &status, 0);
   int error = errno;
+  int sig = take_signal();
+  ignore_usr1();
   say("  waitpid: %d, %s, signal %d\n", (int)result,
-      error == EINTR ? "EINTR" : strerror(error), take_signal());
+      error == EINTR ? "EINTR" : strerror(error), sig);
   close(pipe_fds[1]);
   while ((result = waitpid(child, &status, 0)) < 0 && errno == EINTR)
     take_signal();
@@ -327,8 +335,10 @@ static int role_lock_interrupt(const char *path, int ready) {
   struct flock want = range(F_WRLCK, 0, 10);
   int result = fcntl(fd, F_SETLKW, &want);
   int error = errno;
+  int sig = take_signal();
+  ignore_usr1();
   say("  F_SETLKW while the parent holds the range: %d, %s, signal %d\n", result,
-      error == EINTR ? "EINTR" : strerror(error), take_signal());
+      error == EINTR ? "EINTR" : strerror(error), sig);
   return 0;
 }
 
