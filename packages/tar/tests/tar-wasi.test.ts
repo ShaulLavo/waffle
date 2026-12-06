@@ -337,7 +337,7 @@ async function proveCreateListExtractRoundTrip(session: FamilyAcceptanceSession)
     assert.equal(hardB.nlink, 2, "hard link nlink must be 2");
   });
 
-  // Extract without -p (and with explicit -o / --no-same-owner): applies ~0022 umask and strips sticky.
+  // Extract without -p (and with explicit -o / --no-same-owner): applies the inherited 022 umask and strips sticky.
   const outDefault = "/owned-tar/out-default";
   await session.filesystem.mkdirp(outDefault);
   const extractedDefault = await execute(session, {
@@ -349,6 +349,27 @@ async function proveCreateListExtractRoundTrip(session: FamilyAcceptanceSession)
     assert.equal((await fs.stat(`${outDefault}/run.sh`)).mode, 0o755);
     assert.equal((await fs.stat(`${outDefault}/secret.txt`)).mode, 0o600);
     assert.equal((await fs.stat(`${outDefault}/sticky`)).mode, 0o755);
+  });
+
+  // tar inherits its parent's live umask and applies it without -p.
+  const outMasked = "/owned-tar/out-masked";
+  await session.filesystem.mkdirp(outMasked);
+  const previous = session.umask(0o027);
+  try {
+    const extractedMasked = await execute(session, {
+      name: "extract under an inherited 027 umask",
+      args: ["-xzf", "/owned-tar/roundtrip.tar.gz", "-C", outMasked],
+    });
+    expectExited(extractedMasked, 0, "extract -xzf under umask 027");
+  } finally {
+    assert.equal(session.umask(previous), 0o027);
+  }
+  await withFsHelper(session.runtime, async (fs) => {
+    assert.equal((await fs.stat(`${outMasked}/alpha.txt`)).mode, 0o640);
+    assert.equal((await fs.stat(`${outMasked}/run.sh`)).mode, 0o750);
+    assert.equal((await fs.stat(`${outMasked}/secret.txt`)).mode, 0o600);
+    assert.equal((await fs.stat(`${outMasked}/tree`)).mode, 0o750);
+    assert.equal((await fs.stat(`${outMasked}/sticky`)).mode, 0o750);
   });
 
   // Stdout create -> stdin extract pipeline.

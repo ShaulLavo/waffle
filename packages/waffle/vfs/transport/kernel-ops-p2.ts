@@ -120,6 +120,9 @@ export async function dispatchPhase2Op(
     case VfsOpcode.GETCWD:
       await handleGetcwd(host, pid);
       return true;
+    case VfsOpcode.UMASK:
+      host.finishOk(BigInt(host.processTable.exchangeUmask(pid, Number(req.arg0 & 0o777n))), 0);
+      return true;
     case VfsOpcode.PIPE:
       handlePipe(host, pid, req);
       return true;

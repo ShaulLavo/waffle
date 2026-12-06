@@ -141,6 +141,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-proof-c-posix-modes",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["posix-modes"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/posix-modes-guest.c"],
+    note: "File modes, umask, identity and mkstemp proof linked against patched sysroot + waffle-command-cwd.o; the same source also builds natively.",
+  },
+  {
     id: "waffle-abort-command",
     packageName: "waffle",
     producer: "c-command",
@@ -159,11 +170,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     buildRoute: "packages/tar/scripts/build-tar.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
-    sourceFiles: [
-      "packages/tar/patches/wasi.patch",
-      "packages/tar/wasi/waffle_wasi_shim.c",
-      "packages/tar/wasi/waffle_wasi_shim.h",
-    ],
+    sourceFiles: ["packages/tar/patches/wasi.patch"],
     note: "Upstream libarchive 3.8.11 (bsdtar) + zlib 1.4 C command linked against patched sysroot + waffle-command-cwd.o with no per-program cwd hook.",
   },
 

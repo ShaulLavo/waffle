@@ -309,6 +309,18 @@ export class VfsGuestClient {
     this.unwrapSimple(this.runSimpleSync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
+  /** POSIX `umask` of this lane's process: set the mask to `mask & 0777`, return the previous one. */
+  umaskSync(mask: number): number {
+    const res = this.runSimpleSync(VfsOpcode.UMASK, 0, BigInt(mask & 0o777), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  /** {@link umaskSync} for an owner that must not block. */
+  async umask(mask: number): Promise<number> {
+    const res = await this.runSimpleAsync(VfsOpcode.UMASK, 0, BigInt(mask & 0o777), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
   flockSync(
     fd: number,
     mode: "unlock" | "shared" | "exclusive",
@@ -623,6 +635,8 @@ export class VfsGuestClient {
       readonly directory?: boolean;
       readonly cloexec?: boolean;
       readonly nonBlock?: boolean;
+      /** Mode for a created file, before the process umask. */
+      readonly mode?: number;
     },
   ): Promise<number> {
     let flags = 0;
@@ -640,7 +654,7 @@ export class VfsGuestClient {
         VfsOpcode.OPENAT,
         flags,
         BigInt(dirFd),
-        0n,
+        BigInt((options.mode ?? 0o644) & 0o7777),
         0n,
         encodeBytePath(relPath),
       ),

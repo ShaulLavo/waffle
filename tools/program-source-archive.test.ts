@@ -839,6 +839,14 @@ describe("content-addressed corresponding source archive", () => {
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-descriptors.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-modes.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-modes.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);

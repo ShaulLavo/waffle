@@ -44,13 +44,7 @@
   },
   "patch": {
     "path": "patches/wasi.patch",
-    "sha256": "405c8378e377c33eaf7e783f94b209ddf52e9a92b8fe9ac9227392a877889a54"
-  },
-  "wasiShim": {
-    "files": {
-      "wasi/waffle_wasi_shim.c": "4851c0f9f04b11f99f3ee940e73f2f4741c588a664ff7e6918fa1e97533ad71e",
-      "wasi/waffle_wasi_shim.h": "efeb360e4f078169bef1021b951d8c07d98b329a5b7002fe5d4fe0a00490d29f"
-    }
+    "sha256": "1b18b6e71f10e44b2af91677e7d6e1bfc9f7950c1fac7976922e83e13ffdc942"
   },
   "wasiLibc": {
     "metadataPath": "licenses/wasi-libc.json",
@@ -58,5 +52,5 @@
     "spdx": "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause"
   },
   "spdxClosure": "BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND Zlib AND Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT",
-  "adaptation": "Pinned upstream libarchive 3.8.11 (bsdtar) statically linked with pinned zlib 1.4 on Waffle's shared patched wasi-libc sysroot with no per-program cwd override. WASI adaptations provide fixed 0022 umask and non-root single-owner defaults, implement directory fd duplication via openat(fd, \".\"), bridge mode queries and chmod/fchmod/fchmodat through Waffle's capability-scoped runtime_fs ABI, ensure deferred directory mode fixups run and surface errors honestly, propagate ENOTSUP on unsupported SUID/SGID/file-sticky bits under -p, and reject unsupported ownership, ACL/xattr/fflag/chroot metadata flags, special device/FIFO/socket nodes, and external compression filters explicitly."
+  "adaptation": "Pinned upstream libarchive 3.8.11 (bsdtar) statically linked with pinned zlib 1.4 on Waffle's shared patched wasi-libc sysroot with no per-program cwd override. File modes, ownership and the umask come from that shared libc. WASI adaptations implement directory fd duplication via openat(fd, \".\"), surface deferred mode fixup errors honestly, propagate ENOTSUP on unsupported SUID/SGID/file-sticky bits under -p, and reject unsupported ownership, ACL/xattr/fflag/chroot metadata flags, special device/FIFO/socket nodes, and external compression filters explicitly."
 }

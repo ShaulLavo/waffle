@@ -15,6 +15,11 @@ export interface ThreadDescriptorStat {
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
 }
+/** The stat of a descriptor with no inode: a pipe, terminal or socket stream. */
+interface ThreadStreamStat {
+  /** Preview 1 filetype. */
+  readonly stream: number;
+}
 export type ThreadResult =
-  | { kind: "ok"; value: number | FileStat | ThreadDescriptorStat }
+  | { kind: "ok"; value: number | FileStat | ThreadDescriptorStat | ThreadStreamStat }
   | { kind: "error"; errno: number };

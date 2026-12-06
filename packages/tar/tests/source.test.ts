@@ -11,6 +11,7 @@ import {
   sourceIdentity,
   startupInventoryRouteId,
 } from "../scripts/build-tar.ts";
+import { waffleLibcProfileImports } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import {
   createReceiptedWasiRecipe,
@@ -21,7 +22,7 @@ import lock from "../sources.lock.json" with { type: "json" };
 
 const read = (name: string) => readFileSync(resolve(packageRoot, name), "utf8");
 
-test("tar upstream pins, patch, WASI shim, and license closure have immutable identities", () => {
+test("tar upstream pins, patch, and license closure have immutable identities", () => {
   assert.equal(lock.schemaVersion, 2);
   assert.equal(lock.upstream.libarchive.version, "3.8.11");
   assert.match(lock.upstream.libarchive.archiveSha256, /^[0-9a-f]{64}$/);
@@ -45,7 +46,7 @@ test("tar upstream pins, patch, WASI shim, and license closure have immutable id
   assert.doesNotMatch(lock.spdxClosure, /GPL|LGPL|AGPL/i);
 });
 
-test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim, and libarchive", async (context) => {
+test("WASI build passes shared exnref setjmp flags and command-cwd to zlib and libarchive without mode wrappers", async (context) => {
   const fixture = createReceiptedWasiRecipe();
   context.after(fixture.cleanup);
   const zlibSource = resolve(fixture.root, "zlib-src");
@@ -87,7 +88,7 @@ test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim
     },
   });
   assert.equal(built.guest, resolve(releaseDir, "tar.wasm"));
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 5);
   assert.equal(calls[0]?.command, "flock");
 
   const zlibConfigure = calls[1];
@@ -97,16 +98,7 @@ test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim
   assert.ok(zlibCFlags.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), zlibCFlags);
   assert.ok(zlibConfigure.args.includes(`-DCMAKE_C_COMPILER=${fixture.config.linker}`));
 
-  const shimCompile = calls[3];
-  assert.ok(shimCompile && shimCompile.command === fixture.config.linker);
-  assert.deepEqual(
-    shimCompile.args.slice(-expectedSjljCompileFlags.length),
-    Array.from(expectedSjljCompileFlags),
-  );
-  assert.ok(shimCompile.args.includes(`--sysroot=${fixture.config.sysroot}`));
-  assert.ok(shimCompile.args[shimCompile.args.indexOf("-o") + 1]?.endsWith("waffle_wasi_shim.o"));
-
-  const libarchiveConfigure = calls[4];
+  const libarchiveConfigure = calls[3];
   assert.ok(libarchiveConfigure && libarchiveConfigure.command === "cmake");
   const archiveCFlags = libarchiveConfigure.args.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
   const archiveLdFlags = libarchiveConfigure.args.find((arg) =>
@@ -118,9 +110,7 @@ test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim
   assert.ok(archiveLdFlags.includes(expectedSjljLinkFlags.join(" ")), archiveLdFlags);
   assert.ok(archiveLdFlags.includes(fixture.config.commandCwdObject), archiveLdFlags);
   assert.match(archiveLdFlags, /-Wl,--max-memory=268435456/);
-  assert.match(archiveLdFlags, /-Wl,--wrap=chmod/);
-  assert.match(archiveLdFlags, /-Wl,--wrap=fchmod/);
-  assert.match(archiveLdFlags, /-Wl,--wrap=fchmodat/);
+  assert.doesNotMatch(archiveLdFlags, /--wrap/);
   for (const required of [
     "-DENABLE_ZLIB=ON",
     "-DENABLE_BZip2=OFF",
@@ -141,19 +131,15 @@ test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim
   ]);
 });
 
-test("WASI patch and capability shim stay narrow and avoid per-program cwd overrides", () => {
+test("WASI patch stays narrow and leaves modes, owners and the umask to the shared libc", () => {
   const patch = read(lock.patch.path);
-  const shim = read("wasi/waffle_wasi_shim.c");
   assert.match(patch, /--same-owner is not supported on WASI/);
   assert.match(patch, /Unsupported compression option %s on WASI/);
   assert.match(patch, /external filter program/);
-  assert.match(patch, /waffle_augment_stat_mode/);
   assert.match(patch, /archive_write_close\(writer\)/);
-  assert.doesNotMatch(patch, /runtime_proc/);
-  assert.doesNotMatch(shim, /runtime_proc/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("path_permissions_get"\)/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("path_filestat_set_mode"\)/);
-  assert.match(shim, /import_module\("runtime_fs"\), import_name\("fd_filestat_set_mode"\)/);
+  assert.doesNotMatch(patch, /runtime_proc|runtime_fs|import_module/);
+  assert.doesNotMatch(patch, /umask|user_uid|waffle_augment_stat_mode/);
+  assert.doesNotMatch(patch, /path_create_directory ignores mode/);
 });
 
 test(
@@ -213,20 +199,16 @@ test(
       ["cwd", "signal", "signal_mask"],
       "tar must import only the shared waffle-command-cwd.o startup and abort's SIGABRT path from runtime_proc",
     );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "path_permissions_get",
-      ),
+    const runtimeFsImports = imports
+      .filter((entry) => entry.module === "runtime_fs")
+      .map((entry) => entry.name);
+    assert.deepEqual(
+      runtimeFsImports.filter((name) => !waffleLibcProfileImports.has(name)),
+      [],
+      "tar's runtime_fs imports must all come from the shared libc profile",
     );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "fd_filestat_set_mode",
-      ),
-    );
-    assert.ok(
-      imports.some(
-        (entry) => entry.module === "runtime_fs" && entry.name === "path_filestat_set_mode",
-      ),
-    );
+    for (const name of ["umask", "path_open_mode", "fd_filestat_get_ext", "fd_filestat_set_mode"]) {
+      assert.ok(runtimeFsImports.includes(name), `tar must import runtime_fs.${name}`);
+    }
   },
 );

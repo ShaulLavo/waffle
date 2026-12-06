@@ -77,6 +77,8 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     mtime: stat.mtimeNs >= 0n ? stat.mtimeNs : 0n,
     ctime: stat.ctimeNs >= 0n ? stat.ctimeNs : 0n,
     mode: stat.mode & 0o7777,
+    uid: stat.uid,
+    gid: stat.gid,
     ...(procSelf ? { procSelf: true as const } : {}),
   };
 }

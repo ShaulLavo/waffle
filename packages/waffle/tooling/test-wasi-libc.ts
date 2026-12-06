@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   stageProgram,
   verifyWasiGuest,
+  waffleLibcProfileImports,
   wasiSjljCompileFlags,
   wasiSjljLinkFlags,
 } from "../../../tools/program-build-tools.ts";
@@ -177,6 +178,67 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
+  // File modes, umask, identity and mkstemp: the same C source for Waffle and for Linux.
+  const posixModes = join(repo, "tests/fixtures/posix-modes-guest.c");
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-Wl,--max-memory=268435456",
+    posixModes,
+    commandCwdObject,
+    "-o",
+    join(root, "posix-modes.wasm"),
+  ]);
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    posixModes,
+    "-o",
+    join(root, "posix-modes-native"),
+  ]);
+  // The same source linked without the Waffle profile stays stock Preview 1.
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wall",
+    "-Werror",
+    "-DPOSIX_MODES_PLAIN",
+    "-Wl,--max-memory=268435456",
+    posixModes,
+    "-o",
+    join(root, "posix-modes-plain.wasm"),
+  ]);
+  // The program calls every profile hook, so its link must keep every profile import.
+  const posixModesImports = Array.from(waffleLibcProfileImports, (name) => `runtime_fs.${name}`);
+  const posixModesContract = {
+    sdk,
+    commandCwd: "shared",
+    requiredImports: posixModesImports,
+  } as const;
+  verifyWasiGuest(join(root, "posix-modes.wasm"), posixModesContract);
+  verifyWasiGuest(join(root, "posix-modes-plain.wasm"), { sdk, commandCwd: "none" });
+  assert.throws(
+    () => verifyWasiGuest(join(root, "posix-modes.wasm"), { sdk, commandCwd: "none" }),
+    /must not import runtime_(proc|fs)\./,
+  );
+  const renamed = join(root, "posix-modes-renamed-import.wasm");
+  writeFileSync(
+    renamed,
+    renameImport(readFileSync(join(root, "posix-modes.wasm")), "runtime_fs", "umask", "umasq"),
+  );
+  assert.throws(
+    () => verifyWasiGuest(renamed, posixModesContract),
+    /missing required import runtime_fs\.umask/,
+  );
+  rmSync(renamed);
   await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
   await buildNativeComparedFixtures(sysroot, commandCwdObject);
@@ -204,6 +266,28 @@ async function buildFixtures(): Promise<void> {
       { executable: wasmOptExecutable },
     );
   }
+}
+
+/** A copy of BYTES whose one `module.name` import is renamed to a name of the same length. */
+function renameImport(
+  bytes: Uint8Array,
+  module: string,
+  name: string,
+  renamed: string,
+): Uint8Array {
+  assert.equal(renamed.length, name.length);
+  const encode = (text: string) => [text.length].concat(Array.from(Buffer.from(text)));
+  const needle = Buffer.from(encode(module).concat(encode(name)));
+  const at = Buffer.from(bytes).indexOf(needle);
+  assert.ok(at >= 0, `missing import ${module}.${name}`);
+  assert.equal(
+    Buffer.from(bytes).indexOf(needle, at + 1),
+    -1,
+    `ambiguous import ${module}.${name}`,
+  );
+  const copy = Uint8Array.from(bytes);
+  copy.set(Buffer.from(renamed), at + needle.length - name.length);
+  return copy;
 }
 
 /** The POSIX process fixture for Waffle and natively, plus the stock-WASI control. */
@@ -594,6 +678,9 @@ const fixtureNames = [
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
+  "posix-modes.wasm",
+  "posix-modes-native",
+  "posix-modes-plain.wasm",
   "signal-guest.wasm",
   "abort-guest.wasm",
   "abort-command.wasm",
@@ -623,6 +710,7 @@ try {
         wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
       },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
+      { routeId: "waffle-proof-c-posix-modes", wasmPath: join(fixtures, "posix-modes.wasm") },
       {
         routeId: "waffle-libc-posix-wiring-fixture",
         wasmPath: join(fixtures, "libc-posix-wiring.wasm"),
@@ -649,8 +737,9 @@ try {
       "./tests/wasi-libc.test.ts",
       "./tests/preview1-socket-libc.test.ts",
       "./tests/signal-libc.test.ts",
+      "./tests/posix-modes-libc.test.ts",
     ],
-    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures },
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
   );
   await runNativeSignalCases();
   runSteppedResetHandler(join(fixtures, "signal-guest.wasm"));
@@ -689,6 +778,10 @@ try {
     root,
   ]);
   await runProcessFixtures();
+  await run(
+    ["bun", join(repo, "tests/posix-modes-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
+  );
   await verifySplitLtoSjljFixtures();
   for (const guest of [
     "command-cwd-c.wasm",

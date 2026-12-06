@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_get_ext`, `fd_filestat_get_ext`, `path_open_mode`, `path_create_directory_mode`, `umask`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
 ## Host filesystem writes
@@ -1556,6 +1556,77 @@ A missing descriptor right returns `ENOTCAPABLE`, errno 76. A pathname span outs
 returns `EFAULT`, errno 21. An invalid pathname returns `EINVAL`, errno 28. Unknown flag bits,
 an unfollowed final symlink, a target of an unsupported kind, or a filesystem adapter without mode
 mutation support returns `ENOTSUP`, errno 58.
+
+## Libc profile imports
+
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
+inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
+alone, and the process Worker loads the code that serves the profile only for a program that
+imports it. Threaded programs cannot import them yet (see
+[Threaded program imports](#threaded-program-imports)).
+
+```text
+runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
+runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
+  rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
+runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
+runtime_fs.fd_filestat_get_ext(fd: u32, buf_ptr: u32) -> errno
+runtime_fs.path_filestat_get_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
+  buf_ptr: u32) -> errno
+```
+
+The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
+and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the
+mask. A spawned child starts with its parent's mask at the moment of the spawn, and exec keeps
+it, including after a failed exec. A root process starts with `022`.
+
+`path_open_mode` and `path_create_directory_mode` are Preview 1's `path_open` and
+`path_create_directory` with a requested mode. The kernel sets the new inode's mode in the same
+operation, so no observer sees another mode and no second call needs the set-mode right:
+
+- the permission bits are `mode & 0777 & ~umask`;
+- a file never gets set-user-ID, set-group-ID or sticky bits from the request;
+- a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
+  together with the parent's group.
+
+An existing file keeps its mode. A creation through a dangling final symbolic link gives the
+target the requested mode. The open that creates a file gets the access it asked for whatever the
+new mode is; the kernel's one open decides whether it created the file, so an entry that appears
+or disappears during the call is either opened as an existing file or replaced by the caller's.
+
+Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
+directories, and the umask applies to them. A program linked without the profile therefore
+creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
+never more.
+
+The extended filestat is 80 bytes: the 64-byte Preview 1 record, then four little-endian u32
+words. Preview 1's own record and its padding are unchanged.
+
+| Offset | Field    | Meaning                                              |
+| ------ | -------- | ---------------------------------------------------- |
+| 0      | filestat | The Preview 1 record                                 |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set |
+| 68     | mode     | Permission, set-id and sticky bits (`07777`)         |
+| 72     | uid      | The inode's owner                                    |
+| 76     | gid      | The inode's group                                    |
+
+A descriptor with no inode, such as a pipe, terminal stream or socket, reports flags zero and
+zero words. The rights, lookup flags and errors are those of `fd_filestat_get` and
+`path_filestat_get`.
+
+## Threaded program imports
+
+A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
+import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
+signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
+`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
+`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
+
+The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
+Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
+the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
+`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
 
 ## Canonical path query
 

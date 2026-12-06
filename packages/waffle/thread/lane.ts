@@ -212,6 +212,11 @@ function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): 
     dataViewSetBigUint64(view, 32, result.value.rightsInheriting, true);
     return;
   }
+  if ("stream" in result.value) {
+    atomicsStore(words, 3, 3);
+    atomicsStore(words, 4, result.value.stream);
+    return;
+  }
   const stat = result.value;
   atomicsStore(words, 3, 1);
   atomicsStore(words, 4, kinds.indexOf(stat.kind));
@@ -245,6 +250,7 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
         rightsInheriting: dataViewGetBigUint64(view, 32, true),
       },
     };
+  if (tag === 3) return { kind: "ok", value: { stream: atomicsLoad(words, 4) } };
   if (tag !== 1) throw new Error("invalid thread service reply tag");
   const kind = kinds[atomicsLoad(words, 4)];
   if (!kind) throw new Error("invalid thread stat reply");

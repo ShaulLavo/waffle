@@ -275,6 +275,7 @@ export class ThreadService {
     try {
       this.live();
       this.rights(operation);
+      if (operation.request.kind === "stat") return await this.stat(operation);
       if (operation.pin.resource.kind !== "file") return await this.stream(operation);
       const resource = operation.pin.resource;
       if (
@@ -283,11 +284,6 @@ export class ThreadService {
       )
         return { kind: "ok", value: 0 };
       shareFileResource(resource, this.options.filesystem.connection);
-      if (operation.request.kind === "stat") {
-        const value = await this.request(operation, "stat", [resource.handle]);
-        this.live();
-        return { kind: "ok", value };
-      }
       if ("position" in operation.request && operation.request.position !== undefined)
         return await this.file(operation, resource, operation.request.position);
       const previous = this.tails.get(resource);
@@ -456,6 +452,17 @@ export class ThreadService {
     if (name === "write") return fs.writeAsync(args[0] as number, bytes, args[1] as number, client);
     if (name === "append") return fs.appendAsync(args[0] as number, bytes, client);
     return Promise.reject(new FilesystemError(58, `Unsupported thread op: ${name}`));
+  }
+
+  /** An inode's stat, or the Preview 1 filetype of a stream with none, as the main writer reports. */
+  private async stat(operation: Operation): Promise<ThreadResult> {
+    const resource = operation.pin.resource;
+    if (resource.kind !== "file" && resource.kind !== "directory")
+      return { kind: "ok", value: { stream: filetypes[resource.kind] } };
+    if (resource.kind === "file") shareFileResource(resource, this.options.filesystem.connection);
+    const value = await this.request(operation, "stat", [resource.handle]);
+    this.live();
+    return { kind: "ok", value };
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {
