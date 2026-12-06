@@ -1,6 +1,6 @@
 // The package's module graph: import edges resolved to package-relative files, and the files that
 // production roots reach. Roots are the package.json exports; Worker entries are reached through
-// their `new Worker(new URL("./entry.ts", import.meta.url))` edges.
+// their `new Worker(new URL(specifier, import.meta.url))` edges.
 import { parseSync } from "oxc-parser";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
