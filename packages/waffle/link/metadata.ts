@@ -1,11 +1,7 @@
 import { ExecutableFormatError } from "../proc/start-errno.js";
+import { decodeDylinkMemoryInfo, readDylinkSubsections, type MemoryInfo } from "./dylink.js";
 
-export interface MemoryInfo {
-  memorySize: number;
-  memoryAlignment: number;
-  tableSize: number;
-  tableAlignment: number;
-}
+export type { MemoryInfo };
 export interface FunctionSignature {
   readonly params: readonly number[];
   readonly results: readonly number[];
@@ -237,27 +233,29 @@ function bindImports(
 }
 
 function dylink(reader: Reader): { memory: MemoryInfo; importInfo: readonly ImportInfo[] } {
+  const payload = reader.bytes.subarray(reader.position);
+  reader.position = reader.bytes.length;
+  const fail = (message: string): never => invalid(reader.member, message);
   let info: MemoryInfo | undefined;
   const importInfo: ImportInfo[] = [];
-  while (reader.position < reader.bytes.length) {
-    const kind = reader.byte(),
-      part = reader.take(reader.u32());
+  readDylinkSubsections(payload, fail, (kind, start, end) => {
     if (kind === 1 && !info) {
-      info = {
-        memorySize: part.u32(),
-        memoryAlignment: part.u32(),
-        tableSize: part.u32(),
-        tableAlignment: part.u32(),
-      };
-      if (info.memoryAlignment > 31 || info.tableAlignment > 31)
-        invalid(reader.member, "alignment exponent exceeds wasm32");
-    } else if (kind === 2 && part.u32() === 0) {
+      info = decodeDylinkMemoryInfo(payload, start, end, fail);
+      return;
+    }
+    const part = new Reader(payload.subarray(start, end), reader.member);
+    if (kind === 2 && part.u32() === 0) {
       // Dependencies are explicit core imports, not a filesystem search policy.
-    } else if (kind === 4) {
+      part.done();
+      return;
+    }
+    if (kind === 4) {
       readImportInfo(part, importInfo);
-    } else invalid(reader.member, `unsupported dylink.0 subsection ${kind}`);
-    part.done();
-  }
+      part.done();
+      return;
+    }
+    invalid(reader.member, `unsupported dylink.0 subsection ${kind}`);
+  });
   if (!info) invalid(reader.member, "dylink.0 lacks memory-info");
   return { memory: info, importInfo };
 }
