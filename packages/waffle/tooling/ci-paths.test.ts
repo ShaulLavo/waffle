@@ -1446,6 +1446,18 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     expect(selected("coreutils", path), path).toBe(true);
   }
 
+  const stagedKey = programsSteps.find((step) => step.id === "coreutils-staged-key");
+  expect(stagedKey?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(stagedKey?.env).WASI_SDK_PATH).toBe(
+    "${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux",
+  );
+  expect(String(stagedKey?.run ?? "")).toContain(
+    "bun packages/coreutils/scripts/staged-cache-key.ts",
+  );
+  expect(String(stagedKey?.run ?? "")).not.toContain(
+    "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
+  );
+
   const stagedRestore = programsSteps.find((step) => step.id === "coreutils-staged");
   expect(stagedRestore?.uses).toBe("actions/cache/restore@v4");
   expect(stagedRestore?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");

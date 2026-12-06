@@ -79,6 +79,10 @@
     "../packages/coreutils/scripts/build-utilities.ts",
     "../packages/coreutils/scripts/utilities-source.test.ts",
     "../packages/coreutils/tests/utilities-wasi.test.ts",
-    "../packages/coreutils/tests/coreutils-cwd-wasi.test.ts"
+    "../packages/coreutils/tests/coreutils-cwd-wasi.test.ts",
+    "../packages/coreutils/scripts/staged-cache.ts",
+    "../packages/coreutils/scripts/staged-cache.test.ts",
+    "../packages/coreutils/scripts/staged-cache-key.ts",
+    "../packages/coreutils/scripts/staged-cache-key.test.ts"
   ]
 }

@@ -17,7 +17,12 @@ import { checksumRevision, checksumSource } from "./prepare-checksum-source.ts";
 import { verifyWasiGuest } from "../../../tools/program-build-tools.ts";
 import { checksumNames, verificationOptions, type ChecksumName } from "./programs.ts";
 
-function selectedSource(name: ChecksumName, raw: string) {
+/** Verifies a checksum raw guest's locale proof, implementation digest, and owned-source receipt. */
+export function verifyChecksumLocaleSelection(
+  name: ChecksumName,
+  raw: string,
+  sourceDirectory = checksumSource,
+): void {
   const proof = readProgramLocaleProof(raw, name);
   assert.ok(
     proof &&
@@ -40,9 +45,9 @@ function selectedSource(name: ChecksumName, raw: string) {
   assert.deepEqual(
     selection.ownedSource,
     {
-      directory: checksumSource,
+      directory: sourceDirectory,
       revision: checksumRevision,
-      receiptSha256: sha256(readFileSync(resolve(checksumSource, "waffle-source.json"))),
+      receiptSha256: sha256(readFileSync(resolve(sourceDirectory, "waffle-source.json"))),
     },
     "Checksum locale source receipt changed",
   );
@@ -79,7 +84,7 @@ function guestAssets(name: ChecksumName) {
   const raw = resolve(releaseDirectory, `${name}.wasm`);
   const stagedPath = resolve(packageRoot, "dist", `${name}.wasm`);
   verifyWasiGuest(raw, verificationOptions(name));
-  selectedSource(name, raw);
+  verifyChecksumLocaleSelection(name, raw);
   const derivationBytes = readFileSync(resolve(packageRoot, "dist", `${name}-program.json`));
   const final = readStrippedChecksumProgram({
     raw: readFileSync(raw),
