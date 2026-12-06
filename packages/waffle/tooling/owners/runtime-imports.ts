@@ -1,18 +1,14 @@
 // Runtime registration checks for guest import namespaces (`runtime_fs`, `runtime_proc`,
 // `runtime_shm`, and synthetic probe modules). Drives the actual Worker bootstrap and Wasi
-// namespace linking so deleted keys, skipped bindings in `installProcessImports`, alias mutations
-// and dynamic assignments are observed directly.
+// namespace linking so deleted keys, skipped bindings in `installProcessImports`, alias mutations,
+// broken guest namespaces and dynamic assignments are observed directly.
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bootstrap } from "../../browser/worker.ts";
-import { DescriptorTable } from "../../core/descriptors.ts";
 import type { FileSystem } from "../../core/filesystem.ts";
 import { Wasi } from "../../core/wasi.ts";
-import { createGroupMember } from "../../group/member.ts";
 import { MEMBER_CELL_WORDS } from "../../group/protocol.ts";
-import { ProcessABI, type ProcessService } from "../../proc/abi.ts";
 import { PipePublicationRegistry } from "../../proc/pipes.ts";
-import type { SignalTransport } from "../../proc/signals.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.ts";
 import { allocateVfsIdentity, createIdentityAllocator } from "../../vfs/runtime-bridge.ts";
 import { packageRoot } from "./map.ts";
@@ -22,13 +18,17 @@ export interface RuntimeImportSite {
   readonly at: string;
 }
 
+export interface ProcBootstrapSnapshot {
+  readonly beforeBindings: ReadonlyMap<string, unknown>;
+  readonly beforeLinked: ReadonlySet<string>;
+  readonly afterBindings: ReadonlyMap<string, unknown>;
+  readonly afterLinked: ReadonlySet<string>;
+}
+
 const stubFs = {
   preopen: () => 0,
   retain: () => {},
 } as unknown as FileSystem;
-
-const stubService = {} as unknown as ProcessService;
-const stubSignals = {} as unknown as SignalTransport;
 
 function uleb(value: number): number[] {
   const out: number[] = [];
@@ -69,7 +69,11 @@ function importProbeModule(moduleName: string, names: readonly string[]): WebAss
   );
 }
 
-function linkedNames(wasi: Wasi, moduleName: string, candidates: readonly string[]): string[] {
+export function linkedNames(
+  wasi: Wasi,
+  moduleName: string,
+  candidates: readonly string[],
+): string[] {
   const linked: string[] = [];
   for (const name of candidates) {
     try {
@@ -80,6 +84,13 @@ function linkedNames(wasi: Wasi, moduleName: string, candidates: readonly string
     }
   }
   return linked;
+}
+
+function namespaceTable(wasi: Wasi, moduleName: string): Record<string, unknown> {
+  const opts = Reflect.get(wasi, "opts") as {
+    readonly namespaces?: Readonly<Record<string, Record<string, unknown>>>;
+  };
+  return opts.namespaces?.[moduleName] ?? {};
 }
 
 function runtimeFsSites(documented: readonly string[]): RuntimeImportSite[] {
@@ -110,12 +121,18 @@ function stubFilesystemIdentity() {
   });
 }
 
-/** Runs the real browser/worker.ts bootstrap and returns the `runtime_proc` keys Wasi actually links. */
-async function workerRegisteredProcNames(
+/**
+ * Runs the real browser/worker.ts bootstrap and snapshots `runtime_proc` both at `beforeBindings`
+ * (before `installProcessImports`) and at `instantiate` (after installation).
+ */
+export async function workerProcSnapshot(
   managed: boolean,
   documented: readonly string[],
-): Promise<string[]> {
-  let observed: string[] = [];
+): Promise<ProcBootstrapSnapshot> {
+  let beforeBindings = new Map<string, unknown>();
+  let beforeLinked = new Set<string>();
+  let afterBindings = new Map<string, unknown>();
+  let afterLinked = new Set<string>();
   const transport = managed ? createWorkerProcessTransport() : undefined;
   if (transport) {
     const state = workerProcessState(transport);
@@ -142,13 +159,16 @@ async function workerRegisteredProcNames(
           fs.release = () => {};
           fs.dispose = () => {};
         },
+        beforeBindings({ wasi }) {
+          const table = namespaceTable(wasi, "runtime_proc");
+          beforeBindings = new Map(Object.entries(table));
+          beforeLinked = new Set(linkedNames(wasi, "runtime_proc", Object.keys(table)));
+        },
         instantiate(_imports, { wasi }) {
-          const opts = Reflect.get(wasi, "opts") as {
-            readonly namespaces?: Readonly<Record<string, Record<string, unknown>>>;
-          };
-          const table = opts.namespaces?.runtime_proc ?? {};
+          const table = namespaceTable(wasi, "runtime_proc");
+          afterBindings = new Map(Object.entries(table));
           const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
-          observed = linkedNames(wasi, "runtime_proc", candidates);
+          afterLinked = new Set(linkedNames(wasi, "runtime_proc", candidates));
           return new WebAssembly.Instance(emptyWasm);
         },
         run(context) {
@@ -162,65 +182,98 @@ async function workerRegisteredProcNames(
     channel.port1.close();
     channel.port2.close();
   }
-  return observed;
-}
-
-function rawProcAbiKeys(): Set<string> {
-  const abi = new ProcessABI({
-    processIdentity: { pid: 1, parentPid: 0 },
-    memory: () => new WebAssembly.Memory({ initial: 1 }),
-    descriptors: new DescriptorTable(),
-    fs: stubFs,
-    pid: 1,
-    service: stubService,
-    signals: stubSignals,
-  });
-  return new Set(Object.keys(abi.imports));
+  return { beforeBindings, beforeLinked, afterBindings, afterLinked };
 }
 
 /**
- * Checks composed `runtime_proc` namespaces through both standalone and managed Worker bootstraps.
- * Every key actually linked in the managed Worker is attributed to `proc/abi.ts` (when registered
- * by `ProcessABI`) and/or `browser/worker.ts` (when registered in the standalone Worker), so both
- * dropped managed registrations (`installProcessImports`) and standalone alias mutations are caught.
+ * Attributes `runtime_proc` handlers directly from what the Worker bootstrap linked before and
+ * after `installProcessImports`: a standalone key counts as handled by `proc/abi.ts` only when
+ * managed installation actually replaced its binding in that same Worker.
  */
-async function runtimeProcSites(documented: readonly string[]): Promise<RuntimeImportSite[]> {
-  const standalone = new Set(await workerRegisteredProcNames(false, documented));
-  const managed = new Set(await workerRegisteredProcNames(true, documented));
-  const rawAbi = rawProcAbiKeys();
+export function attributeProcBindings(
+  managed: ProcBootstrapSnapshot,
+  standaloneLinked: ReadonlySet<string>,
+  documented: readonly string[],
+): RuntimeImportSite[] {
   const docSet = new Set(documented);
   const sites: RuntimeImportSite[] = [];
-  for (const name of standalone) {
-    if (managed.has(name) || !docSet.has(name)) sites.push({ name, at: "browser/worker.ts" });
+  for (const name of managed.afterLinked) {
+    if (!managed.beforeLinked.has(name)) {
+      sites.push({ name, at: "proc/abi.ts" });
+      continue;
+    }
+    sites.push({ name, at: "browser/worker.ts" });
+    if (managed.afterBindings.get(name) !== managed.beforeBindings.get(name))
+      sites.push({ name, at: "proc/abi.ts" });
   }
-  for (const name of managed) {
-    if (rawAbi.has(name)) sites.push({ name, at: "proc/abi.ts" });
-    else if (!standalone.has(name)) sites.push({ name, at: "browser/worker/process-bindings.ts" });
+  for (const name of standaloneLinked) {
+    if (!managed.afterLinked.has(name) && !docSet.has(name))
+      sites.push({ name, at: "browser/worker.ts" });
+    else if (managed.afterLinked.has(name) && !managed.beforeLinked.has(name))
+      sites.push({ name, at: "browser/worker.ts" });
   }
   return sites;
 }
 
-function runtimeShmSites(): RuntimeImportSite[] {
-  const channel = new MessageChannel();
+async function runtimeProcSites(documented: readonly string[]): Promise<RuntimeImportSite[]> {
+  const standalone = await workerProcSnapshot(false, documented);
+  const managed = await workerProcSnapshot(true, documented);
+  return attributeProcBindings(managed, standalone.afterLinked, documented);
+}
+
+/** Runs the real Worker/Wasi group-member registration path and links `runtime_shm`. */
+async function runtimeShmSites(documented: readonly string[]): Promise<RuntimeImportSite[]> {
+  let observed: string[] = [];
+  const identity = stubFilesystemIdentity();
+  const fsChannel = new MessageChannel();
+  const groupChannel = new MessageChannel();
   try {
-    const member = createGroupMember(
+    await bootstrap(
       {
-        memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
-        port: channel.port1,
-        reply: new SharedArrayBuffer(MEMBER_CELL_WORDS * 4),
-        control: new SharedArrayBuffer(64),
-        index: 0,
-        watches: 0,
-        parallelism: 1,
-        stackBytes: 0,
+        controlGrant: { kind: "unbounded" },
+        module: emptyWasm,
+        args: ["owners-probe"],
+        env: {},
+        filesystem: { ...identity, port: fsChannel.port1 },
+        linkPlan: undefined,
+        memoryGroup: {
+          memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
+          port: groupChannel.port1,
+          reply: new SharedArrayBuffer(MEMBER_CELL_WORDS * 4),
+          control: new SharedArrayBuffer(64),
+          index: 0,
+          watches: 0,
+          parallelism: 1,
+          stackBytes: 0,
+        },
       },
-      { checkActive: () => {} },
+      {
+        setup({ fs }) {
+          fs.preopen = () => 1;
+          fs.retain = () => {};
+          fs.release = () => {};
+          fs.dispose = () => {};
+        },
+        beforeBindings({ wasi, finish }) {
+          const table = namespaceTable(wasi, "runtime_shm");
+          const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
+          observed = linkedNames(wasi, "runtime_shm", candidates);
+          finish({ code: 0 });
+        },
+        run(context) {
+          context.finish({ code: 0 });
+          return 0;
+        },
+      },
+      { postMessage() {}, crossOriginIsolated: true },
     );
-    return Object.keys(member.imports).map((name) => ({ name, at: "group/member.ts" }));
   } finally {
-    channel.port1.close();
-    channel.port2.close();
+    fsChannel.port1.close();
+    fsChannel.port2.close();
+    groupChannel.port1.close();
+    groupChannel.port2.close();
   }
+  return observed.map((name) => ({ name, at: "group/member.ts" }));
 }
 
 async function moduleSites(path: string, symbols: readonly string[]): Promise<RuntimeImportSite[]> {
@@ -251,7 +304,7 @@ export async function runtimeImportHandlers(
   const sites: RuntimeImportSite[] = [];
   for (const path of handlers) {
     if (path === "core/wasi.ts") sites.push(...runtimeFsSites(documented));
-    else if (path === "group/member.ts") sites.push(...runtimeShmSites());
+    else if (path === "group/member.ts") sites.push(...(await runtimeShmSites(documented)));
     else sites.push(...(await moduleSites(path, symbols)));
   }
   return sites;

@@ -1,7 +1,15 @@
 import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
+import type { FileSystem } from "../core/filesystem.ts";
+import { Wasi } from "../core/wasi.ts";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
+import {
+  attributeProcBindings,
+  linkedNames,
+  runtimeImportHandlers,
+  workerProcSnapshot,
+} from "./owners/runtime-imports.ts";
 
 const root = join(import.meta.dir, "..");
 const repository = join(root, "../..");
@@ -545,17 +553,50 @@ async function messageProbes(): Promise<void> {
     join(transportSeed, "messages.ts"),
     'export type ProbeMessage = { readonly type: "a" } | { readonly type: "b" } | { readonly type: "c" };\n',
   );
-  await writeFile(
-    join(transportSeed, "receive.ts"),
-    'import type { ProbeMessage } from "./messages.ts";\nexport function receive(message: ProbeMessage): number {\n  switch (message.type) {\n    case "a":\n      return 1;\n    case "b":\n      return 2;\n    case "c":\n      return 3;\n  }\n}\n',
-  );
+  const receiveFile = join(transportSeed, "receive.ts");
+  const fullReceiver = [
+    'import type { ProbeMessage } from "./messages.ts";',
+    "export class Receiver {",
+    "  private readonly known = new Set<number>([1]);",
+    "  handle(message: ProbeMessage): number {",
+    "    switch (message.type) {",
+    '      case "a":',
+    "        return 1;",
+    '      case "b":',
+    "        return this.known.size;",
+    '      case "c":',
+    "        return 3;",
+    "    }",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+  await writeFile(receiveFile, fullReceiver);
   const postFile = join(transportSeed, "post.ts");
+  const senderPrefix = [
+    'import type { ProbeMessage } from "./messages.ts";',
+    'const b = { type: "b" } as const;',
+    'const c = { type: "c" as const };',
+    "function dropUnsent(_message: ProbeMessage): void {}",
+    "export class Sender {",
+    "  send(_message: ProbeMessage): void {}",
+    "  run(): void {",
+  ];
   await writeFile(
     postFile,
-    'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  send(b);\n  send(c);\n}\n',
+    senderPrefix
+      .concat([
+        '    this.send({ type: "a" });',
+        "    this.send(b);",
+        "    this.send(c);",
+        "  }",
+        "}",
+        "",
+      ])
+      .join("\n"),
   );
   const map = await seededMap({
-    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`send\` | \`${seeded()}/receive.ts\` |`,
+    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
   });
   const manifest = await manifestWith({ "./probe-post": `./${seeded()}/post.ts` });
   await mustPass(
@@ -564,22 +605,205 @@ async function messageProbes(): Promise<void> {
   );
   await writeFile(
     postFile,
-    'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  console.log(b);\n  send(c);\n}\n',
+    senderPrefix
+      .concat([
+        '    this.send({ type: "a" });',
+        "    console.log(b);",
+        "    this.send(c);",
+        "  }",
+        "}",
+        "",
+      ])
+      .join("\n"),
   );
   await mustFail(
-    "a message payload only logged and never passed to the typed send boundary",
+    "a message payload only logged and never passed to the resolved send method",
     ownersCheck(map).concat(["--manifest", manifest]),
     "handles ProbeMessage.b with no production sender",
   );
   await writeFile(
     postFile,
-    'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nfunction dropUnsent(_message: ProbeMessage): void {}\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  dropUnsent(b);\n  send(c);\n}\n',
+    senderPrefix
+      .concat([
+        '    this.send({ type: "a" });',
+        "    dropUnsent(b);",
+        "    this.send(c);",
+        "  }",
+        "}",
+        "",
+      ])
+      .join("\n"),
   );
   await mustFail(
     "a message payload passed only to a typed non-sender helper",
     ownersCheck(map).concat(["--manifest", manifest]),
     "handles ProbeMessage.b with no production sender",
   );
+  await writeFile(
+    postFile,
+    senderPrefix
+      .concat([
+        "    function send(message: ProbeMessage): void {",
+        "      dropUnsent(message);",
+        "    }",
+        '    this.send({ type: "a" });',
+        "    send(b);",
+        "    this.send(c);",
+        "  }",
+        "}",
+        "",
+      ])
+      .join("\n"),
+  );
+  await mustFail(
+    "a same-named local discard helper replacing the resolved send method",
+    ownersCheck(map).concat(["--manifest", manifest]),
+    "handles ProbeMessage.b with no production sender",
+  );
+  await writeFile(
+    postFile,
+    senderPrefix
+      .concat([
+        '    this.send({ type: "a" });',
+        "    this.send(b);",
+        "    this.send(c);",
+        "  }",
+        "}",
+        "",
+      ])
+      .join("\n"),
+  );
+  await writeFile(
+    receiveFile,
+    [
+      'import type { ProbeMessage } from "./messages.ts";',
+      "export class Receiver {",
+      "  private readonly known = new Set<number>([1]);",
+      "  handle(message: ProbeMessage): number {",
+      '    if (message.type === "b" && !this.known.has(1)) return 0;',
+      "    switch (message.type) {",
+      '      case "a":',
+      "        return 1;",
+      '      case "c":',
+      "        return 3;",
+      "    }",
+      "    return 0;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await mustFail(
+    "an early-return guard standing in for a removed message case",
+    ownersCheck(map).concat(["--manifest", manifest]),
+    "ProbeMessage.b is declared",
+  );
+  await writeFile(
+    receiveFile,
+    [
+      'import type { ProbeMessage } from "./messages.ts";',
+      "export class Receiver {",
+      "  private readonly known = new Set<number>([1]);",
+      "  handle(message: ProbeMessage): void {",
+      "    switch (message.type) {",
+      '      case "a":',
+      "        this.known.add(2);",
+      "        return;",
+      '      case "b":',
+      "        if (!this.known.has(1)) return;",
+      "        return;",
+      '      case "c":',
+      "        this.known.add(3);",
+      "    }",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await mustFail(
+    "a guard-only switch case with no action",
+    ownersCheck(map).concat(["--manifest", manifest]),
+    "ProbeMessage.b is declared",
+  );
+  await writeFile(receiveFile, fullReceiver);
+  const badSenderMap = await seededMap({
+    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
+  });
+  await mustFail(
+    "a misspelled outbound message sender symbol",
+    ownersCheck(badSenderMap).concat(["--manifest", manifest]),
+    "outbound sender Sender.sends not found",
+  );
+  const badHandlerMap = await seededMap({
+    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handles\` |`,
+  });
+  await mustFail(
+    "a misspelled message entry dispatcher symbol",
+    ownersCheck(badHandlerMap).concat(["--manifest", manifest]),
+    "entry dispatcher Receiver.handles not found",
+  );
+}
+
+async function runtimeImportProbes(): Promise<void> {
+  const documented = ["signal", "spawn"];
+  const standalone = await workerProcSnapshot(false, documented);
+  const managed = await workerProcSnapshot(true, documented);
+  const liveSites = attributeProcBindings(managed, standalone.afterLinked, documented);
+  const hasSite = (sites: readonly { name: string; at: string }[], name: string, at: string) =>
+    sites.some((site) => site.name === name && site.at === at);
+  if (
+    !hasSite(liveSites, "signal", "browser/worker.ts") ||
+    !hasSite(liveSites, "signal", "proc/abi.ts") ||
+    !hasSite(liveSites, "spawn", "proc/abi.ts")
+  )
+    throw new Error("runtime_proc bootstrap snapshot did not attribute live signal/spawn bindings");
+  console.log("PASS quality probe: live runtime_proc managed replacement attribution");
+
+  const skippedSignalAfter = new Map(managed.afterBindings);
+  skippedSignalAfter.set("signal", managed.beforeBindings.get("signal"));
+  const skippedSignalSites = attributeProcBindings(
+    { ...managed, afterBindings: skippedSignalAfter },
+    standalone.afterLinked,
+    documented,
+  );
+  if (hasSite(skippedSignalSites, "signal", "proc/abi.ts"))
+    throw new Error("runtime_proc credited proc/abi.ts when signal binding was not replaced");
+  console.log("PASS quality probe: skipped runtime_proc.signal managed replacement rejected");
+
+  const skippedSpawnLinked = new Set(managed.afterLinked);
+  skippedSpawnLinked.delete("spawn");
+  const skippedSpawnSites = attributeProcBindings(
+    { ...managed, afterLinked: skippedSpawnLinked },
+    standalone.afterLinked,
+    documented,
+  );
+  if (skippedSpawnSites.some((site) => site.name === "spawn"))
+    throw new Error("runtime_proc credited a handler when managed spawn was not linked");
+  console.log("PASS quality probe: skipped runtime_proc.spawn managed binding rejected");
+
+  const emptyShmWasi = new Wasi({
+    args: [],
+    env: {},
+    fs: { preopen: () => 0, retain: () => {} } as unknown as FileSystem,
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    namespaces: { runtime_shm: {} },
+  });
+  if (linkedNames(emptyShmWasi, "runtime_shm", ["parallelism"]).length !== 0)
+    throw new Error("runtime_shm linked parallelism against an empty guest-facing namespace");
+  console.log("PASS quality probe: empty runtime_shm guest namespace rejected");
+
+  const liveShm = await runtimeImportHandlers(
+    "runtime_shm",
+    ["group/member.ts"],
+    ["imports"],
+    ["parallelism"],
+  );
+  if (!hasSite(liveShm, "parallelism", "group/member.ts"))
+    throw new Error("runtime_shm Worker/Wasi probe did not link parallelism");
+  console.log("PASS quality probe: live runtime_shm Worker/Wasi namespace linking");
 }
 
 async function importProbes(): Promise<void> {
@@ -633,6 +857,7 @@ async function operationProbes(): Promise<void> {
   await opcodeProbes();
   await messageProbes();
   await importProbes();
+  await runtimeImportProbes();
   await rm(transportSeed, { recursive: true });
   const added = await seededMap({
     "Operation violations": "| `VfsOpcode.PROBE has no production sender` | `tty-owner` |",
@@ -674,6 +899,6 @@ async function operationProbes(): Promise<void> {
   await mustFail(
     "a misspelled operation declaration symbol",
     ownersCheck(ownersMap, realMap),
-    "does not declare message union OwnerControlMessages",
+    "does not declare OwnerControlMessages",
   );
 }

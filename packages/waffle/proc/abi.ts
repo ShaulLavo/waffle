@@ -45,10 +45,14 @@ import { WasiExit } from "../core/wasi.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
+  blockedPendingSignals,
+  changeSignalMask,
   checkedSignalNumber,
   defaultSignalTerminates,
   requestSignal,
   setSignalDisposition,
+  signalDisposition,
+  signalMask,
   signalPending,
   takeSignal,
   type SignalTransport,
@@ -164,6 +168,10 @@ export interface ProcessABIOptions {
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
+  /** A typed-thread member's row. Signal masks are per process and images that use them are
+   * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
+   * of its own. */
+  threadMember?: boolean;
 }
 
 /** Explicit default-action unwind; an unrelated WASM trap must never be treated as a signal. */
@@ -336,6 +344,20 @@ export class ProcessABI {
       interrupted: () => this.interrupted(),
       signal: (signal, mode) => this.signal(signal!, mode!),
       default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
+      signal_mask: (how, setPtr, oldPtr) =>
+        this.result(() =>
+          options.threadMember ? -NOSYS : this.signalMask(how!, setPtr!, oldPtr!),
+        ),
+      signal_pending: (ptr) =>
+        this.result(() => {
+          dataViewSetBigUint64(
+            this.view(ptr!, 8),
+            0,
+            blockedPendingSignals(this.options.signals.signalState),
+            true,
+          );
+          return 0;
+        }),
     });
   }
   private spawnDiagnostic(pid: number, ptr: number, capacity: number): number {
@@ -950,6 +972,9 @@ export class ProcessABI {
     }
     try {
       checkedSignalNumber(signal);
+      // Mode 5 reads the disposition, so libc reports what an earlier image left, such as an
+      // ignore that exec kept.
+      if (mode === 5) return signalDisposition(this.options.signals.signalState, signal);
       if (
         !Number.isInteger(mode) ||
         mode < 0 ||
@@ -976,6 +1001,22 @@ export class ProcessABI {
       if (error instanceof RangeError) return -48; // ENOMEM, including host buffer allocation.
       throw error;
     }
+  }
+  /** sigprocmask: a null `setPtr` (0) only reads the mask. Unblocking a pending terminating
+   * signal applies its default action here; a handled one is left for the image to dequeue. */
+  private signalMask(how: number, setPtr: number, oldPtr: number): number {
+    this.checkFatal();
+    const state = this.options.signals.signalState;
+    // Check both buffers before the mask changes, so a fault leaves it as it was.
+    const old = oldPtr === 0 ? undefined : this.view(oldPtr, 8);
+    const set = setPtr === 0 ? undefined : dataViewGetBigUint64(this.view(setPtr, 8), 0, true);
+    const change =
+      set === undefined
+        ? { previous: signalMask(state), fatal: 0 }
+        : changeSignalMask(state, how, set, this.options.signals.interrupt);
+    if (old) dataViewSetBigUint64(old, 0, change.previous, true);
+    if (change.fatal) this.defaultSignal(change.fatal);
+    return 0;
   }
   private defaultSignal(signal: number): number {
     checkedSignalNumber(signal);

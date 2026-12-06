@@ -1972,6 +1972,55 @@ test("generic runtime_proc default_signal validates with WASI errno and returns 
   expect(result.messages.find((message) => message.type === "exit")).toMatchObject({ code: 23 });
 });
 
+// Imports runtime_proc.signal_mask and signal_pending and re-exports them with memory and an
+// empty _start.
+function signalMaskSource(): Uint8Array<ArrayBuffer> {
+  const text = (value: string) =>
+    [value.length].concat(Array.from(new TextEncoder().encode(value)));
+  const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
+  const imported = (name: string, type: number) =>
+    text("runtime_proc").concat(text(name), [0, type]);
+  const exported = (name: string, kind: number, index: number) => text(name).concat([kind, index]);
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, [3, 96, 3, 127, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96, 0, 0]),
+      section(2, [2].concat(imported("signal_mask", 0), imported("signal_pending", 1))),
+      section(3, [1, 2]),
+      section(5, [1, 0, 1]),
+      section(
+        7,
+        [4].concat(
+          exported("signal_mask", 0, 0),
+          exported("signal_pending", 0, 1),
+          exported("memory", 2, 0),
+          exported("_start", 0, 2),
+        ),
+      ),
+      section(10, [1, 2, 0, 11]),
+    ),
+  );
+}
+
+test("generic runtime_proc signal_mask and signal_pending link and return ENOSYS without a signal adapter", async () => {
+  const result = await fixture(
+    {
+      run({ instance }) {
+        const mask = instance.exports.signal_mask as (
+          how: number,
+          set: number,
+          old: number,
+        ) => number;
+        const pending = instance.exports.signal_pending as (set: number) => number;
+        expect(mask(0, 0, 8)).toBe(-52);
+        expect(pending(8)).toBe(-52);
+        return 23;
+      },
+    },
+    { module: new WebAssembly.Module(signalMaskSource()) },
+  );
+  expect(result.messages.find((message) => message.type === "exit")).toMatchObject({ code: 23 });
+});
+
 test("generic default-ignore action cannot discard an already selected KILL", async () => {
   const outcome = outcomeWord();
   const result = await fixture({

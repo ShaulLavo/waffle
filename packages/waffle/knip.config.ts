@@ -45,6 +45,8 @@ export default {
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
+        // Launched in a separate Bun process that counts Map lookups before importing the table.
+        "tests/fixtures/descriptor-lookups.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.
@@ -84,6 +86,8 @@ export default {
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
         "tests/link-browser-runner.ts",
+        // tooling/test-wasi-libc.ts runs this by path with the built signal guest.
+        "tests/signal-libc-browser-runner.ts",
         // Local passive WebKit/native-wait control, bundled and served by its runner.
         "tests/group-futex-browser-runner.ts",
         // Gap 1 regression test (scripts/test-browser.ts). Its runner bundles the page and worker.
@@ -143,7 +147,7 @@ export default {
         "tests/interrupt-browser.ts",
         "tests/interrupt-admitted-browser-runner.ts",
         "tests/fixtures/{browser-cell-clone,interrupt-browser-worker,preopen-node-host,startup-pool-worker}.ts",
-        "tests/fixtures/wasi-command-host.ts",
+        "tests/fixtures/{wasi-command,signal-step}-host.ts",
         "tests/fixtures/{diagnostic-public,start-failure-public}.ts",
         "tests/fixtures/private-authority-cases.ts",
         "tests/fixtures/preview-wire-headers-page.ts",

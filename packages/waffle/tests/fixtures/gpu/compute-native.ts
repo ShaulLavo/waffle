@@ -3,10 +3,10 @@ import { gpuStream, gpuObjectKinds } from "../../../browser/gpu/generated/tables
 import { nativeCall, nativeObject } from "../../../browser/gpu/lowering.js";
 import { GpuConnection } from "../../../browser/gpu/scheduler.js";
 import { RecordRing } from "../../../browser/gpu/ring.js";
-import { LogicalAppend } from "../../../browser/gpu/transport.js";
 import { ServiceCredit } from "../../../browser/gpu/protocol.js";
 import { encodeGpuCommand } from "../../../tooling/gpu-stream-layout.js";
 import { bufferDescriptor, layoutEntry } from "./scene-fixture.js";
+import { publishReplayed } from "./publish.js";
 
 const identity = (id: number) => ({ id, generation: 1 });
 const outputBytes = 64;
@@ -15,22 +15,7 @@ function encoded(name: string, fields: unknown = {}) {
   return encodeGpuCommand(gpuStream, name, fields);
 }
 function publish(connection: GpuConnection, bytes: Uint8Array) {
-  const append = new LogicalAppend(connection.commands, bytes);
-  let completed = false;
-  try {
-    for (let turns = 0; turns < 10000; turns++) {
-      const state = append.advance();
-      connection.slice();
-      if (connection.state.kind !== "ready") throw new Error("Compute stream closed");
-      if (state === "done") {
-        completed = true;
-        return;
-      }
-    }
-    throw new Error("Compute publication exceeded its bound");
-  } finally {
-    if (!completed) append.cancel();
-  }
+  if (publishReplayed(connection, bytes) === "terminal") throw new Error("Compute stream closed");
 }
 function call(connection: GpuConnection, name: string, fields: unknown) {
   publish(connection, encoded(name, fields));

@@ -151,9 +151,10 @@ not matter.
 - Opcodes: a handler is a `case` of a switch inside the named dispatch functions. A sender is a
   type-checked call on a value of the sender class from a reachable file, inspecting only the
   opcode parameter slot derived backwards from the named leaf encoder method.
-- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an argument passed to
-  one of the named outbound send methods whose parameter is typed as the message union in a
-  reachable sender file.
+- Messages: a handler is a non-empty `case` of a `switch` on the message parameter's `.type` inside
+  the resolved entry dispatch method. A sender is an argument passed to one of the resolved
+  outbound method declarations whose parameter is typed as the message union in a reachable sender
+  file.
 - Guest imports: handlers are the keys actually linked at runtime through the Worker bootstrap and
   Wasi registration paths (plus a static check against conditional duplicate tables in one file).
   Every import a guest source here declares needs a handler; guests outside this repository may
@@ -164,11 +165,11 @@ An operation set may leave this table only when its declaring file is gone.
 | Operations             | Declared                                      | Senders                                                                                                | Handlers                                                                                                                                                                   |
 | ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient` `publishHeader`                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp`         |
-| Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**` `post`, `send`                                                  | `proc/owner/service.ts`                                               |
-| Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**` `postMessage`                                                                          | `browser/process-broker/**`                                           |
-| `runtime_proc` imports | `../../docs/host-abi.md` `runtime_proc`       | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `proc/abi.ts`, `browser/worker.ts` `imports`, `processImports`        |
-| `runtime_fs` imports   | `../../docs/host-abi.md` `runtime_fs`         | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `core/wasi.ts` `filesystem`                                           |
-| `runtime_shm` imports  | `../../docs/host-abi.md` `runtime_shm`        | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `group/member.ts` `imports`                                           |
+| Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**` `ProcessOwnerHost.post`, `ProcessOwnerHost.send`                | `proc/owner/service.ts` `ProcessOwnerService.handle`                                                                                                                       |
+| Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**` `OwnerPage.postMessage`                                                                | `browser/process-broker/**` `ProcessOwnerHost.message`                                                                                                                     |
+| `runtime_proc` imports | `../../docs/host-abi.md` `runtime_proc`       | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `proc/abi.ts`, `browser/worker.ts` `imports`, `processImports`                                                                                                             |
+| `runtime_fs` imports   | `../../docs/host-abi.md` `runtime_fs`         | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `core/wasi.ts` `filesystem`                                                                                                                                                |
+| `runtime_shm` imports  | `../../docs/host-abi.md` `runtime_shm`        | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `group/member.ts` `imports`                                                                                                                                                |
 
 ## Known violations
 
@@ -227,3 +228,5 @@ because it serves the filesystem kernel's readiness.
 | `runtime_proc.fd_reopen has two handlers`            | `kernel-descriptors`  |
 | `runtime_proc.interrupted has two handlers`          | `signal-delivery`     |
 | `runtime_proc.signal has two handlers`               | `signal-delivery`     |
+| `runtime_proc.signal_mask has two handlers`          | `signal-delivery`     |
+| `runtime_proc.signal_pending has two handlers`       | `signal-delivery`     |
