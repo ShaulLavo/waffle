@@ -1515,18 +1515,33 @@ test("a docs-only change skips the relay binary on both warm and cold caches", (
       return !state.networkHit || (state.relay && !state.binaryHit);
     throw new Error(`unexpected artifacts condition: ${text}`);
   };
-  for (const binaryHit of [true, false]) {
-    const active = artifactSteps
-      .filter((step) => evalCondition(step.if, { relay: false, binaryHit, networkHit: true }))
-      .map((step) => step.id ?? step.name ?? step.uses);
-    expect(active, `binaryHit=${binaryHit}`).toEqual([
-      "actions/checkout@v4",
-      "paths",
-      "select",
-      "network-artifact",
-      "Upload the shared network artifact",
-    ]);
-  }
+  for (const networkHit of [true, false])
+    for (const binaryHit of [true, false]) {
+      const active = artifactSteps
+        .filter((step) => evalCondition(step.if, { relay: false, binaryHit, networkHit }))
+        .map((step) => step.id ?? step.name ?? step.uses);
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain(
+        "binary-cache",
+      );
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain("build");
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain(
+        "Upload the native relay fixture",
+      );
+      if (networkHit) {
+        expect(active, `binaryHit=${binaryHit}`).toEqual([
+          "actions/checkout@v4",
+          "paths",
+          "select",
+          "network-artifact",
+          "Upload the shared network artifact",
+        ]);
+      } else {
+        expect(active, `binaryHit=${binaryHit}`).toContain(
+          "Build exact-input network artifact once",
+        );
+        expect(active, `binaryHit=${binaryHit}`).toContain("Upload the shared network artifact");
+      }
+    }
   // And when relay=true, a warm binary cache skips compiling while a cold cache builds once.
   const warmRelay = artifactSteps
     .filter((step) => evalCondition(step.if, { relay: true, binaryHit: true, networkHit: true }))

@@ -15,7 +15,7 @@ const stub = fileURLToPath(new URL("../fixtures/server-stub.ts", import.meta.url
 const stubRoot = mkdtempSync(join(scratchRoot(), "relay-conformance-stub-"));
 afterAll(() => rmSync(stubRoot, { recursive: true, force: true }));
 const stubBinary = join(stubRoot, "server");
-writeFileSync(stubBinary, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, {
+writeFileSync(stubBinary, `#!/bin/sh\nexec "${process.execPath}" --no-env-file "${stub}" "$@"\n`, {
   mode: 0o755,
 });
 
@@ -27,25 +27,30 @@ interface Result {
 }
 
 /** Runs one control through the wrapper, as the suite runs. */
-function control(name: string, env: Record<string, string> = {}) {
+function control(name: string, env: Record<string, string> = {}, cwd?: string) {
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-meta-"));
   const results = join(scratch, "results.jsonl");
   const marker = join(scratch, "marker");
   const { WAFFLE_RELAY_SERVER_IMAGE: _image, ...inherited } = process.env;
   try {
-    const child = spawnSync("bun", [wrapper, "--no-build", "--", "bun", "test", fixture], {
-      env: {
-        ...inherited,
-        WAFFLE_RELAY_SERVER_BIN: stubBinary,
-        CONFORMANCE_CONTROL: name,
-        CONFORMANCE_RESULTS: results,
-        CONFORMANCE_SCRATCH_ROOT: scratch,
-        CONTROL_MARKER: marker,
-        ...env,
+    const child = spawnSync(
+      "bun",
+      ["--no-env-file", wrapper, "--no-build", "--", "bun", "--no-env-file", "test", fixture],
+      {
+        cwd,
+        env: {
+          ...inherited,
+          WAFFLE_RELAY_SERVER_BIN: stubBinary,
+          CONFORMANCE_CONTROL: name,
+          CONFORMANCE_RESULTS: results,
+          CONFORMANCE_SCRATCH_ROOT: scratch,
+          CONTROL_MARKER: marker,
+          ...env,
+        },
+        encoding: "utf8",
+        timeout: 120_000,
       },
-      encoding: "utf8",
-      timeout: 120_000,
-    });
+    );
     const all: Result[] = existsSync(results)
       ? readFileSync(results, "utf8")
           .trim()
@@ -175,3 +180,21 @@ for (const [name, rows, reason] of [
     expect(marker).toBeUndefined();
     expect(left).toEqual([]);
   }, 150_000);
+
+test("a .env image setting never interferes with the stubbed live-relay control", () => {
+  const dotenvDir = mkdtempSync(join(scratchRoot(), "relay-harness-dotenv-"));
+  try {
+    writeFileSync(
+      join(dotenvDir, ".env"),
+      "WAFFLE_RELAY_SERVER_IMAGE=ghcr.io/example/relay:dotenv\n",
+    );
+    const { status, all, marker, left, output } = control("fatal-with-relay", {}, dotenvDir);
+    expect(status).toBe(1);
+    expect(outcomes(all)).toEqual([["control.fatal-with-relay", "fail"]]);
+    expect(output).toContain("FATAL control: anomaly with a live relay");
+    expect(gone(Number(marker))).toBe(true);
+    expect(left).toEqual([]);
+  } finally {
+    rmSync(dotenvDir, { recursive: true, force: true });
+  }
+}, 150_000);

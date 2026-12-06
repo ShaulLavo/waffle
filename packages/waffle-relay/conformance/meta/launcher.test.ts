@@ -11,18 +11,22 @@ const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-launcher-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const binary = join(scratch, "server");
 const stub = join(import.meta.dir, "../fixtures/server-stub.ts");
-writeFileSync(binary, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, { mode: 0o755 });
+writeFileSync(binary, `#!/bin/sh\nexec "${process.execPath}" --no-env-file "${stub}" "$@"\n`, {
+  mode: 0o755,
+});
 
 async function probe(
   onTerm: "exit" | "exit1" | "exit42" | "crash",
   signal = "SIGTERM",
   extra: Record<string, string> = {},
+  cwd?: string,
 ): Promise<unknown> {
-  // The probe runs the stub binary, never an image this suite run selected.
+  // The probe runs the stub binary, never an image this suite run or a .env file selected.
   const { WAFFLE_RELAY_SERVER_IMAGE: _image, ...inherited } = process.env;
   const child = Bun.spawn(
-    [process.execPath, join(import.meta.dir, "../fixtures/launcher-probe.ts")],
+    [process.execPath, "--no-env-file", join(import.meta.dir, "../fixtures/launcher-probe.ts")],
     {
+      cwd,
       stdout: "pipe",
       stderr: "pipe",
       env: {
@@ -116,4 +120,19 @@ test("a binary without execute permission fails startup with its cause and relea
   expect(result.launchError).toContain(`server failed to start ${unexecutable}`);
   expect(result.launchError).toContain("EACCES");
   expect(readdirSync(scratch).filter((name) => name.startsWith("relay-conformance-"))).toEqual([]);
+}, 60_000);
+
+test("a .env image setting never interferes with the stub launcher probe", async () => {
+  const dotenvDir = mkdtempSync(join(scratchRoot(), "relay-launcher-dotenv-"));
+  try {
+    writeFileSync(
+      join(dotenvDir, ".env"),
+      "WAFFLE_RELAY_SERVER_IMAGE=ghcr.io/example/relay:dotenv\n",
+    );
+    expect(await probe("exit", "SIGTERM", {}, dotenvDir)).toEqual({
+      status: { code: 0, signal: null },
+    });
+  } finally {
+    rmSync(dotenvDir, { recursive: true, force: true });
+  }
 }, 60_000);

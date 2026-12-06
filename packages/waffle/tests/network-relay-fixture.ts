@@ -26,8 +26,8 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   const sockets = new Set<Socket>();
   const servers = new Set<Server>();
   const received = { echo: 0, ssl: 0 };
-  /** Connections each target accepted: every one is a relay stream that must log its close. */
-  const accepted = { echo: 0, ssl: 0 };
+  /** Target connections that received payload bytes: every one must log its open and close. */
+  const exchanges = { echo: 0, ssl: 0 };
   let relay: RunningServer | undefined;
   let starting: Promise<RelayBrowserConfig> | undefined;
   let config: RelayBrowserConfig | undefined;
@@ -39,16 +39,24 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   };
   const echo = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket);
-    accepted.echo += 1;
+    let sawData = false;
     echoBytes(socket, (count) => {
+      if (!sawData && count > 0) {
+        sawData = true;
+        exchanges.echo += 1;
+      }
       received.echo += count;
     });
   });
   const ssl = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket);
-    accepted.ssl += 1;
+    let sawData = false;
     let request = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
+      if (!sawData && chunk.length > 0) {
+        sawData = true;
+        exchanges.ssl += 1;
+      }
       received.ssl += chunk.length;
       request = Buffer.concat([request, chunk]);
       if (request.length < 8) return;
@@ -125,13 +133,13 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
     },
     async idle(signal?: AbortSignal): Promise<Response> {
       // The relay writes its log lines from a separate queue, so idle diagnostics do not mean its
-      // open and close lines have arrived. Idle also waits until the relay has logged a close for
-      // every connection each target accepted, and for every open.
+      // open and close lines have arrived. Idle also waits until every target exchange that carried
+      // bytes has both its open and close logged, and every logged open has its close.
       await waitFor(
         async () =>
           sockets.size === 0 &&
           (await relay?.diagnostics())?.activeStreams === 0 &&
-          logged(relay?.logs ?? [], accepted),
+          logged(relay?.logs ?? [], exchanges, received),
         "relay and target disposal",
         signal,
       );
@@ -180,16 +188,33 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
 }
 
 /**
- * Whether the relay has logged a close to each target for every connection that target accepted,
- * and a close for every open. A stream that reached its target always ends with a close that names
- * the destination; its open line comes only after the reply was handed over.
+ * Whether every logged open has its close, and every target exchange that carried payload bytes
+ * has both its open and a matching non-zero close logged. Unaccepted dials log zero bytes (and no
+ * open), and post-dial refusals send zero bytes and log `denied` rather than `close`.
  */
-function logged(logs: readonly LogEvent[], accepted: { echo: number; ssl: number }): boolean {
+function logged(
+  logs: readonly LogEvent[],
+  exchanges: { echo: number; ssl: number },
+  received: { echo: number; ssl: number },
+): boolean {
+  const opens = new Set(
+    logs.flatMap((entry) => (entry.event === "open" ? [String(entry.id)] : [])),
+  );
   const closes = logs.flatMap((entry) => (entry.event === "close" ? [entry] : []));
-  const to = (host: string) => closes.filter((entry) => entry.destination?.host === host).length;
-  if (to("echo.waffle.test") < accepted.echo || to("ssl.waffle.test") < accepted.ssl) return false;
   const closed = new Set(closes.map((entry) => String(entry.id)));
-  return logs.every((entry) => entry.event !== "open" || closed.has(String(entry.id)));
+  for (const id of opens) if (!closed.has(id)) return false;
+  for (const [host, key] of [
+    ["echo.waffle.test", "echo"],
+    ["ssl.waffle.test", "ssl"],
+  ] as const) {
+    const matched = closes.filter(
+      (entry) =>
+        entry.destination?.host === host && entry.receivedBytes > 0 && opens.has(String(entry.id)),
+    );
+    const bytes = matched.reduce((sum, entry) => sum + entry.receivedBytes, 0);
+    if (matched.length < exchanges[key] || bytes < received[key]) return false;
+  }
+  return true;
 }
 
 async function listen(server: Server): Promise<number> {
