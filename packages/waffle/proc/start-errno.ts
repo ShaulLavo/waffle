@@ -15,9 +15,13 @@ export type StartFailure = keyof typeof failures;
 export class ExecutableFormatError extends Error {
   readonly code = "ENOEXEC";
 }
+const failureNames = objectKeys(failures) as StartFailure[];
+/** Indexed, so a guest that replaced the array iterator cannot break start-failed classification. */
 export function startFailureName(code: number): StartFailure {
-  for (const name of objectKeys(failures) as StartFailure[])
+  for (let index = 0; index < failureNames.length; index++) {
+    const name = failureNames[index]!;
     if (failures[name].code === code) return name;
+  }
   throw new RangeError("unknown process startup errno");
 }
 export function startFailureErrno(error: StartFailure): number {

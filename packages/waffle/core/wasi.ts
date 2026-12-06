@@ -142,6 +142,7 @@ export class Wasi {
   hostCall: ((slot: number, args: number[]) => number) | null = null;
   readonly descriptors = new DescriptorTable();
   readonly state: WasiState;
+  private readonly filesystem: Readonly<FilesystemImports>;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
@@ -249,6 +250,29 @@ export class Wasi {
     if (opts.fs.locks) {
       this.descriptors.setOnClose((closed) => releasePosixHandle(this.state, closed.resource));
     }
+    const state = this.state;
+    this.filesystem = Object.freeze({
+      path_open_cooperative: pathOpenCooperative.bind(null, state),
+      fd_reopen_alias: reopenAlias.bind(null, state),
+      path_permissions_get: pathPermissions.bind(null, state),
+      path_filestat_set_mode: pathSetMode.bind(null, state),
+      fd_filestat_set_mode: this.descriptorCall(
+        RIGHT_FD_FILESTAT_SET_MODE,
+        (resource, mode: number) => {
+          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
+          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
+        },
+      ),
+      path_realpath: pathRealpath.bind(null, state),
+      path_probe: pathProbe.bind(null, state),
+      watch_open: watchOpen.bind(null, state),
+      watch_ready: () => (state.watches?.ready() ? 1 : 0),
+      watch_read: watchRead.bind(null, state),
+      watch_next: watchNext.bind(null, state),
+      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
+      fd_flock: fdFlock.bind(null, state),
+      fd_lock: fdLock.bind(null, state),
+    });
   }
 
   private openFileAt(
@@ -348,36 +372,13 @@ export class Wasi {
 
   /** Whether `module` imports a `runtime_fs` name that neither core nor an extension serves. */
   needsFilesystemExtension(module: WebAssembly.Module): boolean {
-    const served = Object.assign(this.filesystemImports(), this.extension);
+    const extension = this.extension;
     return WebAssembly.Module.imports(module).some(
-      (imp) => imp.module === "runtime_fs" && !Object.hasOwn(served, imp.name),
+      (imp) =>
+        imp.module === "runtime_fs" &&
+        !Object.hasOwn(this.filesystem, imp.name) &&
+        !(extension && Object.hasOwn(extension, imp.name)),
     );
-  }
-
-  private filesystemImports(): FilesystemImports {
-    const state = this.state;
-    return {
-      path_open_cooperative: pathOpenCooperative.bind(null, state),
-      fd_reopen_alias: reopenAlias.bind(null, state),
-      path_permissions_get: pathPermissions.bind(null, state),
-      path_filestat_set_mode: pathSetMode.bind(null, state),
-      fd_filestat_set_mode: this.descriptorCall(
-        RIGHT_FD_FILESTAT_SET_MODE,
-        (resource, mode: number) => {
-          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
-          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
-        },
-      ),
-      path_realpath: pathRealpath.bind(null, state),
-      path_probe: pathProbe.bind(null, state),
-      watch_open: watchOpen.bind(null, state),
-      watch_ready: () => (state.watches?.ready() ? 1 : 0),
-      watch_read: watchRead.bind(null, state),
-      watch_next: watchNext.bind(null, state),
-      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
-      fd_flock: fdFlock.bind(null, state),
-      fd_lock: fdLock.bind(null, state),
-    };
   }
 
   /** Link preview1, inode permission queries and explicit adapter imports, including memory. */
@@ -390,7 +391,7 @@ export class Wasi {
     },
   ): WebAssembly.Imports {
     const impl: Record<string, (...args: never[]) => number | void> = this.functions();
-    const filesystem = this.filesystemImports();
+    const filesystem = this.filesystem;
     const resolveSuppliedNamespace = (moduleName: string) => {
       if (
         (moduleName === "env" || moduleName === "GOT.mem" || moduleName === "GOT.func") &&

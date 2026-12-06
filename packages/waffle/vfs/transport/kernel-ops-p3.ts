@@ -23,15 +23,16 @@ export async function dispatchPhase3Op(
   pid: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
-  if (req.opcode === VfsOpcode.OPENAT) {
-    await handleOpenAt(host, pid, req);
-    return true;
+  switch (req.opcode) {
+    case VfsOpcode.OPENAT:
+      await handleOpenAt(host, pid, req);
+      return true;
+    case VfsOpcode.READDIR_FD:
+      await handleReaddirFd(host, pid, req);
+      return true;
+    default:
+      return false;
   }
-  if (req.opcode === VfsOpcode.READDIR_FD) {
-    await handleReaddirFd(host, pid, req);
-    return true;
-  }
-  return false;
 }
 
 function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
