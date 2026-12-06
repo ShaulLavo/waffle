@@ -7,8 +7,13 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
-import { trustedLaunchers } from "../browser/command-owner.js";
+import {
+  interpreterLaunchers,
+  runtimeInterpreterLaunchers,
+  trustedLaunchers,
+} from "../browser/command-owner.js";
 import { programLauncher } from "./preview1.js";
+import { reflectApply } from "../proc/intrinsics/core.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -141,6 +146,8 @@ interface Entry {
   readonly command: RegisteredCommand | undefined;
   readonly argv0: string | undefined;
   readonly launch: ProgramLaunch | undefined;
+  /** A script with no hook whose launch is the runtime's dispatch to its admitted interpreter. */
+  readonly interpreterDispatch: boolean;
 }
 
 interface Installed {
@@ -304,10 +311,25 @@ function programPaths(
       )
     : undefined;
   const argv0 = program.argv0;
-  const launch = program.script ? scriptLaunch(program, options) : program.launch;
-  return [program.path]
-    .concat(program.aliases ?? [])
-    .map((path) => ({ path, marker, source, command, argv0, launch, program }));
+  // Read the hook once: the route classified here is the route that runs.
+  const hook = program.launch;
+  const script = program.script;
+  const launch = script ? scriptLaunch(program, script, hook, options) : hook;
+  const interpreterDispatch =
+    script !== undefined &&
+    hook === undefined &&
+    options.launchInterpreter !== undefined &&
+    runtimeInterpreterLaunchers.has(options.launchInterpreter);
+  return [program.path].concat(program.aliases ?? []).map((path) => ({
+    path,
+    marker,
+    source,
+    command,
+    argv0,
+    launch,
+    interpreterDispatch,
+    program,
+  }));
 }
 
 function programLoader(program: PackageProgram, signal?: AbortSignal): () => Promise<Uint8Array> {
@@ -378,7 +400,7 @@ function registerAdapters(
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();
   let serial = 0;
-  for (const { argv0, launch: hook, command } of entries) {
+  for (const { argv0, launch: hook, command, interpreterDispatch } of entries) {
     if (command) continue;
     let group = adapters.get(hook);
     if (!group) adapters.set(hook, (group = new Map()));
@@ -387,6 +409,7 @@ function registerAdapters(
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
     // Waffle's own Preview 1 launch never hands the process service to embedder code.
     if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher);
+    if (interpreterDispatch) interpreterLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }
@@ -512,16 +535,36 @@ function parentDirectory(path: string): string {
   return path.slice(0, path.lastIndexOf("/")) || "/";
 }
 
-function scriptLaunch(program: PackageProgram, options: InstallProgramsOptions): ProgramLaunch {
-  const script = program.script;
+function scriptLaunch(
+  program: PackageProgram,
+  script: NonNullable<PackageProgram["script"]>,
+  hook: ProgramLaunch | undefined,
+  options: InstallProgramsOptions,
+): ProgramLaunch {
   const launchInterpreter = options.launchInterpreter;
-  if (!script || !launchInterpreter)
-    throw new TypeError("Script programs require an interpreter launcher");
+  if (!launchInterpreter) throw new TypeError("Script programs require an interpreter launcher");
+  const interpreter = script.interpreter;
+  const runtimeDispatch = runtimeInterpreterLaunchers.has(launchInterpreter);
   return (context, service) => {
-    const fallback: GuestLauncher = (next, host) =>
-      launchInterpreter(script.interpreter, next, host);
-    return program.launch ? program.launch(context, service, fallback) : fallback(context, service);
+    const fallback = scriptFallback(launchInterpreter, interpreter, context, runtimeDispatch);
+    if (!hook) return fallback(context, service);
+    return reflectApply(hook, program, [context, service, fallback]);
   };
+}
+
+/**
+ * The runtime's dispatch runs the interpreter admitted for this launch, whatever context a hook
+ * forwards. A custom interpreter launcher receives the hook's context object unchanged.
+ */
+function scriptFallback(
+  launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>,
+  interpreter: string,
+  context: Parameters<GuestLauncher>[0],
+  runtimeDispatch: boolean,
+): GuestLauncher {
+  if (!runtimeDispatch) return (next, host) => launchInterpreter(interpreter, next, host);
+  const admitted = context.interpreter;
+  return (next, host) => launchInterpreter(interpreter, { ...next, interpreter: admitted }, host);
 }
 
 function trackedScript(

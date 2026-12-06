@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { FilesystemError } from "../core/filesystem.js";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
   connectRuntimeView,
@@ -656,11 +655,11 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     conn.port.close();
     return new WeakRef(identity.sab);
   })();
-  // Force dispatcher.attachLane to throw ESRCH after registerExternalLane has registered directLaneId.
+  // Force dispatcher.attachLaneSettled to throw ESRCH after registerExternalLane has registered directLaneId.
   const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
-  const origAttach = dispatcher.attachLane.bind(dispatcher);
-  dispatcher.attachLane = (...args) => {
-    dispatcher.attachLane = origAttach;
+  const origAttach = dispatcher.attachLaneSettled.bind(dispatcher);
+  dispatcher.attachLaneSettled = (...args) => {
+    dispatcher.attachLaneSettled = origAttach;
     if (args[0].laneId === directLaneId) throw new VfsErrnoError(Errno.ESRCH, "retired process");
     return origAttach(...args);
   };
@@ -694,7 +693,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   ).toBe(true);
 });
 
-test("duplicate connect is refused before posting and leaves the original lane usable, registered, and pinned", async () => {
+test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {
   const { fake, fs } = await boundedFilesystemFixture();
   const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
   const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
@@ -703,84 +702,51 @@ test("duplicate connect is refused before posting and leaves the original lane u
   >;
   const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
 
-  let attachCalls = 0;
-  let lastAttach: Promise<void> | undefined;
+  const identity = fs.createPrivateIdentity();
+  const firstReject = Promise.withResolvers<void>();
   const attachGuestLane = fs.host.attachGuestLane.bind(fs.host);
+  let calls = 0;
+  let secondAttach: Promise<void> | undefined;
   fs.host.attachGuestLane = (...args) => {
-    attachCalls++;
-    lastAttach = attachGuestLane(...args);
-    return lastAttach;
+    calls++;
+    if (calls === 1) {
+      args[3].close();
+      return firstReject.promise;
+    }
+    secondAttach = attachGuestLane(...args);
+    return secondAttach;
   };
 
-  const identity = fs.createPrivateIdentity();
-  const original = fs.connect(identity);
-  cleanup.push(() => original.port.close());
-  await lastAttach;
-  expect(attachCalls).toBe(1);
+  // First connect's attach RPC is still pending when a second connect replaces it.
+  const first = fs.connect(identity);
+  first.port.close();
+  const replacement = fs.connect(identity);
+  cleanup.push(() => replacement.port.close());
+  await secondAttach;
 
-  const guest = new VfsGuestClient({
-    laneId: original.laneId,
-    sab: original.sab,
-    doorbellPort: original.port,
-    ownerEpoch: original.ownerEpoch,
-    caller: original.caller,
-  });
-  await guest.mkdir("/before-duplicate");
-
-  let duplicateError: unknown;
-  try {
-    fs.connect(identity);
-  } catch (error) {
-    duplicateError = error;
-  }
-  expect(duplicateError).toBeInstanceOf(FilesystemError);
-  expect((duplicateError as FilesystemError).errno).toBe(20);
-  expect(attachCalls).toBe(1);
-
-  // Public createIdentity() also refuses duplicate connect without disturbing the original lane.
-  const publicIdentity = fs.createIdentity();
-  const publicOriginal = fs.connect(publicIdentity);
-  cleanup.push(() => publicOriginal.port.close());
-  await lastAttach;
-  expect(attachCalls).toBe(2);
-  let publicDuplicateError: unknown;
-  try {
-    fs.connect(publicIdentity);
-  } catch (error) {
-    publicDuplicateError = error;
-  }
-  expect(publicDuplicateError).toBeInstanceOf(FilesystemError);
-  expect((publicDuplicateError as FilesystemError).errno).toBe(20);
-  expect(attachCalls).toBe(2);
-
-  // Staged lane claimed by first connect also rejects a second connect without disturbing it.
-  const staged = await fs.stageSuccessor(identity, []);
-  const claimed = fs.connect(staged.identity);
-  cleanup.push(() => claimed.port.close());
-  let stagedDuplicateError: unknown;
-  try {
-    fs.connect(staged.identity);
-  } catch (error) {
-    stagedDuplicateError = error;
-  }
-  expect(stagedDuplicateError).toBeInstanceOf(FilesystemError);
-  expect((stagedDuplicateError as FilesystemError).errno).toBe(20);
-  expect(attachCalls).toBe(2);
-
-  // Original private and public lanes stay registered, unrevoked, pinned, IDLE, and usable.
+  // Now the superseded first attach fails: its catch must leave the newer attachment intact.
+  firstReject.reject(new VfsErrnoError(Errno.EIO, "superseded attach"));
+  await Promise.resolve();
+  await Promise.resolve();
   await fs.drain();
+
   const ctrl = new Int32Array(identity.sab, 0, 64);
   expect(supervisor.hasLane(identity.laneId)).toBe(true);
   expect(lanesMap.get(identity.laneId)).toBe(identity);
   expect(chargedLanes.get(identity.pid)?.lanes.get(identity.laneId)?.pinned).toBe(identity.sab);
   expect(isVfsIdentityRevoked(identity)).toBe(false);
   expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
-  expect(supervisor.hasLane(publicIdentity.laneId)).toBe(true);
-  expect(lanesMap.get(publicIdentity.laneId)).toBe(publicIdentity);
-  expect(isVfsIdentityRevoked(publicIdentity)).toBe(false);
-  expect(Atomics.load(new Int32Array(publicIdentity.sab, 0, 64), WORD_STATE)).toBe(LaneState.IDLE);
-  await guest.mkdir("/after-duplicate");
-  expect(await fs.stat("/after-duplicate")).toMatchObject({ kind: "dir" });
+
+  const guest = new VfsGuestClient({
+    laneId: replacement.laneId,
+    sab: replacement.sab,
+    doorbellPort: replacement.port,
+    ownerEpoch: replacement.ownerEpoch,
+    caller: replacement.caller,
+    attachGeneration: replacement.attachGeneration,
+  });
+  await guest.mkdir("/after-reconnect");
+  expect(await fs.stat("/after-reconnect")).toMatchObject({ kind: "dir" });
 });
 
 async function socketFixture() {

@@ -142,6 +142,39 @@ export function wasiLibcLicenseTexts(): { readonly sourcePath: string; readonly 
   });
 }
 
+/** Packed files that carry license or notice text, the ones a reader is pointed at. */
+export const noticeFile = /(?:^|\/)(?:[^/]*NOTICES?[^/]*|licenses\/[^/]+\.txt)$/i;
+
+/** A WebAssembly module, whatever the case of its extension. */
+export const wasmFile = /\.wasm$/i;
+
+/**
+ * For each pinned wasi-libc text, the packed notice file that carries it verbatim. Fails naming
+ * every text no notice carries.
+ */
+export function wasiLibcNoticePaths(
+  notices: readonly { readonly path: string; readonly text: string }[],
+  context: string,
+): string[] {
+  const ordered = notices.toSorted((a, b) => a.path.localeCompare(b.path));
+  const paths = new Set<string>();
+  const missing: string[] = [];
+  for (const { sourcePath, text } of wasiLibcLicenseTexts()) {
+    const notice = ordered.find((candidate) => candidate.text.includes(text));
+    if (!notice) {
+      missing.push(sourcePath);
+      continue;
+    }
+    paths.add(notice.path);
+  }
+  assert.equal(
+    missing.length,
+    0,
+    `${context} lacks the wasi-libc notice for: ${missing.join(" ")}`,
+  );
+  return Array.from(paths).sort((a, b) => a.localeCompare(b));
+}
+
 /** Notice sections for the pinned wasi-libc, to append to a family's notices file. */
 export function wasiLibcNotices(): string {
   return wasiLibcLicenseTexts()

@@ -366,20 +366,30 @@ export class VfsKernelWorkerHost {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
       case "attachLane": {
-        if (this.supervisor.hasLane(req.laneId)) {
-          req.doorbellPort.close();
-          throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
-        }
+        let admitted: ReturnType<LaneSupervisor["registerExternalLane"]>;
         try {
-          const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
-          const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-          this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
+          admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
         } catch (err) {
-          this.supervisor.releaseLane(req.laneId);
           req.doorbellPort.close();
           throw err;
         }
-        return ok(req.id, undefined, () => this.dispatcher.detachLaneSettled(req.laneId));
+        const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+        let attached: boolean;
+        try {
+          attached = await this.dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
+            caller: laneCaller,
+            generation: req.generation,
+          });
+        } catch (err) {
+          req.doorbellPort.close();
+          await this.dispatcher.detachLaneSettled(req.laneId);
+          throw err;
+        }
+        return ok(
+          req.id,
+          undefined,
+          attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined,
+        );
       }
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId);

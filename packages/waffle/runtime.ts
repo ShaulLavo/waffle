@@ -2,6 +2,8 @@ import {
   commandDisposals,
   commandOwners,
   trustedLaunchers,
+  interpreterLaunchers,
+  runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
@@ -551,6 +553,16 @@ function stopFailures(results: readonly PromiseSettledResult<void>[]): unknown[]
 }
 
 /** The page is the sole owner. Duplicate bundles share only the guard, not a service locator. */
+/** Waffle's own Preview 1 launch has no thread workers; its script launchers defer to it. */
+function launcherThreads(
+  launch: GuestLauncher,
+  trusted: boolean,
+): AdapterExecution["threads"] | undefined {
+  if (trusted) return "refuse";
+  if (interpreterLaunchers.has(launch)) return "interpreter";
+  return undefined;
+}
+
 function sourceTime(): number | undefined {
   try {
     return performance.now();
@@ -827,6 +839,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     name: string,
     kind: AdapterExecution["kind"],
     launch: GuestLauncher,
+    threads?: AdapterExecution["threads"],
   ): (() => void) => {
     assertLive();
     if (!name || typeof launch !== "function")
@@ -838,6 +851,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         ownLaunch(() =>
           launch({ ...context, identity: createProcessIdentity(context, hostIdentity) }, service!),
         ),
+      ...(threads ? { threads } : {}),
     });
     adapters.set(name, execution);
     let registered = true;
@@ -1064,8 +1078,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     registerAdapter(name, launch) {
       // Only `installPrograms`' own Preview 1 launcher keeps the service inside the runtime.
-      if (!trustedLaunchers.has(launch)) handOutProcesses();
-      return registerAdapter(name, "guest", launch);
+      const trusted = trustedLaunchers.has(launch);
+      if (!trusted) handOutProcesses();
+      return registerAdapter(name, "guest", launch, launcherThreads(launch, trusted));
     },
     registerHostAdapter(name, launch) {
       assertLive();
@@ -1384,19 +1399,25 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ),
     load: async (path) => {
       assertLive();
-      return (await getRegistry()).resolve(path, "/", assertLive);
+      return (await getRegistry()).prepare(path, "/", assertLive);
     },
+    // Launches the interpreter registration that script admission checked, never a new lookup.
     launchInterpreter: async (interpreter, context, _service) => {
-      const executable = await (await getRegistry()).check(interpreter);
-      if ("command" in executable) {
-        const { ExecutableFormatError } = await import("./proc/start-failure.js");
-        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-      }
-      const execution = executable.execution;
-      if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-      return execution.launch({ ...context, adapter: executable.adapter, execution });
+      const selected = context.interpreter;
+      if (!selected)
+        throw new Error(`Interpreter was not admitted with this script: ${interpreter}`);
+      const { adapter, execution } = selected;
+      if (!execution) throw new Error(`Unbound interpreter adapter: ${adapter}`);
+      // A nested script's own dispatch takes the next admitted interpreter, if any.
+      return execution.launch({
+        ...context,
+        adapter,
+        execution,
+        interpreter: selected.interpreter,
+      });
     },
   };
+  runtimeInterpreterLaunchers.add(programHost.launchInterpreter);
   // The embedder's program options are read here, and their getters may throw.
   const programCollection = constructing(() => {
     const collection = new ProgramCollection(runtime, programHost, options.programs);

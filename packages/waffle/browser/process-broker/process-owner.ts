@@ -558,40 +558,40 @@ export class ProcessOwnerHost {
   }
 
   private message(message: OwnerPageMessage): void {
-    if (message.type === "worker-lifetime") {
-      this.armExitWatch(message);
-      return;
+    switch (message.type) {
+      case "worker-lifetime":
+        this.armExitWatch(message);
+        return;
+      case "spawn-reply": {
+        this.dropBacking(message.id);
+        const request = this.requests.get(message.id);
+        this.requests.delete(message.id);
+        request?.resolve(message.result);
+        return;
+      }
+      case "image-spawn-complete": {
+        const key = imageSpawnKey(message.key, message.id);
+        const image = this.ownerBackings.get(message.key);
+        if (image && "registration" in image) image.requests?.delete(key);
+        this.dropBacking(key);
+        return;
+      }
+      case "root-retired":
+        this.dropBacking(message.key);
+        this.settleRelease(message.key, true);
+        return;
+      case "image-retired":
+        this.dropImageBacking(message.key);
+        return;
+      case "launch":
+        if (this.faulted || this.disposed) return;
+        this.retainForwardedBacking(message.payload);
+        this.options.launch(message.payload);
+        return;
+      case "fault":
+        if (this.faulted || this.disposed) return;
+        this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
     }
-    if (message.type === "spawn-reply") {
-      this.dropBacking(message.id);
-      const request = this.requests.get(message.id);
-      this.requests.delete(message.id);
-      request?.resolve(message.result);
-      return;
-    }
-    if (message.type === "image-spawn-complete") {
-      const key = imageSpawnKey(message.key, message.id);
-      const image = this.ownerBackings.get(message.key);
-      if (image && "registration" in image) image.requests?.delete(key);
-      this.dropBacking(key);
-      return;
-    }
-    if (message.type === "root-retired") {
-      this.dropBacking(message.key);
-      this.settleRelease(message.key, true);
-      return;
-    }
-    if (message.type === "image-retired") {
-      this.dropImageBacking(message.key);
-      return;
-    }
-    if (this.faulted || this.disposed) return;
-    if (message.type === "launch") {
-      this.retainForwardedBacking(message.payload);
-      this.options.launch(message.payload);
-      return;
-    }
-    this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
   }
 
   private retainForwardedBacking(payload: OwnerLaunchPayload): void {

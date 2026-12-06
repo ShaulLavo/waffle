@@ -126,6 +126,7 @@ export type KernelWorkerRequest =
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort: MessagePort;
       readonly caller?: CallerContext;
+      readonly generation?: number;
     }
   | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
@@ -148,6 +149,7 @@ export type KernelWorkerRequest =
       readonly mode: "adopt" | "create";
       readonly parentPid: number;
       readonly parentCaller: CallerContext;
+      readonly generation?: number;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
   /** Bind another host port to this kernel; the result is the tag its pending records carry. */
