@@ -40,6 +40,7 @@ import {
   WORD_ARG1_LO,
   WORD_ARG2_HI,
   WORD_ARG2_LO,
+  WORD_ATTACH_GENERATION,
   WORD_AUX_LEN,
   WORD_CANCEL,
   WORD_DOORBELL_STATE,
@@ -58,6 +59,7 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
+  WORD_TARGET_GENERATION,
   WORD_WAIT_SEQ,
   createLaneView,
   loadI64,
@@ -73,6 +75,8 @@ export interface GuestClientOptions {
   readonly caller: CallerContext;
   /** Maximum entries in the bounded guest-local stat/ENOENT cache (0 disables cache). */
   readonly maxStatCacheEntries?: number;
+  /** Monotonic attachment generation this client waits for before publishing on the lane. */
+  readonly attachGeneration?: number | undefined;
 }
 
 /** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
@@ -170,6 +174,8 @@ export class VfsGuestClient {
   readonly ownerEpoch: number;
 
   private readonly port: MessagePort;
+  private readonly attachGeneration: number;
+  private attachReady: boolean;
   private caller: CallerContext;
   private callerGeneration = 1;
   private nextIncarnation = 1;
@@ -185,6 +191,11 @@ export class VfsGuestClient {
     this.view = createLaneView(options.laneId, options.sab);
     this.port = options.doorbellPort;
     this.ownerEpoch = options.ownerEpoch;
+    this.attachGeneration =
+      options.attachGeneration ?? Atomics.load(this.view.ctrl, WORD_TARGET_GENERATION);
+    this.attachReady =
+      this.attachGeneration <= 0 ||
+      Atomics.load(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
     this.caller = { ...options.caller, groups: Array.from(options.caller.groups ?? []) };
     this.maxStatCacheEntries = options.maxStatCacheEntries ?? 256;
   }
@@ -211,6 +222,7 @@ export class VfsGuestClient {
 
   /** Request signal cancellation on the currently active syscall and wake the kernel. */
   requestCancel(): void {
+    if (!this.attachReady) return;
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
   }
@@ -998,9 +1010,10 @@ export class VfsGuestClient {
     return inc;
   }
 
-  private withLaneSync<T>(fn: (inc: number) => T): T {
+  private withLaneSync<T>(fn: (inc: number) => T, control?: SyncWaitControl): T {
     const inc = this.acquireLane();
     try {
+      this.waitForAttachSync(control);
       return fn(inc);
     } finally {
       this.inFlight = false;
@@ -1010,10 +1023,52 @@ export class VfsGuestClient {
   private async withLaneAsync<T>(fn: (inc: number) => Promise<T>): Promise<T> {
     const inc = this.acquireLane();
     try {
+      await this.waitForAttachAsync();
       return await fn(inc);
     } finally {
       this.inFlight = false;
     }
+  }
+
+  private waitForAttachSync(control?: SyncWaitControl): void {
+    if (this.attachReady) return;
+    const ctrl = this.view.ctrl;
+    while (true) {
+      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      if (this.checkAttachReady()) return;
+      if (control) {
+        control.checkActive?.();
+        if (control.interruptPending?.() === true) {
+          throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
+        }
+      }
+      Atomics.wait(ctrl, WORD_WAIT_SEQ, seq, control ? SIGNAL_POLL_MS : undefined);
+    }
+  }
+
+  private async waitForAttachAsync(): Promise<void> {
+    if (this.attachReady) return;
+    const ctrl = this.view.ctrl;
+    while (true) {
+      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      if (this.checkAttachReady()) return;
+      await this.waitForSeqChangeAsync(seq);
+    }
+  }
+
+  private checkAttachReady(): boolean {
+    this.assertOwnerLive();
+    const ctrl = this.view.ctrl;
+    if (Atomics.load(ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
+      throw new VfsOwnerLostError();
+    }
+    const ack = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    if (ack < this.attachGeneration) return false;
+    if (ack > this.attachGeneration) {
+      throw new VfsOwnerLostError("Filesystem lane attachment was replaced");
+    }
+    this.attachReady = true;
+    return true;
   }
 
   private runSimpleSync(
@@ -1030,7 +1085,7 @@ export class VfsGuestClient {
       const st = control ? this.waitCancellableSync(control) : this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       return this.collectTerminalReply(inc);
-    });
+    }, control);
   }
 
   /**

@@ -50,6 +50,10 @@ export const WORD_REPLY_FLAGS = 23;
 export const WORD_REPLY_INCARNATION = 24;
 /** Guest-published frame sequence echoed on every continuation ACK / input frame. */
 export const WORD_GUEST_FRAME_SEQ = 25;
+/** Kernel-acknowledged attachment generation; a guest waits until this matches its connection. */
+export const WORD_ATTACH_GENERATION = 26;
+/** Page-assigned latest attachment generation for this lane (monotonic per lane). */
+export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;

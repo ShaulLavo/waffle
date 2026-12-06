@@ -32,6 +32,7 @@ export class CommandStdio {
           doorbellPort: connection.port,
           ownerEpoch: connection.ownerEpoch,
           caller: connection.caller,
+          attachGeneration: connection.attachGeneration,
         })
       : undefined;
     this.stdin = Object.freeze({ read: () => this.admit(0, () => this.read()) });
