@@ -1,4 +1,10 @@
-import { afterEach, expect, test, spyOn } from "bun:test";
+import { expect, test, spyOn } from "bun:test";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { MemoryGroups } from "../group/state.js";
 import {
@@ -81,18 +87,7 @@ const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
 function deferred() {
   return Promise.withResolvers<void>();
 }
-/**
- * Releases what an abandoned test still holds. Bun abandons a timed-out test body without
- * running its `finally`, so a fixture's real owner Worker, its filesystem ports, the swapped
- * `globalThis.Worker` and a `setTimeout` spy would outlive the test: every later fixture would
- * build its owner from the fake constructor, the live owner Worker would keep the process from
- * exiting, and the next test would count the spied timers.
- */
-const abandoned = new Set<() => void>();
-afterEach(() => {
-  for (const release of abandoned) release();
-  abandoned.clear();
-});
+useGlobalWorkerRestore();
 
 async function until(check: () => boolean): Promise<void> {
   const deadline = performance.now() + 2000;
@@ -153,7 +148,6 @@ async function fixture(
     ) => import("../proc/types.js").ProcessHandle;
   } = {},
 ) {
-  const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
   const ports: MessagePort[] = [];
   const descriptors: DescriptorTable[] = [];
@@ -162,13 +156,6 @@ async function fixture(
   const reaped: number[] = [];
   const successors: StagedFixture[] = [];
   const owners: Worker[] = [];
-  const release = () => {
-    abandoned.delete(release);
-    for (const owner of owners) owner.terminate();
-    for (const port of ports) port.close();
-    globalThis.Worker = previous;
-  };
-  abandoned.add(release);
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -198,7 +185,17 @@ async function fixture(
       this.onerror?.({ message: "retiring worker failed", preventDefault() {} } as ErrorEvent);
     }
   }
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(FakeWorker);
+  const stopHeld = () => {
+    for (const owner of owners) owner.terminate();
+    for (const port of ports) port.close();
+    restoreWorker();
+  };
+  const disarm = onAbandonedTest(stopHeld);
+  const release = () => {
+    stopHeld();
+    disarm();
+  };
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -228,7 +225,7 @@ async function fixture(
     onError: (error) => diagnostics.push(error),
     // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
     processOwnerWorker: () => {
-      const owner = ownerWorker(previous)();
+      const owner = ownerWorker(realGlobalWorker)();
       owners.push(owner);
       return holdableOwner(owner, launches);
     },
@@ -2639,17 +2636,16 @@ test("a direct stop of an unstarted successor retires it without joining its sec
 
 // Bun abandons a timed-out test without running its `finally`. The first test below leaves its
 // fixture and timer spy in place the same way; the second must still start from the real globals.
-const realWorker = globalThis.Worker;
 const realSetTimeout = globalThis.setTimeout;
 test("an abandoned fixture and timer spy stay installed until the test ends", async () => {
   await fixture();
   unwindTimers();
-  expect(globalThis.Worker).not.toBe(realWorker);
+  expect(globalThis.Worker).not.toBe(realGlobalWorker);
   expect(globalThis.setTimeout).not.toBe(realSetTimeout);
 });
 
 test("the next test after an abandoned fixture gets the real Worker, setTimeout and owner", async () => {
-  expect(globalThis.Worker).toBe(realWorker);
+  expect(globalThis.Worker).toBe(realGlobalWorker);
   expect(globalThis.setTimeout).toBe(realSetTimeout);
   // Its first spawn blocks on a real owner Worker; a fake one would never answer.
   const f = await fixture();
@@ -2705,12 +2701,15 @@ function unwindTimers(options: { hold?: boolean } = {}) {
   const expire = () => {
     for (const callback of held.splice(0)) callback();
   };
-  const restore = () => {
-    abandoned.delete(restore);
+  const cleanup = () => {
     spy.mockRestore();
     expire();
   };
-  abandoned.add(restore);
+  const disarm = onAbandonedTest(cleanup);
+  const restore = () => {
+    cleanup();
+    disarm();
+  };
   return {
     count: () => spy.mock.calls.filter((call) => call[1] === 1000).length,
     held: () => held.length,

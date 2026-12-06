@@ -333,8 +333,8 @@ class HostControlDriver extends PlaywrightDriver {
   ) {
     super(engine, scratch);
   }
-  override async script(source: string, signal: AbortSignal): Promise<unknown> {
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
     if (this.mode === "verdict-delivery" && source.includes("h.verdict(")) await Bun.sleep(200);
-    return super.script(source, signal);
+    return super.script(source, signal, until);
   }
 }

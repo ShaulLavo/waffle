@@ -29,6 +29,13 @@ import {
 import { readOutcome } from "../proc/outcome.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 test("the shared VFS fixture starts its native Worker under a guest Worker mock", () => {
   const fixture = JSON.stringify(new URL("./vfs-test-fs.ts", import.meta.url).href);
@@ -80,7 +87,6 @@ async function fixture(
   failure?: { at: "connect" | "construct" | "post"; error: unknown },
   stopping?: Promise<void>,
 ) {
-  const previousWorker = globalThis.Worker;
   const ports: MessagePort[] = [],
     workers: TestWorker[] = [],
     failureCalls: string[] = [],
@@ -160,16 +166,24 @@ async function fixture(
     },
     discard() {},
   };
+  let restoreWorker = () => {};
+  const releaseResources = () => {
+    restoreWorker();
+    descriptors.dispose();
+    for (const port of ports) port.close();
+  };
+  const disarm = onAbandonedTest(releaseResources);
   async function dispose() {
-    globalThis.Worker = previousWorker;
+    restoreWorker();
     try {
       descriptors.dispose();
       await broker.dispose();
     } finally {
       for (const port of ports) port.close();
+      disarm();
     }
   }
-  globalThis.Worker = TestWorker as unknown as typeof Worker;
+  restoreWorker = swapGlobalWorker(TestWorker);
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     const parent = new WorkerProcessClient({

@@ -7,6 +7,11 @@ import {
 import { expect, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+import {
   SharedMemoryLedger,
   SharedMemoryAdmissionError,
   bytes,
@@ -28,6 +33,8 @@ import { startFailure } from "../proc/start-failure.js";
 import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
+
+useGlobalWorkerRestore();
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
 /** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
 function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
@@ -657,14 +664,15 @@ test("a late finalization receipt cannot erase failed-stop debt", () => {
 });
 
 test("F3 native counted refusal refunds and lowers the cap without constructing a probe Worker", () => {
-  const NativeWorker = globalThis.Worker;
   let probes = 0;
-  globalThis.Worker = new Proxy(NativeWorker, {
-    construct() {
-      probes++;
-      throw new Error("probe forbidden");
-    },
-  });
+  const restoreWorker = swapGlobalWorker(
+    new Proxy(realGlobalWorker, {
+      construct() {
+        probes++;
+        throw new Error("probe forbidden");
+      },
+    }),
+  );
   try {
     const platform = bounded(PAGE_BYTES * 4);
     const runtime = new SharedMemoryLedger(platform, {
@@ -697,7 +705,7 @@ test("F3 native counted refusal refunds and lowers the cap without constructing 
     running.stopped();
     expect(probes).toBe(0);
   } finally {
-    globalThis.Worker = NativeWorker;
+    restoreWorker();
   }
 });
 
@@ -835,12 +843,13 @@ test("F6 reservation measurement-pending API is removed without deleting lifecyc
 });
 
 test("trusted declarations are chosen without probing and remain explicitly declared", () => {
-  const NativeWorker = globalThis.Worker;
-  globalThis.Worker = new Proxy(NativeWorker, {
-    construct() {
-      throw new Error("declaration must not probe");
-    },
-  });
+  const restoreWorker = swapGlobalWorker(
+    new Proxy(realGlobalWorker, {
+      construct() {
+        throw new Error("declaration must not probe");
+      },
+    }),
+  );
   try {
     const platform = bounded();
     const runtime = new SharedMemoryLedger(platform).openRuntime(platform);
@@ -850,7 +859,7 @@ test("trusted declarations are chosen without probing and remain explicitly decl
     expect(runtime.snapshot().contradictions).toEqual([]);
     runtime.dispose();
   } finally {
-    globalThis.Worker = NativeWorker;
+    restoreWorker();
   }
 });
 

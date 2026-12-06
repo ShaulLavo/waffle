@@ -29,6 +29,7 @@ import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { swapGlobalWorker } from "./helpers/global-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
@@ -119,7 +120,6 @@ const FILESYSTEM_METHODS = [
  */
 export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const cleanup: (() => unknown)[] = [];
-  const previous = globalThis.Worker;
   const images: (FakeImageWorker & { terminated: boolean })[] = [];
   class Image implements FakeImageWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
@@ -139,9 +139,9 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       this.onmessage?.({ data } as MessageEvent);
     }
   }
-  globalThis.Worker = Image as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(Image);
   cleanup.push(() => {
-    globalThis.Worker = previous;
+    restoreWorker();
   });
   const reservations = testReservations();
   const Kernel = kernelWorkerClass();

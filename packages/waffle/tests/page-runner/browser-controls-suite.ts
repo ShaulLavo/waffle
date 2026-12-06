@@ -1,4 +1,5 @@
 import { keyPressControl } from "./key-press-controls.js";
+import { heldGuardModes, keyPressHeldGuardControl } from "./key-press-held-guard.js";
 import { ControlRun } from "./control-run.js";
 import { fixtureCapabilityControl, fixtureControlModes } from "./fixture-capability-controls.js";
 import {
@@ -395,6 +396,9 @@ function collectEngineControls(engine: string, root: string): ControlTask[] {
     if (!selected || control.includes(selected)) tasks.push({ control, serialGroup, run });
   };
   if (engine !== "webkit") add("key-press", () => keyPressControl(engine, root));
+  if (engine !== "webkit")
+    for (const mode of heldGuardModes)
+      add(`key-press-held-guard-${mode}`, () => keyPressHeldGuardControl(engine, mode, root));
   if (engine === "firefox") {
     add("host-storage-pass", () => hostStorageControl(engine, "pass", root));
     return tasks;
