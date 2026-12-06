@@ -35,6 +35,7 @@ import {
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 
 const root = resolve(import.meta.dirname, "..");
 export const repositoryRoot = resolve(root, "../..");
@@ -284,6 +285,8 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
     force: false,
     errorOnExist: true,
   });
+  // The producer's python.NOTICES.txt covers CPython and its payload; the libc it links is ours.
+  writeFileSync(resolve(output, "wasi-libc.NOTICES.txt"), wasiLibcNotices());
   return manifest;
 }
 

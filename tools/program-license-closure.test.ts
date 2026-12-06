@@ -4,6 +4,8 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { resolve } from "node:path";
 import {
   collectPackageSpdxClosure,
+  embeddedLicenseMarkers,
+  licenseMarkers,
   resolvePackageLicensePolicy,
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
@@ -67,7 +69,7 @@ describe("artifact-level SPDX license closure", () => {
     expect(closure.components.some((c) => c.role === "cargo-dependency")).toBe(true);
     expect(closure.selectedBranches).not.toContain("GPL-2.0-only");
     expect(closure.selectedBranches).toContain("MIT");
-    expect(closure.selectedBranches).toContain("MIT-open-group");
+    expect(closure.selectedBranches).toContain("X11-distribute-modifications-variant");
     expect(closure.licenseTexts.map((item) => item.path)).toContain("clear/LICENSE.ncurses");
     expect(closure.artifacts).toHaveLength(2);
     expect(closure.artifacts[0]?.effectiveSpdx).toBe(closure.effectiveSpdx);
@@ -148,10 +150,8 @@ describe("artifact-level SPDX license closure", () => {
     const packed = resolve(scratch, "grep-packed");
     mkdirSync(resolve(packed, "licenses"), { recursive: true });
     cpSync(resolve(grepDir, "LICENSE"), resolve(packed, "LICENSE"));
-    cpSync(
-      resolve(grepDir, "licenses/LICENSE.freebsd-grep"),
-      resolve(packed, "licenses/LICENSE.freebsd-grep"),
-    );
+    for (const name of ["LICENSE.freebsd-grep", "wasi-libc-fts-musl-fts-COPYING.txt"])
+      cpSync(resolve(grepDir, "licenses", name), resolve(packed, "licenses", name));
     const closure = collectPackageSpdxClosure({
       repoRoot: repository,
       packageName: "@waffle-os/grep",
@@ -163,7 +163,8 @@ describe("artifact-level SPDX license closure", () => {
       inBaseClosure: true,
       allowCopyleftFamilies: new Set(),
     });
-    expect(closure.selectedBranches).toEqual(["BSD-2-Clause", "MIT"]);
+    // grep links wasi-libc's fts, which is BSD-3-Clause.
+    expect(closure.selectedBranches).toEqual(["BSD-2-Clause", "BSD-3-Clause", "MIT"]);
     writeFileSync(resolve(packed, "licenses/LICENSE.freebsd-grep"), "tampered\n");
     expect(() =>
       verifyPackedSpdxClosure(packed, "@waffle-os/grep", closure, [], true, new Set(), "grep"),
@@ -227,11 +228,17 @@ describe("artifact-level SPDX license closure", () => {
     ).toThrow(/Standalone Cargo manifest.*missing its Cargo\.lock/);
   });
 
-  test("real git package resolves full bundled and transitive npm closure and expands overlapping direct children", () => {
+  test("real git package resolves exactly its bundled npm closure and expands overlapping direct children", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-packed");
-    mkdirSync(packed, { recursive: true });
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
     cpSync(resolve(gitDir, "LICENSE"), resolve(packed, "LICENSE"));
+    // The closure also reads the licence markers in the bundles it ships.
+    for (const bundle of ["dist/git-cli.js", "dist/git-command.js"])
+      cpSync(resolve(gitDir, bundle), resolve(packed, bundle));
+    const markers = embeddedLicenseMarkers(packed);
+    expect(markers.length).toBeGreaterThan(0);
+    expect(markers.filter((marker) => /GPL-3|Apache/.test(marker.expression))).toEqual([]);
     const manifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
       repoRoot: repository,
@@ -242,18 +249,20 @@ describe("artifact-level SPDX license closure", () => {
       manifest,
       artifacts: [],
       inBaseClosure: false,
-      allowCopyleftFamilies: new Set(),
+      allowCopyleftFamilies: new Set(["git"]),
     });
     const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
-    expect(npmDeps.length).toBe(56);
+    expect(npmDeps.length).toBe(40);
     expect(npmDeps.some((c) => c.name === "pako" && c.effectiveSpdx === "MIT AND Zlib")).toBe(true);
     expect(
       npmDeps.some((c) => c.name === "sha.js" && c.effectiveSpdx === "BSD-3-Clause AND MIT"),
     ).toBe(true);
-    expect(npmDeps.some((c) => c.name === "simple-get")).toBe(true);
-    expect(npmDeps.some((c) => c.name === "readable-stream")).toBe(true);
-    expect(closure.category).toBe("permissive");
-    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(), "git");
+    // isomorphic-git depends on these, but the bundles leave them out or replace them.
+    for (const name of ["simple-get", "readable-stream", "clean-git-ref", "crc-32"])
+      expect(npmDeps.some((c) => c.name === name)).toBe(false);
+    expect(closure.category).toBe("copyleft");
+    expect(closure.effectiveSpdx).toBe("BSD-3-Clause AND GPL-2.0-only AND ISC AND MIT AND Zlib");
+    verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(["git"]), "git");
 
     // Pre-seeded bundled entries must still expand overlapping direct dependencies.
     const overlapRoot = resolve(scratch, "overlap-npm-pkg");
@@ -324,6 +333,117 @@ describe("artifact-level SPDX license closure", () => {
         allowCopyleftFamilies: new Set(),
       }),
     ).toThrow(/missing npm dependency manifest for nonexistent-waffle-dep-xyz/);
+  });
+
+  test("a GPL-2.0-only closure refuses a bundled Apache-2.0 dependency", () => {
+    const root = resolve(scratch, "gpl2-apache");
+    mkdirSync(resolve(root, ".build"), { recursive: true });
+    mkdirSync(resolve(root, "node_modules/apache-dep"), { recursive: true });
+    cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
+    cpSync(
+      resolve(repository, "packages/waffle/LICENSES/Apache-2.0.txt"),
+      resolve(root, "node_modules/apache-dep/LICENSE"),
+    );
+    writeFileSync(
+      resolve(root, "node_modules/apache-dep/package.json"),
+      JSON.stringify({ name: "apache-dep", version: "1.0.0", license: "Apache-2.0" }),
+    );
+    writeFileSync(
+      resolve(root, ".build/fixture-inputs.json"),
+      JSON.stringify(["node_modules/apache-dep/index.js"]),
+    );
+    const collect = (license: string) =>
+      collectPackageSpdxClosure({
+        repoRoot: root,
+        packageName: "@waffle-os/gpl2-apache",
+        packageDirectory: "gpl2-apache",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest: { name: "@waffle-os/gpl2-apache", version: "0.0.0", license },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(["gpl2-apache"]),
+      });
+    expect(() => collect("GPL-2.0-only")).toThrow(
+      /GPL-2\.0-only cannot be combined with apache-dep \(Apache-2\.0\)/,
+    );
+    expect(collect("GPL-2.0-or-later").selectedBranches).toEqual(["Apache-2.0", "GPL-2.0-or-later"]);
+  });
+
+  test("licence markers come from parsed comments, compact or spaced, and other @license text is a notice", () => {
+    const marker = "SPDX-License-Identifier: Apache-2.0";
+    const markers = (text: string, path = "a.js") => licenseMarkers(path, text);
+    expect(markers(`/* ${marker} */`)).toEqual(["Apache-2.0"]);
+    expect(markers(`// ${marker}\nconst a = 1;`)).toEqual(["Apache-2.0"]);
+    expect(markers("/*!SPDX-License-Identifier:Apache-2.0*/var a=1;")).toEqual(["Apache-2.0"]);
+    expect(markers("/**\n * SPDX-License-Identifier: MIT OR Apache-2.0\n */")).toEqual([
+      "(MIT OR Apache-2.0)",
+    ]);
+    expect(markers("/** @license LGPL-3.0-or-later */")).toEqual(["LGPL-3.0-or-later"]);
+    expect(markers("/**\n * @license Apache-2.0\n * Copyright Google\n */")).toEqual(["Apache-2.0"]);
+    // SPDX ids are recognised from the SPDX list, not from the release policy.
+    expect(markers("/*! @license Beerware */")).toEqual(["Beerware"]);
+    // Notices, not SPDX expressions.
+    expect(markers("/*! @license React v17.0.2 */")).toEqual([]);
+    expect(markers("/*! @license React-17.0.2 */")).toEqual([]);
+    expect(markers("/**\n * @license\n * Lodash <https://lodash.com/>\n */")).toEqual([]);
+    // A division, a regular expression after a block, a string and JSX text are code.
+    expect(markers("obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;")).toEqual(["Apache-2.0"]);
+    expect(markers(`if(x){}/[/*] ${marker}*/.test(x);`)).toEqual([]);
+    expect(markers(`export const s = "// ${marker}";`)).toEqual([]);
+    expect(markers(`const p = <p>// ${marker}</p>;`, "a.jsx")).toEqual([]);
+    expect(markers(`// ${marker}\nexport const one: number = 1;`, "a.ts")).toEqual(["Apache-2.0"]);
+    expect(markers(`// ${marker}\nmodule.exports = 1;`, "a.cjs")).toEqual(["Apache-2.0"]);
+    // An SPDX line must hold an SPDX expression, and a script must parse.
+    expect(() => markers(`// ${marker} and more`)).toThrow(
+      /a\.js declares SPDX-License-Identifier "Apache-2\.0 and more", which is not an SPDX expression/,
+    );
+    expect(() => markers("const = ;")).toThrow(/a\.js does not parse, so its licence comments cannot be read/);
+  });
+
+  test("a shipped script that embeds code under a licence the closure lacks is refused", () => {
+    const root = resolve(scratch, "embedded-marker");
+    mkdirSync(resolve(root, "dist"), { recursive: true });
+    cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
+    const collectScript = (text: string) => {
+      writeFileSync(resolve(root, "dist/bundle.js"), text);
+      return collectPackageSpdxClosure({
+        repoRoot: root,
+        packageName: "@waffle-os/embedded-marker",
+        packageDirectory: "embedded-marker",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest: { name: "@waffle-os/embedded-marker", version: "0.0.0", license: "GPL-2.0-only" },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(["embedded-marker"]),
+      });
+    };
+    const collect = (marker: string) =>
+      collectScript(
+        `/*!\n * Copied from elsewhere.\n * SPDX-License-Identifier: ${marker}\n */\nexport const x = 1;\n`,
+      );
+    expect(() => collect("LGPL-3.0-or-later")).toThrow(
+      /dist\/bundle\.js embeds code marked LGPL-3\.0-or-later, and no closure component declares LGPL-3\.0-or-later/,
+    );
+    expect(() => collect("MIT")).toThrow(/no closure component declares MIT/);
+    expect(collect("GPL-2.0-only").effectiveSpdx).toBe("GPL-2.0-only");
+    expect(embeddedLicenseMarkers(root)).toEqual([
+      { path: "dist/bundle.js", expression: "GPL-2.0-only" },
+    ]);
+    // Only comments the parser finds count, and the policy decides the licences they name.
+    expect(() => collectScript("obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;\n")).toThrow(
+      /dist\/bundle\.js embeds code marked Apache-2\.0, and no closure component declares Apache-2\.0/,
+    );
+    expect(() => collectScript("/*! @license Beerware */\nexport const x = 1;\n")).toThrow(
+      /dist\/bundle\.js embeds code marked Beerware: no permitted SPDX branch/,
+    );
+    expect(() => collectScript("export const = ;\n")).toThrow(/dist\/bundle\.js does not parse/);
+    for (const text of [
+      "if(x){}/[/*] SPDX-License-Identifier:Apache-2.0*/.test(x);\n",
+      "/*! @license React-17.0.2 */\nexport const x = 1;\n",
+    ])
+      expect(collectScript(text).effectiveSpdx).toBe("GPL-2.0-only");
   });
 
   test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {

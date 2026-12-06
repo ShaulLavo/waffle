@@ -19,12 +19,18 @@ import {
   NavigationDiagnostics,
   runStoragePage,
 } from "./storage-navigation-diagnostics.js";
+import { forwardBrowserLog } from "./browser-log.js";
 
 function storageCases(listed: TestList) {
   return (["indexeddb", "opfs"] as const).flatMap((backend) =>
     listed[backend].map((label) => ({ backend, label })),
   );
 }
+/**
+ * WebKit writes its process and memory-pressure release log to stderr, which each case keeps:
+ * a WebContent process WebKit terminates, for exceeding its memory limit for one, says why there.
+ */
+const webkitReleaseLog = { WEBKIT_DEBUG: "Process,MemoryPressure", WEBKIT_DEBUG_OUTPUT: "stderr" };
 let lifecycle: BrowserRunnerLifecycle;
 let origin = "",
   activeDiagnostics: NavigationDiagnostics | undefined,
@@ -40,7 +46,7 @@ async function inWorker<T>(
   try {
     if (persistent) {
       profile = await lifecycle.directory(lifecycle.scratch, "webkit-storage-profile-");
-      context = await lifecycle.persistent("webkit", profile);
+      context = await lifecycle.persistent("webkit", profile, undefined, webkitReleaseLog);
     } else context = await browser.newContext();
     const page = await context.newPage();
     const caseName =
@@ -149,6 +155,16 @@ async function runBrowsers(names: readonly string[]): Promise<void> {
   const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
   const timeout = storageRunBudget(names.length || 1, process.env.STORAGE_TEST_FILTER, repeat);
   lifecycle = new BrowserRunnerLifecycle(timeout);
+  // Each case keeps the browser's native output and exit reports for its failure report. WebKit
+  // runs every case in its own browser process, whose crash output lands here.
+  const restoreBrowserLog = forwardBrowserLog((line) => activeDiagnostics?.browserLog(line));
+  try {
+    await runBrowsersLogged(names);
+  } finally {
+    restoreBrowserLog();
+  }
+}
+async function runBrowsersLogged(names: readonly string[]): Promise<void> {
   await withStorageTeardown(
     async () => {
       await lifecycle.init();

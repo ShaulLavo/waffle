@@ -1,5 +1,5 @@
 import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
 
@@ -20,11 +20,14 @@ const stop = () => stopped.abort();
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
-async function mustFail(label: string, args: string[], evidence: string): Promise<void> {
+async function runGate(
+  args: string[],
+  env: Record<string, string> = {},
+): Promise<{ exit: number; output: string }> {
   const child = Bun.spawn([process.execPath, "run"].concat(args), {
     cwd: root,
     detached: true,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, NO_COLOR: "1", ...env },
     stdout: "pipe",
     stderr: "pipe",
     signal: AbortSignal.any([AbortSignal.timeout(120_000), stopped.signal]),
@@ -34,12 +37,28 @@ async function mustFail(label: string, args: string[], evidence: string): Promis
     new Response(child.stderr).text(),
     child.exited.finally(() => retireCommandGroup(child.pid)),
   ]);
-  const output = stdout + stderr;
-  if (exit === 0 || !output.includes(evidence)) {
-    throw new Error(`${label}: expected a failing gate mentioning ${evidence}\n${output}`);
-  }
+  return { exit, output: stdout + stderr };
+}
+
+/** Runs a gate and requires the expected outcome with `evidence` in its output. */
+async function expectGate(
+  outcome: "failing" | "passing",
+  label: string,
+  args: string[],
+  evidence: string,
+  env: Record<string, string>,
+): Promise<void> {
+  const { exit, output } = await runGate(args, env);
+  if ((exit === 0) !== (outcome === "passing") || !output.includes(evidence))
+    throw new Error(`${label}: expected a ${outcome} gate mentioning ${evidence}\n${output}`);
   console.log(`PASS quality probe: ${label}`);
 }
+
+const mustFail = (label: string, args: string[], evidence: string, env = {}) =>
+  expectGate("failing", label, args, evidence, env);
+
+const mustPass = (label: string, args: string[], evidence = "", env = {}) =>
+  expectGate("passing", label, args, evidence, env);
 
 function cloneSource(name: string, salt: number): string {
   const steps = Array.from({ length: 14 }, (_, index) => {
@@ -55,6 +74,12 @@ const probe = join(directory, "probe.ts");
 const entry = join(root, "tests", `${basename(directory)}.test.ts`);
 const javascript = entry.replace(/\.ts$/, ".js");
 const site = join(repository, "site", "scripts", `${basename(directory)}.ts`);
+// Ownership probes need production paths: a filesystem-kernel file and a nested browser directory.
+const kernelSeed = join(root, "vfs", "worker", `${basename(directory)}.ts`);
+// A nested directory whose `runtime.ts` must not escape checks meant for the root `runtime.ts`.
+const nestedSeed = join(root, "browser", basename(directory));
+const ownersMap = join(directory, "owners.md");
+const realMap = join(repository, "docs", "architecture", "owners.md");
 try {
   await writeFile(probe, "var qualityProbe = 1;\nconsole.log(qualityProbe);\n");
   await mustFail("lint", ["lint"], "no-var");
@@ -91,11 +116,245 @@ try {
     ["duplicates", "--pattern", "**/*.quality-never"],
     "no files",
   );
+  await ownershipProbes();
+  await gitBaseProbes();
 } finally {
+  await rm(kernelSeed, { force: true });
+  await rm(nestedSeed, { recursive: true, force: true });
   await rm(directory, { recursive: true, force: true });
   await rm(entry, { force: true });
   await rm(javascript, { force: true });
   await rm(site, { force: true });
   process.removeListener("SIGINT", stop);
   process.removeListener("SIGTERM", stop);
+}
+
+/** Copies the owners map with rows added to the table under each heading. */
+async function seededMap(rows: Record<string, string>): Promise<string> {
+  const lines = (await readFile(realMap, "utf8")).split("\n");
+  for (const [heading, row] of Object.entries(rows)) {
+    const section = lines.indexOf(`## ${heading}`);
+    const separator = lines.findIndex(
+      (line, index) => index > section && /^\|[\s:|-]+\|$/.test(line),
+    );
+    lines.splice(separator + 1, 0, row);
+  }
+  await writeFile(ownersMap, lines.join("\n"));
+  return ownersMap;
+}
+
+/** The owners check against `map`, compared with `base` instead of the merge-base map. */
+function ownersCheck(map: string, base = map): string[] {
+  return ["check:owners", "--map", map, "--base-map", base];
+}
+
+async function retiredImportProbes(): Promise<void> {
+  const seed = `vfs/worker/${basename(kernelSeed)}`;
+  // Each spelling resolves to vfs/kernel/process-table.ts.
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from ".././/kernel/./process-table.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustFail(
+    "retired name through another path spelling",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+  );
+  await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
+  await mustFail(
+    "retired module through a literal dynamic import",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+  );
+  await writeFile(kernelSeed, 'export const probe = () => import("../../pr\\u006fc/stub.js");\n');
+  await mustFail(
+    "retired module through an escaped dynamic import literal",
+    ["check:owners"],
+    `${seed}:1 loads proc/stub.ts`,
+  );
+  await writeFile(
+    kernelSeed,
+    'export type Probe = import("../kernel/index.js").KernelProcessTable;\n',
+  );
+  await mustFail(
+    "retired name through an inline import type",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/index.ts`,
+  );
+  await rm(kernelSeed);
+  await mkdir(nestedSeed);
+  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/stub.js";\n');
+  await mustFail(
+    "retired module re-exported from a nested runtime.ts",
+    ["check:owners"],
+    `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/stub.ts`,
+  );
+  await rm(nestedSeed, { recursive: true });
+  // An exemption covers one importer and the names it lists, and nothing else.
+  const exempted = await seededMap({
+    "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`KernelProcessTable\` |`,
+  });
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustPass("an existing exemption for one retired name", ownersCheck(exempted));
+  await writeFile(
+    kernelSeed,
+    'import { createKernelPipe, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = createKernelPipe;\n',
+  );
+  await mustFail(
+    "another retired name from the same importer",
+    ownersCheck(exempted),
+    `${seed}:1 loads createKernelPipe from vfs/kernel/index.ts`,
+  );
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await mustFail(
+    "an exemption added in the same change as its import",
+    ownersCheck(exempted, realMap),
+    `retired import exemptions may only shrink; added: ${seed} imports KernelProcessTable from vfs/kernel/index.ts`,
+  );
+  await rm(kernelSeed);
+  const stale = await seededMap({
+    "Retired import exemptions": "| `proc/abi.ts` | `proc/stub.ts` | |",
+  });
+  await mustFail(
+    "stale retired-import exemption",
+    ownersCheck(stale),
+    "exemption matches no retired load; remove it: proc/abi.ts imports proc/stub.ts",
+  );
+}
+
+async function ownershipProbes(): Promise<void> {
+  await retiredImportProbes();
+  const seed = `vfs/worker/${basename(kernelSeed)}`;
+  await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
+  await mustFail(
+    "import from a caller the owners map does not allow",
+    ["check:owners"],
+    `${seed}:1 imports proc/table.ts`,
+  );
+  const recorded = await seededMap({
+    "Known violations": `| \`${seed} imports proc/table.ts\` | \`procfs-from-owner\` |`,
+  });
+  await mustPass("a violation the comparison base already records", ownersCheck(recorded));
+  await mustFail(
+    "a violation recorded in the same change that adds it",
+    ownersCheck(recorded, realMap),
+    `known violations may only shrink; added: ${seed} imports proc/table.ts`,
+  );
+  await writeFile(kernelSeed, 'export type Probe = import("../../proc/table.js").ProcessTable;\n');
+  await mustFail(
+    "owner import through an inline import type",
+    ["check:owners"],
+    `${seed}:1 imports proc/table.ts`,
+  );
+  await writeFile(kernelSeed, "export class QualityProbeProcessTable {}\n");
+  await mustPass(
+    "a state name outside its owner is advisory",
+    ["check:owners"],
+    `advisory: ${seed}:1 declares QualityProbeProcessTable`,
+  );
+  await rm(kernelSeed);
+  const missing = await seededMap({
+    Owners: "| Probe | `proc/quality-probe-missing.ts` | | | |",
+  });
+  await mustFail(
+    "owners map row naming a missing module",
+    ownersCheck(missing),
+    "proc/quality-probe-missing.ts does not exist",
+  );
+  const fixed = await seededMap({
+    "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
+  });
+  await mustFail(
+    "known violation that no longer occurs",
+    ownersCheck(fixed),
+    "known violation no longer occurs; remove its row: proc/abi.ts imports proc/table.ts",
+  );
+}
+
+// The Git-backed comparison probes use a disposable repository inside the probe directory, with
+// a fixed identity and no user or system configuration, so they need nothing from the checkout:
+// not its history, its depth or its Git identity, and they add no objects to it.
+function fixtureEnv(): Record<string, string> {
+  return {
+    GIT_DIR: join(directory, "base.git"),
+    GIT_INDEX_FILE: join(directory, "base.index"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "Quality Probe",
+    GIT_AUTHOR_EMAIL: "probe@example.invalid",
+    GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+    GIT_COMMITTER_NAME: "Quality Probe",
+    GIT_COMMITTER_EMAIL: "probe@example.invalid",
+    GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+  };
+}
+
+function fixtureGit(args: string[], stdin?: string): string {
+  const result = Bun.spawnSync(["git"].concat(args), {
+    cwd: directory,
+    env: { ...process.env, ...fixtureEnv() },
+    stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
+  });
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+  return result.stdout.toString().trim();
+}
+
+/** A fixture commit whose tree holds `owners.md` at its path, or only a placeholder file. */
+function fixtureCommit(map: string | undefined): string {
+  fixtureGit(["read-tree", "--empty"]);
+  const path = map === undefined ? "README.md" : "docs/architecture/owners.md";
+  const blob = fixtureGit(["hash-object", "-w", "--stdin"], map ?? "No owners map yet.\n");
+  fixtureGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+  return fixtureGit(["commit-tree", fixtureGit(["write-tree"]), "-m", "quality probe base"]);
+}
+
+/** The comparison base read through Git, the path the gate takes without `--base-map`. */
+async function gitBaseProbes(): Promise<void> {
+  fixtureGit(["init", "--quiet", "--bare", join(directory, "base.git")]);
+  const env = fixtureEnv();
+  await mustFail(
+    "a comparison base ref that does not exist",
+    ["check:owners", "--base-ref", "refs/quality-probe/missing"],
+    "comparison base refs/quality-probe/missing is not a commit",
+    env,
+  );
+  // An exemptions row with one cell instead of three.
+  const broken = await readFile(
+    await seededMap({ "Retired import exemptions": "| `proc/abi.ts` |" }),
+    "utf8",
+  );
+  await mustFail(
+    "a comparison base map that does not parse",
+    ["check:owners", "--base-ref", fixtureCommit(broken)],
+    "does not parse",
+    env,
+  );
+  await mustPass(
+    "a comparison base commit without the map",
+    ["check:owners", "--base-ref", fixtureCommit(undefined)],
+    "",
+    env,
+  );
+  const base = fixtureCommit(await readFile(realMap, "utf8"));
+  await mustPass(
+    "a comparison base with today's map",
+    ["check:owners", "--base-ref", base],
+    "",
+    env,
+  );
+  const recorded = await seededMap({
+    "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
+  });
+  await mustFail(
+    "a known violation added against the Git comparison base",
+    ["check:owners", "--map", recorded, "--base-ref", base],
+    "known violations may only shrink; added: proc/abi.ts imports proc/table.ts",
+    env,
+  );
 }
