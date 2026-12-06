@@ -54,6 +54,8 @@ interface Waiter {
 
 interface Received {
   readonly payload: OwnerLaunchPayload;
+  /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
+  readonly committed: readonly CommittedResource[];
   /**
    * Ring reservations the page holds for the child until each is bound or released. The
    * receiving task records them before any await; bind and release each consume one.
@@ -61,6 +63,12 @@ interface Received {
   readonly reservations: Set<PipeReservation>;
   settled?: Promise<void>;
   released: boolean;
+}
+
+function plainTokens(committed: readonly CommittedResource[]): unknown[] {
+  const tokens: unknown[] = [];
+  for (const resource of committed) if (resource.kind === "plain") tokens.push(resource.token);
+  return tokens;
 }
 
 /**
@@ -91,8 +99,12 @@ export class SpawnReceipts {
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
     const committed = payload.transport.resources as CommittedResource[];
+    // Raw reservations and wire entries are not descriptor tokens; only plain tokens are ready
+    // for broker discard before `bind` runs.
+    payload.transport.resources = plainTokens(committed);
     const entry: Received = {
       payload,
+      committed,
       reservations: new Set(committedReservations(committed)),
       released: false,
     };
@@ -180,27 +192,26 @@ export class SpawnReceipts {
     // The admission or the cleanup below joins it; nothing else may observe its rejection.
     attached.catch(() => {});
     // One undo per receipt. A failed attach already undid itself, or failed to.
+    let cancelled = false;
     let undo: Promise<void> | undefined;
-    const rollback = () =>
-      (undo ??= attached.then(
+    const rollback = () => {
+      cancelled = true;
+      return (undo ??= attached.then(
         () => (registered ? undefined : staged!.rollback()),
         () => {
           if (failedUndo) throw failedUndo.error;
         },
       ));
+    };
     // The admission waits on the attachment join and the filesystem attach together, off the
     // broker's shared queue: one image's attachment or attach never holds another's child.
     // A stopped command refuses the child before either settles; its cleanup joins the attach.
     const joined = this.host.join(payload);
     joined.catch(() => {});
     const ready = Promise.allSettled([joined, attached]).then(([attachment, filesystem]) => {
+      if (cancelled) return;
       const failure = filesystem.status === "rejected" ? filesystem : attachment;
-      if (failure.status === "rejected") {
-        // Unbound reservations are not descriptor tokens: the receipt releases them, and
-        // the admission's discard sees an empty list.
-        payload.transport.resources = [];
-        throw failure.reason;
-      }
+      if (failure.status === "rejected") throw failure.reason;
       this.bind(entry, attachment.status === "fulfilled" ? attachment.value : undefined);
     });
     ready.catch(() => {});
@@ -223,6 +234,7 @@ export class SpawnReceipts {
     } catch {
       // The child's start failure is its outcome; the admission already reported it.
     } finally {
+      cancelled = true;
       // A refusal before the bind still holds raw reservations: they go back here.
       this.releaseReservations(entry);
       // A refusal the broker settled joined the undo and owns its failure; any other refusal,
@@ -242,20 +254,22 @@ export class SpawnReceipts {
    */
   private bind(entry: Received, attachment: SpawnAttachment | undefined): void {
     const transport = entry.payload.transport;
-    const committed = transport.resources as CommittedResource[];
     const bound: PipeEndpointHandle[] = [];
     try {
-      transport.resources = joinSpawnResources(committed, attachment, (reservation, fdflags) => {
-        if (!entry.reservations.has(reservation))
-          throw new ProcessError(ProcessErrno.INVAL, "reservation is not held by this receipt");
-        // A bind that throws leaves its reservation raw, for the refusal to release.
-        const handle = this.host.bindPipe(reservation, fdflags);
-        entry.reservations.delete(reservation);
-        bound.push(handle);
-        return handle;
-      });
+      transport.resources = joinSpawnResources(
+        entry.committed,
+        attachment,
+        (reservation, fdflags) => {
+          if (!entry.reservations.has(reservation))
+            throw new ProcessError(ProcessErrno.INVAL, "reservation is not held by this receipt");
+          // A bind that throws leaves its reservation raw, for the refusal to release.
+          const handle = this.host.bindPipe(reservation, fdflags);
+          entry.reservations.delete(reservation);
+          bound.push(handle);
+          return handle;
+        },
+      );
     } catch (error) {
-      transport.resources = [];
       for (const handle of bound) this.closeBound(handle);
       throw error;
     }
