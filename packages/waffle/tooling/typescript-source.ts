@@ -41,6 +41,9 @@ export const DELETED_OWNER_TRANSPORT = [
   "SPAWN_PORT_REQUESTS",
   "bindKernel",
   "fenceKernel",
+  "OwnerImageMessage",
+  "spawn-reply",
+  "image-spawn-complete",
 ] as const;
 /** Files that may still name a deleted identifier, each with its reason. Starts empty. */
 const deletedOwnerTransportAllowlist: Readonly<Record<string, string>> = {

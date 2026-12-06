@@ -1,4 +1,12 @@
-import { isSharedArrayBuffer } from "../intrinsics.ts";
+import {
+  arrayIsArray,
+  isSharedArrayBuffer,
+  objectGetPrototypeOf,
+  objectHasOwn,
+  objectKeys,
+  reflectGet,
+  stringIsWellFormed,
+} from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 
@@ -28,7 +36,9 @@ export type WireResource =
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   /** A description with no shared state, such as a terminal or the null device. */
-  | { readonly kind: "plain"; readonly token: unknown };
+  | { readonly kind: "plain"; readonly token: unknown }
+  /** A cloneable opaque token carried in the request's launch attachment. */
+  | { readonly kind: "plain-attached" };
 
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
@@ -41,7 +51,8 @@ export type CommittedResource =
       readonly write: PipeReservation;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
-  | { readonly kind: "plain"; readonly token: unknown };
+  | { readonly kind: "plain"; readonly token: unknown }
+  | { readonly kind: "plain-attached" };
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
@@ -53,7 +64,8 @@ export type AttachmentEntry =
       readonly read: SharedArrayBuffer;
       readonly write: SharedArrayBuffer;
     }
-  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer };
+  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer }
+  | { readonly kind: "plain"; readonly token: unknown };
 
 export interface SpawnAttachment {
   /** One per request resource; null where the description shares nothing. */
@@ -129,6 +141,44 @@ interface SplitToken {
   readonly entry: AttachmentEntry | null;
 }
 
+/** Nesting bound for inline plain data carried directly in the request body. */
+export const MAX_INLINE_VALUE_DEPTH = 32;
+
+export function isPlainObject(value: unknown): value is object {
+  if (typeof value !== "object" || value === null || isSharedArrayBuffer(value)) return false;
+  const prototype = objectGetPrototypeOf(value);
+  return prototype === null || objectGetPrototypeOf(prototype) === null;
+}
+
+/** True when `value` can be encoded inline in the request body without a launch attachment. */
+function canEncodeInlineValue(value: unknown, depth = 0): boolean {
+  if (depth > MAX_INLINE_VALUE_DEPTH) return false;
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  )
+    return true;
+  if (typeof value === "string") return stringIsWellFormed(value);
+  if (arrayIsArray(value)) return canEncodeInlineArray(value, depth);
+  if (!isPlainObject(value)) return false;
+  const keys = objectKeys(value);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!;
+    if (!stringIsWellFormed(key)) return false;
+    if (!canEncodeInlineValue(reflectGet(value, key), depth + 1)) return false;
+  }
+  return true;
+}
+
+function canEncodeInlineArray(items: readonly unknown[], depth: number): boolean {
+  for (let index = 0; index < items.length; index++) {
+    if (!canEncodeInlineValue(items[index], depth + 1)) return false;
+  }
+  return true;
+}
+
 /** Split one described token into what the request names and what the attachment carries. */
 function splitToken(token: unknown): SplitToken {
   const kind = kindOf(token);
@@ -184,7 +234,8 @@ function splitToken(token: unknown): SplitToken {
       entry: { kind: "machine-id-file", offset: file.offset },
     };
   }
-  return { resource: { kind: "plain", token }, entry: null };
+  if (canEncodeInlineValue(token)) return { resource: { kind: "plain", token }, entry: null };
+  return { resource: { kind: "plain-attached" }, entry: { kind: "plain", token } };
 }
 
 /**
@@ -255,6 +306,12 @@ function joinResource(
   if (resource.kind === "plain") {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
     return resource.token;
+  }
+  if (resource.kind === "plain-attached") {
+    const plain = requireEntry(entry, "plain");
+    if (!objectHasOwn(plain, "token"))
+      throw malformed("malformed launch attachment: missing plain token");
+    return plain.token;
   }
   if (resource.kind === "vfs") {
     const vfs = requireEntry(entry, "vfs");

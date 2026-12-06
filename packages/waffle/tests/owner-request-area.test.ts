@@ -1,5 +1,12 @@
 import { fileURLToPath } from "node:url";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import {
+  joinSpawnResources,
+  requestNeedsAttachment,
+  splitSpawnResources,
+  type CommittedResource,
+} from "../proc/owner/attachment.ts";
+import { sharedSpawnBacking } from "../proc/owner/backing.ts";
 import { OwnerDoorbell, type DoorbellStep } from "../proc/owner/doorbell.ts";
 import { WakeTick } from "../proc/owner/wake.ts";
 import {
@@ -171,6 +178,113 @@ describe("owner request codec", () => {
       ),
     ).toBe(ProcessErrno.TOOBIG);
   });
+
+  test("scalar writes crossing or landing on the 1024-byte writer capacity round-trip", () => {
+    // u8: processKind lands right on offset 1024 (4 flags + 4 execLen + 1016 exec).
+    const u8Case = body({ executable: "x".repeat(1016), processKind: "thread" });
+    expect(decodeOwnerRequest(encodeOwnerRequest(u8Case))).toEqual(u8Case);
+
+    // u32: argv.length starts at offsets 1021..1024 (crossing and landing on 1024).
+    for (let execLen = 1013; execLen <= 1016; execLen++) {
+      const u32Case = body({ executable: "x".repeat(execLen), argv: ["a", "b"] });
+      expect(decodeOwnerRequest(encodeOwnerRequest(u32Case))).toEqual(u32Case);
+    }
+
+    // i32: job starts at offsets 1021..1024 (4 + 4 + execLen + 4 + 4 + 5 = 21 + execLen).
+    for (let execLen = 1000; execLen <= 1003; execLen++) {
+      const i32Case = body({ executable: "x".repeat(execLen), argv: [], env: {}, job: -1 });
+      expect(decodeOwnerRequest(encodeOwnerRequest(i32Case))).toEqual(i32Case);
+    }
+
+    // u64: rightsBase starts at offsets 1017..1024 (45 + execLen).
+    for (let execLen = 972; execLen <= 979; execLen++) {
+      const u64Case = body({
+        executable: "x".repeat(execLen),
+        argv: [],
+        env: {},
+        fds: [],
+        bindings: [{ fd: 1, reference: 0, rightsBase: KNOWN_RIGHTS, rightsInheriting: 7n }],
+      });
+      expect(decodeOwnerRequest(encodeOwnerRequest(u64Case))).toEqual(u64Case);
+    }
+
+    // f64: vfs kernelFd starts at offsets 1017..1024 (67 + execLen).
+    for (let execLen = 950; execLen <= 957; execLen++) {
+      const f64Case = body({
+        executable: "x".repeat(execLen),
+        argv: [],
+        env: {},
+        fds: [],
+        resources: [{ kind: "vfs", resource: "file", kernelFd: 0x1_2345_6789 }],
+      });
+      expect(decodeOwnerRequest(encodeOwnerRequest(f64Case))).toEqual(f64Case);
+    }
+  });
+
+  test("decodes a frame carried at a non-zero Uint8Array byteOffset", () => {
+    const request = body({
+      processKind: "thread",
+      jobLifetime: "caller-fatal",
+      cgroup: "/jobs/offset",
+      worker: { flag: true, count: 42.5, label: "ok" },
+      resources: [{ kind: "plain", token: { kind: "terminal", fd: 1 } }],
+    });
+    const encoded = encodeOwnerRequest(request);
+    const padded = new Uint8Array(9 + encoded.byteLength + 7).fill(0xff);
+    padded.set(encoded, 9);
+    expect(decodeOwnerRequest(padded.subarray(9, 9 + encoded.byteLength))).toEqual(request);
+  });
+
+  test("inline scalar and object plain tokens round-trip without an attachment", () => {
+    const tokens: unknown[] = [true, false, null, undefined, 42, "tty", { kind: "terminal" }];
+    for (const token of tokens) {
+      const split = splitSpawnResources([token], undefined);
+      expect(split.attachment).toBeUndefined();
+      expect(requestNeedsAttachment(split)).toBe(false);
+      const encoded = encodeOwnerRequest(body({ resources: split.resources }));
+      const decoded = decodeOwnerRequest(encoded);
+      expect(decoded.resources).toEqual([{ kind: "plain", token }]);
+      const joined = joinSpawnResources(
+        decoded.resources as CommittedResource[],
+        split.attachment,
+        () => {
+          throw new Error("no pipe bind expected");
+        },
+      );
+      expect(joined).toEqual([token]);
+    }
+  });
+
+  test("opaque cloneable descriptor tokens travel through the launch attachment", () => {
+    const bytesToken = new Uint8Array([7]);
+    const sharedCell = new SharedArrayBuffer(8);
+    const structuredToken = {
+      kind: "custom-device",
+      data: new Uint8Array([1, 2, 3]),
+      cell: sharedCell,
+      created: new Date(1_700_000_000_000),
+      meta: new Map([["mode", 0o600]]),
+    };
+    for (const token of [bytesToken, structuredToken] as const) {
+      const split = splitSpawnResources([token], undefined);
+      expect(requestNeedsAttachment(split)).toBe(true);
+      expect(split.attachment).toBeDefined();
+      const encoded = encodeOwnerRequest(body({ resources: split.resources }));
+      const decoded = decodeOwnerRequest(encoded);
+      expect(decoded.resources).toEqual([{ kind: "plain-attached" }]);
+      const clonedAttachment = structuredClone(split.attachment);
+      const joined = joinSpawnResources(
+        decoded.resources as CommittedResource[],
+        clonedAttachment,
+        () => {
+          throw new Error("no pipe bind expected");
+        },
+      );
+      expect(joined).toEqual([token]);
+    }
+    const withShared = splitSpawnResources([structuredToken], undefined);
+    expect(sharedSpawnBacking(withShared.attachment).has(sharedCell)).toBe(true);
+  });
 });
 
 describe("owner request area", () => {
@@ -254,13 +368,14 @@ describe("owner doorbell", () => {
     const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
     const served: { key: number; id: number }[] = [];
     const waiters: (() => void)[] = [];
+    const tick = new WakeTick(recheckMs);
     const scanner = new OwnerDoorbell(
       doorbell,
       (key, request) => {
         served.push({ key, id: request.id });
         for (const wake of waiters.splice(0)) wake();
       },
-      new WakeTick(recheckMs),
+      tick,
       barrier,
     );
     const image = () => {
@@ -280,7 +395,7 @@ describe("owner doorbell", () => {
         await Promise.race([promise, Bun.sleep(50)]);
       }
     };
-    return { scanner, served, image, servedCount, doorbell };
+    return { scanner, tick, served, image, servedCount, doorbell };
   }
 
   test("a publication between the final scan and the arm is served without the backstop", async () => {
@@ -420,5 +535,132 @@ describe("owner doorbell", () => {
     await h.servedCount(2);
     expect(h.served[1]).toEqual({ key: 2, id });
     h.scanner.stop();
+  });
+
+  test("sequential wakes and idle ticks attach O(1) reactions per promise", async () => {
+    const counts = new WeakMap<object, number>();
+    let maxPerPromise = 0;
+    const nativeThen = Promise.prototype.then;
+    const spy = spyOn(Promise.prototype, "then").mockImplementation(function <
+      TResult1 = unknown,
+      TResult2 = never,
+    >(
+      this: Promise<unknown>,
+      onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+      onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+    ): Promise<TResult1 | TResult2> {
+      const next = (counts.get(this) ?? 0) + 1;
+      counts.set(this, next);
+      if (next > maxPerPromise) maxPerPromise = next;
+      return Reflect.apply(nativeThen, this, [onfulfilled, onrejected]) as Promise<
+        TResult1 | TResult2
+      >;
+    });
+    const h = harness(5);
+    const a = h.image();
+    try {
+      h.scanner.add(1, a.owner);
+      for (let round = 1; round <= 25; round++) {
+        const id = a.guest.publish(new Uint8Array(1));
+        await h.servedCount(round);
+        a.owner.complete(id, 0);
+      }
+      await Promise.resolve();
+      const beforeTicks = h.scanner.stats.scans;
+      const wake = Reflect.get(h.scanner, "wake") as object;
+      const armedBeforeTicks = Reflect.get(wake, "armed");
+      expect(armedBeforeTicks).toBeDefined();
+      const deadline = Date.now() + HANG_MS;
+      while (h.scanner.stats.scans < beforeTicks + 10 && Date.now() < deadline) await Bun.sleep(5);
+      expect(h.scanner.stats.scans).toBeGreaterThanOrEqual(beforeTicks + 10);
+      expect(Reflect.get(wake, "armed")).toBe(armedBeforeTicks);
+      expect(maxPerPromise).toBeLessThanOrEqual(3);
+      expect((Reflect.get(h.tick, "listeners") as Set<unknown>).size).toBeLessThanOrEqual(1);
+    } finally {
+      h.scanner.stop();
+      h.tick.stop();
+      spy.mockRestore();
+    }
+  });
+
+  test("stop disarms any armed native waiter on the doorbell", async () => {
+    const h = harness(HANG_MS * 10);
+    const a = h.image();
+    h.scanner.add(1, a.owner);
+    // Let the loop finish its initial scan and arm the native wait.
+    await Bun.sleep(5);
+    h.scanner.stop();
+    h.tick.stop();
+    expect(Atomics.notify(new Int32Array(h.doorbell), 0)).toBe(0);
+  });
+
+  test("deleting the last lane parks and disarms the scanner until another lane is added", async () => {
+    const h = harness(5);
+    const a = h.image();
+    const b = h.image();
+    try {
+      h.scanner.add(1, a.owner);
+      const deadline = Date.now() + HANG_MS;
+      while (h.scanner.stats.scans < 3 && Date.now() < deadline) await Bun.sleep(5);
+      expect(h.scanner.stats.scans).toBeGreaterThanOrEqual(3);
+      h.scanner.delete(1);
+      expect(Atomics.notify(new Int32Array(h.doorbell), 0)).toBe(0);
+      const parkedScans = h.scanner.stats.scans;
+      await Bun.sleep(30);
+      expect(h.scanner.stats.scans).toBe(parkedScans);
+      // Adding a new lane resumes scanning and serves its requests.
+      h.scanner.add(2, b.owner);
+      const id = b.guest.publish(new Uint8Array(1));
+      await h.servedCount(1);
+      expect(h.served).toEqual([{ key: 2, id }]);
+    } finally {
+      h.scanner.stop();
+      h.tick.stop();
+    }
+  });
+
+  test("consecutive immediate rescans yield a host task so pending control work runs", async () => {
+    const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+    const shared = allocateOwnerRequestArea();
+    const guest = new OwnerRequestLane(shared, doorbell);
+    const owner = new OwnerLaneView(shared);
+    const tick = new WakeTick(HANG_MS * 10);
+    let published = 0;
+    let completed = 0;
+    const total = 500;
+    const done = deferred();
+    const scanner = new OwnerDoorbell(
+      doorbell,
+      (_key, request) => {
+        owner.complete(request.id, 0);
+        completed++;
+        if (completed === total) done.resolve();
+      },
+      tick,
+      (step) => {
+        if (step !== "scanned" || published >= total) return;
+        published++;
+        guest.publish(new Uint8Array(1));
+      },
+    );
+    let observedAtHostTask: number | undefined;
+    const hostTaskRan = deferred();
+    setTimeout(() => {
+      observedAtHostTask = completed;
+      hostTaskRan.resolve();
+    }, 0);
+    try {
+      scanner.add(1, owner);
+      await Promise.race([hostTaskRan.promise, Bun.sleep(HANG_MS)]);
+      await Promise.race([done.promise, Bun.sleep(HANG_MS)]);
+      expect(completed).toBe(total);
+      expect(observedAtHostTask).toBeDefined();
+      expect(observedAtHostTask!).toBeGreaterThan(0);
+      expect(observedAtHostTask!).toBeLessThan(total);
+      expect(observedAtHostTask!).toBeLessThanOrEqual(32);
+    } finally {
+      scanner.stop();
+      tick.stop();
+    }
   });
 });

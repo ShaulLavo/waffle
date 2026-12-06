@@ -214,6 +214,7 @@ export class ProcessOwnerHost {
       released: (key) => {
         this.lanes.delete(key);
         this.releasePageSent(key);
+        this.settleImageArea(key);
       },
       received: (key, id, attachment) => {
         const retained = this.alias(this.pageSent.get(key)?.attachments, id, attachment);
@@ -283,6 +284,7 @@ export class ProcessOwnerHost {
   }
 
   private forwardNotice(image: number, seq: number, disposition: PipeNoticeDisposition): void {
+    if (!this.ownerBackings.has(image)) return;
     this.postQuietly({ type: "pipe-notice", image, seq, disposition });
   }
 
@@ -320,11 +322,7 @@ export class ProcessOwnerHost {
   releaseRoot(key: number): Promise<boolean> {
     if (!this.ownerBackings.has(key)) return Promise.resolve(true);
     if (!this.worker) {
-      this.queued = this.queued.filter(({ message, transfer }) => {
-        if (!namesRoot(message, key)) return true;
-        this.dropUnsent(message, transfer);
-        return false;
-      });
+      this.dropQueuedRoot(key);
       this.dropRootPipes(key);
       return Promise.resolve(true);
     }
@@ -383,6 +381,7 @@ export class ProcessOwnerHost {
       // Nothing was published: the owner never settles an image it never registered.
       this.joins.ownerSettled(key);
       this.lanes.delete(key);
+      this.settleImageArea(key);
       throw error;
     }
     if (holder !== "guest" && this.joins.has(key))
@@ -427,20 +426,47 @@ export class ProcessOwnerHost {
 
   private settleLane(key: number): void {
     const entry = this.guestLanes.get(key);
-    if (!entry || this.ownerBackings.has(key) || entry.guest === "running") return;
+    if (!entry || this.ownerBackings.has(key) || entry.guest === "running" || this.lanes.has(key))
+      return;
     this.guestLanes.delete(key);
     if (entry.guest === "unmapped") this.releaseArea(entry.area);
   }
 
   retireImage(key: number): void {
+    this.liveCommands.delete(key);
+    this.closePageAttachmentPorts(key);
+    this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
+    const unsent = this.dropQueuedImage(key);
     // A page-held image has no Worker: its retirement is its stop. A launched one waits for
     // its real stop, reported through `imageStopped`.
     if (!this.guestLanes.has(key)) this.joins.stopSettled(key);
-    this.liveCommands.delete(key);
-    this.releaseCommandArea(key);
-    this.closePageAttachmentPorts(key);
-    this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
-    if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
+    this.settleImageArea(key);
+    if (!unsent && !this.faulted && !this.disposed && this.ownerBackings.has(key))
+      this.post({ type: "retire-image", key });
+  }
+
+  /** Remove an unsent image registration (and any queued notices for it) and settle it locally. */
+  private dropQueuedImage(key: number): boolean {
+    const queued = this.queued.some(
+      ({ message }) => message.type === "image" && message.key === key,
+    );
+    if (!queued) return false;
+    this.queued = this.queued.filter(({ message, transfer }) => {
+      if (!namesImage(message, key)) return true;
+      this.dropUnsent(message, transfer);
+      return false;
+    });
+    return true;
+  }
+
+  private dropQueuedRoot(root: number): void {
+    const droppedImages = new Set<number>();
+    this.queued = this.queued.filter(({ message, transfer }) => {
+      if (message.type === "image" && message.root === root) droppedImages.add(message.key);
+      if (!namesRoot(message, root) && !namesAnyImage(message, droppedImages)) return true;
+      this.dropUnsent(message, transfer);
+      return false;
+    });
   }
 
   private settleRelease(key: number, dropped: boolean): void {
@@ -455,6 +481,11 @@ export class ProcessOwnerHost {
 
   private dropImageBacking(key: number): void {
     this.dropBacking(key);
+    this.joins.ownerSettled(key);
+    this.settleImageArea(key);
+  }
+
+  private settleImageArea(key: number): void {
     this.settleLane(key);
     this.releaseCommandArea(key);
   }
@@ -918,7 +949,6 @@ export class ProcessOwnerHost {
         this.joins.refused(message.key, message.id);
         return;
       case "image-settled":
-        this.joins.ownerSettled(message.key);
         this.dropImageBacking(message.key);
         return;
       case "launch":
@@ -942,10 +972,11 @@ export class ProcessOwnerHost {
     if (inherited) this.launchBackings.set(payload.transport, inherited);
   }
 
-  /** A command image's area, once retired (or the owner exited) and the owner no longer maps it. */
+  /** A command image's area, once retired (or the owner exited) and neither side still maps it. */
   private releaseCommandArea(key: number): void {
     const area = this.commandAreas.get(key);
-    if (!area || this.ownerBackings.has(key) || this.liveCommands.has(key)) return;
+    if (!area || this.ownerBackings.has(key) || this.liveCommands.has(key) || this.lanes.has(key))
+      return;
     this.commandAreas.delete(key);
     this.releaseArea(area);
   }
@@ -986,4 +1017,14 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
   )
     return message.root === root;
   return false;
+}
+
+function namesImage(message: OwnerControlMessage, key: number): boolean {
+  if (message.type === "image" || message.type === "retire-image") return message.key === key;
+  return message.type === "pipe-notice" && message.image === key;
+}
+
+function namesAnyImage(message: OwnerControlMessage, keys: ReadonlySet<number>): boolean {
+  if (message.type === "image" || message.type === "retire-image") return keys.has(message.key);
+  return message.type === "pipe-notice" && keys.has(message.image);
 }

@@ -133,6 +133,17 @@ test("rejects every deleted owner-transport identifier outside the allowlist", (
       (name, index) => `packages/waffle/browser/new.ts:${index + 1} ${name}`,
     ),
   );
+  // Explicit protocol names removed from the owner channel are flagged in type and literal form.
+  const protocolProbe = [
+    "type Legacy = OwnerImageMessage;",
+    'const reply = { type: "spawn-reply" };',
+    'const done = { type: "image-spawn-complete" };',
+  ].join("\n");
+  expect(deletedOwnerTransportLines(protocolProbe, "packages/waffle/proc/probe.ts", {})).toEqual([
+    "packages/waffle/proc/probe.ts:1 OwnerImageMessage",
+    "packages/waffle/proc/probe.ts:2 spawn-reply",
+    "packages/waffle/proc/probe.ts:3 image-spawn-complete",
+  ]);
   // Longer identifiers that merely contain a deleted name are someone else's.
   expect(deletedOwnerTransportLines("fenceKernelLane(); rebindSpawnPorts();", "a.ts", {})).toEqual(
     [],

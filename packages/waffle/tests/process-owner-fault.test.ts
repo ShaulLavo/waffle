@@ -1,4 +1,4 @@
-import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES } from "../proc/owner/lane.js";
+import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES, OwnerRequestLane } from "../proc/owner/lane.js";
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
@@ -30,6 +30,7 @@ import { ProcessTable } from "../proc/table.js";
 import type { ChildExitEvent, ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type OwnerSpawnPlan,
@@ -1465,5 +1466,128 @@ test("an unacknowledged production SharedFilesystem fence keeps turn-P enrollmen
   } finally {
     await f.close();
     await fs.dispose().catch(() => {});
+  }
+});
+
+test("retiring an unstarted command image drops its join, lane, and queue before refunding its area", async () => {
+  const reservations = testReservations();
+  let started = false;
+  let releaseSawLivePageView = false;
+  const host: ProcessOwnerHost = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker: () => {
+      started = true;
+      throw new Error("owner worker must not start for unstarted command retirement");
+    },
+    allocate: (length) =>
+      reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    allocateGrowable: (initial, maximum) =>
+      reservations.buffer("control", { kind: "growable-buffer", initial, maximum: bytes(maximum) }),
+    release: (buffer) => {
+      const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+      if (host.joins.size > 0 || lanes.size > 0) releaseSawLivePageView = true;
+      reservations.release("control", buffer);
+    },
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const baseline = reservations.snapshot().reservedBytes;
+  const rootKey = host.registerRoot(root, filesystem);
+  const image = host.registerImage(rootKey, root, filesystem, "command");
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  try {
+    expect(reservations.snapshot().reservedBytes).toBe(
+      baseline + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES,
+    );
+    host.retireImage(image.key);
+    expect(await settles(host.releaseRoot(rootKey), "unstarted root release")).toBe(true);
+    const queued = Reflect.get(host, "queued") as unknown[];
+    const backings = Reflect.get(host, "ownerBackings") as Map<unknown, unknown>;
+    expect(started).toBe(false);
+    expect(queued).toEqual([]);
+    expect(host.joins.has(image.key)).toBe(false);
+    expect(lanes.has(image.key)).toBe(false);
+    expect(backings.size).toBe(0);
+    expect(releaseSawLivePageView).toBe(false);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("a retired unstarted command keeps its request area charged until counted pipe notices drain", async () => {
+  let started = false;
+  const { host, reservations, root, filesystem, key } = chargedOwner(() => {
+    started = true;
+    throw new Error("owner worker must not start for unstarted command retirement");
+  });
+  const baseline = reservations.snapshot().reservedBytes;
+  const image = host.registerImage(key, root, filesystem, "command");
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  const pipe = new PipeController({ relay: "manual" });
+  const end = pipe.retain(root.pid, "read");
+  try {
+    const withArea = baseline + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
+    expect(reservations.snapshot().reservedBytes).toBe(withArea);
+    // Count and post a pipe notice before retiring; delivery happens on a later message turn.
+    ownerAttachmentPort(image.channel).postPipe(end.handle());
+    host.retireImage(image.key);
+    expect(await settles(host.releaseRoot(key), "unstarted root release")).toBe(true);
+    expect(started).toBe(false);
+    expect(Reflect.get(host, "queued") as unknown[]).toEqual([]);
+    // The join is still draining the counted pipe notice, so both the lane view and charge stay.
+    expect(host.joins.has(image.key)).toBe(true);
+    expect(lanes.has(image.key)).toBe(true);
+    expect(reservations.snapshot().reservedBytes).toBe(withArea);
+    await until(() => !host.joins.has(image.key), "counted pipe notice drain");
+    expect(lanes.has(image.key)).toBe(false);
+    expect(Reflect.get(host, "queued") as unknown[]).toEqual([]);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline);
+  } finally {
+    host.dispose();
+    end.close();
+    pipe.dispose();
+  }
+});
+
+test("a retired started command keeps its request area charged until its join drains counted pipe notices", async () => {
+  const worker = new InProcessOwnerWorker();
+  const { host, reservations, root, filesystem, key } = chargedOwner(
+    () => worker as unknown as Worker,
+  );
+  const baseline = reservations.snapshot().reservedBytes;
+  // Start the owner with a sibling image, then register the command image under test.
+  const keeper = host.registerImage(key, root, filesystem, "embedder");
+  const withKeeper = reservations.snapshot().reservedBytes;
+  const command = host.registerImage(key, root, filesystem, "command");
+  const withCommand = withKeeper + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  const backings = Reflect.get(host, "ownerBackings") as Map<number, unknown>;
+  try {
+    expect(reservations.snapshot().reservedBytes).toBe(withCommand);
+    // Announce one pipe notice on the lane without delivering it yet.
+    new OwnerRequestLane(
+      { lane: command.channel.lane, body: command.channel.body },
+      command.channel.doorbell,
+    ).announce();
+    host.retireImage(command.key);
+    // Wait for the owner Worker to drop its view and send `image-settled`.
+    await until(() => !backings.has(command.key), "owner image-settled");
+    // The join still awaits the counted pipe notice, so the page lane and area charge remain.
+    expect(host.joins.has(command.key)).toBe(true);
+    expect(lanes.has(command.key)).toBe(true);
+    expect(reservations.snapshot().reservedBytes).toBe(withCommand);
+    // Abandoning or delivering the notice releases the join, drops the lane, and refunds the area.
+    host.joins.terminated(command.key);
+    await until(() => !host.joins.has(command.key), "join release");
+    expect(lanes.has(command.key)).toBe(false);
+    expect(reservations.snapshot().reservedBytes).toBe(withKeeper);
+    expect(keeper.key).toBeGreaterThan(0);
+    expect(baseline).toBeGreaterThan(0);
+  } finally {
+    host.dispose();
   }
 });

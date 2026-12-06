@@ -10,20 +10,24 @@ import {
   dataViewSetUint32,
   decodeUtf8Strict,
   encodeUtf8Prefix,
-  isSharedArrayBuffer,
   objectDefineProperty,
   objectHasOwn,
-  objectGetPrototypeOf,
   objectKeys,
   reflectGet,
   stringIsWellFormed,
   typedArrayByteLength,
+  typedArrayByteOffset,
   typedArraySet,
   typedArrayBuffer,
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
-import type { WirePipe, WireResource } from "./attachment.ts";
+import {
+  isPlainObject,
+  MAX_INLINE_VALUE_DEPTH,
+  type WirePipe,
+  type WireResource,
+} from "./attachment.ts";
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 
 /**
@@ -79,6 +83,7 @@ const RESOURCE_PIPE = 2;
 const RESOURCE_PTY = 3;
 const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
+const RESOURCE_PLAIN_ATTACHED = 6;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -88,8 +93,6 @@ const VALUE_NUMBER = 4;
 const VALUE_STRING = 5;
 const VALUE_ARRAY = 6;
 const VALUE_OBJECT = 7;
-/** Nesting bound for `worker` plain data. */
-const MAX_VALUE_DEPTH = 32;
 
 const tooBig = () => new ProcessError(ProcessErrno.TOOBIG, "spawn request is too large");
 const malformed = () => new ProcessError(ProcessErrno.INVAL, "malformed spawn request");
@@ -123,22 +126,27 @@ class Writer {
     return at;
   }
   u8(value: number): void {
-    this.bytes[this.reserve(1)] = value;
+    const at = this.reserve(1);
+    this.bytes[at] = value;
   }
   /** A value that does not fit is malformed, never wrapped. */
   u32(value: number): void {
     if (!isInteger(value) || value < 0 || value > 0xffffffff) throw malformed();
-    dataViewSetUint32(this.view, this.reserve(4), value, true);
+    const at = this.reserve(4);
+    dataViewSetUint32(this.view, at, value, true);
   }
   i32(value: number): void {
     if (!isInteger(value) || value < -0x80000000 || value > 0x7fffffff) throw malformed();
-    dataViewSetUint32(this.view, this.reserve(4), value >>> 0, true);
+    const at = this.reserve(4);
+    dataViewSetUint32(this.view, at, value >>> 0, true);
   }
   u64(value: bigint): void {
-    dataViewSetBigUint64(this.view, this.reserve(8), value, true);
+    const at = this.reserve(8);
+    dataViewSetBigUint64(this.view, at, value, true);
   }
   f64(value: number): void {
-    dataViewSetFloat64(this.view, this.reserve(8), value, true);
+    const at = this.reserve(8);
+    dataViewSetFloat64(this.view, at, value, true);
   }
   string(value: string): void {
     if (typeof value !== "string" || !stringIsWellFormed(value)) throw malformed();
@@ -157,13 +165,17 @@ class Writer {
 
 class Reader {
   private readonly view: DataView;
+  private readonly byteOffset: number;
+  private readonly byteLength: number;
   private at = 0;
   constructor(private readonly bytes: Uint8Array) {
-    this.view = new DataViewConstructor(typedArrayBuffer(bytes), 0, typedArrayByteLength(bytes));
+    this.byteOffset = typedArrayByteOffset(bytes);
+    this.byteLength = typedArrayByteLength(bytes);
+    this.view = new DataViewConstructor(typedArrayBuffer(bytes), this.byteOffset, this.byteLength);
   }
   private take(count: number): number {
     const at = this.at;
-    if (count < 0 || at + count > typedArrayByteLength(this.bytes)) throw malformed();
+    if (count < 0 || at + count > this.byteLength) throw malformed();
     this.at = at + count;
     return at;
   }
@@ -185,20 +197,22 @@ class Reader {
   /** A count of items each at least `minimum` bytes long: bounded by the bytes that remain. */
   count(minimum: number): number {
     const count = this.u32();
-    if (count * minimum > typedArrayByteLength(this.bytes) - this.at) throw malformed();
+    if (count * minimum > this.byteLength - this.at) throw malformed();
     return count;
   }
   string(): string {
     const count = this.u32();
     const at = this.take(count);
     try {
-      return decodeUtf8Strict(new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), at, count));
+      return decodeUtf8Strict(
+        new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), this.byteOffset + at, count),
+      );
     } catch {
       throw malformed();
     }
   }
   end(): void {
-    if (this.at !== typedArrayByteLength(this.bytes)) throw malformed();
+    if (this.at !== this.byteLength) throw malformed();
   }
 }
 
@@ -216,7 +230,7 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 }
 
 function writeValue(writer: Writer, value: unknown, depth: number): void {
-  if (depth > MAX_VALUE_DEPTH) throw unsupported();
+  if (depth > MAX_INLINE_VALUE_DEPTH) throw unsupported();
   if (value === undefined) return writer.u8(VALUE_UNDEFINED);
   if (value === null) return writer.u8(VALUE_NULL);
   if (value === false) return writer.u8(VALUE_FALSE);
@@ -246,14 +260,8 @@ function writeArray(writer: Writer, value: readonly unknown[], depth: number): v
   for (let index = 0; index < value.length; index++) writeValue(writer, value[index], depth + 1);
 }
 
-function isPlainObject(value: unknown): value is object {
-  if (typeof value !== "object" || value === null || isSharedArrayBuffer(value)) return false;
-  const prototype = objectGetPrototypeOf(value);
-  return prototype === null || objectGetPrototypeOf(prototype) === null;
-}
-
 function readValue(reader: Reader, depth: number): unknown {
-  if (depth > MAX_VALUE_DEPTH) throw unsupported();
+  if (depth > MAX_INLINE_VALUE_DEPTH) throw unsupported();
   const tag = reader.u8();
   if (tag === VALUE_UNDEFINED) return undefined;
   if (tag === VALUE_NULL) return null;
@@ -314,6 +322,7 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writer.u8(RESOURCE_PLAIN);
     return writeValue(writer, resource.token, 0);
   }
+  if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
   if (resource.kind === "pipe") {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
@@ -335,6 +344,7 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_MACHINE_ID_FILE)
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
+  if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_PTY) throw malformed();
   const role = reader.u8();
@@ -460,7 +470,8 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   const bindingCount = reader.count(28);
   for (let index = 0; index < bindingCount; index++) arrayAppend(bindings, readBinding(reader));
   const resources: WireResource[] = [];
-  const resourceCount = reader.count(5);
+  // A `plain-attached` resource encodes to one tag byte; inline `plain` scalars encode to two.
+  const resourceCount = reader.count(1);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
   reader.end();
   return {

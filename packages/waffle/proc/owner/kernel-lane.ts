@@ -81,6 +81,7 @@ export class LaneKernel {
   });
   /** The reply sequence's untimed wait; dropped with the lane's view. */
   private sequence: SequenceWait | undefined;
+  private wakeReply: (() => void) | undefined;
 
   constructor(
     sab: SharedArrayBuffer,
@@ -120,7 +121,8 @@ export class LaneKernel {
   stopped(): Promise<void> {
     this.lost = true;
     // A call parked on the reply rechecks now, sees the loss and lets its view go.
-    if (this.ctrl) atomicsNotify(this.ctrl, WORD_WAIT_SEQ);
+    this.sequence?.disarm();
+    this.wakeReply?.();
     this.ctrl = undefined;
     this.sequence = undefined;
     this.resolveStop();
@@ -197,8 +199,26 @@ export class LaneKernel {
       await this.barrier?.("waiting");
       const sequence = this.sequence;
       if (!sequence) return { kind: "lost", published: true };
-      await PromiseConstructor.race([sequence.until(seq), this.tick.next()]);
+      await this.waitReply(sequence, seq);
     }
+  }
+
+  private waitReply(sequence: SequenceWait, seq: number): Promise<void> {
+    const unwatch = sequence.watch(seq, () => finish());
+    if (!unwatch) return PromiseConstructor.resolve();
+    const waiter = PromiseConstructor.withResolvers<void>();
+    let settled = false;
+    const untick = this.tick.subscribe(() => finish());
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeReply === finish) this.wakeReply = undefined;
+      unwatch();
+      untick();
+      waiter.resolve();
+    };
+    this.wakeReply = finish;
+    return waiter.promise;
   }
 }
 

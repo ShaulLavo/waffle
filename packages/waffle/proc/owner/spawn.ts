@@ -562,6 +562,8 @@ function checkedResource(value: unknown): WireResource {
       return { kind: "machine-id-file", machineId: resource.machineId, fdflags: resource.fdflags };
     case "plain":
       return { kind: "plain", token: resource.token };
+    case "plain-attached":
+      return { kind: "plain-attached" };
     default:
       throw malformed();
   }

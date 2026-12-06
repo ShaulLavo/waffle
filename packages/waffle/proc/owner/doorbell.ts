@@ -1,9 +1,19 @@
-import { atomicsLoad, Int32ArrayConstructor, PromiseConstructor } from "../intrinsics.ts";
+import {
+  atomicsLoad,
+  cancelTimeout,
+  Int32ArrayConstructor,
+  PromiseConstructor,
+  scheduleTimeout,
+} from "../intrinsics.ts";
 import { OWNER_DOORBELL_BYTES, type OwnerLaneView, type OwnerRequestCopy } from "./lane.ts";
 import { SequenceWait, WakeTick } from "./wake.ts";
 
 /** The backstop for a lost WebKit wake; no protocol step relies on it. */
 const DOORBELL_RECHECK_MS = 250;
+/** Yield a host task after this many consecutive immediate rescans so control messages run. */
+const IMMEDIATE_RESCAN_BUDGET = 16;
+
+type WaitOutcome = "wake" | "tick" | "immediate" | "park" | "stop";
 
 export interface DoorbellStats {
   /** Full scans of every registered lane. */
@@ -23,8 +33,9 @@ export type DoorbellStep = "scanned";
  * Each claimed request is served as an independent task, so one request's fence or kernel wait
  * never delays the scan or another image.
  *
- * The wait is untimed, raced with the owner's shared WakeTick: the backstop for a lost WebKit
- * wake at no per-wake timer cost.
+ * The wait is untimed, subscribed to the owner's shared WakeTick: the backstop for a lost
+ * WebKit wake at no per-wake timer cost. Deleting the last lane parks and disarms the scanner
+ * until another lane is added; `stop()` disarms any outstanding native waiter immediately.
  */
 export class OwnerDoorbell {
   readonly stats: DoorbellStats = { scans: 0, backstopFinds: 0 };
@@ -33,7 +44,7 @@ export class OwnerDoorbell {
   private readonly lanes = new Map<number, OwnerLaneView>();
   private running = false;
   private stopped = false;
-  private readonly halted = PromiseConstructor.withResolvers<"stopped">();
+  private wakeWaiter: ((outcome: WaitOutcome) => void) | undefined;
 
   constructor(
     doorbell: SharedArrayBuffer,
@@ -48,6 +59,7 @@ export class OwnerDoorbell {
 
   /** Scan this image as soon as it is registered: it may have published already. */
   add(key: number, lane: OwnerLaneView): void {
+    if (this.stopped) return;
     this.lanes.set(key, lane);
     this.scanOne(key, lane);
     this.start();
@@ -55,34 +67,87 @@ export class OwnerDoorbell {
 
   delete(key: number): void {
     this.lanes.delete(key);
+    if (this.lanes.size === 0) this.park();
   }
 
   stop(): void {
     this.stopped = true;
-    this.halted.resolve("stopped");
+    this.wake.disarm();
+    this.wakeWaiter?.("stop");
+  }
+
+  private park(): void {
+    this.wake.disarm();
+    this.wakeWaiter?.("park");
   }
 
   private start(): void {
-    if (this.running || this.stopped) return;
+    if (this.running || this.stopped || this.lanes.size === 0) return;
     this.running = true;
     void this.loop();
   }
 
   private async loop(): Promise<void> {
     let backstop = false;
-    while (!this.stopped) {
-      const observed = atomicsLoad(this.seq, 0);
-      const found = this.scan();
-      if (backstop && found) this.stats.backstopFinds++;
-      await this.barrier?.("scanned");
-      if (this.stopped) return;
-      const woke = await PromiseConstructor.race([
-        this.wake.until(observed),
-        this.tick.next(),
-        this.halted.promise,
-      ]);
-      backstop = woke === "tick";
+    let immediate = 0;
+    try {
+      while (!this.stopped && this.lanes.size > 0) {
+        const observed = atomicsLoad(this.seq, 0);
+        const found = this.scan();
+        if (backstop && found) this.stats.backstopFinds++;
+        if (this.barrier) await this.barrier("scanned");
+        if (this.stopped || this.lanes.size === 0) return;
+        const outcome = await this.nextWait(observed, immediate);
+        if (outcome === "stop") return;
+        backstop = outcome === "tick";
+        immediate = outcome === "immediate" ? immediate + 1 : 0;
+      }
+    } finally {
+      this.running = false;
+      if (!this.stopped && this.lanes.size > 0) this.start();
     }
+  }
+
+  private nextWait(observed: number, immediate: number): Promise<WaitOutcome> {
+    if (this.stopped) return PromiseConstructor.resolve("stop");
+    if (this.lanes.size === 0) return PromiseConstructor.resolve("park");
+    const wait = this.waitForSequence(observed);
+    if (wait) return wait;
+    if (immediate + 1 < IMMEDIATE_RESCAN_BUDGET) return PromiseConstructor.resolve("immediate");
+    return this.yieldTurn();
+  }
+
+  private waitForSequence(observed: number): Promise<WaitOutcome> | undefined {
+    const unwatch = this.wake.watch(observed, () => finish("wake"));
+    if (!unwatch) return undefined;
+    const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
+    let settled = false;
+    const untick = this.tick.subscribe(() => finish("tick"));
+    const finish = (outcome: WaitOutcome) => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
+      unwatch();
+      untick();
+      waiter.resolve(outcome);
+    };
+    this.wakeWaiter = finish;
+    return waiter.promise;
+  }
+
+  private yieldTurn(): Promise<WaitOutcome> {
+    const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
+    let settled = false;
+    const finish = (outcome: WaitOutcome) => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
+      cancelTimeout(timer);
+      waiter.resolve(outcome);
+    };
+    this.wakeWaiter = finish;
+    const timer = scheduleTimeout(() => finish("wake"), 0);
+    return waiter.promise;
   }
 
   /** Claim every pending request; true when any was found. */
