@@ -37,7 +37,7 @@ const nativeGpu = "gpu-native";
 const asyncGpu = "gpu-async";
 const bootstrapArrival = "bootstrap-arrival";
 const memoryGroup = "memory-group";
-const chromiumOnly = [networkControls, memoryGroup];
+const isolatedBase = [networkControls, memoryGroup];
 const notification = "notification";
 const assetRecovery = "asset-load-recovery";
 const notificationFairness = "notification-fairness";
@@ -49,7 +49,7 @@ const reporterEngines = [reporterChromium, reporterFirefox, reporterWebkit];
 const reporterControls = [reporterPrepare].concat(reporterEngines);
 const processControls = "process-recycling-controls";
 const gpuAsyncControls = "gpu-async-controls";
-const runtimeIsolatedRunners = chromiumOnly.concat([
+const runtimeIsolatedRunners = isolatedBase.concat([
   processControls,
   gpuAsyncControls,
   notification,
@@ -65,7 +65,8 @@ function isolatedEngines(runner: string): string {
   if (runner === reporterFirefox) return "firefox,--prepared";
   if (runner === reporterWebkit) return "webkit,--prepared";
   if (runner === gpuAsyncControls) return "--ci,chromium,webkit";
-  if (runner === processControls || runner === networkControls) return "--page-controls,chromium";
+  if (runner === processControls) return "--page-controls,chromium";
+  if (runner === networkControls) return "--page-controls,chromium,webkit";
   return "chromium";
 }
 const splitEngineRunners = ["process-recycling", "storage", "gpu"];
@@ -241,7 +242,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
     await copyFile(join(import.meta.dir, "../testing/pidfd.ts"), join(root, "testing/pidfd.ts"));
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry);
     for (const runner of runners
-      .concat(chromiumOnly, [notification, assetRecovery, notificationFairness])
+      .concat(isolatedBase, [notification, assetRecovery, notificationFairness])
       .filter((name) => name !== networkControls))
       await writeFile(
         join(root, runner === "storage" ? "testing" : "tests", `${runner}-browser-runner.ts`),
@@ -352,7 +353,7 @@ test("combined isolated Chromium failures retain supervised order and cleanup", 
   await matrix([
     `${memoryGroup}:chromium`,
     "network:webkit",
-    `${networkControls}:--page-controls,chromium`,
+    `${networkControls}:--page-controls,chromium,webkit`,
     "storage:chromium",
   ]);
 });
@@ -677,5 +678,5 @@ test("notification fairness failure remains blocking in its single serial invoca
 test("notification fairness failure exits its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "notification-fairness"));
 test("network controls fail independently without repeating the complete positive matrix", async () => {
-  await matrix([`${networkControls}:--page-controls,chromium`]);
+  await matrix([`${networkControls}:--page-controls,chromium,webkit`]);
 });
