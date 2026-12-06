@@ -97,6 +97,7 @@ interface PageSent {
   readonly attachments: Map<number, SharedArrayBuffer[]>;
   readonly pipes: Map<number, SharedArrayBuffer[]>;
   pipesPosted: number;
+  released: boolean;
 }
 
 function record(sent: Map<number, SharedArrayBuffer[]>, index: number, value: unknown): void {
@@ -179,7 +180,7 @@ export class ProcessOwnerHost {
       // The lane outlives image-settled: the stop drain and the join release read its counts.
       released: (key) => {
         this.lanes.delete(key);
-        this.pageSent.delete(key);
+        this.releasePageSent(key);
       },
       received: (key, id, attachment) =>
         this.alias(this.pageSent.get(key)?.attachments, id, attachment),
@@ -190,7 +191,10 @@ export class ProcessOwnerHost {
 
   /** The canonical attach point created a controller: mirror it to the owner's directory. */
   pipeRegistered(root: number, pipe: PipeSharedHandle): void {
-    if (!this.postQuietly({ type: "pipe-register", root, pipe })) return;
+    this.postQuietly({ type: "pipe-register", root, pipe });
+  }
+
+  private holdOwnerPipe(root: number, pipe: PipeSharedHandle): void {
     const buffers = Array.from(sharedSpawnBacking(pipe));
     if (buffers.length === 0) return;
     const pipes = this.ownerPipes.get(root) ?? new Map<string, SharedArrayBuffer[]>();
@@ -212,18 +216,13 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "pipe-notice", image, seq, disposition });
   }
 
-  /**
-   * A forward to an owner that is gone has no reader: its fault teardown owns the rest. True
-   * when the message was sent or queued for the owner's start.
-   */
-  private postQuietly(message: OwnerControlMessage): boolean {
-    if (this.faulted || this.disposed) return false;
+  /** A forward to an owner that is gone has no reader: its fault teardown owns the rest. */
+  private postQuietly(message: OwnerControlMessage): void {
+    if (this.faulted || this.disposed) return;
     try {
       this.post(message);
-      return true;
     } catch (error) {
       if (!this.faulted && !this.disposed) this.options.report(error);
-      return false;
     }
   }
 
@@ -256,6 +255,7 @@ export class ProcessOwnerHost {
         this.dropUnsent(message, transfer);
         return false;
       });
+      this.ownerPipes.delete(key);
       return Promise.resolve(true);
     }
     const dropped = Promise.withResolvers<boolean>();
@@ -309,7 +309,7 @@ export class ProcessOwnerHost {
       throw error;
     }
     this.trackPageImagePort(key, port1);
-    if (!launched) this.trackPageAttachmentPort(key, attachments.port2);
+    if (!launched && this.joins.has(key)) this.trackPageAttachmentPort(key, attachments.port2);
     return {
       key,
       channel: { port: port1, lane, fault: this.fault, attachments: attachments.port2 },
@@ -435,7 +435,7 @@ export class ProcessOwnerHost {
    * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
    * threw. At most once. The lane retires once the owner is also proven to have let go of it.
    */
-  private fenceKernel(): Promise<void> {
+  fenceKernel(): Promise<void> {
     const lane = this.kernelLane;
     const kernel = this.options.kernel;
     this.kernelFence ??= lane === undefined || !kernel ? Promise.resolve() : kernel.fence(lane);
@@ -530,11 +530,20 @@ export class ProcessOwnerHost {
     };
   }
 
+  private releasePageSent(key: number): void {
+    const sent = this.pageSent.get(key);
+    if (!sent) return;
+    this.pageSent.delete(key);
+    sent.released = true;
+    sent.attachments.clear();
+    sent.pipes.clear();
+  }
+
   /** No join outlives the owner, and nothing the joins read keeps an image's lane mapped. */
   private releaseJoins(error: unknown): void {
     this.joins.releaseAll(error);
     this.hostAttachments.clear();
-    this.pageSent.clear();
+    for (const key of Array.from(this.pageSent.keys())) this.releasePageSent(key);
     this.lanes.clear();
   }
 
@@ -545,10 +554,17 @@ export class ProcessOwnerHost {
    */
   private trackPageAttachmentPort(key: number, port: MessagePort): void {
     const send = nativePortPost ?? port.postMessage;
-    const sent: PageSent = { attachments: new Map(), pipes: new Map(), pipesPosted: 0 };
+    const sent: PageSent = {
+      attachments: new Map(),
+      pipes: new Map(),
+      pipesPosted: 0,
+      released: false,
+    };
     this.pageSent.set(key, sent);
+    // Close only over `send`, `port`, and `sent` so a retained sender never pins the owner host.
     port.postMessage = (message: AttachmentPortMessage, ...args: unknown[]) => {
       Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
+      if (sent.released) return;
       if (message?.type === "pipe") record(sent.pipes, ++sent.pipesPosted, message.handle);
       if (message?.type === "attach" && Number.isSafeInteger(message.id))
         record(sent.attachments, message.id, message.attachment);
@@ -578,6 +594,7 @@ export class ProcessOwnerHost {
     if (this.faulted) throw this.faulted;
     if (this.disposed) throw new ProcessError(29, "process owner is disposed");
     if (message.type === "root") this.ownerBackings.set(message.key, { registration: message });
+    if (message.type === "pipe-register") this.holdOwnerPipe(message.root, message.pipe);
     if (message.type === "image") {
       const root = this.ownerBackings.get(message.root);
       if (!root || !("registration" in root))
@@ -805,8 +822,14 @@ export class ProcessOwnerHost {
   }
 }
 
-/** A queued message that hands the owner `root` or one of its images. */
+/** A queued message that belongs to `root`, one of its images, or one of its pipes. */
 function namesRoot(message: OwnerControlMessage, root: number): boolean {
   if (message.type === "root") return message.key === root;
-  return message.type === "image" && message.root === root;
+  if (
+    message.type === "image" ||
+    message.type === "pipe-register" ||
+    message.type === "pipe-retire"
+  )
+    return message.root === root;
+  return false;
 }

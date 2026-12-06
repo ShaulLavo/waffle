@@ -74,7 +74,13 @@ async function publish(
 
 type Event = (f: ReturnType<typeof fixture>) => void;
 
-function fixture(options: { attachSpawned?: ProcessFilesystem["attachSpawned"] } = {}) {
+function fixture(
+  options: {
+    attachSpawned?: ProcessFilesystem["attachSpawned"];
+    onAdmitted?: (transport: ReturnType<typeof createWorkerProcessTransport>) => void;
+    importDescriptor?: () => never;
+  } = {},
+) {
   const identities = new ProcessIdentityAllocator();
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 8 });
   const registry = new ExecutableRegistry();
@@ -99,11 +105,16 @@ function fixture(options: { attachSpawned?: ProcessFilesystem["attachSpawned"] }
       throw new Error("unused export");
     },
     import(): never {
+      if (options.importDescriptor) return options.importDescriptor();
       throw new Error("unused import");
     },
     discard() {},
   };
-  const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec,
+    ...(options.onAdmitted ? { onAdmitted: options.onAdmitted } : {}),
+  });
   broker.adoptRoot(root);
   const kernel = {
     cloned: [] as number[],
@@ -163,6 +174,7 @@ function fixture(options: { attachSpawned?: ProcessFilesystem["attachSpawned"] }
   });
   const f = {
     root,
+    broker,
     identities,
     supervisor,
     owner,
@@ -571,4 +583,70 @@ test("a refused child's attach rollback runs off the shared admission queue", as
   expect(controlLoad(workerProcessState(f.owner.transport(first.pid)).confirmed)).toBe(0);
   undo.resolve();
   await until(() => held.rolledBack.length === 1, "the refused child's rollback");
+});
+
+test("a failed descriptor import runs rollback off-queue and blocks confirmation until cleanup finishes", async () => {
+  const undo = Promise.withResolvers<void>();
+  const held = heldAttach(() => undo.promise);
+  let imported = false;
+  const f = fixture({
+    attachSpawned: held.attachSpawned,
+    importDescriptor() {
+      imported = true;
+      throw new Error("descriptor import failed");
+    },
+  });
+  held.release();
+  const first = await f.spawn();
+  await until(() => imported, "the failing descriptor import");
+  const firstTransport = f.owner.transport(first.pid);
+  // While rollback is held, an unrelated image's child must still admit immediately.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(held.rolledBack).toEqual([]);
+  // A kill plus broker pump while rollback is held must not prematurely confirm the child.
+  claimOutcome(workerProcessState(firstTransport).signals.outcome, { kind: "signaled", code: 9 });
+  f.broker.pump();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
+  undo.resolve();
+  await until(() => held.rolledBack.length === 1, "the failed child's rollback");
+  await until(
+    () => controlLoad(workerProcessState(firstTransport).confirmed) === 1,
+    "the failed child's confirmation",
+  );
+  expect(f.launched.map((context) => context.pid)).toEqual([other]);
+});
+
+test("a throwing onAdmitted hook still retires and confirms the reserved child", async () => {
+  const held = heldAttach();
+  let failNext = true;
+  const f = fixture({
+    attachSpawned: held.attachSpawned,
+    onAdmitted() {
+      if (!failNext) return;
+      failNext = false;
+      throw new Error("observation owner differs from admission");
+    },
+  });
+  held.release();
+  const failed = await f.client.spawnAsync(f.root.pid, request);
+  await f.owner.admitted(failed);
+  const failedTransport = f.owner.transport(failed);
+  await until(() => held.rolledBack.length === 1, "the failed child's rollback");
+  await until(
+    () => controlLoad(workerProcessState(failedTransport).confirmed) === 1,
+    "the failed child's confirmation",
+  );
+  expect(readOutcome(workerProcessState(failedTransport).signals.outcome)).toMatchObject({
+    kind: "start-failed",
+  });
+  const record = f.supervisor.get(failed);
+  expect(record?.result?.kind).toBe("start-failed");
+  expect(record?.retirement?.kind).toBe("complete");
+  // An unrelated child afterwards still admits and launches normally.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  await f.owner.admitted(other);
+  await until(() => f.launched.some((context) => context.pid === other), "the later launch");
 });

@@ -1373,7 +1373,7 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    if (this.suspended) return this.owners.host.retryStop();
+    if (this.suspended) return this.owners.retryStop();
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
@@ -1502,6 +1502,7 @@ export class BrowserProcessBroker {
     }
     await Promise.allSettled(this.diagnostics.drains());
     await Promise.all(this.preparations.settlements());
+    await this.owners.fenceAndSweep();
     await this.owners.receipts.fence();
     await this.quiesce();
     // A controller stop may release a physical handle, but cannot consume authority

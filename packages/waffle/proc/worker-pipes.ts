@@ -6,7 +6,6 @@ import {
   PipeController,
   PipeEndpoint,
   PipePublicationRegistry,
-  SharedPipe,
   attachPipeController,
   attachPipeEndpoint,
   attachPipePublicationRegistry,
@@ -249,7 +248,6 @@ export interface WorkerPipeBrokerOptions extends Pick<
 }
 interface AttachedPipe {
   readonly controller: PipeController;
-  readonly shared: SharedPipe;
   /** The authenticated root the first attach named, if any. */
   readonly root?: number;
 }
@@ -283,13 +281,11 @@ export class WorkerPipeBroker {
         if (controller) this.retire(handle.id, controller);
       },
     });
-    const shared = pipeSharedHandle(handle);
     this.controllers.set(handle.id, {
       controller,
-      shared: new SharedPipe(shared, this.options),
       ...(root === undefined ? {} : { root }),
     });
-    if (root !== undefined) this.options.forward?.register(root, shared);
+    if (root !== undefined) this.options.forward?.register(root, pipeSharedHandle(handle));
     if (controller.closed) this.retire(handle.id, controller);
     else if (this.options.relay !== "manual") controller.startRelay();
     return controller;
@@ -299,13 +295,13 @@ export class WorkerPipeBroker {
    * cell charged here. The reservation holds a reference, so its pipe is still attached.
    */
   bind(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle {
-    const shared = this.pipe(reservation).shared;
+    const controller = this.pipe(reservation).controller;
     const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
-    return shared.bind(reservation, lifetime, fdflags).handle();
+    return controller.bind(reservation, lifetime, fdflags).handle();
   }
   /** Receipt refusal or teardown: drop a reservation no endpoint owns. */
   release(reservation: PipeReservation): void {
-    this.pipe(reservation).shared.release(reservation);
+    this.pipe(reservation).controller.release(reservation);
   }
   private pipe(reservation: PipeReservation): AttachedPipe {
     const attached = this.controllers.get(reservation.pipeId);

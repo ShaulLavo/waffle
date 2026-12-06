@@ -1,4 +1,5 @@
 import { bytes } from "../../memory/reservations.js";
+import { findDirectoryProcess } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
 import type {
   PipeEndpointHandle,
@@ -59,9 +60,21 @@ export class OwnerRoots {
   /** Adopted roots the process owner serves, by root pid. */
   private readonly roots = new Map<
     number,
-    { readonly key: number; readonly template: FilesystemIdentity }
+    {
+      readonly key: number;
+      readonly template: FilesystemIdentity;
+      readonly transport: WorkerProcessTransport;
+    }
   >();
   private readonly templates = new Map<number, FilesystemIdentity>();
+  /** Roots awaiting an enrollment sweep after the owner stops and its authority lane fences. */
+  private readonly pendingSweeps = new Map<
+    number,
+    { readonly registry: PipePublicationRegistry; readonly transport: WorkerProcessTransport }
+  >();
+  private readonly sweptRoots = new Set<number>();
+  private fenceSettled = false;
+  private fenceReported = false;
   /** Runtime-root and command-root images, registered once per root. */
   private readonly images = new Map<
     number,
@@ -111,7 +124,7 @@ export class OwnerRoots {
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
       report: (error) => broker.report(error),
-      fault: (error, fence) => this.enterFault(error, fence),
+      fault: (error) => this.enterFault(error),
     });
   }
 
@@ -156,6 +169,30 @@ export class OwnerRoots {
     return id === undefined ? undefined : this.host.takeHostAttachment(id);
   }
 
+  retryStop(): void {
+    this.host.retryStop();
+    this.sweepPending();
+  }
+
+  /**
+   * §4.6: fence the owner's authority lane and, once the owner is proven stopped, revoke and
+   * collect any unpublished turn-P enrollments. Retains registry references across a failed
+   * stop so a later successful retry still sweeps them.
+   */
+  async fenceAndSweep(): Promise<void> {
+    this.capturePendingSweeps();
+    try {
+      await this.host.fenceKernel();
+    } catch (fenceError) {
+      if (!this.fenceReported) {
+        this.fenceReported = true;
+        this.broker.report(fenceError);
+      }
+    }
+    this.fenceSettled = true;
+    this.sweepPending();
+  }
+
   dispose(teardown: () => Promise<void>): Promise<void> {
     if (this.disposal) return this.disposal;
     const { promise, resolve, reject } = Promise.withResolvers<void>();
@@ -167,8 +204,9 @@ export class OwnerRoots {
     const earlierFailure = this.host.stopFailure;
     const pending = teardown();
     // Suspension may already have retried an owner that faulted before disposal.
-    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
-    void pending.then(() => {
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop();
+    void pending.then(async () => {
+      await this.fenceAndSweep();
       this.releaseAll();
       const failure = this.host.stopFailure;
       if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
@@ -180,7 +218,7 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
-    this.roots.set(transport.pid, { key, template });
+    this.roots.set(transport.pid, { key, template, transport });
     this.templates.set(key, template);
   }
 
@@ -267,16 +305,38 @@ export class OwnerRoots {
    * names, which the suspension walk never visits: revoke it, releasing its ring holds, and
    * collect its enrollment.
    */
-  private sweepEnrollments(): void {
-    for (const rootPid of this.roots.keys()) {
+  private capturePendingSweeps(): void {
+    for (const [rootPid, root] of this.roots) {
+      if (this.sweptRoots.has(rootPid) || this.pendingSweeps.has(rootPid)) continue;
       const registry = this.broker.pipeRegistry(rootPid);
-      if (!registry) continue;
-      for (const pid of registry.enrolledPids()) this.sweepEnrollment(registry, rootPid, pid);
+      if (registry) this.pendingSweeps.set(rootPid, { registry, transport: root.transport });
     }
   }
 
-  private sweepEnrollment(registry: PipePublicationRegistry, rootPid: number, pid: number): void {
-    if (this.receipts.knows(pid) || this.broker.knownPid(rootPid, pid)) return;
+  private sweepPending(): void {
+    // A stopped owner enrolls nothing more; one whose stop failed may still be running.
+    if (!this.fenceSettled || this.host.stopFailure) return;
+    for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
+      this.pendingSweeps.delete(rootPid);
+      this.sweptRoots.add(rootPid);
+      for (const pid of registry.enrolledPids())
+        this.sweepEnrollment(registry, rootPid, transport, pid);
+    }
+  }
+
+  private sweepEnrollment(
+    registry: PipePublicationRegistry,
+    rootPid: number,
+    transport: WorkerProcessTransport,
+    pid: number,
+  ): void {
+    if (
+      pid === rootPid ||
+      this.receipts.knows(pid) ||
+      this.broker.knownPid(rootPid, pid) ||
+      findDirectoryProcess(transport, pid) !== undefined
+    )
+      return;
     try {
       registry.revoke(pid);
       registry.collectProcess(pid);
@@ -285,16 +345,10 @@ export class OwnerRoots {
     }
   }
 
-  private enterFault(error: unknown, fence: Promise<void>): void {
+  private enterFault(error: unknown): void {
     this.failure = error;
     void (async () => {
-      try {
-        await fence;
-      } catch (fenceError) {
-        this.broker.report(fenceError);
-      }
-      // A stopped owner enrolls nothing more; one whose stop failed may still be running.
-      if (!this.host.stopFailure) this.sweepEnrollments();
+      await this.fenceAndSweep();
       await this.receipts.fence();
       const teardown = this.broker.dispose();
       this.broker.report(error);

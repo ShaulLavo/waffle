@@ -117,3 +117,41 @@ test("a page-held image's unresolved send records go with its join", async () =>
   expect(sent.has(image.key)).toBe(false);
   host.dispose();
 });
+
+test("releasing a violated join clears and disables a retained attachment sender's records", async () => {
+  const { host, image, retire } = setup(false);
+  const sent: Map<number, { attachments: Map<number, unknown>; pipes: Map<number, unknown> }> =
+    Reflect.get(host, "pageSent");
+  const port = image.channel.attachments;
+  const post = port.postMessage;
+  const record = sent.get(image.key)!;
+  expect(record).toBeDefined();
+  // Violate the join so the next attachment is discarded without being aliased.
+  port.postMessage({ type: "attach", id: 0, attachment: { entries: [] } });
+  port.postMessage({
+    type: "attach",
+    id: 1,
+    attachment: { entries: [], data: { cell: new SharedArrayBuffer(4) } },
+  });
+  port.postMessage({ type: "pipe", handle: null });
+  await until(() => Reflect.get(host.joins, "joins").get(image.key)?.dispatched === 1);
+  expect(record.attachments.size).toBe(1);
+  await retire();
+  host.imageStopped(image.key, true);
+  await until(() => !host.joins.has(image.key));
+  // Even with the old port and post function retained, its send maps are empty and disabled.
+  expect(record.attachments.size).toBe(0);
+  expect(record.pipes.size).toBe(0);
+  post.call(port, {
+    type: "attach",
+    id: 2,
+    attachment: { entries: [], data: { cell: new SharedArrayBuffer(4) } },
+  });
+  post.call(port, {
+    type: "pipe",
+    handle: { id: "late", buffer: new SharedArrayBuffer(16) },
+  });
+  expect(record.attachments.size).toBe(0);
+  expect(record.pipes.size).toBe(0);
+  host.dispose();
+});

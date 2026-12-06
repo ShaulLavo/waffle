@@ -265,24 +265,30 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
   }
 });
 
-test("a fault between turns P and C revokes and collects the child P enrolled", async () => {
+/** Park one host spawn between turn P (enrolled) and turn C (unpublished). */
+async function parkBetweenPAndC() {
   const park = parkAt("prepared");
   const f = await fixture({ barrier: park.barrier });
+  const registry = (
+    Reflect.get(f.broker, "rootDirectories") as {
+      registryFor(pid: number): PipePublicationRegistry | undefined;
+    }
+  ).registryFor(f.root.pid)!;
+  const before = registry.enrolledPids();
+  const spawn = f.spawn();
+  void spawn.catch(() => {});
+  await until(() => park.reached.includes("prepared"), "the prepare turn");
+  // P enrolled the child; C never published its row, and no receipt names it.
+  const enrolled = registry.enrolledPids().filter((pid) => !before.includes(pid));
+  expect(enrolled).toHaveLength(1);
+  const child = enrolled[0]!;
+  expect(registry.isRevoked(child)).toBe(false);
+  return { f, registry, spawn, child };
+}
+
+test("a fault between turns P and C revokes and collects the child P enrolled", async () => {
+  const { f, registry, spawn, child } = await parkBetweenPAndC();
   try {
-    const registry = (
-      Reflect.get(f.broker, "rootDirectories") as {
-        registryFor(pid: number): PipePublicationRegistry | undefined;
-      }
-    ).registryFor(f.root.pid)!;
-    const before = registry.enrolledPids();
-    const spawn = f.spawn();
-    void spawn.catch(() => {});
-    await until(() => park.reached.includes("prepared"), "the prepare turn");
-    // P enrolled the child; C never published its row, and no receipt names it.
-    const enrolled = registry.enrolledPids().filter((pid) => !before.includes(pid));
-    expect(enrolled).toHaveLength(1);
-    const child = enrolled[0]!;
-    expect(registry.isRevoked(child)).toBe(false);
     f.worker().fail("terminated between P and C");
     await expectTornDown(f, spawn);
     await until(() => !registry.enrolledPids().includes(child), "the enrollment sweep");
@@ -291,6 +297,46 @@ test("a fault between turns P and C revokes and collects the child P enrolled", 
     await f.close();
   }
 });
+
+test("direct disposal between turns P and C revokes and collects the child P enrolled", async () => {
+  const { f, registry, child } = await parkBetweenPAndC();
+  try {
+    await settles(f.broker.dispose(), "direct disposal");
+    expect(registry.enrolledPids()).not.toContain(child);
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a fault whose first stop fails sweeps turn-P enrollments once a retried stop succeeds", async () => {
+  const { f, registry, spawn, child } = await parkBetweenPAndC();
+  const failure = new Error("process owner terminate failed");
+  try {
+    const worker = f.worker();
+    const terminate = worker.terminate.bind(worker);
+    const stop = spyOn(worker, "terminate").mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      worker.fail("terminated between P and C");
+      await expectTornDown(f, spawn);
+      await f.broker.processFaultSettled();
+      // The owner's stop failed: the enrollment must not be swept while it may still run.
+      expect(registry.enrolledPids()).toContain(child);
+      expect(registry.isRevoked(child)).toBe(false);
+      stop.mockImplementation(terminate);
+      await settles(f.broker.dispose(), "retried disposal");
+      expect(registry.enrolledPids()).not.toContain(child);
+      expect(registry.isRevoked(child)).toBe(true);
+    } finally {
+      stop.mockRestore();
+      worker.terminate();
+    }
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 test("a failed owner stop still rejects pending spawns and fences kernel admission", async () => {
   const park = parkAt("prepared");
@@ -793,6 +839,61 @@ test("a registered pipe stays held for the owner through a failed stop, until on
   } finally {
     stop.mockRestore();
     nativeStop();
+  }
+});
+
+test("an uncertain pipe registration send retains its hold across a failed stop until proven stop", () => {
+  const { worker, nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
+  try {
+    register();
+    const send = worker.postMessage.bind(worker);
+    worker.postMessage = (message: OwnerControlMessage, ...args: unknown[]) => {
+      Reflect.apply(send, undefined, Array.of<unknown>(message).concat(args));
+      if (message.type === "pipe-register") throw new Error("delivery not confirmed");
+    };
+    host.pipeRegistered(key, registeredPipe("uncertain"));
+    expect(host.failed).toMatchObject({ name: "ProcessOwnerFault" });
+    expect(stop).toHaveBeenCalledTimes(1);
+    // The owner may have received the pipe registration and its stop failed: keep the hold.
+    expect(holdsOwnerPipe(host, "uncertain")).toBe(true);
+    stop.mockRestore();
+    host.retryStop();
+    expect(holdsOwnerPipe(host, "uncertain")).toBe(false);
+  } finally {
+    stop.mockRestore();
+    nativeStop();
+  }
+});
+
+test("releasing a root before owner startup drops its queued pipe messages and holds", async () => {
+  let started = false;
+  const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker: () => {
+      started = true;
+      return new InProcessOwnerWorker() as unknown as Worker;
+    },
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const key = host.registerRoot(root, filesystem);
+  try {
+    host.pipeRegistered(key, registeredPipe("pre-start-live"));
+    host.pipeRegistered(key, registeredPipe("pre-start-retired"));
+    host.pipeRetired(key, "pre-start-retired");
+    expect(holdsOwnerPipe(host, "pre-start-live")).toBe(true);
+    expect(await settles(host.releaseRoot(key), "pre-start root release")).toBe(true);
+    expect(started).toBe(false);
+    expect(holdsOwnerPipe(host, "pre-start-live")).toBe(false);
+    expect(holdsOwnerPipe(host, "pre-start-retired")).toBe(false);
+    const queued = Reflect.get(host, "queued") as { message: { type: string } }[];
+    expect(queued).toEqual([]);
+  } finally {
+    host.dispose();
   }
 });
 
