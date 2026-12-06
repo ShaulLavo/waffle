@@ -966,7 +966,10 @@ export class Collector {
   overdue(
     budgets: Budgets,
     runStartedAt: number,
-  ): { category: string; state: DocumentState | undefined } | null {
+  ):
+    | { category: "run-timeout"; state: undefined }
+    | { category: string; state: DocumentState }
+    | null {
     const now = this.now();
     if (now - runStartedAt >= budgets.run) return { category: "run-timeout", state: undefined };
     for (const state of this.documents) {

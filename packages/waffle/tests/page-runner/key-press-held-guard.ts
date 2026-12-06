@@ -152,14 +152,18 @@ function releaseFailure(driver: HeldGuardDriver, result: Awaited<ReturnType<type
 
 function cancelFailure(driver: HeldGuardDriver, result: Awaited<ReturnType<typeof runPageSuite>>) {
   if (result.exit === 0) return "cancelled press passed";
-  if (!result.failures.some((failure) => failure.detail.includes(CANCEL_MARKER)))
+  if (
+    !result.failures.some(
+      (failure) => failure.category === "page-error" && failure.detail.includes(CANCEL_MARKER),
+    )
+  )
     return "the page error did not fail the case";
   if (driver.held !== 1) return `held ${driver.held} guard replies`;
   if (driver.releasedAfterAbort !== true) return "guard reply was not held until abort";
   if (driver.guardReply !== "fulfilled") return `held guard reply ${driver.guardReply}`;
   if (driver.heldPressSends !== 0) return `cancelled press sent ${driver.heldPressSends} key pairs`;
   if (driver.sends !== HELD_PRESS) return `sent ${driver.sends} key pairs before the held press`;
-  if (record(result.cleanup.session) && result.cleanup.session.status !== "confirmed")
+  if (result.cleanup.session.status !== "confirmed")
     return "driver session was not confirmed after the late reply";
   return undefined;
 }

@@ -26,9 +26,11 @@ const heartbeatLossModes = ["peer-inactive-heartbeat", "peer-heartbeat-early-arm
 
 /** Arms the heartbeat drop on an admitted, healthy peer, then waits for the host verdict. */
 async function awaitHeartbeatLoss(host: HostCase, owner: HostPeer, mode: string): Promise<never> {
-  // The collector has answered a heartbeat from this admitted peer before the fault starts.
-  while (await owner.script("return window.__heartbeatsDelivered < 1;")) await host.sleep(50);
-  if (mode === "peer-inactive-heartbeat") await owner.script("window.__dropHeartbeats = true;");
+  if (mode === "peer-inactive-heartbeat") {
+    // The collector has answered a heartbeat from this admitted peer before the fault starts.
+    while (await owner.script("return window.__heartbeatsDelivered < 1;")) await host.sleep(50);
+    await owner.script("window.__dropHeartbeats = true;");
+  }
   // The host aborts this body when the peer misses its heartbeat budget; the case budget only
   // bounds a hang, and its expiry fails with a different category.
   for (;;) await host.sleep(1000);

@@ -70,10 +70,20 @@ for (const action of ["create", "close", "reload"] as const) {
 test("every guarded peer command carries its owning deadline through create, reload and close", async () => {
   const driver = new PeerDriverFixture();
   const unbounded: string[] = [];
+  let probeDeadlines = 0;
   const script = driver.script.bind(driver);
   driver.script = (source: string, _signal?: AbortSignal, until?: number) => {
-    // A guard without its owning deadline falls back to the driver's short probe bound.
-    if (source.startsWith("const identity = ") && !Number.isFinite(until))
+    if (!source.startsWith("const identity = ")) return script(source);
+    // Document probes and retirement polls keep the driver's short probe bound.
+    if (
+      source.includes("return window.__pageRunner || null") ||
+      source.includes("r.retired = true")
+    ) {
+      if (until !== undefined) probeDeadlines++;
+      return script(source);
+    }
+    // Any other guarded command without its owning deadline falls back to the short probe bound.
+    if (!Number.isFinite(until))
       unbounded.push(source.includes("t=h.transition") ? "transition guard" : "command guard");
     return script(source);
   };
@@ -88,6 +98,7 @@ test("every guarded peer command carries its owning deadline through create, rel
     (result) => expect(result.exit).toBe(0),
   );
   expect(unbounded).toEqual([]);
+  expect(probeDeadlines).toBe(0);
 });
 for (const fault of [
   "close-present",
