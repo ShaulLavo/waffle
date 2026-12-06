@@ -459,12 +459,15 @@ function isGlobalWorkerMutationCall(node: AstNode, info: SourceInspection): bool
   );
 }
 
+function isTestWorkerSpecifier(specifier: string): boolean {
+  return specifier.endsWith("/test-worker.js") || specifier.endsWith("/test-worker.ts");
+}
+
 function isHelperSpecifier(specifier: string): boolean {
   return (
     specifier.endsWith("/global-worker.js") ||
     specifier.endsWith("/global-worker.ts") ||
-    specifier.endsWith("/test-worker.js") ||
-    specifier.endsWith("/test-worker.ts")
+    isTestWorkerSpecifier(specifier)
   );
 }
 
@@ -475,7 +478,8 @@ interface SourceInspection {
   readonly valueImports: string[];
   readonly globalAliases: Set<string>;
   readonly swapNames: Set<string>;
-  readonly restoreHookNames: Set<string>;
+  readonly importedRestoreHookNames: Set<string>;
+  readonly importedRestoreNamespaces: Set<string>;
   readonly helperNamespaces: Set<string>;
   readonly workerObjectBags: Set<string>;
 }
@@ -486,18 +490,22 @@ function recordImportBindings(node: AstNode, info: SourceInspection): void {
   const specifier = node.source.value;
   info.valueImports.push(specifier);
   if (!isHelperSpecifier(specifier) || !Array.isArray(node.specifiers)) return;
+  const isTestWorker = isTestWorkerSpecifier(specifier);
   for (const spec of node.specifiers) {
     if (!isNode(spec)) continue;
     const local = identifierName(spec.local);
     if (!local) continue;
     if (spec.type === "ImportNamespaceSpecifier") {
       info.helperNamespaces.add(local);
+      if (isTestWorker) info.importedRestoreNamespaces.add(local);
       continue;
     }
     if (spec.type !== "ImportSpecifier") continue;
     const imported = identifierName(spec.imported);
     if (imported === "swapGlobalWorker") info.swapNames.add(local);
-    if (imported === "useGlobalWorkerRestore") info.restoreHookNames.add(local);
+    if (isTestWorker && imported === "useGlobalWorkerRestore") {
+      info.importedRestoreHookNames.add(local);
+    }
   }
 }
 
@@ -517,9 +525,6 @@ function recordIdentifierBinding(local: string, rhs: unknown, info: SourceInspec
     if (info.globalAliases.has(sourceName))
       changed = addBinding(info.globalAliases, local) || changed;
     if (info.swapNames.has(sourceName)) changed = addBinding(info.swapNames, local) || changed;
-    if (info.restoreHookNames.has(sourceName)) {
-      changed = addBinding(info.restoreHookNames, local) || changed;
-    }
     if (info.helperNamespaces.has(sourceName)) {
       changed = addBinding(info.helperNamespaces, local) || changed;
     }
@@ -531,9 +536,6 @@ function recordIdentifierBinding(local: string, rhs: unknown, info: SourceInspec
   const member = staticMemberMethod(unwrapExpression(rhs));
   if (!member || !info.helperNamespaces.has(member.object)) return changed;
   if (member.method === "swapGlobalWorker") changed = addBinding(info.swapNames, local) || changed;
-  if (member.method === "useGlobalWorkerRestore") {
-    changed = addBinding(info.restoreHookNames, local) || changed;
-  }
   return changed;
 }
 
@@ -553,9 +555,6 @@ function recordDestructuredNamespace(
     const local = identifierName(prop.value);
     if (!key || !local) continue;
     if (key === "swapGlobalWorker") changed = addBinding(info.swapNames, local) || changed;
-    if (key === "useGlobalWorkerRestore") {
-      changed = addBinding(info.restoreHookNames, local) || changed;
-    }
   }
   return changed;
 }
@@ -631,8 +630,8 @@ function hasTopLevelRestoreCall(program: AstNode, info: SourceInspection): boole
     if (
       isHelperFunctionCall(
         statement.expression,
-        info.restoreHookNames,
-        info.helperNamespaces,
+        info.importedRestoreHookNames,
+        info.importedRestoreNamespaces,
         "useGlobalWorkerRestore",
       )
     ) {
@@ -677,7 +676,8 @@ function inspectSource(filename: string, source: string): SourceInspection {
     valueImports: [],
     globalAliases: new Set(["globalThis"]),
     swapNames: new Set(["swapGlobalWorker"]),
-    restoreHookNames: new Set(["useGlobalWorkerRestore"]),
+    importedRestoreHookNames: new Set(),
+    importedRestoreNamespaces: new Set(),
     helperNamespaces: new Set(),
     workerObjectBags: new Set(),
   };
@@ -817,20 +817,43 @@ test("guard logic flags direct globalThis.Worker mutations, aliases and non-top-
 
   const nestedHook = inspectSource(
     "nested-hook.test.ts",
-    "function setup() { useGlobalWorkerRestore(); } swapGlobalWorker(class {});",
+    'import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"; function setup() { useGlobalWorkerRestore(); } swapGlobalWorker(class {});',
   );
   expect(nestedHook.callsSwap).toBe(true);
   expect(nestedHook.hasTopLevelUseRestore).toBe(false);
 
+  const shadowedLocalAlias = inspectSource(
+    "shadowed-alias.test.ts",
+    [
+      'import * as helper from "./helpers/test-worker.js";',
+      "function configureFixture() {",
+      "  const setup = helper.useGlobalWorkerRestore;",
+      "  setup();",
+      "}",
+      "function setup() {}",
+      "setup();",
+      "helper.swapGlobalWorker(class {});",
+    ].join("\n"),
+  );
+  expect(shadowedLocalAlias.callsSwap).toBe(true);
+  expect(shadowedLocalAlias.hasTopLevelUseRestore).toBe(false);
+
+  const unimportedHook = inspectSource(
+    "unimported-hook.test.ts",
+    'import { swapGlobalWorker } from "./helpers/global-worker.js"; function useGlobalWorkerRestore() {} useGlobalWorkerRestore(); swapGlobalWorker(class {});',
+  );
+  expect(unimportedHook.callsSwap).toBe(true);
+  expect(unimportedHook.hasTopLevelUseRestore).toBe(false);
+
   const conditionalHook = inspectSource(
     "conditional-hook.test.ts",
-    "if (true) { useGlobalWorkerRestore(); } swapGlobalWorker(class {});",
+    'import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"; if (true) { useGlobalWorkerRestore(); } swapGlobalWorker(class {});',
   );
   expect(conditionalHook.hasTopLevelUseRestore).toBe(false);
 
   const ok = inspectSource(
     "good.test.ts",
-    "useGlobalWorkerRestore(); const r = swapGlobalWorker(class {}); r();",
+    'import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"; useGlobalWorkerRestore(); const r = swapGlobalWorker(class {}); r();',
   );
   expect(ok.directMutation).toBe(false);
   expect(ok.callsSwap).toBe(true);
