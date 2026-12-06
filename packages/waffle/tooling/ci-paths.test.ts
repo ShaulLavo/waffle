@@ -1457,6 +1457,9 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   expect(String(stagedKey?.run ?? "")).not.toContain(
     "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
   );
+  expect(selected("coreutils", ".cargo/config.toml")).toBe(true);
+  expect(selected("checksums", ".cargo/config.toml")).toBe(true);
+  expect(selected("programs", ".cargo/config.toml")).toBe(true);
 
   const stagedRestore = programsSteps.find((step) => step.id === "coreutils-staged");
   expect(stagedRestore?.uses).toBe("actions/cache/restore@v4");

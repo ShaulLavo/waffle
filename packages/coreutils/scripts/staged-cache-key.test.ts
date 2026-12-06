@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { workspaceRoot } from "./build-config.ts";
 import {
   coreutilsStagedCacheKey,
   extractCoreutilsProducerRecipe,
+  hashDirectoryTree,
+  hashEffectiveCargoConfigs,
   type CoreutilsStagedKeyToolchains,
 } from "./staged-cache-key.ts";
 
@@ -28,12 +30,25 @@ const baseToolchains: CoreutilsStagedKeyToolchains = {
     binarySha256: "a".repeat(64),
   },
   bun: { version: "1.4.4", revision: "test" },
-  rustc: "rustc 1.98.1",
-  cargo: "cargo 1.98.1",
+  rustc: {
+    command: "rustc",
+    version: "rustc 1.98.1",
+    sysroot: "/rustup/toolchains/1.98.1",
+    binarySha256: "1".repeat(64),
+    sysrootBinarySha256: "3".repeat(64),
+    wrapper: null,
+    workspaceWrapper: null,
+  },
+  cargo: {
+    command: "cargo",
+    version: "cargo 1.98.1",
+    binarySha256: "2".repeat(64),
+    sysrootBinarySha256: "4".repeat(64),
+  },
   wasiSdk: {
     identity: "b".repeat(64),
     version: "wasi-sdk 34.0\nwasi-libc: 2e6fb9d8ee0c\n",
-    clangSha256: "c".repeat(64),
+    treeSha256: "c".repeat(64),
   },
   wasmOpt: {
     version: "wasm-opt version 133 (version_133)",
@@ -55,6 +70,7 @@ function computeKey(overrides: {
   workflowText?: string;
   toolchains?: CoreutilsStagedKeyToolchains;
   fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
+  cargoConfigs?: readonly { readonly path: string; readonly sha256: string }[];
 } = {}) {
   return coreutilsStagedCacheKey({
     root: overrides.root ?? workspaceRoot,
@@ -62,10 +78,11 @@ function computeKey(overrides: {
     workflowText: overrides.workflowText ?? baseWorkflow,
     toolchains: overrides.toolchains ?? baseToolchains,
     fileHashes: overrides.fileHashes ?? baseFileHashes,
+    cargoConfigs: overrides.cargoConfigs ?? [],
   });
 }
 
-test("coreutils staged cache key forces a miss on producer step, toolchain, env, and checkout changes", () => {
+test("coreutils staged cache key forces a miss on producer step, toolchain, env, Cargo config, and checkout changes", () => {
   const baseline = computeKey();
   expect(baseline.length).toBeLessThan(200);
   expect(baseline).toStartWith("Linux-X64-ubuntu24-20261201.1.0-coreutils-staged-v2-");
@@ -108,19 +125,81 @@ test("coreutils staged cache key forces a miss on producer step, toolchain, env,
     }),
   ).not.toBe(baseline);
 
-  // 5. Changing effective process build environment must change the key.
+  // 5. Changing effective process build environment (including inherited RUSTC) must change the key.
   expect(
     computeKey({
       env: { ...baseEnv, CARGO_PROFILE_RELEASE_OPT_LEVEL: "0" },
     }),
   ).not.toBe(baseline);
+  expect(
+    computeKey({
+      env: { ...baseEnv, RUSTC: "/custom/rustc" },
+    }),
+  ).not.toBe(baseline);
 
-  // 6. Changing checkout root must change the key so ownedSource absolute paths stay bound.
-  const otherRoot = mkdtempSync(resolve(tmpdir(), "waffle-coreutils-root-"));
+  // 6. Adding a checkout-root .cargo/config.toml must change the key.
+  const scratchRoot = mkdtempSync(resolve(tmpdir(), "waffle-coreutils-root-"));
   try {
-    expect(computeKey({ root: otherRoot })).not.toBe(baseline);
+    const emptyCargoHome = resolve(scratchRoot, "cargo-home");
+    mkdirSync(emptyCargoHome, { recursive: true });
+    const envWithIsolatedCargoHome = { ...baseEnv, CARGO_HOME: emptyCargoHome };
+    const withoutConfig = coreutilsStagedCacheKey({
+      root: scratchRoot,
+      env: envWithIsolatedCargoHome,
+      workflowText: baseWorkflow,
+      toolchains: baseToolchains,
+      fileHashes: baseFileHashes,
+    });
+    expect(withoutConfig).not.toBe(baseline);
+
+    mkdirSync(resolve(scratchRoot, ".cargo"), { recursive: true });
+    writeFileSync(
+      resolve(scratchRoot, ".cargo/config.toml"),
+      "[profile.release]\nopt-level = 0\n",
+    );
+    const withConfig = coreutilsStagedCacheKey({
+      root: scratchRoot,
+      env: envWithIsolatedCargoHome,
+      workflowText: baseWorkflow,
+      toolchains: baseToolchains,
+      fileHashes: baseFileHashes,
+    });
+    expect(withConfig).not.toBe(withoutConfig);
+    expect(hashEffectiveCargoConfigs(scratchRoot, envWithIsolatedCargoHome).length).toBeGreaterThan(
+      0,
+    );
   } finally {
-    rmSync(otherRoot, { recursive: true, force: true });
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("hashDirectoryTree detects changes to bin/wasm-ld even when VERSION and clang are unchanged", () => {
+  const scratch = mkdtempSync(resolve(tmpdir(), "waffle-sdk-tree-"));
+  try {
+    const sdk = resolve(scratch, "wasi-sdk");
+    mkdirSync(resolve(sdk, "bin"), { recursive: true });
+    writeFileSync(resolve(sdk, "VERSION"), "wasi-sdk 34.0\n");
+    writeFileSync(resolve(sdk, "bin/clang"), "clang-bytes");
+    writeFileSync(resolve(sdk, "bin/lld"), "lld-v1");
+    symlinkSync("lld", resolve(sdk, "bin/wasm-ld"));
+
+    const before = hashDirectoryTree(sdk);
+    writeFileSync(resolve(sdk, "bin/lld"), "lld-v2");
+    const afterLldEdit = hashDirectoryTree(sdk);
+    expect(afterLldEdit).not.toBe(before);
+
+    // Replacing bin/wasm-ld with an external symlink and editing its target must also change the hash.
+    const externalLinker = resolve(scratch, "external-ld");
+    writeFileSync(externalLinker, "ext-v1");
+    rmSync(resolve(sdk, "bin/wasm-ld"));
+    symlinkSync(externalLinker, resolve(sdk, "bin/wasm-ld"));
+    const withExternal = hashDirectoryTree(sdk);
+    expect(withExternal).not.toBe(afterLldEdit);
+
+    writeFileSync(externalLinker, "ext-v2");
+    expect(hashDirectoryTree(sdk)).not.toBe(withExternal);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });
 
