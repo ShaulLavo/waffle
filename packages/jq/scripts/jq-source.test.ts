@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type {
-  WasiBuildOptions,
-  WasiGuestVerification,
-} from "../../../tools/program-build-tools.ts";
+import { type WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import {
+  createReceiptedWasiRecipe,
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 import {
   jqConfigureArgs,
   jqDepthMacros,
@@ -82,7 +84,9 @@ test("catalog stays separately selectable and lazy", () => {
   assert.equal(jq.pick("/bin/jq").programs[0], jq.programs[0]);
 });
 
-test("build recipe compiles upstream jq with shared K2 command-cwd startup and bounded WASI flags", async () => {
+test("build recipe compiles upstream jq with shared K2 command-cwd startup and bounded WASI flags", async (context) => {
+  const fixture = createReceiptedWasiRecipe({ env: { INHERITED: "yes" } });
+  context.after(fixture.cleanup);
   const invocations: Array<{
     command: string;
     args: readonly string[];
@@ -90,44 +94,25 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
     env: NodeJS.ProcessEnv;
   }> = [];
   const verified: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
-  const configOptions: Array<WasiBuildOptions | undefined> = [];
-  const envOptions: Array<WasiBuildOptions | undefined> = [];
-  const commandCwdObject = "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
+  const buildDir = resolve(fixture.root, "build");
   await buildJq({
+    recipe: fixture.recipe,
+    buildDirectory: buildDir,
     prepare: async () => {},
     execute: (command, args, options) => {
       invocations.push({ command, args, cwd: options.cwd, env: options.env });
     },
-    environment: (_recipe, _target, options) => {
-      envOptions.push(options);
-      return { INHERITED: "yes" };
-    },
-    configuration: (_recipe, options) => {
-      configOptions.push(options);
-      return {
-        sdk: "/sdk",
-        builder: "/builder",
-        directory: "/cache",
-        sysroot: "/sysroot",
-        linker: "/sdk/bin/clang",
-        commandCwdObject,
-        cLinkFlags: options?.commandCwd ? [commandCwdObject] : [],
-        rustflags: [],
-        identity: "test",
-      };
-    },
     verifier: (path, options) => verified.push({ path, options }),
   });
-  assert.deepEqual(configOptions, [{ commandCwd: true }]);
-  assert.deepEqual(envOptions, [{ commandCwd: true }]);
   assert.equal(invocations.length, 2);
   const configure = invocations[0];
   assert.ok(configure);
   assert.equal(configure.command, resolve(source, "configure"));
   assert.deepEqual(configure.args, jqConfigureArgs);
   assert.equal(configure.env.INHERITED, "yes");
-  assert.equal(configure.env.CC, "/sdk/bin/clang");
-  assert.equal(configure.env.AR, "/sdk/bin/llvm-ar");
+  assert.equal(configure.env.WASI_SDK_PATH, fixture.sdk);
+  assert.equal(configure.env.CC, fixture.config.linker);
+  assert.equal(configure.env.AR, resolve(fixture.sdk, "bin/llvm-ar"));
   assert.equal(configure.env.ARFLAGS, "crD");
   assert.equal(configure.env.SOURCE_DATE_EPOCH, "0");
   assert.equal(configure.env.LC_ALL, "C");
@@ -144,14 +129,16 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
   assert.ok(ldflags.includes(`-Wl,--max-memory=${jqWasiMaxMemoryBytes}`));
   assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`));
   assert.ok(ldflags.includes("-lwasi-emulated-signal"));
-  assert.ok(ldflags.includes(`-Wl,${commandCwdObject}`));
+  assert.ok(ldflags.includes(`-Wl,${fixture.config.commandCwdObject}`));
+  assert.ok(cflags.includes(expectedSjljCompileFlags.join(" ")));
+  assert.ok(ldflags.includes(expectedSjljLinkFlags.join(" ")));
   const make = invocations[1];
   assert.ok(make);
   assert.equal(make.command, "make");
   assert.equal(make.args[0], "-C");
   assert.equal(verified.length, 1);
-  assert.ok(verified[0]?.path.endsWith("/jq"));
-  assert.deepEqual(verified[0]?.options, { sdk: "/sdk", commandCwd: "shared" });
+  assert.equal(verified[0]?.path, resolve(buildDir, "jq"));
+  assert.deepEqual(verified[0]?.options, { sdk: fixture.sdk, commandCwd: "shared" });
   assert.ok(canonicalConfigOptionsLine.includes("--with-oniguruma=builtin"));
-  assert.ok(!canonicalConfigOptionsLine.includes("/sysroot"));
+  assert.ok(!canonicalConfigOptionsLine.includes(fixture.config.sysroot));
 });

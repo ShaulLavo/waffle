@@ -51,4 +51,27 @@ EINTR from a handled signal
   waitpid: -1, EINTR, signal 10
   grandchild: exited 0
   waiter: exited 0
+fcntl record locks between two processes
+  F_GETLK over the parent's lock: write lock, start 0 len 10
+  F_GETLK over a free range: unlocked, start 20 len 10
+  F_GETLK at SEEK_CUR + 2: write lock, start 30 len 2
+  F_SETLK overlapping: EAGAIN
+  F_SETLK disjoint: ok
+  prober: exited 0
+  F_GETLK after the prober exited: unlocked, start 20 len 10
+  F_SETLKW while the parent holds the range: -1, EINTR, signal 10
+  interrupted locker: exited 0
+  F_SETLKW once the parent unlocks: ok
+  waiter: exited 0
+flock between two processes
+  LOCK_EX: ok
+  child LOCK_EX|LOCK_NB: EAGAIN
+  child LOCK_SH|LOCK_NB: EAGAIN
+  child F_SETLK: ok
+  contender: exited 0
+  LOCK_UN: ok
+  child LOCK_EX|LOCK_NB: ok
+  child LOCK_SH|LOCK_NB: ok
+  child F_SETLK: ok
+  contender: exited 0
 done

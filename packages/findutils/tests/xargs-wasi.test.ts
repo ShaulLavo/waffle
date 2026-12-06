@@ -274,7 +274,7 @@ test("actual xargs WASI executes through the singular generic runtime and retire
         resolve(packageRoot, "tests/fixtures/xargs-child.c"),
         "-o",
         fixture,
-      ].concat(config.cLinkFlags),
+      ].concat(config.cFlags, config.cLinkFlags),
     );
     verifyWasiGuest(fixture, { commandCwd: "shared" });
     const xargs = readFileSync(resolve(root, ".build/findutils/wasm32-wasip1/release/xargs.wasm"));

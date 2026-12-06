@@ -74,6 +74,7 @@ run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/pre
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/command-cwd-startup.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/process-descriptors.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/signals.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-wiring.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-modes.patch"
 run cmake -S "$work/source" -B "$work/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \

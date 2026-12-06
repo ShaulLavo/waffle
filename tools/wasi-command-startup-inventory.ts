@@ -116,6 +116,20 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link C command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-libc-posix-wiring-fixture",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["libc-posix-wiring"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/waffle/tests/fixtures/libc-posix-wiring.c",
+      "packages/waffle/tests/fixtures/libc-fixture.h",
+    ],
+    note: "Linux-compatible libc fixture compared with native output on Waffle Workers.",
+  },
+  {
     id: "waffle-proof-rust-command-cwd",
     packageName: "waffle",
     producer: "rust-command",
@@ -192,7 +206,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     status: "standalone-stock-wasi",
     admissionProfile: "patched-libc-capped",
     reason:
-      "Patched-libc control without waffle-process.o: close-on-exec requests import no runtime_proc and run on unmodified Wasmtime.",
+      "Patched-libc control without waffle-process.o or waffle-locks.o: close-on-exec requests and advisory locks import neither runtime_proc nor runtime_fs and run on unmodified Wasmtime.",
   },
   {
     id: "waffle-preview1-socket-guest",

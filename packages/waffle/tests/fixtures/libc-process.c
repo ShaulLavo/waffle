@@ -1,6 +1,7 @@
-// POSIX descriptor and wait checks for the shared libc's process surface.
-// Built natively and against the patched wasi-libc sysroot with
-// waffle-process.o; both builds print the same lines (libc-process.expected).
+// POSIX descriptor, wait and advisory lock checks for the shared libc's
+// process surface. Built natively and against the patched wasi-libc sysroot
+// with waffle-process.o and waffle-locks.o; both builds print the same lines
+// (libc-process.expected).
 // Only spawning, exec and handled-signal plumbing differ between the two.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -11,10 +12,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+static int take_signal(void);
+#define WAFFLE_LIBC_FIXTURE_ON_EINTR() ((void)take_signal())
+#include "libc-fixture.h"
 
 #ifdef __wasi__
 #include <wasi/api.h>
@@ -27,39 +33,6 @@ RUNTIME_PROC("signal") extern int __waffle_signal(int signal, int mode);
 #endif
 
 static const char *self_path;
-
-static int take_signal(void);
-
-static void say(const char *format, ...) {
-  char line[512];
-  va_list args;
-  va_start(args, format);
-  int length = vsnprintf(line, sizeof line, format, args);
-  va_end(args);
-  if (length <= 0)
-    return;
-  size_t total = (size_t)length < sizeof line ? (size_t)length : sizeof line - 1;
-  size_t offset = 0;
-  while (offset < total) {
-    ssize_t written = write(1, line + offset, total - offset);
-    if (written > 0) {
-      offset += (size_t)written;
-      continue;
-    }
-    if (written < 0 && errno == EINTR) {
-      take_signal();
-      continue;
-    }
-    _exit(90);
-  }
-}
-
-static void check(int ok, const char *what) {
-  if (ok)
-    return;
-  say("FAILED %s (errno %d)\n", what, errno);
-  exit(1);
-}
 
 static void sleep_ms(long ms) {
   struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
@@ -185,12 +158,16 @@ static void wait_for(const char *label, pid_t pid) {
   describe(label, status);
 }
 
+// A path under TMPDIR, or under / where Waffle runs the fixture without one.
+static void scratch_path(char *path, size_t size, const char *name) {
+  const char *directory = getenv("TMPDIR");
+  snprintf(path, size, "%s/%s", directory && *directory ? directory : "", name);
+}
+
 // An existing regular file that is not a program: the start failure reads as 126.
 static void wait_not_executable(void) {
-  const char *directory = getenv("TMPDIR");
   char path[256];
-  snprintf(path, sizeof path, "%s/libc-process-not-executable",
-           directory && *directory ? directory : "");
+  scratch_path(path, sizeof path, "libc-process-not-executable");
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   check(fd >= 0, "create non-executable file");
   check(write(fd, "data\n", 5) == 5, "write non-executable file");
@@ -198,6 +175,37 @@ static void wait_not_executable(void) {
   char *argv[] = {"not-executable", NULL};
   wait_for("  non-executable file", spawn_path(path, argv));
   check(unlink(path) == 0, "unlink non-executable file");
+}
+
+static const char *outcome(int result) {
+  if (result == 0)
+    return "ok";
+  if (errno == EAGAIN)
+    return "EAGAIN";
+  return strerror(errno);
+}
+
+static struct flock range(short type, off_t start, off_t len) {
+  struct flock lock;
+  memset(&lock, 0, sizeof lock);
+  lock.l_type = type;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = start;
+  lock.l_len = len;
+  return lock;
+}
+
+// Prints what F_GETLK reported: the conflicting lock, or a free range with
+// its fields left as they were.
+static void say_lock(const char *label, const struct flock *lock) {
+  if (lock->l_type == F_UNLCK) {
+    say("  %s: unlocked, start %lld len %lld\n", label, (long long)lock->l_start,
+        (long long)lock->l_len);
+    return;
+  }
+  say("  %s: %s lock, start %lld len %lld\n", label,
+      lock->l_type == F_WRLCK ? "write" : "read", (long long)lock->l_start,
+      (long long)lock->l_len);
 }
 
 static char *number(int value) {
@@ -290,6 +298,75 @@ static int role_interrupted(int ready) {
   return 0;
 }
 
+// Probes the parent's write lock on [0, 10) from a second process.
+static int role_record_locks(const char *path) {
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  check(fd >= 0, "child open");
+  struct flock probe = range(F_WRLCK, 2, 4);
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK");
+  // l_pid is not checked against getppid() yet: Waffle's F_GETLK currently
+  // reports the filesystem kernel's internal process id, not the task pid. The
+  // check returns once the kernel's lock record carries the task id.
+  say_lock("F_GETLK over the parent's lock", &probe);
+  probe = range(F_RDLCK, 20, 10);
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK free");
+  say_lock("F_GETLK over a free range", &probe);
+  // A range relative to the file offset finds the parent's lock taken
+  // relative to the end of the file.
+  check(lseek(fd, 28, SEEK_SET) == 28, "lseek");
+  probe = range(F_RDLCK, 2, 1);
+  probe.l_whence = SEEK_CUR;
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK SEEK_CUR");
+  say_lock("F_GETLK at SEEK_CUR + 2", &probe);
+  struct flock want = range(F_RDLCK, 5, 10);
+  say("  F_SETLK overlapping: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
+  want = range(F_WRLCK, 20, 10);
+  say("  F_SETLK disjoint: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
+  return 0;
+}
+
+// Blocks in F_SETLKW on a range the parent keeps, until a handled signal
+// interrupts the wait.
+static int role_lock_interrupt(const char *path, int ready) {
+  watch_usr1();
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  check(fd >= 0, "child open");
+  check(write(ready, "r", 1) == 1, "ready");
+  struct flock want = range(F_WRLCK, 0, 10);
+  int result = fcntl(fd, F_SETLKW, &want);
+  int error = errno;
+  int sig = take_signal();
+  ignore_usr1();
+  say("  F_SETLKW while the parent holds the range: %d, %s, signal %d\n", result,
+      error == EINTR ? "EINTR" : strerror(error), sig);
+  return 0;
+}
+
+// Signals readiness, then blocks in F_SETLKW until the parent unlocks.
+static int role_lock_wait(const char *path, int ready) {
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  check(fd >= 0, "child open");
+  check(write(ready, "r", 1) == 1, "ready");
+  struct flock want = range(F_WRLCK, 0, 10);
+  say("  F_SETLKW once the parent unlocks: %s\n", outcome(fcntl(fd, F_SETLKW, &want)));
+  return 0;
+}
+
+static int role_flock(const char *path) {
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  check(fd >= 0, "child open");
+  int exclusive = flock(fd, LOCK_EX | LOCK_NB);
+  say("  child LOCK_EX|LOCK_NB: %s\n", outcome(exclusive));
+  if (exclusive == 0)
+    check(flock(fd, LOCK_UN) == 0, "LOCK_UN");
+  say("  child LOCK_SH|LOCK_NB: %s\n", outcome(flock(fd, LOCK_SH | LOCK_NB)));
+  // flock and fcntl locks are independent: the parent's flock does not
+  // conflict with a record lock.
+  struct flock want = range(F_WRLCK, 0, 10);
+  say("  child F_SETLK: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
+  return 0;
+}
+
 static int role_main(int argc, char **argv) {
   const char *role = argv[1];
   if (!strcmp(role, "fds"))
@@ -308,6 +385,14 @@ static int role_main(int argc, char **argv) {
     return role_exec_fds();
   if (!strcmp(role, "interrupted") && argc == 3)
     return role_interrupted(atoi(argv[2]));
+  if (!strcmp(role, "record-locks") && argc == 3)
+    return role_record_locks(argv[2]);
+  if (!strcmp(role, "lock-wait") && argc == 4)
+    return role_lock_wait(argv[2], atoi(argv[3]));
+  if (!strcmp(role, "lock-interrupt") && argc == 4)
+    return role_lock_interrupt(argv[2], atoi(argv[3]));
+  if (!strcmp(role, "flock") && argc == 3)
+    return role_flock(argv[2]);
   if (!strcmp(role, "identity") && argc == 3) {
     say("  child: getppid matches %d\n", getppid() == atoi(argv[2]));
     return 0;
@@ -506,6 +591,82 @@ static void case_eintr(void) {
   describe("  waiter", status);
 }
 
+static int create_lock_file(char *path, size_t size) {
+  scratch_path(path, size, "libc-process-locks");
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  check(fd >= 0, "create lock file");
+  check(write(fd, "0123456789abcdefghijklmnopqrstuv", 32) == 32, "write lock file");
+  return fd;
+}
+
+// Spawns `role path ready-fd` and returns once the child reports ready.
+static pid_t spawn_when_ready(const char *role, const char *path) {
+  int ready[2];
+  check(pipe2(ready, O_CLOEXEC) == 0, "pipe2");
+  int writer = dup(ready[1]);
+  char *argv[] = {(char *)self_path, (char *)role, (char *)path, number(writer), NULL};
+  pid_t child = spawn_child(argv);
+  close(writer);
+  close(ready[1]);
+  char byte;
+  check(read(ready[0], &byte, 1) == 1, "ready");
+  close(ready[0]);
+  return child;
+}
+
+static void case_record_locks(void) {
+  say("fcntl record locks between two processes\n");
+  char path[256];
+  int fd = create_lock_file(path, sizeof path);
+  struct flock held = range(F_WRLCK, 0, 10);
+  check(fcntl(fd, F_SETLK, &held) == 0, "F_SETLK");
+  // The last two bytes, [30, 32), relative to the end of the file.
+  struct flock tail = range(F_WRLCK, -2, 2);
+  tail.l_whence = SEEK_END;
+  check(fcntl(fd, F_SETLK, &tail) == 0, "F_SETLK SEEK_END");
+  char *argv[] = {(char *)self_path, "record-locks", path, NULL};
+  wait_for("  prober", spawn_child(argv));
+  // The prober's lock on [20, 30) went away when it exited.
+  struct flock probe = range(F_WRLCK, 20, 10);
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK");
+  say_lock("F_GETLK after the prober exited", &probe);
+
+  // The parent keeps [0, 10) until the interrupted child exits, so the child
+  // can only finish with EINTR. Keep signalling until it answers: it may take
+  // one before it waits.
+  pid_t child = spawn_when_ready("lock-interrupt", path);
+  int status;
+  pid_t result;
+  while ((result = waitpid(child, &status, WNOHANG)) == 0) {
+    kill(child, SIGUSR1);
+    sleep_ms(10);
+  }
+  check(result == child, "waitpid interrupted locker");
+  describe("  interrupted locker", status);
+
+  child = spawn_when_ready("lock-wait", path);
+  // Give the waiter time to block; it takes the lock either way.
+  sleep_ms(50);
+  held.l_type = F_UNLCK;
+  check(fcntl(fd, F_SETLK, &held) == 0, "F_SETLK unlock");
+  wait_for("  waiter", child);
+  close(fd);
+  check(unlink(path) == 0, "unlink lock file");
+}
+
+static void case_flock(void) {
+  say("flock between two processes\n");
+  char path[256];
+  int fd = create_lock_file(path, sizeof path);
+  say("  LOCK_EX: %s\n", outcome(flock(fd, LOCK_EX)));
+  char *argv[] = {(char *)self_path, "flock", path, NULL};
+  wait_for("  contender", spawn_child(argv));
+  say("  LOCK_UN: %s\n", outcome(flock(fd, LOCK_UN)));
+  wait_for("  contender", spawn_child(argv));
+  close(fd);
+  check(unlink(path) == 0, "unlink lock file");
+}
+
 #ifdef __wasi__
 // Waffle's documented limits. Linux accepts these calls, so they print nothing and are not
 // compared with native output; a mismatch fails the run through check().
@@ -545,6 +706,8 @@ int main(int argc, char **argv) {
   case_statuses();
   case_wnohang();
   case_eintr();
+  case_record_locks();
+  case_flock();
 #ifdef __wasi__
   check_waffle_limits();
 #endif

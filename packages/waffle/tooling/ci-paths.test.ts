@@ -363,6 +363,21 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/wasi-command-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
+  const fixturesCache = browserSteps.find((step) => step.id === "fixtures");
+  const fixturesKey = String(record(fixturesCache?.with).key);
+  for (const input of [
+    "packages/waffle/tests/fixtures/libc-process.c",
+    "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
+    "packages/waffle/tests/fixtures/libc-posix-wiring.c",
+    "packages/waffle/tests/fixtures/libc-sjlj.c",
+    "packages/waffle/tests/fixtures/libc-fixture.h",
+    "packages/waffle/tests/fixtures/signal-guest.c",
+    "packages/waffle/tests/fixtures/abort-guest.c",
+    "packages/waffle/tests/signal-libc-runtime.ts",
+  ]) {
+    expect(fixturesKey, input).toContain(input);
+  }
 });
 
 for (const name of ["browser", "libc"]) {

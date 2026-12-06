@@ -46,7 +46,7 @@ index 8fc9cdc..34450df 100644
  #if defined(__wasip1__)
    // Compute rights corresponding with the access modes provided.
    // Attempt to obtain all rights, except the ones that contradict the
-@@ -82,10 +104,17 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
+@@ -86,10 +108,17 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
    __wasi_rights_t fs_rights_base = max & fsb_cur.fs_rights_inheriting;
    __wasi_rights_t fs_rights_inheriting = fsb_cur.fs_rights_inheriting;
    __wasi_fd_t newfd;
@@ -721,18 +721,16 @@ diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
 index b74da3a..5ea8833 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
-@@ -97,10 +97,7 @@ list(REMOVE_ITEM globbed_headers
-   musl/include/net/route.h
-   musl/include/netinet/ether.h
+@@ -99,8 +99,6 @@ list(REMOVE_ITEM globbed_headers
    musl/include/netinet/if_ether.h
--  musl/include/paths.h
+   musl/include/paths.h
    musl/include/pty.h
 -  musl/include/pwd.h
 -  musl/include/pwd.h
    musl/include/resolv.h
    musl/include/scsi/scsi.h
    musl/include/scsi/scsi_ioctl.h
-@@ -195,6 +192,13 @@ set(top_half_sources
+@@ -202,6 +200,13 @@ set(top_half_sources
    musl/src/exit/exit.c
    musl/src/exit/quick_exit.c
    musl/src/fcntl/creat.c
