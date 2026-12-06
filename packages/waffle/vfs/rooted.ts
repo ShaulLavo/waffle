@@ -742,16 +742,14 @@ async function readFileAtomically(
 ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
   if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
-  try {
-    const rev = await useWalkedInode(mount.driver.captureRevision(caller, target.inode.ino));
+  const rev = await tryCaptureRevisionOrUndefined(mount, caller, target.inode.ino);
+  if (rev) {
     try {
-      if (rev.size > BigInt(maxBytes)) {
-        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
-      }
-      const buf = new Uint8Array(Number(rev.size));
-      const n = await readFromRevision(mount.driver, rev, buf, 0n);
+      const bytes = await readBoundedBytes(rev.size, maxBytes, (buf) =>
+        readFromRevision(mount.driver, rev, buf, 0n),
+      );
       return {
-        bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
+        bytes,
         version: {
           file: target.inode.fileIdentity,
           entry: target.entryVersion,
@@ -762,16 +760,12 @@ async function readFileAtomically(
     } finally {
       mount.driver.releaseRevision(rev);
     }
-  } catch (err) {
-    if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
   }
-  if (target.inode.size > BigInt(maxBytes)) {
-    throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
-  }
-  const buf = new Uint8Array(Number(target.inode.size));
-  const n = await useWalkedInode(mount.driver.readRange(caller, target.inode.ino, 0n, buf));
+  const bytes = await readBoundedBytes(target.inode.size, maxBytes, (buf) =>
+    useWalkedInode(mount.driver.readRange(caller, target.inode.ino, 0n, buf)),
+  );
   return {
-    bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
+    bytes,
     version: toPathStat(target.inode, target.entryVersion).version,
   };
 }
@@ -1239,12 +1233,27 @@ export async function verifyAnchorChain(
   }
 }
 
-function validateReadFileMaxBytes(requested: number | undefined): number {
+export function validateReadFileMaxBytes(requested: number | undefined): number {
   const maxBytes = requested ?? DEFAULT_READ_FILE_MAX_BYTES;
   if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_READ_FILE_MAX_BYTES) {
     throw new VfsErrnoError(Errno.EINVAL, `Invalid maxBytes (${maxBytes})`);
   }
   return maxBytes;
+}
+
+export async function readBoundedBytes(
+  size: bigint,
+  maxBytes: number,
+  read: (buf: Uint8Array) => Promise<number>,
+  exceededMessage?: string,
+): Promise<Uint8Array> {
+  if (size > BigInt(maxBytes)) {
+    throw new VfsErrnoError(Errno.ERANGE, exceededMessage ?? `File exceeds maxBytes (${maxBytes})`);
+  }
+  if (size === 0n) return new Uint8Array(0);
+  const buf = new Uint8Array(Number(size));
+  const n = await read(buf);
+  return n === buf.byteLength ? buf : buf.subarray(0, n);
 }
 
 function assertVersionMatches(actual: EntryVersion, expected: EntryVersion | undefined): void {
