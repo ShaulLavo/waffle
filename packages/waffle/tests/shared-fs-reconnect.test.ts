@@ -337,6 +337,69 @@ test("requestCancel while waiting on a held attach fails locally with EINTR with
   );
 }, 15_000);
 
+test("requestCancel queued between attach acknowledgement and first publication cancels with EINTR", async () => {
+  const held = createHeldAttachWorker();
+  await withFilesystem(
+    async (filesystem) => {
+      const identity = filesystem.createIdentity();
+      const ctrl = new Int32Array(identity.sab, 0, 64);
+      const first = guestOf(filesystem.connect(identity));
+      const [reader, writer] = await hangCap(first.pipe(), "pipe setup");
+      first.close();
+
+      const attachHeld = held.holdNextAttach();
+      const second = guestOf(filesystem.connect(identity));
+      const realLoad = Atomics.load;
+      let cancelQueued = false;
+      try {
+        await hangCap(attachHeld, "reconnect attach intercepted");
+        Atomics.load = ((typedArray: Int32Array, index: number) => {
+          const value = realLoad(typedArray, index);
+          if (
+            !cancelQueued &&
+            typedArray.buffer === identity.sab &&
+            index === WORD_ATTACH_GENERATION &&
+            value === 2
+          ) {
+            cancelQueued = true;
+            queueMicrotask(() => second.requestCancel());
+          }
+          return value;
+        }) as typeof Atomics.load;
+
+        const pendingRead = second.readv(reader, [new Uint8Array(1)]).then(
+          (count) => ({ ok: true as const, count }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+        held.releaseAttach();
+        const outcome = await hangCap(pendingRead, "cancel between attach ack and publish");
+        expect(cancelQueued).toBe(true);
+        expect(outcome.ok).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error).toBeInstanceOf(VfsErrnoError);
+          expect((outcome.error as VfsErrnoError).errno).toBe(Errno.EINTR);
+        }
+        expect(Atomics.load(ctrl, WORD_CANCEL)).toBe(0);
+        expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+        expect((await hangCap(second.stat("/"), "stat after mid-handoff cancel")).kind).toBe(
+          "directory",
+        );
+        expect(
+          await hangCap(
+            second.writev(writer, [new TextEncoder().encode("z")]),
+            "write after cancel",
+          ),
+        ).toBe(1);
+      } finally {
+        Atomics.load = realLoad;
+        held.releaseAttach();
+        second.close();
+      }
+    },
+    { storage: "memory", worker: held.worker },
+  );
+}, 15_000);
+
 async function verifyHeldRollover(
   filesystem: SharedFilesystem,
   held: ReturnType<typeof createHeldAttachWorker>,
@@ -356,9 +419,16 @@ async function verifyHeldRollover(
     expect(conn.attachGeneration).toBe(expectedNext);
     expect(laneTargetGeneration(identity.sab)).toBe(expectedNext);
     let settled = false;
-    const pendingStat = replacement.stat("/rollover").finally(() => {
-      settled = true;
-    });
+    const pendingStat = replacement.stat("/rollover").then(
+      (value) => {
+        settled = true;
+        return { ok: true as const, value };
+      },
+      (error: unknown) => {
+        settled = true;
+        return { ok: false as const, error };
+      },
+    );
     expect(
       (await hangCap(filesystem.stat("/rollover"), `${label} host stat while held`))?.kind,
     ).toBe("dir");
@@ -367,8 +437,10 @@ async function verifyHeldRollover(
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(seed);
 
     held.releaseAttach();
-    const stat = await hangCap(pendingStat, `${label} replacement stat`);
-    expect(stat.kind).toBe("directory");
+    const outcome = await hangCap(pendingStat, `${label} replacement stat`);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw outcome.error;
+    expect(outcome.value.kind).toBe("directory");
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(expectedNext);
   } finally {
     held.releaseAttach();

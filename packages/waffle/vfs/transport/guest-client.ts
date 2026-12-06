@@ -231,12 +231,12 @@ export class VfsGuestClient {
 
   /** Request signal cancellation on the currently active syscall and wake the kernel. */
   requestCancel(): void {
-    if (!this.attachReady) {
-      if (!this.cancelAttachWait) return;
+    if (this.cancelAttachWait) {
       this.attachCancelled = true;
       this.cancelAttachWait();
       return;
     }
+    if (!this.attachReady) return;
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
   }
@@ -1039,9 +1039,12 @@ export class VfsGuestClient {
     try {
       if (!this.attachReady && !this.checkAttachReady()) {
         await this.waitForAttachAsync();
+        this.finishAttachWait();
       }
       return await fn(inc);
     } finally {
+      this.cancelAttachWait = undefined;
+      this.attachCancelled = false;
       this.inFlight = false;
     }
   }
@@ -1066,11 +1069,19 @@ export class VfsGuestClient {
     const cancel = Promise.withResolvers<void>();
     this.attachCancelled = false;
     this.cancelAttachWait = cancel.resolve;
-    try {
-      await this.pollAttachReadyAsync(cancel.promise);
-    } finally {
-      this.cancelAttachWait = undefined;
-      this.attachCancelled = false;
+    await this.pollAttachReadyAsync(cancel.promise);
+  }
+
+  /**
+   * Release the local attach-cancel gate right before `fn(inc)` publishes synchronously, so a
+   * `requestCancel()` queued after `checkAttachReady()` cannot slip into `WORD_CANCEL` early.
+   */
+  private finishAttachWait(): void {
+    const cancelled = this.attachCancelled;
+    this.cancelAttachWait = undefined;
+    this.attachCancelled = false;
+    if (cancelled) {
+      throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
     }
   }
 
