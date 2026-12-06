@@ -99,13 +99,26 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "refused startup disposal",
     "kernel startup without exit proof",
     "kernel exit proof deadline",
+    "shutdown deadline waits for exit proof",
+    "refused startup without exit proof",
   ];
+  await page.reload();
+  reports.push(
+    ...(await page.evaluate(async () => {
+      const path = "/worker-exit.js";
+      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
+      return [
+        await fixture.kernelExitWithoutProof(),
+        await fixture.kernelShutdownDeadlineWaitsForExitProof(),
+      ];
+    })),
+  );
   await page.reload();
   reports.push(
     await page.evaluate(async () => {
       const path = "/worker-exit.js";
       const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
-      return fixture.kernelExitWithoutProof();
+      return fixture.refusedStartupWithoutExitProof();
     }),
   );
   const failures = reports.flatMap((report, index) =>

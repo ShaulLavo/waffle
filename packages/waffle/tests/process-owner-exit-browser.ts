@@ -71,6 +71,19 @@ function observeExitHint(prefix: string) {
   };
 }
 
+function settledOutcome(pending: Promise<void>): { done?: boolean; error?: unknown } {
+  const outcome: { done?: boolean; error?: unknown } = {};
+  void pending.then(
+    () => (outcome.done = true),
+    (error: unknown) => Object.assign(outcome, { done: true, error }),
+  );
+  return outcome;
+}
+
+function rootLaneCount(ledger: SharedMemoryLedger): number {
+  return ledger.snapshot().holders.filter(({ label }) => label === "filesystem-root").length;
+}
+
 /**
  * A runtime whose `workers.fs` fixture stands in for the kernel Worker the runtime starts by
  * itself: the fixture runs the real kernel, so its lanes went only to the runtime's own Worker.
@@ -80,8 +93,13 @@ function runtimeWithKernel(
   worker: Worker,
   platform: ReturnType<typeof boundedLedger>["platform"],
   embedder = false,
+  filesystem?: { readonly shutdownTimeoutMs?: number },
 ) {
-  const options = { sharedMemory: platform, workers: { fs: () => worker } };
+  const options = {
+    sharedMemory: platform,
+    workers: { fs: () => worker },
+    ...(filesystem ? { filesystem } : {}),
+  };
   if (embedder) return createRuntime(options);
   const handOut = SharedFilesystem.prototype.handOutLanes;
   SharedFilesystem.prototype.handOutLanes = () => {};
@@ -397,19 +415,10 @@ export async function kernelExitWithoutProof() {
   };
   const guard = Symbol.for("waffle.runtime.owner");
   const pageOwner = Reflect.get(globalThis, guard);
-  const lanes = () =>
-    ledger.snapshot().holders.filter(({ label }) => label === "filesystem-root").length;
+  const lanes = () => rootLaneCount(ledger);
   const before = lanes();
-  const settled = (pending: Promise<void>) => {
-    const outcome: { done?: boolean; error?: unknown } = {};
-    void pending.then(
-      () => (outcome.done = true),
-      (error: unknown) => Object.assign(outcome, { done: true, error }),
-    );
-    return outcome;
-  };
   const disposed = runtime.dispose();
-  const first = settled(disposed);
+  const first = settledOutcome(disposed);
   try {
     await until(() => !!first.done, "Disposal waited indefinitely for kernel exit proof");
     const unproven = {
@@ -418,7 +427,7 @@ export async function kernelExitWithoutProof() {
       guardHeld: Reflect.get(globalThis, guard) === pageOwner,
     };
     // The first rejection lets the lock manager answer: the proof is late, not lost.
-    const again = settled(runtime.dispose());
+    const again = settledOutcome(runtime.dispose());
     locks.query = query;
     reply.resolve();
     await until(
@@ -457,6 +466,128 @@ export function kernelStartupWithoutExitProof() {
     };
   } finally {
     Reflect.deleteProperty(navigator, "locks");
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
+/**
+ * @browserEntry Without Web Locks, a refused startup terminates the kernel once, sends nothing
+ * after termination, reports unproven exit on disposal, and keeps backing and the page guard.
+ */
+export async function refusedStartupWithoutExitProof() {
+  const { platform, ledger } = boundedLedger();
+  const worker = new Worker("/fs-worker.js", { type: "module" });
+  const send = worker.postMessage;
+  const stop = worker.terminate.bind(worker);
+  const events: string[] = [];
+  worker.postMessage = (...args: [message: { type: string }, transfer?: unknown]) => {
+    events.push(args[0].type);
+    Reflect.apply(send, worker, args);
+  };
+  worker.terminate = () => {
+    events.push("terminate");
+    stop();
+  };
+  Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
+  try {
+    const runtime = createRuntime({
+      sharedMemory: platform,
+      filesystem: { shutdownTimeoutMs: 50 },
+      workers: { fs: () => worker },
+      filesystemBudget: { tmpfsBytes: -1 },
+    });
+    const guard = Symbol.for("waffle.runtime.owner");
+    const owner = Reflect.get(globalThis, guard);
+    const before = rootLaneCount(ledger);
+    const startupError: unknown = await runtime.filesystem.ready().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const disposalError: unknown = await runtime.dispose().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    return {
+      startupRefused: /Invalid tmpfs memory budget/.test(String(startupError)),
+      eventsExact: events.length === 2 && events[0] === "init" && events[1] === "terminate",
+      reportedUnproven:
+        disposalError instanceof Error &&
+        !(disposalError instanceof AggregateError) &&
+        /Kernel Worker exit is unproven/.test(disposalError.message),
+      chargesHeld: before > 0 && rootLaneCount(ledger) === before,
+      guardHeld: Reflect.get(globalThis, guard) === owner,
+    };
+  } finally {
+    Reflect.deleteProperty(navigator, "locks");
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
+/**
+ * @browserEntry A silent kernel past its shutdown deadline waits for exit proof before freeing
+ * backing and the page guard, then reports the original shutdown loss once proof arrives.
+ */
+export async function kernelShutdownDeadlineWaitsForExitProof() {
+  const { platform, ledger } = boundedLedger();
+  const worker = new Worker("/fs-worker.js", { type: "module" });
+  const send = worker.postMessage;
+  const stop = worker.terminate.bind(worker);
+  const locks = navigator.locks;
+  const query = locks.query;
+  const releaseQuery = Promise.withResolvers<void>();
+  let disposeWithheld = false;
+  let stopRequested = false;
+  let queryPaused = false;
+  worker.postMessage = (...args: [message: { type: string }, transfer?: unknown]) => {
+    if (args[0].type === "dispose") {
+      disposeWithheld = true;
+      return;
+    }
+    Reflect.apply(send, worker, args);
+  };
+  worker.terminate = () => {
+    stopRequested = true;
+    locks.query = () => {
+      queryPaused = true;
+      return releaseQuery.promise.then(() => query.call(locks));
+    };
+    stop();
+  };
+  const runtime = runtimeWithKernel(worker, platform, false, { shutdownTimeoutMs: 50 });
+  const guard = Symbol.for("waffle.runtime.owner");
+  await runtime.filesystem.ready();
+  const pageOwner = Reflect.get(globalThis, guard);
+  const before = rootLaneCount(ledger);
+  const disposed = runtime.dispose();
+  const outcome = settledOutcome(disposed);
+  try {
+    await until(
+      () => stopRequested && queryPaused,
+      "Shutdown deadline did not request stop and reach the exit proof query",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const beforeProof = {
+      disposeWithheld,
+      pendingBeforeProof: !outcome.done,
+      chargesHeldBeforeProof: before > 0 && rootLaneCount(ledger) === before,
+      guardHeldBeforeProof: Reflect.get(globalThis, guard) === pageOwner,
+    };
+    locks.query = query;
+    releaseQuery.resolve();
+    await until(() => !!outcome.done, "Disposal did not finish after late exit proof");
+    return {
+      ...beforeProof,
+      lanesReturned: rootLaneCount(ledger) === 0,
+      guardReleased: !Reflect.has(globalThis, guard),
+      reportedShutdownLoss:
+        outcome.error instanceof Error &&
+        /answered nothing/.test(outcome.error.message) &&
+        /may be lost/.test(outcome.error.message),
+    };
+  } finally {
+    locks.query = query;
+    releaseQuery.resolve();
+    await disposed.catch(() => {});
     Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
   }
 }

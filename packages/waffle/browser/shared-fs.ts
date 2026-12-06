@@ -707,6 +707,9 @@ export class SharedFilesystem {
     } catch (error) {
       abort?.();
       stopAfterFailure(error, () => this.stopWorkers());
+      // Construction throws with no instance left to retire; report an unproven stop directly.
+      if (!this.kernelStopped)
+        throw new FilesystemStartupStopError(error, new Error("Kernel Worker exit is unproven"));
       throw error;
     }
   }
@@ -845,10 +848,9 @@ export class SharedFilesystem {
     this.chargedLanes.delete(identity.pid);
     const exposed = this.exposedPids.delete(identity.pid);
     const posted = this.postedPids.delete(identity.pid);
-    if (!charged) return;
+    if (!unmapped || this.lanesHandedOut || exposed || posted || !charged) return;
     const refund = () => {
-      if (unmapped && !exposed && !posted)
-        for (const lane of charged.lanes) this.releaseLane?.(lane);
+      for (const lane of charged.lanes) this.releaseLane?.(lane);
     };
     if (this.kernelStopped) return refund();
     const exited = () => this.kernelRetirement.promise.then(refund);

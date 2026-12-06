@@ -316,7 +316,11 @@ export class VfsWorkerHostClient {
     this.stopExitWatch();
   }
 
-  /** The facade stopped admission. Browser backing stays owned until its lifetime ends. */
+  /**
+   * The facade stopped admission. Browser backing stays owned until its lifetime ends. Throws
+   * synchronously only when requesting the stop fails; a successful stop without a watch returns
+   * a rejected exit-proof promise.
+   */
   stopOwnedWorker(): void | Promise<void> {
     this.stopping = true;
     try {
@@ -330,7 +334,7 @@ export class VfsWorkerHostClient {
       return;
     }
     const watch = this.lifetimeWatch;
-    if (!watch) throw new Error("Kernel Worker exit is unproven");
+    if (!watch) return Promise.reject(new Error("Kernel Worker exit is unproven"));
     // Settles only on proof or once no proof can come; a caller bounds its own wait on it.
     watch.anchors.expectExit();
     return watch.exited.promise;
