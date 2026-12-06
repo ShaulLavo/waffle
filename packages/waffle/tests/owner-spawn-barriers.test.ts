@@ -2,7 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
-import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
+import {
+  directoryAdmissionVersion,
+  directorySlots,
+  findDirectoryProcess,
+} from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
@@ -585,7 +589,8 @@ test("a refused child's attach rollback runs off the shared admission queue", as
   await until(() => held.rolledBack.length === 1, "the refused child's rollback");
 });
 
-test("a failed descriptor import runs rollback off-queue and blocks confirmation until cleanup finishes", async () => {
+/** Fail a descriptor import after reservation and park its staged rollback behind `undo`. */
+async function parkFailedImport() {
   const undo = Promise.withResolvers<void>();
   const held = heldAttach(() => undo.promise);
   let imported = false;
@@ -599,7 +604,11 @@ test("a failed descriptor import runs rollback off-queue and blocks confirmation
   held.release();
   const first = await f.spawn();
   await until(() => imported, "the failing descriptor import");
-  const firstTransport = f.owner.transport(first.pid);
+  return { f, held, undo, first, firstTransport: f.owner.transport(first.pid) };
+}
+
+test("a failed descriptor import runs rollback off-queue and blocks confirmation until cleanup finishes", async () => {
+  const { f, held, undo, firstTransport } = await parkFailedImport();
   // While rollback is held, an unrelated image's child must still admit immediately.
   const other = await f.client.spawnAsync(f.root.pid, request);
   let admitted = false;
@@ -649,4 +658,30 @@ test("a throwing onAdmitted hook still retires and confirms the reserved child",
   const other = await f.client.spawnAsync(f.root.pid, request);
   await f.owner.admitted(other);
   await until(() => f.launched.some((context) => context.pid === other), "the later launch");
+});
+
+test("disposing the transport broker while failed admission rollback is parked confirms once rollback succeeds", async () => {
+  const { f, held, undo, first, firstTransport } = await parkFailedImport();
+  f.broker.dispose();
+  f.supervisor.dispose();
+  for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+  expect(findDirectoryProcess(f.root, first.pid)).toBeDefined();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
+  undo.resolve();
+  await f.broker.settled();
+  expect(held.rolledBack).toHaveLength(1);
+  expect(f.launched).toEqual([]);
+  // Root was also disposed, so confirming the child retires its orphan row.
+  expect(findDirectoryProcess(f.root, first.pid)).toBeUndefined();
+});
+
+test("a failed rollback during transport broker disposal keeps shared confirmation blocked", async () => {
+  const { f, undo, first, firstTransport } = await parkFailedImport();
+  f.broker.dispose();
+  f.supervisor.dispose();
+  undo.reject(new Error("rollback failed"));
+  await f.broker.settled();
+  expect(f.launched).toEqual([]);
+  expect(findDirectoryProcess(f.root, first.pid)).toBeDefined();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
 });

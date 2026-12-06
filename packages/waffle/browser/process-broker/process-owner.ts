@@ -39,11 +39,13 @@ export interface ProcessOwnerHostOptions {
   readonly kernel?: {
     /** `stopped` runs once the kernel Worker is stopped, or when admission is refused. */
     open(stopped: () => void): SpawnLane;
-    /** Seal the lane in the kernel: a live owner's later requests go unserved. */
-    fence(laneId: number): Promise<void>;
+    /** Seal the lane in the kernel: resolves `true` only on affirmative proof. */
+    fence(laneId: number): Promise<boolean>;
     /** The owner can no longer map the lane: its Worker stopped, or it dropped its view. */
     release(laneId: number): void;
   };
+  /** The authority-lane kernel is proven stopped or refused the lane. */
+  kernelStopped?(): void;
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
   /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
@@ -59,7 +61,7 @@ export interface ProcessOwnerHostOptions {
   settlePorts?(key: number): void;
   report(error: unknown): void;
   /** Runs once, after every internal request promise has already been rejected. */
-  fault(error: unknown, fence: Promise<void>): void;
+  fault(error: unknown, fence: Promise<boolean>): void;
 }
 
 const defaultOwnerWorker = (): Worker =>
@@ -126,7 +128,8 @@ export class ProcessOwnerHost {
   private worker?: Worker;
   /** The authority lane's id once opened; the lane is sealed in the kernel at most once. */
   private kernelLane?: number;
-  private kernelFence?: Promise<void>;
+  private kernelFence?: Promise<boolean>;
+  private kernelDone = false;
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   /** Structured clones share the backing, but the ledger observes the page's wrapper. */
@@ -431,14 +434,26 @@ export class ProcessOwnerHost {
     void this.fenceKernel().catch(() => {});
   }
 
+  /** True once no authority lane was opened, or the kernel acknowledged its fence or stopped. */
+  get kernelFenced(): boolean {
+    return this.kernelDone || !this.options.kernel || this.kernelLane === undefined;
+  }
+
   /**
    * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
-   * threw. At most once. The lane retires once the owner is also proven to have let go of it.
+   * threw. At most once. Resolves `true` only on affirmative proof from the authority lane.
    */
-  fenceKernel(): Promise<void> {
+  fenceKernel(): Promise<boolean> {
     const lane = this.kernelLane;
     const kernel = this.options.kernel;
-    this.kernelFence ??= lane === undefined || !kernel ? Promise.resolve() : kernel.fence(lane);
+    if (lane === undefined || !kernel) {
+      this.kernelDone = true;
+      return Promise.resolve(true);
+    }
+    this.kernelFence ??= kernel.fence(lane).then((fenced) => {
+      if (fenced) this.kernelDone = true;
+      return fenced || this.kernelDone;
+    });
     return this.kernelFence;
   }
 
@@ -679,6 +694,7 @@ export class ProcessOwnerHost {
     // A kernel already stopped reports so inside `open`: the proof follows the lane message.
     const opening = { done: false, stopped: false };
     const lane = kernel.open(() => {
+      this.kernelDone = true;
       if (opening.done) this.kernelStopped();
       else opening.stopped = true;
     });
@@ -696,14 +712,17 @@ export class ProcessOwnerHost {
    * waits on this, so a send that fails is an owner fault.
    */
   private kernelStopped(): void {
-    if (this.faulted || this.disposed || !this.worker) return;
-    try {
-      this.send(this.worker, { type: "kernel-stopped" }, []);
-    } catch (error) {
-      this.enterFault(
-        new ProcessOwnerFault(`process owner kernel message failed: ${String(error)}`),
-      );
+    this.kernelDone = true;
+    if (!this.faulted && !this.disposed && this.worker) {
+      try {
+        this.send(this.worker, { type: "kernel-stopped" }, []);
+      } catch (error) {
+        this.enterFault(
+          new ProcessOwnerFault(`process owner kernel message failed: ${String(error)}`),
+        );
+      }
     }
+    this.options.kernelStopped?.();
   }
 
   private message(message: OwnerPageMessage): void {
@@ -818,7 +837,9 @@ export class ProcessOwnerHost {
     for (const directory of directories) wakeDirectory(directory);
     // Fail every internal request at once, before any teardown can join one of them.
     for (const request of this.takeRequests()) request.reject(error);
-    this.options.fault(error, this.fenceKernel());
+    const fence = this.fenceKernel();
+    void fence.catch(() => {});
+    this.options.fault(error, fence);
   }
 }
 

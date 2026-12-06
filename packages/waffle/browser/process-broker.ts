@@ -207,7 +207,6 @@ export class BrowserProcessBroker {
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
-      knownPid: (rootPid, pid) => this.rootDirectories.knows(rootPid, pid),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();

@@ -75,8 +75,12 @@ export interface ProcessFilesystem {
    * then on no record the lane cloned can still be live.
    */
   openSpawnLane?(stopped: () => void): SpawnLane;
-  /** Seal the authority lane, join its in-flight request and reap what it left pending. */
-  fenceSpawnLane?(laneId: number): Promise<void>;
+  /**
+   * Seal the authority lane, join its in-flight request and reap what it left pending.
+   * Resolves `true` only once the kernel affirmatively acknowledged the fence, refused the lane,
+   * or stopped; resolves `false` when the fence went unproven.
+   */
+  fenceSpawnLane?(laneId: number): Promise<boolean>;
   /** The process owner can no longer map the authority lane. */
   releaseSpawnLane?(laneId: number): void;
   connect(

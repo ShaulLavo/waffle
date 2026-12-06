@@ -36,8 +36,6 @@ export interface OwnerRootsHost {
   releasePipe(reservation: PipeReservation): void;
   /** The page's pipe registry of the served root `rootPid`. */
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
-  /** Whether the page knows `pid` under `rootPid`: as a root, or by its published row. */
-  knownPid(rootPid: number, pid: number): boolean;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
   admit(
@@ -73,7 +71,6 @@ export class OwnerRoots {
     { readonly registry: PipePublicationRegistry; readonly transport: WorkerProcessTransport }
   >();
   private readonly sweptRoots = new Set<number>();
-  private fenceSettled = false;
   private fenceReported = false;
   /** Runtime-root and command-root images, registered once per root. */
   private readonly images = new Map<
@@ -119,6 +116,7 @@ export class OwnerRoots {
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
+      kernelStopped: () => this.sweepPending(),
       launch: (payload) => this.receipts.receive(payload),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
@@ -189,7 +187,6 @@ export class OwnerRoots {
         this.broker.report(fenceError);
       }
     }
-    this.fenceSettled = true;
     this.sweepPending();
   }
 
@@ -294,16 +291,10 @@ export class OwnerRoots {
   }
 
   /**
-   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
-   * admission, fence its kernel lane, settle every receipt, then tear the process layer down
-   * as runtime disposal does, so every running process retires and releases its filesystem
-   * identity, report the fault, and forget every root the dead owner served.
-   */
-  /**
    * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; only turn C
-   * publishes its directory row. A fault between them leaves a pid no row, root or receipt
-   * names, which the suspension walk never visits: revoke it, releasing its ring holds, and
-   * collect its enrollment.
+   * publishes its directory row. A fault or disposal between them leaves a pid no row, root or
+   * receipt names, which the suspension walk never visits: revoke it, releasing its ring holds,
+   * and collect its enrollment once both the owner stop and authority-lane fence are proven.
    */
   private capturePendingSweeps(): void {
     for (const [rootPid, root] of this.roots) {
@@ -314,8 +305,8 @@ export class OwnerRoots {
   }
 
   private sweepPending(): void {
-    // A stopped owner enrolls nothing more; one whose stop failed may still be running.
-    if (!this.fenceSettled || this.host.stopFailure) return;
+    // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
+    if (!this.host.kernelFenced || this.host.stopFailure) return;
     for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
       this.pendingSweeps.delete(rootPid);
       this.sweptRoots.add(rootPid);
@@ -333,7 +324,6 @@ export class OwnerRoots {
     if (
       pid === rootPid ||
       this.receipts.knows(pid) ||
-      this.broker.knownPid(rootPid, pid) ||
       findDirectoryProcess(transport, pid) !== undefined
     )
       return;
@@ -345,6 +335,12 @@ export class OwnerRoots {
     }
   }
 
+  /**
+   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
+   * admission, fence its kernel lane, settle every receipt, then tear the process layer down
+   * as runtime disposal does, so every running process retires and releases its filesystem
+   * identity, report the fault, and forget every root the dead owner served.
+   */
   private enterFault(error: unknown): void {
     this.failure = error;
     void (async () => {

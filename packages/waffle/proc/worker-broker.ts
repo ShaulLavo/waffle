@@ -149,8 +149,8 @@ export class WorkerProcessBroker {
   /** One root per active directory, not one tombstone per historical process. */
   private readonly directories = new Map<string, WorkerProcessTransport>();
   private readonly failedCleanup = new Set<number>();
-  /** Reserved children whose post-reservation failure cleanup is running off-queue. */
-  private readonly pendingAdmittedFailure = new Map<number, { quiescent: boolean }>();
+  /** Reserved children whose post-reservation failure cleanup owns rollback and resource discard. */
+  private readonly pendingAdmittedCleanup = new Set<number>();
   /**
    * The admitted exec request that owns each process's command handoff, until that request
    * confirms it or settles without a replacement. A replayed or refused request for the same
@@ -401,11 +401,6 @@ export class WorkerProcessBroker {
   }
   private confirmQuiescentTransport(supervisor: ProcessSupervisor, pid: number): void {
     if (this.disposed) return;
-    const pending = this.pendingAdmittedFailure.get(pid);
-    if (pending) {
-      pending.quiescent = true;
-      return;
-    }
     const transport = this.transports.get(pid);
     if (!transport || this.failedCleanup.has(pid)) return;
     confirmWorkerProcessJob(transport);
@@ -832,11 +827,12 @@ export class WorkerProcessBroker {
   ): SpawnRefusal {
     this.trace(transport, "rejected", reason);
     const state = workerProcessState(transport);
-    this.failedCleanup.add(state.pid);
-    const pending = { quiescent: false };
-    this.pendingAdmittedFailure.set(state.pid, pending);
+    const ready = Promise.withResolvers<void>();
+    ready.promise.catch(() => {});
+    this.pendingAdmittedCleanup.add(state.pid);
+    this.supervisor!.registerProcessQuiescence(state.pid, ready.promise);
     const cleanup = this.cleanupTransfer(transport, () =>
-      this.rejectAdmitted(transport, error, codec, receipt, pending),
+      this.rejectAdmitted(transport, error, codec, receipt, ready),
     );
     cleanup.catch(() => {});
     return { error, cleanup };
@@ -900,7 +896,6 @@ export class WorkerProcessBroker {
     for (const job of Array.from(supervisor.table.jobValues()))
       supervisor.reconcileCollectedJob(job.id);
     for (const [pid, transport] of this.transports) {
-      if (this.pendingAdmittedFailure.has(pid)) continue;
       const record = supervisor.get(pid);
       try {
         const state = workerProcessState(transport);
@@ -1044,18 +1039,27 @@ export class WorkerProcessBroker {
     error: unknown,
     codec: WorkerDescriptorCodec | undefined,
     receipt: SpawnReceipt,
-    pending: { quiescent: boolean },
+    ready: { resolve(): void; reject(error: unknown): void },
   ): Promise<void> {
     const state = workerProcessState(transport);
     // Discard is idempotent with imported descriptions released by failStart.
     const errors = (await this.rollbackAttach(receipt)).concat(
       this.discardResources(transport, codec),
     );
-    this.pendingAdmittedFailure.delete(state.pid);
-    if (errors.length === 0) this.failedCleanup.delete(state.pid);
+    this.pendingAdmittedCleanup.delete(state.pid);
+    if (errors.length === 0) {
+      transport.bindings = [];
+      transport.resources = [];
+      ready.resolve();
+    } else {
+      this.failedCleanup.add(state.pid);
+      ready.reject(
+        errors.length === 1
+          ? errors[0]
+          : new AggregateError(errors, "Spawn transfer cleanup failed"),
+      );
+    }
     this.supervisor!.failStart(state.pid, error);
-    if (errors.length === 0 && pending.quiescent)
-      this.confirmQuiescentTransport(this.supervisor!, state.pid);
     if (transport.commandTransfer) this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
   }
   /** An unadmitted child's cleanup, after its refusal was published. */
@@ -1164,7 +1168,7 @@ export class WorkerProcessBroker {
     }
     this.pump();
     for (const [pid, transport] of this.transports) {
-      if (transport.resources.length === 0) {
+      if (transport.resources.length === 0 || this.pendingAdmittedCleanup.has(pid)) {
         wakeWorkerProcess(transport);
         continue;
       }
@@ -1183,7 +1187,7 @@ export class WorkerProcessBroker {
     this.transports.clear();
     this.directories.clear();
     this.failedCleanup.clear();
-    this.pendingAdmittedFailure.clear();
+    this.pendingAdmittedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
   }

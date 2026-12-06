@@ -482,7 +482,7 @@ for (const stop of ["dispose", "fault"] as const) {
   test(`an owner ${stop} returns its authority lane and charge, and the embedder keeps its filesystem`, async () => {
     const { fs, fake, charges } = await ledgerRealm();
     const worker = forgetfulOwnerWorker();
-    let fenced: Promise<void> | undefined;
+    let fenced: Promise<boolean> | undefined;
     const host = new ProcessOwnerHost({
       ...pipeFreeOwnerHost,
       worker: () => worker as unknown as Worker,

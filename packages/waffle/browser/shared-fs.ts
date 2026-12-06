@@ -916,22 +916,30 @@ export class SharedFilesystem {
   /**
    * Seal the lane in the kernel once the owner is stopping, even if its terminate threw: a
    * live owner's later requests go unserved. Join its in-flight request and reap the records it
-   * left pending. Only the kernel's acknowledgement counts as the kernel letting go: a fence it
-   * never answered leaves the lane to the kernel Worker's termination. At most once.
+   * left pending. Only the kernel's acknowledgement, refusal, or Worker stop counts as proof:
+   * a fence it never answered resolves `false` and leaves the lane to the kernel Worker's
+   * termination. At most once.
    */
-  async fenceSpawnLane(laneId: number): Promise<void> {
+  async fenceSpawnLane(laneId: number): Promise<boolean> {
     const lane = this.authorityLanes.get(laneId);
-    if (!lane || lane.fenced) return;
-    lane.fenced = true;
-    if ((await lane.admission) !== "admitted" || lane.kernelDone) return;
+    if (!lane) return this.kernelStopped;
+    if (lane.kernelDone) return true;
+    return (lane.fence ??= this.runSpawnLaneFence(lane));
+  }
+
+  private async runSpawnLaneFence(lane: AuthorityLane): Promise<boolean> {
+    const admission = await lane.admission;
+    if (lane.kernelDone) return true;
+    if (admission !== "admitted") return false;
     try {
-      await this.track(this.host.fenceSpawnLane(laneId));
+      await this.track(this.host.fenceSpawnLane(lane.laneId));
     } catch {
       // Unproven: the kernel may still hold the lane's records until its Worker is terminated.
-      return;
+      return lane.kernelDone;
     }
     lane.kernelDone = true;
     this.retireAuthorityLane(lane);
+    return true;
   }
 
   /**
@@ -1690,8 +1698,8 @@ interface AuthorityLane {
   readonly laneId: number;
   readonly sab: SharedArrayBuffer;
   admission?: Promise<LaneAdmission>;
-  /** The owner's host asked the kernel to seal it. */
-  fenced?: boolean;
+  /** The single in-flight or settled fence request for this lane. */
+  fence?: Promise<boolean>;
   /** The owner let go: it was terminated, or it dropped its view. */
   ownerDone: boolean;
   /** The kernel let go: it refused the lane, acknowledged its fence, or was terminated. */
