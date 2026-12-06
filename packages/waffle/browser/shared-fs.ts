@@ -27,6 +27,7 @@ import {
   VFS_LANE_BYTES,
   VfsError,
   allocateVfsIdentity,
+  beginLaneAttach,
   createIdentityAllocator,
   createOwnerStatesBuffer,
   createProcessVfsIdentity,
@@ -36,6 +37,7 @@ import {
   getVfsDescriptor,
   isVfsIdentityRevoked,
   isVfsTemplateRevoked,
+  laneTargetGeneration,
   reapVfsIdentity,
   revokeVfsIdentity,
   waitForVfsQuiescence,
@@ -845,6 +847,13 @@ export class SharedFilesystem {
     void charged.kernel?.then(refund, stopped);
   }
 
+  /**
+   * Connect a guest client to `identity`'s lane. Connecting the same identity again replaces
+   * the previous connection: the kernel retires and interrupts the previous attachment, joins
+   * its active request, and only then acknowledges the replacement so the new guest does not
+   * publish before handoff completes. The caller must ensure the previous client is gone
+   * first — closing its port alone does not cancel an async JS call sharing the same lane.
+   */
   connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
@@ -852,18 +861,26 @@ export class SharedFilesystem {
     const staged = this.stagedPorts.get(identity.laneId);
     if (staged) {
       this.stagedPorts.delete(identity.laneId);
-      return { ...identity, port: staged };
+      return { ...identity, port: staged, attachGeneration: laneTargetGeneration(identity.sab) };
     }
     const channel = new MessageChannelConstructor();
+    const attachGeneration = beginLaneAttach(identity.sab);
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
     this.postingLane(identity);
     void this.host
-      .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
+      .attachGuestLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        identity.caller,
+        attachGeneration,
+      )
       .catch(() => {
-        revokeVfsIdentity(identity);
+        if (laneTargetGeneration(identity.sab) === attachGeneration) revokeVfsIdentity(identity);
       });
-    return { ...identity, port: channel.port2 };
+    return { ...identity, port: channel.port2, attachGeneration };
   }
 
   /**
@@ -901,6 +918,7 @@ export class SharedFilesystem {
         ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
         : [];
       attaching = true;
+      const attachGeneration = beginLaneAttach(identity.sab);
       this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
@@ -910,6 +928,7 @@ export class SharedFilesystem {
         keptFds.length ? "adopt" : "create",
         source.pid,
         source.caller,
+        attachGeneration,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -962,6 +981,7 @@ export class SharedFilesystem {
     };
     try {
       attaching = true;
+      const attachGeneration = beginLaneAttach(identity.sab);
       this.postingLane(identity);
       await this.host.attachSpawnedLane(
         identity.laneId,
@@ -971,6 +991,7 @@ export class SharedFilesystem {
         child.cloned ? "adopt" : "create",
         child.parentPid,
         child.parentCaller,
+        attachGeneration,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -1062,14 +1083,23 @@ export class SharedFilesystem {
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
     const channel = new MessageChannelConstructor();
+    const attachGeneration = beginLaneAttach(sibling.sab);
     this.postingLane(sibling);
     void this.host
-      .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
+      .attachGuestLane(
+        sibling.laneId,
+        sibling.pid,
+        sibling.sab,
+        channel.port1,
+        sibling.caller,
+        attachGeneration,
+      )
       .catch(() => {
+        if (laneTargetGeneration(sibling.sab) !== attachGeneration) return;
         this.forgetSibling(sibling);
         wakeVfsLaneLost(sibling);
       });
-    return { ...sibling, port: channel.port2 };
+    return { ...sibling, port: channel.port2, attachGeneration };
   }
 
   detachSibling(sibling: VfsIdentity): void {

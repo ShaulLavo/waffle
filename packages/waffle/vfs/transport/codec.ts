@@ -303,3 +303,62 @@ export function decodeTwoPaths(payload: Uint8Array): readonly [Uint8Array, Uint8
   }
   return [payload.subarray(4, 4 + firstLen), payload.subarray(4 + firstLen)];
 }
+
+export function decodeAppendReply(reply: { readonly res: bigint; readonly payload: Uint8Array }): {
+  readonly written: number;
+  readonly offset: number;
+} {
+  const end = new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true);
+  return { written: Number(reply.res), offset: Number(end) };
+}
+
+export function encodePollFds(
+  fds: readonly { readonly fd: number; readonly events: number }[],
+): Uint8Array {
+  const payload = new Uint8Array(fds.length * 8);
+  const v = new DataView(payload.buffer);
+  for (let i = 0; i < fds.length; i++) {
+    v.setInt32(i * 8, fds[i]!.fd, true);
+    v.setInt32(i * 8 + 4, fds[i]!.events, true);
+  }
+  return payload;
+}
+
+export function decodePollResults(res: {
+  readonly res: bigint;
+  readonly payload: Uint8Array;
+}): readonly { readonly fd: number; readonly revents: number }[] {
+  const count = Number(res.res);
+  const out: { readonly fd: number; readonly revents: number }[] = [];
+  const rv = new DataView(res.payload.buffer, res.payload.byteOffset, count * 8);
+  for (let i = 0; i < count; i++) {
+    out.push({ fd: rv.getInt32(i * 8, true), revents: rv.getInt32(i * 8 + 4, true) });
+  }
+  return out;
+}
+
+export function decodeFdPair(payload: Uint8Array): readonly [number, number] {
+  const v = new DataView(payload.buffer, payload.byteOffset, 8);
+  return [v.getInt32(0, true), v.getInt32(4, true)];
+}
+
+export function encodeSendMsgPayload(data: Uint8Array, fds: readonly number[]): Uint8Array {
+  const header = 4 + fds.length * 4;
+  const payload = new Uint8Array(header + data.byteLength);
+  const v = new DataView(payload.buffer);
+  v.setUint32(0, fds.length, true);
+  for (let i = 0; i < fds.length; i++) v.setInt32(4 + i * 4, fds[i]!, true);
+  payload.set(data, header);
+  return payload;
+}
+
+export function decodeRecvMsgPayload(payload: Uint8Array): {
+  readonly data: Uint8Array;
+  readonly fds: readonly number[];
+} {
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const fdCount = v.getUint32(0, true);
+  const fds: number[] = [];
+  for (let i = 0; i < fdCount; i++) fds.push(v.getInt32(4 + i * 4, true));
+  return { data: payload.slice(4 + fdCount * 4), fds };
+}
