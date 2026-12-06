@@ -657,6 +657,113 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
   `);
 });
 
+test("runtime.run returns its child's filesystem lane before resolving when the kernel exit lags", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const {SharedFilesystem}=await import(${url("../browser/shared-fs.ts")});
+    const {ProcessImages}=await import(${url("../browser/process-broker/process-images.ts")});
+    const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const attachSpawnedLane=VfsWorkerHostClient.prototype.attachSpawnedLane;
+    const exitProcess=VfsWorkerHostClient.prototype.exitProcess;
+    const releaseLanes=SharedFilesystem.prototype.releaseLanes;
+    const stopNativeResources=ProcessImages.prototype.stopNativeResources;
+    const gate=Promise.withResolvers();
+    let childPid;
+    let gated=0;
+    let ackDelivered=false;
+    let childReleased=0;
+    let releasedBeforeAck=false;
+    VfsWorkerHostClient.prototype.attachSpawnedLane=function(laneId,pid,...rest){
+      childPid=pid;
+      return attachSpawnedLane.call(this,laneId,pid,...rest);
+    };
+    VfsWorkerHostClient.prototype.exitProcess=function(pid){
+      const pending=exitProcess.call(this,pid);
+      if (childPid!==undefined&&pid===childPid) {
+        gated++;
+        return pending.then(()=>gate.promise).then(()=>{ ackDelivered=true; });
+      }
+      return pending;
+    };
+    SharedFilesystem.prototype.releaseLanes=function(identity,unmapped){
+      if (childPid!==undefined&&identity.pid===childPid) {
+        childReleased++;
+        if (!ackDelivered) releasedBeforeAck=true;
+      }
+      return releaseLanes.call(this,identity,unmapped);
+    };
+    ProcessImages.prototype.stopNativeResources=function(child){
+      const pending=stopNativeResources.call(this,child);
+      if (childPid!==undefined&&child.filesystem?.pid===childPid) {
+        void pending.finally(()=>setImmediate(()=>gate.resolve()));
+      }
+      return pending;
+    };
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
+    const before=lanes();
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.equal(gated,1);
+    assert.equal(ackDelivered,true);
+    assert.equal(childReleased,1);
+    assert.equal(releasedBeforeAck,false);
+    assert.equal(lanes(),before);
+    await runtime.dispose();
+  `);
+});
+
+test("a filesystem lane collected before its kernel exit resolves still returns its charge", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
+    const {collectGarbage}=await import(${url("./collect-garbage.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const exitProcess=VfsWorkerHostClient.prototype.exitProcess;
+    const gate=Promise.withResolvers();
+    let heldPid;
+    VfsWorkerHostClient.prototype.exitProcess=function(pid){
+      const pending=exitProcess.call(this,pid);
+      if (heldPid===undefined&&pid>=2) {
+        heldPid=pid;
+        return gate.promise.then(()=>pending);
+      }
+      return pending;
+    };
+    const {SharedFilesystem}=await import(${url("../browser/shared-fs.ts")});
+    const reservations=globalThis[Symbol.for("waffle.shared-memory.ledger")].openRuntime(platform);
+    const fs=new SharedFilesystem({storage:"memory"},undefined,reservations);
+    await fs.ready();
+    const lanes=()=>reservations.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
+    const before=lanes();
+    let ref;
+    {
+      const identity=fs.createPrivateIdentity();
+      ref=new WeakRef(identity.sab);
+      fs.reap(identity);
+      fs.releaseLanes(identity,true);
+    }
+    assert.equal(lanes(),before+1);
+    assert.ok(await collectGarbage(()=>ref.deref()===undefined),"unreferenced lane was collected before kernel exit");
+    gate.resolve();
+    await fs.drain();
+    assert.equal(lanes(),before);
+    await fs.dispose();
+    reservations.dispose();
+  `);
+});
+
 /**
  * Every way the process service, or a record that names a process directory, leaves the
  * runtime. Each one latches before the hand-out, and the command roots' buffers then stay
@@ -906,6 +1013,7 @@ for (const latched of [false, true])
       commandRootScript(
         "none",
         `
+        const {collectGarbage}=await import(${JSON.stringify(new URL("./collect-garbage.ts", import.meta.url).href)});
         // Hold the owner's root-retired receipts until the root has left the runtime's roots.
         const settle=Reflect.get(owner,"settleRelease");
         const held=[];
@@ -914,7 +1022,7 @@ for (const latched of [false, true])
         assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
         while (!held.length) await new Promise((resolve)=>setTimeout(resolve,5));
         assert.deepEqual(Reflect.get(broker,"commands").roots(),[]);
-        ${latched ? "await runtime.processes();" : ""}
+        ${latched ? "await runtime.processes();" : "await collectGarbage();"}
         owner.settleRelease=settle;
         for (const release of held) release();
         await settled();

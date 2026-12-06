@@ -7,8 +7,10 @@
 // reports one of its two endpoints), `duplicate-role` (`target 0` twice and no `client 0`), `no-cpu`
 // (an endpoint without a CPU sample), `short-transfer` (the header states the request, the up1 row
 // moved 64 MiB), `no-workload` (no window or size stated) or `rejected`. BENCH_STUB_SERVER and BENCH_STUB_WINDOW make it report another server or window than
-// it was asked for.
-import { serverRole } from "../support/role.ts";
+// it was asked for. BENCH_STUB_LOG names a file that each run appends the server artifact settings
+// it received to, one JSON line per run.
+import { appendFileSync } from "node:fs";
+import { nativeRole } from "../support/role.ts";
 
 const scenarios = ["up1", "latency"];
 const endpoint = (role: string, mainCores = 0.4, seconds = 1) => ({ role, seconds, mainCores });
@@ -84,18 +86,20 @@ const variants: Record<string, unknown> = {
   "no-workload": { scenarios, rows: good.rows, window: undefined, gib: undefined },
   rejected: { scenarios, rows: [], rejected: "stub rejection" },
 };
-// The identity bench/run.ts reports: the selected role, or the one BENCH_STUB_SERVER selects in its
-// place, and the default window unless BENCH_STUB_WINDOW overrides it.
-const role = serverRole({
-  ...process.env,
-  WAFFLE_RELAY_CONFORMANCE_SERVER:
-    process.env.BENCH_STUB_SERVER ?? process.env.WAFFLE_RELAY_CONFORMANCE_SERVER,
-});
 const identity = {
-  ...role,
+  ...nativeRole,
+  server: process.env.BENCH_STUB_SERVER ?? nativeRole.server,
   window: Number(process.env.BENCH_STUB_WINDOW ?? 262144),
   gib: 1,
 };
+if (process.env.BENCH_STUB_LOG)
+  appendFileSync(
+    process.env.BENCH_STUB_LOG,
+    JSON.stringify({
+      bin: process.env.WAFFLE_RELAY_SERVER_BIN ?? null,
+      image: process.env.WAFFLE_RELAY_SERVER_IMAGE ?? null,
+    }) + "\n",
+  );
 const report = { ...identity, ...(variants[process.env.BENCH_STUB ?? "good"] as object) };
 process.stdout.write(JSON.stringify(report) + "\n");
 process.exit(process.env.BENCH_STUB === "rejected" ? 1 : 0);

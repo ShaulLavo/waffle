@@ -5,7 +5,12 @@ import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
+import {
+  bytes,
+  type BufferCharge,
+  type Headroom,
+  type RuntimeReservations,
+} from "../memory/reservations.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type {
   FilesystemRuntimeOptions,
@@ -101,6 +106,10 @@ export interface SharedFilesystemState {
   readonly lockGrantedAt?: number;
 }
 
+/**
+ * Called with each new state. The filesystem does not wait for a returned promise, and a
+ * rejection from it is the observer's own to report.
+ */
 export type SharedFilesystemStateObserver = (
   state: SharedFilesystemState,
 ) => void | PromiseLike<void>;
@@ -227,10 +236,17 @@ function resolveStorageKind(
   return "memory";
 }
 
+interface ChargedLane {
+  readonly charge: BufferCharge;
+  /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
+  pinned?: SharedArrayBuffer;
+}
+
 /** A process's charged lanes, and the kernel's release of its pid once one was asked for. */
 interface ChargedLanes {
-  readonly lanes: SharedArrayBuffer[];
+  readonly lanes: Map<number, ChargedLane>;
   kernel?: Promise<void>;
+  kernelReleased?: boolean;
 }
 
 // A kernel without exit proof may still map the runtime's lanes after native termination.
@@ -494,9 +510,10 @@ export class SharedFilesystem {
   /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
   /**
-   * Ledger lanes by the VFS pid whose Workers they were posted to, held weakly so finalization
-   * stays the backstop, with the kernel's release of that pid once one was asked for.
-   * `releaseLanes` returns them once those Workers have physically stopped and the kernel let go.
+   * Ledger lane charge handles by the VFS pid whose Workers they were posted to, without holding
+   * the buffers strongly so finalization stays the backstop, with the kernel's release of that
+   * pid once one was asked for. `releaseLanes` returns them once those Workers have physically
+   * stopped and the kernel let go.
    */
   private readonly chargedLanes = new Map<number, ChargedLanes>();
   /**
@@ -520,7 +537,6 @@ export class SharedFilesystem {
    * to it leaves the runtime. A `worker` source alone does not say so; tests serve our own kernel.
    */
   private readonly embedderKernel: boolean;
-  private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
   private sealed = false;
@@ -579,9 +595,6 @@ export class SharedFilesystem {
             kind: "fixed-buffer",
             length: bytes(VFS_LANE_BYTES),
           })
-      : undefined;
-    this.releaseLane = reservations
-      ? (sab) => reservations.release("filesystem-root", sab)
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
     this.embedderKernel = embedderKernel;
@@ -783,24 +796,28 @@ export class SharedFilesystem {
 
   /** Record a ledger lane under the process whose Workers will hold it. */
   private chargeLane(identity: VfsIdentity): VfsIdentity {
-    if (!this.releaseLane) return identity;
-    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: [] };
-    charged.lanes.push(identity.sab);
+    const charge = this.reservations?.charge("filesystem-root", identity.sab);
+    if (!charge) return identity;
+    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
+    charged.lanes.set(identity.laneId, { charge });
     this.chargedLanes.set(identity.pid, charged);
-    if (this.lanesHandedOut || this.exposedPids.has(identity.pid))
-      this.reservations?.expose(identity.sab);
+    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) charge.expose();
     return identity;
   }
 
   /**
-   * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
-   * posted, so the lane is never refunded or reused before its receipt. A lane that never reaches
-   * it, such as a command root's, the lane of an exec successor whose clone was refused, or one
-   * whose post the host refuses after disposal or a kernel failure, stays the runtime's own.
+   * `identity`'s lane is posted to the kernel Worker now. Pin the page wrapper while the kernel
+   * may still map it, and for an embedder's own Worker mark it exposed so it never refunds or
+   * reuses before its receipt. A lane that never reaches the kernel, such as a command root's,
+   * an exec successor whose clone was refused, or one whose post the host refuses after disposal
+   * or a kernel failure, stays unpinned and the runtime's own.
    * Callers post in the same synchronous step, so `accepting` is exact.
    */
   private postingLane(identity: VfsIdentity): void {
-    if (!this.embedderKernel || !this.host.accepting) return;
+    if (!this.host.accepting) return;
+    const entry = this.chargedLanes.get(identity.pid)?.lanes.get(identity.laneId);
+    if (entry) entry.pinned = identity.sab;
+    if (!this.embedderKernel) return;
     this.reservations?.expose(identity.sab);
     this.postedPids.add(identity.pid);
   }
@@ -819,7 +836,7 @@ export class SharedFilesystem {
    */
   exposeProcess(pid: number): void {
     this.exposedPids.add(pid);
-    for (const lane of this.chargedLanes.get(pid)?.lanes ?? []) this.reservations?.expose(lane);
+    for (const lane of this.chargedLanes.get(pid)?.lanes.values() ?? []) lane.charge.expose();
   }
 
   /**
@@ -829,7 +846,10 @@ export class SharedFilesystem {
   private kernelReleasing<T>(pid: number, pending: Promise<T>): Promise<T> {
     const charged = this.chargedLanes.get(pid);
     if (charged && !charged.kernel) {
-      charged.kernel = pending.then(() => undefined);
+      charged.kernel = pending.then(() => {
+        charged.kernelReleased = true;
+        for (const lane of charged.lanes.values()) lane.pinned = undefined;
+      });
       charged.kernel.catch(() => {});
     }
     return pending;
@@ -850,9 +870,9 @@ export class SharedFilesystem {
     const posted = this.postedPids.delete(identity.pid);
     if (!unmapped || this.lanesHandedOut || exposed || posted || !charged) return;
     const refund = () => {
-      for (const lane of charged.lanes) this.releaseLane?.(lane);
+      for (const lane of charged.lanes.values()) lane.charge.release();
     };
-    if (this.kernelStopped) return refund();
+    if (this.kernelStopped || charged.kernelReleased) return refund();
     const exited = () => this.kernelRetirement.promise.then(refund);
     if (charged.kernel) void charged.kernel.then(refund, exited);
     else void exited();
@@ -1122,12 +1142,24 @@ export class SharedFilesystem {
   }
 
   reap(identity: VfsIdentity): void {
+    void this.reapProcess(identity).catch(() => {});
+  }
+
+  /**
+   * Reap `identity` and resolve once the kernel has released its process and lanes. A kernel
+   * that never started or is gone has nothing to wait on, as in `quiesce`.
+   */
+  reapProcess(identity: VfsIdentity): Promise<void> {
     reapVfsIdentity(identity);
     this.takeSiblings(identity.pid);
     this.lanes.delete(identity.laneId);
     this.dropStagedPort(identity.laneId);
     const exit = this.kernelReleasing(identity.pid, this.host.exitProcess(identity.pid));
-    void this.track(exit).catch(() => {});
+    const tracked = this.track(exit);
+    void tracked.catch(() => {});
+    if (this.ownershipLost || this._state.status !== "ready" || this.kernelHalted)
+      return Promise.resolve();
+    return this.released(tracked);
   }
 
   /**
@@ -1858,7 +1890,8 @@ export class SharedFilesystem {
   }
 
   private notifyState(): void {
-    void this.onStateChange?.(this._state);
+    const observed = this.onStateChange?.(this._state);
+    if (observed) Promise.resolve(observed).catch(() => {});
   }
 }
 
