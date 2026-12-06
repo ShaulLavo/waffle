@@ -219,7 +219,7 @@ function resolveCommandPath(
     encoding: "utf8",
   }).trim();
   assert.ok(located.length > 0, `Could not resolve executable: ${command}`);
-  return realpathSync(located);
+  return realpathSync(resolve(cwd, located));
 }
 
 function cargoConfigProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
