@@ -49,7 +49,7 @@ function heldQueries(log: string[]) {
 /** Run `request`; its reply is logged when the kernel hands it to the owner. */
 function deliveredReply(host: VfsKernelWorkerHost, request: KernelWorkerRequest, log: string[]) {
   let reply: KernelWorkerResponse | undefined;
-  const done = host.handleRequest(request, 0, async (handled) => {
+  const done = host.handleRequest(request, async (handled) => {
     log.push(`reply ${request.type}`);
     reply = handled.response;
   });

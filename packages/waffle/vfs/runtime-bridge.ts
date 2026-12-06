@@ -153,7 +153,8 @@ const VFS_OWNER_STATE_SLOTS = 4096;
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
 
-function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
+/** One idle lane serving `ownerEpoch`, from `allocateLane` or, without a ledger, fresh. */
+export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
   const sab = allocateLane ? allocateLane() : new SharedArrayBufferConstructor(LANE_TOTAL_BYTES);
   if (sharedArrayBufferByteLength(sab) !== LANE_TOTAL_BYTES)
     throw new RangeError("VFS lane has the wrong size");

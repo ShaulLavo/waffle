@@ -84,17 +84,17 @@ async function fixture() {
     },
   });
   let broker!: BrowserProcessBroker;
-  /** Holds the fault's kernel-port fence while set, keeping fault teardown pending. */
+  /** Holds the fault's kernel-lane fence while set, keeping fault teardown pending. */
   const gates: { fence?: Promise<void>; launch?: Promise<void> } = {};
   const runtime = createRuntime({
     workers: { fs: fsWorker, processOwner: owner.source },
     filesystem: { storage: "memory" },
     processHost: (options) => {
-      const fence = options.filesystem.fenceSpawnPort;
+      const fence = options.filesystem.fenceSpawnLane;
       if (fence)
-        options.filesystem.fenceSpawnPort = async (tag) => {
+        options.filesystem.fenceSpawnLane = async (laneId) => {
           await gates.fence;
-          return fence(tag);
+          return fence(laneId);
         };
       return (broker = new BrowserProcessBroker(options));
     },
@@ -146,8 +146,11 @@ async function fixture() {
             state.pid !== root.pid && readOutcome(state.signals.outcome)?.kind === "exited",
         ),
     );
+  /** Registration and request holds; the authority lane's own hold lives as long as the owner. */
   const ownerBackings = () =>
-    (Reflect.get(owners().host, "ownerBackings") as Map<number, unknown>).size;
+    Array.from(
+      (Reflect.get(owners().host, "ownerBackings") as Map<PropertyKey, unknown>).keys(),
+    ).filter((key) => typeof key !== "symbol").length;
   return {
     runtime,
     owner,

@@ -47,6 +47,7 @@ import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
@@ -158,8 +159,9 @@ async function fixture(
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
       exposeProcess: (pid) => fs.exposeProcess(pid),
-      bindSpawnPort: (port, lost) => fs.bindSpawnPort(port, lost),
-      fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
+      openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
+      fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),
@@ -234,21 +236,26 @@ async function fixture(
   const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  /** Guest lanes the kernel holds; the process owner's authority lane lives as long as the runtime. */
+  const guestLanes = (lanes: Map<number, unknown>) => {
+    const owner = Reflect.get(fs, "authorityLanes") as Map<number, unknown>;
+    return Array.from(lanes.keys()).filter((laneId) => !owner.has(laneId)).length;
+  };
   const lanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "supervisor") as LaneSupervisor, "lanes") as Map<
         number,
         unknown
-      >
-    ).size;
-  /** Lanes the kernel dispatcher still holds an attachment record for. */
+      >,
+    );
+  /** Guest lanes the kernel dispatcher still holds an attachment record for. */
   const dispatcherLanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "dispatcher") as VfsKernelDispatcher, "attached") as Map<
         number,
         unknown
-      >
-    ).size;
+      >,
+    );
 
   /**
    * Spawn and start one guest source image; returns its process client. Its parent reaps it once
@@ -329,7 +336,10 @@ async function fixture(
     return processTable.requireProcess(pid).fds.install(ofd);
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     hooks,
     fs,
     fake,
@@ -435,6 +445,15 @@ test("repeated execs retire every successor and reuse rolled-back lanes", async 
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) await expectExecReleased(f, outcome);
+});
+
+test("an exec clones its successor over the page's host port, not the owner's authority lane", async () => {
+  const f = await fixture();
+  const before = f.spawnCalls();
+  expect(f.alive((await execOnce(f, "retired")).pid)).toBe(false);
+  const after = f.spawnCalls();
+  expect(after.port).toBeGreaterThan(before.port);
+  expect(after.lane).toBe(before.lane);
 });
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */

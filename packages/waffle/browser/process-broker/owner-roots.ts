@@ -72,14 +72,15 @@ export class OwnerRoots {
     const filesystem = options.filesystem;
     this.host = new ProcessOwnerHost({
       ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
-      ...(filesystem.bindSpawnPort
+      // A filesystem with an authority lane serves all three; a missing one fails loudly.
+      ...(filesystem.openSpawnLane
         ? {
-            bindKernel: (port: MessagePort, lost: () => void) =>
-              filesystem.bindSpawnPort!(port, lost),
+            kernel: {
+              open: (stopped: () => void) => filesystem.openSpawnLane!(stopped),
+              fence: (laneId: number) => filesystem.fenceSpawnLane!(laneId),
+              release: (laneId: number) => filesystem.releaseSpawnLane!(laneId),
+            },
           }
-        : {}),
-      ...(filesystem.fenceSpawnPort
-        ? { fenceKernel: (tag: number) => filesystem.fenceSpawnPort!(tag) }
         : {}),
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
@@ -194,7 +195,7 @@ export class OwnerRoots {
 
   /**
    * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
-   * admission, fence its kernel port, settle every receipt, then tear the process layer down
+   * admission, fence its kernel lane, settle every receipt, then tear the process layer down
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, report the fault, and forget every root the dead owner served.
    */

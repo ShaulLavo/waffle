@@ -74,6 +74,49 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
+test("an owner whose exit is unproven keeps its authority lane charged past runtime disposal", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {commandOwners} from ${url("../browser/command-owner.ts")};
+    import {PipePublicationRegistry} from ${url("../proc/pipes.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    // The runtime's own owner Worker: nothing hands its lanes out.
+    const runtime=createRuntime();
+    await runtime.filesystem.ready();
+    const command=await commandOwners.get(runtime)();
+    const host=Reflect.get(Reflect.get(command.broker,"owners"),"host");
+    const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+    root.data={pipeRegistry:new PipePublicationRegistry().handle()};
+    const filesystem=command.identity();
+    host.registerImage(host.registerRoot(root,filesystem),root,filesystem);
+    const backings=Reflect.get(host,"ownerBackings");
+    const held=()=>Array.from(backings).find(([key])=>typeof key==="symbol")?.[1].buffers[0];
+    while(!held()) await new Promise((resolve)=>setTimeout(resolve,5));
+    const authority=held();
+    const worker=Reflect.get(host,"worker");
+    // The stop is asked for and returns, but nothing proves the owner exited yet.
+    worker.terminate=()=>{};
+    try {
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const values=Reflect.get(ledger,"values");
+      const charged=()=>Reflect.get(ledger,"holders").has(values.get(authority)?.id);
+      await runtime.dispose();
+      // Disposal finished without the owner's proof: its lane stays charged for it.
+      assert.equal(values.get(authority)?.state,"awaiting-collection");
+      assert.ok(charged());
+      // The owner's exit, proven late, returns the charge.
+      Worker.prototype.terminate.call(worker);
+      for(let turn=0;turn<2000&&charged();turn++) await new Promise((resolve)=>setTimeout(resolve,5));
+      assert.ok(!charged());
+    } finally {
+      Worker.prototype.terminate.call(worker);
+    }
+    process.exit(0);
+  `);
+});
+
 for (const { stopFailures, fenceFails } of [
   { stopFailures: 1, fenceFails: false },
   { stopFailures: 4, fenceFails: false },
@@ -95,10 +138,16 @@ for (const { stopFailures, fenceFails } of [
     const diagnostics=[];
     let attempts=0;
     let worker;
+    let authority;
     const runtime=createRuntime({
       processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>diagnostics.push(error)}),
       workers:{processOwner:()=>{
         worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
+        const post=worker.postMessage.bind(worker);
+        worker.postMessage=(message,transfer)=>{
+          if(message?.type==="kernel")authority=message.lane;
+          return post(message,transfer);
+        };
         worker.terminate=()=>{
           attempts++;
           if(attempts<=failures.length)throw failures[attempts-1];
@@ -152,6 +201,10 @@ for (const { stopFailures, fenceFails } of [
       for(const failure of failures) assert.ok(diagnostics.includes(failure));
       if (${fenceFails}) {
         assert.deepEqual(events,["revoke","fence"]);
+        // The embedder's owner Worker received the authority lane: it waits for its receipt, and
+        // every filesystem lane stays charged with the page guard.
+        const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
+        assert.equal(values.get(authority)?.exposed,true);
         assert.deepEqual(lanes(),before);
         assert.throws(()=>createRuntime(),/live page runtime/);
       } else {
@@ -528,6 +581,32 @@ test("a startup observer that throws after the filesystem Worker exists stops th
   `);
 });
 
+test("an exit-watch post that throws before the filesystem client exists stops the Worker and keeps that error", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    let terminated=0;
+    let refuse=true;
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{
+      postMessage(message,transfer){
+        if(refuse&&message?.type==="holdExitLock"){refuse=false;throw new Error("exit lock post failed")}
+        return super.postMessage(message,transfer);
+      }
+      terminate(){terminated++;return super.terminate()}
+    };
+    // Bun has no Web Locks; the page watches its kernel's exit only where they exist.
+    Object.defineProperty(navigator,"locks",{configurable:true,value:{request:()=>new Promise(()=>{}),query:async()=>({held:[],pending:[]})}});
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    assert.throws(()=>createRuntime(),(error)=>error.message==="exit lock post failed");
+    delete navigator.locks;
+    assert.equal(terminated,1);
+    // The Worker stopped, so the page and its charges were released.
+    const runtime=createRuntime();
+    await runtime.dispose();
+  `);
+});
+
 test("an adopted root's control buffers stay charged while its embedder still holds them", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
@@ -583,6 +662,49 @@ test("a startup whose Worker cannot be stopped keeps the runtime's charges and t
     assert.ok(lanes.length>0);
     assert.ok(lanes.every((holder)=>holder.state==="live"));
     // The kernel Worker this page could not stop keeps the process alive.
+    process.exit(0);
+  `);
+});
+
+test("an owner whose exit is unproven keeps its authority lane charged past runtime disposal", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {commandOwners} from ${url("../browser/command-owner.ts")};
+    import {PipePublicationRegistry} from ${url("../proc/pipes.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    // The runtime's own owner Worker: nothing hands its lanes out.
+    const runtime=createRuntime();
+    await runtime.filesystem.ready();
+    const command=await commandOwners.get(runtime)();
+    const host=Reflect.get(Reflect.get(command.broker,"owners"),"host");
+    const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+    root.data={pipeRegistry:new PipePublicationRegistry().handle()};
+    const filesystem=command.identity();
+    host.registerImage(host.registerRoot(root,filesystem),root,filesystem);
+    const backings=Reflect.get(host,"ownerBackings");
+    const held=()=>Array.from(backings).find(([key])=>typeof key==="symbol")?.[1].buffers[0];
+    while(!held()) await new Promise((resolve)=>setTimeout(resolve,5));
+    const authority=held();
+    const worker=Reflect.get(host,"worker");
+    // The stop is asked for and returns, but nothing proves the owner exited yet.
+    worker.terminate=()=>{};
+    try {
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const values=Reflect.get(ledger,"values");
+      const charged=()=>Reflect.get(ledger,"holders").has(values.get(authority)?.id);
+      await runtime.dispose();
+      // Disposal finished without the owner's proof: its lane stays charged for it.
+      assert.equal(values.get(authority)?.state,"awaiting-collection");
+      assert.ok(charged());
+      // The owner's exit, proven late, returns the charge.
+      Worker.prototype.terminate.call(worker);
+      for(let turn=0;turn<2000&&charged();turn++) await new Promise((resolve)=>setTimeout(resolve,5));
+      assert.ok(!charged());
+    } finally {
+      Worker.prototype.terminate.call(worker);
+    }
     process.exit(0);
   `);
 });

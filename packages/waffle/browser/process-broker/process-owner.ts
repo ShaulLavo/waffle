@@ -15,6 +15,7 @@ import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import type { SpawnLane } from "./contracts.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
@@ -26,12 +27,15 @@ export interface ProcessOwnerChannel {
 
 export interface ProcessOwnerHostOptions {
   readonly worker?: WorkerSource;
-  /**
-   * Bind `port` as the owner's own kernel host port; resolves to its fence tag. `lost` runs if
-   * the kernel Worker is lost later.
-   */
-  readonly bindKernel?: (port: MessagePort, lost: () => void) => Promise<number>;
-  readonly fenceKernel?: (tag: number) => Promise<void>;
+  /** The owner's authority lane on the filesystem kernel; absent when the runtime has none. */
+  readonly kernel?: {
+    /** `stopped` runs once the kernel Worker is stopped, or when admission is refused. */
+    open(stopped: () => void): SpawnLane;
+    /** Seal the lane in the kernel: a live owner's later requests go unserved. */
+    fence(laneId: number): Promise<void>;
+    /** The owner can no longer map the lane: its Worker stopped, or it dropped its view. */
+    release(laneId: number): void;
+  };
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
   /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
@@ -70,6 +74,9 @@ interface SpawnBacking {
 
 type OwnerBacking = RegistrationBacking | SpawnBacking;
 
+/** The authority lane's hold: the owner maps it until its proven exit or its `kernel-released`. */
+const KERNEL_LANE = Symbol("kernel lane");
+
 // Unproven owners can outlive both the runtime and its Worker wrapper. Pin only their backing.
 const stoppingBackings = new Set<Map<number | string | symbol, OwnerBacking>>();
 
@@ -77,7 +84,6 @@ interface OwnerExitWatch {
   readonly lifetime: LifetimeAnchors;
   ready: boolean;
 }
-
 function imageSpawnKey(image: number, id: number): string {
   return `${image}:${id}`;
 }
@@ -89,7 +95,7 @@ class ProcessOwnerFault extends Error {
 
 /**
  * The page's handle on the process-owner Worker. It starts the Worker when the first guest
- * image or host spawn needs it, gives it a kernel port, registers roots and images, sends host
+ * image or host spawn needs it, gives it a kernel lane, registers roots and images, sends host
  * spawns and receives launch payloads. Any observable fault (an error event, a startup
  * failure, a post failure the owner reports, or the page terminating the Worker) is terminal:
  * internal requests fail at once and the broker tears the process layer down.
@@ -97,8 +103,10 @@ class ProcessOwnerFault extends Error {
 export class ProcessOwnerHost {
   readonly fault: SharedArrayBuffer;
   private worker?: Worker;
+  /** The authority lane's id once opened; the lane is sealed in the kernel at most once. */
+  private kernelLane?: number;
+  private kernelFence?: Promise<void>;
   private exitWatch?: OwnerExitWatch;
-  private kernelTag?: Promise<number>;
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   /** Structured clones share the backing, but the ledger observes the page's wrapper. */
@@ -302,6 +310,30 @@ export class ProcessOwnerHost {
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
+    // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
+    // lane to the kernel Worker's stop.
+    void this.fenceKernel().catch(() => {});
+  }
+
+  /**
+   * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
+   * threw. At most once. The lane retires once the owner is also proven to have let go of it.
+   */
+  private fenceKernel(): Promise<void> {
+    const lane = this.kernelLane;
+    const kernel = this.options.kernel;
+    this.kernelFence ??= lane === undefined || !kernel ? Promise.resolve() : kernel.fence(lane);
+    return this.kernelFence;
+  }
+
+  /**
+   * The owner no longer maps the authority lane, by its `kernel-released` or its proven exit:
+   * drop its hold and tell the filesystem. At most once.
+   */
+  private releaseKernelLane(): void {
+    if (!this.ownerBackings.has(KERNEL_LANE)) return;
+    this.dropBacking(KERNEL_LANE);
+    if (this.kernelLane !== undefined) this.options.kernel?.release(this.kernelLane);
   }
 
   get stopFailure() {
@@ -341,6 +373,7 @@ export class ProcessOwnerHost {
     this.exitWatch?.lifetime.release();
     this.exitWatch = undefined;
     this.terminationFailure = undefined;
+    this.releaseKernelLane();
     this.enterFault(new ProcessOwnerFault("process owner Worker exited"));
     this.ownerBackings.clear();
     stoppingBackings.delete(this.ownerBackings);
@@ -445,6 +478,8 @@ export class ProcessOwnerHost {
     }
     if (message.type === "image") this.dropImageBacking(message.key);
     if (message.type === "spawn") this.dropBacking(message.id);
+    // An owner that never received its lane never mapped it.
+    if (message.type === "kernel") this.releaseKernelLane();
     for (const item of transfer) if (item instanceof MessagePort) item.close();
   }
 
@@ -491,7 +526,7 @@ export class ProcessOwnerHost {
     this.queued = [];
     let attempted = 0;
     try {
-      if (this.options.bindKernel) this.bindKernel(worker, this.options.bindKernel);
+      if (this.options.kernel) this.openKernel(worker, this.options.kernel);
       for (const { message, transfer } of queued) {
         attempted++;
         this.send(worker, message, transfer);
@@ -531,28 +566,38 @@ export class ProcessOwnerHost {
     throw this.faulted;
   }
 
-  private bindKernel(
-    worker: Worker,
-    bind: (port: MessagePort, lost: () => void) => Promise<number>,
-  ): void {
-    const { port1, port2 } = new MessageChannelConstructor();
-    const tag = bind(port1, () => this.kernelLost());
-    this.kernelTag = tag;
-    // A startup failure is a fault too; the owner then serves nothing.
-    tag.catch((error: unknown) =>
-      this.enterFault(new ProcessOwnerFault(`process owner kernel port failed: ${String(error)}`)),
-    );
-    this.send(worker, { type: "kernel", port: port2 }, [port2]);
+  /**
+   * The lane goes to the owner before the kernel admits it: a request the owner publishes
+   * meanwhile is served once the lane attaches, and a loss wakes it either way. Its hold keeps
+   * the page's wrapper, and so its charge, until the owner is proven to have let go.
+   */
+  private openKernel(worker: Worker, kernel: NonNullable<ProcessOwnerHostOptions["kernel"]>): void {
+    // A kernel already stopped reports so inside `open`: the proof follows the lane message.
+    const opening = { done: false, stopped: false };
+    const lane = kernel.open(() => {
+      if (opening.done) this.kernelStopped();
+      else opening.stopped = true;
+    });
+    this.kernelLane = lane.laneId;
+    this.ownerBackings.set(KERNEL_LANE, { buffers: [lane.sab] });
+    opening.done = true;
+    this.send(worker, { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch }, []);
+    if (opening.stopped) this.kernelStopped();
+    // A stop proof that could not be sent faulted the owner: register nothing more.
+    if (this.faulted) throw this.faulted;
   }
 
-  /** The kernel will answer nothing more: the owner settles what it waits on from it. */
-  private kernelLost(): void {
+  /**
+   * No record the lane cloned can still be live: the owner may settle the exits it holds. It
+   * waits on this, so a send that fails is an owner fault.
+   */
+  private kernelStopped(): void {
     if (this.faulted || this.disposed || !this.worker) return;
     try {
-      this.send(this.worker, { type: "kernel-lost" }, []);
+      this.send(this.worker, { type: "kernel-stopped" }, []);
     } catch (error) {
       this.enterFault(
-        new ProcessOwnerFault(`process owner kernel lost message failed: ${String(error)}`),
+        new ProcessOwnerFault(`process owner kernel message failed: ${String(error)}`),
       );
     }
   }
@@ -579,6 +624,11 @@ export class ProcessOwnerHost {
       case "root-retired":
         this.dropBacking(message.key);
         this.settleRelease(message.key, true);
+        return;
+      case "kernel-released":
+        // After the kernel's stop the owner dropped its view: it can no longer map the lane. A
+        // valid release holds even when it races a failed stop.
+        this.releaseKernelLane();
         return;
       case "image-retired":
         this.dropImageBacking(message.key);
@@ -649,15 +699,7 @@ export class ProcessOwnerHost {
     for (const directory of directories) wakeDirectory(directory);
     // Fail every internal request at once, before any teardown can join one of them.
     for (const request of this.takeRequests()) request.reject(error);
-    const fenceKernel = this.options.fenceKernel;
-    const fence =
-      this.kernelTag && fenceKernel
-        ? this.kernelTag.then(
-            (tag) => fenceKernel(tag),
-            () => {},
-          )
-        : Promise.resolve();
-    this.options.fault(error, fence);
+    this.options.fault(error, this.fenceKernel());
   }
 }
 

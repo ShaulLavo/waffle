@@ -10,6 +10,7 @@ const POSIX_TO_WASI: Readonly<Record<number, number>> = {
   [Errno.EINTR]: 27,
   [Errno.EIO]: 29,
   [Errno.ENXIO]: 60,
+  [Errno.E2BIG]: 1,
   [Errno.ENOEXEC]: 45,
   [Errno.EBADF]: 8,
   [Errno.EAGAIN]: 6,

@@ -144,8 +144,9 @@ export type RuntimeFilesystem = Omit<
   | "stopped"
   | "attachSpawned"
   | "exitSpawned"
-  | "bindSpawnPort"
-  | "fenceSpawnPort"
+  | "openSpawnLane"
+  | "fenceSpawnLane"
+  | "releaseSpawnLane"
   | "releaseLanes"
   | "reapProcess"
   | "createPrivateIdentity"
@@ -923,8 +924,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
           exitSpawned: (pid) => filesystem.exitSpawned(pid),
           exposeProcess: (pid) => filesystem.exposeProcess(pid),
-          bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
-          fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
+          openSpawnLane: (stopped) => filesystem.openSpawnLane(stopped),
+          fenceSpawnLane: (laneId) => filesystem.fenceSpawnLane(laneId),
+          releaseSpawnLane: (laneId) => filesystem.releaseSpawnLane(laneId),
         },
         identities,
         registry: activeRegistry,
