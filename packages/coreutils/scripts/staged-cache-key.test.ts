@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { workspaceRoot } from "./build-config.ts";
@@ -30,20 +38,22 @@ const baseToolchains: CoreutilsStagedKeyToolchains = {
     binarySha256: "a".repeat(64),
   },
   bun: { version: "1.4.4", revision: "test" },
-  rustc: {
-    command: "rustc",
-    version: "rustc 1.98.1",
-    sysroot: "/rustup/toolchains/1.98.1",
-    binarySha256: "1".repeat(64),
-    sysrootBinarySha256: "3".repeat(64),
-    wrapper: null,
-    workspaceWrapper: null,
-  },
+  compilers: [
+    {
+      manifestDir: "packages/coreutils",
+      command: "rustc",
+      version: "rustc 1.98.1",
+      sysroot: "/rustup/toolchains/1.98.1",
+      binarySha256: "1".repeat(64),
+      sysrootBinarySha256: "3".repeat(64),
+      wrapper: null,
+      workspaceWrapper: null,
+    },
+  ],
   cargo: {
     command: "cargo",
     version: "cargo 1.98.1",
     binarySha256: "2".repeat(64),
-    sysrootBinarySha256: "4".repeat(64),
   },
   wasiSdk: {
     identity: "b".repeat(64),
@@ -170,6 +180,100 @@ test("coreutils staged cache key forces a miss on producer step, toolchain, env,
     );
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("live key changes when CARGO_BUILD_RUSTC, CARGO_BUILD_RUSTC_WRAPPER, or config build.rustc executable bytes change at a fixed path", () => {
+  const scratch = mkdtempSync(resolve(tmpdir(), "waffle-live-key-"));
+  try {
+    const fakeSdk = resolve(scratch, "wasi-sdk");
+    mkdirSync(resolve(fakeSdk, "bin"), { recursive: true });
+    writeFileSync(resolve(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+    writeFileSync(resolve(fakeSdk, "bin/clang"), "clang-bytes");
+    writeFileSync(resolve(fakeSdk, "bin/wasm-ld"), "lld-bytes");
+
+    const fakeWasmOpt = resolve(scratch, "wasm-opt");
+    writeFileSync(fakeWasmOpt, '#!/bin/sh\necho "wasm-opt version 133 (version_133)"\n');
+    chmodSync(fakeWasmOpt, 0o755);
+
+    const shim = resolve(scratch, "rustc-shim.sh");
+    writeFileSync(shim, '#!/bin/sh\n# v1\nexec rustc "$@"\n');
+    chmodSync(shim, 0o755);
+
+    const wrapper = resolve(scratch, "wrapper-shim.sh");
+    writeFileSync(wrapper, '#!/bin/sh\n# w1\nexec "$@"\n');
+    chmodSync(wrapper, 0o755);
+
+    const cargoHome = resolve(scratch, "cargo-home");
+    mkdirSync(cargoHome, { recursive: true });
+
+    const cleanProcessEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      RUNNER_OS: "Linux",
+      RUNNER_ARCH: "X64",
+      ImageOS: "ubuntu24",
+      ImageVersion: "test",
+      WASI_SDK_PATH: fakeSdk,
+      WASM_OPT: fakeWasmOpt,
+      CARGO_HOME: cargoHome,
+    };
+
+    // Case A: CARGO_BUILD_RUSTC with RUSTC unset; edit shim bytes at the same fixed path.
+    const envWithBuildRustc = { ...cleanProcessEnv, CARGO_BUILD_RUSTC: shim };
+    const keyBeforeShimEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: envWithBuildRustc,
+      fileHashes: baseFileHashes,
+    });
+    writeFileSync(shim, '#!/bin/sh\n# v2\nexec rustc "$@"\n');
+    const keyAfterShimEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: envWithBuildRustc,
+      fileHashes: baseFileHashes,
+    });
+    expect(keyAfterShimEdit).not.toBe(keyBeforeShimEdit);
+
+    // Case B: CARGO_BUILD_RUSTC_WRAPPER; edit wrapper bytes at the same fixed path.
+    const envWithWrapper = { ...cleanProcessEnv, CARGO_BUILD_RUSTC_WRAPPER: wrapper };
+    const keyBeforeWrapperEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: envWithWrapper,
+      fileHashes: baseFileHashes,
+    });
+    writeFileSync(wrapper, '#!/bin/sh\n# w2\nexec "$@"\n');
+    const keyAfterWrapperEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: envWithWrapper,
+      fileHashes: baseFileHashes,
+    });
+    expect(keyAfterWrapperEdit).not.toBe(keyBeforeWrapperEdit);
+
+    // Case C: [build] rustc in Cargo config; edit shim bytes at the same fixed path.
+    writeFileSync(resolve(cargoHome, "config.toml"), `[build]\nrustc = ${JSON.stringify(shim)}\n`);
+    const keyBeforeConfigShimEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: cleanProcessEnv,
+      fileHashes: baseFileHashes,
+    });
+    writeFileSync(shim, '#!/bin/sh\n# v3\nexec rustc "$@"\n');
+    const keyAfterConfigShimEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: cleanProcessEnv,
+      fileHashes: baseFileHashes,
+    });
+    expect(keyAfterConfigShimEdit).not.toBe(keyBeforeConfigShimEdit);
+
+    // Case D: mutating only bin/wasm-ld in WASI_SDK_PATH changes the live key.
+    writeFileSync(resolve(fakeSdk, "bin/wasm-ld"), "lld-bytes-v2");
+    const keyAfterLinkerEdit = coreutilsStagedCacheKey({
+      root: workspaceRoot,
+      env: cleanProcessEnv,
+      fileHashes: baseFileHashes,
+    });
+    expect(keyAfterLinkerEdit).not.toBe(keyAfterConfigShimEdit);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });
 

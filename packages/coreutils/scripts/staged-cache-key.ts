@@ -13,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { YAML } from "bun";
+import { TOML, YAML } from "bun";
 import { wasiBuildConfiguration } from "../../../tools/program-build-tools.ts";
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts";
 import {
@@ -24,6 +24,22 @@ import {
 } from "../../../tools/program-optimize.ts";
 import { clearOracleIdentity } from "./build-clear.ts";
 import { familyRecipe, workspaceRoot } from "./build-config.ts";
+
+export interface CoreutilsExecutableFingerprint {
+  readonly command: string;
+  readonly binarySha256: string;
+}
+
+export interface CoreutilsCompilerFingerprint {
+  readonly manifestDir: string;
+  readonly command: string;
+  readonly version: string;
+  readonly sysroot: string;
+  readonly binarySha256: string;
+  readonly sysrootBinarySha256: string | null;
+  readonly wrapper: CoreutilsExecutableFingerprint | null;
+  readonly workspaceWrapper: CoreutilsExecutableFingerprint | null;
+}
 
 export interface CoreutilsStagedKeyToolchains {
   readonly node: {
@@ -36,20 +52,11 @@ export interface CoreutilsStagedKeyToolchains {
     readonly version: string;
     readonly revision: string;
   };
-  readonly rustc: {
-    readonly command: string;
-    readonly version: string;
-    readonly sysroot: string;
-    readonly binarySha256: string;
-    readonly sysrootBinarySha256: string | null;
-    readonly wrapper: { readonly command: string; readonly binarySha256: string } | null;
-    readonly workspaceWrapper: { readonly command: string; readonly binarySha256: string } | null;
-  };
+  readonly compilers: readonly CoreutilsCompilerFingerprint[];
   readonly cargo: {
     readonly command: string;
     readonly version: string;
     readonly binarySha256: string;
-    readonly sysrootBinarySha256: string | null;
   };
   readonly wasiSdk: {
     readonly identity: string;
@@ -78,7 +85,7 @@ export interface CoreutilsStagedKeyOptions {
 }
 
 const buildEnvPattern =
-  /^(CARGO(?:$|_)|RUSTFLAGS$|RUSTC(?:$|_)|CC$|CFLAGS$|CPPFLAGS$|LDFLAGS$|WASI_SDK_PATH$|WASI_LIBC_JOBS$|WASM_OPT$|BINARYEN_|SOURCE_DATE_EPOCH$)/;
+  /^(CARGO(?:$|_)|RUSTFLAGS$|RUSTC(?:$|_)|RUSTUP_TOOLCHAIN$|CC$|CFLAGS$|CPPFLAGS$|LDFLAGS$|WASI_SDK_PATH$|WASI_LIBC_JOBS$|WASM_OPT$|BINARYEN_|SOURCE_DATE_EPOCH$)/;
 
 const producerStepPattern =
   /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i;
@@ -210,12 +217,12 @@ export function extractCoreutilsProducerRecipe(workflowText: string) {
   };
 }
 
-function resolveCommandPath(command: string, root: string, env: NodeJS.ProcessEnv): string {
+function resolveCommandPath(command: string, cwd: string, env: NodeJS.ProcessEnv): string {
   if (isAbsolute(command) || command.includes("/") || command.includes(sep)) {
-    return realpathSync(resolve(root, command));
+    return realpathSync(resolve(cwd, command));
   }
   const located = execFileSync("sh", ["-c", 'command -v "$1"', "sh", command], {
-    cwd: root,
+    cwd,
     env,
     encoding: "utf8",
   }).trim();
@@ -223,14 +230,129 @@ function resolveCommandPath(command: string, root: string, env: NodeJS.ProcessEn
   return realpathSync(located);
 }
 
-function hashOptionalWrapper(
-  command: string | undefined,
+function cargoHomeDir(root: string, env: NodeJS.ProcessEnv): string {
+  if (env.CARGO_HOME && env.CARGO_HOME.length > 0) return resolve(root, env.CARGO_HOME);
+  return resolve(env.HOME ?? homedir(), ".cargo");
+}
+
+function ancestorChain(startDir: string): string[] {
+  const dirs: string[] = [];
+  let current = resolve(startDir);
+  for (;;) {
+    dirs.push(current);
+    const parent = dirname(current);
+    if (parent === current) return dirs;
+    current = parent;
+  }
+}
+
+function cargoConfigFilesInPrecedence(startDir: string, root: string, env: NodeJS.ProcessEnv): string[] {
+  const candidates: string[] = [];
+  for (const dir of ancestorChain(startDir)) {
+    candidates.push(resolve(dir, ".cargo/config.toml"), resolve(dir, ".cargo/config"));
+  }
+  const cargoHome = cargoHomeDir(root, env);
+  candidates.push(resolve(cargoHome, "config.toml"), resolve(cargoHome, "config"));
+  return candidates.filter((filePath) => existsSync(filePath) && statSync(filePath).isFile());
+}
+
+function readCargoBuildSetting(
+  files: readonly string[],
+  key: "rustc" | "rustc-wrapper" | "rustc-workspace-wrapper",
+): string | undefined {
+  for (const filePath of files) {
+    const parsed: unknown = TOML.parse(readFileSync(filePath, "utf8"));
+    if (!isRecord(parsed) || !isRecord(parsed.build)) continue;
+    const value = parsed.build[key];
+    if (typeof value !== "string") continue;
+    if (value.length === 0 || isAbsolute(value)) return value;
+    if (!value.includes("/") && !value.includes(sep)) return value;
+    const baseDir = dirname(filePath).endsWith(`${sep}.cargo`)
+      ? dirname(dirname(filePath))
+      : dirname(filePath);
+    return resolve(baseDir, value);
+  }
+  return undefined;
+}
+
+function resolveEffectiveCompilerSpec(manifestDir: string, root: string, env: NodeJS.ProcessEnv) {
+  const configFiles = cargoConfigFilesInPrecedence(resolve(root, manifestDir), root, env);
+  const rustc =
+    (env.RUSTC && env.RUSTC.length > 0 ? env.RUSTC : undefined) ??
+    (env.CARGO_BUILD_RUSTC && env.CARGO_BUILD_RUSTC.length > 0
+      ? env.CARGO_BUILD_RUSTC
+      : undefined) ??
+    readCargoBuildSetting(configFiles, "rustc") ??
+    "rustc";
+  const wrapper =
+    env.RUSTC_WRAPPER ??
+    env.CARGO_BUILD_RUSTC_WRAPPER ??
+    readCargoBuildSetting(configFiles, "rustc-wrapper") ??
+    "";
+  const workspaceWrapper =
+    env.RUSTC_WORKSPACE_WRAPPER ??
+    env.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER ??
+    readCargoBuildSetting(configFiles, "rustc-workspace-wrapper") ??
+    "";
+  return {
+    rustc: rustc.length > 0 ? rustc : "rustc",
+    wrapper: wrapper.length > 0 ? wrapper : null,
+    workspaceWrapper: workspaceWrapper.length > 0 ? workspaceWrapper : null,
+  };
+}
+
+function fingerprintWrapper(
+  command: string | null,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): CoreutilsExecutableFingerprint | null {
+  if (!command) return null;
+  const resolved = resolveCommandPath(command, cwd, env);
+  return { command, binarySha256: fileSha256(resolved) };
+}
+
+function measureCompilers(
   root: string,
   env: NodeJS.ProcessEnv,
-): { readonly command: string; readonly binarySha256: string } | null {
-  if (!command || command.length === 0) return null;
-  const resolved = resolveCommandPath(command, root, env);
-  return { command, binarySha256: fileSha256(resolved) };
+): CoreutilsCompilerFingerprint[] {
+  const probeCache = new Map<
+    string,
+    { version: string; sysroot: string; binarySha256: string; sysrootBinarySha256: string | null }
+  >();
+  return coreutilsManifestDirs.map((manifestDir) => {
+    const spec = resolveEffectiveCompilerSpec(manifestDir, root, env);
+    const rustcPath = resolveCommandPath(spec.rustc, root, env);
+    let probed = probeCache.get(rustcPath);
+    if (!probed) {
+      const version = execFileSync(spec.rustc, ["--version", "--verbose"], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      }).trim();
+      const sysroot = execFileSync(spec.rustc, ["--print", "sysroot"], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      }).trim();
+      const sysrootRustc = resolve(sysroot, "bin/rustc");
+      probed = {
+        version,
+        sysroot,
+        binarySha256: fileSha256(rustcPath),
+        sysrootBinarySha256: existsSync(sysrootRustc)
+          ? fileSha256(realpathSync(sysrootRustc))
+          : null,
+      };
+      probeCache.set(rustcPath, probed);
+    }
+    return {
+      manifestDir,
+      command: spec.rustc,
+      ...probed,
+      wrapper: fingerprintWrapper(spec.wrapper, root, env),
+      workspaceWrapper: fingerprintWrapper(spec.workspaceWrapper, root, env),
+    };
+  });
 }
 
 function hashSymlinkEntry(
@@ -322,35 +444,13 @@ function measureLiveToolchains(
     encoding: "utf8",
   }).trim();
 
-  const rustcCommand = env.RUSTC && env.RUSTC.length > 0 ? env.RUSTC : "rustc";
-  const rustcPath = resolveCommandPath(rustcCommand, root, env);
-  const rustcVersion = execFileSync(rustcCommand, ["--version", "--verbose"], {
-    cwd: root,
-    env,
-    encoding: "utf8",
-  }).trim();
-  const rustcSysroot = execFileSync(rustcCommand, ["--print", "sysroot"], {
-    cwd: root,
-    env,
-    encoding: "utf8",
-  }).trim();
-  const sysrootRustc = resolve(rustcSysroot, "bin/rustc");
   const cargoCommand = env.CARGO && env.CARGO.length > 0 ? env.CARGO : "cargo";
   const cargoPath = resolveCommandPath(cargoCommand, root, env);
-  const sysrootCargo = resolve(rustcSysroot, "bin/cargo");
 
   return {
     node: measureNodeToolchain(root, env),
     bun: { version: Bun.version, revision: Bun.revision },
-    rustc: {
-      command: rustcCommand,
-      version: rustcVersion,
-      sysroot: rustcSysroot,
-      binarySha256: fileSha256(rustcPath),
-      sysrootBinarySha256: existsSync(sysrootRustc) ? fileSha256(realpathSync(sysrootRustc)) : null,
-      wrapper: hashOptionalWrapper(env.RUSTC_WRAPPER, root, env),
-      workspaceWrapper: hashOptionalWrapper(env.RUSTC_WORKSPACE_WRAPPER, root, env),
-    },
+    compilers: measureCompilers(root, env),
     cargo: {
       command: cargoCommand,
       version: execFileSync(cargoCommand, ["--version"], {
@@ -359,7 +459,6 @@ function measureLiveToolchains(
         encoding: "utf8",
       }).trim(),
       binarySha256: fileSha256(cargoPath),
-      sysrootBinarySha256: existsSync(sysrootCargo) ? fileSha256(realpathSync(sysrootCargo)) : null,
     },
     wasiSdk: {
       identity: wasiConfig.identity,
@@ -379,46 +478,21 @@ function measureLiveToolchains(
   };
 }
 
-function collectAncestorDirectories(startDir: string, into: Set<string>): void {
-  let current = resolve(startDir);
-  for (;;) {
-    into.add(current);
-    const parent = dirname(current);
-    if (parent === current) return;
-    current = parent;
-  }
-}
-
 /** Finds and hashes all effective Cargo config files (workspace, ancestors, crate dirs, and CARGO_HOME). */
 export function hashEffectiveCargoConfigs(
   root: string,
   env: NodeJS.ProcessEnv,
 ): { path: string; sha256: string }[] {
-  const candidateFiles = new Set<string>();
-  const directories = new Set<string>();
-  collectAncestorDirectories(root, directories);
+  const discovered = new Set<string>();
+  for (const filePath of cargoConfigFilesInPrecedence(root, root, env)) discovered.add(filePath);
   for (const manifestDir of coreutilsManifestDirs) {
-    collectAncestorDirectories(resolve(root, manifestDir), directories);
+    for (const filePath of cargoConfigFilesInPrecedence(resolve(root, manifestDir), root, env)) {
+      discovered.add(filePath);
+    }
   }
-  for (const dir of directories) {
-    candidateFiles.add(resolve(dir, ".cargo/config.toml"));
-    candidateFiles.add(resolve(dir, ".cargo/config"));
-  }
-  const cargoHome =
-    env.CARGO_HOME && env.CARGO_HOME.length > 0
-      ? resolve(root, env.CARGO_HOME)
-      : resolve(env.HOME ?? homedir(), ".cargo");
-  candidateFiles.add(resolve(cargoHome, "config.toml"));
-  candidateFiles.add(resolve(cargoHome, "config"));
-
-  const hashed: { path: string; sha256: string }[] = [];
-  for (const filePath of Array.from(candidateFiles).toSorted()) {
-    if (!existsSync(filePath)) continue;
-    const stat = statSync(filePath);
-    if (!stat.isFile()) continue;
-    hashed.push({ path: filePath, sha256: fileSha256(filePath) });
-  }
-  return hashed;
+  return Array.from(discovered)
+    .toSorted()
+    .map((filePath) => ({ path: filePath, sha256: fileSha256(filePath) }));
 }
 
 function hashTrackedInputs(root: string): { path: string; sha256: string }[] {
