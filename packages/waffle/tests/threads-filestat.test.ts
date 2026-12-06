@@ -64,7 +64,7 @@ test("a thread's filestat reports a file, a preopen and a pipe", async () => {
       lane: { port: channel.port2, reply },
       args: [],
       env: {},
-      poison: true,
+      poison: "ready",
     };
     worker.postMessage(request, [channel.port2]);
     await idle.promise;
