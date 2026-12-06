@@ -473,6 +473,9 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
@@ -1465,12 +1468,23 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/libc-process-browser.ts"
               - "packages/waffle/tests/libc-process-browser-runner.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
+            git_browser:
+              - ".github/workflows/ci.yml"
+              - "packages/git/package.json"
+              - "packages/git/src/**"
+              - "packages/git/scripts/build-git.ts"
+              - "packages/git/scripts/patch-git-source.ts"
+              - "packages/git/scripts/test-git-six-browser.ts"
+              - "packages/git/tests/browser/**"
       - name: Resolve browser and libc checks
         id: select
         env:
@@ -1478,6 +1492,7 @@ jobs:
           PATHS_OUTCOME: ${{ steps.paths.outcome }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
+          P_GIT_BROWSER: ${{ steps.paths.outputs.git_browser }}
         run: |
           set -euo pipefail
           fallback=false
@@ -1486,29 +1501,33 @@ jobs:
           fi
           browser=$([[ "$fallback" == true || "$P_BROWSER" != false ]] && echo true || echo false)
           libc=$([[ "$fallback" == true || "$P_LIBC" == true ]] && echo true || echo false)
+          git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" == true ]] && echo true || echo false)
           libc_or_browser=$([[ "$libc" == true || "$browser" == true ]] && echo true || echo false)
+          runtime_prep=$([[ "$libc_or_browser" == true || "$git_browser" == true ]] && echo true || echo false)
           {
             echo "browser=$browser"
+            echo "git_browser=$git_browser"
             echo "libc=$libc"
             echo "libc_or_browser=$libc_or_browser"
+            echo "runtime_prep=$runtime_prep"
             echo "need_wasi_sdk=$libc_or_browser"
           } | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/release-downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - uses: ./.github/actions/setup-tools
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         with:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: "26.12.1"
       - name: Restore Bun package downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
       - uses: actions/cache/restore@v4
         id: network-artifact
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         with:
           path: |
             packages/waffle/browser/net/network.wasm
@@ -1519,13 +1538,13 @@ jobs:
             packages/waffle/browser/net/network.growth.json
           key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
       - name: Restore pinned network translator
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.select.outputs.runtime_prep == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: .network-tools
           key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
       - name: Restore Rust toolchain for network fallback build
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.select.outputs.runtime_prep == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -1536,34 +1555,34 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.select.outputs.runtime_prep == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
         with:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
       - name: Build network artifact on cache miss
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.select.outputs.runtime_prep == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
           WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
         run: bun run --cwd packages/waffle build:network
       - name: Verify exact-input network artifact before installation
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - name: Restore standard native relay prebuild downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.npm/_prebuilds
           key: ${{ runner.os }}-${{ runner.arch }}-relay-prebuild-v1-${{ hashFiles('bun.lock', 'packages/waffle-relay/package.json', 'packages/waffle-relay/scripts/prepare-native.ts', 'packages/waffle-relay/src/webtransport-integrity.ts') }}
       - name: Prepare and verify the required native relay prebuild
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         run: bun packages/waffle-relay/scripts/prepare-native.ts
       - run: bun run prepare:package
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - uses: actions/cache@v4
         id: sdk
         if: steps.select.outputs.need_wasi_sdk == 'true'
@@ -1638,7 +1657,7 @@ jobs:
         if: steps.select.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts') }}
       - uses: actions/cache@v4
         if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -1717,7 +1736,7 @@ jobs:
 
       # Browser matrix (all runtime + reporter checks on this same runner).
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1725,16 +1744,23 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
-      # The libc gate runs its process fixture on Waffle Workers in all three engines.
+      - name: Check Git's lazy backend loading in Chromium
+        if: steps.select.outputs.git_browser == 'true'
+        env:
+          GIT_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/git build
+          bun run --cwd packages/git test:browser:api
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: steps.select.outputs.libc == 'true'
         env:

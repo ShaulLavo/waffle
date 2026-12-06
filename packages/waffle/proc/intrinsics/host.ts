@@ -43,7 +43,6 @@ export const atomicsWaitAsync = (
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
-export const objectHasOwn = Object.hasOwn;
 export const objectCreate = Object.create;
 export const objectEntries = Object.entries;
 export const objectValues = Object.values;
