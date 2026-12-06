@@ -120,6 +120,35 @@ export function readCargoMetadata(root: string, features?: string, manifest?: st
   );
 }
 
+const wasiLibcLicenses = new URL("./licenses/wasi-libc/", import.meta.url);
+
+/**
+ * The pinned wasi-libc license and notice texts, checked against their recorded hashes. Every
+ * WASI program links wasi-libc, so every family that ships one ships these texts.
+ */
+export function wasiLibcLicenseTexts(): { readonly sourcePath: string; readonly text: string }[] {
+  const metadata = record(
+    JSON.parse(readFileSync(new URL("wasi-libc.json", wasiLibcLicenses), "utf8")),
+  );
+  return Object.entries(record(metadata.files)).map(([name, value]) => {
+    const entry = record(value);
+    const bytes = readFileSync(new URL(name, wasiLibcLicenses));
+    assert.equal(
+      createHash("sha256").update(bytes).digest("hex"),
+      text(entry.sha256),
+      `wasi-libc license bytes: ${name}`,
+    );
+    return { sourcePath: text(entry.sourcePath), text: bytes.toString("utf8") };
+  });
+}
+
+/** Notice sections for the pinned wasi-libc, to append to a family's notices file. */
+export function wasiLibcNotices(): string {
+  return wasiLibcLicenseTexts()
+    .map(({ sourcePath, text }) => `## wasi-libc / ${sourcePath}\n\n${text}\n`)
+    .join("\n");
+}
+
 export function generateRustNotices(options: {
   readonly root: string;
   readonly packages: readonly string[];
@@ -142,7 +171,12 @@ export function generateRustNotices(options: {
   }
   const output = resolve(options.root, "dist/THIRD_PARTY_NOTICES.txt");
   mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, (options.prefix ?? "# Third-party notices\n\n") + formatNotices(selected));
+  writeFileSync(
+    output,
+    [(options.prefix ?? "# Third-party notices\n\n") + formatNotices(selected), wasiLibcNotices()].join(
+      "\n",
+    ),
+  );
 }
 
 function pinnedLicense(pkg: Record<string, unknown>, directory: string): string | undefined {

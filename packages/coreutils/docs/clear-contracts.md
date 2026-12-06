@@ -4,7 +4,7 @@
 
 ## Upstream source and local adaptations
 
-Provenance, archive SHA-256, `COPYING` (`MIT-open-group`) digest, and local file hashes live in [clear.source.json](../provenance/clear.source.json).
+Provenance, archive SHA-256, `COPYING` (`X11-distribute-modifications-variant`) digest, and local file hashes live in [clear.source.json](../provenance/clear.source.json).
 
 Local WASI adaptations are bounded to two files:
 

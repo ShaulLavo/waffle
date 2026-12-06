@@ -349,6 +349,25 @@ function normalizeError(err: unknown, storage: string): Error {
 }
 
 /**
+ * The state's error for a startup its ownership signal abandoned. The reason may be any value,
+ * even one that throws on inspection, so it is carried unread as the cause.
+ */
+function abandonedStartupError(reason: unknown): Error {
+  return new Error("Filesystem startup was abandoned by its workspace ownership signal", {
+    cause: reason,
+  });
+}
+
+/** Failure reporting runs observers; a throw from one never replaces the failure it reports. */
+function reportFailure(report: () => void): void {
+  try {
+    report();
+  } catch {
+    // The observer's owner reports its own failure.
+  }
+}
+
+/**
  * Anchor a host path at `/` without lexical `..` cancellation: the kernel resolves `..` after
  * following symlinks, as POSIX does.
  */
@@ -447,8 +466,11 @@ export class SharedFilesystem {
   private readonly rootRevocation = allocateSharedControl(4);
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
+  private readonly publicReady: Promise<void>;
   /** Settles a startup the kernel never answered, once disposal is done waiting on it. */
-  private readonly abandonStartup: (reason: Error) => void;
+  private readonly abandonStartup: (reason: unknown) => void;
+  /** Set only when the ownership signal itself abandoned the opening startup, with its reason. */
+  private abandonment: { readonly reason: unknown } | undefined;
   /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
   private readonly opfsIo: PageOpfsIo | undefined;
   private readonly kernelWorker: Worker;
@@ -621,32 +643,42 @@ export class SharedFilesystem {
     this.startupStep(() => onStartupStage?.("opening"), abortStartup);
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
-    this.readyPromise = Promise.race([ready, abandoned.promise]).then(
-      ({ rootBackend }) => {
-        if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
-        if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
-        if (this.disposed) return;
-        // Only persistent workspaces take the cross-tab writer lock.
-        this.transitionState(
-          this.vfs.persistent
-            ? { status: "ready", lockGrantedAt: performance.now() }
-            : { status: "ready" },
-        );
-        onStartupStage?.("ready");
-      },
-      (err: unknown) => {
-        const abandoned = ownershipSignal?.aborted ? ownershipSignal.reason : undefined;
-        const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
-        this.fatal = mapped;
-        // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) this.failStartup(client, err, mapped);
-        if (this._state.status !== "disposed")
-          this.transitionState({ status: "failed", error: mapped });
-        onStartupStage?.("failed", mapped);
-        throw mapped;
-      },
-    );
+    const failed = (err: unknown): never => {
+      const abandonment = this.abandonment;
+      const mapped = abandonment
+        ? abandonedStartupError(abandonment.reason)
+        : normalizeError(err, this.vfs.implementation);
+      this.fatal = mapped;
+      const published = this._state.status !== "disposed";
+      if (published) this._state = Object.freeze({ status: "failed", error: mapped });
+      // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
+      if (!this.disposed) this.failStartup(client, err, mapped);
+      // Observers run once the state and the fence are final: one may reenter, even dispose.
+      if (published) reportFailure(() => this.notifyState());
+      reportFailure(() => onStartupStage?.("failed", mapped));
+      throw mapped;
+    };
+    this.readyPromise = Promise.race([ready, abandoned.promise]).then(({ rootBackend }) => {
+      if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
+      if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
+      // An ownership signal that abandoned the startup just after the kernel answered still wins.
+      if (this.abandonment) failed(this.abandonment.reason);
+      if (this.disposed) return;
+      // Only persistent workspaces take the cross-tab writer lock.
+      this.transitionState(
+        this.vfs.persistent
+          ? { status: "ready", lockGrantedAt: performance.now() }
+          : { status: "ready" },
+      );
+      onStartupStage?.("ready");
+    }, failed);
     this.readyPromise.catch(() => {});
+    // Only `ready()` rejects with the signal's own reason, whatever value it is. Everything inside
+    // the filesystem awaits `readyPromise`, whose rejection is always the startup's Error.
+    this.publicReady = this.readyPromise.catch((err: unknown) => {
+      throw this.abandonment ? this.abandonment.reason : err;
+    });
+    this.publicReady.catch(() => {});
     if (ownershipSignal)
       this.startupStep(() => this.abandonStartupOn(ownershipSignal), abortStartup);
   }
@@ -682,7 +714,13 @@ export class SharedFilesystem {
   /** An aborted startup disposes the filesystem, cancelling a waiting workspace lock. */
   private abandonStartupOn(signal: AbortSignal): void {
     const abandon = () => {
-      if (this._state.status === "opening") void this.dispose().catch(() => {});
+      // A disposal already under way, from the moment its shutdown began, abandoned the startup
+      // itself: its outcome stands.
+      if (this._state.status !== "opening" || this.shuttingDown || this.disposal) return;
+      // Settle the startup with the signal's reason now: the kernel's answer may still arrive first.
+      this.abandonment = { reason: signal.reason };
+      this.abandonStartup(signal.reason);
+      void this.retire().catch(() => {});
     };
     if (signal.aborted) {
       queueMicrotask(abandon);
@@ -699,12 +737,12 @@ export class SharedFilesystem {
 
   /** Wait for readiness. Rejects on startup failure, or with `signal.reason` on abort. */
   ready(signal?: AbortSignal): Promise<void> {
-    if (!signal) return this.readyPromise;
+    if (!signal) return this.publicReady;
     if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise<void>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
-      void this.readyPromise
+      void this.publicReady
         .then(resolve, reject)
         .finally(() => signal.removeEventListener("abort", abort));
     });
@@ -1166,8 +1204,13 @@ export class SharedFilesystem {
 
   /** The whole disposal, which waits as long as the kernel's exit proof can still come. */
   retire(): Promise<void> {
-    this.disposal ??= this.performDispose();
-    return this.disposal;
+    if (this.disposal) return this.disposal;
+    // Claim disposal before it calls out: a reentrant `dispose()`, such as from an abort that a
+    // kernel request fired synchronously, joins this one instead of starting a second.
+    const disposal = Promise.withResolvers<void>();
+    this.disposal = disposal.promise;
+    disposal.resolve(this.performDispose());
+    return disposal.promise;
   }
 
   /**
@@ -1809,6 +1852,10 @@ export class SharedFilesystem {
 
   private transitionState(next: SharedFilesystemState): void {
     this._state = Object.freeze(next);
+    this.notifyState();
+  }
+
+  private notifyState(): void {
     void this.onStateChange?.(this._state);
   }
 }

@@ -49,8 +49,11 @@ export interface RetiringKernel {
   resume(): void;
   /** Close every disk, mounted or detached. Each closes even when one fails. */
   closeDisks(): Promise<unknown[]>;
-  /** Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. */
-  reportLost(message: string): void;
+  /**
+   * Tell the page this runtime lost its workspaces; it stops the Worker on hearing it. Resolves
+   * once the notification is posted.
+   */
+  reportLost(message: string): Promise<void>;
 }
 
 /** The one retirement every concurrent takeover request joins. */
@@ -166,7 +169,7 @@ export class WorkspaceTakeover {
     const answered = () => this.coordinator.answered();
     const settled = closed.then(async () => {
       await answered();
-      this.kernel.reportLost(`Workspace ${workspace} was taken over by another owner`);
+      await this.kernel.reportLost(`Workspace ${workspace} was taken over by another owner`);
     }, answered);
     const receipts = closed.then(({ receipts, failures }) => {
       if (failures.length > 0) throw new AggregateError(failures, "Closing workspaces failed");

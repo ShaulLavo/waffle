@@ -75,9 +75,22 @@ setInterval(() => {}, 1000);
   15_000,
 );
 
-async function containedFixture(
-  mode: "normal" | "fast-exit" | "killed-owner" | "hung-owner" | "killed-launcher" | "deadline",
-): Promise<void> {
+type ContainedMode =
+  | "normal"
+  | "fast-exit"
+  | "killed-owner"
+  | "hung-owner"
+  | "killed-launcher"
+  | "deadline";
+const stopReasons: Record<ContainedMode, string | undefined> = {
+  normal: undefined,
+  "fast-exit": undefined,
+  "killed-owner": undefined,
+  "hung-owner": "it received SIGTERM",
+  "killed-launcher": "its launcher exited",
+  deadline: "its 100 ms deadline passed",
+};
+async function containedFixture(mode: ContainedMode): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "wc-"));
   const suite = join(root, "suite.ts");
   const supervisor = resolve(repo, "scripts/browser-supervisor.ts");
@@ -117,8 +130,9 @@ await supervisor.exited;
     },
     detached: true,
     stdout: "ignore",
-    stderr: "inherit",
+    stderr: "pipe",
   });
+  const stderr = new Response(child.stderr).text();
   try {
     const owner = await waitForPidFile(join(root, "ready"), 5000);
     if (mode === "killed-owner") kill(owner, "SIGKILL");
@@ -141,6 +155,11 @@ await supervisor.exited;
     expect(alive(browser)).toBe(false);
     for (const directory of readFileSync(join(root, "scratch"), "utf8").split("\n"))
       expect(existsSync(directory)).toBe(false);
+    const stops = (await stderr).match(
+      /Browser supervisor sent SIGTERM after \d+ ms because [^:]+/g,
+    );
+    const reason = stopReasons[mode];
+    expect(stops ?? []).toEqual(reason ? [expect.stringContaining(`because ${reason}`)] : []);
   } finally {
     child.kill("SIGKILL");
     await child.exited;
@@ -149,14 +168,7 @@ await supervisor.exited;
     rmSync(root, { recursive: true, force: true });
   }
 }
-for (const mode of [
-  "normal",
-  "fast-exit",
-  "killed-owner",
-  "hung-owner",
-  "killed-launcher",
-  "deadline",
-] as const)
+for (const mode of Object.keys(stopReasons) as ContainedMode[])
   linuxTest(
     `browser containment retires detached children after ${mode}`,
     () => containedFixture(mode),

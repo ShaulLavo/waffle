@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "WASI core utilities for Waffle runtimes.",
+  "license": "MIT AND X11-distribute-modifications-variant",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
