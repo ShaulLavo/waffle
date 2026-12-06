@@ -73,9 +73,12 @@ export function compareAllowances(current: Allowances, base: Allowances): void {
   }
 }
 
-function git(cwd: string, args: readonly string[]): string {
+function git(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv): string {
+  const childEnv =
+    env.PATH === undefined && process.env.PATH ? { ...env, PATH: process.env.PATH } : env;
   return execFileSync("git", args, {
     cwd,
+    env: childEnv,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
@@ -90,16 +93,16 @@ export function resolveBaseRef(cwd: string, env: NodeJS.ProcessEnv): string {
   if (env.GITHUB_BASE_REF) return `origin/${env.GITHUB_BASE_REF}`;
   if (env.GITHUB_ACTIONS === "true") return "HEAD";
   try {
-    return git(cwd, ["merge-base", "HEAD", "origin/main"]);
+    return git(cwd, ["merge-base", "HEAD", "origin/main"], env);
   } catch {
     throw new Error("Unable to resolve the duplicate baseline merge base with origin/main");
   }
 }
 
-function readBaseAllowances(cwd: string, ref: string): Allowances {
+function readBaseAllowances(cwd: string, ref: string, env: NodeJS.ProcessEnv): Allowances {
   let source: string;
   try {
-    source = git(cwd, ["show", `${ref}:./${baselineFile}`]);
+    source = git(cwd, ["show", `${ref}:./${baselineFile}`], env);
   } catch {
     throw new Error(`Unable to read ${baselineFile} from comparison base ${ref}`);
   }
@@ -109,7 +112,7 @@ function readBaseAllowances(cwd: string, ref: string): Allowances {
 /** Validates the package baseline in `cwd` and checks it against its comparison base. */
 export function checkBaseline(cwd: string, env: NodeJS.ProcessEnv): void {
   const current = parseBaseline(JSON.parse(readFileSync(join(cwd, baselineFile), "utf8")));
-  compareAllowances(current, readBaseAllowances(cwd, resolveBaseRef(cwd, env)));
+  compareAllowances(current, readBaseAllowances(cwd, resolveBaseRef(cwd, env), env));
 }
 
 function errorMessage(error: unknown): string {

@@ -14,9 +14,8 @@
 // State-name patterns are advisory: a match outside the owner is reported and never fails.
 // Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md> | --base-ref <ref>]
 //   [--manifest <package.json>] [--no-baseline]
-import { parseSync } from "oxc-parser";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { resolveBaseRef } from "../../scripts/quality-duplicates.ts";
 import {
@@ -34,8 +33,8 @@ import {
   type OwnersMap,
   type RetiredImport,
 } from "./map.ts";
-import { importEdges, lineAt, type ImportEdge, type Parsed } from "./graph.ts";
-import { operationViolations } from "./operations.ts";
+import { importEdges, lineAt, parseCached, type ImportEdge, type Parsed } from "./graph.ts";
+import { operationViolations, type OperationSession } from "./operations.ts";
 
 interface Named {
   readonly name: string;
@@ -48,14 +47,31 @@ interface SourceFile {
   readonly declarations: readonly Named[];
 }
 
-const argv = process.argv.slice(2);
-const option = (name: string) => {
-  const index = argv.indexOf(name);
-  return index >= 0 ? argv[index + 1] : undefined;
-};
-const mapPath = option("--map") ?? ownersPath;
-const map = readOwners(mapPath);
-const useBaseline = !argv.includes("--no-baseline");
+/** Creates a content-verified parse cache scoped to one probe session. */
+export function createOwnersSession(): OperationSession {
+  return {
+    parsed: new Map(),
+    sourceFiles: new Map(),
+  };
+}
+
+export interface CheckOwnersOptions {
+  readonly mapPath?: string;
+  readonly baseMapPath?: string;
+  readonly baseRef?: string;
+  readonly manifestPath?: string;
+  readonly useBaseline?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly session?: OperationSession;
+}
+
+export interface CheckOwnersResult {
+  readonly exit: number;
+  readonly output: string;
+  readonly advisories: readonly string[];
+  readonly failures: readonly string[];
+  readonly summary: string;
+}
 
 const declarationTypes = new Set([
   "ClassDeclaration",
@@ -80,13 +96,14 @@ function declaredNames(statement: Statement): { name: string; start: number }[] 
   return id?.name ? [{ name: id.name, start: declaration.start }] : [];
 }
 
-function readSource(path: string): SourceFile {
-  const source = readFileSync(join(packageRoot, path), "utf8");
-  const parsed = parseSync(path, source);
+function readSource(path: string, session?: OperationSession): SourceFile {
+  const loaded = parseCached(path, packageRoot, session);
+  if (!loaded) throw new Error(`owners: source file disappeared: ${path}`);
+  const { text, parsed } = loaded;
   const declarations = parsed.program.body.flatMap((statement) =>
-    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(source, start) })),
+    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(text, start) })),
   );
-  return { path, edges: importEdges(path, source, parsed), declarations };
+  return { path, edges: importEdges(path, text, parsed), declarations };
 }
 
 function owns(owner: string, path: string): boolean {
@@ -125,7 +142,7 @@ function operationSetFailures(rows: readonly OperationSet[]): string[] {
   return failures;
 }
 
-function structureFailures(): string[] {
+function structureFailures(map: OwnersMap): string[] {
   const failures: string[] = [];
   const changeOf = (where: string, change: string) => {
     if (change && !map.changes.has(change)) failures.push(`${where}: unknown change ${change}`);
@@ -147,7 +164,7 @@ function structureFailures(): string[] {
   return failures.concat(operationSetFailures(map.operations));
 }
 
-function callerViolations(files: readonly SourceFile[]): Map<string, string> {
+function callerViolations(map: OwnersMap, files: readonly SourceFile[]): Map<string, string> {
   const allowed = new Map(
     map.owners.map((row) => [row, callerGlobs(map, row.callers).map(globPattern)] as const),
   );
@@ -189,7 +206,7 @@ function allowedEdges(exemptions: readonly Exemption[]): Set<string> {
 }
 
 /** The retired loads of one edge, keyed per importer, entry and name. */
-function edgeLoads(file: SourceFile, edge: ImportEdge): [string, string][] {
+function edgeLoads(map: OwnersMap, file: SourceFile, edge: ImportEdge): [string, string][] {
   return map.retired
     .filter((retired) => retired.entry === edge.target)
     .flatMap((row) =>
@@ -201,12 +218,12 @@ function edgeLoads(file: SourceFile, edge: ImportEdge): [string, string][] {
 }
 
 /** Every retired load in production, keyed per importer, entry and name. */
-function retiredLoads(files: readonly SourceFile[]): Map<string, string> {
-  return new Map(files.flatMap((file) => file.edges.flatMap((edge) => edgeLoads(file, edge))));
+function retiredLoads(map: OwnersMap, files: readonly SourceFile[]): Map<string, string> {
+  return new Map(files.flatMap((file) => file.edges.flatMap((edge) => edgeLoads(map, file, edge))));
 }
 
-function retiredFailures(files: readonly SourceFile[]): string[] {
-  const loads = retiredLoads(files);
+function retiredFailures(map: OwnersMap, files: readonly SourceFile[]): string[] {
+  const loads = retiredLoads(map, files);
   const allowed = allowedEdges(map.exemptions);
   const unexempted = Array.from(loads)
     .filter(([key]) => !allowed.has(key))
@@ -225,13 +242,14 @@ function strayNames(row: OwnerRow, file: SourceFile): string[] {
     .map(({ name, line }) => `advisory: ${file.path}:${line} declares ${name} (${row.concept})`);
 }
 
-function advisoryNames(files: readonly SourceFile[]): string[] {
+function advisoryNames(map: OwnersMap, files: readonly SourceFile[]): string[] {
   return map.owners.flatMap((row) => files.flatMap((file) => strayNames(row, file)));
 }
 
 function baselineFailures(
   violations: ReadonlyMap<string, string>,
   baseline: readonly { readonly violation: string }[],
+  useBaseline: boolean,
 ): string[] {
   const known = new Set(baseline.map((entry) => entry.violation));
   const fresh = Array.from(violations).filter(([key]) => !useBaseline || !known.has(key));
@@ -241,9 +259,10 @@ function baselineFailures(
     .concat(fixed.map((key) => `known violation no longer occurs; remove its row: ${key}`));
 }
 
-function git(repository: string, args: readonly string[]): string {
+function git(repository: string, args: readonly string[], env: NodeJS.ProcessEnv): string {
   return execFileSync("git", args, {
     cwd: repository,
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -253,19 +272,19 @@ function git(repository: string, args: readonly string[]): string {
  * The comparison base's map. Undefined only when the base commit exists and has no map yet; a
  * missing ref, an unreadable map or one that does not parse throws.
  */
-function baseMap(): OwnersMap | undefined {
-  const explicit = option("--base-map");
-  if (explicit) return readOwners(explicit, true);
+function baseMap(options: CheckOwnersOptions, env: NodeJS.ProcessEnv): OwnersMap | undefined {
+  if (options.baseMapPath) return readOwners(options.baseMapPath, true);
   const repository = join(packageRoot, "../..");
-  const ref = option("--base-ref") ?? resolveBaseRef(repository, process.env);
+  const ref = options.baseRef ?? resolveBaseRef(repository, env);
   let commit: string;
   try {
-    commit = git(repository, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).trim();
+    commit = git(repository, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], env).trim();
   } catch {
     throw new Error(`comparison base ${ref} is not a commit`);
   }
-  if (!git(repository, ["ls-tree", commit, "--", ownersRepositoryPath]).trim()) return undefined;
-  const source = git(repository, ["show", `${commit}:${ownersRepositoryPath}`]);
+  if (!git(repository, ["ls-tree", commit, "--", ownersRepositoryPath], env).trim())
+    return undefined;
+  const source = git(repository, ["show", `${commit}:${ownersRepositoryPath}`], env);
   try {
     return parseOwners(source, true);
   } catch (error) {
@@ -274,14 +293,18 @@ function baseMap(): OwnersMap | undefined {
 }
 
 /** Allowances may only shrink: nothing may be added to a table the base already has. */
-function growthFailures(): string[] {
+function growthFailures(
+  map: OwnersMap,
+  options: CheckOwnersOptions,
+  env: NodeJS.ProcessEnv,
+): string[] {
   let base: OwnersMap | undefined;
   try {
-    base = baseMap();
+    base = baseMap(options, env);
   } catch (error) {
     return [error instanceof Error ? error.message : String(error)];
   }
-  if (!base) return removedSets(undefined);
+  if (!base) return removedSets(map, undefined);
   const added = (
     table: string,
     current: readonly { readonly violation: string }[],
@@ -300,7 +323,7 @@ function growthFailures(): string[] {
   const addedEdges = Array.from(allowedEdges(map.exemptions))
     .filter((key) => !baseEdges.has(key))
     .map((key) => `retired import exemptions may only shrink; added: ${key}`);
-  return addedViolations.concat(addedEdges).concat(removedSets(base));
+  return addedViolations.concat(addedEdges).concat(removedSets(map, base));
 }
 
 const declarationId = (row: Pick<OperationSet, "declared" | "declaredSymbol">) =>
@@ -345,7 +368,7 @@ const requiredContracts: readonly {
 ];
 
 /** An operation set stays in the map (by declaration identity) while its declaring file exists. */
-function removedSets(base: OwnersMap | undefined): string[] {
+function removedSets(map: OwnersMap, base: OwnersMap | undefined): string[] {
   const current = new Set(map.operations.map(declarationId));
   const expected = base?.operations.length ? base.operations : requiredContracts;
   return expected
@@ -357,24 +380,64 @@ function removedSets(base: OwnersMap | undefined): string[] {
     );
 }
 
-const manifestPath = option("--manifest");
+/** Runs the full owners and operation-set check once against the current checkout. */
+export async function checkOwners(options: CheckOwnersOptions = {}): Promise<CheckOwnersResult> {
+  let map: OwnersMap;
+  try {
+    map = readOwners(options.mapPath ?? ownersPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { exit: 1, output: message, advisories: [], failures: [message], summary: "" };
+  }
+  const useBaseline = options.useBaseline ?? true;
+  const env = options.env ?? process.env;
+  const files = productionFiles().map((path) => readSource(path, options.session));
+  const opStructure = operationSetFailures(map.operations);
+  const opChecks = opStructure.length
+    ? []
+    : baselineFailures(
+        await operationViolations(map.operations, options.manifestPath, options.session),
+        map.operationViolations ?? [],
+        useBaseline,
+      );
+  const failures = structureFailures(map)
+    .concat(baselineFailures(callerViolations(map, files), map.violations, useBaseline))
+    .concat(opChecks)
+    .concat(retiredFailures(map, files))
+    .concat(growthFailures(map, options, env));
+  const advisories = advisoryNames(map, files);
+  const summary = `owners check: ${map.owners.length} concepts, ${files.length} production files, ${failures.length} failures`;
+  const lines = advisories.concat(
+    failures.map((line) => `owners: ${line}`),
+    [summary],
+  );
+  return {
+    exit: failures.length ? 1 : 0,
+    output: `${lines.join("\n")}\n`,
+    advisories,
+    failures,
+    summary,
+  };
+}
 
-const files = productionFiles().map(readSource);
-const opStructure = operationSetFailures(map.operations);
-const opChecks = opStructure.length
-  ? []
-  : baselineFailures(
-      await operationViolations(map.operations, manifestPath),
-      map.operationViolations ?? [],
-    );
-const failures = structureFailures()
-  .concat(baselineFailures(callerViolations(files), map.violations))
-  .concat(opChecks)
-  .concat(retiredFailures(files))
-  .concat(growthFailures());
-for (const line of advisoryNames(files)) console.log(line);
-for (const line of failures) console.error(`owners: ${line}`);
-console.log(
-  `owners check: ${map.owners.length} concepts, ${files.length} production files, ${failures.length} failures`,
-);
-process.exitCode = failures.length ? 1 : 0;
+function cliOptions(argv: readonly string[]): CheckOwnersOptions {
+  const option = (name: string) => {
+    const index = argv.indexOf(name);
+    return index >= 0 ? argv[index + 1] : undefined;
+  };
+  return {
+    mapPath: option("--map"),
+    baseMapPath: option("--base-map"),
+    baseRef: option("--base-ref"),
+    manifestPath: option("--manifest"),
+    useBaseline: !argv.includes("--no-baseline"),
+  };
+}
+
+if (import.meta.main) {
+  const result = await checkOwners(cliOptions(process.argv.slice(2)));
+  for (const line of result.advisories) console.log(line);
+  for (const line of result.failures) console.error(`owners: ${line}`);
+  if (result.summary) console.log(result.summary);
+  process.exitCode = result.exit;
+}

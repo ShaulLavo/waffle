@@ -4,6 +4,7 @@ import { basename, join, relative } from "node:path";
 import type { FileSystem } from "../core/filesystem.ts";
 import { Wasi } from "../core/wasi.ts";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
+import { checkOwners, createOwnersSession, type CheckOwnersOptions } from "./owners/check.ts";
 import {
   attributeProcBindings,
   linkedNames,
@@ -28,10 +29,15 @@ const stop = () => stopped.abort();
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
+function checkStopped(): void {
+  if (stopped.signal.aborted) throw new Error("Quality probes interrupted");
+}
+
 async function runGate(
   args: string[],
   env: Record<string, string> = {},
 ): Promise<{ exit: number; output: string }> {
+  checkStopped();
   const child = Bun.spawn([process.execPath, "run"].concat(args), {
     cwd: root,
     detached: true,
@@ -45,10 +51,29 @@ async function runGate(
     new Response(child.stderr).text(),
     child.exited.finally(() => retireCommandGroup(child.pid)),
   ]);
+  checkStopped();
   return { exit, output: stdout + stderr };
 }
 
-/** Runs a gate and requires the expected outcome with `evidence` in its output. */
+const ownersSession = createOwnersSession();
+
+function withEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
+  return { ...process.env, ...overrides };
+}
+
+function assertOutcome(
+  outcome: "failing" | "passing",
+  label: string,
+  exit: number,
+  output: string,
+  evidence: string,
+): void {
+  if ((exit === 0) !== (outcome === "passing") || !output.includes(evidence))
+    throw new Error(`${label}: expected a ${outcome} gate mentioning ${evidence}\n${output}`);
+  console.log(`PASS quality probe: ${label}`);
+}
+
+/** Runs a CLI gate subprocess and requires the expected outcome with `evidence` in its output. */
 async function expectGate(
   outcome: "failing" | "passing",
   label: string,
@@ -57,16 +82,41 @@ async function expectGate(
   env: Record<string, string>,
 ): Promise<void> {
   const { exit, output } = await runGate(args, env);
-  if ((exit === 0) !== (outcome === "passing") || !output.includes(evidence))
-    throw new Error(`${label}: expected a ${outcome} gate mentioning ${evidence}\n${output}`);
-  console.log(`PASS quality probe: ${label}`);
+  assertOutcome(outcome, label, exit, output, evidence);
 }
 
-const mustFail = (label: string, args: string[], evidence: string, env = {}) =>
-  expectGate("failing", label, args, evidence, env);
+/** Runs `checkOwners` in-process with typed options and shared content-verified parse reuse. */
+async function expectOwners(
+  outcome: "failing" | "passing",
+  label: string,
+  options: CheckOwnersOptions,
+  evidence = "",
+): Promise<void> {
+  checkStopped();
+  const { exit, output } = await checkOwners({ ...options, session: ownersSession });
+  checkStopped();
+  assertOutcome(outcome, label, exit, output, evidence);
+}
 
-const mustPass = (label: string, args: string[], evidence = "", env = {}) =>
+const mustFail = (
+  label: string,
+  args: string[],
+  evidence: string,
+  env: Record<string, string> = {},
+) => expectGate("failing", label, args, evidence, env);
+
+const mustPass = (label: string, args: string[], evidence = "", env: Record<string, string> = {}) =>
   expectGate("passing", label, args, evidence, env);
+
+const ownersMustFail = (label: string, options: CheckOwnersOptions, evidence: string) =>
+  expectOwners("failing", label, options, evidence);
+
+const ownersMustPass = (label: string, options: CheckOwnersOptions = {}, evidence = "") =>
+  expectOwners("passing", label, options, evidence);
+
+function ownersOptions(mapPath: string, baseMapPath = mapPath): CheckOwnersOptions {
+  return { mapPath, baseMapPath };
+}
 
 function cloneSource(name: string, salt: number): string {
   const steps = Array.from({ length: 14 }, (_, index) => {
@@ -132,6 +182,7 @@ try {
   await ownershipProbes();
   await gitBaseProbes();
   await operationProbes();
+  await sessionParityProbes();
 } finally {
   await rm(transportSeed, { recursive: true, force: true });
   await rm(testingCaller, { force: true });
@@ -144,6 +195,7 @@ try {
   process.removeListener("SIGINT", stop);
   process.removeListener("SIGTERM", stop);
 }
+checkStopped();
 
 /** Copies the owners map with rows added to the table under each heading. */
 async function seededMap(rows: Record<string, string>): Promise<string> {
@@ -177,32 +229,32 @@ async function retiredImportProbes(): Promise<void> {
     `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
   );
   await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
-  await mustFail(
+  await ownersMustFail(
     "retired module through a literal dynamic import",
-    ["check:owners"],
+    {},
     `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
   );
   await writeFile(kernelSeed, 'export const probe = () => import("../../pr\\u006fc/stub.js");\n');
-  await mustFail(
+  await ownersMustFail(
     "retired module through an escaped dynamic import literal",
-    ["check:owners"],
+    {},
     `${seed}:1 loads proc/stub.ts`,
   );
   await writeFile(
     kernelSeed,
     'export type Probe = import("../kernel/index.js").KernelProcessTable;\n',
   );
-  await mustFail(
+  await ownersMustFail(
     "retired name through an inline import type",
-    ["check:owners"],
+    {},
     `${seed}:1 loads KernelProcessTable from vfs/kernel/index.ts`,
   );
   await rm(kernelSeed);
   await mkdir(nestedSeed);
   await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/stub.js";\n');
-  await mustFail(
+  await ownersMustFail(
     "retired module re-exported from a nested runtime.ts",
-    ["check:owners"],
+    {},
     `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/stub.ts`,
   );
   await rm(nestedSeed, { recursive: true });
@@ -214,32 +266,32 @@ async function retiredImportProbes(): Promise<void> {
     kernelSeed,
     'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
   );
-  await mustPass("an existing exemption for one retired name", ownersCheck(exempted));
+  await ownersMustPass("an existing exemption for one retired name", ownersOptions(exempted));
   await writeFile(
     kernelSeed,
     'import { createKernelPipe, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = createKernelPipe;\n',
   );
-  await mustFail(
+  await ownersMustFail(
     "another retired name from the same importer",
-    ownersCheck(exempted),
+    ownersOptions(exempted),
     `${seed}:1 loads createKernelPipe from vfs/kernel/index.ts`,
   );
   await writeFile(
     kernelSeed,
     'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
   );
-  await mustFail(
+  await ownersMustFail(
     "an exemption added in the same change as its import",
-    ownersCheck(exempted, realMap),
+    ownersOptions(exempted, realMap),
     `retired import exemptions may only shrink; added: ${seed} imports KernelProcessTable from vfs/kernel/index.ts`,
   );
   await rm(kernelSeed);
   const stale = await seededMap({
     "Retired import exemptions": "| `proc/abi.ts` | `proc/stub.ts` | |",
   });
-  await mustFail(
+  await ownersMustFail(
     "stale retired-import exemption",
-    ownersCheck(stale),
+    ownersOptions(stale),
     "exemption matches no retired load; remove it: proc/abi.ts imports proc/stub.ts",
   );
 }
@@ -248,47 +300,47 @@ async function ownershipProbes(): Promise<void> {
   await retiredImportProbes();
   const seed = `vfs/worker/${basename(kernelSeed)}`;
   await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
-  await mustFail(
+  await ownersMustFail(
     "import from a caller the owners map does not allow",
-    ["check:owners"],
+    {},
     `${seed}:1 imports proc/table.ts`,
   );
   const recorded = await seededMap({
     "Known violations": `| \`${seed} imports proc/table.ts\` | \`procfs-from-owner\` |`,
   });
-  await mustPass("a violation the comparison base already records", ownersCheck(recorded));
-  await mustFail(
+  await ownersMustPass("a violation the comparison base already records", ownersOptions(recorded));
+  await ownersMustFail(
     "a violation recorded in the same change that adds it",
-    ownersCheck(recorded, realMap),
+    ownersOptions(recorded, realMap),
     `known violations may only shrink; added: ${seed} imports proc/table.ts`,
   );
   await writeFile(kernelSeed, 'export type Probe = import("../../proc/table.js").ProcessTable;\n');
-  await mustFail(
+  await ownersMustFail(
     "owner import through an inline import type",
-    ["check:owners"],
+    {},
     `${seed}:1 imports proc/table.ts`,
   );
   await writeFile(kernelSeed, "export class QualityProbeProcessTable {}\n");
-  await mustPass(
+  await ownersMustPass(
     "a state name outside its owner is advisory",
-    ["check:owners"],
+    {},
     `advisory: ${seed}:1 declares QualityProbeProcessTable`,
   );
   await rm(kernelSeed);
   const missing = await seededMap({
     Owners: "| Probe | `proc/quality-probe-missing.ts` | | | |",
   });
-  await mustFail(
+  await ownersMustFail(
     "owners map row naming a missing module",
-    ownersCheck(missing),
+    ownersOptions(missing),
     "proc/quality-probe-missing.ts does not exist",
   );
   const fixed = await seededMap({
     "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
   });
-  await mustFail(
+  await ownersMustFail(
     "known violation that no longer occurs",
-    ownersCheck(fixed),
+    ownersOptions(fixed),
     "known violation no longer occurs; remove its row: proc/abi.ts imports proc/table.ts",
   );
 }
@@ -334,23 +386,23 @@ function fixtureCommit(map: string | undefined): string {
 async function gitBaseProbes(): Promise<void> {
   fixtureGit(["init", "--quiet", "--bare", join(directory, "base.git")]);
   const env = fixtureEnv();
-  await mustFail(
+  const processEnv = withEnv(env);
+  await ownersMustFail(
     "a comparison base ref that does not exist",
-    ["check:owners", "--base-ref", "refs/quality-probe/missing"],
+    { baseRef: "refs/quality-probe/missing", env: processEnv },
     "comparison base refs/quality-probe/missing is not a commit",
-    env,
   );
   // An exemptions row with one cell instead of three.
   const broken = await readFile(
     await seededMap({ "Retired import exemptions": "| `proc/abi.ts` |" }),
     "utf8",
   );
-  await mustFail(
+  await ownersMustFail(
     "a comparison base map that does not parse",
-    ["check:owners", "--base-ref", fixtureCommit(broken)],
+    { baseRef: fixtureCommit(broken), env: processEnv },
     "does not parse",
-    env,
   );
+  // Subprocess case whose success requires the fixture GIT_DIR (this commit only exists there).
   await mustPass(
     "a comparison base commit without the map",
     ["check:owners", "--base-ref", fixtureCommit(undefined)],
@@ -358,20 +410,26 @@ async function gitBaseProbes(): Promise<void> {
     env,
   );
   const base = fixtureCommit(await readFile(realMap, "utf8"));
+  await ownersMustPass("a comparison base with today's map", { baseRef: base, env: processEnv });
+  fixtureGit(["update-ref", "HEAD", base]);
+  fixtureGit(["update-ref", "refs/remotes/origin/main", base]);
+  const defaultBaseOverrides = { ...env, GITHUB_BASE_REF: "", GITHUB_ACTIONS: "" };
   await mustPass(
-    "a comparison base with today's map",
-    ["check:owners", "--base-ref", base],
+    "the default Git comparison base through the CLI",
+    ["check:owners"],
     "",
-    env,
+    defaultBaseOverrides,
   );
+  await ownersMustPass("the default Git comparison base in-process", {
+    env: withEnv(defaultBaseOverrides),
+  });
   const recorded = await seededMap({
     "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
   });
-  await mustFail(
+  await ownersMustFail(
     "a known violation added against the Git comparison base",
-    ["check:owners", "--map", recorded, "--base-ref", base],
+    { mapPath: recorded, baseRef: base, env: processEnv },
     "known violations may only shrink; added: proc/abi.ts imports proc/table.ts",
-    env,
   );
 }
 
@@ -432,7 +490,7 @@ async function seedTransport(
   handler: string,
   caller: string,
   extraExports: Record<string, unknown> = { "./probe-caller": `./${seeded()}/caller.ts` },
-): Promise<string[]> {
+): Promise<CheckOwnersOptions> {
   await mkdir(transportSeed, { recursive: true });
   await writeFile(join(transportSeed, "operations.ts"), probeOperations());
   await writeFile(join(transportSeed, "client.ts"), probeClient());
@@ -442,13 +500,13 @@ async function seedTransport(
     "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
   });
   const manifest = await manifestWith(extraExports);
-  return ownersCheck(map).concat(["--manifest", manifest]);
+  return { mapPath: map, baseMapPath: map, manifestPath: manifest };
 }
 
 async function opcodeProbes(): Promise<void> {
   const both = caseOf("A") + caseOf("B");
   const reachBoth = probeCaller("client.sendA() + client.sendB()");
-  await mustPass(
+  await ownersMustPass(
     "senders reached only through a value typed as the client",
     await seedTransport(probeHandler(both), reachBoth),
   );
@@ -460,22 +518,22 @@ async function opcodeProbes(): Promise<void> {
     "}",
     "",
   ].join("\n");
-  await mustPass(
+  await ownersMustPass(
     "senders reached through an inferred local alias of the client",
     await seedTransport(probeHandler(both), inferredAlias),
   );
-  await mustFail(
+  await ownersMustFail(
     "a sender with no handler",
     await seedTransport(probeHandler(caseOf("A")), reachBoth),
     "sends ProbeOp.B with no handler",
   );
   const debugOnly = probeHandler(both + "  console.log(ProbeOp.B);\n");
-  await mustFail(
+  await ownersMustFail(
     "a handler whose only other reference is not a sender",
     await seedTransport(debugOnly, probeCaller("client.sendA()")),
     "handles ProbeOp.B with no production sender",
   );
-  await mustFail(
+  await ownersMustFail(
     "a declared operation with no handler",
     await seedTransport(probeHandler(caseOf("A")), probeCaller("client.sendA()")),
     "ProbeOp.B is declared",
@@ -484,7 +542,7 @@ async function opcodeProbes(): Promise<void> {
     caseOf("A"),
     `function streamGuard(op: number): number {\n${caseOf("B")}  return 0;\n}\nvoid streamGuard;\n`,
   );
-  await mustFail(
+  await ownersMustFail(
     "a switch guard outside the named dispatch function",
     await seedTransport(guardSwitch, reachBoth),
     "ProbeOp.B is declared",
@@ -497,7 +555,7 @@ async function opcodeProbes(): Promise<void> {
     "}",
     "",
   ].join("\n");
-  await mustFail(
+  await ownersMustFail(
     "an opcode passed in the flags slot instead of the opcode slot",
     await seedTransport(probeHandler(both), wrongSlot),
     "handles ProbeOp.B with no production sender",
@@ -508,19 +566,19 @@ async function opcodeProbes(): Promise<void> {
     testingCaller,
     probeCaller("client.sendA() + client.sendB()", `../vfs/${basename(transportSeed)}/client.ts`),
   );
-  await mustFail(
+  await ownersMustFail(
     "a caller no runtime export loads",
     await seedTransport(probeHandler(both), "export {};\n", {}),
     "handles ProbeOp.A with no production sender",
   );
-  await mustFail(
+  await ownersMustFail(
     "a caller referenced only by a types-only export condition",
     await seedTransport(probeHandler(both), "export {};\n", {
       "./probe-types-only": { types: `./${testingRel}`, bun: "./testing/filesystem.ts" },
     }),
     "handles ProbeOp.A with no production sender",
   );
-  await mustFail(
+  await ownersMustFail(
     "a caller under a shadowed export condition after default",
     await seedTransport(probeHandler(both), "export {};\n", {
       "./probe-shadowed": { default: "./testing/filesystem.ts", bun: `./${testingRel}` },
@@ -528,18 +586,18 @@ async function opcodeProbes(): Promise<void> {
     "handles ProbeOp.A with no production sender",
   );
   const bareUrl = `export const asset = new URL("../../${testingRel}", import.meta.url);\n`;
-  await mustFail(
+  await ownersMustFail(
     "a caller referenced only by a bare asset URL",
     await seedTransport(probeHandler(both), bareUrl),
     "handles ProbeOp.A with no production sender",
   );
-  await mustPass(
+  await ownersMustPass(
     "a caller loaded through a runtime package export",
     await seedTransport(probeHandler(both), "export {};\n", {
       "./probe-runtime": { bun: `./${testingRel}` },
     }),
   );
-  await mustPass(
+  await ownersMustPass(
     "a caller loaded through a Node-only generated dist export",
     await seedTransport(probeHandler(both), "export {};\n", {
       "./probe-node": { node: `./dist/${testingRel.replace(/\.ts$/, ".js")}` },
@@ -599,10 +657,12 @@ async function messageProbes(): Promise<void> {
     "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
   });
   const manifest = await manifestWith({ "./probe-post": `./${seeded()}/post.ts` });
-  await mustPass(
-    "a message payload bound to a local `as const` value and sent",
-    ownersCheck(map).concat(["--manifest", manifest]),
-  );
+  const messageOpts: CheckOwnersOptions = {
+    mapPath: map,
+    baseMapPath: map,
+    manifestPath: manifest,
+  };
+  await ownersMustPass("a message payload bound to a local `as const` value and sent", messageOpts);
   await writeFile(
     postFile,
     senderPrefix
@@ -616,9 +676,9 @@ async function messageProbes(): Promise<void> {
       ])
       .join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "a message payload only logged and never passed to the resolved send method",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "handles ProbeMessage.b with no production sender",
   );
   await writeFile(
@@ -634,9 +694,9 @@ async function messageProbes(): Promise<void> {
       ])
       .join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "a message payload passed only to a typed non-sender helper",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "handles ProbeMessage.b with no production sender",
   );
   await writeFile(
@@ -655,9 +715,9 @@ async function messageProbes(): Promise<void> {
       ])
       .join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "a same-named local discard helper replacing the resolved send method",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "handles ProbeMessage.b with no production sender",
   );
   await writeFile(
@@ -693,9 +753,9 @@ async function messageProbes(): Promise<void> {
       "",
     ].join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "an early-return guard standing in for a removed message case",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "ProbeMessage.b is declared",
   );
   await writeFile(
@@ -720,9 +780,9 @@ async function messageProbes(): Promise<void> {
       "",
     ].join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "a guard-only switch case with no action",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "ProbeMessage.b is declared",
   );
   await writeFile(
@@ -747,34 +807,37 @@ async function messageProbes(): Promise<void> {
       "",
     ].join("\n"),
   );
-  await mustFail(
+  await ownersMustFail(
     "a guard-only switch case returning undefined explicitly",
-    ownersCheck(map).concat(["--manifest", manifest]),
+    messageOpts,
     "ProbeMessage.b is declared",
   );
   await writeFile(receiveFile, fullReceiver);
   const badSenderMap = await seededMap({
     "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
   });
-  await mustFail(
+  await ownersMustFail(
     "a misspelled outbound message sender symbol",
-    ownersCheck(badSenderMap).concat(["--manifest", manifest]),
+    { mapPath: badSenderMap, baseMapPath: badSenderMap, manifestPath: manifest },
     "outbound sender Sender.sends not found",
   );
   const badHandlerMap = await seededMap({
     "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handles\` |`,
   });
-  await mustFail(
+  await ownersMustFail(
     "a misspelled message entry dispatcher symbol",
-    ownersCheck(badHandlerMap).concat(["--manifest", manifest]),
+    { mapPath: badHandlerMap, baseMapPath: badHandlerMap, manifestPath: manifest },
     "entry dispatcher Receiver.handles not found",
   );
 }
 
 async function runtimeImportProbes(): Promise<void> {
+  checkStopped();
   const documented = ["signal", "signal_mask", "spawn"];
   const standalone = await workerProcSnapshot(false, documented);
+  checkStopped();
   const managed = await workerProcSnapshot(true, documented);
+  checkStopped();
   const liveSites = attributeProcBindings(managed, standalone.afterLinked, documented);
   const hasSite = (sites: readonly { name: string; at: string }[], name: string, at: string) =>
     sites.some((site) => site.name === name && site.at === at);
@@ -847,6 +910,7 @@ async function runtimeImportProbes(): Promise<void> {
     throw new Error("runtime_shm accepted non-callable parallelism: 0 as a function import");
   console.log("PASS quality probe: non-callable runtime_shm value rejected at instantiation");
 
+  checkStopped();
   const liveShm = await runtimeImportHandlers(
     "runtime_shm",
     ["group/member.ts"],
@@ -858,6 +922,7 @@ async function runtimeImportProbes(): Promise<void> {
   console.log("PASS quality probe: live runtime_shm Worker/Wasi namespace linking");
 }
 
+/** Executable import-table probes run in fresh subprocesses so Bun's module registry never goes stale. */
 async function importProbes(): Promise<void> {
   await writeFile(join(transportSeed, "abi.md"), "- `probe_mod`: `a`, `b`\n");
   const map = await seededMap({
@@ -903,6 +968,19 @@ async function importProbes(): Promise<void> {
     ownersCheck(map),
     "probe_mod.a is handled at",
   );
+  const tableFile = join(transportSeed, "table.ts");
+  await writeFile(tableFile, `export const table: Record<string, () => number> = ${table};\n`);
+  await writeFile(imports, 'export { table as probeImports } from "./table.ts";\n');
+  await mustPass("an import table re-exported from a helper module", ownersCheck(map));
+  await writeFile(
+    tableFile,
+    "export const table: Record<string, () => number> = { a: () => 0 };\n",
+  );
+  await mustFail(
+    "a changed table imported by an unchanged handler",
+    ownersCheck(map),
+    "probe_mod.b is declared",
+  );
 }
 
 async function operationProbes(): Promise<void> {
@@ -914,9 +992,9 @@ async function operationProbes(): Promise<void> {
   const added = await seededMap({
     "Operation violations": "| `VfsOpcode.PROBE has no production sender` | `tty-owner` |",
   });
-  await mustFail(
+  await ownersMustFail(
     "an operation violation recorded in the same change",
-    ownersCheck(added, realMap),
+    ownersOptions(added, realMap),
     "operation violations may only shrink; added: VfsOpcode.PROBE has no production sender",
   );
   const lines = (await readFile(realMap, "utf8")).split("\n");
@@ -928,9 +1006,9 @@ async function operationProbes(): Promise<void> {
     .concat(lines.slice(knownStart, violationsStart))
     .join("\n");
   await writeFile(ownersMap, stripped);
-  await mustFail(
+  await ownersMustFail(
     "operation sections removed from the current map",
-    ownersCheck(ownersMap, ownersMap),
+    ownersOptions(ownersMap, ownersMap),
     'missing section "## Operation sets"',
   );
   const preAdoptionMap = join(directory, "pre-adoption-owners.md");
@@ -939,18 +1017,227 @@ async function operationProbes(): Promise<void> {
     .filter((line) => !line.startsWith("| Owner control messages "))
     .join("\n");
   await writeFile(ownersMap, withoutControl);
-  await mustFail(
+  await ownersMustFail(
     "a required operation set removed against a pre-adoption base",
-    ownersCheck(ownersMap, preAdoptionMap),
+    ownersOptions(ownersMap, preAdoptionMap),
     'operation set "Owner control messages" (OwnerControlMessage) was removed',
   );
   const misspelled = lines
     .map((line) => line.replace("`OwnerControlMessage`", "`OwnerControlMessages`"))
     .join("\n");
   await writeFile(ownersMap, misspelled);
-  await mustFail(
+  await ownersMustFail(
     "a misspelled operation declaration symbol",
-    ownersCheck(ownersMap, realMap),
+    ownersOptions(ownersMap, realMap),
     "does not declare OwnerControlMessages",
   );
+}
+
+async function assertOwnersParity(
+  label: string,
+  options: CheckOwnersOptions,
+  expectedExit?: number,
+  evidence = "",
+): Promise<void> {
+  checkStopped();
+  const reused = await checkOwners({ ...options, session: ownersSession });
+  checkStopped();
+  const fresh = await checkOwners(options);
+  checkStopped();
+  const same =
+    reused.exit === fresh.exit &&
+    reused.summary === fresh.summary &&
+    JSON.stringify(reused.advisories) === JSON.stringify(fresh.advisories) &&
+    JSON.stringify(reused.failures) === JSON.stringify(fresh.failures);
+  if (!same)
+    throw new Error(
+      `${label}: reused session differed from fresh check\nreused:\n${reused.output}\nfresh:\n${fresh.output}`,
+    );
+  if (expectedExit !== undefined && reused.exit !== expectedExit)
+    throw new Error(
+      `${label}: expected exit ${expectedExit}, got ${reused.exit}\n${reused.output}`,
+    );
+  if (evidence && !reused.output.includes(evidence))
+    throw new Error(`${label}: expected output mentioning ${evidence}\n${reused.output}`);
+  console.log(`PASS quality probe: parity (${label})`);
+}
+
+async function fileMutationParityProbes(): Promise<void> {
+  await writeFile(
+    kernelSeed,
+    'import type { KernelProcessTable } from "../kernel/process-table.js";\nexport type Probe = KernelProcessTable;\n',
+  );
+  await assertOwnersParity("same-path violation write", {}, 1, "loads KernelProcessTable");
+  await writeFile(kernelSeed, "export const clean = 1;\n");
+  await assertOwnersParity("same-path overwrite to clean", {}, 0);
+  await rm(kernelSeed);
+  await assertOwnersParity("deleted file", {}, 0);
+  await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
+  await assertOwnersParity("recreated file with caller violation", {}, 1, "imports proc/table.ts");
+}
+
+async function extensionlessResolutionParityProbes(
+  extName: string,
+  extFile: string,
+  extDir: string,
+): Promise<void> {
+  const bareImport = `import type { Target } from "./${extName}";\nexport type Probe = Target;\n`;
+  await mkdir(extDir, { recursive: true });
+  await writeFile(join(extDir, "index.ts"), "export type Target = string;\n");
+  const extMap = await seededMap({
+    "Retired imports": `| \`vfs/worker/${extName}/index.ts\` | | \`tty-owner\` |`,
+  });
+  await writeFile(extFile, "export type Target = number;\n");
+  await writeFile(kernelSeed, bareImport);
+  await assertOwnersParity(
+    "byte-identical importer resolving file target",
+    ownersOptions(extMap),
+    0,
+  );
+  await rm(extFile);
+  await assertOwnersParity(
+    "byte-identical importer resolving directory index target",
+    ownersOptions(extMap),
+    1,
+    `loads vfs/worker/${extName}/index.ts`,
+  );
+  await rm(kernelSeed);
+}
+
+async function depResolutionAndManifestParityProbes(): Promise<void> {
+  const depDir = join(transportSeed, "node_modules", "probe-dep");
+  const modeDir = join(transportSeed, "node_modules", "mode-dep");
+  const condDir = join(transportSeed, "node_modules", "cond-dep");
+  await mkdir(depDir, { recursive: true });
+  await mkdir(modeDir, { recursive: true });
+  await mkdir(condDir, { recursive: true });
+  await writeFile(join(transportSeed, "operations.ts"), probeOperations());
+  await writeFile(join(transportSeed, "client.ts"), probeClient());
+  await writeFile(join(transportSeed, "dispatch.ts"), probeHandler(caseOf("A") + caseOf("B")));
+  await writeFile(
+    join(depDir, "a.d.ts"),
+    'export type { ProbeClient as DepClient } from "../../client.ts";\n',
+  );
+  await writeFile(
+    join(depDir, "b.d.ts"),
+    "export interface DepClient { sendA(): number; sendB(): number; }\n",
+  );
+  await writeFile(
+    join(depDir, "package.json"),
+    JSON.stringify({ name: "probe-dep", types: "./a.d.ts" }),
+  );
+  await writeFile(
+    join(transportSeed, "caller.ts"),
+    'import type { DepClient } from "probe-dep";\nexport function reach(client: DepClient): number {\n  return client.sendA() + client.sendB();\n}\n',
+  );
+  const map = await seededMap({
+    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+  });
+  const reachableManifest = await manifestWith({ "./probe-caller": `./${seeded()}/caller.ts` });
+  await assertOwnersParity(
+    "byte-identical importer with dep types -> ProbeClient",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    0,
+  );
+  await writeFile(
+    join(depDir, "package.json"),
+    JSON.stringify({ name: "probe-dep", types: "./b.d.ts" }),
+  );
+  await assertOwnersParity(
+    "byte-identical importer after dep package.json types flip",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    1,
+    "handles ProbeOp.A with no production sender",
+  );
+
+  // Byte-identical `.d.ts` switching implied module format (`module` -> `commonjs`) across `import`/`require` conditions.
+  await writeFile(
+    join(condDir, "esm.d.ts"),
+    'export type { ProbeClient as CondClient } from "../../client.ts";\n',
+  );
+  await writeFile(
+    join(condDir, "cjs.d.ts"),
+    "export interface CondClient { sendA(): number; sendB(): number; }\n",
+  );
+  await writeFile(
+    join(condDir, "package.json"),
+    JSON.stringify({
+      name: "cond-dep",
+      exports: { ".": { import: "./esm.d.ts", require: "./cjs.d.ts" } },
+    }),
+  );
+  await writeFile(
+    join(modeDir, "index.d.ts"),
+    'export type { CondClient as DepClient } from "cond-dep";\n',
+  );
+  await writeFile(
+    join(modeDir, "package.json"),
+    JSON.stringify({ name: "mode-dep", type: "module", types: "./index.d.ts" }),
+  );
+  await writeFile(
+    join(transportSeed, "caller.ts"),
+    'import type { DepClient } from "mode-dep";\nexport function reach(client: DepClient): number {\n  return client.sendA() + client.sendB();\n}\n',
+  );
+  await assertOwnersParity(
+    "byte-identical dependency in ESM resolution mode",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    0,
+  );
+  await writeFile(
+    join(modeDir, "package.json"),
+    JSON.stringify({ name: "mode-dep", type: "commonjs", types: "./index.d.ts" }),
+  );
+  await assertOwnersParity(
+    "byte-identical dependency switched to CommonJS resolution mode",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    1,
+    "handles ProbeOp.A with no production sender",
+  );
+
+  // Restore the passing dependency, verify UTF-16LE BOM decoding matches the default compiler host,
+  // then remove caller reachability from the manifest.
+  await writeFile(
+    join(modeDir, "package.json"),
+    JSON.stringify({ name: "mode-dep", type: "module", types: "./index.d.ts" }),
+  );
+  const utf16Declaration = 'export type { CondClient as DepClient } from "cond-dep";\n';
+  await writeFile(
+    join(modeDir, "index.d.ts"),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Declaration, "utf16le")]),
+  );
+  await assertOwnersParity(
+    "restored reachable dependency encoded as UTF-16LE with BOM",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    0,
+  );
+  const emptyManifest = await manifestWith({});
+  await assertOwnersParity(
+    "changed manifest removing caller reachability",
+    { mapPath: map, baseMapPath: map, manifestPath: emptyManifest },
+    1,
+    "handles ProbeOp.A with no production sender",
+  );
+  await assertOwnersParity(
+    "removed probe operation set",
+    { mapPath: realMap, baseMapPath: realMap, manifestPath: emptyManifest },
+    0,
+  );
+}
+
+/** Verifies reused-session diagnostics match a cold check across mutations, deletions and resolution shifts. */
+async function sessionParityProbes(): Promise<void> {
+  const extName = `${basename(transportSeed)}-ext`;
+  const extBase = join(root, "vfs", "worker", extName);
+  const extFile = `${extBase}.ts`;
+  const extDir = extBase;
+  try {
+    await fileMutationParityProbes();
+    await extensionlessResolutionParityProbes(extName, extFile, extDir);
+    await depResolutionAndManifestParityProbes();
+  } finally {
+    await rm(extFile, { force: true });
+    await rm(extDir, { recursive: true, force: true });
+    await rm(transportSeed, { recursive: true, force: true });
+    await rm(kernelSeed, { force: true });
+  }
 }

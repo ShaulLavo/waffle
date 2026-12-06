@@ -207,17 +207,40 @@ export interface ReachableGraph {
   readonly workers: string[];
 }
 
+export interface ParsedContentCache {
+  readonly parsed: Map<string, { readonly text: string; readonly parsed: Parsed }>;
+}
+
+export function parseCached(
+  path: string,
+  root: string,
+  contentCache?: ParsedContentCache,
+): { readonly text: string; readonly parsed: Parsed } | undefined {
+  const fullPath = join(root, path);
+  if (!existsSync(fullPath)) {
+    contentCache?.parsed.delete(fullPath);
+    return undefined;
+  }
+  const text = readFileSync(fullPath, "utf8");
+  const entry = contentCache?.parsed.get(fullPath);
+  if (entry?.text === text) return entry;
+  const parsed = parseSync(path, text);
+  const next = { text, parsed };
+  contentCache?.parsed.set(fullPath, next);
+  return next;
+}
+
 function readEdges(
   path: string,
   root: string,
-  cache: Map<string, ImportEdge[]>,
+  cache: Map<string, readonly ImportEdge[]>,
+  contentCache?: ParsedContentCache,
 ): readonly ImportEdge[] | undefined {
   const cached = cache.get(path);
   if (cached) return cached;
-  const fullPath = join(root, path);
-  if (!existsSync(fullPath)) return undefined;
-  const source = readFileSync(fullPath, "utf8");
-  const edges = importEdges(path, source, parseSync(path, source), root);
+  const loaded = parseCached(path, root, contentCache);
+  if (!loaded) return undefined;
+  const edges = importEdges(path, loaded.text, loaded.parsed, root);
   cache.set(path, edges);
   return edges;
 }
@@ -225,16 +248,17 @@ function readEdges(
 function walkReachable(
   roots: readonly string[],
   root: string,
-  cache: Map<string, ImportEdge[]>,
+  cache: Map<string, readonly ImportEdge[]>,
   includeTypeOnly: boolean,
   workers?: Set<string>,
+  contentCache?: ParsedContentCache,
 ): Set<string> {
   const visited = new Set<string>();
   const pending = Array.from(roots);
   while (pending.length) {
     const path = pending.pop()!;
     if (visited.has(path)) continue;
-    const edges = readEdges(path, root, cache);
+    const edges = readEdges(path, root, cache, contentCache);
     if (!edges) continue;
     visited.add(path);
     for (const edge of edges) {
@@ -249,7 +273,7 @@ function walkReachable(
 
 /** Walks the module graph from `roots`, recording runtime-loaded files, all imported files and Worker entries. */
 export function reachableGraph(roots: readonly string[], root = packageRoot): ReachableGraph {
-  const cache = new Map<string, ImportEdge[]>();
+  const cache = new Map<string, readonly ImportEdge[]>();
   const workerSet = new Set<string>();
   const files = walkReachable(roots, root, cache, false, workerSet);
   const allFiles = walkReachable(roots, root, cache, true);
@@ -257,6 +281,10 @@ export function reachableGraph(roots: readonly string[], root = packageRoot): Re
 }
 
 /** Files that code loaded from `roots` can load, following every edge that loads code. */
-export function reachableFiles(roots: readonly string[], root = packageRoot): Set<string> {
-  return walkReachable(roots, root, new Map(), false);
+export function reachableFiles(
+  roots: readonly string[],
+  root = packageRoot,
+  contentCache?: ParsedContentCache,
+): Set<string> {
+  return walkReachable(roots, root, new Map(), false, undefined, contentCache);
 }
