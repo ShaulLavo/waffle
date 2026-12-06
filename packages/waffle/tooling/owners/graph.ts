@@ -25,15 +25,17 @@ export interface ImportEdge {
   readonly names: readonly string[];
   /** A type-only import loads no code. */
   readonly typeOnly: boolean;
+  /** True for `new Worker(new URL(...))` and `new SharedWorker(new URL(...))` entries. */
+  readonly workerEntry: boolean;
 }
 
 /** Resolves a relative specifier to a package-relative `.ts` path. */
-function resolveSpecifier(from: string, specifier: string): string | undefined {
+function resolveSpecifier(from: string, specifier: string, root = packageRoot): string | undefined {
   if (!specifier.startsWith(".")) return undefined;
   const target = normalize(join(dirname(from), specifier)).replace(/\/$/, "");
   if (target.endsWith(".ts")) return target;
   if (target.endsWith(".js")) return target.slice(0, -3) + ".ts";
-  if (existsSync(join(packageRoot, `${target}.ts`))) return `${target}.ts`;
+  if (existsSync(join(root, `${target}.ts`))) return `${target}.ts`;
   return join(target, "index.ts");
 }
 
@@ -75,18 +77,24 @@ function workerEntrySpecifier(node: AstNode): AstNode | undefined {
   return moduleUrlSpecifier((node.arguments as unknown[])[0]);
 }
 
+interface DynamicImportNode {
+  readonly node: AstNode;
+  readonly source: unknown;
+  readonly workerEntry: boolean;
+}
+
 /** Every `import()`, inline `import("…").Type` and `new Worker(new URL(…))` in the program. */
-function dynamicImportNodes(program: unknown): { node: AstNode; source: unknown }[] {
-  const found: { node: AstNode; source: unknown }[] = [];
+function dynamicImportNodes(program: unknown): DynamicImportNode[] {
+  const found: DynamicImportNode[] = [];
   const stack: unknown[] = [program];
   while (stack.length) {
     const value = stack.pop();
     if (Array.isArray(value)) stack.push(...value);
     if (!isAstNode(value)) continue;
     if (value.type === "ImportExpression" || value.type === "TSImportType")
-      found.push({ node: value, source: value.source });
+      found.push({ node: value, source: value.source, workerEntry: false });
     const workerSource = workerEntrySpecifier(value);
-    if (workerSource) found.push({ node: value, source: workerSource });
+    if (workerSource) found.push({ node: value, source: workerSource, workerEntry: true });
     stack.push(...Object.values(value));
   }
   return found;
@@ -108,12 +116,23 @@ function qualifierName(node: unknown): string {
   return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
 }
 
-export function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
+export function importEdges(
+  path: string,
+  source: string,
+  parsed: Parsed,
+  root = packageRoot,
+): ImportEdge[] {
   const edges: ImportEdge[] = [];
-  const add = (specifier: string, start: number, names: readonly string[], typeOnly: boolean) => {
-    const target = resolveSpecifier(path, specifier);
+  const add = (
+    specifier: string,
+    start: number,
+    names: readonly string[],
+    typeOnly: boolean,
+    workerEntry = false,
+  ) => {
+    const target = resolveSpecifier(path, specifier, root);
     if (target?.endsWith(".ts"))
-      edges.push({ target, line: lineAt(source, start), names, typeOnly });
+      edges.push({ target, line: lineAt(source, start), names, typeOnly, workerEntry });
   };
   for (const item of parsed.module.staticImports) {
     const names = item.entries.map((entry) => loaded(entry.importName));
@@ -125,11 +144,11 @@ export function importEdges(path: string, source: string, parsed: Parsed): Impor
       if (entry.moduleRequest)
         add(entry.moduleRequest.value, item.start, [loaded(entry.importName)], entry.isType);
   // Computed specifiers are not analyzed.
-  for (const { node, source: specNode } of dynamicImportNodes(parsed.program)) {
+  for (const { node, source: specNode, workerEntry } of dynamicImportNodes(parsed.program)) {
     const specifier = literalValue(specNode);
     const typeOnly = node.type === "TSImportType";
     const names = typeOnly ? [qualifierName(node.qualifier)] : ["*"];
-    if (specifier) add(specifier, node.start, names, typeOnly);
+    if (specifier) add(specifier, node.start, names, typeOnly, workerEntry);
   }
   return edges;
 }
@@ -179,17 +198,65 @@ export function packageRoots(manifestPath = join(packageRoot, "package.json")): 
   return Array.from(roots);
 }
 
-/** Files that code loaded from `roots` can load, following every edge that loads code. */
-export function reachableFiles(roots: readonly string[]): Set<string> {
-  const reached = new Set<string>();
+export interface ReachableGraph {
+  /** Files loaded at runtime via value imports, dynamic `import()`, or Worker constructors. */
+  readonly files: Set<string>;
+  /** Files reached through either runtime or type-only import/re-export edges. */
+  readonly allFiles: Set<string>;
+  /** Worker and SharedWorker entries reached via `new Worker(new URL(...))`. */
+  readonly workers: string[];
+}
+
+function readEdges(
+  path: string,
+  root: string,
+  cache: Map<string, ImportEdge[]>,
+): readonly ImportEdge[] | undefined {
+  const cached = cache.get(path);
+  if (cached) return cached;
+  const fullPath = join(root, path);
+  if (!existsSync(fullPath)) return undefined;
+  const source = readFileSync(fullPath, "utf8");
+  const edges = importEdges(path, source, parseSync(path, source), root);
+  cache.set(path, edges);
+  return edges;
+}
+
+function walkReachable(
+  roots: readonly string[],
+  root: string,
+  cache: Map<string, ImportEdge[]>,
+  includeTypeOnly: boolean,
+  workers?: Set<string>,
+): Set<string> {
+  const visited = new Set<string>();
   const pending = Array.from(roots);
   while (pending.length) {
     const path = pending.pop()!;
-    if (reached.has(path) || !existsSync(join(packageRoot, path))) continue;
-    reached.add(path);
-    const source = readFileSync(join(packageRoot, path), "utf8");
-    const edges = importEdges(path, source, parseSync(path, source));
-    pending.push(...edges.filter((edge) => !edge.typeOnly).map((edge) => edge.target));
+    if (visited.has(path)) continue;
+    const edges = readEdges(path, root, cache);
+    if (!edges) continue;
+    visited.add(path);
+    for (const edge of edges) {
+      if (!includeTypeOnly && edge.typeOnly) continue;
+      if (workers && edge.workerEntry && existsSync(join(root, edge.target)))
+        workers.add(edge.target);
+      pending.push(edge.target);
+    }
   }
-  return reached;
+  return visited;
+}
+
+/** Walks the module graph from `roots`, recording runtime-loaded files, all imported files and Worker entries. */
+export function reachableGraph(roots: readonly string[], root = packageRoot): ReachableGraph {
+  const cache = new Map<string, ImportEdge[]>();
+  const workerSet = new Set<string>();
+  const files = walkReachable(roots, root, cache, false, workerSet);
+  const allFiles = walkReachable(roots, root, cache, true);
+  return { files, allFiles, workers: Array.from(workerSet).sort() };
+}
+
+/** Files that code loaded from `roots` can load, following every edge that loads code. */
+export function reachableFiles(roots: readonly string[], root = packageRoot): Set<string> {
+  return reachableGraph(roots, root).files;
 }

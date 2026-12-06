@@ -68,6 +68,31 @@ cyclomatic-complexity limit is thirty. The `tooling/quality*.ts` override uses d
 three, cyclomatic complexity fifteen and no explicit `any`. These remain blocking
 rules alongside unknot's structural checks.
 
+## Production reachability reports
+
+Two non-blocking scripts report production reachability from resolved `package.json`
+runtime exports and `new Worker(new URL(...))` / `new SharedWorker(new URL(...))` entries:
+
+```sh
+bun run --cwd packages/waffle report:unused:production
+bun run --cwd packages/waffle report:reach [path-filter...] [--json]
+```
+
+- `report:unused:production` runs Knip in production mode with
+  `tooling/owners/knip-production.ts`, deriving entries dynamically from
+  `tooling/owners/graph.ts` and excluding `tests/`, `tooling/`, `scripts/` and
+  `*.test.ts`. It lists production-only unused files, exports and types.
+- `report:reach` uses `typescript-api` and `tooling/owners/graph.ts` to report
+  production files unreachable from runtime exports and Worker entries, plus
+  production declarations (top-level functions, classes, variables, types and class
+  methods) referenced only from `tests/` or unreferenced anywhere. Pass one or more
+  path filters such as `group/` or `vfs/kernel/` for targeted scans, or `--json` for
+  machine-readable output.
+
+Both commands are advisory discovery reports. Neither runs in `bun run quality`,
+neither blocks CI, and neither authorizes deleting code without verifying runtime
+callers, prepared Node exports, packed routes and downstream consumers.
+
 ## Cross-language complexity scorecard
 
 Install the pinned analyzer once, or use a

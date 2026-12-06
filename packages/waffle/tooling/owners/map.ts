@@ -8,32 +8,37 @@ export const ownersPath = join(packageRoot, "../../docs/architecture/owners.md")
 export const ownersRepositoryPath = "docs/architecture/owners.md";
 
 /** Production source; tests, tooling, scripts and the root build and config files are not. */
-const productionGlobs: readonly string[] = [
+export const productionGlobs: readonly string[] = [
   "{index,runtime,support,vite,workspaces}.ts",
   "{adapter,browser,core,group,interrupt,link,memory,preview,proc,programs,testing,thread,vfs}/**/*.ts",
 ];
 
 const productionPatterns = productionGlobs.map(globPattern);
 
-function walk(directory: string, files: string[]): string[] {
+function walk(directory: string, root: string, files: string[]): string[] {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith("."))
+    if (
+      entry.name === "node_modules" ||
+      entry.name === "dist" ||
+      entry.name === "target" ||
+      entry.name.startsWith(".")
+    )
       continue;
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) walk(path, files);
-    else files.push(relative(packageRoot, path));
+    if (entry.isDirectory()) walk(path, root, files);
+    else files.push(relative(root, path));
   }
   return files;
 }
 
-function isProduction(path: string): boolean {
+export function isProduction(path: string): boolean {
   if (!path.endsWith(".ts") || path.endsWith(".d.ts") || path.endsWith(".test.ts")) return false;
   return productionPatterns.some((pattern) => pattern.test(path));
 }
 
 /** Package-relative paths of every production TypeScript file. */
-export function productionFiles(): string[] {
-  return walk(packageRoot, []).filter(isProduction);
+export function productionFiles(root = packageRoot): string[] {
+  return walk(root, root, []).filter(isProduction);
 }
 
 export interface OwnerRow {

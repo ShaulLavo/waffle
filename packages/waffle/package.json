@@ -268,7 +268,9 @@
     "size:gpu": "bun tooling/gpu-size.ts",
     "build:gpu-fixture": "bun tooling/build-gpu-fixture.ts",
     "check:exports": "bun tooling/check-exports.ts",
-    "check:owners": "bun tooling/owners/check.ts"
+    "check:owners": "bun tooling/owners/check.ts",
+    "report:unused:production": "knip --config tooling/owners/knip-production.ts --production --include files,exports,types --no-progress --no-exit-code",
+    "report:reach": "bun tooling/owners/reach.ts"
   },
   "dependencies": {},
   "devDependencies": {
