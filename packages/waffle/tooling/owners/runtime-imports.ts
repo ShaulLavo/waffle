@@ -2,6 +2,7 @@
 // `runtime_shm`, and synthetic probe modules). Drives the actual Worker bootstrap and Wasi
 // namespace linking so deleted keys, skipped bindings in `installProcessImports`, alias mutations,
 // broken guest namespaces and dynamic assignments are observed directly.
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -294,8 +295,14 @@ async function runtimeShmSites(documented: readonly string[]): Promise<RuntimeIm
   return observed.map((name) => ({ name, at: "group/member.ts" }));
 }
 
+const localRequire = createRequire(import.meta.url);
+let moduleLoadNonce = 0;
+
 async function moduleSites(path: string, symbols: readonly string[]): Promise<RuntimeImportSite[]> {
-  const url = `${pathToFileURL(join(packageRoot, path)).href}?owners=${Date.now()}`;
+  const fullPath = join(packageRoot, path);
+  // Bun caches `file://` imports by pathname even across distinct query strings.
+  delete localRequire.cache[fullPath];
+  const url = `${pathToFileURL(fullPath).href}?owners=${++moduleLoadNonce}`;
   const loaded = (await import(url)) as Record<string, unknown>;
   const sites: RuntimeImportSite[] = [];
   for (const symbol of symbols) {

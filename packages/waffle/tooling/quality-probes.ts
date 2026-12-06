@@ -4,6 +4,7 @@ import { basename, join, relative } from "node:path";
 import type { FileSystem } from "../core/filesystem.ts";
 import { Wasi } from "../core/wasi.ts";
 import { retireCommandGroup } from "../scripts/owned-command.ts";
+import { checkOwners, createOwnersSession, type CheckOwnersOptions } from "./owners/check.ts";
 import {
   attributeProcBindings,
   linkedNames,
@@ -48,6 +49,27 @@ async function runGate(
   return { exit, output: stdout + stderr };
 }
 
+const ownersSession = createOwnersSession();
+
+function ownersOptionsFromArgs(
+  args: readonly string[],
+  env: Record<string, string>,
+): CheckOwnersOptions {
+  const option = (name: string) => {
+    const index = args.indexOf(name);
+    return index >= 0 ? args[index + 1] : undefined;
+  };
+  return {
+    mapPath: option("--map"),
+    baseMapPath: option("--base-map"),
+    baseRef: option("--base-ref"),
+    manifestPath: option("--manifest"),
+    useBaseline: !args.includes("--no-baseline"),
+    env: Object.keys(env).length ? { ...process.env, ...env } : process.env,
+    session: ownersSession,
+  };
+}
+
 /** Runs a gate and requires the expected outcome with `evidence` in its output. */
 async function expectGate(
   outcome: "failing" | "passing",
@@ -55,17 +77,26 @@ async function expectGate(
   args: string[],
   evidence: string,
   env: Record<string, string>,
+  forceSubprocess = false,
 ): Promise<void> {
-  const { exit, output } = await runGate(args, env);
+  const { exit, output } =
+    !forceSubprocess && args[0] === "check:owners"
+      ? await checkOwners(ownersOptionsFromArgs(args.slice(1), env))
+      : await runGate(args, env);
   if ((exit === 0) !== (outcome === "passing") || !output.includes(evidence))
     throw new Error(`${label}: expected a ${outcome} gate mentioning ${evidence}\n${output}`);
   console.log(`PASS quality probe: ${label}`);
 }
 
-const mustFail = (label: string, args: string[], evidence: string, env = {}) =>
-  expectGate("failing", label, args, evidence, env);
+const mustFail = (
+  label: string,
+  args: string[],
+  evidence: string,
+  env: Record<string, string> = {},
+  forceSubprocess = false,
+) => expectGate("failing", label, args, evidence, env, forceSubprocess);
 
-const mustPass = (label: string, args: string[], evidence = "", env = {}) =>
+const mustPass = (label: string, args: string[], evidence = "", env: Record<string, string> = {}) =>
   expectGate("passing", label, args, evidence, env);
 
 function cloneSource(name: string, salt: number): string {
@@ -132,6 +163,7 @@ try {
   await ownershipProbes();
   await gitBaseProbes();
   await operationProbes();
+  await sessionParityProbes();
 } finally {
   await rm(transportSeed, { recursive: true, force: true });
   await rm(testingCaller, { force: true });
@@ -175,6 +207,8 @@ async function retiredImportProbes(): Promise<void> {
     "retired name through another path spelling",
     ["check:owners"],
     `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+    {},
+    true,
   );
   await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
   await mustFail(
@@ -339,6 +373,7 @@ async function gitBaseProbes(): Promise<void> {
     ["check:owners", "--base-ref", "refs/quality-probe/missing"],
     "comparison base refs/quality-probe/missing is not a commit",
     env,
+    true,
   );
   // An exemptions row with one cell instead of three.
   const broken = await readFile(
@@ -953,4 +988,139 @@ async function operationProbes(): Promise<void> {
     ownersCheck(ownersMap, realMap),
     "does not declare OwnerControlMessages",
   );
+}
+
+async function assertOwnersParity(
+  label: string,
+  options: CheckOwnersOptions,
+  expectedExit?: number,
+  evidence = "",
+): Promise<void> {
+  const reused = await checkOwners({ ...options, session: ownersSession });
+  const fresh = await checkOwners(options);
+  const same =
+    reused.exit === fresh.exit &&
+    reused.summary === fresh.summary &&
+    JSON.stringify(reused.advisories) === JSON.stringify(fresh.advisories) &&
+    JSON.stringify(reused.failures) === JSON.stringify(fresh.failures);
+  if (!same)
+    throw new Error(
+      `${label}: reused session differed from fresh check\nreused:\n${reused.output}\nfresh:\n${fresh.output}`,
+    );
+  if (expectedExit !== undefined && reused.exit !== expectedExit)
+    throw new Error(
+      `${label}: expected exit ${expectedExit}, got ${reused.exit}\n${reused.output}`,
+    );
+  if (evidence && !reused.output.includes(evidence))
+    throw new Error(`${label}: expected output mentioning ${evidence}\n${reused.output}`);
+  console.log(`PASS quality probe: parity (${label})`);
+}
+
+/** Verifies reused-session diagnostics match a cold check across mutations, deletions and resolution shifts. */
+async function sessionParityProbes(): Promise<void> {
+  const extName = `${basename(transportSeed)}-ext`;
+  const bareImport = `import type { Target } from "./${extName}";\nexport type Probe = Target;\n`;
+  const extBase = join(root, "vfs", "worker", extName);
+  const extFile = `${extBase}.ts`;
+  const extDir = extBase;
+  const depDir = join(transportSeed, "node_modules", "probe-dep");
+  try {
+    // 1. Same-path overwrite, deletion and recreation.
+    await writeFile(
+      kernelSeed,
+      'import type { KernelProcessTable } from "../kernel/process-table.js";\nexport type Probe = KernelProcessTable;\n',
+    );
+    await assertOwnersParity("same-path violation write", {}, 1, "loads KernelProcessTable");
+    await writeFile(kernelSeed, "export const clean = 1;\n");
+    await assertOwnersParity("same-path overwrite to clean", {}, 0);
+    await rm(kernelSeed);
+    await assertOwnersParity("deleted file", {}, 0);
+    await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
+    await assertOwnersParity(
+      "recreated file with caller violation",
+      {},
+      1,
+      "imports proc/table.ts",
+    );
+
+    // 2. Byte-identical importer whose extensionless target shifts from file to retired directory index.
+    await mkdir(extDir, { recursive: true });
+    await writeFile(join(extDir, "index.ts"), "export type Target = string;\n");
+    const extMap = await seededMap({
+      "Retired imports": `| \`vfs/worker/${extName}/index.ts\` | | \`tty-owner\` |`,
+    });
+    await writeFile(extFile, "export type Target = number;\n");
+    await writeFile(kernelSeed, bareImport);
+    await assertOwnersParity(
+      "byte-identical importer resolving file target",
+      { mapPath: extMap, baseMapPath: extMap },
+      0,
+    );
+    await rm(extFile);
+    await assertOwnersParity(
+      "byte-identical importer resolving directory index target",
+      { mapPath: extMap, baseMapPath: extMap },
+      1,
+      `loads vfs/worker/${extName}/index.ts`,
+    );
+    await rm(kernelSeed);
+
+    // 3. Byte-identical importer whose dependency package.json types target changes, plus manifest and map shifts.
+    await mkdir(depDir, { recursive: true });
+    await writeFile(join(transportSeed, "operations.ts"), probeOperations());
+    await writeFile(join(transportSeed, "client.ts"), probeClient());
+    await writeFile(join(transportSeed, "dispatch.ts"), probeHandler(caseOf("A") + caseOf("B")));
+    await writeFile(
+      join(depDir, "a.d.ts"),
+      'export type { ProbeClient as DepClient } from "../../client.ts";\n',
+    );
+    await writeFile(
+      join(depDir, "b.d.ts"),
+      "export interface DepClient { sendA(): number; sendB(): number; }\n",
+    );
+    await writeFile(
+      join(depDir, "package.json"),
+      JSON.stringify({ name: "probe-dep", types: "./a.d.ts" }),
+    );
+    await writeFile(
+      join(transportSeed, "caller.ts"),
+      'import type { DepClient } from "probe-dep";\nexport function reach(client: DepClient): number {\n  return client.sendA() + client.sendB();\n}\n',
+    );
+    const map = await seededMap({
+      "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+    });
+    const reachableManifest = await manifestWith({ "./probe-caller": `./${seeded()}/caller.ts` });
+    await assertOwnersParity(
+      "byte-identical importer with dep types -> ProbeClient",
+      { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+      0,
+    );
+    await writeFile(
+      join(depDir, "package.json"),
+      JSON.stringify({ name: "probe-dep", types: "./b.d.ts" }),
+    );
+    await assertOwnersParity(
+      "byte-identical importer after dep package.json types flip",
+      { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+      1,
+      "handles ProbeOp.A with no production sender",
+    );
+    const emptyManifest = await manifestWith({});
+    await assertOwnersParity(
+      "changed manifest removing caller reachability",
+      { mapPath: map, baseMapPath: map, manifestPath: emptyManifest },
+      1,
+      "handles ProbeOp.A with no production sender",
+    );
+    await assertOwnersParity(
+      "removed probe operation set",
+      { mapPath: realMap, baseMapPath: realMap, manifestPath: emptyManifest },
+      0,
+    );
+  } finally {
+    await rm(extFile, { force: true });
+    await rm(extDir, { recursive: true, force: true });
+    await rm(transportSeed, { recursive: true, force: true });
+    await rm(kernelSeed, { force: true });
+  }
 }
