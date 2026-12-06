@@ -2,7 +2,7 @@ diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
 index fce2ac5..2fd0d6c 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
-@@ -147,6 +147,9 @@ if (WASI STREQUAL "p1")
+@@ -148,6 +148,9 @@ if (WASI STREQUAL "p1")
      sources/accept-wasip1.c
      sources/__waffle_command_cwd_default.c
      sources/__waffle_process_default.c
@@ -196,10 +196,10 @@ index fa46639..1b7c3d7 100644
  
  __attribute__((import_module("runtime_proc"), import_name("cwd")))
  extern int32_t __waffle_runtime_proc_cwd(char *buf, uint32_t capacity);
-@@ -90,3 +94,79 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
-   buf[ulen] = '\0';
-   __wasilibc_set_initial_cwd(buf);
- }
+@@ -96,3 +100,79 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
+ // the signal imports stay only when the program reaches abort() or a signal call.
+ extern void __waffle_abort(void);
+ __attribute__((__visibility__("hidden"))) void (*const __waffle_abort_link)(void) = __waffle_abort;
 +
 +// The Waffle profile's hooks (wasi/waffle_posix.h) over runtime_fs. See
 +// docs/host-abi.md in the Waffle repository.

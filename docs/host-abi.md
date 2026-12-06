@@ -423,7 +423,10 @@ after commit end the process with ordinary exit status 126 and a host diagnostic
 A previously selected fatal signal keeps its outcome. Handled signal dispositions
 reset to default, ignored dispositions stay ignored, and a pending terminating
 signal prevents replacement launch. Handled signals are not consumed while the
-import waits.
+import waits. The signal mask and pending deliveries survive exec, as on Linux: a
+handled pending signal whose disposition resets to default stays pending while blocked or
+when its default terminates, and is discarded when unblocked with a default that ignores
+it. Only an unblocked pending signal whose new default terminates ends the process.
 
 A shared-memory caller can replace itself only with a fully resolved target registered
 through `Runtime.registerHostAdapter`. The exact current non-root Worker must be the
@@ -761,7 +764,9 @@ All `runtime_proc` errors, including `signal` registration, use negative WASI er
 An executor without a signal adapter returns `-52` (`ENOSYS`), not a Linux errno.
 `signal(0,0)` dequeues a handled signal; `signal(0,4)` checks fatal state without
 consuming a delivery. Modes `0`, `1`, `2`, `3` select default, ignore, handler and
-self-raise respectively. `SIGKILL` cannot be ignored or handled.
+self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `2`) without
+changing it, so a new image reads what it inherited across exec. `SIGKILL` cannot be ignored
+or handled.
 
 `runtime_proc.kill(pid, 0)` and `runtime_proc.kill_job(job, 0)` perform the POSIX
 null-signal probe on execution handles and job IDs: they validate the signal number
@@ -793,13 +798,55 @@ are not logical PIDs and therefore answer `-71` (`ESRCH`). `runtime_proc.signal(
 and `runtime_proc.default_signal(0)` continue to return `-28` (`EINVAL`). Every
 non-zero signal keeps its existing rules.
 
+### Signal mask
+
+Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
+changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), `set` and
+`old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
+mask is stored at `old` when it is not `0`. A `set` of `0` only reads the mask, whatever
+`how` is; otherwise an unknown `how` returns `-28` (`EINVAL`). Bits for invalid signal
+numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking for them is
+not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
+blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
+process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
+(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+(`ENOSYS`), as `signal` does.
+
+Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
+transition below is one compare-and-swap of one cell:
+
+- A signal sent while blocked becomes pending whatever its disposition, as on Linux, and
+  neither wakes the process nor ends it. Repeated sends while it is pending coalesce.
+- Changing a disposition to ignore discards the pending delivery, even while blocked.
+  Restoring the default discards it when that default ignores the signal (`SIGCHLD`,
+  `SIGCONT`, `SIGURG`, `SIGWINCH`) and keeps it when the default terminates. Changing
+  between a handler and a terminating default keeps it.
+- Unblocking a pending handled signal makes it deliverable; `signal(0, 0)` dequeues it.
+  Waffle's libc runs its handler before `sigprocmask` returns.
+- A terminating default ends the process only when one observation of the cell shows the
+  default disposition, the pending bit and no blocked bit. That same compare-and-swap
+  consumes the pending bit, so one delivery claims at most one outcome. Every path takes
+  it: a send, a disposition change, a mask change and the exec reset. A sender that saw a
+  claimable cell claims nothing if the cell changed before its compare-and-swap; it
+  retries against the new cell. The caller whose change unblocks it, or whose `signal`
+  call restores the default, ends there.
+- Only two paths end a process outside this rule, and both are forced exits rather than
+  deliveries: `SIGKILL`, which no disposition or mask can stop, and the explicit
+  `default_signal` import, with which a process applies a signal's default action to
+  itself.
+
+A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+Its cells are initialized once, when it is published; adoption by the supervisor takes them
+as they are, so a signal sent to the child after publication stays pending.
+
 Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 `SIGCONT` (18), `SIGURG` (23) and `SIGWINCH` (28), which leave a running process alive.
 Explicit handlers still receive these signals through the same pending-signal table.
 Restoring default disposition discards pending delivery for a default-ignored
 signal, but selects terminal default action for a pending terminating signal.
-`default_signal` applies the same default actions independently of registered
-handlers; ignored defaults return zero without revocation or terminal unwind.
+`default_signal` is a forced self-exit: it applies the same default actions independently of
+registered handlers and of the mask, outside the cell rule above; ignored defaults return
+zero without revocation or terminal unwind.
 An already-selected `SIGKILL` remains authoritative across all these paths.
 
 ### Stop polling

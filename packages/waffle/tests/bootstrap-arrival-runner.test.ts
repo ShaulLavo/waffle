@@ -27,6 +27,12 @@ for (const dispatcher of [false, true])
         await mkdir(join(root, "tests/page-runner"), { recursive: true });
         for (const file of ["browser-command.ts", "browser-supervisor.ts", "owned-command.ts"])
           await copyFile(resolve(import.meta.dir, "../scripts", file), join(root, "scripts", file));
+        // The supervisor signals adopted descendants through the shared pidfd handle.
+        await mkdir(join(root, "testing"));
+        await copyFile(
+          resolve(import.meta.dir, "../testing/pidfd.ts"),
+          join(root, "testing/pidfd.ts"),
+        );
         await copyFile(
           join(import.meta.dir, "bootstrap-arrival-browser-runner.ts"),
           join(root, "tests/bootstrap-arrival-browser-runner.ts"),
@@ -79,6 +85,7 @@ test("actual lifecycle accepts the runner's physical scratch", async () => {
           "observed.json",
           "owner-data",
           "scripts",
+          "testing",
           "tests",
         ]);
       } finally {

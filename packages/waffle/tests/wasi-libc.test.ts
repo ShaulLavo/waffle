@@ -389,6 +389,10 @@ async function loadLibcFixtureBytes(file: string): Promise<Uint8Array<ArrayBuffe
   return new Uint8Array(await Bun.file(join(fixtures!, file)).arrayBuffer());
 }
 
+function unexpectedSignalCall(): never {
+  throw new Error("startup reached a signal call");
+}
+
 function runBadCwdStartupCase(
   module: WebAssembly.Module,
   handler: (mem: WebAssembly.Memory, ptr: number, cap: number) => number,
@@ -403,6 +407,9 @@ function runBadCwdStartupCase(
     namespaces: {
       runtime_proc: {
         cwd: (ptr: number, cap: number) => handler(instanceMemory!, ptr >>> 0, cap >>> 0),
+        // A Waffle command links abort's signal calls; startup exits before any can run.
+        signal: unexpectedSignalCall,
+        signal_mask: unexpectedSignalCall,
       },
     },
     stdout(chunk) {

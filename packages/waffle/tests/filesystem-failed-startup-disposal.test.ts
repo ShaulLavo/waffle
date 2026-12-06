@@ -310,6 +310,28 @@ test("a mount queued in the kernel when startup fails rejects, and dispose settl
   expect(await settled(fs.dispose())).toBe("resolved");
 }, 30_000);
 
+// The failed state's observer runs only once the refused startup is fenced, so it may dispose.
+test("a dispose from the failed state change still fences the startup and settles a queued mount", async () => {
+  withBrowserStorage();
+  const { mounts, removed } = await secondMountFails();
+  const kernel = recordingKernel();
+  kernel.hold("mountAdd");
+  let disposing: Promise<unknown> | undefined;
+  const fs: SharedFilesystem = new SharedFilesystem({
+    mounts,
+    worker: () => new kernel.Kernel() as unknown as Worker,
+    onStateChange: (state) => {
+      if (state.status === "failed") disposing ??= settled(fs.dispose());
+    },
+  });
+  cleanup.push(() => fs.dispose());
+  const queued = fs.mounts.mount(diskMount(removed, "/late"));
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await settled(queued)).toMatchObject({ errno: Errno.ENOENT });
+  expect(await disposing).toBe("resolved");
+  expect(fs.stopped).toBe(true);
+}, 30_000);
+
 test("a started kernel whose ready reply was lost keeps answering, and dispose closes it", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
@@ -498,6 +520,268 @@ test("a view port requested during a startup that fails settles its handshake", 
   // The kernel never answered on the view port: the page answers the refusal itself.
   expect(await settled(connectRuntimeView(port))).toMatchObject({ errno: Errno.EACCES });
 }, 30_000);
+
+/** Abort reasons an `AbortSignal` may carry: `ready()` must reject with each one as given. */
+const abortReasons: Record<string, () => unknown> = {
+  "an Error": () => new Error("startup abandoned"),
+  "a string": () => "route changed",
+  "a plain object": () => ({ kind: "route changed" }),
+  // `String()` of this throws, so a reason must never need a string form.
+  "a null-prototype object": () => Object.create(null),
+  // The signal substitutes its own `AbortError`.
+  undefined: () => undefined,
+  // Any inspection of this throws, `instanceof` included: a reason is passed through unread.
+  "a revoked proxy": () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  },
+};
+
+/** Startup stages and state after `ready()` rejected with `signal`'s reason, by identity. */
+async function expectAbandonedWith(
+  runtime: ReturnType<typeof createRuntime>,
+  signal: AbortSignal,
+  stages: string[],
+): Promise<void> {
+  // Boxed and compared by identity: resolving a promise with a revoked proxy, or passing it to
+  // `expect()`, inspects it, which throws.
+  const outcome = await runtime.filesystem.ready().then(
+    () => ({ rejected: false, reason: undefined }),
+    (reason: unknown) => ({ rejected: true, reason }),
+  );
+  expect(outcome.rejected).toBe(true);
+  expect(outcome.reason === signal.reason).toBe(true);
+  const state = runtime.filesystem.state;
+  expect(state.status).toBe("failed");
+  expect(state.status === "failed" && state.error instanceof Error).toBe(true);
+  expect(stages.at(-1)).toBe("failed");
+}
+
+test.each(
+  ["memory", "indexeddb"].flatMap((storage) =>
+    Object.keys(abortReasons).map((reason) => [storage, reason] as const),
+  ),
+)(
+  "an already-aborted ownership signal fails a %s startup's ready() with %s",
+  async (storage, kind) => {
+    if (storage === "indexeddb") withBrowserStorage();
+    const Kernel = kernelWorkerClass();
+    const signal = AbortSignal.abort(abortReasons[kind]!());
+    const stages: string[] = [];
+    const runtime = createRuntime({
+      filesystem: { storage: storage as "memory" | "indexeddb", name: "abandoned" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal },
+      onStartupStage: (stage) => stages.push(stage),
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    // However fast the kernel answers its init, an abandoned startup never reports ready.
+    await expectAbandonedWith(runtime, signal, stages);
+  },
+);
+
+/** A kernel that aborts `controller` `hops` microtasks after the page received its `init` answer. */
+function abortAfterInit(controller: AbortController, reason: unknown, hops: number) {
+  const Kernel = kernelWorkerClass();
+  return class AbortAfterInit extends Kernel {
+    private initId: number | undefined;
+    private handler: ((event: MessageEvent) => void) | null = null;
+    constructor() {
+      super();
+      // The fixture's `onmessage` is an own field: wrap whatever the page assigns to it.
+      Object.defineProperty(this, "onmessage", {
+        get: () => (event: MessageEvent) => this.received(event),
+        set: (handler: ((event: MessageEvent) => void) | null) => {
+          this.handler = handler;
+        },
+      });
+    }
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "init") this.initId = message.id;
+      super.postMessage(message);
+    }
+    private received(event: MessageEvent): void {
+      this.handler?.(event);
+      if ((event.data as { id?: number }).id !== this.initId) return;
+      let left = hops;
+      const step = (): void => (left-- > 0 ? queueMicrotask(step) : controller.abort(reason));
+      queueMicrotask(step);
+    }
+  };
+}
+
+// One microtask after the kernel answered, the startup has settled its race but not reported ready.
+test.each(Object.keys(abortReasons))(
+  "a signal aborted just after the kernel answered fails ready() with %s",
+  async (kind) => {
+    const controller = new AbortController();
+    const Kernel = abortAfterInit(controller, abortReasons[kind]!(), 1);
+    const stages: string[] = [];
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal: controller.signal },
+      onStartupStage: (stage) => stages.push(stage),
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    await expectAbandonedWith(runtime, controller.signal, stages);
+  },
+);
+
+test("an abort from the disposed state change leaves a disposed startup's own outcome", async () => {
+  withBrowserStorage();
+  const controller = new AbortController();
+  const Kernel = kernelWorkerClass();
+  // The kernel never answers init: only disposal settles the startup.
+  class HeldInit extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type !== "init") super.postMessage(message);
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: {
+      storage: "indexeddb",
+      name: "disposed",
+      onStateChange: (state) => {
+        if (state.status === "disposed") controller.abort(new Error("aborted after disposal"));
+      },
+    },
+    workers: { fs: () => new HeldInit() as unknown as Worker },
+    workspaceOwnership: { signal: controller.signal },
+  });
+  const ready = rejection(runtime.filesystem.ready());
+  await runtime.dispose().catch(() => {});
+  // The signal did not abandon this startup, so its late reason replaces nothing.
+  const error = await ready;
+  expect(error).not.toBe(controller.signal.reason);
+  expect(String(error)).toMatch(/disposed/);
+});
+
+test("an abort that arrives while disposal calls the kernel joins that disposal", async () => {
+  withBrowserStorage();
+  const controller = new AbortController();
+  const kernel = recordingKernel();
+  let stops = 0;
+  // The kernel waits on its workspace lock, so init never answers; the signal aborts from inside
+  // disposal's first kernel call, before `dispose()` returned.
+  class AbortOnCancel extends kernel.Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "init") return;
+      super.postMessage(message);
+      if (message.type === "endParkedWaits") controller.abort(new Error("aborted during disposal"));
+    }
+    override terminate(): void {
+      stops++;
+      super.terminate();
+    }
+  }
+  kernel.hold("dispose");
+  const runtime = createRuntime({
+    filesystem: { storage: "indexeddb", name: "reentrant" },
+    workers: { fs: () => new AbortOnCancel() as unknown as Worker },
+    workspaceOwnership: { signal: controller.signal },
+  });
+  const ready = rejection(runtime.filesystem.ready());
+  const disposing = settled(runtime.dispose());
+  // One disposal: one request ending parked waits, and no stop before the kernel answers its shutdown.
+  expect(await Promise.race([disposing, Bun.sleep(200).then(() => hung)])).toBe(hung);
+  expect(kernel.requests.filter((type) => type === "endParkedWaits")).toHaveLength(1);
+  expect(stops).toBe(0);
+  kernel.release("dispose");
+  expect(await disposing).toBe("resolved");
+  expect(stops).toBeGreaterThan(0);
+  // The abort joined a disposal already under way: readiness keeps that disposal's outcome.
+  expect((await settled(ready)) === controller.signal.reason).toBe(false);
+});
+
+// Failure reporting runs observers; one that throws must not replace the signal's reason.
+test.each(["state", "stage"] as const)(
+  "a %s observer that throws on failure leaves ready() the signal's reason",
+  async (observer) => {
+    const signal = AbortSignal.abort(new Error("startup abandoned"));
+    const stages: string[] = [];
+    const runtime = createRuntime({
+      filesystem: {
+        storage: "memory",
+        onStateChange: (state) => {
+          if (observer === "state" && state.status === "failed") throw new Error("state observer");
+        },
+      },
+      workers: { fs: () => new (kernelWorkerClass())() as unknown as Worker },
+      workspaceOwnership: { signal },
+      onStartupStage: (stage) => {
+        stages.push(stage);
+        if (observer === "stage" && stage === "failed") throw new Error("stage observer");
+      },
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    await expectAbandonedWith(runtime, signal, stages);
+  },
+);
+
+test("an admitted stat and a watch opened after an abandoned startup failed get its Error, never the signal's reason", async () => {
+  // `String()` of this throws: only `ready()` may ever hold it.
+  const signal = AbortSignal.abort(Object.create(null));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  cleanup.push(() => process.off("unhandledRejection", onUnhandled));
+  const late: { watch?: { closed: Promise<void> } } = {};
+  const errors: unknown[] = [];
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new (kernelWorkerClass())() as unknown as Worker },
+    workspaceOwnership: { signal },
+    onStartupStage: (stage) => {
+      if (stage !== "failed") return;
+      // Registered after the failure ended the watches that existed then.
+      late.watch = runtime.filesystem.watch("/", { onError: (error) => errors.push(error) });
+    },
+  });
+  cleanup.push(() => runtime.dispose().catch(() => {}));
+  // Admitted before the abandonment disposes the filesystem, so it waits on the startup itself.
+  const admitted = runtime.filesystem.stat("/").then(
+    () => "resolved",
+    (error: unknown) => error,
+  );
+  const outcome = await runtime.filesystem.ready().then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(outcome === signal.reason).toBe(true);
+  const state = runtime.filesystem.state;
+  const failure = state.status === "failed" ? state.error : undefined;
+  expect(failure).toBeInstanceOf(Error);
+  expect((await settled(admitted)) === failure).toBe(true);
+  expect(await settled(late.watch!.closed)).toBe("resolved");
+  expect(errors).toHaveLength(1);
+  expect(errors[0] === failure).toBe(true);
+  await Bun.sleep(0);
+  expect(unhandled).toEqual([]);
+});
+
+// Each delay lands before, inside or after the turns between the kernel's answer and readiness.
+test.each([0, 1, 2, 3, 4, 5])(
+  "a signal aborted %p microtasks after the kernel answered never leaves a disposed startup ready",
+  async (hops) => {
+    const controller = new AbortController();
+    const reason = new Error("startup abandoned late");
+    const Kernel = abortAfterInit(controller, reason, hops);
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: { fs: () => new Kernel() as unknown as Worker },
+      workspaceOwnership: { signal: controller.signal },
+    });
+    cleanup.push(() => runtime.dispose().catch(() => {}));
+    const outcome = await runtime.filesystem.ready().then(
+      () => "ready",
+      (error: unknown) => (error === reason ? "failed" : error),
+    );
+    // Abandoned in time, readiness fails with the reason; otherwise the startup finished first.
+    expect(outcome).toBe(runtime.filesystem.state.status);
+  },
+);
 
 /** Runtime options whose getter throws `failure` once the filesystem's kernel Worker started. */
 const throwingAfterStart = {

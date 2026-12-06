@@ -35,9 +35,13 @@ const {
   directoryProcesses,
   directoryGroups,
   findDirectoryJob,
+  confirmDirectoryProcess,
   helpDirectoryJobs,
+  peekDirectoryJob,
+  peekDirectoryProcess,
   reserveDirectoryProcess,
   reserveDirectorySpawn,
+  settleDirectoryJobLifetimes,
 } = isolated.load<typeof import("../proc/directory.js")>("directory");
 const { ProcessIdentityAllocator } =
   isolated.load<typeof import("../proc/identity.js")>("identity");
@@ -1920,8 +1924,7 @@ test("job lookup skips a different job collected during its captured header read
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === header &&
-      index === 0
+      array.byteOffset + index * 8 === header
     ) {
       raced = true;
       collectDirectoryJob(root.directory, state.jobSlot, state.job);
@@ -2289,8 +2292,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === offset &&
-      index === 0 &&
+      array.byteOffset + index * 8 === offset &&
       expected === 0n &&
       replacement === packedControl(4, 2)
     ) {
@@ -3026,4 +3028,138 @@ test("retirement publication reports SRCH while its captured job remains live", 
     Atomics.load = load;
     launch.reject(new Error("cleanup"));
   }
+});
+
+/** A new job owned by `owner`, led by one member that `owner` spawned. */
+function directoryOwnedJob(
+  owner: WorkerProcessTransport,
+  ids: InstanceType<typeof ProcessIdentityAllocator>,
+  lifetime: "caller-fatal" | "independent",
+) {
+  const job = ids.job();
+  const member = {
+    ...owner,
+    ...reserveDirectoryProcess(
+      owner,
+      ids.pid(),
+      owner.pid,
+      job,
+      owner.pid,
+      undefined,
+      true,
+      lifetime,
+    ),
+  };
+  const group = findDirectoryJob(owner.directory, job)!;
+  return { member, job, slot: group.slot, lifetime: group.lifetime, pending: group.pending };
+}
+const signalledByKill = (process: WorkerProcessTransport) =>
+  claimOutcome(workerProcessState(process).signals.outcome, { kind: "signaled", code: 9 });
+/** Runs `inject` once, right after a scan's next load of the slot marks (header word 3). */
+function afterNextMarkLoad(directory: SharedArrayBuffer, inject: () => void): void {
+  const original = Atomics.load;
+  cleanups.push(() => {
+    Atomics.load = original;
+  });
+  Atomics.load = ((view: BigInt64Array, index: number) => {
+    const value = original(view, index);
+    if (view.buffer === directory && view.byteOffset + index * 8 === 24) {
+      Atomics.load = original;
+      inject();
+    }
+    return value;
+  }) as typeof Atomics.load;
+}
+
+test("signal-0 lookups treat a non-integer process or job id as a miss", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  expect(peekDirectoryProcess(root.directory, root.pid)).toBeDefined();
+  expect(peekDirectoryProcess(root.directory, 1.5)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.NaN)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.POSITIVE_INFINITY)).toBeUndefined();
+});
+
+test("an ordinary owner exit disarms its caller-fatal job, wakes the directory and kills nobody", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const owner = directoryOwnedJob(root, ids, "independent").member;
+  const owned = directoryOwnedJob(owner, ids, "caller-fatal");
+  claimOutcome(workerProcessState(owner).signals.outcome, { kind: "exited", code: 0 });
+  const wake = new Int32Array(root.directory, 4, 1);
+  const before = Atomics.load(wake, 0);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(owned.lifetime)).toBe(2);
+  expect(Atomics.load(wake, 0)).not.toBe(before);
+  expect(readOutcome(workerProcessState(owned.member).signals.outcome)).toBeNull();
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the repeat a change forces", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const deadOwner = directoryOwnedJob(root, ids, "independent").member;
+  const closing = directoryOwnedJob(deadOwner, ids, "caller-fatal");
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  signalledByKill(deadOwner);
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  settleDirectoryJobLifetimes(root.directory);
+  expect(late!.slot).toBeGreaterThan(closing.slot);
+  expect(controlLoad(closing.lifetime)).toBe(3);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+  expect(readOutcome(workerProcessState(late!.member).signals.outcome)).toMatchObject({
+    kind: "signaled",
+  });
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the next settle", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  // The racing settle may stop at the mark it read; the publication is unordered with it.
+  settleDirectoryJobLifetimes(root.directory);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+});
+
+test("a job sealed behind the pump's group walk is finished by the next pump", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 16 });
+  const supervisor = launchlessSupervisor(transport);
+  cleanups.push(() => supervisor.dispose());
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec: fakeCodec().codec,
+  });
+  cleanups.push(() => broker.dispose());
+  broker.adoptRoot(transport);
+  await broker["ready"]();
+  const ids = new ProcessIdentityAllocator(transport.identity);
+  const sealed = directoryOwnedJob(transport, ids, "independent");
+  const later = directoryOwnedJob(transport, ids, "independent");
+  expect(sealed.slot).toBeLessThan(later.slot);
+  claimOutcome(workerProcessState(sealed.member).signals.outcome, { kind: "exited", code: 0 });
+  confirmDirectoryProcess(sealed.member);
+  // A consuming claimant publishes pending -1 just after the walk passes the sealed slot, while
+  // it visits the later job, and stops there.
+  const job = supervisor.job.bind(supervisor);
+  let claimed = false;
+  supervisor.job = ((id: number) => {
+    if (id === later.job && !claimed) {
+      claimed = true;
+      const word = new BigInt64Array(transport.directory, sealed.pending.byteOffset, 1);
+      Atomics.store(word, 0, packedControl(sealed.job, -1));
+    }
+    return job(id);
+  }) as typeof supervisor.job;
+  broker.pump();
+  expect(claimed).toBe(true);
+  broker.pump();
+  expect(directoryJobs(transport.directory)).not.toContain(sealed.slot);
 });
