@@ -87,7 +87,39 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   const gateCheck = gateSteps.find((step) => step.name === "Require complete CI gates");
   expect(gateCheck).toBeDefined();
   const gateCommand = ["bash", "-eo", "pipefail", "-c", String(gateCheck?.run)];
-  const runGate = (overrides: Record<string, string>) =>
+  const allFalseFlags: Record<string, string> = {
+    NETWORK_BUILT: "false",
+    RELAY: "false",
+    RELAY_SERVER_SELECTED: "false",
+    NETWORK: "false",
+    BROWSER_SELECTED: "false",
+    LIBC: "false",
+    GIT_BROWSER: "false",
+    LIBC_OR_BROWSER: "false",
+    RUNTIME_PREP: "false",
+    NEED_BROWSER_WASI_SDK: "false",
+    PROGRAMS_SELECTED: "false",
+    COREUTILS: "false",
+    CHECKSUMS: "false",
+    SED: "false",
+    FINDUTILS: "false",
+    SEARCH: "false",
+    XARGS_OR_ECHO: "false",
+    DIFFUTILS: "false",
+    GH: "false",
+    JQ: "false",
+    CURL: "false",
+    AWK: "false",
+    TAR: "false",
+    PROCPS: "false",
+    ANY_PROGRAM: "false",
+    NEED_WASI_SDK: "false",
+    NEED_OPTIMIZER: "false",
+    NEED_RUST_WASIP1: "false",
+    NEED_WASI_LIBC: "false",
+  };
+  const allTrueFlags = Object.fromEntries(Object.keys(allFalseFlags).map((key) => [key, "true"]));
+  const runGate = (overrides: Record<string, string>, baseFlags = allTrueFlags) =>
     Bun.spawnSync(gateCommand, {
       env: {
         ...process.env,
@@ -96,55 +128,52 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
         SELECTION_VALID: "true",
         CORE: "success",
         PROGRAMS: "success",
-        ANY_PROGRAM: "true",
         BROWSER: "success",
-        RUNTIME_PREP: "true",
         RELAY_SERVER: "success",
-        RELAY_SERVER_SELECTED: "true",
+        ...baseFlags,
         ...overrides,
       },
     }).exitCode;
-  // Valid routes: full run, docs-only, single-program, Git-only, libc-only, relay-only.
+  // Valid routes: full run, docs-only, gh-only, Git-only, relay-only.
   expect(runGate({})).toBe(0);
   expect(
-    runGate({
-      PROGRAMS: "skipped",
-      ANY_PROGRAM: "false",
-      BROWSER: "skipped",
-      RUNTIME_PREP: "false",
-      RELAY_SERVER: "skipped",
-      RELAY_SERVER_SELECTED: "false",
-    }),
+    runGate({ PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped" }, allFalseFlags),
   ).toBe(0);
   expect(
-    runGate({
-      PROGRAMS: "success",
-      ANY_PROGRAM: "true",
-      BROWSER: "skipped",
-      RUNTIME_PREP: "false",
-      RELAY_SERVER: "skipped",
-      RELAY_SERVER_SELECTED: "false",
-    }),
+    runGate(
+      {
+        PROGRAMS: "success",
+        BROWSER: "skipped",
+        RELAY_SERVER: "skipped",
+        GH: "true",
+        ANY_PROGRAM: "true",
+      },
+      allFalseFlags,
+    ),
   ).toBe(0);
   expect(
-    runGate({
-      PROGRAMS: "skipped",
-      ANY_PROGRAM: "false",
-      BROWSER: "success",
-      RUNTIME_PREP: "true",
-      RELAY_SERVER: "skipped",
-      RELAY_SERVER_SELECTED: "false",
-    }),
+    runGate(
+      {
+        PROGRAMS: "skipped",
+        BROWSER: "success",
+        RELAY_SERVER: "skipped",
+        GIT_BROWSER: "true",
+        RUNTIME_PREP: "true",
+      },
+      allFalseFlags,
+    ),
   ).toBe(0);
   expect(
-    runGate({
-      PROGRAMS: "skipped",
-      ANY_PROGRAM: "false",
-      BROWSER: "skipped",
-      RUNTIME_PREP: "false",
-      RELAY_SERVER: "success",
-      RELAY_SERVER_SELECTED: "true",
-    }),
+    runGate(
+      {
+        PROGRAMS: "skipped",
+        BROWSER: "skipped",
+        RELAY_SERVER: "success",
+        RELAY: "true",
+        RELAY_SERVER_SELECTED: "true",
+      },
+      allFalseFlags,
+    ),
   ).toBe(0);
   // Always-required invariants fail closed.
   for (const field of ["ARTIFACTS", "PATHS_OUTCOME", "CORE"])
@@ -152,6 +181,34 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
       expect(runGate({ [field]: bad }), `${field}=${bad}`).toBe(1);
   for (const bad of ["false", "", "maybe"])
     expect(runGate({ SELECTION_VALID: bad }), `SELECTION_VALID=${bad}`).toBe(1);
+  // Missing or malformed leaf outputs fail closed (including the gh-only route).
+  for (const leaf of ["GH", "COREUTILS", "LIBC", "NETWORK", "RELAY", "NEED_WASI_SDK"])
+    for (const bad of ["", "maybe"]) expect(runGate({ [leaf]: bad }), `${leaf}=${bad}`).toBe(1);
+  expect(
+    runGate(
+      {
+        PROGRAMS: "success",
+        BROWSER: "skipped",
+        RELAY_SERVER: "skipped",
+        GH: "",
+        ANY_PROGRAM: "true",
+      },
+      allFalseFlags,
+    ),
+  ).toBe(1);
+  // Derived flags must match the leaf flags received across the job boundary.
+  expect(
+    runGate(
+      { PROGRAMS: "success", BROWSER: "skipped", RELAY_SERVER: "skipped", ANY_PROGRAM: "true" },
+      allFalseFlags,
+    ),
+  ).toBe(1);
+  expect(
+    runGate(
+      { PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped", GH: "true" },
+      allFalseFlags,
+    ),
+  ).toBe(1);
   // Conditional jobs must succeed when selected, skip when unselected, and reject invalid flags.
   for (const [resultField, flagField] of [
     ["PROGRAMS", "ANY_PROGRAM"],
@@ -159,13 +216,13 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
     ["RELAY_SERVER", "RELAY_SERVER_SELECTED"],
   ] as const) {
     for (const bad of ["failure", "skipped", "cancelled", ""])
-      expect(
-        runGate({ [flagField]: "true", [resultField]: bad }),
-        `${flagField}=true ${resultField}=${bad}`,
-      ).toBe(1);
+      expect(runGate({ [resultField]: bad }), `${flagField}=true ${resultField}=${bad}`).toBe(1);
     for (const bad of ["success", "failure", "cancelled", ""])
       expect(
-        runGate({ [flagField]: "false", [resultField]: bad }),
+        runGate(
+          { PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped", [resultField]: bad },
+          allFalseFlags,
+        ),
         `${flagField}=false ${resultField}=${bad}`,
       ).toBe(1);
     for (const badFlag of ["", "maybe"])
@@ -193,17 +250,31 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   expect(paths?.["continue-on-error"]).toBe(true);
   expect(artifactSteps.indexOf(record(paths))).toBeLessThan(artifactSteps.indexOf(record(select)));
   expect(Array.isArray(filters.git_browser)).toBe(true);
-  // Every artifacts output referenced downstream must be declared and emitted, with no dead outputs.
+  // Every artifacts output maps to its matching producer expression, is emitted, and is checked by gate.
   const rawWorkflow = readFileSync(
     new URL("../../../.github/workflows/ci.yml", import.meta.url),
     "utf8",
   );
-  const declaredOutputs = new Set(Object.keys(record(sharedArtifacts.outputs)));
+  const artifactOutputs = record(sharedArtifacts.outputs);
+  const declaredOutputs = new Set(Object.keys(artifactOutputs));
+  const explicitOutputs: Record<string, string> = {
+    paths_outcome: "${{ steps.paths.outcome }}",
+    network_built: "${{ steps.network-artifact.outputs.cache-hit != 'true' }}",
+  };
+  for (const [name, expr] of Object.entries(artifactOutputs)) {
+    expect(expr, name).toBe(explicitOutputs[name] ?? `\${{ steps.select.outputs.${name} }}`);
+  }
   const referencedOutputs = new Set(
     Array.from(rawWorkflow.matchAll(/needs\.artifacts\.outputs\.([a-z0-9_]+)/g), (m) => m[1]!),
   );
   expect(Array.from(referencedOutputs).filter((name) => !declaredOutputs.has(name))).toEqual([]);
   expect(Array.from(declaredOutputs).filter((name) => !referencedOutputs.has(name))).toEqual([]);
+  const gateEnvOutputs = new Set(
+    Object.values(record(gateCheck?.env))
+      .map((value) => String(value).match(/needs\.artifacts\.outputs\.([a-z0-9_]+)/)?.[1])
+      .filter((name): name is string => Boolean(name)),
+  );
+  expect(Array.from(declaredOutputs).filter((name) => !gateEnvOutputs.has(name))).toEqual([]);
   const emittedOutputs = new Set(
     Array.from(String(select?.run).matchAll(/echo "([a-z0-9_]+)=/g), (m) => m[1]!),
   );

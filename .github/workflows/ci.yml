@@ -2016,7 +2016,6 @@ jobs:
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
-
   gate:
     name: Complete CI gate
     needs: [artifacts, core, programs, browser, relay-server]
@@ -2035,13 +2034,39 @@ jobs:
           ARTIFACTS: ${{ needs.artifacts.result }}
           PATHS_OUTCOME: ${{ needs.artifacts.outputs.paths_outcome }}
           SELECTION_VALID: ${{ needs.artifacts.outputs.selection_valid }}
+          NETWORK_BUILT: ${{ needs.artifacts.outputs.network_built }}
+          RELAY: ${{ needs.artifacts.outputs.relay }}
+          RELAY_SERVER_SELECTED: ${{ needs.artifacts.outputs.relay_server }}
+          NETWORK: ${{ needs.artifacts.outputs.network }}
+          BROWSER_SELECTED: ${{ needs.artifacts.outputs.browser }}
+          LIBC: ${{ needs.artifacts.outputs.libc }}
+          GIT_BROWSER: ${{ needs.artifacts.outputs.git_browser }}
+          LIBC_OR_BROWSER: ${{ needs.artifacts.outputs.libc_or_browser }}
+          RUNTIME_PREP: ${{ needs.artifacts.outputs.runtime_prep }}
+          NEED_BROWSER_WASI_SDK: ${{ needs.artifacts.outputs.need_browser_wasi_sdk }}
+          PROGRAMS_SELECTED: ${{ needs.artifacts.outputs.programs }}
+          COREUTILS: ${{ needs.artifacts.outputs.coreutils }}
+          CHECKSUMS: ${{ needs.artifacts.outputs.checksums }}
+          SED: ${{ needs.artifacts.outputs.sed }}
+          FINDUTILS: ${{ needs.artifacts.outputs.findutils }}
+          SEARCH: ${{ needs.artifacts.outputs.search }}
+          XARGS_OR_ECHO: ${{ needs.artifacts.outputs.xargs_or_echo }}
+          DIFFUTILS: ${{ needs.artifacts.outputs.diffutils }}
+          GH: ${{ needs.artifacts.outputs.gh }}
+          JQ: ${{ needs.artifacts.outputs.jq }}
+          CURL: ${{ needs.artifacts.outputs.curl }}
+          AWK: ${{ needs.artifacts.outputs.awk }}
+          TAR: ${{ needs.artifacts.outputs.tar }}
+          PROCPS: ${{ needs.artifacts.outputs.procps }}
+          ANY_PROGRAM: ${{ needs.artifacts.outputs.any_program }}
+          NEED_WASI_SDK: ${{ needs.artifacts.outputs.need_wasi_sdk }}
+          NEED_OPTIMIZER: ${{ needs.artifacts.outputs.need_optimizer }}
+          NEED_RUST_WASIP1: ${{ needs.artifacts.outputs.need_rust_wasip1 }}
+          NEED_WASI_LIBC: ${{ needs.artifacts.outputs.need_wasi_libc }}
           CORE: ${{ needs.core.result }}
           PROGRAMS: ${{ needs.programs.result }}
-          ANY_PROGRAM: ${{ needs.artifacts.outputs.any_program }}
           BROWSER: ${{ needs.browser.result }}
-          RUNTIME_PREP: ${{ needs.artifacts.outputs.runtime_prep }}
           RELAY_SERVER: ${{ needs.relay-server.result }}
-          RELAY_SERVER_SELECTED: ${{ needs.artifacts.outputs.relay_server }}
         run: |
           set -euo pipefail
           if [[ "$ARTIFACTS" != success ]]; then
@@ -2060,6 +2085,37 @@ jobs:
             echo "::error::Complete CI requires core ($CORE) to succeed."
             exit 1
           fi
+          require_bool() {
+            local name="$1" value="${!1:-}"
+            if [[ "$value" != true && "$value" != false ]]; then
+              echo "::error::Complete CI received invalid selection flag $name ($value)."
+              exit 1
+            fi
+          }
+          for flag in \
+            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC GIT_BROWSER \
+            LIBC_OR_BROWSER RUNTIME_PREP NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
+            CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR PROCPS \
+            ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC; do
+            require_bool "$flag"
+          done
+          any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
+          require_derived() {
+            local name="$1" actual="$2" expected="$3"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Complete CI received inconsistent $name ($actual, expected $expected)."
+              exit 1
+            fi
+          }
+          require_derived libc_or_browser "$LIBC_OR_BROWSER" "$(any "$LIBC" "$BROWSER_SELECTED")"
+          require_derived runtime_prep "$RUNTIME_PREP" "$(any "$LIBC_OR_BROWSER" "$GIT_BROWSER")"
+          require_derived need_browser_wasi_sdk "$NEED_BROWSER_WASI_SDK" "$LIBC_OR_BROWSER"
+          require_derived xargs_or_echo "$XARGS_OR_ECHO" "$(any "$FINDUTILS" "$COREUTILS")"
+          require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$PROCPS")"
+          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_optimizer "$NEED_OPTIMIZER" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_rust_wasip1 "$NEED_RUST_WASIP1" "$(any "$PROGRAMS_SELECTED" "$SEARCH" "$SED" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_wasi_libc "$NEED_WASI_LIBC" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           check_conditional() {
             local name="$1" result="$2" selected="$3"
             case "$selected" in
