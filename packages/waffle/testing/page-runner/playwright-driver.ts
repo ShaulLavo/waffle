@@ -17,6 +17,8 @@ import {
   type DriverObservationBinding,
   type DriverObservation,
 } from "./driver.js";
+/** Reply bound for a script without an owning operation deadline, such as a liveness probe. */
+export const scriptProbeLimitMs = 3000;
 /** Local runner regressions only. Not an iOS adapter or a replacement storage body. */
 export class PlaywrightDriver implements Driver {
   private lifecycle = new BrowserRunnerLifecycle(600_000, undefined, undefined, "caller");
@@ -167,7 +169,7 @@ export class PlaywrightDriver implements Driver {
     signal.throwIfAborted();
     return this.current().url();
   }
-  async script(source: string, signal: AbortSignal): Promise<unknown> {
+  async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
     signal.throwIfAborted();
     try {
       // The page encodes the result as one JSON string, the shape WebDriver returns. Playwright's
@@ -183,7 +185,11 @@ export class PlaywrightDriver implements Driver {
         this.evaluations.delete(raw);
       };
       void raw.then(settled, settled);
-      const encoded = await bounded(raw, 3000, "script probe");
+      const limit =
+        until === undefined
+          ? scriptProbeLimitMs
+          : Math.max(scriptProbeLimitMs, until - performance.now());
+      const encoded = await bounded(raw, limit, "script probe");
       if (typeof encoded !== "string") throw new Error("Malformed script answer encoding");
       if (Buffer.byteLength(encoded, "utf8") > driverResponseLimit)
         throw new Error("WebDriver response exceeds 4 MiB UTF-8 limit");
