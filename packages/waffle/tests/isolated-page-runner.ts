@@ -1,6 +1,7 @@
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { launchTracked } from "../testing/browser-processes.js";
 import {
   chromium,
   firefox,
@@ -44,6 +45,7 @@ export interface IsolatedPageRun {
   /** Parent of the disposable mkdtemp browser TMPDIR. */
   readonly scratchRoot: string;
   readonly scratchPrefix: string;
+  /** 0 lets the system pick a free port; the run logs the one it got. */
   readonly port: number;
   /** Served path to source module, bundled for the browser relative to the tests directory. */
   readonly sources: Readonly<Record<string, string>>;
@@ -103,7 +105,6 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       JSON.stringify({
         resources: run.label,
         scratch,
-        port: run.port,
         entries: run.entries ?? Object.keys(run.sources),
       }),
     );
@@ -126,6 +127,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
         return new Response(script ?? "Not found", { status: script ? 200 : 404, headers });
       },
     });
+    console.log(JSON.stringify({ serving: run.label, port: server.port }));
     for (const name of run.names) {
       if (!Object.hasOwn(engines, name)) throw Error(`Unknown browser ${name}`);
       await inPage(run, name as Engine, server.url.href, scratch, browsers, contexts);
@@ -159,11 +161,12 @@ async function inPage(
   browsers: Set<BrowserResourceOwner>,
   contexts: Set<BrowserResourceOwner>,
 ): Promise<void> {
-  const creation: Promise<Browser> = engines[name].launch({
-    headless: true,
-    env: { ...process.env, TMPDIR: tmp },
-  });
-  browsers.add({ creation, stopped: false });
+  const { creation, processes } = launchTracked(
+    name,
+    { headless: true, env: { ...process.env, TMPDIR: tmp } },
+    (options): Promise<Browser> => engines[name].launch(options),
+  );
+  browsers.add({ creation, processes, stopped: false });
   const browser = await creation;
   const contextCreation: Promise<BrowserContext> = browser.newContext();
   contexts.add({ creation: contextCreation, stopped: false });

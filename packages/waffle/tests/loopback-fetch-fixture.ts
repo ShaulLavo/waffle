@@ -112,7 +112,7 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-export async function pair(fetchRequest?: NetFetch) {
+export async function pair(fetchRequest?: NetFetch, host?: string) {
   const namespace = await NetNamespace.create();
   const server = peer(namespace);
   const client = peer(namespace, fetchRequest);
@@ -122,7 +122,7 @@ export async function pair(fetchRequest?: NetFetch) {
   };
   teardown.add(closeNamespace);
   await Promise.all([server.ready, client.ready]);
-  const listener = await handle(server, { op: "listen", port: 32216 });
+  const listener = await handle(server, { op: "listen", port: 32216, host });
   expect(listener).toBeGreaterThan(0);
   return { server, client, listener, url: "http://localhost:32216" };
 }

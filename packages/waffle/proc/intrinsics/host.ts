@@ -43,7 +43,6 @@ export const atomicsWaitAsync = (
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
-export const objectHasOwn = Object.hasOwn;
 export const objectCreate = Object.create;
 export const objectEntries = Object.entries;
 export const objectValues = Object.values;
@@ -154,7 +153,6 @@ export function isBigInt64Array(value: unknown): value is BigInt64Array {
   return apply(tagGetter, value, noArguments) === "BigInt64Array";
 }
 
-export const BigIntConstructor = BigInt;
 const bigintToStringMethod = BigInt.prototype.toString;
 export function bigintToString(value: bigint, radix = 10): string {
   return apply(bigintToStringMethod, value, [radix]);

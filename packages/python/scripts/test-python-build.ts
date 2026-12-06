@@ -326,7 +326,9 @@ test("a validated artifact stages without building and rejects legacy or altered
   stagePythonArtifact(output, staged, sdk);
   assert.deepEqual(
     regularFiles(staged),
-    regularFiles(output).concat(["python-program.json", "python.wasm.gz", "python.wasm.br"]).sort(),
+    regularFiles(output)
+      .concat(["python-program.json", "python.wasm.gz", "python.wasm.br", "wasi-libc.NOTICES.txt"])
+      .sort(),
   );
   const finalBytes = readFileSync(resolve(staged, "python.wasm"));
   assert.ok(WebAssembly.validate(finalBytes));

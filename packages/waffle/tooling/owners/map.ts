@@ -1,0 +1,170 @@
+// Reads docs/architecture/owners.md, the one machine-readable map of concept owners.
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative } from "node:path";
+
+export const packageRoot = join(import.meta.dirname, "../..");
+export const ownersPath = join(packageRoot, "../../docs/architecture/owners.md");
+/** The map's path from the repository root, for reading it at another revision. */
+export const ownersRepositoryPath = "docs/architecture/owners.md";
+
+/** Production source; tests, tooling, scripts and the root build and config files are not. */
+const productionGlobs: readonly string[] = [
+  "{index,runtime,support,vite,workspaces}.ts",
+  "{adapter,browser,core,group,interrupt,link,memory,preview,proc,programs,testing,thread,vfs}/**/*.ts",
+];
+
+const productionPatterns = productionGlobs.map(globPattern);
+
+function walk(directory: string, files: string[]): string[] {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith("."))
+      continue;
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) walk(path, files);
+    else files.push(relative(packageRoot, path));
+  }
+  return files;
+}
+
+function isProduction(path: string): boolean {
+  if (!path.endsWith(".ts") || path.endsWith(".d.ts") || path.endsWith(".test.ts")) return false;
+  return productionPatterns.some((pattern) => pattern.test(path));
+}
+
+/** Package-relative paths of every production TypeScript file. */
+export function productionFiles(): string[] {
+  return walk(packageRoot, []).filter(isProduction);
+}
+
+export interface OwnerRow {
+  readonly concept: string;
+  readonly owners: readonly string[];
+  readonly callers: readonly string[];
+  /** Advisory: names that would declare this concept's state somewhere else. */
+  readonly markers: readonly RegExp[];
+  readonly change: string;
+}
+
+export interface RetiredImport {
+  readonly entry: string;
+  /** Empty means the whole module. */
+  readonly names: readonly string[];
+  readonly change: string;
+}
+
+/** One allowed edge: `importer` may import `names` (or, when empty, the whole module) from `entry`. */
+export interface Exemption {
+  readonly importer: string;
+  readonly entry: string;
+  readonly names: readonly string[];
+}
+
+interface KnownViolation {
+  readonly violation: string;
+  readonly change: string;
+}
+
+export interface OwnersMap {
+  readonly parties: ReadonlyMap<string, readonly string[]>;
+  readonly owners: readonly OwnerRow[];
+  readonly changes: ReadonlyMap<string, string>;
+  readonly retired: readonly RetiredImport[];
+  readonly exemptions: readonly Exemption[];
+  readonly violations: readonly KnownViolation[];
+}
+
+/** Splits a Markdown table row on unescaped pipes. */
+function cells(line: string): string[] {
+  return line
+    .slice(1, line.endsWith("|") ? -1 : undefined)
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.trim().replaceAll("\\|", "|"));
+}
+
+/** Backticked values in a cell, in order. */
+function ticks(cell: string): string[] {
+  return Array.from(cell.matchAll(/`([^`]+)`/g), (match) => match[1]!);
+}
+
+/** Data rows of every table under each `## ` heading. */
+function sections(markdown: string): Map<string, string[][]> {
+  const tables = new Map<string, string[][]>();
+  let rows: string[][] | undefined;
+  for (const line of markdown.split("\n")) {
+    if (line.startsWith("## ")) tables.set(line.slice(3).trim(), (rows = []));
+    if (!rows || !line.startsWith("|") || /^\|[\s:|-]+\|$/.test(line)) continue;
+    rows.push(cells(line));
+  }
+  // Drop each table's header row.
+  for (const [heading, body] of tables) tables.set(heading, body.slice(1));
+  return tables;
+}
+
+function table(tables: Map<string, string[][]>, heading: string, columns: number): string[][] {
+  const rows = tables.get(heading);
+  if (!rows) throw new Error(`owners map: missing section "## ${heading}"`);
+  const malformed = rows.find((row) => row.length !== columns);
+  if (malformed)
+    throw new Error(`owners map: "${heading}" row has ${malformed.length} cells: ${malformed}`);
+  return rows;
+}
+
+const isPattern = (token: string) => token.startsWith("/") && token.endsWith("/");
+
+export function parseOwners(markdown: string): OwnersMap {
+  const tables = sections(markdown);
+  const parties = new Map(
+    table(tables, "Parties", 2).map(([party, files]) => [ticks(party!)[0]!, ticks(files!)]),
+  );
+  const owners = table(tables, "Owners", 5).map(([concept, owner, callers, state, change]) => ({
+    concept: concept!,
+    owners: ticks(owner!),
+    callers: ticks(callers!),
+    markers: ticks(state!)
+      .filter(isPattern)
+      .map((token) => new RegExp(token.slice(1, -1))),
+    change: ticks(change!)[0] ?? "",
+  }));
+  const changes = new Map(
+    table(tables, "Changes", 2).map(([change, effect]) => [ticks(change!)[0]!, effect!]),
+  );
+  const retired = table(tables, "Retired imports", 3).map(([entry, names, change]) => ({
+    entry: ticks(entry!)[0]!,
+    names: ticks(names!),
+    change: ticks(change!)[0] ?? "",
+  }));
+  const exemptions = table(tables, "Retired import exemptions", 3).map(
+    ([importer, entry, names]) => ({
+      importer: ticks(importer!)[0]!,
+      entry: ticks(entry!)[0]!,
+      names: ticks(names!),
+    }),
+  );
+  const violations = table(tables, "Known violations", 2).map(([violation, change]) => ({
+    violation: violation!.replaceAll("`", ""),
+    change: ticks(change!)[0] ?? "",
+  }));
+  return { parties, owners, changes, retired, exemptions, violations };
+}
+
+export function readOwners(path = ownersPath): OwnersMap {
+  return parseOwners(readFileSync(path, "utf8"));
+}
+
+/** Matches a repo-style glob (`**`, `*`, `{a,b}`) against a package-relative path. */
+export function globPattern(glob: string): RegExp {
+  const source = glob
+    .replace(/[.+^$()[\]\\|]/g, "\\$&")
+    .replace(/\{([^}]+)\}/g, (_, options: string) => `(${options.split(",").join("|")})`)
+    .replace(/\*\*\//g, "\u0000")
+    .replace(/\*\*/g, "\u0001")
+    .replace(/\*/g, "[^/]*")
+    .replaceAll("\u0000", "(.*/)?")
+    .replaceAll("\u0001", ".*");
+  return new RegExp(`^${source}$`);
+}
+
+/** Expands party names to their file globs; other tokens are globs already. */
+export function callerGlobs(map: OwnersMap, callers: readonly string[]): string[] {
+  return callers.flatMap((caller) => map.parties.get(caller) ?? [caller]);
+}

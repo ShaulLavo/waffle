@@ -52,6 +52,14 @@ jobs:
           tar -xzf "$archive" -C "$tool_dir" cccc
           printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
 
+      # The runner parses TypeScript owners with the root typescript-api dependency.
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-1.4.4-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+
       - name: Test the report runner
         run: bun run test:codequality
 
@@ -95,6 +103,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Persist completed downloads even if a later step fails, like every other workflow.
+      # Save downloads last and only after the job passed, like every other workflow.
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

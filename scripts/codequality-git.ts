@@ -1,4 +1,5 @@
 import { parseDiffHunks, type ChangedFile } from "./codequality-changes.ts";
+import { ownerScriptKind } from "./codequality-owners.ts";
 import type { Report } from "./codequality-report.ts";
 
 type ReadGit = (args: string[]) => Promise<string>;
@@ -92,8 +93,16 @@ export async function readGitComparison(git: ReadGit, ref: string): Promise<GitC
   };
 }
 
+type ReadSource = (path: string) => Promise<string>;
+
+/**
+ * Read each measured modified file's hunks and, where owners can be parsed, both revisions' text.
+ * Each side's text comes from the checkout cccc scanned, so both share its lines.
+ */
 export async function readLineMaps(
   git: ReadGit,
+  readBase: ReadSource,
+  readCurrent: ReadSource,
   comparison: GitComparison,
   current: Report,
   base: Report,
@@ -124,7 +133,16 @@ export async function readLineMaps(
       "--",
       file.path,
     ]);
-    files.push({ ...file, hunks: parseDiffHunks(patch) });
+    const hunks = parseDiffHunks(patch);
+    if (ownerScriptKind(file.path) === undefined) {
+      files.push({ ...file, hunks });
+      continue;
+    }
+    const [baseSource, currentSource] = await Promise.all([
+      readBase(file.path),
+      readCurrent(file.path),
+    ]);
+    files.push({ ...file, hunks, sources: { base: baseSource, current: currentSource } });
   }
   return files;
 }

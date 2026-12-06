@@ -147,11 +147,13 @@ export type RuntimeFilesystem = Omit<
   | "bindSpawnPort"
   | "fenceSpawnPort"
   | "releaseLanes"
+  | "reapProcess"
   | "createPrivateIdentity"
   | "exposeProcess"
   | "abandon"
   | "handOutLanes"
   | "detachSibling"
+  | "beginShutdown"
   | "beginRuntimeDispose"
   | "drainForDisposal"
   | "stopWatches"
@@ -905,7 +907,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
-          reap: (identity) => filesystem.reap(identity),
+          reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
           stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
@@ -1233,6 +1235,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (disposal) return disposal;
       if (disposalPreparation) return finishDisposal(disposalPreparation, true);
       disposed = true;
+      // Every wait on the kernel from here on, requests already in flight included, is timed.
+      filesystem.beginShutdown();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();

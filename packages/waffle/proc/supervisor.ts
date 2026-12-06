@@ -22,6 +22,8 @@ import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
+  initializeSpawnSignals,
+  signalMask,
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
@@ -693,6 +695,10 @@ export class ProcessSupervisor {
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
+    // An admitted child's cells were initialized and published by its directory owner, and
+    // may already hold a delivery: adoption takes them unchanged.
+    if (!admitted)
+      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -1327,7 +1333,7 @@ export class ProcessSupervisor {
   private recordSignal(record: ProcessRecord, signal: number): void {
     if (record.result) return;
     const delivery = requestSignal(record, signal);
-    if (delivery.action !== "ignore" && delivery.action !== "settled") {
+    if (delivery.action === "default" || delivery.action === "handled") {
       record.signal = controlLoad(record.requestedSignal, 0);
     }
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)

@@ -93,10 +93,13 @@ function readRow(db: IDBDatabase, id: WorkspaceId): Promise<CatalogRow | undefin
       resolve(undefined);
       return;
     }
+    // Settle on the transaction's end, not the request's: the kernel's reply that lets its owner
+    // stop it waits only for storage replies already observed (see main-thread-grace.ts).
     const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readonly");
     const request = tx.objectStore(WORKSPACE_CATALOG_STORE).get(id);
-    request.onsuccess = () => resolve(request.result as CatalogRow | undefined);
-    request.onerror = () => reject(request.error);
+    tx.oncomplete = () => resolve(request.result as CatalogRow | undefined);
+    tx.onabort = () =>
+      reject(tx.error ?? request.error ?? new DOMException("Catalog read aborted", "AbortError"));
   });
 }
 

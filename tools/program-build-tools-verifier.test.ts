@@ -147,9 +147,12 @@ function commandCwdModuleBytes(options: {
   readonly exportStart?: boolean;
   readonly definedNames?: readonly string[];
   readonly uncappedMemory?: boolean;
+  /** Further `runtime_proc` function imports, after `cwd`. */
+  readonly runtimeImports?: readonly string[];
 }) {
   const {
     includeRuntimeCwd,
+    runtimeImports = [],
     exportStart = true,
     definedNames = [
       "_start",
@@ -160,10 +163,11 @@ function commandCwdModuleBytes(options: {
     ],
     uncappedMemory = false,
   } = options;
-  const imports = includeRuntimeCwd
-    ? [1].concat(text("runtime_proc").concat(text("cwd"), [0, 0]))
-    : [0];
-  const base = includeRuntimeCwd ? 1 : 0;
+  const importNames = (includeRuntimeCwd ? ["cwd"] : []).concat(runtimeImports);
+  const imports = integer(importNames.length).concat(
+    importNames.flatMap((name) => text("runtime_proc").concat(text(name), [0, 0])),
+  );
+  const base = importNames.length;
   const nameEntries = definedNames.flatMap((name, index) => integer(base + index).concat(text(name)));
   const names = integer(definedNames.length).concat(nameEntries);
   const exportsSection = exportStart
@@ -226,6 +230,37 @@ test("verifier enforces shared command-cwd startup ordering and rejects stock/le
       __waffle_init_command_cwd: "  call 0\n  call 4",
     });
     verifyWasiGuest(path, { sdk, commandCwd: "shared" });
+
+    // A Waffle command that links abort must resolve its SIGABRT hook and import its calls.
+    const startup = ["_start", "__waffle_init_command_cwd", "__wasm_call_ctors"];
+    const commandNames = startup.concat(["__wasilibc_set_initial_cwd", "__main_void", "abort"]);
+    const abortCommand = (definedNames: readonly string[], runtimeImports: readonly string[]) =>
+      writeFileSync(
+        path,
+        commandCwdModuleBytes({ includeRuntimeCwd: true, definedNames, runtimeImports }),
+      );
+    // Imports cwd (0), signal (1) and signal_mask (2) shift every defined function by two.
+    setBySymbol({
+      _start: "  call 4\n  call 5\n  call 7",
+      __waffle_init_command_cwd: "  call 0\n  call 6",
+    });
+    abortCommand(commandNames.concat(["__waffle_abort"]), ["signal", "signal_mask"]);
+    verifyWasiGuest(path, { sdk, commandCwd: "shared" });
+    abortCommand(commandNames, ["signal", "signal_mask"]);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /did not resolve abort's __waffle_abort hook/,
+    );
+    setBySymbol({
+      _start: "  call 2\n  call 3\n  call 5",
+      __waffle_init_command_cwd: "  call 0\n  call 4",
+    });
+    abortCommand(commandNames.concat(["__waffle_abort"]), []);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+      /missing runtime_proc\.signal/,
+    );
+    writeFileSync(path, commandCwdModuleBytes({ includeRuntimeCwd: true }));
 
     // Reversed order (constructors before cwd init) is rejected.
     setBySymbol({
@@ -354,6 +389,63 @@ test("standalone stock-WASI verifier accepts uncapped raw Wasm without runtime_p
     assert.throws(
       () => verifyStandaloneWasiModule(path, { allowDirectAbiProbe: true }),
       /must not link shared __wasilibc_set_initial_cwd/,
+    );
+  });
+});
+
+test("runtime_proc verification keeps stock guests import-free and requires the signal hook", () => {
+  fixture((path, sdk) => {
+    const stockNames = ["_start", "__main_void", "abort"];
+    const signalNames = stockNames.concat(["__waffle_abort"]);
+    const signalImports = ["signal", "signal_mask"];
+    const guest = (definedNames: readonly string[], runtimeImports: readonly string[] = []) =>
+      writeFileSync(
+        path,
+        commandCwdModuleBytes({ includeRuntimeCwd: false, definedNames, runtimeImports }),
+      );
+
+    // close() keeps libc's weak no-op scanner without the real one or any prestat import.
+    guest(stockNames.concat(["__wasilibc_populate_preopens"]));
+    verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "none" });
+
+    // abort without a signal call: no runtime_proc import and no hook.
+    guest(stockNames);
+    verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "none" });
+    verifyStandaloneWasiModule(path);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, runtimeProc: "signals" }),
+      /missing runtime_proc\.signal/,
+    );
+
+    // Any runtime_proc import fails a stock guest, not just cwd.
+    guest(stockNames, ["signal"]);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "none" }),
+      /stock guest must not import runtime_proc/,
+    );
+    assert.throws(() => verifyStandaloneWasiModule(path), /stock guest must not import runtime_proc/);
+
+    // A linked __waffle_abort fails a stock guest even without imports.
+    guest(signalNames);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, runtimeProc: "none" }),
+      /must not link __waffle_abort/,
+    );
+
+    // Signal guests need abort's signal imports and the resolved hook. sigpending is optional.
+    guest(signalNames, signalImports);
+    verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "signals" });
+    guest(signalNames, signalImports.concat(["signal_pending"]));
+    verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "signals" });
+    guest(stockNames, signalImports);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, runtimeProc: "signals" }),
+      /did not resolve abort's __waffle_abort hook/,
+    );
+    guest(signalNames, ["signal"]);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, runtimeProc: "signals" }),
+      /missing runtime_proc\.signal_mask/,
     );
   });
 });
