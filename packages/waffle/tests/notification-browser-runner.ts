@@ -1,6 +1,7 @@
 import { notificationSources } from "./notification-command.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { chromium } from "playwright";
+import { launchTracked } from "../testing/browser-processes.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,8 +71,12 @@ try {
       );
     },
   });
-  const creation = chromium.launch({ headless: true, env: { ...process.env, TMPDIR: scratch } });
-  browsers.add({ creation, stopped: false });
+  const { creation, processes } = launchTracked(
+    "chromium",
+    { headless: true, env: { ...process.env, TMPDIR: scratch } },
+    (options) => chromium.launch(options),
+  );
+  browsers.add({ creation, processes, stopped: false });
   const browser = await creation;
   const contextCreation = browser.newContext();
   contexts.add({ creation: contextCreation, stopped: false });

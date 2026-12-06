@@ -52,6 +52,14 @@ jobs:
           tar -xzf "$archive" -C "$tool_dir" cccc
           printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
 
+      # The runner parses TypeScript owners with the root typescript-api dependency.
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-1.4.4-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+
       - name: Test the report runner
         run: bun run test:codequality
 

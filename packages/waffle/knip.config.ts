@@ -45,6 +45,8 @@ export default {
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
+        // Launched in a separate Bun process that counts Map lookups before importing the table.
+        "tests/fixtures/descriptor-lookups.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.

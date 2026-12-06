@@ -156,7 +156,7 @@ Waffle builds real upstream Unix tools to `wasm32-wasip1` and verifies every pac
 | `@waffle-os/grep` | `grep` | FreeBSD `grep` 2.6.0-FreeBSD | BSD-2-Clause | npm |
 | `@waffle-os/ripgrep` | `rg` | ripgrep 15.2.0 | MIT / Unlicense | npm |
 | `@waffle-os/sed` | `sed` | uutils sed | MIT | npm |
-| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT | npm |
+| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 with code adapted from Git v2.56.0 (local Git CLI + API) | GPL-2.0-only | npm |
 | `@waffle-os/python` | `python` | CPython 3.15.2 + standard library (opt-in) | PSF-2.0 | npm |
 | `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive | In-repo |
 | `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / ICU / BSD | In-repo |
@@ -200,4 +200,4 @@ See [Status and roadmap](docs/status.md) for the complete compatibility table an
 
 ## License
 
-[MIT](LICENSE). Copied or adapted upstream code is documented in [docs/bun-patches.md](docs/bun-patches.md) with third-party notices in [LICENSES/](LICENSES/). Report security issues through [SECURITY.md](SECURITY.md).
+The runtime is [MIT](LICENSE). Program packages declare their own licences; `@waffle-os/git` (GPL-2.0-only) and `@waffle-os/diffutils` (GPL-3.0-or-later) are GPL programs that Waffle runs as processes. Copied or adapted upstream code is documented in [docs/bun-patches.md](docs/bun-patches.md) with third-party notices in [LICENSES/](LICENSES/). Report security issues through [SECURITY.md](SECURITY.md).

@@ -22,6 +22,9 @@ function poisonNatives(): void {
   DataView.prototype.setBigUint64 = denied;
   DataView.prototype.getUint32 = denied;
   DataView.prototype.getBigUint64 = denied;
+  Number.isSafeInteger = denied;
+  globalThis.BigInt = denied as unknown as BigIntConstructor;
+  globalThis.Number = denied as unknown as NumberConstructor;
   Object.defineProperty(WebAssembly.Memory.prototype, "buffer", {
     get: denied,
     configurable: true,

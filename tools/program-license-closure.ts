@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, posix, relative, resolve, sep } from "node:path";
+import { parseSync } from "oxc-parser";
+import parseSpdx from "spdx-expression-parse";
 import { cargoLicenseFiles, readCargoMetadata, selectedCargoPackages } from "./program-notices.ts";
 import {
   assertCategoryPermitted,
+  assertGpl2OnlyCompatible,
   combineEffectiveSpdx,
   evaluateSpdxExpression,
   normalizeUpstreamLicenseLabel,
@@ -1112,36 +1115,43 @@ function collectCargoComponents(
   return components;
 }
 
-function bundledNpmDirectories(sourceRoot: string): string[] {
+/** Every input the package's bundles read, as `.build/*-inputs.json` lists them. */
+function bundleInputs(sourceRoot: string): string[] {
   const buildDir = resolve(sourceRoot, ".build");
   if (!existsSync(buildDir) || !lstatSync(buildDir).isDirectory()) return [];
-  const inputFiles = readdirSync(buildDir)
+  return readdirSync(buildDir)
     .filter((name) => name.endsWith("-inputs.json"))
-    .sort();
-  const directories = new Set<string>();
-  for (const file of inputFiles) {
-    const parsed: unknown = JSON.parse(readFileSync(resolve(buildDir, file), "utf8"));
-    if (!Array.isArray(parsed)) continue;
-    addBundledInputDirectories(sourceRoot, parsed, directories);
-  }
-  return Array.from(directories).sort();
+    .sort()
+    .flatMap((file) => {
+      const parsed: unknown = JSON.parse(readFileSync(resolve(buildDir, file), "utf8"));
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((input): input is string => typeof input === "string");
+    });
 }
 
-function addBundledInputDirectories(
-  sourceRoot: string,
-  inputs: readonly unknown[],
-  directories: Set<string>,
-): void {
-  for (const input of inputs) {
-    if (typeof input !== "string") continue;
+/**
+ * The npm packages the bundles contain, each with the package-relative paths of the files the
+ * bundles read from it, keyed by the package directory.
+ */
+function bundledNpmFiles(sourceRoot: string): Map<string, Set<string>> {
+  const packages = new Map<string, Set<string>>();
+  for (const input of bundleInputs(sourceRoot)) {
     const marker = input.lastIndexOf("node_modules/");
     if (marker < 0) continue;
     const segments = input.slice(marker + 13).split("/");
-    const first = segments[0] ?? "";
-    const packagePath = segments.slice(0, first.startsWith("@") ? 2 : 1).join("/");
+    const depth = (segments[0] ?? "").startsWith("@") ? 2 : 1;
+    const packagePath = segments.slice(0, depth).join("/");
     if (!packagePath) continue;
-    directories.add(resolve(sourceRoot, input.slice(0, marker + 13), packagePath));
+    const directory = resolve(sourceRoot, input.slice(0, marker + 13), packagePath);
+    const files = packages.get(directory) ?? new Set<string>();
+    files.add(segments.slice(depth).join("/"));
+    packages.set(directory, files);
   }
+  return packages;
+}
+
+function bundledNpmDirectories(sourceRoot: string): string[] {
+  return Array.from(bundledNpmFiles(sourceRoot).keys()).sort();
 }
 
 function walkUpForNpmPackage(root: string, depName: string): string | undefined {
@@ -1244,15 +1254,11 @@ export function resolveFamilyNpmPackages(
   const expanded = new Set<string>();
   const queue: { readonly fromDir: string; readonly name: string }[] = [];
 
+  // A bundle's inputs list every package it contains, so a bundled package's own
+  // dependencies count only when they were bundled too or the manifest installs them.
   for (const dir of bundledNpmDirectories(sourceRoot)) {
     const record = readNpmPackageRecord(dir, packageName);
-    const key = `${record.name}@${record.version}`;
-    resolved.set(key, record);
-    if (expanded.has(key)) continue;
-    expanded.add(key);
-    for (const child of directExternalDeps(record.manifest, workspaceNames)) {
-      queue.push({ fromDir: dir, name: child });
-    }
+    resolved.set(`${record.name}@${record.version}`, record);
   }
   for (const name of directExternalDeps(manifest, workspaceNames)) {
     queue.push({ fromDir: sourceRoot, name });
@@ -1274,6 +1280,74 @@ export function resolveFamilyNpmPackages(
   }
   return Array.from(resolved.values()).sort((a, b) =>
     `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.version}`),
+  );
+}
+
+export interface SourceNpmPackage extends ResolvedNpmPackage {
+  /** The package-relative files to archive, or `undefined` for the whole package. */
+  readonly files?: readonly string[];
+}
+
+/**
+ * The npm packages a package's corresponding source holds. A package installed for the package
+ * is archived whole. Of a bundled package, only what the build reads is: its manifests, licence
+ * files and the files the bundles read, so unused builds such as an upstream UMD bundle and its
+ * source map stay out. A package the build copied into the package's own `.build` directory,
+ * such as a patched copy, is replaced by the installed package it was made from, with the files
+ * the copy holds, which the package's build scripts recreate the copy from.
+ */
+export function resolveSourceNpmPackages(
+  packageName: string,
+  sourceRoot: string,
+  repoRoot: string,
+  manifest: Record<string, unknown>,
+): SourceNpmPackage[] {
+  const buildDirectory = resolve(realpathSync(sourceRoot), ".build") + sep;
+  const built = (directory: string) => realpathSync(directory).startsWith(buildDirectory);
+  const bundled = bundledNpmFiles(sourceRoot);
+  return resolveFamilyNpmPackages(packageName, sourceRoot, repoRoot, manifest).map((pkg) => {
+    const read = bundled.get(pkg.directory);
+    if (!read) return pkg;
+    if (!built(pkg.directory)) return withSourceFiles(pkg, read);
+    const installed = findNpmPackageDir(sourceRoot, sourceRoot, repoRoot, pkg.name);
+    assert.ok(
+      installed && !built(installed),
+      `${packageName}: the build made ${pkg.name} under .build, and no installed ${pkg.name} holds its source`,
+    );
+    const record = readNpmPackageRecord(installed, packageName);
+    assert.equal(
+      record.version,
+      pkg.version,
+      `${packageName}: installed ${pkg.name}@${record.version} is not the bundled ${pkg.version}`,
+    );
+    return withSourceFiles(record, Array.from(read).concat(regularFiles(pkg.directory)));
+  });
+}
+
+function withSourceFiles(pkg: ResolvedNpmPackage, read: Iterable<string>): SourceNpmPackage {
+  // A bundler reads every package.json on the way to a file, for its module type and
+  // `sideEffects`, though its inputs list none of them.
+  const manifests = regularFiles(pkg.directory).filter(
+    (file) => posix.basename(file) === "package.json",
+  );
+  const files = new Set(Array.from(read).concat(manifests));
+  for (const file of pkg.licenseFiles) files.add(posix.basename(file));
+  for (const file of files)
+    assert.ok(
+      existsSync(resolve(pkg.directory, file)),
+      `${pkg.name}@${pkg.version}: missing ${file} in ${pkg.directory}`,
+    );
+  return { ...pkg, files: Array.from(files).sort() };
+}
+
+/** Package-relative paths of the regular files under `directory`, outside `node_modules`. */
+function regularFiles(directory: string, rel = ""): string[] {
+  return readdirSync(rel ? resolve(directory, rel) : directory, { withFileTypes: true }).flatMap(
+    (entry) => {
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "node_modules") return regularFiles(directory, path);
+      return entry.isFile() ? [path] : [];
+    },
   );
 }
 
@@ -1350,6 +1424,106 @@ function collectWasiLibcComponent(
   );
 }
 
+/** Script files, whose copied code keeps its licence markers in comments. */
+export const SCRIPT_FILE = /\.[cm]?[jt]sx?$/;
+
+/**
+ * The comments of a script, from oxc's parser, which picks JavaScript, JSX, TypeScript or a
+ * declaration file by the file's extension. `.cjs` and `.cts` files parse as CommonJS, as Node
+ * loads them, and every other script as a module, as npm packages and bundlers use them. A classic
+ * script's HTML-like `<!--` comments (ECMAScript Annex B) are therefore not read outside CommonJS.
+ * A script that does not parse is refused rather than scanned some other way.
+ */
+function scriptComments(path: string, text: string): string[] {
+  const sourceType = /\.c[jt]s$/.test(path) ? "commonjs" : "module";
+  const parsed = parseSync(basename(path), text, { sourceType });
+  const error = parsed.errors.find((item) => item.severity === "Error");
+  if (error) throw new Error(`${path} does not parse, so its licence comments cannot be read: ${error.message}`);
+  return parsed.comments.map((comment) => comment.value);
+}
+
+/** The canonical text of a parsed SPDX expression, which `evaluateSpdxExpression` reads. */
+function spdxText(info: parseSpdx.Info): string {
+  if ("conjunction" in info)
+    return `(${spdxText(info.left)} ${info.conjunction.toUpperCase()} ${spdxText(info.right)})`;
+  const license = info.plus ? `${info.license}+` : info.license;
+  return info.exception ? `${license} WITH ${info.exception}` : license;
+}
+
+/** `value` as a canonical SPDX expression, or nothing when it is not one. */
+function spdxExpression(value: string): string | undefined {
+  try {
+    return spdxText(parseSpdx(value));
+  } catch {
+    return undefined;
+  }
+}
+
+const SPDX_TAG = /SPDX-License-Identifier:[ \t]*([^\r\n]*)/g;
+const LICENSE_TAG = /@license\b[ \t]*([^\r\n]*)/g;
+
+/**
+ * The SPDX expressions that the comments of a script declare, recognised against the full SPDX
+ * licence list, whatever the release policy then allows. Each `SPDX-License-Identifier:`, compact
+ * or spaced, declares the rest of its line, which must be an SPDX expression. An `@license` tag
+ * declares the rest of its line when that is an SPDX expression, as `@license Beerware` is; other
+ * text, such as `@license React v17.0.2`, is a notice.
+ */
+export function licenseMarkers(path: string, text: string): string[] {
+  return scriptComments(path, text).flatMap((comment) => {
+    const declared = Array.from(comment.matchAll(SPDX_TAG), (match) => {
+      const value = match[1]!.trim();
+      const expression = spdxExpression(value);
+      if (expression === undefined)
+        throw new Error(`${path} declares SPDX-License-Identifier "${value}", which is not an SPDX expression`);
+      return expression;
+    });
+    const tagged = Array.from(comment.matchAll(LICENSE_TAG), (match) => spdxExpression(match[1]!.trim()));
+    return declared.concat(tagged.filter((tag) => tag !== undefined));
+  });
+}
+
+export interface EmbeddedLicenseMarker {
+  /** The shipped script, relative to the packed root. */
+  readonly path: string;
+  readonly expression: string;
+}
+
+/**
+ * The licence markers in every script a package ships. A bundle or an upstream file can carry
+ * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
+ * `path.join`; the markers are what such code keeps.
+ */
+export function embeddedLicenseMarkers(packedRoot: string, rel = ""): EmbeddedLicenseMarker[] {
+  const directory = rel ? resolve(packedRoot, rel) : packedRoot;
+  return readdirSync(directory, { withFileTypes: true })
+    .toSorted((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => {
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "node_modules")
+        return embeddedLicenseMarkers(packedRoot, path);
+      if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
+      const text = readFileSync(resolve(packedRoot, path), "utf8");
+      return Array.from(licenseMarkers(path, text), (expression) => ({ path, expression }));
+    });
+}
+
+/** Refuse a shipped script that embeds code under a licence no closure component declares. */
+function assertEmbeddedLicensesDeclared(
+  packedRoot: string,
+  branches: readonly string[],
+  packageName: string,
+): void {
+  const declared = new Set(branches);
+  for (const marker of embeddedLicenseMarkers(packedRoot)) {
+    const context = `${packageName}: ${marker.path} embeds code marked ${marker.expression}`;
+    const evaluation = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
+    const missing = evaluation.selectedBranches.filter((branch) => !declared.has(branch));
+    if (missing.length > 0)
+      throw new Error(`${context}, and no closure component declares ${missing.join(", ")}`);
+  }
+}
+
 export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageSpdxClosure {
   const policy = resolvePackageLicensePolicy(
     options.packageName,
@@ -1409,6 +1583,8 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
     ? "copyleft"
     : "permissive";
   assertCategoryPermitted(category, policy, options.packageName);
+  assertGpl2OnlyCompatible(components, options.packageName);
+  assertEmbeddedLicensesDeclared(options.packedRoot, allBranches, options.packageName);
   if (options.inBaseClosure) {
     assert.equal(
       category,
@@ -1508,6 +1684,7 @@ export function verifyPackedSpdxClosure(
   );
   assert.equal(spdx.category, category, `${packageName}: package license category differs`);
   assertCategoryPermitted(category, policy, packageName);
+  assertGpl2OnlyCompatible(spdx.components, packageName);
   if (inBaseClosure) {
     assert.equal(
       category,

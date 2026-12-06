@@ -75,8 +75,9 @@ on `main`.
 
 ### Readiness of a memory startup its ownership signal abandoned
 
-Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after the
-aborted-startup disposal fix. Found while fixing it (2026-12-05); it reproduces on `main`.
+Status: **Merged in [#1006](https://github.com/ShaulLavo/waffle/pull/1006)**: when the signal
+abandons an opening startup, `ready()` rejects with its reason as given, and the state reaches
+`failed`. Found while fixing the aborted-startup disposal (2026-12-05).
 
 With an already-aborted `workspaceOwnership.signal`, a memory filesystem's `ready()` resolves although
 its startup was abandoned and the filesystem is disposing; an IndexedDB one rejects with the abort

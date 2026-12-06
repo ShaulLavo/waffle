@@ -73,14 +73,24 @@ The command:
    directories (such as `prepared/packages/coreutils/.sources/checksums.tar.gz`), local patches,
    shared build and locale tools (`tools/program-locales/**`, `tools/program-*.ts`,
    `build-wasi-libc.sh`), toolchain identities, locked dependency files, `cargo vendor`-normalized
-   external Cargo crate tarballs, bundled and transitive npm dependency tarballs, pinned external
-   upstream source archives or file sets declared by `sources.lock.json`, `build-recipe.json`, or
-   `provenance/*.source.json`, linked license texts, and bound produced artifact hashes. Readback
-   verification checks every file digest, opens every nested dependency and prepared `.tar.gz` to
-   bind its package identity, seal, and checksums, binds prepared `Cargo.lock` files against pinned
-   upstream archives, enforces workspace-member and pinned upstream payload completeness (refusing
-   manifest-only archives even with recomputed hashes), and checks tracked git-tree contents when a
-   repo root is available before writing the manifest.
+   external Cargo crate tarballs, bundled and transitive npm dependency tarballs (of a bundled
+   package, only its `package.json` files, licence files and the files its bundles read), pinned
+   external upstream source archives or file sets declared by `sources.lock.json`,
+   `build-recipe.json`, or `provenance/*.source.json`, linked license texts, the extra licence texts
+   a package's `source-licenses.json` lists under `licenses/source/`, and bound produced artifact
+   hashes. Readback verification checks every file digest, opens every nested dependency and
+   prepared `.tar.gz` to bind its package identity, seal, and checksums, binds prepared `Cargo.lock`
+   files against pinned upstream archives, enforces workspace-member and pinned upstream payload
+   completeness (refusing manifest-only archives even with recomputed hashes), checks each
+   `licenses/source/` text against its pin in the archived `source-licenses.json`, refuses an
+   archived npm script whose comments name a licence that has no text in the archive, and checks
+   tracked git-tree contents when a repo root is available before writing the manifest. `oxc-parser`
+   reads the comments of `.js`, `.jsx`, `.ts` and `.tsx` files and their `.c`/`.m` variants, parsing
+   `.cjs` and `.cts` as CommonJS and the rest as modules, so a classic script's HTML-like `<!--`
+   comments are not read; a script that does not parse is refused. A comment names a licence with an
+   `SPDX-License-Identifier:` line, which must hold an SPDX expression, or with an `@license` tag
+   whose value is one. `spdx-expression-parse` recognises the expression against the full SPDX
+   licence list, and the release policy then decides whether each licence is allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
@@ -110,10 +120,11 @@ guest and records the byte offset of the name section and the original function 
 The `Program family release` workflow checks out an annotated `programs-v<version>` tag on
 `main`. The versioned npm runtime tarball must carry that same commit as its `gitHead`. The
 default closure includes base, Git, GitHub CLI, curl, and Python. The Python route builds and
-qualifies CPython, then stages the package against the producer receipt's SHA-256 digest.
+qualifies CPython, then stages the package against the producer receipt's SHA-256 digest. Git is
+GPL-2.0-only, so `allow_copyleft` defaults to `git`.
 
 To qualify and publish all 15 in-repo packages under one tag, set `families` to
-`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `diffutils`.
+`base,git,gh,curl,python,awk,tar,diffutils,jq,procps` and set `allow_copyleft` to `git,diffutils`.
 Use the same selection when retrying that tag.
 
 Qualification uploads both the staged source closure and the verified npm closure. The optional
