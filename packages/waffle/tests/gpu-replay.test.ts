@@ -238,7 +238,11 @@ describe("generated-layout GPU replay", () => {
       ]);
       context.connection.replay.handles.reserve(handle(8), "texture");
       context.connection.replay.handles.release(handle(8), "texture");
-      send(context.connection, vector("surface.get_current_texture"));
+      expect(
+        send(context.connection, vector("surface.get_current_texture"), {
+          stopAtSuspension: true,
+        }),
+      ).toBe("suspended");
       expect(context.connection.replay.busy).toBe(true);
       expect(drain(context.replies)).toEqual([]);
       creditAvailable = true;

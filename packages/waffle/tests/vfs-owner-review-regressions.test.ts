@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
   connectRuntimeView,
@@ -35,6 +35,9 @@ import {
   type KernelWorkerFake,
   type KernelWorkerFakeOptions,
 } from "./fixtures/runtime-kernel-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const cleanup: (() => unknown)[] = [];
@@ -1912,6 +1915,45 @@ test("R5 P1 #1: every joined takeover receipt is posted before the page hears of
   expect(timeline.lastIndexOf("posted takeover-ack")).toBeLessThan(
     timeline.indexOf("posted takeover-released"),
   );
+});
+
+test("a cooperative takeover lets the main thread answer before the page hears of the loss", async () => {
+  // The page stops the kernel Worker on `owner-lost`: WebKit must first finish delivering the
+  // closing disks' IndexedDB replies (vfs/worker/main-thread-grace.ts).
+  const storage = withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "graced" });
+  const { fs } = await workspaceFilesystem(
+    [{ at: "/", type: "diskfs", workspace: workspace.id }],
+    {},
+    { onStop: () => timeline.push("worker stopped") },
+  );
+  fs.onOwnershipLost = () => timeline.push("owner lost");
+  const answer = gate();
+  cleanup.push(() => answer.open());
+  const query = storage.locks.query.bind(storage.locks);
+  storage.locks.query = async () => {
+    timeline.push("grace query");
+    await answer.promise;
+    timeline.push("grace answered");
+    return query();
+  };
+  const takeover = workspaces.requestTakeover(workspace.id);
+  await until(() => timeline.includes("grace query"), "the loss grace query");
+  expect(fs.ownershipLost).toBe(false);
+  answer.open();
+  expect(await takeover).toMatchObject({ status: "released" });
+  await until(() => fs.ownershipLost, "the owner loss");
+  expect(timeline.filter((entry) => entry !== "posted takeover-ack")).toEqual([
+    "posted takeover-request",
+    "posted takeover-released",
+    "grace query",
+    "grace answered",
+    "worker stopped",
+    "owner lost",
+  ]);
 });
 
 test("R5 P1 #2: a requester waits for its receipt while the owner's other disk still closes", async () => {

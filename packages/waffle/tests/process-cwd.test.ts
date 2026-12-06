@@ -198,7 +198,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   });
   expect(replacement.cwd(next)).toBe("/replacement");
   expect(childABI.imports.cwd!(0, 0)).toBe(-71);
-  client.exit(0);
+  client.exit({ kind: "exited", code: 0 });
   expect(() => client.cwd(client.pid)).toThrow(/exited/);
   expect(replacement.cwd(next)).toBe("/replacement");
 });

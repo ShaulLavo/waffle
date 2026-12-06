@@ -21,6 +21,7 @@ import {
 } from "./memory/reservations.js";
 import {
   ProgramCollection,
+  type ProgramHost,
   type ProgramsOptions,
   type RuntimePrograms,
 } from "./programs/collection.js";
@@ -146,8 +147,10 @@ export type RuntimeFilesystem = Omit<
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
+  | "abandon"
   | "handOutLanes"
   | "detachSibling"
+  | "beginShutdown"
   | "beginRuntimeDispose"
   | "drainForDisposal"
   | "stopWatches"
@@ -258,9 +261,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   readonly workers?: {
     /**
      * The VFS kernel Worker. An embedder's own receives each spawned or exec'd process's
-     * filesystem lane, so the runtime then keeps every process lane charged until its receipt,
-     * including a command root's lane, which is never posted to it. Command roots' process
-     * directories and pipe registries still return. See docs/shared-memory.md.
+     * filesystem lane and each lane the page connects; those keep their charges until their
+     * receipts. A lane never posted to it, such as a command root's or the lane of a successor
+     * whose descriptor clone was refused, still returns, as do command roots' process directories
+     * and pipe registries. See docs/shared-memory.md.
      */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
@@ -593,7 +597,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
       worker: filesystemWorker,
     };
-    filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
+    filesystem = new SharedFilesystem(
+      settings,
+      options.onStartupStage,
+      reservations,
+      filesystemWorker !== undefined,
+    );
   } catch (error) {
     // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
     if (error instanceof FilesystemStartupStopError) throw error;
@@ -602,6 +611,40 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (owners[ownerKey] === token) delete owners[ownerKey];
     throw error;
   }
+  const releaseConstruction = () => {
+    reservations.dispose();
+    restoreControlAllocator();
+    if (owners[ownerKey] === token) delete owners[ownerKey];
+  };
+  const releaseOnceStopped = () => {
+    if (filesystem.stopped) releaseConstruction();
+  };
+  /**
+   * A construction failed after the filesystem started: stop its Workers and free this page, as a
+   * failed startup does. Workers that cannot be stopped keep the charges and the page guard until
+   * the filesystem's own disposal proves them stopped, whatever else that disposal reports.
+   */
+  const abandonConstruction = (failure: unknown): never => {
+    try {
+      filesystem.abandon(failure);
+    } catch (kept) {
+      void filesystem
+        .dispose()
+        .catch(() => {})
+        .then(releaseOnceStopped);
+      throw kept;
+    }
+    releaseConstruction();
+    throw failure;
+  };
+  /** A construction step after the filesystem started; see `abandonConstruction`. */
+  const constructing = <T>(step: () => T): T => {
+    try {
+      return step();
+    } catch (error) {
+      return abandonConstruction(error);
+    }
+  };
   const adapters = new Map<string, AdapterExecution>();
   const programs = new Map<string, Executable | ScriptExecutable | CommandExecutable>();
   let registryActivation: Promise<ExecutableRegistry> | undefined;
@@ -644,8 +687,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let processesHandedOut =
     processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
   // Embedder code can reach every process's lanes too: none is refunded before its receipt. An
-  // embedder filesystem Worker is the kernel every lane attaches to, so it receives all of them.
-  if (processesHandedOut || filesystemWorker !== undefined) filesystem.handOutLanes();
+  // embedder filesystem Worker keeps only the lanes posted to it; the filesystem tracks those.
+  if (processesHandedOut) filesystem.handOutLanes();
   /** One-way: from here every live and later command root's buffers and lanes stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;
@@ -767,10 +810,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     );
     return pending;
   };
-  const borrowedFilesystem = borrow<RuntimeFilesystem>(
-    filesystem,
-    filesystemCapabilities,
-    assertLive,
+  const borrowedFilesystem = constructing(() =>
+    borrow<RuntimeFilesystem>(filesystem, filesystemCapabilities, assertLive),
   );
   const registerAdapter = (
     name: string,
@@ -1178,6 +1219,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       if (disposal) return disposal;
       if (disposalPreparation) return finishDisposal(disposalPreparation, true);
       disposed = true;
+      // Every wait on the kernel from here on, requests already in flight included, is timed.
+      filesystem.beginShutdown();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
@@ -1321,33 +1364,32 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
-  const programCollection = new ProgramCollection(
-    runtime,
-    {
-      path: () =>
-        Array.from(
-          new Set(
-            Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/"),
-          ),
-        ),
-      load: async (path) => {
-        assertLive();
-        return (await getRegistry()).resolve(path, "/", assertLive);
-      },
-      launchInterpreter: async (interpreter, context, _service) => {
-        const executable = await (await getRegistry()).check(interpreter);
-        if ("command" in executable) {
-          const { ExecutableFormatError } = await import("./proc/start-failure.js");
-          throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-        }
-        const execution = executable.execution;
-        if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-        return execution.launch({ ...context, adapter: executable.adapter, execution });
-      },
+  const programHost: ProgramHost = {
+    path: () =>
+      Array.from(
+        new Set(Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/")),
+      ),
+    load: async (path) => {
+      assertLive();
+      return (await getRegistry()).resolve(path, "/", assertLive);
     },
-    options.programs,
-  );
-  programCollection.initialize();
+    launchInterpreter: async (interpreter, context, _service) => {
+      const executable = await (await getRegistry()).check(interpreter);
+      if ("command" in executable) {
+        const { ExecutableFormatError } = await import("./proc/start-failure.js");
+        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
+      }
+      const execution = executable.execution;
+      if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
+      return execution.launch({ ...context, adapter: executable.adapter, execution });
+    },
+  };
+  // The embedder's program options are read here, and their getters may throw.
+  const programCollection = constructing(() => {
+    const collection = new ProgramCollection(runtime, programHost, options.programs);
+    collection.initialize();
+    return collection;
+  });
   // `runtime.run` reaches the process owner here, never through `processes()`.
   commandOwners.set(runtime, async () => {
     await activateProcesses();

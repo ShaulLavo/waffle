@@ -153,7 +153,7 @@ SHA-256 5592208da56aee0f53615b8d8c5d57c99a87618593c6343787ac9f92761daf1d
 
 The archive is the public `fails-components/webtransport` GitHub release asset under `v1.6.11`. Both npm packages record revision `71d1ba5147c7733fbfd3a375116b9f58484d9f13` and BSD-3-Clause licensing. Keep native bytes in the versioned install, never in the source repository. Only linux-x64 was executed in N3. Linux-arm64 and Darwin-arm64 release assets exist, but that is not runtime proof.
 
-Node 22.18 or newer, OpenSSL with P-256 support, a libc-compatible linux-x64 host and the native prebuild are required. Bun 1.4.4 is also exercised. The runtime creates short-lived mode-0700 generation scratch, removes its PEM/key files before publishing, and keeps certificate material in memory. Set `WAFFLE_RELAY_TMPDIR` to the service's private data-drive scratch directory.
+Node 22.18 or newer, a libc-compatible linux-x64 host and the native prebuild are required. Bun 1.4.4 is also exercised. The runtime creates each rotating certificate in memory with WebCrypto and never writes it or its key to disk.
 
 Add the native block to the existing secret-free config:
 
@@ -180,7 +180,7 @@ HTTPS authority and `/v1/tcp/wt` path returned to browsers. A wildcard or non-lo
 set it explicitly. The relay does not rewrite this URL when a host publishes the container UDP
 socket.
 
-The [systemd user unit](private-pc.service) pins the Node executable and joins normal shutdown. Adjust its executable path to the reviewed installed Node version. Linger is already enabled on the approved PC. Verify it rather than changing it. Create the private scratch directory before starting the unit.
+The [systemd user unit](private-pc.service) pins the Node executable and joins normal shutdown. Adjust its executable path to the reviewed installed Node version. Linger is already enabled on the approved PC. Verify it rather than changing it.
 
 D1 must record the versioned install, private Mesh route, service, exact native checksums, allowlist and secret-file ownership without recording secrets. Its acceptance checks are:
 

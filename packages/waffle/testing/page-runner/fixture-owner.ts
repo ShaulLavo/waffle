@@ -1,4 +1,4 @@
-import { bounded, type CleanupStep } from "./driver.js";
+import type { CleanupStep } from "./driver.js";
 import { jsonSnapshot } from "./json-snapshot.js";
 import { formatHostError } from "./protocol.js";
 export interface FixtureContext {
@@ -54,6 +54,22 @@ export function reservedPath(path: string): boolean {
     path.startsWith("/_waffle_owned/")
   );
 }
+/** The clock and deadlines a FixtureOwner uses. Tests pass stand-ins per owner. */
+export type FixtureHost = {
+  readonly now: () => number;
+  readonly timeout: (ms: number) => AbortSignal;
+};
+const processHost: FixtureHost = {
+  now: () => performance.now(),
+  timeout: (ms) => AbortSignal.timeout(ms),
+};
+/** Settles once `signal` aborts. */
+function aborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) =>
+    signal.addEventListener("abort", () => resolve(), { once: true }),
+  );
+}
 /** Owns real promises, including JSON serialization. A deadline never settles them. */
 export class FixtureOwner {
   private readonly fixture: SuiteFixture;
@@ -74,6 +90,7 @@ export class FixtureOwner {
   constructor(
     readonly declaration: FixtureDeclaration,
     private readonly fail: (detail: string) => void = () => {},
+    private readonly host: FixtureHost = processHost,
   ) {
     this.fixture = declaration.create();
     void this.closed.catch(() => {});
@@ -116,11 +133,11 @@ export class FixtureOwner {
     const signal = AbortSignal.any([
       request.signal,
       this.controller.signal,
-      AbortSignal.timeout(Math.max(0, Math.ceil(request.deadline - performance.now()))),
+      this.host.timeout(Math.max(0, Math.ceil(request.deadline - this.host.now()))),
     ]);
     const operation = Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      if (performance.now() >= request.deadline)
+      if (this.host.now() >= request.deadline)
         throw new DOMException("Fixture deadline expired", "TimeoutError");
       const value = await route({ signal, deadline: request.deadline });
       signal.throwIfAborted();
@@ -158,15 +175,9 @@ export class FixtureOwner {
     this.revoke("fixture teardown");
     this.completion ??= this.closeWhenJoined();
     void this.completion.then(this.done.resolve, this.done.reject);
-    try {
-      await bounded(
-        this.completion,
-        Math.max(1, deadline - performance.now()),
-        "fixture containment",
-      );
-    } catch {
-      /* The actual completion remains owned by this instance. */
-    }
+    // One budget for startup join and close together; the actual completion stays owned here.
+    const expired = this.host.timeout(Math.max(1, deadline - this.host.now()));
+    await Promise.race([this.completion.catch(() => {}), aborted(expired)]);
     return {
       callbacks: this.callbacksJoined
         ? { status: "confirmed", detail: "Startup and callback serialization joined" }

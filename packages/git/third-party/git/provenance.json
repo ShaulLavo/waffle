@@ -35,6 +35,7 @@
       "Compare an index with an all-zero trailer by the SHA-1 of its bytes before replacing it",
       "Write loose objects to a temporary file renamed into place, claimed by an empty exclusive create with up to 16384 names and held for signal cleanup through writeBlob's cache before its bytes are written",
       "Skip .git entries and the metadata directory in the work-tree walker",
+      "When statusMatrix is asked to, never enter a directory the index has a gitlink for, under any ASCII case with core.ignoreCase, and list a directory holding its own repository, whose .git it finds under any ASCII case with core.ignoreCase, with no index entries or gitlink for it, as one untracked row, walking only what HEAD has inside it, read as a directory by the ignore check and beside the tracked rows at its path",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
       "End every config line with LF, so the final newline is not an empty line of the last section, except an unchanged last line that had none",
@@ -76,7 +77,9 @@
       "Keep a read commit's object bytes in readCommit and log results",
       "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only in checkout, merge, merge --abort, reset -- <path> and Waffle's add staging, whose native counterparts pass ADD_CACHE_OK_TO_REPLACE",
       "Hold one index.lock in the library stash apply from before it reads the stash trees through its one index write, apply every index change in memory and check work-tree obstructions across every pass before it changes the work tree, and plan each pass from the stash trees without the ignore rules",
-      "Hold index.lock in library cherry-pick from its local-changes check through its branch update and index write"
+      "Hold index.lock in library cherry-pick from its local-changes check through its branch update and index write",
+      "Import src/git-ref-clean.ts and src/git-crc32.ts in place of the Apache-2.0 clean-git-ref and crc-32, and link only the dependencies the copied entries import",
+      "Import join from src/git-path.ts in place of the path.join every entry file copies from ZenFS under LGPL-3.0-or-later, and patch models/index.cjs as models/index.js"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },
@@ -92,14 +95,6 @@
     "repository": "https://github.com/feross/buffer"
   },
   "licenseExceptions": {
-    "clean-git-ref": {
-      "version": "2.0.1",
-      "revision": "bf3c8afc8032bcdc6a53634c18b601dc6df478fb",
-      "basis": "Published package.json declares Apache-2.0 and author Eli White; the npm archive/upstream tree omit a license file",
-      "license": "Apache-2.0.txt",
-      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
-      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-    },
     "diff3": {
       "version": "0.0.3",
       "revision": "4223f1d38a04a68d4f888f37e6b9ccd9ef201995",

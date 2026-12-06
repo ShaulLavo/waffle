@@ -20,6 +20,8 @@ import { ProcessError, ProcessErrno, type ProcessExit } from "./types.js";
 import {
   BigInt64ArrayConstructor,
   BigIntConstructor,
+  NumberConstructor,
+  numberIsSafeInteger,
   atomicsLoad,
   atomicsCompareExchange,
   isSharedArrayBuffer,
@@ -123,7 +125,8 @@ function readDirectorySource(
   const encoded = atomicsLoad(source.location.outcome, 0);
   const after = atomicsLoad(source.location.identity, 0);
   if (expired()) return { kind: "terminated" };
-  if (Number(before >> 32n) !== pid || Number(after >> 32n) !== pid) return invalid();
+  if (NumberConstructor(before >> 32n) !== pid || NumberConstructor(after >> 32n) !== pid)
+    return invalid();
   const phase = after & 0xffffffffn;
   const firstPhase = before & 0xffffffffn;
   if (firstPhase !== 1n && firstPhase !== 3n && firstPhase !== 4n) return invalid();
@@ -138,14 +141,14 @@ function readDirectorySource(
     kind: "selected",
     result: processOutcome({
       kind: tag === 1n ? "exited" : nonExitKind,
-      code: Number(encoded >> 3n),
+      code: NumberConstructor(encoded >> 3n),
     }),
   };
 }
 /** Read authority outlives logical collection, but never native termination return. */
 export function captureProcessObserver(transfer: ProcessObservationTransfer): ProcessObserver {
   const pid = transfer.pid;
-  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
+  if (!numberIsSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
     throw new TypeError("invalid process observation pid");
   if (
     !isSharedArrayBuffer(transfer.lifetime) ||

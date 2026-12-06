@@ -726,6 +726,247 @@ function parseBuffer(buffer) {
       .filter(path => join(dir, path) !== join(gitdir))`,
   },
   {
+    // The work-tree walker entered every directory, a repository of its own included, so its
+    // files read as the outer repository's: `status` listed them, `add` staged them as regular
+    // files, and `stash push -u` saved them into the outer stash and deleted them. Native
+    // `treat_directory` (dir.c) enters a directory the index has entries under; any other
+    // directory holding a repository is one untracked entry that the untracked walk never
+    // enters. Only the commands that list untracked entries ask `statusMatrix` for that; it
+    // still walks what HEAD has inside, and every other walk looks inside as before, so an
+    // incoming path there is checked against what the work tree holds.
+    pristine: `function WORKDIR({ refresh = true } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh })`,
+    patched: `function WORKDIR({ refresh = true, nested = false } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
+  },
+  {
+    pristine: `class GitWalkerFs {
+`,
+    patched: `// Waffle: add the directories of \`path\` up to \`end\` and above it, stopping at one
+// already there, whose own leading directories then are too.
+function addDirectories(directories, path, end) {
+  for (; end > 0 && !directories.has(path.slice(0, end)); end = path.lastIndexOf('/', end - 1)) {
+    directories.add(path.slice(0, end));
+  }
+}
+
+class GitWalkerFs {
+`,
+  },
+  {
+    pristine: `  constructor({ fs, dir, gitdir, cache, refresh = true }) {
+    this.fs = fs;`,
+    patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
+    // Waffle: list a repository inside the work tree as one entry; see readdir. The set holds
+    // the directories inside such repositories that the walk entered, once there are any.
+    this.nested = nested ? new Set() : undefined;
+    this._enclosed = false;
+    // The command's hooks, and core.ignoreCase once the root is read; see _treatDirectory.
+    this._hooks = nested ? fs._original_unwrapped_fs?.waffleCommand : undefined;
+    this._folds = false;
+    this.fs = fs;`,
+  },
+  {
+    // The marks readdir sets, declared with the others so every entry keeps one shape.
+    pristine: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;`,
+    patched: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;
+        // Waffle: set by GitWalkerFs#readdir.
+        this._inside = false;
+        this._nested = false;
+        this._walker = walker;`,
+  },
+  {
+    pristine: `  async readdir(entry) {
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+`,
+    patched: `  // Waffle: the index's gitlinks and the directories it has entries under, a gitlink's
+  // included, read once per walk. With core.ignoreCase, names compare with ASCII letters
+  // folded, as native's index lookups fold them (\`fspathcmp\`), and no other letter. Only a
+  // directory that lists .git, or any directory with core.ignoreCase, needs them.
+  _index(fold) {
+    this._indexed ??= this._readIndex(fold);
+    return this._indexed
+  }
+
+  _readIndex(fold) {
+    const { fs, gitdir, cache } = this;
+    const key = fold ? path => path.replace(/[A-Z]+/g, upper => upper.toLowerCase()) : path => path;
+    return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      const gitlinks = new Set();
+      const directories = new Set();
+      for (const [name, entry] of index.entriesMap) {
+        const path = key(name);
+        const gitlink = entry.mode === 0o160000;
+        if (gitlink) gitlinks.add(path);
+        addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
+      }
+      return { gitlinks, directories, key }
+    })
+  }
+
+  // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
+  _listsGit(names, fold) {
+    if (names.includes('.git')) return true
+    return fold && names.some(name => /^\.[gG][iI][tT]$/.test(name))
+  }
+
+  // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
+  async _nestedEntry(entry) {
+    const filepath = entry._fullpath;
+    const { directories, key } = await this._index(this._folds);
+    if (directories.has(key(filepath))) return
+    if (!(await this._hooks.nestedRepository(join(this.dir, filepath)))) return
+    entry._nested = true;
+    this._enclose(filepath);
+  }
+
+  // Waffle: a directory whose entries statusMatrix lists only where HEAD has them.
+  _enclose(filepath) {
+    if (!this.nested) return
+    this.nested.add(filepath);
+    this._enclosed = true;
+  }
+
+  // Waffle: native treat_directory. A directory the index has a gitlink for is that one entry,
+  // whose files are listed only where HEAD has them: statusMatrix marks it from the staged
+  // entry, and with core.ignoreCase a spelling the index does not have is found here. One the
+  // index has nothing under that holds a repository of its own (the nestedRepository hook) is
+  // one untracked entry. Native stats \`.git\`, which a case-insensitive filesystem finds under
+  // any case. This and the methods it calls stay out of readdir, which every entry runs, so
+  // the JIT compiles less for each walk.
+  async _treatDirectory(entry, names) {
+    const filepath = entry._fullpath;
+    // The root reads core.ignoreCase, so a bad value fails the walk as native's config read
+    // fails the command, whatever the work tree holds. Not the constructor: the other walkers'
+    // reads have started by then, and a throw there would leave them unawaited.
+    if (filepath === '.') {
+      this._folds = !!this._hooks?.ignoreCase;
+      return
+    }
+    if (entry._inside) return this._enclose(filepath)
+    if (!this._hooks) return
+    if (this._folds) {
+      const { gitlinks, key } = await this._index(true);
+      if (gitlinks.has(key(filepath))) return this._enclose(filepath)
+    }
+    if (this._listsGit(names, this._folds)) await this._nestedEntry(entry);
+  }
+
+  // Waffle: an entry inside a repository the work tree holds or under a gitlink, which
+  // statusMatrix lists only where HEAD has it.
+  _markInside(entry) {
+    const filepath = entry._fullpath;
+    const slash = filepath.lastIndexOf('/');
+    if (slash > 0 && this.nested.has(filepath.slice(0, slash))) entry._inside = true;
+  }
+
+  // Waffle: statusMatrix's row for a repository inside the work tree, and whether it stands
+  // alone: none where the index has a gitlink, or where ignore rules hide it as they hide an
+  // untracked directory, whatever HEAD has under it. Beside a file HEAD or the index has at its
+  // path, that file keeps its own row. Kept out of statusMatrix's map, which every entry runs.
+  async _nestedRow(filepath, head, stage, ignored) {
+    if (stage && (await stage.type()) === 'commit') return undefined
+    const { fs, dir, gitdir } = this;
+    const path = \`\${filepath}/\`;
+    if (!ignored && (await GitIgnoreManager.isIgnored({ fs, dir, gitdir, filepath: path }))) {
+      return undefined
+    }
+    return { row: [path, 0, 2, 0], alone: !stage && (!head || (await head.type()) !== 'blob') }
+  }
+
+  async readdir(entry) {
+    // Waffle: see _markInside.
+    if (this._enclosed) this._markInside(entry);
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+`,
+  },
+  {
+    // Only a directory that lists `.git` can hold a repository, so no other pays for the check.
+    // It follows the metadata hunk above, which keeps these two lines.
+    pristine: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+`,
+    patched: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: see _treatDirectory, which only these directories need.
+    const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
+    if (this.nested && treat) await this._treatDirectory(entry, names);
+`,
+  },
+  {
+    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
+      map: async function (filepath, [head, workdir, stage]) {`,
+    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
+      // Waffle: map may give two rows, a tracked path's and the repository's now at it, as an
+      // array of rows rather than one row, which starts with its path.
+      reduce: async (parent, children) => {
+        const rows = flat(children);
+        if (parent === undefined) return rows
+        if (typeof parent[0] === 'string') rows.unshift(parent);
+        else rows.unshift(...parent);
+        return rows
+      },
+      map: async function (filepath, [head, workdir, stage]) {
+        // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
+        if (!head && !stage && workdir?._inside) return null`,
+    core: true,
+  },
+  {
+    // An untracked repository is a row named with its '/', as native lists it, so `status`
+    // prints `?? sub/`, `add` stages a gitlink and `stash push -u` leaves it. It stands beside
+    // what HEAD or the index still has at its path: a tree's files, a gitlink, or a file it
+    // replaced, which keeps its own row.
+    pristine: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    patched: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        // Waffle: a repository inside the work tree; see GitWalkerFs#_nestedRow.
+        const walker = workdir?._nested && workdir._walker;
+        const nested = walker && (await walker._nestedRow(filepath, head, stage, shouldIgnore));
+        if (nested && nested.alone) return nested.row
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    core: true,
+  },
+  {
+    // A gitlink's directory is a submodule's work tree. With \`nested\`, as native's untracked
+    // walk never enters one, the walk lists only what HEAD has under it, as under a repository
+    // the index has nothing under. Its own row and HEAD's rows are as before.
+    pristine: `        const isBlob = [headType, workdirType, stageType].includes('blob');`,
+    patched: `        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
+        if (stageType === 'commit' && workdir) workdir._walker._enclose(filepath);
+        const isBlob = [headType, workdirType, stageType].includes('blob');`,
+    core: true,
+  },
+  {
+    pristine: `        result.shift(); // remove leading undefined entry
+        return [filepath, ...result]`,
+    patched: `        result.shift(); // remove leading undefined entry
+        // Waffle: a file HEAD or the index has where a repository now is keeps its own row.
+        if (nested) return [[filepath, ...result], nested.row]
+        return [filepath, ...result]`,
+    core: true,
+  },
+  {
     // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
     // was inline, so nothing could check an index or work-tree path against it, and Waffle
     // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own
@@ -843,6 +1084,22 @@ exports.packIndexObjects = packIndexObjects;`,
     core: true,
   },
   {
+    // The ignore rules see an untracked repository as the directory it is, so `sub/` or an
+    // ignored directory above it hides it, as native's excluded `path_untracked` is. It applies
+    // after the gitdir hunk above, which rewrites the lines before its `filepath`.
+    pristine: `              filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
+    patched: `              filepath: workdir._nested ? \`\${filepath}/\` : filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
+    core: true,
+  },
+  {
     // node-ignore matches without case by default, so an exclude `N` ignored an untracked `n`
     // whatever `core.ignoreCase` said. Native matches exclude patterns without case only with
     // `core.ignoreCase` (dir.c, `WM_CASEFOLD` when `ignore_case`).
@@ -852,7 +1109,7 @@ exports.packIndexObjects = packIndexObjects;`,
       const ign = ignore();`,
     patched: `    let ignoredStatus = false;
     // Waffle: patterns match without case only with core.ignoreCase, as in native Git. The
-    // command parsed it as native does when it started.
+    // command parses it as native does, when first asked.
     const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
     const ignorecase = waffleCommand
       ? waffleCommand.ignoreCase
@@ -2302,7 +2559,7 @@ const checkoutParityHunks: SourceHunk[] = [
     if (this._original_unwrapped_fs?.waffleCommand?.symlinks === false) return this.write(filename, buffer)
     return this._symlink(buffer, filename)
   }`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
   },
   {
     // With core.symlinks false, \`writelink\` writes a link as a regular file, whose stats would
@@ -2352,7 +2609,7 @@ const checkoutParityHunks: SourceHunk[] = [
     const waffleCommand = this._original_unwrapped_fs.waffleCommand;
     if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
       buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
   },
   {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
@@ -2525,6 +2782,9 @@ const checkoutParityHunks: SourceHunk[] = [
   sizeChanges = true,
   statChanges = false,
   modeChanges = false,
+  // Waffle: list a repository inside the work tree as one untracked entry, \`sub/\`, as
+  // native lists untracked entries; see GitWalkerFs#readdir.
+  nested = false,
 }) {`,
     core: true,
   },
@@ -2719,6 +2979,7 @@ const sources = [
   ["managers/index.js", "780a4b5ea20e2df44e5dfe5aafc694ecba01b71eb62c73275daaba22465b20fb"],
   ["managers/index.cjs", "2a282925897c59d23742b31f743735f877d00c6991348c265a9fc0c8c6c9229f"],
   ["models/index.js", "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 const mergeLabel = "ourName: abbreviateRef(ours),";
 const headLabel = 'ourName: "HEAD",';
@@ -2726,11 +2987,10 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
- * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+/** The unpatched upstream manifest (module type, `sideEffects`, dependencies), with its SHA-256
+ * digest. */
 const unchanged = [
   ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
-  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 
 /**
@@ -2869,19 +3129,23 @@ function lookup(name: string, from: string) {
 }
 
 /**
- * Where the copy's entries find their dependencies, resolved as Node resolves them for the
- * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
- * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * Where the copy's entries find the dependencies they import, resolved as Node resolves them for
+ * the installed entries: from each entry's real directory, nested `node_modules` first. The
+ * copy's `node_modules` holds the package root's; an entry directory that resolves a dependency
  * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
- * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
- * `root`, whose package declares it.
+ * own link at `<directory>/node_modules/<name>`. Dependencies only other upstream entries use,
+ * such as the CLI's and the HTTP client's, and the replaced ones get no link and need not be
+ * installed. `buffer`, which the patch imports, comes from `root`, whose package declares it.
  */
 function dependencyLinks(
   installed: string,
   root: string,
-  dependencies: readonly string[],
+  manifestDependencies: readonly string[],
   files: Files,
 ): Links {
+  const dependencies = manifestDependencies.filter((name) =>
+    files.some(([, content]) => imports(content.toString("utf8"), name)),
+  );
   const top = new Map(
     dependencies.map((name) => {
       const target = lookup(name, installed);
@@ -2905,6 +3169,12 @@ function dependencyLinks(
     });
   const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
   return links.concat([["node_modules/buffer", buffer]], nested);
+}
+
+/** Whether upstream `text` imports package `name` or a file in it. Its builds quote specifiers
+ * with single quotes. */
+function imports(text: string, name: string) {
+  return text.includes(`'${name}'`) || text.includes(`'${name}/`);
 }
 
 /**
@@ -2972,6 +3242,60 @@ function digest(files: Files, links: Links) {
   return hash.digest("hex").slice(0, 16);
 }
 
+/** Apply one hunk, which an earlier hunk must not have rewritten, so none silently misses. */
+function applyHunk(text: string, file: string, hunk: SourceHunk) {
+  assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
+  return text.replace(hunk.pristine, () => hunk.patched);
+}
+
+/**
+ * isomorphic-git's `clean-git-ref` and `crc-32` are Apache-2.0, which cannot be combined with
+ * GPL-2.0-only, so the copy imports these modules of this package in their place, and neither
+ * the copy nor the bundles built from it load the upstream packages.
+ */
+const replacedDependencies = [
+  ["clean-git-ref", "src/git-ref-clean.ts"],
+  ["crc-32", "src/git-crc32.ts"],
+] as const;
+
+/**
+ * Every entry file copies `path.join` from ZenFS (LGPL-3.0-or-later), which cannot be combined
+ * with GPL-2.0-only either. The copy imports `join` from `src/git-path.ts` in its place. These
+ * mark the copied block, whose SHA-256 is checked before it is replaced.
+ */
+const copiedJoinStart = "/*!\n * This code for `path.join` is directly copied from @zenfs/core/path";
+const copiedJoinEnd = "  return normalize(joined)\n}\n";
+const copiedJoinSha256 = "23296fd8474364e03937c0c29bcf2921747ecee97d48482d631acae4245bd826";
+
+/** The path from `file` in the copy to the package root. The copy's entries sit at
+ * `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
+function packageRoot(file: string) {
+  return "../".repeat(file.split("/").length + 4);
+}
+
+/** Point `file`'s imports of the replaced dependencies at this package's modules. */
+function replaceDependencies(text: string, file: string) {
+  return replacedDependencies.reduce((patched, [name, module]) => {
+    const specifier = `'${name}'`;
+    assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier);
+    return patched.replace(specifier, `'${packageRoot(file)}${module}'`);
+  }, text);
+}
+
+/** Replace `file`'s copy of ZenFS's `join` with an import of `src/git-path.ts`. */
+function replaceCopiedJoin(text: string, file: string) {
+  assert.equal(text.split(copiedJoinStart).length, 2, `${file}: copied path.join`);
+  const start = text.indexOf(copiedJoinStart);
+  const end = text.indexOf(copiedJoinEnd, start) + copiedJoinEnd.length;
+  assert.ok(end > start + copiedJoinEnd.length, `${file}: end of copied path.join`);
+  assert.equal(sha256(text.slice(start, end)), copiedJoinSha256, `${file}: copied path.join`);
+  const module = `${packageRoot(file)}src/git-path.ts`;
+  const binding = file.endsWith(".cjs")
+    ? `var join = require('${module}').join;\n`
+    : `import { join } from '${module}';\n`;
+  return text.slice(0, start) + binding + text.slice(end);
+}
+
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(root: string, file: string, pristine: string, expected: string) {
   verified(root, file, Buffer.from(pristine), expected);
@@ -2981,12 +3305,10 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => {
-        // Checked against the text the earlier hunks left, so a hunk one of them changed fails
-        // the build instead of being skipped.
-        assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
-        return text.replace(hunk.pristine, () => hunk.patched);
-      }, pristine)
+      .reduce(
+        (text, hunk) => applyHunk(text, file, hunk),
+        replaceCopiedJoin(replaceDependencies(pristine, file), file),
+      )
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)

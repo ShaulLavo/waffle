@@ -33,6 +33,7 @@ export {
   type WorkerProcessTransport,
   wakeWorkerProcess,
   WorkerProcessClient,
+  type WorkerExitRequest,
   installWorkerBindings,
   workerProcessPipeRegistry,
 } from "../proc/worker-client.js";

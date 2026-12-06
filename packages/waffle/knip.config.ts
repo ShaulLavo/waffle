@@ -45,6 +45,8 @@ export default {
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
+        // Launched in a separate Bun process that counts Map lookups before importing the table.
+        "tests/fixtures/descriptor-lookups.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.
@@ -74,6 +76,8 @@ export default {
         "tests/page-runner/browser-controls-process-fixture.ts",
         // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
         "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
+        // reporter.test.ts runs this in its own process by path.
+        "tests/page-runner/reporter-intrinsics-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
@@ -100,6 +104,8 @@ export default {
         "tests/process-start-browser{,-runner}.ts",
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
+        // The libc process fixture (tooling/test-wasi-libc.ts). Its runner bundles the page.
+        "tests/libc-process-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
