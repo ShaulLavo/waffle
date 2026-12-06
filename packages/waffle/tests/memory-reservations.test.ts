@@ -968,3 +968,51 @@ test("release returns a live buffer's charge once, and never an exposed buffer's
   collect(handed);
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
+
+test("charge handles return a collected buffer's charge with finalization withheld and respect exposure", async () => {
+  const platform = bounded(PAGE_BYTES * 6);
+  const receiptIds: number[] = [];
+  let deliver: (id: number) => void = () => {};
+  const ledger = new SharedMemoryLedger(platform, allocations, (receive) => {
+    deliver = receive;
+    return { register: (_target, id) => void receiptIds.push(id) };
+  });
+  const runtime = ledger.openRuntime(platform);
+  const allocate = () => {
+    const sab = runtime.buffer("filesystem-root", {
+      kind: "fixed-buffer",
+      length: bytes(PAGE_BYTES),
+    });
+    return {
+      ref: new WeakRef(sab),
+      charge: runtime.charge("filesystem-root", sab)!,
+    };
+  };
+  const released = allocate();
+  const exposed = allocate();
+  const alreadyCollected = allocate();
+  exposed.charge.expose();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES * 3);
+  // The handle does not keep the buffer alive, so GC can collect it before explicit release.
+  expect(
+    await collectGarbage(
+      () =>
+        released.ref.deref() === undefined &&
+        exposed.ref.deref() === undefined &&
+        alreadyCollected.ref.deref() === undefined,
+    ),
+  ).toBe(true);
+  // Deliver the finalization receipt before explicit release for the third buffer.
+  deliver(receiptIds[2]!);
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  // Explicit release still refunds the unexposed buffer even after GC collected it.
+  released.charge.release();
+  exposed.charge.release();
+  alreadyCollected.charge.release();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  // Repeated release is a no-op; only its own receipt returns the exposed buffer.
+  released.charge.release();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  deliver(receiptIds[1]!);
+  expect(runtime.snapshot().reservedBytes).toBe(0);
+});
