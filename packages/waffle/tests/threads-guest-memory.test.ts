@@ -254,7 +254,7 @@ test("captured lane and local imports still work after guest native replacement"
       { kind: "initial" },
       ["snapshot"],
       { TEST: "value" },
-      true,
+      "ready",
     );
     await guest.ready;
     guest.enter();
