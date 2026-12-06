@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WASI } from "node:wasi";
-import { commandProcessImports } from "../../../tools/program-wasi-command.ts";
+import { commandProcessImports, stockRuntimeFs } from "../../../tools/program-wasi-command.ts";
 import { releaseDirectory } from "../scripts/build-findutils.ts";
 
 const wasmPath = process.env.WAFFLE_FIND_WASM ?? join(releaseDirectory, "find.wasm");
@@ -41,6 +41,7 @@ async function runFind(
   const instance = await WebAssembly.instantiate(module, {
     ...wasi.getImportObject(),
     runtime_proc: runtimeProc,
+    runtime_fs: stockRuntimeFs,
   });
   assert.ok(instance.exports.memory instanceof WebAssembly.Memory);
   state.memory = instance.exports.memory;

@@ -1,12 +1,12 @@
 import { admitProcessObservation } from "../proc/observation.ts";
 import { expect, test } from "bun:test";
 import { compileThreadGuest } from "../thread/guest-module.ts";
-import { createThreadLaneOwner, THREAD_LANE_BYTES } from "../thread/lane.ts";
+import { THREAD_LANE_BYTES } from "../thread/lane.ts";
 import { outcomeWord, serializeOutcome, readOutcome } from "../proc/outcome.ts";
 import type { GuestWorkerRequest } from "../thread/guest-worker.ts";
 import type { FdstatAuthorityEvent } from "./threads-fdstat-authority-worker.ts";
 import { guestModule, i32, call, store } from "./threads-guest-module.ts";
-import { serviceFixture } from "./threads-service-fixture.ts";
+import { fixtureLaneOwner, serviceFixture } from "./threads-service-fixture.ts";
 
 test("actual guest fdstat has live native canaries and zero mutable-native observations", async () => {
   const fixture = await serviceFixture();
@@ -18,20 +18,13 @@ test("actual guest fdstat has live native canaries and zero mutable-native obser
   const idle = Promise.withResolvers<void>();
   const events: FdstatAuthorityEvent[] = [];
   const failures: unknown[] = [];
-  const owner = createThreadLaneOwner({
+  const owner = fixtureLaneOwner(fixture, {
     thread,
-    lane: { port: channel.port1, reply },
-    terminal: () => readOutcome(outcome) !== null,
-    failed: (error) => {
-      failures.push(error);
-      idle.reject(error);
-    },
-    dispatcher: {
-      dispatch(key, request) {
-        if (request.kind === "spawn") throw new Error("unexpected spawn");
-        return fixture.service.submit(key, request);
-      },
-    },
+    port: channel.port1,
+    reply,
+    outcome,
+    idle,
+    failures,
   });
   const deadline = setTimeout(
     () => idle.reject(new Error("fdstat authority guest did not idle")),

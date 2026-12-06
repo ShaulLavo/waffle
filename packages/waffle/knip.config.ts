@@ -87,6 +87,8 @@ export default {
         "tests/network-listener-browser{,-runner}.ts",
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
+        // CI runs the libc file-mode fixture in each engine after test:libc builds it.
+        "tests/posix-modes-browser-runner.ts",
         "tests/link-browser-runner.ts",
         // tooling/test-wasi-libc.ts runs this by path with the built signal guest.
         "tests/signal-libc-browser-runner.ts",

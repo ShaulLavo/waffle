@@ -11,6 +11,7 @@ import {
 } from "../../browser/worker.ts";
 import type { FileSystem } from "../../core/filesystem.ts";
 import { Wasi } from "../../core/wasi.ts";
+import { installLibcProfile } from "../../core/wasi/libc-profile.ts";
 import { MEMBER_CELL_WORDS } from "../../group/protocol.ts";
 import { PipePublicationRegistry } from "../../proc/pipes.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.ts";
@@ -116,6 +117,24 @@ function runtimeFsSites(documented: readonly string[]): RuntimeImportSite[] {
   const table = Reflect.get(wasi, "filesystem") as Readonly<Record<string, unknown>> | undefined;
   const candidates = Array.from(new Set(Object.keys(table ?? {}).concat(documented)));
   return linkedNames(wasi, "runtime_fs", candidates).map((name) => ({ name, at: "core/wasi.ts" }));
+}
+
+function runtimeFsExtensionSites(): RuntimeImportSite[] {
+  const wasi = new Wasi({
+    args: [],
+    env: {},
+    fs: stubFs,
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+  });
+  installLibcProfile(wasi);
+  const table = Reflect.get(wasi, "extension") as Readonly<Record<string, unknown>> | undefined;
+  return linkedNames(wasi, "runtime_fs", Object.keys(table ?? {})).map((name) => ({
+    name,
+    at: "core/wasi/libc-profile.ts",
+  }));
 }
 
 function stubFilesystemIdentity() {
@@ -303,6 +322,7 @@ export async function runtimeImportHandlers(
   const sites: RuntimeImportSite[] = [];
   for (const path of handlers) {
     if (path === "core/wasi.ts") sites.push(...runtimeFsSites(documented));
+    else if (path === "core/wasi/libc-profile.ts") sites.push(...runtimeFsExtensionSites());
     else if (path === "group/member.ts") sites.push(...(await runtimeShmSites(documented)));
     else sites.push(...(await moduleSites(path, symbols)));
   }

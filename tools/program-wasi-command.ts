@@ -15,6 +15,23 @@ import { ProcessError } from "../packages/waffle/proc/types.ts";
 
 const EFAULT = 21;
 const EINVAL = 28;
+const ENOSYS = 52;
+const unsupported = () => ENOSYS;
+
+/**
+ * The `runtime_fs` imports of Waffle's libc profile (`waffle-command-cwd.o`) for a stock host,
+ * which keeps no modes, owners or umask. Each reports `ENOSYS`, and libc falls back to plain
+ * Preview 1: the host's default creation modes, no ownership, and a fixed `022` umask.
+ */
+export const stockRuntimeFs = {
+  umask: unsupported,
+  path_open_mode: unsupported,
+  path_create_directory_mode: unsupported,
+  fd_filestat_get_ext: unsupported,
+  path_filestat_get_ext: unsupported,
+  fd_filestat_set_mode: unsupported,
+  path_filestat_set_mode: unsupported,
+};
 
 export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) {
   if (!cwd.startsWith("/") || cwd.includes("\0") || !cwd.isWellFormed())
@@ -123,6 +140,7 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
   const instance = new WebAssembly.Instance(module, {
     ...wasi.getImportObject(),
     runtime_proc: runtimeProc,
+    runtime_fs: stockRuntimeFs,
   });
   if (!(instance.exports.memory instanceof WebAssembly.Memory))
     throw new Error("Expected a WASI command exporting memory");

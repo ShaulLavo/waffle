@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { RIGHTS_ALL } from "../core/rights.js";
+import {
+  RIGHT_FD_ALLOCATE,
+  RIGHT_FD_FILESTAT_SET_SIZE,
+  RIGHT_FD_READ,
+  RIGHTS_ALL,
+} from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
@@ -214,14 +219,24 @@ test("maximum safe sizes reach the backend exactly and preserve its errno", () =
   });
 });
 
-test("admitted sizes still respect backend inode permissions", () => {
+test("admitted sizes follow open-description access and reject read-only descriptors", () => {
   withFixture((f) => {
     const node = f.fs.lookup("/data");
     if (!node) throw new Error("missing fixture inode");
     node.mode = 0o400;
+    const readOnlyRights = RIGHT_FD_READ | RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_ALLOCATE;
+    expect(f.call("path_open", 3, 0, 1024, 4, 0, readOnlyRights, 0n, 0, 132)).toBe(0);
+    const readOnlyFd = new DataView(f.memory.buffer).getUint32(132, true);
     const before = f.snapshot();
-    expect(f.call("fd_filestat_set_size", f.fd, 1n)).toBe(2);
-    expect(f.call("fd_allocate", f.fd, 1n, 9n)).toBe(2);
+    expect(f.call("fd_filestat_set_size", readOnlyFd, 1n)).toBe(2);
+    expect(f.call("fd_allocate", readOnlyFd, 1n, 9n)).toBe(2);
     expect(f.snapshot()).toEqual(before);
+    // An already-open writable descriptor still resizes after chmod to 0400.
+    expect(f.call("fd_filestat_set_size", f.fd, 1n)).toBe(0);
+    expect(f.snapshot().text).toBe("a");
+    expect(f.call("fd_allocate", f.fd, 1n, 3n)).toBe(0);
+    expect(f.snapshot().text).toBe("a\0\0\0");
+    // A new write open is refused by the 0400 mode.
+    expect(f.call("path_open", 3, 0, 1024, 4, 0, RIGHTS_ALL, 0n, 0, 136)).toBe(2);
   });
 });

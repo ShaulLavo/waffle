@@ -177,12 +177,9 @@ export class TestVfs extends VfsWasiFileSystem {
       const root = this.preopen("/");
       const res = this.resolve(root, cur.slice(1), false, true);
       if (typeof res === "number") throw new FilesystemError(res);
-      const created = this.create(res, "directory");
-      if (typeof created === "object") {
-        if (created.error !== 20) throw new FilesystemError(created.error);
-      } else if (mode !== 0o755) {
-        this.setMode(created, mode);
-      }
+      const created = this.create(res, "directory", false, undefined, mode);
+      if (typeof created === "object" && created.error !== 20)
+        throw new FilesystemError(created.error);
     }
   }
 

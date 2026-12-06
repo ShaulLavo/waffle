@@ -476,7 +476,7 @@ test("generated Python audit imports resolve in Node from the package directory"
   const { directory, put } = fixture(context);
   put(
     "audit-api.mjs",
-    "export class Wasi {}\nexport class SharedFilesystem {}\nexport class VfsRuntimeClient {}\n",
+    "export class Wasi {}\nexport function installLibcProfile() {}\nexport class SharedFilesystem {}\nexport class VfsRuntimeClient {}\n",
   );
   const script = pythonAuditScript(
     {

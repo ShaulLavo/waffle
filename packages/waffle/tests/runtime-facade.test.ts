@@ -5,7 +5,13 @@ import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
-import { moduleMemoryDeclarations, parseModuleMemory } from "../memory/declarations.js";
+import { ExecutableFormatError } from "../proc/start-errno.js";
+import {
+  moduleMemoryDeclarations,
+  parseModuleMemory,
+  UnsupportedThreadImportError,
+} from "../memory/declarations.js";
+import { guestModule as threadedModule } from "./threads-guest-module.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
@@ -871,6 +877,45 @@ test("compiled program loaders release their owned source while registration sta
     typeof executable.module === "function" ? await executable.module() : executable.module;
   expect(reloaded).toBe(first.module);
 }, 30_000);
+
+// The thread route serves Preview 1 and wasi.thread-spawn only; the libc profile is not on it yet.
+for (const [module, name, params] of [
+  ["runtime_fs", "umask", [0x7f, 0x7f]],
+  ["runtime_fs", "fd_filestat_get_ext", [0x7f, 0x7f]],
+  ["runtime_proc", "cwd", [0x7f, 0x7f]],
+] as const) {
+  test(`ordinary admission refuses a threaded program importing ${module}.${name}`, async () => {
+    let registry: Parameters<NonNullable<RuntimeOptions["processHost"]>>[0]["registry"] | undefined;
+    const factory = processHost();
+    const runtime = create({
+      processHost: (options) => {
+        registry = options.registry;
+        return factory(options);
+      },
+    });
+    runtime.registerAdapter("test", () => ({ terminate() {} }));
+    const source = threadedModule({
+      imports: [
+        { module: "wasi", name: "thread-spawn", params: [0x7f] },
+        { module, name, params: Array.from(params) },
+      ],
+    });
+    runtime.registerProgram("/threaded", { adapter: "test", source });
+    await runtime.filesystem.writeFile("/threaded", "");
+    await runtime.processes();
+    const error = await registry!.resolve("/threaded").then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    // Spawning reports ENOEXEC, naming the import, with the admission error as its cause.
+    expect(error).toBeInstanceOf(ExecutableFormatError);
+    expect(error).toMatchObject({ code: "ENOEXEC" });
+    expect((error as Error).message).toContain(`${module}.${name}`);
+    const cause = (error as Error).cause;
+    expect(cause).toBeInstanceOf(UnsupportedThreadImportError);
+    expect(cause).toMatchObject({ module, field: name });
+  });
+}
 
 test("disposal blocks previously borrowed capabilities and never activates unused processes", async () => {
   const runtime = create({

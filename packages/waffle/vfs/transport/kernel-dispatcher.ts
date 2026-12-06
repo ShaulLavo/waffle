@@ -167,8 +167,9 @@ function cloneCaller(caller: CallerContext): CallerContext {
   return { ...caller, groups: Array.from(caller.groups ?? []) };
 }
 
+/** Credentials only: the umask is the kernel's live process state, which a lane never sets. */
 function callersEqual(a: CallerContext, b: CallerContext): boolean {
-  if (a.uid !== b.uid || a.gid !== b.gid || a.umask !== b.umask) return false;
+  if (a.uid !== b.uid || a.gid !== b.gid) return false;
   const ag = a.groups ?? [];
   const bg = b.groups ?? [];
   if (ag.length !== bg.length) return false;
