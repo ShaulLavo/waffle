@@ -13,7 +13,6 @@ import {
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { waitAsync } from "../memory/wait-async.js";
 import {
   arrayAppend,
   objectFreeze,
@@ -26,6 +25,7 @@ import {
   atomicsLoad,
   atomicsStore,
   atomicsWait,
+  atomicsWaitAsync,
   typedArrayBuffer,
   MapConstructor,
   SetConstructor,
@@ -746,7 +746,7 @@ export class WorkerProcessClient {
         const result = ticket.poll();
         if (result !== undefined) return result;
         this.checkAlive();
-        await waitAsync(this.wake, 0, sequence).value;
+        await atomicsWaitAsync(this.wake, 0, sequence).value;
       }
     } catch (error) {
       ticket.cancel();

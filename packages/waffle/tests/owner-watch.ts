@@ -1,4 +1,4 @@
-import { waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { wakeDirectory } from "../proc/directory.js";
 import { failStart, OWNER_START, publishOnce, readRecord } from "./owner-record.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
@@ -155,7 +155,7 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
       else publishOnce(diagnostic, error);
     },
     async started(cap) {
-      await waitAsync(start, 0, OWNER_START.PENDING, cap).value;
+      await atomicsWaitAsync(start, 0, OWNER_START.PENDING, cap).value;
       if (Atomics.load(start, 0) !== OWNER_START.READY) throw failure(cap);
     },
     spared: () => Atomics.load(new Int32Array(progress), OWNER_PROGRESS.SPARED),
