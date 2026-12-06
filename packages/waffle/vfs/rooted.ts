@@ -734,6 +734,31 @@ export async function openFusedRevisionStream(
   }
 }
 
+async function readFileFromRevision(
+  mount: RootedMountView,
+  target: RootedResolvedTarget,
+  maxBytes: number,
+  caller: CallerContext,
+): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
+  const rev = await useWalkedInode(mount.driver.captureRevision(caller, target.inode.ino));
+  try {
+    const bytes = await readBoundedBytes(rev.size, maxBytes, (buf) =>
+      readFromRevision(mount.driver, rev, buf, 0n),
+    );
+    return {
+      bytes,
+      version: {
+        file: target.inode.fileIdentity,
+        entry: target.entryVersion,
+        content: rev.contentVersion,
+        metadata: rev.metadataVersion,
+      },
+    };
+  } finally {
+    mount.driver.releaseRevision(rev);
+  }
+}
+
 async function readFileAtomically(
   mount: RootedMountView,
   target: RootedResolvedTarget,
@@ -742,24 +767,10 @@ async function readFileAtomically(
 ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
   if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
-  const rev = await tryCaptureRevisionOrUndefined(mount, caller, target.inode.ino);
-  if (rev) {
-    try {
-      const bytes = await readBoundedBytes(rev.size, maxBytes, (buf) =>
-        readFromRevision(mount.driver, rev, buf, 0n),
-      );
-      return {
-        bytes,
-        version: {
-          file: target.inode.fileIdentity,
-          entry: target.entryVersion,
-          content: rev.contentVersion,
-          metadata: rev.metadataVersion,
-        },
-      };
-    } finally {
-      mount.driver.releaseRevision(rev);
-    }
+  try {
+    return await readFileFromRevision(mount, target, maxBytes, caller);
+  } catch (err) {
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
   }
   const bytes = await readBoundedBytes(target.inode.size, maxBytes, (buf) =>
     useWalkedInode(mount.driver.readRange(caller, target.inode.ino, 0n, buf)),
@@ -1250,7 +1261,6 @@ export async function readBoundedBytes(
   if (size > BigInt(maxBytes)) {
     throw new VfsErrnoError(Errno.ERANGE, exceededMessage ?? `File exceeds maxBytes (${maxBytes})`);
   }
-  if (size === 0n) return new Uint8Array(0);
   const buf = new Uint8Array(Number(size));
   const n = await read(buf);
   return n === buf.byteLength ? buf : buf.subarray(0, n);

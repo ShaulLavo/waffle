@@ -90,6 +90,8 @@ class ShortReadTmpfsDriver extends TmpfsDriver {
 
 class NoRevisionTmpfsDriver extends TmpfsDriver {
   shortLimit: number | undefined;
+  readRangeCalls = 0;
+  onReadRange?: (inode: InodeId, into: Uint8Array) => Promise<number> | undefined;
 
   override async captureRevision(): Promise<ContentRoot> {
     throw new VfsErrnoError(Errno.ENOTSUP, "revisions unsupported");
@@ -101,6 +103,9 @@ class NoRevisionTmpfsDriver extends TmpfsDriver {
     offset: bigint,
     into: Uint8Array,
   ): Promise<number> {
+    this.readRangeCalls++;
+    const custom = this.onReadRange?.(inode, into);
+    if (custom) return custom;
     const target = this.shortLimit === undefined ? into : into.subarray(0, this.shortLimit);
     return super.readRange(context, inode, offset, target);
   }
@@ -133,14 +138,21 @@ describe("rooted readFile maxBytes validation and bounded reader", () => {
     }
   });
 
-  test("readBoundedBytes trims short reads, skips 0-byte reads, and rejects oversized reads", async () => {
-    let called = false;
-    const empty = await readBoundedBytes(0n, 0, async () => {
-      called = true;
+  test("readBoundedBytes trims short reads, invokes 0-byte reads, and rejects oversized reads", async () => {
+    let calledWith: number | undefined;
+    const empty = await readBoundedBytes(0n, 0, async (buf) => {
+      calledWith = buf.byteLength;
       return 0;
     });
-    expect(called).toBe(false);
+    expect(calledWith).toBe(0);
     expect(empty).toEqual(new Uint8Array(0));
+
+    await expectErrno(
+      readBoundedBytes(0n, 0, async () => {
+        throw new VfsErrnoError(Errno.ENOENT, "vanished");
+      }),
+      Errno.ENOENT,
+    );
 
     const exact = await readBoundedBytes(4n, 4, async (buf) => {
       buf.set([10, 20, 30, 40]);
@@ -299,7 +311,44 @@ describe("rooted readFile maxBytes validation and bounded reader", () => {
       expect((await root.readFile("fallback.bin", { maxBytes: 6 })).bytes).toEqual(
         enc.encode("abcdef"),
       );
+      const beforeZeroRead = driver.readRangeCalls;
       expect((await root.readFile("zero.bin", { maxBytes: 0 })).bytes).toEqual(new Uint8Array(0));
+      expect(driver.readRangeCalls).toBe(beforeZeroRead + 1);
+
+      // A 0-byte virtual file whose readRange sees a stale generation retries and reads the replacement.
+      let replaced = false;
+      driver.onReadRange = () => {
+        if (replaced) return undefined;
+        replaced = true;
+        return root.unlink("zero.bin").then(async () => {
+          const next = await root.open("zero.bin", {
+            access: "write",
+            create: true,
+            exclusive: true,
+          });
+          await next.write(enc.encode("after-exec"));
+          await next.close();
+          throw new VfsErrnoError(Errno.ENOENT, "stale generation");
+        });
+      };
+      expect((await root.readFile("zero.bin", { maxBytes: 16 })).bytes).toEqual(
+        enc.encode("after-exec"),
+      );
+      driver.onReadRange = undefined;
+
+      // A 0-byte virtual file whose entry vanishes fails ENOENT instead of succeeding as empty.
+      const vanished = await root.open("vanish.bin", {
+        access: "write",
+        create: true,
+        exclusive: true,
+      });
+      await vanished.close();
+      driver.onReadRange = () =>
+        root.unlink("vanish.bin").then(() => {
+          throw new VfsErrnoError(Errno.ENOENT, "process exited");
+        });
+      await expectErrno(root.readFile("vanish.bin", { maxBytes: 0 }), Errno.ENOENT);
+      driver.onReadRange = undefined;
 
       driver.shortLimit = 2;
       expect((await root.readFile("fallback.bin", { maxBytes: 6 })).bytes).toEqual(
@@ -308,6 +357,34 @@ describe("rooted readFile maxBytes validation and bounded reader", () => {
     } finally {
       await root.close();
       await driver.release();
+    }
+  });
+
+  test("rooted readFile falls back to readRange when revision readPages throws ENOTSUP", async () => {
+    const base = new PinCountingTmpfsDriver({
+      budget: new TmpfsBudget(8 * 1024 * 1024),
+      rootMode: 0o755,
+    });
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver: base });
+    const root = await engine.openRoot("/");
+    try {
+      const f = await root.open("data.bin", { access: "write", create: true, exclusive: true });
+      await f.write(enc.encode("fallback-ok"));
+      await f.close();
+      const origReadPages = base.readPages.bind(base);
+      base.readPages = async () => {
+        throw new VfsErrnoError(Errno.ENOTSUP, "readPages unsupported");
+      };
+      try {
+        expect((await root.readFile("data.bin")).bytes).toEqual(enc.encode("fallback-ok"));
+        expect(base.revisionPins).toBe(0);
+      } finally {
+        base.readPages = origReadPages;
+      }
+    } finally {
+      await root.close();
+      await base.release();
     }
   });
 });
