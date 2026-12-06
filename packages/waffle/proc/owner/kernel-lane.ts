@@ -2,6 +2,7 @@ import {
   AuthorityOpcode,
   DoorbellState,
   ERRNO_OWNER_LOST,
+  LANE_CONTROL_BYTES,
   LaneState,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
@@ -36,7 +37,7 @@ import { ProcessError } from "../types.js";
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250;
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = 1024;
+const PAYLOAD_WORD = LANE_CONTROL_BYTES / 4;
 /** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = [];
 /**

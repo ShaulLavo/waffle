@@ -82,8 +82,7 @@ export class SpawnHost {
   /** The lane id is the tag of every record the lane clones. */
   private attachAuthority(laneId: number, sab: SharedArrayBuffer): void {
     const { supervisor, dispatcher } = this.kernel;
-    if (supervisor.hasLane(laneId)) throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
-    const admitted = supervisor.registerExternalLane(laneId, sab);
+    const admitted = supervisor.registerAuthorityLane(laneId, sab);
     try {
       dispatcher.attachAuthorityLane(admitted.view, (request) => this.handle(request, laneId));
     } catch (err) {

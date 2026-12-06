@@ -8,6 +8,7 @@ import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { ProcessErrno } from "../proc/types.js";
 import { workerProcessState, type WorkerProcessTransport } from "../proc/worker-client.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { MAX_ADMITTED_LANES } from "../vfs/transport/lane-layout.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import {
   ALL_RIGHTS,
@@ -405,6 +406,51 @@ test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any c
   expect(children).toEqual([]);
   expect(f.spawnCalls()).toEqual(calls);
   expect(ofd.refCount).toBe(refs);
+  expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("filling all guest lane slots before first owner start does not break later fd-inheriting spawns", async () => {
+  const guests: ReturnType<OwnerVfsFixture["fs"]["fork"]>[] = [];
+  const f = await fixture({
+    beforeStart: async (fs, kernel) => {
+      const supervisor = Reflect.get(kernel, "supervisor") as {
+        readonly lanes: Map<number, unknown>;
+        readonly authorityLanes: Set<number>;
+      };
+      while (supervisor.lanes.size < MAX_ADMITTED_LANES) {
+        guests.push(fs.fork());
+        await fs.drain();
+      }
+      expect(supervisor.lanes.size).toBe(MAX_ADMITTED_LANES);
+      expect(supervisor.authorityLanes.size).toBe(0);
+    },
+  });
+  const supervisor = Reflect.get(f.kernel, "supervisor") as {
+    readonly lanes: Map<number, unknown>;
+    readonly authorityLanes: Set<number>;
+  };
+  // The owner's authority lane admitted outside the full 30-slot guest table.
+  expect(supervisor.authorityLanes.size).toBe(1);
+  // Release every temporary guest lane, then inherit a file descriptor through the same owner.
+  for (const guest of guests) {
+    guest.port.close();
+    await f.fs.reapProcess(guest);
+  }
+  await f.fs.writeFile("/under-pressure", "ok");
+  const parent = await f.source();
+  await f.inherit(parent, 5, "/under-pressure");
+  const childPid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ fds: [{ parent: 5, child: 3 }] }),
+  );
+  const child = await f.image(childPid);
+  expect(await read(child, childKernelFd(child.transport, 3), 2, 0n)).toBe("ok");
+  const childExit = f.supervisor.waitForExit(parent.pid, child.pid);
+  f.supervisor.kill(child.pid, 9);
+  child.unwound();
+  expect(await childExit).toMatchObject({ kind: "signaled", code: 9 });
+  parent.client.wait(parent.pid, child.pid);
   expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
   expect(f.diagnostics).toEqual([]);
 });

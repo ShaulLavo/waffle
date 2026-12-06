@@ -27,6 +27,7 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
@@ -73,6 +74,7 @@ export type InheritKind = "file" | "append" | "directory";
 export interface OwnerVfsOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly command?: HostCommand;
+  readonly beforeStart?: (fs: SharedFilesystem, kernel: VfsKernelWorkerHost) => Promise<void>;
 }
 
 /** Describes descriptors as a guest's codec does: kernel fds, never transfer tokens. */
@@ -207,6 +209,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   });
   pipeRegistry.registerProcess(root.pid);
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipeRegistry.handle() };
+  await options.beforeStart?.(fs, host.kernel);
   await broker.adoptRuntimeRoot(root, { memory: [] });
   const rootClient = new WorkerProcessClient({
     transport: root,

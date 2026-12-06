@@ -1004,9 +1004,10 @@ export class SharedFilesystem {
    * The process owner's authority lane. Its id comes from the runtime identity allocator, so no
    * guest lane can collide with it, and its 68 KiB are charged as owner control memory. It is
    * woken on loss and `stopped` is registered before the kernel admits it, so a loss at any point
-   * reaches the owner. Only the kernel's own refusal proves it holds nothing under the lane's id:
-   * the lane is then woken as lost and `stopped` runs at once. Otherwise `stopped` runs only once
-   * the kernel Worker's exit is proven. The lane retires by the rule at `retireAuthorityLane`.
+   * reaches the owner. Only the kernel's own refusal, or proof the request was never sent, proves
+   * it holds nothing under the lane's id: the lane is then woken as lost and `stopped` runs at
+   * once. Otherwise `stopped` runs only once the kernel Worker's exit is proven. The lane retires
+   * by the rule at `retireAuthorityLane`.
    */
   openSpawnLane(stopped: () => void): SpawnLane {
     if (this.sealed) throw new FilesystemError(11, "Filesystem is disposed");
