@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { collectPackageSpdxClosure } from "./program-license-closure.ts";
+import { wasiLibcNotices } from "./program-notices.ts";
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
@@ -583,7 +584,10 @@ describe("content-addressed corresponding source archive", () => {
         ? readFileSync(sedWasmPath)
         : Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/sed.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# sed notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# sed notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -750,7 +754,10 @@ describe("content-addressed corresponding source archive", () => {
     }
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/echo.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# coreutils notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# coreutils notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/echo.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -946,6 +953,7 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(diffDir, "LICENSE.gnu"), resolve(packed, "LICENSE.gnu"));
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/diff.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [
       { path: "dist/diff.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
     ];
@@ -1085,7 +1093,10 @@ describe("content-addressed corresponding source archive", () => {
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/sha256sum.wasm"), wasmBytes);
     writeFileSync(resolve(packed, "dist/sum.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# coreutils notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# coreutils notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/sha256sum.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -1394,7 +1405,7 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(rgDir, "LICENSE.integration"), resolve(packed, "LICENSE.integration"));
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/rg.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/rg.NOTICES.txt"), "# ripgrep notices\nMIT\n");
+    writeFileSync(resolve(packed, "dist/rg.NOTICES.txt"), `# ripgrep notices\nMIT\n${wasiLibcNotices()}`);
     const noticeBytes = readFileSync(resolve(packed, "dist/rg.NOTICES.txt"));
     const artifacts = [
       { path: "dist/rg.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
