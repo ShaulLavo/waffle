@@ -348,8 +348,12 @@ test("a slice that yields before reading bytes still reschedules the next servic
     expect(service.snapshot().slices).toBeGreaterThanOrEqual(2);
   } finally {
     clock.mockRestore();
-    void service.dispose();
-    await settle();
-    tasks.clear();
+    try {
+      const disposal = service.dispose();
+      await tasks.until(() => service.snapshot().connections === 0);
+      await disposal;
+    } finally {
+      tasks.clear();
+    }
   }
 });
