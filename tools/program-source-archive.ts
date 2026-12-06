@@ -19,11 +19,13 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { releaseDownload } from "./ci-release-download.ts";
 import { transformationSourceIdentity } from "./program-derivation.ts";
 import {
+  assertUniqueSpdxComponents,
   cargoManifestBinNamesFromFiles,
   cargoManifestLocalSourceRefs,
   cargoManifestLocalSourceRefsFromText,
   detectPreparedCargoWorkspacesFromTexts,
   extractNpmSpdx,
+  inSourceArchive,
   licenseMarkers,
   resolveFamilyCargoGraphs,
   resolveSourceNpmPackages,
@@ -2454,7 +2456,7 @@ function verifyNestedCargoArchive(
   dep: DependencyArchiveRecord,
   lockChecksums: ReadonlyMap<string, string>,
   packageName: string,
-): void {
+): Map<string, Buffer> {
   const prefix = `${dep.name}-${dep.version}`;
   assert.equal(
     dep.path,
@@ -2528,14 +2530,14 @@ function verifyNestedCargoArchive(
       `${packageName}: git crate .cargo-checksum.json package must be null for ${prefix}`,
     );
   }
+  return files;
 }
 
 function verifyNestedNpmArchive(
   tarBytes: Buffer,
   dep: DependencyArchiveRecord,
-  npmComponents: ReadonlyMap<string, SpdxComponentRecord>,
   packageName: string,
-): void {
+): Map<string, Buffer> {
   const prefix = npmArchiveSlug(dep.name, dep.version);
   assert.equal(
     dep.path,
@@ -2561,21 +2563,115 @@ function verifyNestedNpmArchive(
     `${packageName}: nested npm version mismatch in ${dep.path}`,
   );
   extractNpmSpdx(parsed, `${packageName} ${dep.path}`);
-  const component = npmComponents.get(`${dep.name}@${dep.version}`);
-  if (!component) return;
-  const refPrefix = `npm/${dep.name}-${dep.version}/`;
+  return files;
+}
+
+interface PreparedArchiveEntries {
+  readonly files: ReadonlyMap<string, Buffer>;
+  readonly symlinks: ReadonlyMap<string, string>;
+}
+
+interface SourceArchiveLookup {
+  readonly entries: ReadonlyMap<string, Buffer>;
+  readonly preparedArchives: readonly FileDigestRecord[];
+  readonly preparedFiles: Map<string, PreparedArchiveEntries>;
+  readonly nestedCargo: ReadonlyMap<string, ReadonlyMap<string, Buffer>>;
+  readonly nestedNpm: ReadonlyMap<string, ReadonlyMap<string, Buffer>>;
+}
+
+function cachedPreparedArchiveFiles(
+  lookup: SourceArchiveLookup,
+  archivePath: string,
+  packageName: string,
+): PreparedArchiveEntries | undefined {
+  const cached = lookup.preparedFiles.get(archivePath);
+  if (cached) return cached;
+  const tarBytes = lookup.entries.get(archivePath);
+  if (!tarBytes) return undefined;
+  const parsed = readDeterministicTarGzEntries(tarBytes, `${packageName} ${archivePath}`, true);
+  lookup.preparedFiles.set(archivePath, parsed);
+  return parsed;
+}
+
+function resolvePreparedEntryBytes(
+  archive: PreparedArchiveEntries,
+  innerPath: string,
+): Buffer | undefined {
+  let current = innerPath;
+  for (let hops = 0; hops < 8; hops++) {
+    const file = archive.files.get(current);
+    if (file) return file;
+    const target = archive.symlinks.get(current);
+    if (!target) return undefined;
+    current = posix.normalize(posix.join(posix.dirname(current), target));
+  }
+  return undefined;
+}
+
+function readPreparedArchiveBytes(
+  lookup: SourceArchiveLookup,
+  relPath: string,
+  packageName: string,
+): Buffer | undefined {
+  const direct = lookup.entries.get(`prepared/${relPath}`);
+  if (direct) return direct;
+  for (const archive of lookup.preparedArchives) {
+    if (!archive.path.startsWith("prepared/") || !archive.path.endsWith(".tar.gz")) continue;
+    const sourceDir = archive.path.slice("prepared/".length, -".tar.gz".length);
+    if (!relPath.startsWith(`${sourceDir}/`)) continue;
+    const parsed = cachedPreparedArchiveFiles(lookup, archive.path, packageName);
+    if (!parsed) continue;
+    const innerPath = `${basename(sourceDir)}/${relPath.slice(sourceDir.length + 1)}`;
+    const found = resolvePreparedEntryBytes(parsed, innerPath);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function resolveSourceArchiveLicenseBytes(
+  lookup: SourceArchiveLookup,
+  component: SpdxComponentRecord,
+  path: string,
+  packageName: string,
+): Buffer | undefined {
+  if (component.role === "npm-dependency") {
+    const prefix = npmArchiveSlug(component.name, component.version);
+    const relFile = path.slice(`npm/${component.name}-${component.version}/`.length);
+    return lookup.nestedNpm
+      .get(`${component.name}@${component.version}`)
+      ?.get(`${prefix}/${relFile}`);
+  }
+  const cargoPrefix = `cargo/${component.name}-${component.version}/`;
+  if (path.startsWith(cargoPrefix)) {
+    const relFile = path.slice(cargoPrefix.length);
+    const dirPrefix = `${component.name}-${component.version}`;
+    return lookup.nestedCargo
+      .get(`${component.name}@${component.version}`)
+      ?.get(`${dirPrefix}/${relFile}`);
+  }
+  return lookup.entries.get(`repo/${path}`) ?? readPreparedArchiveBytes(lookup, path, packageName);
+}
+
+function assertComponentSourceArchiveTexts(
+  lookup: SourceArchiveLookup,
+  component: SpdxComponentRecord,
+  packageName: string,
+): void {
+  assert.ok(
+    component.licenseTexts.length > 0,
+    `${packageName}: ${component.name} has no license texts`,
+  );
   for (const licenseRef of component.licenseTexts) {
-    if (!licenseRef.path.startsWith(refPrefix)) continue;
-    const relFile = licenseRef.path.slice(refPrefix.length);
-    const fileBytes = files.get(`${prefix}/${relFile}`);
+    if (!inSourceArchive(component, licenseRef.path)) continue;
+    const bytes = resolveSourceArchiveLicenseBytes(lookup, component, licenseRef.path, packageName);
     assert.ok(
-      fileBytes,
-      `${packageName}: nested npm archive ${dep.path} missing license file ${relFile}`,
+      bytes,
+      `${packageName}: corresponding source missing ${component.name} license text ${licenseRef.path}`,
     );
     assert.equal(
-      sha256(fileBytes),
+      sha256(bytes),
       licenseRef.sha256,
-      `${packageName}: nested npm license hash mismatch for ${relFile} in ${dep.path}`,
+      `${packageName}: corresponding source ${component.name} license hash differs: ${licenseRef.path}`,
     );
   }
 }
@@ -2700,20 +2796,33 @@ function assertLicenseAndDependencyCompleteness(
     );
     addLockFileChecksums(lockBytes.toString("utf8"), lockChecksums);
   }
-  const npmComponents = new Map(
-    spdx.components
-      .filter((item) => item.role === "npm-dependency")
-      .map((item) => [`${item.name}@${item.version}`, item]),
-  );
+  assertUniqueSpdxComponents(spdx.components, packageName);
+  const npmComponents = spdx.components.filter((item) => item.role === "npm-dependency");
+  const nestedCargo = new Map<string, Map<string, Buffer>>();
+  const nestedNpm = new Map<string, Map<string, Buffer>>();
 
   for (const dep of manifest.dependencyArchives) {
     const tarBytes = entries.get(dep.path);
     assert.ok(tarBytes, `${packageName}: missing nested dependency archive ${dep.path}`);
     if (dep.ecosystem === "cargo") {
-      verifyNestedCargoArchive(tarBytes, dep, lockChecksums, packageName);
+      nestedCargo.set(
+        `${dep.name}@${dep.version}`,
+        verifyNestedCargoArchive(tarBytes, dep, lockChecksums, packageName),
+      );
     } else {
-      verifyNestedNpmArchive(tarBytes, dep, npmComponents, packageName);
+      nestedNpm.set(`${dep.name}@${dep.version}`, verifyNestedNpmArchive(tarBytes, dep, packageName));
     }
+  }
+
+  const lookup: SourceArchiveLookup = {
+    entries,
+    preparedArchives: manifest.preparedArchives ?? [],
+    preparedFiles: new Map(),
+    nestedCargo,
+    nestedNpm,
+  };
+  for (const component of spdx.components) {
+    assertComponentSourceArchiveTexts(lookup, component, packageName);
   }
 
   const depArchiveKeys = new Set(
@@ -2740,7 +2849,7 @@ function assertLicenseAndDependencyCompleteness(
   }
   assertActiveCargoLocksVendored(entries, manifest, depArchiveKeys, packageName);
 
-  for (const pkg of npmComponents.values()) {
+  for (const pkg of npmComponents) {
     assert.ok(
       depArchiveKeys.has(`npm:${pkg.name}@${pkg.version}`),
       `${packageName}: corresponding source missing npm dependency source ${pkg.name}@${pkg.version}`,

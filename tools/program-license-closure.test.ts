@@ -674,6 +674,8 @@ describe("artifact-level SPDX license closure", () => {
     writeFileSync(resolve(outsideDir, "escaped.txt"), "escaped\n");
     symlinkSync(noticePath, resolve(root, "dist/notice-link.txt"));
     symlinkSync(outsideDir, resolve(root, "escaped-dir"));
+    symlinkSync(resolve(root, "dist"), resolve(root, "dist-link"));
+    const licenseSha = sha256(readFileSync(resolve(root, "LICENSE")));
 
     const verifyWithWasiRefs = (licenseTexts: { path: string; sha256: string }[]) =>
       verifyPackedSpdxClosure(
@@ -701,6 +703,15 @@ describe("artifact-level SPDX license closure", () => {
       verifyWithWasiRefs([{ path: outsideFile, sha256: sha256("outside\n") }]),
     ).toThrow(/wasi-libc license text is not in the package:/);
     expect(() =>
+      verifyWithWasiRefs([{ path: noticePath, sha256: noticeSha }]),
+    ).toThrow(/wasi-libc license text is not in the package:/);
+    expect(() =>
+      verifyWithWasiRefs([{ path: "dist/../LICENSE", sha256: licenseSha }]),
+    ).toThrow(/wasi-libc license text is not in the package: dist\/\.\.\/LICENSE/);
+    expect(() =>
+      verifyWithWasiRefs([{ path: "./LICENSE", sha256: licenseSha }]),
+    ).toThrow(/wasi-libc license text is not in the package: \.\/LICENSE/);
+    expect(() =>
       verifyWithWasiRefs([
         {
           path: "packages/waffle/LICENSES/Apache-2.0.txt",
@@ -712,11 +723,87 @@ describe("artifact-level SPDX license closure", () => {
       verifyWithWasiRefs([{ path: "dist/notice-link.txt", sha256: noticeSha }]),
     ).toThrow(/wasi-libc license text is not in the package: dist\/notice-link\.txt/);
     expect(() =>
+      verifyWithWasiRefs([{ path: "dist-link/THIRD_PARTY_NOTICES.txt", sha256: noticeSha }]),
+    ).toThrow(/wasi-libc license text is not in the package: dist-link\/THIRD_PARTY_NOTICES\.txt/);
+    expect(() =>
       verifyWithWasiRefs([{ path: "escaped-dir/escaped.txt", sha256: sha256("escaped\n") }]),
     ).toThrow(/wasi-libc license text is not in the package: escaped-dir\/escaped\.txt/);
     expect(() =>
       verifyWithWasiRefs([{ path: "dist/THIRD_PARTY_NOTICES.txt", sha256: "0".repeat(64) }]),
     ).toThrow(/wasi-libc license text hash differs: dist\/THIRD_PARTY_NOTICES\.txt/);
     expect(() => verifyWithWasiRefs([])).toThrow(/wasi-libc has no license texts/);
+
+    // Duplicate components cannot hide an earlier bad license reference.
+    const wasiComponent = closure.components.find((component) => component.role === "wasi-libc")!;
+    expect(() =>
+      verifyPackedSpdxClosure(
+        root,
+        "@waffle-os/packed-check",
+        {
+          ...closure,
+          components: closure.components.concat([wasiComponent]),
+        },
+        artifacts,
+        true,
+        new Set(),
+        "packed-check",
+      ),
+    ).toThrow(/duplicate SPDX component wasi-libc:wasi-libc@/);
+  });
+
+  test("unlisted packed .WASM files still trigger wasi-libc closure collection and verification", () => {
+    const root = resolve(scratch, "unlisted-packed-wasm");
+    mkdirSync(resolve(root, "dist"), { recursive: true });
+    cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(root, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(root, "dist/EXTRA.WASM"), wasmBytes);
+    const manifest = { name: "@waffle-os/unlisted-wasm", version: "0.0.0", license: "MIT" };
+    const collect = () =>
+      collectPackageSpdxClosure({
+        repoRoot: repository,
+        packageName: "@waffle-os/unlisted-wasm",
+        packageDirectory: "unlisted-wasm",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest,
+        artifacts: [],
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      });
+
+    expect(() => collect()).toThrow(/lacks the wasi-libc notice for:/);
+
+    const noticePath = resolve(root, "dist/NOTICE");
+    writeFileSync(noticePath, wasiLibcNotices());
+    const closure = collect();
+    const wasiLibc = closure.components.find((component) => component.role === "wasi-libc");
+    expect(wasiLibc?.licenseTexts).toEqual([
+      { path: "dist/NOTICE", sha256: sha256(readFileSync(noticePath)) },
+    ]);
+    verifyPackedSpdxClosure(
+      root,
+      "@waffle-os/unlisted-wasm",
+      closure,
+      [],
+      true,
+      new Set(),
+      "unlisted-wasm",
+    );
+
+    const withoutWasi = {
+      ...closure,
+      components: closure.components.filter((component) => component.role !== "wasi-libc"),
+    };
+    expect(() =>
+      verifyPackedSpdxClosure(
+        root,
+        "@waffle-os/unlisted-wasm",
+        withoutWasi,
+        [],
+        true,
+        new Set(),
+        "unlisted-wasm",
+      ),
+    ).toThrow(/missing wasi-libc component for packed Wasm module/);
   });
 });

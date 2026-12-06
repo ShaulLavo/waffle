@@ -1734,4 +1734,261 @@ describe("content-addressed corresponding source archive", () => {
       sha256("// historical optimize v1\n"),
     );
   });
+
+  test("corresponding source verification rejects bogus Cargo/repo/tools license refs and duplicate components", () => {
+    const rewriteSpdxArchive = (
+      packageName: string,
+      archivePath: string,
+      receipt: CorrespondingSourceReceipt,
+      mutateSpdx: (spdx: CorrespondingSourceManifest["spdx"]) => CorrespondingSourceManifest["spdx"],
+    ) => {
+      const { files, symlinks } = readDeterministicTarGzEntries(
+        readFileSync(archivePath),
+        "tamper-fixture",
+      );
+      const rawManifest = files.get("source-manifest.json")!;
+      const manifest = JSON.parse(rawManifest.toString("utf8")) as CorrespondingSourceManifest;
+      const nextSpdx = mutateSpdx(manifest.spdx);
+      const nextManifestBytes = Buffer.from(
+        `${JSON.stringify({ ...manifest, spdx: nextSpdx }, null, 2)}\n`,
+        "utf8",
+      );
+      const fileEntries: TarEntry[] = Array.from(files, ([path, bytes]) => ({
+        path,
+        bytes: path === "source-manifest.json" ? nextManifestBytes : bytes,
+        mode: 0o644,
+      }));
+      const symlinkEntries: TarEntry[] = Array.from(symlinks, ([path, linkTarget]) => ({
+        path,
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        type: "symlink",
+        linkTarget,
+      }));
+      const rebuilt = createDeterministicTarGz(fileEntries.concat(symlinkEntries));
+      const nextSha = sha256(rebuilt);
+      const nextFilename = sourceArchiveFilename(packageName, nextSha);
+      const nextReceipt: CorrespondingSourceReceipt = {
+        ...receipt,
+        filename: nextFilename,
+        url: receipt.url.replace(receipt.filename, nextFilename),
+        bytes: rebuilt.length,
+        sha256: nextSha,
+        manifestSha256: sha256(nextManifestBytes),
+      };
+      return { rebuilt, nextReceipt, nextSpdx };
+    };
+
+    // 1. Cargo dependency license refs (cargo/..., packages/..., tools/licenses/...) and duplicates.
+    const sedDir = resolve(repository, "packages/sed");
+    const sedPacked = resolve(scratch, "sed-ref-check-packed");
+    mkdirSync(resolve(sedPacked, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(sedPacked, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(sedPacked, "dist/sed.wasm"), wasmBytes);
+    writeFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const noticeBytes = readFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"));
+    const sedArtifacts = [
+      { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const commit = git(repository, ["rev-parse", "HEAD"]);
+    const sedTree = git(repository, ["rev-parse", "HEAD:packages/sed"]);
+    const sedManifest = JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8"));
+    const sedSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      artifacts: sedArtifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const sedOutDir = resolve(scratch, "sed-ref-check-out");
+    const sedReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      sourceDirectory: "packages/sed",
+      sourceCommit: commit,
+      sourceTree: sedTree,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      spdx: sedSpdx,
+      artifacts: sedArtifacts,
+      destinationDir: sedOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const sedArchive = resolve(sedOutDir, sedReceipt.filename);
+    const externalCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith(`cargo/${item.name}-${item.version}/`)),
+    )!;
+    const localCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("packages/")),
+    )!;
+    const pinnedCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("tools/licenses/")),
+    )!;
+    const verifyTamperedSed = (
+      mutateSpdx: (spdx: CorrespondingSourceManifest["spdx"]) => CorrespondingSourceManifest["spdx"],
+    ) => {
+      const { rebuilt, nextReceipt, nextSpdx } = rewriteSpdxArchive(
+        "@waffle-os/sed",
+        sedArchive,
+        sedReceipt,
+        mutateSpdx,
+      );
+      return verifyCorrespondingSourceBytes(rebuilt, "@waffle-os/sed", nextReceipt, sedArtifacts, nextSpdx);
+    };
+
+    const replaceRefs = (
+      spdx: CorrespondingSourceManifest["spdx"],
+      targetName: string,
+      licenseTexts: { path: string; sha256: string }[],
+    ) => ({
+      ...spdx,
+      components: spdx.components.map((item) =>
+        item.role === "cargo-dependency" && item.name === targetName
+          ? { ...item, licenseTexts }
+          : item,
+      ),
+    });
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, externalCrate.name, [
+          { path: `cargo/${externalCrate.name}-${externalCrate.version}/MISSING.txt`, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, externalCrate.name, [
+          { path: externalCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: `cargo/${localCrate.name}-${localCrate.version}/MISSING.txt`, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: "packages/sed/MISSING.txt", sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text packages\/sed\/MISSING\.txt/);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: localCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: packages\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, pinnedCrate.name, [
+          { path: "tools/licenses/MISSING.txt", sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text tools\/licenses\/MISSING\.txt/);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, pinnedCrate.name, [
+          { path: pinnedCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: tools\/licenses\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) => ({
+        ...spdx,
+        components: [
+          {
+            ...externalCrate,
+            licenseTexts: [
+              {
+                path: `cargo/${externalCrate.name}-${externalCrate.version}/BOGUS.txt`,
+                sha256: "0".repeat(64),
+              },
+            ],
+          },
+        ].concat(spdx.components),
+      })),
+    ).toThrow(/duplicate SPDX component cargo-dependency:/);
+
+    // 2. Duplicate npm-dependency component cannot hide an earlier bad license ref.
+    const gitDir = resolve(repository, "packages/git");
+    const gitPacked = resolve(scratch, "git-dup-check-packed");
+    mkdirSync(gitPacked, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(gitPacked, "LICENSE"));
+    const gitTree = git(repository, ["rev-parse", "HEAD:packages/git"]);
+    const gitManifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
+    const gitSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      packageDirectory: "git",
+      sourceRoot: gitDir,
+      packedRoot: gitPacked,
+      manifest: gitManifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(["git"]),
+    });
+    const gitOutDir = resolve(scratch, "git-dup-check-out");
+    const gitReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      sourceDirectory: "packages/git",
+      sourceCommit: commit,
+      sourceTree: gitTree,
+      packedRoot: gitPacked,
+      manifest: gitManifest,
+      spdx: gitSpdx,
+      artifacts: [],
+      destinationDir: gitOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const gitArchive = resolve(gitOutDir, gitReceipt.filename);
+    const npmDep = gitSpdx.components.find((item) => item.role === "npm-dependency")!;
+    const { rebuilt, nextReceipt, nextSpdx } = rewriteSpdxArchive(
+      "@waffle-os/git",
+      gitArchive,
+      gitReceipt,
+      (spdx) => ({
+      ...spdx,
+      components: [
+        {
+          ...npmDep,
+          licenseTexts: [
+            { path: `npm/${npmDep.name}-${npmDep.version}/MISSING.txt`, sha256: "0".repeat(64) },
+          ],
+        },
+      ].concat(spdx.components),
+    }));
+    expect(() =>
+      verifyCorrespondingSourceBytes(rebuilt, "@waffle-os/git", nextReceipt, [], nextSpdx),
+    ).toThrow(/duplicate SPDX component npm-dependency:/);
+  }, 60_000);
 });
