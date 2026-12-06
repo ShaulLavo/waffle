@@ -1,0 +1,195 @@
+// The package's module graph: import edges resolved to package-relative files, and the files that
+// production roots reach. Roots are the runtime package.json exports (excluding the `types`
+// condition); Worker entries are reached through `new Worker(new URL(specifier, import.meta.url))`
+// and `new SharedWorker(new URL(specifier, import.meta.url))` edges.
+import { parseSync } from "oxc-parser";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
+import { packageRoot } from "./map.ts";
+
+/** An oxc-parser ESTree node; walkers only need its type, span and children. */
+interface AstNode {
+  readonly type: string;
+  readonly start: number;
+  readonly end: number;
+  readonly [key: string]: unknown;
+}
+
+const isAstNode = (value: unknown): value is AstNode =>
+  typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
+
+/** One import edge. `*` in `names` means the importer loads every export of `target`. */
+export interface ImportEdge {
+  readonly target: string;
+  readonly line: number;
+  readonly names: readonly string[];
+  /** A type-only import loads no code. */
+  readonly typeOnly: boolean;
+}
+
+/** Resolves a relative specifier to a package-relative `.ts` path. */
+function resolveSpecifier(from: string, specifier: string): string | undefined {
+  if (!specifier.startsWith(".")) return undefined;
+  const target = normalize(join(dirname(from), specifier)).replace(/\/$/, "");
+  if (target.endsWith(".ts")) return target;
+  if (target.endsWith(".js")) return target.slice(0, -3) + ".ts";
+  if (existsSync(join(packageRoot, `${target}.ts`))) return `${target}.ts`;
+  return join(target, "index.ts");
+}
+
+export function lineAt(source: string, offset: number): number {
+  return source.slice(0, offset).split("\n").length;
+}
+
+export type Parsed = ReturnType<typeof parseSync>;
+type ImportName = { readonly kind: string; readonly name?: string | null };
+
+/** A named import or re-export loads that name; anything else loads the whole module. */
+const loaded = (importName: ImportName) =>
+  importName.kind === "Name" && importName.name ? importName.name : "*";
+
+/** `new URL(<literal>, import.meta.url)` — used only as the entry of a Worker constructor. */
+function moduleUrlSpecifier(node: unknown): AstNode | undefined {
+  if (!isAstNode(node) || node.type !== "NewExpression" || !isAstNode(node.callee))
+    return undefined;
+  const [first, base] = node.arguments as unknown[];
+  const ok =
+    node.callee.type === "Identifier" &&
+    node.callee.name === "URL" &&
+    isAstNode(base) &&
+    base.type === "MemberExpression" &&
+    isAstNode(base.object) &&
+    base.object.type === "MetaProperty" &&
+    isAstNode(base.property) &&
+    base.property.name === "url";
+  return ok && isAstNode(first) ? first : undefined;
+}
+
+const workerConstructors = new Set(["Worker", "SharedWorker"]);
+
+/** `new Worker(new URL(<literal>, import.meta.url), …)`: an actual Worker entry edge. */
+function workerEntrySpecifier(node: AstNode): AstNode | undefined {
+  if (node.type !== "NewExpression" || !isAstNode(node.callee)) return undefined;
+  if (node.callee.type !== "Identifier" || !workerConstructors.has(String(node.callee.name)))
+    return undefined;
+  return moduleUrlSpecifier((node.arguments as unknown[])[0]);
+}
+
+/** Every `import()`, inline `import("…").Type` and `new Worker(new URL(…))` in the program. */
+function dynamicImportNodes(program: unknown): { node: AstNode; source: unknown }[] {
+  const found: { node: AstNode; source: unknown }[] = [];
+  const stack: unknown[] = [program];
+  while (stack.length) {
+    const value = stack.pop();
+    if (Array.isArray(value)) stack.push(...value);
+    if (!isAstNode(value)) continue;
+    if (value.type === "ImportExpression" || value.type === "TSImportType")
+      found.push({ node: value, source: value.source });
+    const workerSource = workerEntrySpecifier(value);
+    if (workerSource) found.push({ node: value, source: workerSource });
+    stack.push(...Object.values(value));
+  }
+  return found;
+}
+
+/** The decoded specifier of a string literal or a template literal without substitutions. */
+function literalValue(node: unknown): string | undefined {
+  if (!isAstNode(node)) return undefined;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type !== "TemplateLiteral" || (node.expressions as unknown[]).length) return undefined;
+  const [quasi] = node.quasis as { value: { cooked: string | null } }[];
+  return quasi?.value.cooked ?? undefined;
+}
+
+/** The name `import("…").Name.Inner` takes from its module: the qualifier's leftmost part. */
+function qualifierName(node: unknown): string {
+  let current = node;
+  while (isAstNode(current) && current.type === "TSQualifiedName") current = current.left;
+  return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
+}
+
+export function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
+  const edges: ImportEdge[] = [];
+  const add = (specifier: string, start: number, names: readonly string[], typeOnly: boolean) => {
+    const target = resolveSpecifier(path, specifier);
+    if (target?.endsWith(".ts"))
+      edges.push({ target, line: lineAt(source, start), names, typeOnly });
+  };
+  for (const item of parsed.module.staticImports) {
+    const names = item.entries.map((entry) => loaded(entry.importName));
+    const typeOnly = item.entries.length > 0 && item.entries.every((entry) => entry.isType);
+    add(item.moduleRequest.value, item.start, names.length ? names : ["*"], typeOnly);
+  }
+  for (const item of parsed.module.staticExports)
+    for (const entry of item.entries)
+      if (entry.moduleRequest)
+        add(entry.moduleRequest.value, item.start, [loaded(entry.importName)], entry.isType);
+  // Computed specifiers are not analyzed.
+  for (const { node, source: specNode } of dynamicImportNodes(parsed.program)) {
+    const specifier = literalValue(specNode);
+    const typeOnly = node.type === "TSImportType";
+    const names = typeOnly ? [qualifierName(node.qualifier)] : ["*"];
+    if (specifier) add(specifier, node.start, names, typeOnly);
+  }
+  return edges;
+}
+
+const runtimeConditionSets: readonly ReadonlySet<string>[] = [
+  new Set(["bun", "import", "default"]),
+  new Set(["browser", "import", "default"]),
+  new Set(["node", "import", "default"]),
+];
+
+/** Resolves one export entry for `active` runtime conditions, respecting key order. */
+function resolveExportCondition(value: unknown, active: ReadonlySet<string>): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null) return undefined;
+  for (const [condition, child] of Object.entries(value)) {
+    if (!active.has(condition)) continue;
+    const hit = resolveExportCondition(child, active);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+/** Maps a resolved package export target (source `.ts` or generated `./dist/*.js`) to its `.ts` source. */
+function sourceForExportTarget(target: string): string | undefined {
+  const normalized = target.replace(/^\.\//, "");
+  if (normalized.endsWith(".ts")) return normalized;
+  if (normalized.startsWith("dist/") && normalized.endsWith(".js"))
+    return `${normalized.slice(5, -3)}.ts`;
+  return undefined;
+}
+
+/** Package-relative runtime targets of the manifest's `exports`: the production roots. */
+export function packageRoots(manifestPath = join(packageRoot, "package.json")): string[] {
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    readonly exports?: unknown;
+  };
+  const roots = new Set<string>();
+  const exportsField = manifest.exports;
+  if (typeof exportsField !== "object" || exportsField === null) return [];
+  for (const entry of Object.values(exportsField)) {
+    for (const conditions of runtimeConditionSets) {
+      const resolved = resolveExportCondition(entry, conditions);
+      const source = resolved ? sourceForExportTarget(resolved) : undefined;
+      if (source) roots.add(source);
+    }
+  }
+  return Array.from(roots);
+}
+
+/** Files that code loaded from `roots` can load, following every edge that loads code. */
+export function reachableFiles(roots: readonly string[]): Set<string> {
+  const reached = new Set<string>();
+  const pending = Array.from(roots);
+  while (pending.length) {
+    const path = pending.pop()!;
+    if (reached.has(path) || !existsSync(join(packageRoot, path))) continue;
+    reached.add(path);
+    const source = readFileSync(join(packageRoot, path), "utf8");
+    const edges = importEdges(path, source, parseSync(path, source));
+    pending.push(...edges.filter((edge) => !edge.typeOnly).map((edge) => edge.target));
+  }
+  return reached;
+}

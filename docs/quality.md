@@ -28,7 +28,13 @@ pull request merge base.
   that importer, entry and name, and every exemption must still match a load. Known violations
   and exemptions may only shrink against the pull request merge base. A base commit without the map
   is the bootstrap; a missing base ref or a base map that fails to read or parse fails the check. A declaration outside the
-  owner that matches a concept's state pattern is printed as advisory and never fails.
+  owner that matches a concept's state pattern is printed as advisory and never fails. The check
+  also matches each transport in the map's operation sets (VFS opcodes, owner control and page
+  messages, and the `runtime_proc`, `runtime_fs` and `runtime_shm` import tables against
+  [the host ABI's import index](host-abi.md#import-index)): every declared operation needs a
+  handler, every handler a sender that the package exports can load, every sender a handler, and
+  no import may have two handler tables. Its known findings may only shrink, and an operation set
+  may not leave the map while its declaring file exists.
 - `lint:structure` runs pinned unknot with its default rules and requires zero
   structural findings. Local `.unknot.allow` and `.unknot.json` files fail the
   command; do not introduce exemptions or weaker configurations.
@@ -287,7 +293,19 @@ one; an exemption or a known violation added in the same change as its import; a
 owner import; a missing owner path; a stale exemption; and a fixed known violation. An existing
 exemption, an already recorded violation, an advisory state name and a comparison base commit
 without the map must pass. The comparison-base probes build their commits in a disposable Git
-repository with a fixed identity, so they need no history, depth or Git identity from the checkout. It checks diagnostic evidence as well as exit status, so a
+repository with a fixed identity, so they need no history, depth or Git identity from the checkout. For operation
+sets: a sender with no handler, a handler whose only other reference is not a sender, a declared
+operation with no handler, a switch guard outside the named dispatch function, an opcode passed in
+a non-opcode flags slot, a caller no runtime export loads (including a types-only export condition,
+a shadowed export condition and a bare asset URL), a message payload only logged or passed to a
+typed non-sender instead of the outbound send method, an import key deleted after its table, an
+undocumented import added through an alias or `Object.assign`, a second conditional import table in
+the same file, an operation violation added in the same change, missing operation sections, a
+required operation set removed against a pre-adoption base, and a misspelled declaration symbol must
+fail; senders reached through a typed client or an inferred local alias, a caller loaded through a
+runtime package export or a Node-only `./dist/*.js` export, message payloads bound to local
+`as const` values and passed to the outbound send method, and an import table matching its index
+must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every
