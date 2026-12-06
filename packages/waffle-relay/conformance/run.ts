@@ -15,12 +15,17 @@ import { scratchRoot } from "./launcher.ts";
 
 // Bun may or may not keep the `--` in argv; the command is whatever follows it.
 const rest = process.argv.slice(2);
+let build = true;
+while (rest[0] === "--no-build") {
+  build = false;
+  rest.shift();
+}
 const command = rest[0] === "--" ? rest.slice(1) : rest;
 if (!command.length) {
-  process.stderr.write("usage: bun conformance/run.ts -- <command> [args...]\n");
+  process.stderr.write("usage: bun conformance/run.ts [--no-build] -- <command> [args...]\n");
   process.exit(2);
 }
-if (!process.env.WAFFLE_RELAY_SERVER_IMAGE) relayServerBinary();
+if (build && !process.env.WAFFLE_RELAY_SERVER_IMAGE) relayServerBinary();
 const root = mkdtempSync(join(scratchRoot(), "relay-conformance-run-"));
 const child = spawn(command[0]!, command.slice(1), {
   detached: true,

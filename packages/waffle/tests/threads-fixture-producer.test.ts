@@ -30,7 +30,7 @@ test("real fixture compilation follows browser selection on the dedicated browse
     YAML.parse(readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8")),
   );
   const jobs = record(ci.jobs);
-  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-binary", "relay-server"]);
+  expect(Object.keys(jobs)).toEqual(["artifacts", "core", "browser", "gate", "relay-server"]);
   const browserJob = record(jobs.browser);
   if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
   const ciSteps = browserJob.steps.map(record);

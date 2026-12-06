@@ -21,9 +21,8 @@ const core = record(jobs.core);
 const browserJob = record(jobs.browser);
 const gate = record(jobs.gate);
 const relayServer = record(jobs["relay-server"]);
-const relayBinary = record(jobs["relay-binary"]);
-const packageTestsCommand =
-  "bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci";
+const sharedArtifacts = record(jobs.artifacts);
+const packageTestsStepName = "Run package tests";
 if (!Array.isArray(core.steps)) throw new Error("expected core steps");
 if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");
@@ -52,15 +51,16 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core, browser and relay-server in parallel after one relay binary, behind one Complete CI gate", () => {
-  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-binary", "relay-server"]);
+test("CI runs core, browser and relay-server in parallel after shared artifacts, behind one Complete CI gate", () => {
+  expect(Object.keys(jobs)).toEqual(["artifacts", "core", "browser", "gate", "relay-server"]);
   expect(core["runs-on"]).toBe("ubuntu-24.04");
   expect(browserJob["runs-on"]).toBe("ubuntu-24.04");
   expect(gate["runs-on"]).toBe("ubuntu-24.04");
-  expect(core.needs).toBe("relay-binary");
-  expect(browserJob.needs).toBe("relay-binary");
-  expect(relayServer.needs).toBe("relay-binary");
-  expect(relayBinary.needs).toBeUndefined();
+  expect(sharedArtifacts["runs-on"]).toBe("ubuntu-24.04");
+  expect(core.needs).toBe("artifacts");
+  expect(browserJob.needs).toBe("artifacts");
+  expect(relayServer.needs).toBe("artifacts");
+  expect(sharedArtifacts.needs).toBeUndefined();
   expect(gate.name).toBe("Complete CI gate");
   expect(gate.needs).toEqual(["core", "browser", "relay-server"]);
   expect(gate.if).toBe("always()");
@@ -276,7 +276,7 @@ test("relay consumers download one executable fixture before their gates", () =>
     [core, coreSteps, "bun run relay:check"],
     [browserJob, browserSteps, "bun run test:browser"],
   ] as const) {
-    expect(job.needs).toBe("relay-binary");
+    expect(job.needs).toBe("artifacts");
     const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
     const executable = steps.findIndex((step) => step.name === "Make the relay fixture executable");
     const gate = steps.findIndex((step) => String(step.run ?? "").startsWith(command));
@@ -608,7 +608,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   const allocRef = coreSteps.findIndex(
     (step) => step.run === "bun packages/waffle/tooling/prepare-allocation-reference.ts",
   );
-  const tests = coreSteps.findIndex((step) => step.run === packageTestsCommand);
+  const tests = coreSteps.findIndex((step) => step.name === packageTestsStepName);
   const smoke = coreSteps.find((step) => step.run === "bun run pack:check");
 
   expect(networkCache).toBeGreaterThan(coreSteps.indexOf(bunCaches[0]!));
@@ -620,12 +620,16 @@ test("Bun cache, network verification, workspace install and package checks run 
   expect(allocRef).toBeGreaterThan(quality);
   expect(tests).toBeGreaterThan(allocRef);
   expect(record(smoke?.env).TMPDIR).toBe("${{ runner.temp }}");
-  expect(coreSteps.filter((step) => step.run === packageTestsCommand)).toHaveLength(1);
+  expect(coreSteps.filter((step) => step.name === packageTestsStepName)).toHaveLength(1);
+  expect(String(coreSteps[tests]?.run)).toContain(
+    "bun packages/waffle/tooling/test-stall/reporter.ts",
+  );
+  expect(String(coreSteps[tests]?.run)).toContain("&& bun run test:ci");
   expect(
     coreSteps.filter((step) =>
       String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
 
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
@@ -670,7 +674,11 @@ test("network producer shares its exact cache key with release, echo and xargs w
   for (const path of ["docs/network.md", "site/src/pages/index.astro", "site/bun.lock"])
     expect(selected("network", path), path).toBe(false);
 
-  const producer = coreSteps.find((step) => step.id === "network-artifact");
+  const artifactSteps = Array.isArray(sharedArtifacts.steps)
+    ? sharedArtifacts.steps.map(record)
+    : [];
+  const producer = artifactSteps.find((step) => step.id === "network-artifact");
+  expect(producer?.uses).toBe("actions/cache@v4");
   expect(record(producer?.with)["restore-keys"]).toBeUndefined();
   const key = String(record(producer?.with).key);
   expect(key).toContain("network-wasm-v2-");
@@ -683,8 +691,38 @@ test("network producer shares its exact cache key with release, echo and xargs w
     "network.growth.json",
   ])
     expect(String(record(producer?.with).path)).toContain(artifact);
-  const browserNetwork = browserSteps.find((step) => step.id === "network-artifact");
-  expect(record(browserNetwork?.with).key).toBe(key);
+  expect(
+    artifactSteps.filter((step) =>
+      String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+    ),
+  ).toHaveLength(1);
+  const networkUpload = artifactSteps.find(
+    (step) =>
+      step.uses === "actions/upload-artifact@v4" &&
+      record(step.with).name === "waffle-network-artifact",
+  );
+  expect(networkUpload).toBeDefined();
+  expect(record(networkUpload?.with).path).toBe(record(producer?.with).path);
+  // Parallel consumers download the shared network artifact and never compile build:network.
+  const serverSteps = Array.isArray(relayServer.steps) ? relayServer.steps.map(record) : [];
+  for (const [label, steps] of [
+    ["core", coreSteps],
+    ["browser", browserSteps],
+    ["relay-server", serverSteps],
+  ] as const) {
+    const installed = steps.find((step) => step.id === "network-artifact");
+    expect(installed?.uses, label).toBe("actions/download-artifact@v4");
+    expect(record(installed?.with), label).toEqual({
+      name: "waffle-network-artifact",
+      path: "packages/waffle/browser/net",
+    });
+    expect(
+      steps.filter((step) =>
+        String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+      ),
+      label,
+    ).toHaveLength(0);
+  }
 
   const rustTest = coreSteps.find(
     (step) => step.name === "Rust native, state and actual WASM tests",
@@ -1166,14 +1204,13 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(serverSteps.indexOf(staged!)).toBeLessThan(serverSteps.indexOf(builds[0]!));
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
   expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
-  // Both jobs use the same verified exact-input artifact.
-  const coreSteps = Array.isArray(core.steps) ? core.steps.map(record) : [];
-  const produced = coreSteps.find((step) => step.id === "network-artifact");
+  // All parallel consumers download the verified shared network artifact from `artifacts`.
   const restored = serverSteps.find((step) => step.id === "network-artifact");
-  expect(restored?.uses).toBe("actions/cache@v4");
-  expect(record(restored?.with).key).toBe(record(produced?.with).key);
-  expect(record(restored?.with).path).toBe(record(produced?.with).path);
-  expect(String(record(restored?.with).path)).toContain("network.buffer.js");
+  expect(restored?.uses).toBe("actions/download-artifact@v4");
+  expect(record(restored?.with)).toEqual({
+    name: "waffle-network-artifact",
+    path: "packages/waffle/browser/net",
+  });
   const verify = serverSteps.findIndex((step) =>
     String(step.run ?? "").includes("tooling/build-network.ts --verify"),
   );
@@ -1195,46 +1232,90 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(uploads.map((step) => record(step.with).name)).toEqual(["waffle-relay-candidate-image"]);
 });
 
-const relayBinarySteps = Array.isArray(relayBinary.steps) ? relayBinary.steps.map(record) : [];
-const binaryCache = relayBinarySteps.find((step) => step.id === "binary-cache");
+const artifactSteps = Array.isArray(sharedArtifacts.steps) ? sharedArtifacts.steps.map(record) : [];
+const binaryCache = artifactSteps.find((step) => step.id === "binary-cache");
+const artifactPaths = artifactSteps.find((step) => step.id === "paths");
+const artifactSelect = artifactSteps.find((step) => step.id === "select");
+const artifactRelayPatterns = record(YAML.parse(String(record(artifactPaths?.with).filters))).relay;
 /** The `hashFiles` patterns that key the staged relay binary. */
 const binaryInputs = Array.from(
   String(record(binaryCache?.with).key).matchAll(/'([^']+)'/g),
   (match) => match[1]!,
 );
 const compiles = (path: string) => binaryInputs.some((pattern) => new Glob(pattern).match(path));
+const selectsRelay = (path: string) =>
+  Array.isArray(artifactRelayPatterns) &&
+  artifactRelayPatterns.some((pattern) => new Glob(String(pattern)).match(path));
 
-test("relay-binary stages one binary for every consumer and compiles only when its inputs change", () => {
-  expect(relayBinary.if).toBe(
+function runArtifactSelect(env: Record<string, string>): string {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-artifacts-select-"));
+  const out = join(scratch, "output");
+  try {
+    const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(artifactSelect?.run)], {
+      env: { ...process.env, GITHUB_OUTPUT: out, ...env },
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    return readFileSync(out, "utf8").trim();
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+test("artifacts stages one relay binary for every consumer when relay inputs change", () => {
+  expect(sharedArtifacts.if).toBe(
     "github.event_name != 'pull_request' || !github.event.pull_request.draft",
   );
+  expect(artifactPaths?.["continue-on-error"]).toBe(true);
+  expect(record(sharedArtifacts.outputs)).toEqual({
+    relay: "${{ steps.select.outputs.relay }}",
+    network_built: "${{ steps.network-artifact.outputs.cache-hit != 'true' }}",
+  });
   expect(binaryCache?.uses).toBe("actions/cache@v4");
+  expect(binaryCache?.if).toBe("steps.select.outputs.relay == 'true'");
   expect(String(record(binaryCache?.with).path)).toBe(
     "${{ runner.temp }}/relay-stage/x86_64-unknown-linux-musl",
   );
-  const miss = "steps.binary-cache.outputs.cache-hit != 'true'";
-  const build = relayBinarySteps.find((step) => step.id === "build");
-  expect(build?.if).toBe(miss);
+  const relayMiss =
+    "steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'";
+  const build = artifactSteps.find((step) => step.id === "build");
+  expect(build?.if).toBe(relayMiss);
   expect(String(build?.run)).toContain(
     'bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl',
   );
-  // Every toolchain and download step before the build runs only on a cache miss.
-  for (const step of relayBinarySteps.slice(
-    relayBinarySteps.indexOf(binaryCache!) + 1,
-    relayBinarySteps.indexOf(build!),
-  ))
-    expect(step.if, String(step.uses ?? step.name)).toBe(miss);
-  const cargo = relayBinarySteps.find(
-    (step) => step.uses === "./.github/actions/relay-cargo-cache",
-  );
+  const cargo = artifactSteps.find((step) => step.uses === "./.github/actions/relay-cargo-cache");
+  expect(cargo?.if).toBe(relayMiss);
   expect(record(cargo?.with).targets).toBe("x86_64-musl-release");
-  const upload = relayBinarySteps.find((step) => step.uses === "actions/upload-artifact@v4");
-  expect(upload?.if).toBeUndefined();
+  const muslToolchain = artifactSteps.find(
+    (step) =>
+      step.uses === "dtolnay/rust-toolchain@stable" &&
+      record(step.with).targets === "x86_64-unknown-linux-musl",
+  );
+  expect(muslToolchain?.if).toBe(relayMiss);
+  const upload = artifactSteps.find(
+    (step) =>
+      step.uses === "actions/upload-artifact@v4" &&
+      record(step.with).name === "waffle-relay-x86_64-linux-musl",
+  );
+  expect(upload?.if).toBe("steps.select.outputs.relay == 'true'");
   expect(record(upload?.with)).toMatchObject({
     name: "waffle-relay-x86_64-linux-musl",
     path: record(binaryCache?.with).path,
     "if-no-files-found": "error",
   });
+  // Every pattern that triggers browser or relay-server must also select the relay artifact.
+  const serverSteps = Array.isArray(relayServer.steps) ? relayServer.steps.map(record) : [];
+  const serverPatterns = record(
+    YAML.parse(String(record(serverSteps.find((step) => step.id === "paths")?.with).filters)),
+  ).server;
+  const browserPatterns = browserFilters.browser;
+  if (!Array.isArray(serverPatterns) || !Array.isArray(browserPatterns))
+    throw new Error("expected browser and relay-server patterns");
+  const sampleFromPattern = (pattern: string) =>
+    pattern.replace(/\/\*\*$/, "/sample.ts").replace(/\*/g, "sample");
+  for (const pattern of browserPatterns.concat(serverPatterns)) {
+    const sample = sampleFromPattern(String(pattern));
+    expect(selectsRelay(sample), `${pattern} -> ${sample}`).toBe(true);
+  }
   for (const path of [
     "packages/waffle-relay/server/src/main.rs",
     "packages/waffle-relay/server/Cargo.lock",
@@ -1248,7 +1329,7 @@ test("relay-binary stages one binary for every consumer and compiles only when i
     expect(compiles(path), path).toBe(true);
 });
 
-test("a docs-only change compiles no relay binary and runs no relay-server work", () => {
+test("a docs-only change skips the relay binary on both warm and cold caches", () => {
   const docs = [
     "README.md",
     "docs/architecture.md",
@@ -1257,7 +1338,91 @@ test("a docs-only change compiles no relay binary and runs no relay-server work"
     "packages/waffle-relay/README.md",
     "plans/ci-flakes.md",
   ];
-  for (const path of docs) expect(compiles(path), path).toBe(false);
+  for (const path of docs) {
+    expect(compiles(path), path).toBe(false);
+    expect(selectsRelay(path), path).toBe(false);
+  }
+  const pr = { EVENT_NAME: "pull_request", PATHS_OUTCOME: "success" };
+  expect(runArtifactSelect({ ...pr, P_RELAY: "false" })).toBe("relay=false");
+  expect(runArtifactSelect({ ...pr, P_RELAY: "true" })).toBe("relay=true");
+  expect(runArtifactSelect({ ...pr, PATHS_OUTCOME: "failure", P_RELAY: "" })).toBe("relay=true");
+  expect(
+    runArtifactSelect({
+      EVENT_NAME: "workflow_dispatch",
+      PATHS_OUTCOME: "success",
+      P_RELAY: "false",
+    }),
+  ).toBe("relay=true");
+
+  // With relay=false, every relay cache, toolchain, build and upload step stays off even when the
+  // cache is empty or evicted (binary-cache cache-hit != 'true').
+  const evalCondition = (
+    expr: unknown,
+    state: { relay: boolean; binaryHit: boolean; networkHit: boolean },
+  ): boolean => {
+    if (expr === undefined) return true;
+    const text = String(expr).trim();
+    const vars: Record<string, boolean> = {
+      "steps.select.outputs.relay == 'true'": state.relay,
+      "steps.binary-cache.outputs.cache-hit != 'true'": !state.binaryHit,
+      "steps.network-artifact.outputs.cache-hit != 'true'": !state.networkHit,
+      "success() && env.CI_RELEASE_CACHE_INITIAL != ''": false,
+    };
+    if (text in vars) return vars[text]!;
+    if (
+      text ===
+      "steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'"
+    )
+      return state.relay && !state.binaryHit;
+    if (
+      text ===
+      "steps.network-artifact.outputs.cache-hit != 'true' || (steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true')"
+    )
+      return !state.networkHit || (state.relay && !state.binaryHit);
+    throw new Error(`unexpected artifacts condition: ${text}`);
+  };
+  for (const binaryHit of [true, false]) {
+    const active = artifactSteps
+      .filter((step) => evalCondition(step.if, { relay: false, binaryHit, networkHit: true }))
+      .map((step) => step.id ?? step.name ?? step.uses);
+    expect(active, `binaryHit=${binaryHit}`).toEqual([
+      "actions/checkout@v4",
+      "paths",
+      "select",
+      "network-artifact",
+      "Upload the shared network artifact",
+    ]);
+  }
+  // And when relay=true, a warm binary cache skips compiling while a cold cache builds once.
+  const warmRelay = artifactSteps
+    .filter((step) => evalCondition(step.if, { relay: true, binaryHit: true, networkHit: true }))
+    .map((step) => step.id ?? step.name ?? step.uses);
+  expect(warmRelay).not.toContain("build");
+  expect(warmRelay).toContain("Upload the native relay fixture");
+  const coldRelay = artifactSteps
+    .filter((step) => evalCondition(step.if, { relay: true, binaryHit: false, networkHit: true }))
+    .map((step) => step.id ?? step.name ?? step.uses);
+  expect(coldRelay).toContain("build");
+  expect(coldRelay).toContain("Upload the native relay fixture");
+
+  // Core downloads the relay fixture only when artifacts selected it, runs conformance/meta
+  // without compiling, and skips only the two relay-binary test files when relay is off.
+  expect(coreSteps.find((step) => step.name === "Install native relay fixture")?.if).toBe(
+    "needs.artifacts.outputs.relay == 'true'",
+  );
+  expect(coreSteps.find((step) => step.name === "Make the relay fixture executable")?.if).toBe(
+    "needs.artifacts.outputs.relay == 'true'",
+  );
+  const metaStep = coreSteps.find((step) => step.name === "Check the relay ledger and harness");
+  expect(String(metaStep?.run)).toContain("bun conformance/run.ts --no-build --");
+  const testStep = coreSteps.find((step) => step.name === packageTestsStepName);
+  expect(record(testStep?.env).RELAY_SELECTED).toBe("${{ needs.artifacts.outputs.relay }}");
+  expect(String(testStep?.run)).toContain(
+    "--path-ignore-patterns '**/network-relay-runner.test.ts'",
+  );
+  expect(String(testStep?.run)).toContain(
+    "--path-ignore-patterns '**/network-safari-websocket.test.ts'",
+  );
 
   // relay-server's own classification of the same change, through its filter and select step.
   const serverSteps = Array.isArray(relayServer.steps) ? relayServer.steps.map(record) : [];

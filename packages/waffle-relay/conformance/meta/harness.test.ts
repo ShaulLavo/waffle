@@ -3,14 +3,21 @@ import { fileURLToPath } from "node:url";
 // no carrier fails. Every anomaly (a hang, a cleanup that fails or stalls, anything created or
 // registered after its row ended) writes FATAL and the active row's failure, exits 1 and starts no
 // further row; conformance/run.ts then leaves no server, process or scratch behind.
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
 const wrapper = fileURLToPath(new URL("../run.ts", import.meta.url));
 const fixture = fileURLToPath(new URL("../fixtures/harness-controls.fixture.ts", import.meta.url));
+const stub = fileURLToPath(new URL("../fixtures/server-stub.ts", import.meta.url));
+const stubRoot = mkdtempSync(join(scratchRoot(), "relay-conformance-stub-"));
+afterAll(() => rmSync(stubRoot, { recursive: true, force: true }));
+const stubBinary = join(stubRoot, "server");
+writeFileSync(stubBinary, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, {
+  mode: 0o755,
+});
 
 interface Result {
   readonly row: string;
@@ -24,10 +31,12 @@ function control(name: string, env: Record<string, string> = {}) {
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-meta-"));
   const results = join(scratch, "results.jsonl");
   const marker = join(scratch, "marker");
+  const { WAFFLE_RELAY_SERVER_IMAGE: _image, ...inherited } = process.env;
   try {
-    const child = spawnSync("bun", [wrapper, "--", "bun", "test", fixture], {
+    const child = spawnSync("bun", [wrapper, "--no-build", "--", "bun", "test", fixture], {
       env: {
-        ...process.env,
+        ...inherited,
+        WAFFLE_RELAY_SERVER_BIN: stubBinary,
         CONFORMANCE_CONTROL: name,
         CONFORMANCE_RESULTS: results,
         CONFORMANCE_SCRATCH_ROOT: scratch,
