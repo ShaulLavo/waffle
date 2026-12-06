@@ -397,7 +397,7 @@ export class VfsWorkerHostClient {
       if (m.opfsControl) transfer.push(m.opfsControl);
     }
     const init = () => {
-      if (client.disposed || client.lost) throw client.fatal ?? disposedError();
+      if (!client.accepting || client.stopping) throw client.fatal ?? disposedError();
       client.initSent = true;
       return client.callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
         { type: "init", config },

@@ -510,10 +510,10 @@ export class SharedFilesystem {
   /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
   /**
-   * Ledger lane charge handles by the VFS pid whose Workers they were posted to, without holding
-   * the buffers strongly so finalization stays the backstop, with the kernel's release of that
-   * pid once one was asked for. `releaseLanes` returns them once those Workers have physically
-   * stopped and the kernel let go.
+   * Ledger lane charge handles by the VFS pid whose Workers they were posted to, pinning each
+   * buffer only while the kernel may still map it so finalization stays the backstop once the
+   * kernel lets go, with the kernel's release of that pid once one was asked for. `releaseLanes`
+   * returns them once those Workers have physically stopped and the kernel let go.
    */
   private readonly chargedLanes = new Map<number, ChargedLanes>();
   /**
@@ -799,10 +799,37 @@ export class SharedFilesystem {
     const charge = this.reservations?.charge("filesystem-root", identity.sab);
     if (!charge) return identity;
     const charged = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
+    this.pruneDetachedLanes(charged);
     charged.lanes.set(identity.laneId, { charge });
     this.chargedLanes.set(identity.pid, charged);
     if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) charge.expose();
     return identity;
+  }
+
+  private laneCanRefund(pid: number): boolean {
+    return !this.lanesHandedOut && !this.exposedPids.has(pid) && !this.postedPids.has(pid);
+  }
+
+  private pruneDetachedLanes(charged: ChargedLanes): void {
+    for (const [laneId, lane] of charged.lanes) {
+      if (!lane.pinned && !lane.charge.charged) charged.lanes.delete(laneId);
+    }
+  }
+
+  /**
+   * The kernel confirmed `laneId` is unmapped (or never attached it). Clear its strong pin so
+   * GC can collect it and return its receipt while `pid` lives; drop the entry altogether when
+   * direct refund is impossible.
+   */
+  private unpinLane(pid: number, laneId: number): void {
+    const charged = this.chargedLanes.get(pid);
+    if (!charged) return;
+    const entry = charged.lanes.get(laneId);
+    if (!entry) return;
+    entry.pinned = undefined;
+    if (this.laneCanRefund(pid)) return;
+    charged.lanes.delete(laneId);
+    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
   }
 
   /**
@@ -836,7 +863,13 @@ export class SharedFilesystem {
    */
   exposeProcess(pid: number): void {
     this.exposedPids.add(pid);
-    for (const lane of this.chargedLanes.get(pid)?.lanes.values() ?? []) lane.charge.expose();
+    const charged = this.chargedLanes.get(pid);
+    if (!charged) return;
+    for (const [laneId, lane] of charged.lanes) {
+      lane.charge.expose();
+      if (!lane.pinned) charged.lanes.delete(laneId);
+    }
+    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
   }
 
   /**
@@ -845,13 +878,12 @@ export class SharedFilesystem {
    */
   private kernelReleasing<T>(pid: number, pending: Promise<T>): Promise<T> {
     const charged = this.chargedLanes.get(pid);
-    if (charged && !charged.kernel) {
-      charged.kernel = pending.then(() => {
-        charged.kernelReleased = true;
-        for (const lane of charged.lanes.values()) lane.pinned = undefined;
-      });
-      charged.kernel.catch(() => {});
-    }
+    if (!charged || charged.kernel) return pending;
+    charged.kernel = pending.then(() => {
+      charged.kernelReleased = true;
+      for (const lane of charged.lanes.values()) lane.pinned = undefined;
+    });
+    charged.kernel.catch(() => {});
     return pending;
   }
 
@@ -893,8 +925,11 @@ export class SharedFilesystem {
     this.postingLane(identity);
     void this.host
       .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
-      .catch(() => {
+      .catch((error: unknown) => {
         revokeVfsIdentity(identity);
+        if (!this.ownershipLost && !(error instanceof VfsOwnerLostError)) {
+          this.unpinLane(identity.pid, identity.laneId);
+        }
       });
     return { ...identity, port: channel.port2 };
   }
@@ -1050,11 +1085,7 @@ export class SharedFilesystem {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
     // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
-    if (
-      this.lanesHandedOut ||
-      this.exposedPids.has(identity.pid) ||
-      this.postedPids.has(identity.pid)
-    ) {
+    if (!this.laneCanRefund(identity.pid)) {
       this.releaseLanes(identity);
       return;
     }
@@ -1098,9 +1129,12 @@ export class SharedFilesystem {
     this.postingLane(sibling);
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
-      .catch(() => {
+      .catch((error: unknown) => {
         this.forgetSibling(sibling);
         wakeVfsLaneLost(sibling);
+        if (!this.ownershipLost && !(error instanceof VfsOwnerLostError)) {
+          this.unpinLane(sibling.pid, sibling.laneId);
+        }
       });
     return { ...sibling, port: channel.port2 };
   }
@@ -1108,7 +1142,11 @@ export class SharedFilesystem {
   detachSibling(sibling: VfsIdentity): void {
     const lane = this.forgetSibling(sibling) ?? sibling;
     wakeVfsLaneLost(lane);
-    void this.track(this.host.detachGuestLane(lane.laneId)).catch(() => {});
+    const detach = this.track(this.host.detachGuestLane(lane.laneId));
+    void detach.then(
+      () => this.unpinLane(lane.pid, lane.laneId),
+      () => {},
+    );
   }
 
   /** Forget one thread lane by id; returns the retained identity, if it was still tracked. */

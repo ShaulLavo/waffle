@@ -28,6 +28,8 @@ import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/
 import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
 import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
+import { collectGarbage } from "./collect-garbage.ts";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
   kernelWorkerClass,
@@ -411,6 +413,141 @@ test("P1 #5: thread churn retains no sibling lanes or kernel lane registrations"
   expect(laneCount(fake)).toBe(1);
   await fs.quiesce(identity);
   expect(laneCount(fake)).toBe(0);
+});
+
+test("detached sibling lanes unpin after kernel detach so thread churn returns receipts while the pid lives", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(64 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const ledger = new SharedMemoryLedger(platform);
+  const reservations = ledger.openRuntime(platform);
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: () => fake as unknown as Worker },
+    undefined,
+    reservations,
+  );
+  cleanup.push(async () => {
+    await fs.dispose();
+    reservations.dispose();
+  });
+  await fs.ready();
+  const rootLanes = () =>
+    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, unknown> }
+  >;
+
+  const churnOnce = (identity: ReturnType<SharedFilesystem["createPrivateIdentity"]>) => {
+    const thread = fs.connectSibling(identity);
+    const ref = new WeakRef(thread.sab);
+    thread.port.close();
+    fs.detachSibling({ ...thread });
+    return ref;
+  };
+
+  // Private PID: detached siblings unpin once the kernel detach settles and return receipts under GC.
+  const privateId = fs.createPrivateIdentity();
+  const privatePrimary = fs.connect(privateId);
+  cleanup.push(() => privatePrimary.port.close());
+  const privateBaseline = rootLanes();
+  const privateRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) privateRefs.push(churnOnce(privateId));
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () =>
+        privateRefs.every((ref) => ref.deref() === undefined) && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+  // A subsequent thread prunes already-collected detached entries from the live PID's map.
+  const pruneRef = churnOnce(privateId);
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pruneRef.deref() === undefined && rootLanes() === privateBaseline),
+  ).toBe(true);
+  const afterPruneRef = churnOnce(privateId);
+  expect(chargedLanes.get(privateId.pid)?.lanes.size).toBe(2);
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () => afterPruneRef.deref() === undefined && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+
+  // Exposed PID: detached siblings drop from chargedLanes immediately on detach and collect while PID lives.
+  const exposedId = fs.createPrivateIdentity();
+  const exposedPrimary = fs.connect(exposedId);
+  cleanup.push(() => exposedPrimary.port.close());
+  fs.exposeProcess(exposedId.pid);
+  const exposedBaseline = rootLanes();
+  const exposedRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) exposedRefs.push(churnOnce(exposedId));
+  await fs.drain();
+  expect(chargedLanes.get(exposedId.pid)?.lanes.size).toBe(1);
+  expect(
+    await collectGarbage(
+      () =>
+        exposedRefs.every((ref) => ref.deref() === undefined) && rootLanes() === exposedBaseline,
+    ),
+  ).toBe(true);
+
+  // Detach in flight: a sibling stays pinned until the kernel confirms detach, then collects.
+  const detachGate = Promise.withResolvers<void>();
+  const detachGuestLane = fs.host.detachGuestLane.bind(fs.host);
+  let gatedLaneId: number | undefined;
+  fs.host.detachGuestLane = (laneId) => {
+    const pending = detachGuestLane(laneId);
+    if (gatedLaneId === undefined) {
+      gatedLaneId = laneId;
+      return detachGate.promise.then(() => pending);
+    }
+    return pending;
+  };
+  const pendingRef = churnOnce(privateId);
+  await collectGarbage();
+  expect(pendingRef.deref()).toBeDefined();
+  expect(rootLanes()).toBe(exposedBaseline + 1);
+  detachGate.resolve();
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pendingRef.deref() === undefined && rootLanes() === exposedBaseline),
+  ).toBe(true);
+
+  // Withheld finalization: detached private siblings still refund on PID release after detach.
+  const withheldLedger = new SharedMemoryLedger(platform, undefined, () => ({ register() {} }));
+  const withheldReservations = withheldLedger.openRuntime(platform);
+  const withheldFake = new Kernel() as FakeWorker;
+  const withheldFs = new SharedFilesystem(
+    { storage: "memory", worker: () => withheldFake as unknown as Worker },
+    undefined,
+    withheldReservations,
+  );
+  cleanup.push(async () => {
+    await withheldFs.dispose();
+    withheldReservations.dispose();
+  });
+  await withheldFs.ready();
+  const withheldLanes = () =>
+    withheldReservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
+      .length;
+  const withheldBase = withheldLanes();
+  const withheldId = withheldFs.createPrivateIdentity();
+  const withheldPrimary = withheldFs.connect(withheldId);
+  const withheldSibling = withheldFs.connectSibling(withheldId);
+  withheldSibling.port.close();
+  withheldFs.detachSibling({ ...withheldSibling });
+  await withheldFs.drain();
+  // Still charged before PID release because finalization is withheld and the process is live.
+  expect(withheldLanes()).toBe(withheldBase + 2);
+  withheldPrimary.port.close();
+  await withheldFs.reapProcess(withheldId);
+  withheldFs.releaseLanes(withheldId, true);
+  expect(withheldLanes()).toBe(withheldBase);
 });
 
 async function socketFixture() {

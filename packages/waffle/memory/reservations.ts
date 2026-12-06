@@ -332,6 +332,8 @@ export interface LaunchedTicket {
   failed(errors: readonly unknown[]): void;
 }
 export interface BufferCharge {
+  /** Whether the ledger still holds this charge; false once released or collected. */
+  readonly charged: boolean;
   /** Mark the buffer handed out beyond this runtime without holding it strongly. */
   expose(): void;
   /** Return the buffer's charge if still live and unexposed, even after collection. */
@@ -1533,7 +1535,11 @@ export class SharedMemoryLedger {
   ): BufferCharge | undefined {
     const holder = this.values.get(buffer);
     if (!holder || holder.runtime !== runtime || holder.label !== label) return undefined;
+    const holders = this.holders;
     return {
+      get charged() {
+        return holders.get(holder.id) === holder;
+      },
       expose: () => {
         holder.exposed = true;
       },

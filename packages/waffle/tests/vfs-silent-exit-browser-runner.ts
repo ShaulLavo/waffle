@@ -100,6 +100,8 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "kernel startup without exit proof",
     "kernel exit proof deadline",
     "shutdown deadline waits for exit proof",
+    "cancel kernel admission before lifetime reply",
+    "cancel kernel admission after lifetime reply",
     "refused startup without exit proof",
   ];
   await page.reload();
@@ -110,6 +112,8 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
       return [
         await fixture.kernelExitWithoutProof(),
         await fixture.kernelShutdownDeadlineWaitsForExitProof(),
+        await fixture.kernelStartupCancelAtLifetimeReply({ afterReply: false }),
+        await fixture.kernelStartupCancelAtLifetimeReply({ afterReply: true }),
       ];
     })),
   );

@@ -396,6 +396,83 @@ export async function kernelStartupWithoutHandshake() {
   }
 }
 
+function interceptLifetimeReply(worker: Worker, afterReply: boolean, onReply: () => void): void {
+  const descriptor = Object.getOwnPropertyDescriptor(Worker.prototype, "onmessage")!;
+  let listener: ((this: Worker, event: MessageEvent) => unknown) | null = null;
+  let seen = false;
+  const wrap = (handler: (this: Worker, event: MessageEvent) => unknown) => {
+    return function (this: Worker, event: MessageEvent) {
+      const data = event.data as { readonly type?: string } | null;
+      if (data?.type !== "worker-lifetime" || seen) return handler.call(this, event);
+      seen = true;
+      if (!afterReply) {
+        onReply();
+        return handler.call(this, event);
+      }
+      const result = handler.call(this, event);
+      onReply();
+      return result;
+    };
+  };
+  Object.defineProperty(worker, "onmessage", {
+    configurable: true,
+    get: () => listener,
+    set(handler: ((this: Worker, event: MessageEvent) => unknown) | null) {
+      listener = handler;
+      descriptor.set!.call(worker, handler ? wrap(handler) : null);
+    },
+  });
+}
+
+/**
+ * @browserEntry Dispose a live kernel on either side of its lifetime reply, before the init
+ * microtask runs. Both send only `holdLifetime -> terminate`, resolve cleanly, and clear the guard.
+ */
+export async function kernelStartupCancelAtLifetimeReply({ afterReply = false } = {}) {
+  const { platform } = boundedLedger();
+  const worker = new Worker("/fs-worker.js", { type: "module" });
+  const send = worker.postMessage;
+  const stop = worker.terminate.bind(worker);
+  const events: string[] = [];
+  let disposed: Promise<void> | undefined;
+  let replySeen = false;
+  worker.postMessage = (...args: [message: { type: string }, transfer?: unknown]) => {
+    events.push(args[0].type);
+    Reflect.apply(send, worker, args);
+  };
+  worker.terminate = () => {
+    events.push("terminate");
+    stop();
+  };
+  interceptLifetimeReply(worker, afterReply, () => {
+    replySeen = true;
+    disposed = runtime.dispose();
+  });
+  const runtime = createRuntime({
+    sharedMemory: platform,
+    filesystem: { shutdownTimeoutMs: 50 },
+    workers: { fs: () => worker },
+  });
+  try {
+    await until(() => replySeen && disposed !== undefined, "The lifetime reply never arrived");
+    const error: unknown = await disposed!.then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return {
+      replySeen,
+      eventsExact: events.length === 2 && events[0] === "holdLifetime" && events[1] === "terminate",
+      disposedCleanly: error === undefined,
+      guardReleased: !Reflect.has(globalThis, Symbol.for("waffle.runtime.owner")),
+      statusDisposed: runtime.filesystem.state.status === "disposed",
+    };
+  } finally {
+    await (disposed ?? runtime.dispose()).catch(() => {});
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
 /**
  * @browserEntry The kernel's caller gets a failure even if the lock manager stops replying, and
  * the proof that arrives later still finishes disposal: a later `dispose()` joins it again.
