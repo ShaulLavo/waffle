@@ -100,10 +100,10 @@ test("the browser log forwarder hands Playwright's pw:browser lines to its sink 
   const restore = forwardBrowserLog((line) => lines.push(line));
   try {
     const browser = debug("pw:browser");
-    browser("[pid=7][err] FORWARDED");
+    browser("[pid=7][err] FORWARDED_COLOR_DEFAULT");
     // Exercise both colorized (TTY / DEBUG_COLORS=1) and plain formatting on every run.
     browser.useColors = !browser.useColors;
-    browser("[pid=7][err] FORWARDED_OTHER_COLOR_MODE");
+    browser("[pid=7][err] FORWARDED_COLOR_TOGGLED");
     debug("pw:protocol")("NOT_BROWSER");
   } finally {
     restore();
@@ -111,9 +111,11 @@ test("the browser log forwarder hands Playwright's pw:browser lines to its sink 
   debug("pw:browser")("[pid=7][err] AFTER_RESTORE");
 
   const plain = lines.map(stripVTControlCharacters);
-  expect(plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED"))).toBe(true);
   expect(
-    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_OTHER_COLOR_MODE")),
+    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_COLOR_DEFAULT")),
+  ).toBe(true);
+  expect(
+    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_COLOR_TOGGLED")),
   ).toBe(true);
   expect(plain.some((line) => line.includes("NOT_BROWSER"))).toBe(false);
   expect(plain.some((line) => line.includes("AFTER_RESTORE"))).toBe(false);
