@@ -1,20 +1,24 @@
+import type { SuiteResult } from "@waffle-os/runtime/testing/page-runner";
 import { NetworkDesktopDriver, sentinelPoll } from "./network-desktop-driver.js";
+import type { NetworkTarget } from "./network-page-contract.js";
 
 export const sentinelGateModes = ["sentinel-late", "sentinel-held"] as const;
 export type SentinelGateMode = (typeof sentinelGateModes)[number];
-export type SentinelEngine = "chromium" | "firefox" | "webkit";
+export type SentinelEngine = Exclude<NetworkTarget, "ios-safari">;
 
 /** Past the stop path's former 2-second sentinel bound and inside the host's verification bound. */
 const LATE_REPLY_MS = 3000;
+const VERIFY_TIMEOUT_DETAIL = "Error: driver cleanup verification timed out";
 
 function isDoneSentinel(value: unknown): boolean {
   return Boolean(value && typeof value === "object" && "kind" in value && value.kind === "done");
 }
 
 /**
- * Holds the first completed sentinel poll reply after the first navigation, which is the stop-time
- * proof. The page has already answered; only the reply waits. `sentinel-late` releases it after
- * `LATE_REPLY_MS`. `sentinel-held` releases it once the poll's own signal aborts.
+ * Gates the first stop-time sentinel poll after the first navigation. `sentinel-late` keeps the
+ * poll pending across `LATE_REPLY_MS` before reading, exercising the former 2-second bound.
+ * `sentinel-held` holds the first completed reply until the poll's own signal aborts, verifying
+ * that an aborted verification never accepts a late snapshot.
  */
 export class SentinelGateDriver extends NetworkDesktopDriver {
   private navigated = false;
@@ -35,6 +39,11 @@ export class SentinelGateDriver extends NetworkDesktopDriver {
   }
 
   override async script(source: string, signal: AbortSignal): Promise<unknown> {
+    if (this.navigated && source === sentinelPoll && !this.held && this.mode === "sentinel-late") {
+      this.held++;
+      await this.release(signal);
+      return { kind: "pending" };
+    }
     const value = await super.script(source, signal);
     if (!this.navigated || source !== sentinelPoll || this.held || !isDoneSentinel(value))
       return value;
@@ -57,18 +66,9 @@ export class SentinelGateDriver extends NetworkDesktopDriver {
   }
 }
 
-type Cleanup = Record<string, unknown>;
-type Failure = { category: string; detail: string };
-
-function status(cleanup: Cleanup, step: string): unknown {
-  const value = cleanup[step];
-  return value && typeof value === "object" && "status" in value ? value.status : undefined;
-}
-
-function shutdownFailure(cleanup: Cleanup): string | undefined {
-  for (const step of ["session", "launcher", "scratch"])
-    if (status(cleanup, step) !== "confirmed")
-      return `${step} cleanup was ${status(cleanup, step)}`;
+function shutdownFailure(cleanup: SuiteResult["cleanup"]): string | undefined {
+  for (const step of ["session", "launcher", "scratch"] as const)
+    if (cleanup[step].status !== "confirmed") return `${step} cleanup was ${cleanup[step].status}`;
   return undefined;
 }
 
@@ -87,7 +87,7 @@ function snapshotFailure(snapshot: string | undefined): string | undefined {
 export function sentinelGateFailure(
   mode: SentinelGateMode,
   driver: SentinelGateDriver,
-  result: { exit: number; failures: Failure[]; cleanup: Cleanup },
+  result: SuiteResult,
 ): string | undefined {
   if (driver.held !== 1) return `held ${driver.held} sentinel replies`;
   const shutdown = shutdownFailure(result.cleanup);
@@ -96,11 +96,14 @@ export function sentinelGateFailure(
     if (result.exit !== 0) return "a late sentinel reply failed the run";
     return snapshotFailure(driver.verified);
   }
-  if (result.exit === 0) return "a held sentinel reply passed the run";
+  if (result.exit !== 2) return `expected exit 2 for held sentinel reply, got ${result.exit}`;
   if (driver.releasedAfterAbort !== true) return "sentinel reply was not held until abort";
   if (driver.verified !== undefined) return "a held sentinel reply verified the snapshot";
-  const categories = result.failures.map((failure) => failure.category);
-  if (categories.length !== 1 || categories[0] !== "cleanup-verification")
-    return `failure categories ${JSON.stringify(categories)}`;
+  if (result.failures.length !== 1)
+    return `failure categories ${JSON.stringify(result.failures.map((failure) => failure.category))}`;
+  const [failure] = result.failures;
+  if (failure?.category !== "cleanup-verification")
+    return `failure categories ${JSON.stringify([failure?.category])}`;
+  if (failure.detail !== VERIFY_TIMEOUT_DETAIL) return `unexpected detail ${failure.detail}`;
   return undefined;
 }

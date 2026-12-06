@@ -14,7 +14,8 @@ if (import.meta.main) {
     await import("./network-command.js");
   if (process.argv[2] === "--page-controls") {
     const { networkCommandControls } = await import("./network-command-controls.js");
-    await networkCommandControls(networkTargets(process.argv.slice(3)).filter(desktop));
+    const names = process.argv.length > 3 ? process.argv.slice(3) : ["chromium"];
+    await networkCommandControls(networkTargets(names).filter(desktop));
   } else if (process.argv[2] === "ios-safari")
     process.exitCode = await nativeNetworkCommand(process.argv.slice(3), startedAt);
   else
