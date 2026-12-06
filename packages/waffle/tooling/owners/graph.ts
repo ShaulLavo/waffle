@@ -134,18 +134,31 @@ export function importEdges(path: string, source: string, parsed: Parsed): Impor
   return edges;
 }
 
-/** Runtime export targets: skips the type-only `types` condition, which never loads as code. */
-function exportTargets(value: unknown, roots: Set<string>): void {
-  if (typeof value === "string") {
-    const normalized = value.replace(/^\.\//, "");
-    if (normalized.endsWith(".ts")) roots.add(normalized);
-    return;
-  }
-  if (typeof value !== "object" || value === null) return;
+const runtimeConditionSets: readonly ReadonlySet<string>[] = [
+  new Set(["bun", "import", "default"]),
+  new Set(["browser", "import", "default"]),
+  new Set(["node", "import", "default"]),
+];
+
+/** Resolves one export entry for `active` runtime conditions, respecting key order. */
+function resolveExportCondition(value: unknown, active: ReadonlySet<string>): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null) return undefined;
   for (const [condition, child] of Object.entries(value)) {
-    if (condition === "types") continue;
-    exportTargets(child, roots);
+    if (!active.has(condition)) continue;
+    const hit = resolveExportCondition(child, active);
+    if (hit !== undefined) return hit;
   }
+  return undefined;
+}
+
+/** Maps a resolved package export target (source `.ts` or generated `./dist/*.js`) to its `.ts` source. */
+function sourceForExportTarget(target: string): string | undefined {
+  const normalized = target.replace(/^\.\//, "");
+  if (normalized.endsWith(".ts")) return normalized;
+  if (normalized.startsWith("dist/") && normalized.endsWith(".js"))
+    return `${normalized.slice(5, -3)}.ts`;
+  return undefined;
 }
 
 /** Package-relative runtime targets of the manifest's `exports`: the production roots. */
@@ -154,7 +167,15 @@ export function packageRoots(manifestPath = join(packageRoot, "package.json")): 
     readonly exports?: unknown;
   };
   const roots = new Set<string>();
-  exportTargets(manifest.exports, roots);
+  const exportsField = manifest.exports;
+  if (typeof exportsField !== "object" || exportsField === null) return [];
+  for (const entry of Object.values(exportsField)) {
+    for (const conditions of runtimeConditionSets) {
+      const resolved = resolveExportCondition(entry, conditions);
+      const source = resolved ? sourceForExportTarget(resolved) : undefined;
+      if (source) roots.add(source);
+    }
+  }
   return Array.from(roots);
 }
 

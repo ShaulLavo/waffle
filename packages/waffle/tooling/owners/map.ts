@@ -69,11 +69,11 @@ export interface OperationSet {
   /** The declaring file and the opcode object, message union or import module it declares. */
   readonly declared: string;
   readonly declaredSymbol: string;
-  /** Sender files or globs; for opcodes, the client file followed by its class in `senderSymbol`. */
+  /** Sender files or globs, plus sender class+encoder (opcodes) or outbound send methods (messages). */
   readonly senders: readonly string[];
-  readonly senderSymbol: string;
+  readonly senderSymbols: readonly string[];
   readonly handlers: readonly string[];
-  /** For guest imports, the names the handler tables are bound to. */
+  /** Dispatch functions (opcodes) or handler table symbols (guest imports). */
   readonly handlerSymbols: readonly string[];
 }
 
@@ -145,13 +145,13 @@ function pathsAndSymbol(cell: string): [string[], string] {
 
 function operationSet([name, declared, senders, handlers]: string[]): OperationSet {
   const [declaredPaths, declaredSymbol] = pathsAndSymbol(declared!);
-  const [senderPaths, senderSymbol] = pathsAndSymbol(senders!);
+  const senderTokens = ticks(senders!);
   return {
     operations: name!.replaceAll("`", ""),
     declared: declaredPaths[0] ?? "",
     declaredSymbol,
-    senders: senderPaths,
-    senderSymbol,
+    senders: senderTokens.filter(isPath),
+    senderSymbols: senderTokens.filter((token) => !isPath(token)),
     handlers: ticks(handlers!).filter(isPath),
     handlerSymbols: ticks(handlers!).filter((token) => !isPath(token)),
   };

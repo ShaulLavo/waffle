@@ -295,15 +295,17 @@ exemption, an already recorded violation, an advisory state name and a compariso
 without the map must pass. The comparison-base probes build their commits in a disposable Git
 repository with a fixed identity, so they need no history, depth or Git identity from the checkout. For operation
 sets: a sender with no handler, a handler whose only other reference is not a sender, a declared
-operation with no handler, a switch guard outside the named dispatch function, a caller no
-runtime export loads (including a types-only export condition and a bare asset URL), a message
-payload only logged and never passed to the typed send boundary, an import key deleted after its
-table, an undocumented import added through an alias or `Object.assign`, a second conditional
-import table in the same file, an operation violation added in the same change, missing operation
-sections, a required operation set removed against a pre-adoption base, and a misspelled
-declaration symbol must fail; senders reached through a typed client or an inferred local alias,
-a caller loaded through a runtime package export, message payloads bound to local `as const`
-values and passed to the send boundary, and an import table matching its index must pass. It checks diagnostic evidence as well as exit status, so a
+operation with no handler, a switch guard outside the named dispatch function, an opcode passed in
+a non-opcode flags slot, a caller no runtime export loads (including a types-only export condition,
+a shadowed export condition and a bare asset URL), a message payload only logged or passed to a
+typed non-sender instead of the outbound send method, an import key deleted after its table, an
+undocumented import added through an alias or `Object.assign`, a second conditional import table in
+the same file, an operation violation added in the same change, missing operation sections, a
+required operation set removed against a pre-adoption base, and a misspelled declaration symbol must
+fail; senders reached through a typed client or an inferred local alias, a caller loaded through a
+runtime package export or a Node-only `./dist/*.js` export, message payloads bound to local
+`as const` values and passed to the outbound send method, and an import table matching its index
+must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every

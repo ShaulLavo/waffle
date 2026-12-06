@@ -119,8 +119,14 @@ function operationSetFailures(rows: readonly OperationSet[]): string[] {
         failures.push(`operation set "${row.operations}": handler ${handler} does not exist`);
     if (row.declared.endsWith(".md") && row.handlerSymbols.length === 0)
       failures.push(`operation set "${row.operations}": missing handler symbols`);
-    if (row.senderSymbol && row.handlerSymbols.length === 0)
-      failures.push(`operation set "${row.operations}": missing dispatch functions`);
+    if (!row.declared.endsWith(".md") && row.senderSymbols.length === 0)
+      failures.push(`operation set "${row.operations}": missing sender symbols`);
+    if (
+      !row.declared.endsWith(".md") &&
+      row.handlerSymbols.length > 0 &&
+      row.senderSymbols.length < 2
+    )
+      failures.push(`operation set "${row.operations}": missing sender encoder`);
   }
   return failures;
 }

@@ -143,25 +143,29 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 
 Each transport's declared operations, senders and handlers must match both ways: every declared
 operation has a handler, every handler has a production sender, and every sender has a handler.
-A sender counts only in a file that runtime `package.json` exports (excluding `types`) can load,
+A sender counts only in a file that resolved runtime `package.json` exports (in condition key order
+per runtime, mapping generated `./dist/*.js` entries back to source and ignoring `types`) can load,
 following imports and `new Worker(new URL(…, import.meta.url))` entries; where the file sits does
 not matter.
 
 - Opcodes: a handler is a `case` of a switch inside the named dispatch functions. A sender is a
-  type-checked call on a value of the sender class from a reachable file, closed over `this` calls.
-- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an argument flowing into
-  a parameter typed as the message union in a reachable sender file.
-- Guest imports: handlers are the actual keys registered at runtime by each handler module (plus a
-  static check against conditional duplicate tables in one file). Every import a guest source here
-  declares needs a handler; guests outside this repository may call any listed import.
+  type-checked call on a value of the sender class from a reachable file, inspecting only the
+  opcode parameter slot derived backwards from the named leaf encoder method.
+- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an argument passed to
+  one of the named outbound send methods whose parameter is typed as the message union in a
+  reachable sender file.
+- Guest imports: handlers are the keys actually linked at runtime through the Worker bootstrap and
+  Wasi registration paths (plus a static check against conditional duplicate tables in one file).
+  Every import a guest source here declares needs a handler; guests outside this repository may
+  call any listed import.
 
 An operation set may leave this table only when its declaring file is gone.
 
 | Operations             | Declared                                      | Senders                                                                                                | Handlers                                                                                                                                                                   |
 | ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient`                                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp`         |
-| Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**`                                                                 | `proc/owner/service.ts`                                               |
-| Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**`                                                                                        | `browser/process-broker/**`                                           |
+| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient` `publishHeader`                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp`         |
+| Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**` `post`, `send`                                                  | `proc/owner/service.ts`                                               |
+| Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**` `postMessage`                                                                          | `browser/process-broker/**`                                           |
 | `runtime_proc` imports | `../../docs/host-abi.md` `runtime_proc`       | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `proc/abi.ts`, `browser/worker.ts` `imports`, `processImports`        |
 | `runtime_fs` imports   | `../../docs/host-abi.md` `runtime_fs`         | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `core/wasi.ts` `filesystem`                                           |
 | `runtime_shm` imports  | `../../docs/host-abi.md` `runtime_shm`        | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `group/member.ts` `imports`                                           |

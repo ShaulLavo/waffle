@@ -3,18 +3,19 @@
 // no declared operation without a handler, no handler without a production sender, and no
 // sender without a handler.
 //
-// Senders count only in files reachable from runtime package.json exports (graph.ts).
+// Senders count only in files reachable from resolved runtime package.json exports (graph.ts).
 //
 // Three transport shapes:
 // - an opcode object (`export const X = { NAME: 1 }`): handlers are `case X.NAME:` clauses of
 //   switches inside the named dispatch functions; senders are type-checked calls on values of the
-//   sender class (`VfsGuestClient`) from reachable files, closed over `this` calls on that class;
+//   sender class from reachable files, inspecting only the opcode parameter slot derived backwards
+//   from the named leaf encoder method;
 // - a message union (`type M = { type: "name" } | ...`): handlers are `case "name":` clauses or
-//   `=== "name"` tests on `.type`; senders are arguments whose resolved type flows into a
-//   parameter typed as `M` in a reachable sender file;
-// - a guest import module documented in a Markdown index: handlers are the actual runtime keys
-//   registered by each handler module (runtime-imports.ts), plus a static check for duplicate
-//   conditional tables in one file; every import declared by guest C/Rust sources needs a handler.
+//   `=== "name"` tests on `.type`; senders are arguments whose resolved type flows into one of
+//   the named outbound send methods typed as `M` in a reachable sender file;
+// - a guest import module documented in a Markdown index: handlers are the actual keys linked at
+//   runtime through the real Worker bootstrap / Wasi registration paths (runtime-imports.ts), plus
+//   a static check for duplicate conditional tables in one file.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import ts from "typescript-api";
@@ -189,17 +190,85 @@ function opcodeArgsFromExpr(
   return [];
 }
 
-function callOpcodes(
+function parameterNames(method: ts.MethodDeclaration): Map<string, number> {
+  const indices = new Map<string, number>();
+  for (let i = 0; i < method.parameters.length; i++) {
+    const param = method.parameters[i]!;
+    if (ts.isIdentifier(param.name)) indices.set(param.name.text, i);
+  }
+  return indices;
+}
+
+/**
+ * Derives `(methodName -> opcodeParamIndex)` backwards from `leafEncoder` on `clientDecl`.
+ * Only the opcode argument slot on these encoder methods counts as sending an opcode.
+ */
+function deriveEncoderParams(
+  methods: readonly ts.MethodDeclaration[],
+  leafEncoder: string,
+): Map<string, number> {
+  const leaf = methods.find((m) => (m.name as ts.Identifier).text === leafEncoder);
+  if (!leaf) return new Map();
+  const leafParams = parameterNames(leaf);
+  const leafSlot =
+    leafParams.get("opcode") ??
+    leafParams.get("op") ??
+    (leaf.parameters.length === 1 ? 0 : undefined);
+  if (leafSlot === undefined) return new Map();
+
+  const encoderParams = new Map<string, number>([[leafEncoder, leafSlot]]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const method of methods) {
+      const name = (method.name as ts.Identifier).text;
+      if (encoderParams.has(name) || !method.body) continue;
+      const params = parameterNames(method);
+      const found = forwardedOpcodeParam(method.body, params, encoderParams);
+      if (found === undefined) continue;
+      encoderParams.set(name, found);
+      grew = true;
+    }
+  }
+  return encoderParams;
+}
+
+function forwardedOpcodeParam(
+  body: ts.Block,
+  params: ReadonlyMap<string, number>,
+  encoderParams: ReadonlyMap<string, number>,
+): number | undefined {
+  let matched: number | undefined;
+  walkTs(body, (node) => {
+    if (matched !== undefined || !ts.isCallExpression(node)) return;
+    if (!ts.isPropertyAccessExpression(node.expression)) return;
+    if (node.expression.expression.kind !== ts.SyntaxKind.ThisKeyword) return;
+    const slot = encoderParams.get(node.expression.name.text);
+    if (slot === undefined) return;
+    const arg = node.arguments[slot];
+    if (!arg) return;
+    const inner = unwrapExpr(arg);
+    if (ts.isIdentifier(inner)) matched = params.get(inner.text);
+  });
+  return matched;
+}
+
+function encoderCallOpcodes(
   file: ts.SourceFile,
   call: ts.CallExpression,
+  methodName: string,
+  encoderParams: ReadonlyMap<string, number>,
   setName: string,
   opcodeSymbol: ts.Symbol | undefined,
   checker: ts.TypeChecker,
 ): Site[] {
-  const names = call.arguments.flatMap((arg) =>
-    opcodeArgsFromExpr(arg, setName, opcodeSymbol, checker, new Set()),
-  );
-  return names.map((name) => ({ name, at: locationOf(file, call) }));
+  const slot = encoderParams.get(methodName);
+  if (slot === undefined) return [];
+  const arg = call.arguments[slot];
+  if (!arg) return [];
+  return opcodeArgsFromExpr(arg, setName, opcodeSymbol, checker, new Set()).map((name) => ({
+    name,
+    at: locationOf(file, call),
+  }));
 }
 
 function opcodeSenders(
@@ -208,12 +277,20 @@ function opcodeSenders(
   checker: ts.TypeChecker,
   reachable: ReadonlySet<string>,
   opcodeSymbol: ts.Symbol | undefined,
-): Site[] {
+): { sites: Site[]; encoderMissing: boolean } {
+  const [className, leafEncoder] = row.senderSymbols;
   const clientFile = sourceFile(program, row.senders[0]!);
-  if (!clientFile) return [];
-  const clientDecl = findClassDecl(clientFile, row.senderSymbol);
+  if (!clientFile || !className || !leafEncoder) return { sites: [], encoderMissing: true };
+  const clientDecl = findClassDecl(clientFile, className);
   const clientSymbol = clientDecl?.name ? checker.getSymbolAtLocation(clientDecl.name) : undefined;
-  if (!clientDecl || !clientSymbol) return [];
+  if (!clientDecl || !clientSymbol) return { sites: [], encoderMissing: true };
+
+  const methods = clientDecl.members.filter(
+    (member): member is ts.MethodDeclaration =>
+      ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.body !== undefined,
+  );
+  const encoderParams = deriveEncoderParams(methods, leafEncoder);
+  if (encoderParams.size === 0) return { sites: [], encoderMissing: true };
 
   const live = new Set<string>();
   const external: Site[] = [];
@@ -225,15 +302,22 @@ function opcodeSenders(
       if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
       const recvType = checker.getTypeAtLocation(node.expression.expression);
       if (!hasSymbol(recvType, clientSymbol)) return;
-      live.add(node.expression.name.text);
-      external.push(...callOpcodes(file, node, row.declaredSymbol, opcodeSymbol, checker));
+      const methodName = node.expression.name.text;
+      live.add(methodName);
+      external.push(
+        ...encoderCallOpcodes(
+          file,
+          node,
+          methodName,
+          encoderParams,
+          row.declaredSymbol,
+          opcodeSymbol,
+          checker,
+        ),
+      );
     });
   }
 
-  const methods = clientDecl.members.filter(
-    (member): member is ts.MethodDeclaration =>
-      ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.body !== undefined,
-  );
   for (let grew = true; grew;) {
     grew = false;
     for (const method of methods.filter((m) => live.has((m.name as ts.Identifier).text))) {
@@ -254,10 +338,21 @@ function opcodeSenders(
       if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
       const recvType = checker.getTypeAtLocation(node.expression.expression);
       if (!hasSymbol(recvType, clientSymbol)) return;
-      own.push(...callOpcodes(clientFile, node, row.declaredSymbol, opcodeSymbol, checker));
+      const methodName = node.expression.name.text;
+      own.push(
+        ...encoderCallOpcodes(
+          clientFile,
+          node,
+          methodName,
+          encoderParams,
+          row.declaredSymbol,
+          opcodeSymbol,
+          checker,
+        ),
+      );
     });
   }
-  return own.concat(external);
+  return { sites: own.concat(external), encoderMissing: false };
 }
 
 function stringLiteralValues(type: ts.Type): string[] {
@@ -333,9 +428,16 @@ function matchesUnionParam(paramType: ts.Type, unionSymbol: ts.Symbol): boolean 
   return false;
 }
 
-/** Counts only arguments whose type flows into a parameter typed as the message union. */
+function calleeName(expr: ts.Expression): string | undefined {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  return undefined;
+}
+
+/** Counts only arguments passed to the named outbound send methods typed as the message union. */
 function messageSenders(
   files: readonly ts.SourceFile[],
+  allowedMethods: ReadonlySet<string>,
   declared: ReadonlySet<string>,
   unionSymbol: ts.Symbol,
   checker: ts.TypeChecker,
@@ -344,16 +446,16 @@ function messageSenders(
   for (const file of files) {
     walkTs(file, (node) => {
       if (!ts.isCallExpression(node)) return;
+      const target = calleeName(node.expression);
+      if (!target || !allowedMethods.has(target)) return;
       const sig = checker.getResolvedSignature(node);
       if (!sig) return;
       const params = sig.getParameters();
       for (let i = 0; i < node.arguments.length && i < params.length; i++) {
-        const param = params[i]!;
-        const paramType = checker.getTypeOfSymbolAtLocation(param, node);
+        const paramType = checker.getTypeOfSymbolAtLocation(params[i]!, node);
         if (!matchesUnionParam(paramType, unionSymbol)) continue;
         const arg = node.arguments[i]!;
         const argType = checker.getTypeAtLocation(arg);
-        // Forwarding an unnarrowed union variable (`this.send(worker, message, transfer)`) is not a sender.
         if (
           (ts.isIdentifier(arg) || ts.isPropertyAccessExpression(arg)) &&
           argType.aliasSymbol === unionSymbol
@@ -429,6 +531,38 @@ function objectBranches(expr: ts.Expression): ts.ObjectLiteralExpression[] {
   return [];
 }
 
+function boundTableExpr(node: ts.Node, symbols: ReadonlySet<string>): ts.Expression | undefined {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && symbols.has(node.name.text))
+    return node.initializer;
+  if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+    return undefined;
+  const target = calleeName(node.left);
+  return target && symbols.has(target) ? node.right : undefined;
+}
+
+function recordBranchDuplicates(
+  row: OperationSet,
+  file: ts.SourceFile,
+  tables: readonly ts.ObjectLiteralExpression[],
+  violations: Map<string, string>,
+): void {
+  const first = new Map<string, string>();
+  const properties = tables.flatMap((table) => Array.from(table.properties));
+  for (const prop of properties) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isMethodDeclaration(prop)) continue;
+    const name = ts.isIdentifier(prop.name) ? prop.name.text : undefined;
+    if (!name) continue;
+    const loc = locationOf(file, prop);
+    const earlier = first.get(name);
+    if (!earlier) first.set(name, loc);
+    else
+      violations.set(
+        `${row.declaredSymbol}.${name} has two handlers`,
+        `${row.operations}: ${row.declaredSymbol}.${name} is handled at ${earlier} and ${loc}`,
+      );
+  }
+}
+
 /** Static check for a second conditional import table bound to the same symbol in one file. */
 function conditionalTableDuplicates(row: OperationSet): Map<string, string> {
   const violations = new Map<string, string>();
@@ -442,39 +576,9 @@ function conditionalTableDuplicates(row: OperationSet): Map<string, string> {
       true,
     );
     walkTs(file, (node) => {
-      let expr: ts.Expression | undefined;
-      if (
-        ts.isVariableDeclaration(node) &&
-        ts.isIdentifier(node.name) &&
-        symbols.has(node.name.text)
-      )
-        expr = node.initializer;
-      else if (
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        ((ts.isIdentifier(node.left) && symbols.has(node.left.text)) ||
-          (ts.isPropertyAccessExpression(node.left) && symbols.has(node.left.name.text)))
-      )
-        expr = node.right;
-      if (!expr) return;
-      const tables = objectBranches(expr);
-      if (tables.length < 2) return;
-      const first = new Map<string, string>();
-      for (const table of tables) {
-        for (const prop of table.properties) {
-          if (!ts.isPropertyAssignment(prop) && !ts.isMethodDeclaration(prop)) continue;
-          const name = ts.isIdentifier(prop.name) ? prop.name.text : undefined;
-          if (!name) continue;
-          const loc = locationOf(file, prop);
-          const earlier = first.get(name);
-          if (!earlier) first.set(name, loc);
-          else
-            violations.set(
-              `${row.declaredSymbol}.${name} has two handlers`,
-              `${row.operations}: ${row.declaredSymbol}.${name} is handled at ${earlier} and ${loc}`,
-            );
-        }
-      }
+      const expr = boundTableExpr(node, symbols);
+      const tables = expr ? objectBranches(expr) : [];
+      if (tables.length >= 2) recordBranchDuplicates(row, file, tables, violations);
     });
   }
   return violations;
@@ -536,11 +640,19 @@ async function importViolations(row: OperationSet): Promise<Map<string, string>>
       ],
     ]);
   }
-  const handlers = await runtimeImportHandlers(row.handlers, row.handlerSymbols, documented);
+  const handlers = await runtimeImportHandlers(
+    row.declaredSymbol,
+    row.handlers,
+    row.handlerSymbols,
+    documented,
+  );
   const violations = compare(row, documented, guestImports(row), handlers, true);
   for (const [key, message] of conditionalTableDuplicates(row)) violations.set(key, message);
   return violations;
 }
+
+const isOpcodeSet = (row: OperationSet) =>
+  !row.declared.endsWith(".md") && row.handlerSymbols.length > 0;
 
 function collectProgramRoots(
   sets: readonly OperationSet[],
@@ -553,7 +665,7 @@ function collectProgramRoots(
     if (row.declared.endsWith(".md")) continue;
     roots.add(row.declared);
     for (const handler of matchingPaths(row.handlers, allPaths)) roots.add(handler);
-    if (row.senderSymbol) {
+    if (isOpcodeSet(row)) {
       roots.add(row.senders[0]!);
       for (const path of reachableList) roots.add(path);
       continue;
@@ -561,6 +673,52 @@ function collectProgramRoots(
     for (const sender of matchingPaths(row.senders, reachableList)) roots.add(sender);
   }
   return Array.from(roots, (path) => resolve(packageRoot, path));
+}
+
+function checkOpcodeSet(
+  row: OperationSet,
+  declFile: ts.SourceFile | undefined,
+  handlerFiles: readonly ts.SourceFile[],
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  reachable: ReadonlySet<string>,
+): Map<string, string> {
+  const declared = declFile ? declaredOpcodes(declFile, row.declaredSymbol) : [];
+  if (declared.length === 0) {
+    return new Map([
+      [
+        `${row.declaredSymbol} declaration is missing`,
+        `${row.operations}: ${row.declared} does not declare opcode object ${row.declaredSymbol}`,
+      ],
+    ]);
+  }
+  const opcodeDecl = findVariableDecl(declFile!, row.declaredSymbol);
+  const opcodeSymbol = opcodeDecl ? checker.getSymbolAtLocation(opcodeDecl.name) : undefined;
+  const { sites: handlers, missingDispatchers } = opcodeHandlers(
+    row,
+    handlerFiles,
+    opcodeSymbol,
+    checker,
+  );
+  const { sites: senders, encoderMissing } = opcodeSenders(
+    row,
+    program,
+    checker,
+    reachable,
+    opcodeSymbol,
+  );
+  const violations = compare(row, declared, senders, handlers, false);
+  if (encoderMissing)
+    violations.set(
+      `${row.declaredSymbol} encoder is missing`,
+      `${row.operations}: sender encoder ${row.senderSymbols.join(".")} not found in ${row.senders[0]}`,
+    );
+  for (const missing of missingDispatchers)
+    violations.set(
+      `${row.declaredSymbol} dispatcher ${missing} is missing`,
+      `${row.operations}: dispatch function ${missing} not found in ${row.handlers.join(", ")}`,
+    );
+  return violations;
 }
 
 function checkCodeSet(
@@ -574,38 +732,9 @@ function checkCodeSet(
   const handlerFiles = matchingPaths(row.handlers, allPaths)
     .map((path) => sourceFile(program, path))
     .filter((file): file is ts.SourceFile => file !== undefined);
-  if (row.senderSymbol) {
-    const declared = declFile ? declaredOpcodes(declFile, row.declaredSymbol) : [];
-    if (declared.length === 0) {
-      return new Map([
-        [
-          `${row.declaredSymbol} declaration is missing`,
-          `${row.operations}: ${row.declared} does not declare opcode object ${row.declaredSymbol}`,
-        ],
-      ]);
-    }
-    const opcodeDecl = findVariableDecl(declFile!, row.declaredSymbol);
-    const opcodeSymbol = opcodeDecl ? checker.getSymbolAtLocation(opcodeDecl.name) : undefined;
-    const { sites: handlers, missingDispatchers } = opcodeHandlers(
-      row,
-      handlerFiles,
-      opcodeSymbol,
-      checker,
-    );
-    const violations = compare(
-      row,
-      declared,
-      opcodeSenders(row, program, checker, reachable, opcodeSymbol),
-      handlers,
-      false,
-    );
-    for (const missing of missingDispatchers)
-      violations.set(
-        `${row.declaredSymbol} dispatcher ${missing} is missing`,
-        `${row.operations}: dispatch function ${missing} not found in ${row.handlers.join(", ")}`,
-      );
-    return violations;
-  }
+  if (isOpcodeSet(row))
+    return checkOpcodeSet(row, declFile, handlerFiles, program, checker, reachable);
+
   const { members, symbol } = declFile
     ? declaredMessageMembers(declFile, row.declaredSymbol, checker)
     : { members: [], symbol: undefined };
@@ -624,7 +753,7 @@ function checkCodeSet(
   return compare(
     row,
     members,
-    messageSenders(senderFiles, names, symbol, checker),
+    messageSenders(senderFiles, new Set(row.senderSymbols), names, symbol, checker),
     messageHandlers(handlerFiles, names),
     false,
   );
@@ -632,7 +761,7 @@ function checkCodeSet(
 
 /**
  * Violations of every operation set, keyed by the stable text the violations table uses. Senders
- * count only in files reachable from runtime exports of `manifestPath`.
+ * count only in files reachable from resolved runtime exports of `manifestPath`.
  */
 export async function operationViolations(
   sets: readonly OperationSet[],

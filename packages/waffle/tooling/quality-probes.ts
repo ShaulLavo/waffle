@@ -376,8 +376,11 @@ function probeClient(): string {
   return [
     'import { ProbeOp } from "./operations.ts";',
     "export class ProbeClient {",
-    "  private send(op: number): number {",
-    "    return op;",
+    "  private send(op: number, flags = 0): number {",
+    "    return op + flags;",
+    "  }",
+    "  invoke(op: number, flags = 0): number {",
+    "    return this.send(op, flags);",
     "  }",
     "  sendA(): number {",
     "    return this.send(ProbeOp.A);",
@@ -428,7 +431,7 @@ async function seedTransport(
   await writeFile(join(transportSeed, "dispatch.ts"), handler);
   await writeFile(join(transportSeed, "caller.ts"), caller);
   const map = await seededMap({
-    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
   });
   const manifest = await manifestWith(extraExports);
   return ownersCheck(map).concat(["--manifest", manifest]);
@@ -478,7 +481,20 @@ async function opcodeProbes(): Promise<void> {
     await seedTransport(guardSwitch, reachBoth),
     "ProbeOp.B is declared",
   );
-  // Placement does not decide: only runtime manifest exports and real Worker entries load code.
+  const wrongSlot = [
+    'import { ProbeOp } from "./operations.ts";',
+    'import type { ProbeClient } from "./client.ts";',
+    "export function reach(client: ProbeClient): number {",
+    "  return client.sendA() + client.invoke(0, ProbeOp.B);",
+    "}",
+    "",
+  ].join("\n");
+  await mustFail(
+    "an opcode passed in the flags slot instead of the opcode slot",
+    await seedTransport(probeHandler(both), wrongSlot),
+    "handles ProbeOp.B with no production sender",
+  );
+  // Placement does not decide: only resolved runtime manifest exports and real Worker entries load code.
   const testingRel = relative(root, testingCaller);
   await writeFile(
     testingCaller,
@@ -496,6 +512,13 @@ async function opcodeProbes(): Promise<void> {
     }),
     "handles ProbeOp.A with no production sender",
   );
+  await mustFail(
+    "a caller under a shadowed export condition after default",
+    await seedTransport(probeHandler(both), "export {};\n", {
+      "./probe-shadowed": { default: "./testing/filesystem.ts", bun: `./${testingRel}` },
+    }),
+    "handles ProbeOp.A with no production sender",
+  );
   const bareUrl = `export const asset = new URL("../../${testingRel}", import.meta.url);\n`;
   await mustFail(
     "a caller referenced only by a bare asset URL",
@@ -506,6 +529,12 @@ async function opcodeProbes(): Promise<void> {
     "a caller loaded through a runtime package export",
     await seedTransport(probeHandler(both), "export {};\n", {
       "./probe-runtime": { bun: `./${testingRel}` },
+    }),
+  );
+  await mustPass(
+    "a caller loaded through a Node-only generated dist export",
+    await seedTransport(probeHandler(both), "export {};\n", {
+      "./probe-node": { node: `./dist/${testingRel.replace(/\.ts$/, ".js")}` },
     }),
   );
   await rm(testingCaller);
@@ -526,7 +555,7 @@ async function messageProbes(): Promise<void> {
     'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  send(b);\n  send(c);\n}\n',
   );
   const map = await seededMap({
-    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` | \`${seeded()}/receive.ts\` |`,
+    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`send\` | \`${seeded()}/receive.ts\` |`,
   });
   const manifest = await manifestWith({ "./probe-post": `./${seeded()}/post.ts` });
   await mustPass(
@@ -539,6 +568,15 @@ async function messageProbes(): Promise<void> {
   );
   await mustFail(
     "a message payload only logged and never passed to the typed send boundary",
+    ownersCheck(map).concat(["--manifest", manifest]),
+    "handles ProbeMessage.b with no production sender",
+  );
+  await writeFile(
+    postFile,
+    'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nfunction dropUnsent(_message: ProbeMessage): void {}\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  dropUnsent(b);\n  send(c);\n}\n',
+  );
+  await mustFail(
+    "a message payload passed only to a typed non-sender helper",
     ownersCheck(map).concat(["--manifest", manifest]),
     "handles ProbeMessage.b with no production sender",
   );
