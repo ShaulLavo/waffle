@@ -1,16 +1,26 @@
 import { expect, test } from "bun:test";
 import { INTERRUPT_REWRITER_REVISION } from "../interrupt/rewriter-internal.js";
 
+const PINNED_SOURCES = ["interrupt/rewriter-internal.ts", "memory/limits.ts"] as const;
+
+async function sha256(relativePath: string): Promise<string> {
+  const bytes = await Bun.file(new URL(`../${relativePath}`, import.meta.url)).bytes();
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
 test("the persistent interrupt revision pins the exact admission implementation", async () => {
-  const bytes = await Bun.file(
-    new URL("../interrupt/rewriter-internal.ts", import.meta.url),
-  ).bytes();
-  const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+  const hashes = Object.fromEntries(
+    await Promise.all(PINNED_SOURCES.map(async (path) => [path, await sha256(path)] as const)),
+  );
   expect(
-    { revision: INTERRUPT_REWRITER_REVISION, hash },
-    "Bump INTERRUPT_REWRITER_REVISION and update its pinned hash after any rewriter edit",
+    { revision: INTERRUPT_REWRITER_REVISION, hashes },
+    "Bump INTERRUPT_REWRITER_REVISION and update its pinned hashes after any rewriter or limits-decoder edit",
   ).toEqual({
     revision: 14,
-    hash: "4dc28d965ee283c6913a4cdd99e509f45a67caf2498278cc0bdab17c2226da3e",
+    hashes: {
+      "interrupt/rewriter-internal.ts":
+        "4dc28d965ee283c6913a4cdd99e509f45a67caf2498278cc0bdab17c2226da3e",
+      "memory/limits.ts": "28f46d96ba47f59c141d447620ca36a75a6c925ad81a8f277e3a6e7adf24daad",
+    },
   });
 });
