@@ -366,9 +366,19 @@ export class VfsKernelWorkerHost {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
       case "attachLane": {
-        const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
-        const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-        this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
+        if (this.supervisor.hasLane(req.laneId)) {
+          req.doorbellPort.close();
+          throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
+        }
+        try {
+          const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
+          const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+          this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
+        } catch (err) {
+          this.supervisor.releaseLane(req.laneId);
+          req.doorbellPort.close();
+          throw err;
+        }
         return ok(req.id, undefined, () => this.dispatcher.detachLaneSettled(req.laneId));
       }
       case "detachLane":

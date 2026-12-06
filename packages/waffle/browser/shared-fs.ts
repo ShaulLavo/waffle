@@ -927,7 +927,13 @@ export class SharedFilesystem {
       .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
       .catch((error: unknown) => {
         revokeVfsIdentity(identity);
-        if (!this.ownershipLost && !(error instanceof VfsOwnerLostError)) {
+        if (
+          !this.disposed &&
+          !this.kernelHalted &&
+          !this.ownershipLost &&
+          !(error instanceof VfsOwnerLostError)
+        ) {
+          this.lanes.delete(identity.laneId);
           this.unpinLane(identity.pid, identity.laneId);
         }
       });
@@ -1132,7 +1138,12 @@ export class SharedFilesystem {
       .catch((error: unknown) => {
         this.forgetSibling(sibling);
         wakeVfsLaneLost(sibling);
-        if (!this.ownershipLost && !(error instanceof VfsOwnerLostError)) {
+        if (
+          !this.disposed &&
+          !this.kernelHalted &&
+          !this.ownershipLost &&
+          !(error instanceof VfsOwnerLostError)
+        ) {
           this.unpinLane(sibling.pid, sibling.laneId);
         }
       });
