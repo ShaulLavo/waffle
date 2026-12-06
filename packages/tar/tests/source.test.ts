@@ -209,9 +209,9 @@ test(
       .filter((entry) => entry.module === "runtime_proc")
       .map((entry) => entry.name);
     assert.deepEqual(
-      runtimeProcImports,
-      ["cwd"],
-      "tar must import only runtime_proc.cwd from shared waffle-command-cwd.o CRT startup",
+      runtimeProcImports.toSorted(),
+      ["cwd", "signal", "signal_mask"],
+      "tar must import only the shared waffle-command-cwd.o startup and abort's SIGABRT path from runtime_proc",
     );
     assert.ok(
       imports.some(

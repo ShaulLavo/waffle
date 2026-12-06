@@ -121,4 +121,4 @@ jobs:
           echo "Cargo/sysroot=${{ steps.cargo.outputs.cache-hit }}"
           echo "shared libc=${{ steps.libc.outputs.cache-hit }}"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

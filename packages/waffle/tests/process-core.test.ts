@@ -18,6 +18,8 @@ const {
   workerProcessState,
   ProcessIdentityAllocator,
   ProcessSupervisor,
+  ProcessError,
+  ProcessErrno,
   Signal,
   SignalDisposition,
   SIGNAL_PENDING,
@@ -33,6 +35,8 @@ const {
 
 const { reserveDirectoryProcess } =
   isolated.load<typeof import("../proc/directory.js")>("directory");
+const { SignalMaskHow, changeSignalMask, signalMask, blockedPendingSignals } =
+  isolated.load<typeof import("../proc/signals.js")>("signals");
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 function deferred<T>() {
@@ -996,6 +1000,28 @@ test("adopted signal state is not reset and children start with independent defa
   expect(contexts.get(pid)!.signalState).toBe(state);
   expect(signalDisposition(state, 15)).toBe(SignalDisposition.HANDLE);
   expect(signalDisposition(state, 2)).toBe(SignalDisposition.DEFAULT);
+  supervisor.dispose();
+});
+
+test("ordinary reservation rejects supplied signal state with pending deliveries before mutating it", () => {
+  const { supervisor, root, contexts } = fixture();
+  const state = createSignalState();
+  const termBit = 1n << BigInt(Signal.SIGTERM - 1);
+  changeSignalMask(state, SignalMaskHow.BLOCK, termBit);
+  expect(publishSignal(state, Signal.SIGTERM)).toBe("blocked");
+  expect(blockedPendingSignals(state)).toBe(termBit);
+
+  let caught: unknown;
+  try {
+    supervisor.reserveSpawn(root, request(), { signalState: state });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessError);
+  expect((caught as InstanceType<typeof ProcessError>).errno).toBe(ProcessErrno.INVAL);
+  expect(signalMask(state)).toBe(termBit);
+  expect(blockedPendingSignals(state)).toBe(termBit);
+  expect(contexts.size).toBe(0);
   supervisor.dispose();
 });
 

@@ -56,6 +56,7 @@ export interface PendingCutoverRoute extends BaseStartupRoute {
 
 export type StandaloneAdmissionProfile =
   | "patched-libc-capped"
+  | "patched-libc-signals"
   | "stock-wasi-no-runtime-proc"
   | "direct-abi-probe";
 
@@ -63,8 +64,9 @@ export interface StandaloneStockWasiRoute extends BaseStartupRoute {
   readonly status: "standalone-stock-wasi";
   /**
    * Linked admission profile for this standalone artifact:
-   * - `"patched-libc-capped"`: compiled against Waffle's patched libc + 256 MiB cap, without `runtime_proc.cwd`.
-   * - `"stock-wasi-no-runtime-proc"`: genuine stock-WASI or raw-Wasm route without Waffle's patched scanner/256 MiB cap and without `runtime_proc.cwd`.
+   * - `"patched-libc-capped"`: compiled against Waffle's patched libc + 256 MiB cap, without any `runtime_proc` import or `__waffle_abort`.
+   * - `"patched-libc-signals"`: compiled against Waffle's patched libc + 256 MiB cap without `runtime_proc.cwd`, linking libc's signal calls and abort's `__waffle_abort` hook.
+   * - `"stock-wasi-no-runtime-proc"`: genuine stock-WASI or raw-Wasm route without Waffle's patched scanner/256 MiB cap and without any `runtime_proc` import.
    * - `"direct-abi-probe"`: explicit low-level ABI probe that declares its own `runtime_proc.cwd` import without shared CRT startup.
    */
   readonly admissionProfile: StandaloneAdmissionProfile;
@@ -139,6 +141,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-abort-command",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["abort-command"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/abort-guest.c"],
+    note: "abort() alone linked as a Waffle command: waffle-command-cwd.o resolves abort's __waffle_abort hook, so abort ends with SIGABRT.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",
@@ -197,6 +210,28 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     status: "standalone-stock-wasi",
     admissionProfile: "patched-libc-capped",
     reason: "Preview 1 socket guest runs in standalone socket worker without runtimeProcess.",
+  },
+  {
+    id: "waffle-abort-guest",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["abort-guest"],
+    buildRoute: "packages/waffle/tests/fixtures/abort-guest.c",
+    status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-capped",
+    reason:
+      "Calls abort() without any signal call or waffle-command-cwd.o: the weak __waffle_abort hook stays unresolved, so abort traps and the guest imports nothing from runtime_proc.",
+  },
+  {
+    id: "waffle-signal-guest",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["signal-guest"],
+    buildRoute: "packages/waffle/tests/fixtures/signal-guest.c",
+    status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-signals",
+    reason:
+      "POSIX signal mask, sigaction and abort cases: linking libc's signal calls resolves abort's __waffle_abort hook and imports the kernel signal calls.",
   },
   {
     id: "waffle-command-abi-probe",
@@ -874,11 +909,12 @@ function verifyRouteArtifact(
     return;
   }
   if (route.status === "standalone-stock-wasi") {
-    if (route.admissionProfile === "patched-libc-capped") {
+    if (route.admissionProfile.startsWith("patched-libc-")) {
       verifyWasiGuest(artifact.wasmPath, {
         sdk,
         filesystemAdapter: artifact.filesystemAdapter,
         commandCwd: "none",
+        runtimeProc: route.admissionProfile === "patched-libc-signals" ? "signals" : "none",
       });
       return;
     }

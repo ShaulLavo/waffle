@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -221,36 +221,51 @@ test("line maps use literal text diffs only for modified paths with measured fun
     measuredFile("src/deleted.ts"),
   );
   const calls: string[][] = [];
+  const read: string[] = [];
+  const readBase: string[] = [];
   const before = JSON.stringify({ comparison, current, base });
   const files = await readLineMaps(
     async (args) => {
       calls.push(args);
       return "@@ -4 +4 @@\n-before\n+after\n";
     },
+    async (name) => {
+      readBase.push(name);
+      return "base source";
+    },
+    async (name) => {
+      read.push(name);
+      return "current source";
+    },
     comparison,
     current,
     base,
   );
-  expect(calls).toEqual(
-    [path, "src/base-only.rs"].map((name) => [
-      "--literal-pathspecs",
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--no-renames",
-      "--text",
-      "--unified=0",
-      "--inter-hunk-context=0",
-      baseRevision,
-      "--",
-      name,
-    ]),
-  );
+  const diff = (name: string) => [
+    "--literal-pathspecs",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--text",
+    "--unified=0",
+    "--inter-hunk-context=0",
+    baseRevision,
+    "--",
+    name,
+  ];
+  // Only TypeScript and JavaScript sources are read; their owners can be parsed.
+  expect(calls).toEqual([diff(path), diff("src/base-only.rs")]);
+  expect(readBase).toEqual([path]);
+  expect(read).toEqual([path]);
   expect(files.slice(0, 2).map(({ hunks }) => hunks)).toEqual([
     [{ oldStart: 4, oldCount: 1, newStart: 4, newCount: 1 }],
     [{ oldStart: 4, oldCount: 1, newStart: 4, newCount: 1 }],
   ]);
+  expect(files.map(({ sources }) => sources)).toEqual(
+    [{ base: "base source", current: "current source" }].concat(Array(6).fill(undefined)),
+  );
   expect(files.slice(2).every(({ hunks }) => hunks === undefined)).toBe(true);
   expect(JSON.stringify({ comparison, current, base })).toBe(before);
 });
@@ -299,10 +314,13 @@ test("real Git preserves unusual names and maps NUL-containing source as text", 
     expect(comparison.files).toContainEqual({ path: local, status: "untracked" });
     expect(comparison.sources.currentRevision).toBeUndefined();
     const measured = report(measuredFile(path));
-    const files = await readLineMaps(git, comparison, measured, measured);
-    expect(files.find((entry) => entry.path === path)?.hunks).toEqual([
-      { oldStart: 3, oldCount: 1, newStart: 3, newCount: 1 },
-    ]);
+    const readCurrent = (name: string) => readFile(join(directory, name), "utf8");
+    const readBase = (name: string) => git(["show", `${revision}:${name}`]);
+    const files = await readLineMaps(git, readBase, readCurrent, comparison, measured, measured);
+    const mapped = files.find((entry) => entry.path === path);
+    expect(mapped?.hunks).toEqual([{ oldStart: 3, oldCount: 1, newStart: 3, newCount: 1 }]);
+    expect(mapped?.sources?.base).toContain("return 1;");
+    expect(mapped?.sources?.current).toContain("return 2;");
     expect(summarizeChanges(measured, measured, files).matched).toHaveLength(1);
   } finally {
     await rm(directory, { recursive: true, force: true });

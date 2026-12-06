@@ -54,6 +54,8 @@ export interface WasiBuildOptions {
 
 export type CommandCwdVerification = "shared" | "none";
 
+export type RuntimeProcVerification = "none" | "signals";
+
 export interface WasiGuestVerification {
   readonly sdk?: string;
   /** Rust module prefix, for example `waffle_program_support::runtime::wasi`. */
@@ -64,6 +66,15 @@ export interface WasiGuestVerification {
    * - `"none"`: the binary must not import `runtime_proc.cwd`.
    */
   readonly commandCwd?: CommandCwdVerification;
+  /**
+   * Verify the guest's `runtime_proc` imports in the final linked binary:
+   * - `"none"`: no `runtime_proc` import at all and no `__waffle_abort`, so the guest still runs
+   *   on a stock WASI host and `abort()` stays a trap.
+   * - `"signals"`: `abort()` reaches `__waffle_abort`, which imports `runtime_proc.signal` and
+   *   `signal_mask`. A Waffle command link (`waffle-command-cwd.o`) or any libc signal call
+   *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
+   */
+  readonly runtimeProc?: RuntimeProcVerification;
 }
 
 export const wasiLibcBuildInputs = [
@@ -71,6 +82,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
   "patches/wasi-libc/process-descriptors.patch",
+  "patches/wasi-libc/signals.patch",
   "patches/wasi-libc/posix-wiring.patch",
 ] as const;
 
@@ -681,6 +693,39 @@ function verifyCommandCwd(
   verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
 }
 
+const signalImports = ["signal", "signal_mask"];
+
+function runtimeProcImports(module: WebAssembly.Module): string[] {
+  return WebAssembly.Module.imports(module)
+    .filter((entry) => entry.module === "runtime_proc")
+    .map((entry) => entry.name);
+}
+
+function verifyRuntimeProc(
+  path: string,
+  module: WebAssembly.Module,
+  names: Map<string, number>,
+  mode?: RuntimeProcVerification,
+) {
+  if (mode === undefined) return;
+  const imported = runtimeProcImports(module);
+  if (mode === "none") {
+    assert.deepEqual(imported, [], `${path}: stock guest must not import runtime_proc`);
+    assert.ok(
+      !names.has("__waffle_abort"),
+      `${path}: stock guest must not link __waffle_abort; abort must stay a trap`,
+    );
+    return;
+  }
+  for (const name of signalImports) {
+    assert.ok(imported.includes(name), `${path}: signal guest is missing runtime_proc.${name}`);
+  }
+  assert.ok(
+    names.has("__waffle_abort"),
+    `${path}: signal guest did not resolve abort's __waffle_abort hook`,
+  );
+}
+
 export interface StandaloneWasiVerification {
   /** Allow explicit low-level ABI probe fixtures that declare their own `runtime_proc.cwd` import. */
   readonly allowDirectAbiProbe?: boolean;
@@ -713,6 +758,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     -1,
     `${path}: standalone stock-WASI artifact must not import runtime_proc.cwd`,
   );
+  verifyRuntimeProc(path, module, names, "none");
 }
 
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {
@@ -727,10 +773,20 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
     `${path}: guest memory must not be imported`,
   );
   const names = functionNames(module);
-  const hasScanner = names.has("__wasilibc_populate_preopens");
+  // close() keeps libc's weak no-op __wasilibc_populate_preopens when nothing links the real
+  // scanner. Every real scanner imports fd_prestat_get, so without it no code scans.
+  const hasScanner =
+    names.has("__wasilibc_populate_preopens") &&
+    imports.some(
+      (entry) => entry.module === "wasi_snapshot_preview1" && entry.name === "fd_prestat_get",
+    );
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
   verifyCommandCwd(path, sdk, module, names, options.commandCwd);
+  // A Waffle command link resolves abort's SIGABRT hook whenever abort is linked.
+  const commandAbort = options.commandCwd === "shared" && names.has("abort");
+  const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
+  verifyRuntimeProc(path, module, names, runtimeProc);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(

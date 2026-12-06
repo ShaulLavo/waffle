@@ -34,6 +34,7 @@ import {
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 
 const root = resolve(import.meta.dirname, "..");
 export const repositoryRoot = resolve(root, "../..");
@@ -289,6 +290,8 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
     force: false,
     errorOnExist: true,
   });
+  // The producer's python.NOTICES.txt covers CPython and its payload; the libc it links is ours.
+  writeFileSync(resolve(output, "wasi-libc.NOTICES.txt"), wasiLibcNotices());
   return manifest;
 }
 
@@ -307,7 +310,7 @@ import {resolve} from "node:path";
 import {readFileSync} from "node:fs";
 import {Wasi,SharedFilesystem,VfsRuntimeClient} from ${JSON.stringify(pathToFileURL(bundle.api).href)};
 import {installNodeWorkers,liveNodeWorkers,stopNodeWorkers} from ${JSON.stringify(pathToFileURL(nodeWorkerHost).href)};
-import {commandCwdImport} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
+import {commandProcessImports} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
 const output=process.argv[1];
 const module=new WebAssembly.Module(readFileSync(resolve(output,"python.wasm")));
 installNodeWorkers();
@@ -328,7 +331,7 @@ function run(fixture) {
   let memory;
   const cwd=fixture.cwd??"/";
   const env={PYTHONDONTWRITEBYTECODE:"1",...(fixture.env??{})};
-  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:{cwd:commandCwdImport(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc.cwd");return memory;},cwd)}},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
+  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:commandProcessImports(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc");return memory;},cwd)},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
   try {
     const imports=wasi.imports(module);
     for(const entry of WebAssembly.Module.imports(module)) {

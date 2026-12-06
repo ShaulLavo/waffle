@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { TaggedCells, controlCas, controlLoad } from "../proc/control.js";
 import {
+  collectDirectoryJob,
   confirmDirectoryProcess,
   directoryCapacity,
   directoryJob,
+  directoryJobs,
   directorySlots,
+  findDirectoryJob,
   findDirectoryProcess,
   reserveDirectoryProcess,
   settleDirectoryJobLifetimes,
@@ -521,4 +524,30 @@ test("a spawn cascades a paused closure into the caller-fatal jobs its members o
       code: 9,
     });
   expect(directorySlots(root.directory)).toHaveLength(before);
+});
+
+test("directory scans reach the highest claimed slot after the slots below it are freed", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const member = () => {
+    const job = ids.job();
+    const process = {
+      ...root,
+      ...reserveDirectoryProcess(root, ids.pid(), root.pid, job, root.pid),
+    };
+    return { process, job, slot: workerProcessState(process).jobSlot };
+  };
+  const freed = [member(), member()];
+  const highest = member();
+  for (const { process, job, slot } of freed) {
+    confirmExit(process);
+    collectDirectoryJob(root.directory, slot, job);
+  }
+  expect(directoryJobs(root.directory)).toEqual([0, highest.slot]);
+  expect(findDirectoryJob(root.directory, highest.job)?.slot).toBe(highest.slot);
+  expect(findDirectoryProcess(root, highest.process.pid)?.pid).toBe(highest.process.pid);
+  // A new job refills the lowest free slot; the highest one stays in every scan.
+  const refill = member();
+  expect(refill.slot).toBeLessThan(highest.slot);
+  expect(directoryJobs(root.directory)).toEqual([0, refill.slot, highest.slot]);
 });

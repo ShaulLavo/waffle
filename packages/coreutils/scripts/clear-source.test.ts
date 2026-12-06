@@ -47,7 +47,7 @@ test("clear source lock, license, patch, and termios shim match pinned ncurses 6
     clearSourceLock.upstream.archiveSha256,
     "355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11",
   );
-  assert.equal(clearSourceLock.license.spdx, "MIT-open-group");
+  assert.equal(clearSourceLock.license.spdx, "X11-distribute-modifications-variant");
   assert.equal(
     clearSourceLock.license.sha256,
     "708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226",

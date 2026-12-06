@@ -8,7 +8,8 @@
     "preview": "astro preview",
     "typecheck": "astro check",
     "deploy": "bun run build && wrangler deploy",
-    "smoke": "bun scripts/smoke.ts"
+    "smoke": "bun scripts/smoke.ts",
+    "test": "bun test worker.test.ts"
   },
   "dependencies": {
     "astro": "7.3.5"

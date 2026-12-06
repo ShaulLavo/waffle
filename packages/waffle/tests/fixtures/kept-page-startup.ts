@@ -142,7 +142,7 @@ async function construct(stopFailsAgain: boolean) {
 }
 
 /** The page is freed, so a successor runtime starts; a page never freed hangs until the test's cap. */
-async function successorAfterRelease(): Promise<boolean> {
+export async function successorAfterRelease(): Promise<boolean> {
   while (Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) !== undefined)
     await Bun.sleep(1);
   const successor = createRuntime({ filesystem: { storage: "memory" } });

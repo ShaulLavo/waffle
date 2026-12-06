@@ -3,7 +3,7 @@ import { gpuStream } from "../../../browser/gpu/generated/tables.js";
 import { nativeCall, nativeObject, destroyNative } from "../../../browser/gpu/lowering.js";
 import { GpuConnection } from "../../../browser/gpu/scheduler.js";
 import { RecordRing } from "../../../browser/gpu/ring.js";
-import { LogicalAppend } from "../../../browser/gpu/transport.js";
+import { publishReplayed } from "./publish.js";
 import { ServiceCredit } from "../../../browser/gpu/protocol.js";
 import { encodeGpuCommand } from "../../../tooling/gpu-stream-layout.js";
 import {
@@ -23,25 +23,9 @@ function enumeration(type: string, name: string): number {
   if (value === undefined) throw new Error(`Missing pinned C enum ${type}.${name}`);
   return value;
 }
-function publish(connection: GpuConnection, writer: LogicalAppend): void {
-  for (let steps = 0; steps < 10000; steps++) {
-    const state = writer.advance();
-    connection.slice();
-    if (connection.state.kind !== "ready") throw new Error("Native control connection closed");
-    if (state === "done") return;
-    if (state === "terminal") throw new Error("Native control stream terminated");
-  }
-  throw new Error("Native control stream did not progress");
-}
 function send(connection: GpuConnection, bytes: Uint8Array): void {
-  const writer = new LogicalAppend(connection.commands, bytes);
-  let completed = false;
-  try {
-    publish(connection, writer);
-    completed = true;
-  } finally {
-    if (!completed) writer.cancel();
-  }
+  if (publishReplayed(connection, bytes) === "terminal")
+    throw new Error("Native control connection closed");
 }
 function record(connection: GpuConnection, name: string, input: unknown) {
   send(connection, encodeGpuCommand(gpuStream, name, input));

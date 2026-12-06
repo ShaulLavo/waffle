@@ -5,9 +5,9 @@ import {
   atomicsLoad,
   atomicsCompareExchange,
   atomicsAdd,
+  BigIntConstructor,
 } from "../proc/intrinsics/core.ts";
 import {
-  BigIntConstructor,
   SharedArrayBufferConstructor,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.ts";
