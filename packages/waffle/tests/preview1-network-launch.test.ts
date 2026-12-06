@@ -18,6 +18,13 @@ import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/worker.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 import { socketModule, scriptedSocket } from "./preview1-socket-support.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 function launchReservations(bounded: boolean) {
   if (!bounded) return testReservations();
@@ -33,7 +40,6 @@ const startError = { post: "EIO", link: "EIO", "host-call": "ENOEXEC", budget: "
 
 for (const failure of [false, "post", "link", "host-call", "budget"] as const)
   test(`broker-owned generic launch transfers only cloneable socket data, startup failure=${failure}`, async () => {
-    const originalWorker = globalThis.Worker;
     const workers: NodeWorker[] = [];
     const lanes: ReturnType<typeof connectTestVfsIdentity>[] = [];
     const requests: RuntimeWorkerRequest[] = [];
@@ -161,7 +167,16 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       descriptors,
       fallback: { export: unavailable, import: unavailable, discard: unavailable },
     });
-    globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
+    const restoreWorker = swapGlobalWorker(EmbeddingWorker);
+    const disarm = onAbandonedTest(async () => {
+      restoreWorker();
+      await Promise.all(workers.map((worker) => worker.terminate()));
+      network.dispose();
+      await networkOwner.dispose();
+      descriptors.dispose();
+      lanes.forEach((lane) => lane.dispose());
+      reservations.dispose();
+    });
     try {
       await broker.adoptRuntimeRoot(root, { memory: [], output: (_fd, data) => output.push(data) });
       const parent = new WorkerProcessClient({
@@ -200,6 +215,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       if (!failure) expect(Buffer.concat(output).toString()).toBe("waffle echo\n");
       if (!failure) expect(diagnostics).toEqual([]);
     } finally {
+      disarm();
       await broker.dispose();
       await Promise.all(workers.map((worker) => worker.terminate()));
       network.dispose();
@@ -207,7 +223,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       descriptors.dispose();
       lanes.forEach((lane) => lane.dispose());
       reservations.dispose();
-      globalThis.Worker = originalWorker;
+      restoreWorker();
     }
   });
 

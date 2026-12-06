@@ -1,6 +1,11 @@
 import { bytes, type RuntimeReservations } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { startFixtureChild } from "./fixtures/browser-process-child.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import { TaggedCells, controlLoad } from "../proc/control.js";
 import {
   collectDirectoryJob,
@@ -43,6 +48,8 @@ import {
 } from "./vfs-test-fs.js";
 import { revokeVfsIdentity as revokeFilesystem, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createSignalState, type SignalTransport } from "../proc/signals.js";
+
+useGlobalWorkerRestore();
 import {
   OutcomeCell,
   claimOutcome,
@@ -1373,7 +1380,6 @@ test("reentrant disposal shares one promise and stops each consumer once", async
 
 for (const terminal of ["cleanup-error", "exit", "error"] as const)
   test(`generic child ${terminal} reports cleanup diagnostics without inventing an acknowledgement`, async () => {
-    const previousWorker = globalThis.Worker;
     const workers: FakeWorker[] = [],
       channels: MessagePort[] = [],
       diagnostics: unknown[] = [];
@@ -1394,7 +1400,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
         this.onmessage?.({ data } as MessageEvent);
       }
     }
-    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const restoreWorker = swapGlobalWorker(FakeWorker);
     const { identities, table, registry } = interruptibleFixtureProcesses();
     let releaseFence!: () => void,
       reaped = 0;
@@ -1458,7 +1464,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
         await broker.dispose();
       } finally {
         for (const port of channels) port.close();
-        globalThis.Worker = previousWorker;
+        restoreWorker();
       }
     }
   });
@@ -1617,7 +1623,6 @@ test("broker disposal does not await a controller startup diagnostic that never 
 for (const failure of ["first-import", "error-event", "running-error"] as const)
   test(`generic child ${failure} preserves startup versus execution failure`, async () => {
     const { failFirstWorkerImport } = await import("./first-worker-import.js");
-    const previousWorker = globalThis.Worker;
     const workers: FakeWorker[] = [],
       ports: MessagePort[] = [];
     class FakeWorker {
@@ -1636,7 +1641,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
         this.onmessage?.({ data } as MessageEvent);
       }
     }
-    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const restoreWorker = swapGlobalWorker(FakeWorker);
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities),
       registry = new ExecutableRegistry();
@@ -1698,7 +1703,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
         await broker.dispose();
       } finally {
         for (const port of ports) port.close();
-        globalThis.Worker = previousWorker;
+        restoreWorker();
       }
     }
   });
@@ -1758,8 +1763,7 @@ for (const activation of ["lazy", "eager"] as const)
       const contexts = new Map<number, import("../proc/types.js").ProcessContext>();
       const diagnostics: unknown[] = [],
         ports: MessagePort[] = [];
-      const previousWorker = globalThis.Worker,
-        workers = new Map<number, FakeWorker>(),
+      const workers = new Map<number, FakeWorker>(),
         requests = new Map<number, import("../browser/worker.js").RuntimeWorkerRequest>();
       const processOwner = inProcessOwner();
       class FakeWorker {
@@ -1782,12 +1786,13 @@ for (const activation of ["lazy", "eager"] as const)
       const tables: DescriptorTable[] = [];
       let reader: PipeEndpoint | undefined,
         cleaned = false;
+      let restoreWorker = () => {};
       const cleanup = async () => {
         if (cleaned) return;
         cleaned = true;
         releaseModule();
         // Restore global state before any asynchronous fence, including after a test timeout.
-        globalThis.Worker = previousWorker;
+        restoreWorker();
         try {
           for (const descriptors of tables) descriptors.dispose();
           reader?.close();
@@ -1797,7 +1802,7 @@ for (const activation of ["lazy", "eager"] as const)
         }
       };
       regressionCleanups.push(cleanup);
-      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      restoreWorker = swapGlobalWorker(FakeWorker);
       const broker = new BrowserProcessBroker({
         processOwnerWorker: processOwner.source,
         reservations: testReservations(),
@@ -1972,7 +1977,6 @@ for (const completion of [
   "dispose",
 ] as const) {
   test(`generic child ${completion} waits for adapter quiescence before confirmation and physical termination`, async () => {
-    const previousWorker = globalThis.Worker;
     const workers: FakeWorker[] = [],
       channels: MessagePort[] = [];
     const events: string[] = [];
@@ -2006,7 +2010,13 @@ for (const completion of [
         this.onmessage?.({ data } as MessageEvent);
       }
     }
-    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const restoreWorker = swapGlobalWorker(FakeWorker);
+    const disarm = onAbandonedTest(() => {
+      releaseAdapter();
+      releaseFilesystem();
+      releaseControllerFilesystem();
+      for (const port of channels) port.close();
+    });
     const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
       processOwnerWorker: inProcessOwner().source,
@@ -2120,6 +2130,7 @@ for (const completion of [
         expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
       }
     } finally {
+      disarm();
       releaseAdapter();
       releaseFilesystem();
       releaseControllerFilesystem();
@@ -2128,7 +2139,7 @@ for (const completion of [
         await (disposing ?? broker.dispose());
       } finally {
         for (const port of channels) port.close();
-        globalThis.Worker = previousWorker;
+        restoreWorker();
       }
     }
   });
@@ -2141,7 +2152,6 @@ for (const [ending, started] of [
   ["suspended", false],
 ] as const)
   test(`a ${ending} guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
-    const previousWorker = globalThis.Worker;
     const events: string[] = [];
     const workers: FakeWorker[] = [];
     const channels: MessagePort[] = [];
@@ -2160,7 +2170,7 @@ for (const [ending, started] of [
         events.push("terminate");
       }
     }
-    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const restoreWorker = swapGlobalWorker(FakeWorker);
     const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
       processOwnerWorker: inProcessOwner().source,
@@ -2222,7 +2232,7 @@ for (const [ending, started] of [
         await broker.dispose();
       } finally {
         for (const port of channels) port.close();
-        globalThis.Worker = previousWorker;
+        restoreWorker();
       }
     }
   });
@@ -3391,20 +3401,21 @@ async function until(condition: () => boolean) {
 }
 
 test("consumer roots construct single-use workers without idle residency", async () => {
-  const original = globalThis.Worker;
   const created: { url: string; stopped: number }[] = [];
-  globalThis.Worker = class {
-    onmessage = null;
-    onerror = null;
-    readonly entry: { url: string; stopped: number };
-    constructor(url: string) {
-      this.entry = { url, stopped: 0 };
-      created.push(this.entry);
-    }
-    terminate() {
-      this.entry.stopped++;
-    }
-  } as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(
+    class {
+      onmessage = null;
+      onerror = null;
+      readonly entry: { url: string; stopped: number };
+      constructor(url: string) {
+        this.entry = { url, stopped: 0 };
+        created.push(this.entry);
+      }
+      terminate() {
+        this.entry.stopped++;
+      }
+    },
+  );
   try {
     const identities = new ProcessIdentityAllocator();
     const broker = new BrowserProcessBroker({
@@ -3431,7 +3442,7 @@ test("consumer roots construct single-use workers without idle residency", async
     expect(created).toHaveLength(2);
     expect(() => broker.takeWorker("root.js")).toThrow(/disposed/);
   } finally {
-    globalThis.Worker = original;
+    restoreWorker();
   }
 });
 
@@ -3520,8 +3531,7 @@ for (const bounded of [false, true])
         };
       });
       const reservations = ledger.openRuntime(platform);
-      const previousWorker = globalThis.Worker,
-        workers: ReceiptWorker[] = [],
+      const workers: ReceiptWorker[] = [],
         ports: MessagePort[] = [];
       class ReceiptWorker extends EventTarget {
         request?: import("../browser/worker.js").RuntimeWorkerRequest;
@@ -3587,8 +3597,9 @@ for (const bounded of [false, true])
           }),
       });
       const { root, messages, descriptors, client } = pipeClientFixture(identities);
+      let restoreWorker = () => {};
       try {
-        globalThis.Worker = ReceiptWorker as unknown as typeof Worker;
+        restoreWorker = swapGlobalWorker(ReceiptWorker);
         await broker.adoptRuntimeRoot(root, { memory: [] });
         const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
         const worker = workers[0]!,
@@ -3616,7 +3627,7 @@ for (const bounded of [false, true])
         expect(openB.byteLength).toBe(64);
         successor.dispose();
       } finally {
-        globalThis.Worker = previousWorker;
+        restoreWorker();
         descriptors.dispose();
         await broker.dispose();
         for (const port of ports) port.close();

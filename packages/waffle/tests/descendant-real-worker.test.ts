@@ -37,6 +37,14 @@ import {
 import { leb, section, text } from "./fixtures/publication-wasm.js";
 import type { DescendantWorkerRequest } from "./fixtures/descendant-real-worker.js";
 import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 // Use the existing TypeScript Wasm encoder: _start marks actual guest entry; fd_read
 // has a real Wasm call body, so the input assertion goes through the production WASI ABI.
@@ -125,9 +133,9 @@ function recordNotice(message: unknown, notices: Notice[], notify: () => void): 
 }
 
 async function fixture() {
-  const previousWorker = globalThis.Worker;
   const workers: ObservedWorkerRecord[] = [];
-  class ObservedWorker extends previousWorker {
+  const owners: Worker[] = [];
+  class ObservedWorker extends realGlobalWorker {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
       const closed = Promise.withResolvers<void>();
@@ -179,7 +187,11 @@ async function fixture() {
     table,
     registry,
     // The owner Worker stays out of the observed guest Workers.
-    processOwnerWorker: ownerWorker(previousWorker),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity);
@@ -236,15 +248,29 @@ async function fixture() {
   const descriptors = new DescriptorTable();
   let attachment: TerminalAttachment | undefined;
   let unsubscribe = () => {};
+  let restoreWorker = () => {};
   function releaseResources() {
     for (const port of ports) port.close();
     descriptors.dispose();
     attachment?.dispose();
     display.close("disposed");
     members.clear();
-    globalThis.Worker = previousWorker;
+    restoreWorker();
   }
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    fence.resolve();
+    for (const index of [4, 5]) {
+      Atomics.store(markers, index, 1);
+      Atomics.notify(markers, index);
+    }
+    unsubscribe();
+    for (const owner of owners) owner.terminate();
+    for (const record of workers) if (!record.isClosed) record.worker.terminate();
+    releaseResources();
+  });
   async function dispose() {
+    disarm();
     fence.resolve();
     for (const index of [4, 5]) {
       Atomics.store(markers, index, 1);
@@ -315,7 +341,7 @@ async function fixture() {
     await (await broker.ready()).start(pid);
     return { pid, transport };
   }
-  globalThis.Worker = ObservedWorker;
+  restoreWorker = swapGlobalWorker(ObservedWorker);
   try {
     const rootOptions: RuntimeRootOptions = {
       memory: [],

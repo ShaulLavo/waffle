@@ -1,8 +1,9 @@
 import { Worker as NodeWorker } from "node:worker_threads";
+import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js";
 import { nodeWorkerTransfers } from "./node-worker-transfers.js";
 
 export function installExecNodeWorkers(): () => void {
-  const previous = globalThis.Worker;
+  const created = new Set<NodeWorker>();
   class HostWorker {
     onmessage: ((event: { data: unknown }) => void) | null = null;
     onerror: ((event: { message: string; error: Error; preventDefault(): void }) => void) | null =
@@ -11,6 +12,8 @@ export function installExecNodeWorkers(): () => void {
     stopping?: Promise<void>;
     constructor(url: string | URL) {
       this.native = new NodeWorker(typeof url === "string" ? new URL(url) : url);
+      created.add(this.native);
+      this.native.on("exit", () => created.delete(this.native));
       this.native.on("message", (data) => this.onmessage?.({ data }));
       this.native.on("error", (error) => {
         const fault = error instanceof Error ? error : new Error(String(error));
@@ -21,11 +24,16 @@ export function installExecNodeWorkers(): () => void {
       this.native.postMessage(message, nodeWorkerTransfers(transfer));
     }
     terminate(): Promise<void> {
+      created.delete(this.native);
       return (this.stopping ??= this.native.terminate().then(() => {}));
     }
   }
-  globalThis.Worker = HostWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(HostWorker);
+  const disarm = onAbandonedTest(() =>
+    Promise.all(Array.from(created, (worker) => worker.terminate())),
+  );
   return () => {
-    globalThis.Worker = previous;
+    disarm();
+    restoreWorker();
   };
 }

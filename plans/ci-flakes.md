@@ -914,5 +914,12 @@ kept. The test alone on one core shared with four `stress-ng` workers passed 3 o
 `until` cap fails cleanly at about 1 s, and both 100-run loads passed. The removed 1 s waits made a
 timeout under load plausible, but that is not proven.
 
-Other test files swap `globalThis.Worker` the same way and restore it only in `finally`. They have
-the same hang after a timeout. A shared restore mechanism for them is the next change.
+Other test files and shared fixtures under `packages/waffle/tests/` swapped `globalThis.Worker`
+the same way and restored it only in `finally`. `tests/helpers/global-worker.ts` now owns the
+captured real `Worker` descriptor, a stack of active swaps and abandonment cleanups for real
+Workers, ports and spies; `tests/helpers/test-worker.ts` exports `useGlobalWorkerRestore()` so each
+test file registers its own `afterEach` drain without a load-time helper hook. Every in-process
+test file and shared fixture now swaps through that helper (including `process-replacement.test.ts`),
+and `tests/global-worker-restore.test.ts` covers abandonment, nested and out-of-order swaps,
+`defineProperty` restores and an AST guard against direct `globalThis.Worker` mutations or missing
+restore hooks.

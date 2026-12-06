@@ -27,6 +27,14 @@ import type { OwnerPageMessage } from "../proc/owner/service.ts";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.ts";
 import { OutcomeCell, readOutcome } from "../proc/outcome.ts";
 import { testReservations } from "../tests/fixtures/shared-memory-platform.ts";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 async function settleDisposal(disposal: Promise<void>, expectedFailure: boolean): Promise<void> {
   try {
@@ -50,7 +58,6 @@ for (const mode of [
   "runtime-terminated",
 ] as const) {
   test(`observation survives logical collection before native return: ${mode}`, async () => {
-    const previousWorker = globalThis.Worker;
     const workers: Worker[] = [];
     const ports: MessagePort[] = [];
     const stop = Promise.withResolvers<void>();
@@ -71,7 +78,7 @@ for (const mode of [
     const acquisition = mode.startsWith("initial-") || mode.startsWith("runtime-");
     const stopFailure = mode === "throw-stop" || mode === "reject-stop";
     const failure = new Error("test native stop failed");
-    class DelayedStopWorker extends previousWorker {
+    class DelayedStopWorker extends realGlobalWorker {
       constructor(url: string | URL, options?: WorkerOptions) {
         super(url, options);
         workers.push(this);
@@ -173,8 +180,21 @@ for (const mode of [
       Atomics.notify(gate, index);
     };
     let disposal: Promise<void> | undefined;
+    let restoreWorker = () => {};
+    const disarm = onAbandonedTest(async () => {
+      restoreWorker();
+      release(1);
+      release(2);
+      stop.resolve();
+      tearingDown = true;
+      await Promise.all(
+        workers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+      );
+      for (const port of ports) port.close();
+      descriptors.dispose();
+    });
     try {
-      globalThis.Worker = DelayedStopWorker;
+      restoreWorker = swapGlobalWorker(DelayedStopWorker);
       await broker.adoptRuntimeRoot(root, { memory: [] });
       parent = client();
       const pid = await parent.spawnAsync(parent.pid, {
@@ -267,6 +287,7 @@ for (const mode of [
       if (mode !== "dispose-orphan")
         expect(result).toEqual({ kind: "signaled", code: 9, status: 137 });
     } finally {
+      disarm();
       release(1);
       release(2);
       stop.resolve();
@@ -275,11 +296,11 @@ for (const mode of [
       } finally {
         tearingDown = true;
         await Promise.all(
-          workers.map((worker) => Reflect.apply(previousWorker.prototype.terminate, worker, [])),
+          workers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
         );
         for (const port of ports) port.close();
         descriptors.dispose();
-        globalThis.Worker = previousWorker;
+        restoreWorker();
       }
     }
   }, 15000);

@@ -21,7 +21,9 @@ import {
 import { keptPageStartupPath, secondMountFails } from "./fixtures/kept-page-startup.js";
 import { pageReport } from "./fixtures/page-process.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
+useGlobalWorkerRestore();
 const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 
 const hung = Symbol("hung");
@@ -373,7 +375,6 @@ test("a started kernel whose ready reply was lost keeps answering, and dispose c
 test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its disk closed", async () => {
   withBrowserStorage();
   const kernel = lostReadyKernel();
-  const original = globalThis.Worker;
   class OpfsIo {
     addEventListener(): void {}
     removeEventListener(): void {}
@@ -382,12 +383,14 @@ test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its di
       kernel.events.push("opfs:stop");
     }
   }
-  globalThis.Worker = class {
-    constructor(url: string | URL) {
-      if (String(url).endsWith("#opfs-io")) return new OpfsIo();
-      return new kernel.Kernel();
-    }
-  } as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(
+    class {
+      constructor(url: string | URL) {
+        if (String(url).endsWith("#opfs-io")) return new OpfsIo();
+        return new kernel.Kernel();
+      }
+    },
+  );
   let fs: SharedFilesystem;
   try {
     fs = new SharedFilesystem({
@@ -396,7 +399,7 @@ test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its di
       worker: "https://waffle.test/fs-worker.js",
     });
   } finally {
-    globalThis.Worker = original;
+    restoreWorker();
   }
   cleanup.push(() => fs.dispose());
   expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });

@@ -37,6 +37,7 @@ import {
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { execCallerGuest, execTargetGuest, execFailureGuest } from "./exec-guest.js";
+import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js";
 
 export type ExecIntegrationMode =
   | "replace"
@@ -154,24 +155,36 @@ export async function runExecIntegration(options: {
   const notices: WorkerProcessMessage[] = [];
   let launching = "";
   const labels = new WeakMap<Worker, string>();
-  globalThis.Worker = class extends NativeWorker {
-    constructor(url: string | URL, configuration?: WorkerOptions) {
-      super(url, configuration);
-      workers.push(this);
-      labels.set(this, launching);
-      events.push(`worker:${launching}`);
-    }
-    override terminate() {
-      const complete = () => {
-        stopped.add(this);
-        events.push(`stopped:${labels.get(this)}`);
-      };
-      const pending: unknown = Reflect.apply(NativeWorker.prototype.terminate, this, []);
-      if (pending && typeof pending === "object" && "then" in pending)
-        return Promise.resolve(pending).then(complete);
-      complete();
-    }
-  };
+  const restoreWorker = swapGlobalWorker(
+    class extends NativeWorker {
+      constructor(url: string | URL, configuration?: WorkerOptions) {
+        super(url, configuration);
+        workers.push(this);
+        labels.set(this, launching);
+        events.push(`worker:${launching}`);
+      }
+      override terminate() {
+        const complete = () => {
+          stopped.add(this);
+          events.push(`stopped:${labels.get(this)}`);
+        };
+        const pending: unknown = Reflect.apply(NativeWorker.prototype.terminate, this, []);
+        if (pending && typeof pending === "object" && "then" in pending)
+          return Promise.resolve(pending).then(complete);
+        complete();
+      }
+    },
+  );
+  const stopLiveWorkers = () =>
+    Promise.all(
+      workers.filter((worker) => !stopped.has(worker)).map((worker) => worker.terminate()),
+    );
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    await stopLiveWorkers();
+    for (const port of ports) port.close();
+    reservations.dispose();
+  });
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -388,17 +401,16 @@ export async function runExecIntegration(options: {
       budgetBytes: reservations.snapshot().budgetBytes,
     };
   } finally {
+    disarm();
     try {
       await broker.dispose();
     } finally {
-      await Promise.all(
-        workers.filter((worker) => !stopped.has(worker)).map((worker) => worker.terminate()),
-      );
+      await stopLiveWorkers();
       descriptors.dispose();
       await dispatcher.close();
       for (const port of ports) port.close();
       reservations.dispose();
-      globalThis.Worker = NativeWorker;
+      restoreWorker();
     }
   }
 }

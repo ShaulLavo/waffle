@@ -11,6 +11,7 @@ import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { FilesystemSection } from "../../core/filesystem-section.js";
 import { adoptPipeRuntimeRoot } from "../threads-runtime-host.js";
+import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 
 export type SharedExecMode =
@@ -55,9 +56,9 @@ function sourceEnvironment(mode: SharedExecMode): Record<string, string> {
 
 /** Public Runtime, genuine filesystem Worker, imported PIE and gated real native return. */
 export async function sharedCallerExec(mode: SharedExecMode) {
-  const NativeWorker = globalThis.Worker;
-  const nativeTerminate = NativeWorker.prototype.terminate;
+  const nativeTerminate = realGlobalWorker.prototype.terminate;
   const workers: Worker[] = [];
+  const allWorkers: Worker[] = [];
   const stopped = new Set<Worker>();
   const stopEntered = Promise.withResolvers<void>();
   const stopGate = Promise.withResolvers<void>();
@@ -104,34 +105,37 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     throw failure;
   };
   let retiring = false;
-  globalThis.Worker = class extends NativeWorker {
-    constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      // The process owner is runtime infrastructure, not a guest image; it stays out of the counts.
-      if (options?.name === "waffle-process-owner") return;
-      workers.push(this);
-      if (String(url).endsWith("shared-caller-exec-worker.ts")) sourceWorker = workers.at(-1);
-      this.addEventListener("message", ({ data }) => {
-        if (data?.type === "replaced") {
-          beforeAcknowledge?.();
-          replaced.resolve();
-        }
-        if (data?.type !== "error") return;
-        rejected.reject(new Error(data.message));
-        sourceReady.reject(new Error(data.message));
-      });
-    }
-    override async terminate() {
-      if (!workers.includes(this)) return Reflect.apply(nativeTerminate, this, []);
-      if (this === sourceWorker && !retiring && !negative) {
-        stopEntered.resolve();
-        await stopGate.promise;
-        if (mode === "native-failure") failStop();
+  const restoreWorker = swapGlobalWorker(
+    class extends realGlobalWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        allWorkers.push(this);
+        // The process owner is runtime infrastructure, not a guest image; it stays out of the counts.
+        if (options?.name === "waffle-process-owner") return;
+        workers.push(this);
+        if (String(url).endsWith("shared-caller-exec-worker.ts")) sourceWorker = workers.at(-1);
+        this.addEventListener("message", ({ data }) => {
+          if (data?.type === "replaced") {
+            beforeAcknowledge?.();
+            replaced.resolve();
+          }
+          if (data?.type !== "error") return;
+          rejected.reject(new Error(data.message));
+          sourceReady.reject(new Error(data.message));
+        });
       }
-      await Reflect.apply(nativeTerminate, this, []);
-      stopped.add(this);
-    }
-  };
+      override async terminate() {
+        if (!workers.includes(this)) return Reflect.apply(nativeTerminate, this, []);
+        if (this === sourceWorker && !retiring && !negative) {
+          stopEntered.resolve();
+          await stopGate.promise;
+          if (mode === "native-failure") failStop();
+        }
+        await Reflect.apply(nativeTerminate, this, []);
+        stopped.add(this);
+      }
+    },
+  );
   const onMessage = (message: unknown) => {
     if (!message || typeof message !== "object" || !("type" in message)) return;
     if (message.type === "control-ready") sourceReady.resolve();
@@ -547,14 +551,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     }
   };
   let deadline: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      run(),
-      new Promise<never>((_, reject) => {
-        deadline = setTimeout(() => reject(new Error("shared exec 60 second hang cap")), 60000);
-      }),
-    ]);
-  } finally {
+  const releaseGates = () => {
     retiring = true;
     clearTimeout(deadline);
     stopGate.resolve();
@@ -564,6 +561,24 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     if (sectionActive) heldSection?.exit();
     targetGate.resolve();
     sourceWorker?.postMessage({ kind: "release" });
+  };
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    releaseGates();
+    descriptors.dispose();
+    descriptorPipe?.close();
+    for (const worker of allWorkers) await Reflect.apply(nativeTerminate, worker, []);
+  });
+  try {
+    return await Promise.race([
+      run(),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("shared exec 60 second hang cap")), 60000);
+      }),
+    ]);
+  } finally {
+    disarm();
+    releaseGates();
     try {
       const disposing = runtime?.dispose();
       const expectRejection = debt && faulted;
@@ -573,7 +588,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       descriptors.dispose();
       descriptorPipe?.close();
       await stopRemainingWorkers();
-      globalThis.Worker = NativeWorker;
+      restoreWorker();
     }
     assert.equal(stopped.size, workers.length);
     if (!debt || mode === "adapter-handle-failure" || mode === "adapter-before-worker-failure")
