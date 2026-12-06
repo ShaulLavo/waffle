@@ -807,7 +807,7 @@ export class VfsWorkerHostClient {
       signal?.removeEventListener("abort", onAbort);
       closing = (async () => {
         const it = await opened?.catch(() => undefined);
-        if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
+        if (it !== undefined) await this.callRemote(it, "return", []).catch(() => undefined);
         return { done: true as const, value: undefined };
       })();
       return closing;

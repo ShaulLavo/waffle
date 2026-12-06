@@ -29,18 +29,28 @@ interface DeferredReply {
   readonly deliver: () => void;
 }
 
-/** Real filesystem worker wrapped to record objectCall RPCs and optionally delay or hook watch opens. */
+/** Real filesystem worker wrapped to record objectCall RPCs and optionally delay or hook RPCs. */
 function createRecordingWorker() {
   const real = new Worker(new URL("../browser/fs-worker.ts", import.meta.url), {
     type: "module",
     name: "waffle-fs-recording",
   });
   const calls: RecordedCall[] = [];
-  const heldWatchIds = new Set<number>();
-  let holdNextWatch = false;
+  const heldMethods = new Set<string>();
+  const heldIds = new Map<number, string>();
+  const deferredByMethod = new Map<
+    string,
+    ReturnType<typeof Promise.withResolvers<DeferredReply>>
+  >();
   let onWatchPost: (() => void) | undefined;
-  let heldReply: DeferredReply | undefined;
-  let onHeldReply: (() => void) | undefined;
+  const slotFor = (method: string) => {
+    let slot = deferredByMethod.get(method);
+    if (!slot) {
+      slot = Promise.withResolvers<DeferredReply>();
+      deferredByMethod.set(method, slot);
+    }
+    return slot;
+  };
   const recordCall = (message: unknown) => {
     if (typeof message !== "object" || message === null || !("type" in message)) return;
     const req = message as {
@@ -52,11 +62,8 @@ function createRecordingWorker() {
       return;
     }
     calls.push({ id: req.id, method: req.method });
+    if (heldMethods.delete(req.method)) heldIds.set(req.id, req.method);
     if (req.method !== "watch") return;
-    if (holdNextWatch) {
-      holdNextWatch = false;
-      heldWatchIds.add(req.id);
-    }
     const hook = onWatchPost;
     onWatchPost = undefined;
     hook?.();
@@ -76,15 +83,13 @@ function createRecordingWorker() {
   };
   real.onmessage = (event: MessageEvent) => {
     const data = event.data as { readonly id?: number } | null;
-    if (data && typeof data.id === "number" && heldWatchIds.has(data.id)) {
-      heldWatchIds.delete(data.id);
-      heldReply = {
+    const heldMethod = data && typeof data.id === "number" ? heldIds.get(data.id) : undefined;
+    if (heldMethod !== undefined) {
+      heldIds.delete(data!.id!);
+      slotFor(heldMethod).resolve({
         event,
         deliver: () => wrapper.onmessage?.(event),
-      };
-      const notify = onHeldReply;
-      onHeldReply = undefined;
-      notify?.();
+      });
       return;
     }
     wrapper.onmessage?.(event);
@@ -94,23 +99,13 @@ function createRecordingWorker() {
   return {
     worker: () => wrapper as unknown as Worker,
     calls,
-    holdNextWatchReply(hook?: () => void) {
-      holdNextWatch = true;
-      onWatchPost = hook;
+    holdNextReply(method: string, hook?: () => void) {
+      deferredByMethod.delete(method);
+      heldMethods.add(method);
+      if (method === "watch") onWatchPost = hook;
     },
-    waitForHeldReply(): Promise<DeferredReply> {
-      if (heldReply) {
-        const reply = heldReply;
-        heldReply = undefined;
-        return Promise.resolve(reply);
-      }
-      return new Promise((resolve) => {
-        onHeldReply = () => {
-          const reply = heldReply!;
-          heldReply = undefined;
-          resolve(reply);
-        };
-      });
+    waitForHeldReply(method: string): Promise<DeferredReply> {
+      return slotFor(method).promise;
     },
   };
 }
@@ -191,18 +186,23 @@ test("reentered return during watch send waits for open and sends one return RPC
   const watch = root.watch()[Symbol.asyncIterator]();
   let reentered: Promise<IteratorResult<unknown>> | undefined;
   let reenteredSettled = false;
-  recorded.holdNextWatchReply(() => {
+  recorded.holdNextReply("watch", () => {
     reentered = watch.return?.().then((result) => {
       reenteredSettled = true;
       return result;
     });
   });
+  recorded.holdNextReply("return");
   const reading = watch.next();
-  const reply = await recorded.waitForHeldReply();
+  const watchReply = await recorded.waitForHeldReply("watch");
   await reported();
   expect(reentered).toBeDefined();
   expect(reenteredSettled).toBe(false);
-  reply.deliver();
+  watchReply.deliver();
+  const returnReply = await recorded.waitForHeldReply("return");
+  await reported();
+  expect(reenteredSettled).toBe(false);
+  returnReply.deliver();
   expect(await Promise.all([reentered, reading])).toEqual([
     { done: true, value: undefined },
     { done: true, value: undefined },
@@ -211,7 +211,7 @@ test("reentered return during watch send waits for open and sends one return RPC
   expect(unhandled).toEqual([]);
 });
 
-test("concurrent abort, returns, and reads during a delayed open send one return RPC", async () => {
+test("concurrent abort, returns, and reads during a delayed open wait for one return RPC", async () => {
   const unhandled = unhandledRejections();
   const recorded = createRecordingWorker();
   const filesystem = new SharedFilesystem({ storage: "memory", worker: recorded.worker });
@@ -222,14 +222,27 @@ test("concurrent abort, returns, and reads during a delayed open send one return
   recorded.calls.length = 0;
   const controller = new AbortController();
   const watch = root.watch({ signal: controller.signal })[Symbol.asyncIterator]();
-  recorded.holdNextWatchReply();
-  const firstRead = watch.next();
-  const reply = await recorded.waitForHeldReply();
+  recorded.holdNextReply("watch");
+  recorded.holdNextReply("return");
+  const settled = [false, false, false, false];
+  const track = <T>(promise: Promise<T> | undefined, index: number) =>
+    promise?.then((value) => {
+      settled[index] = true;
+      return value;
+    });
+  const firstRead = track(watch.next(), 0);
+  const watchReply = await recorded.waitForHeldReply("watch");
   controller.abort();
-  const firstReturn = watch.return?.();
-  const secondReturn = watch.return?.();
-  const laterRead = watch.next();
-  reply.deliver();
+  const firstReturn = track(watch.return?.(), 1);
+  const secondReturn = track(watch.return?.(), 2);
+  const laterRead = track(watch.next(), 3);
+  await reported();
+  expect(settled).toEqual([false, false, false, false]);
+  watchReply.deliver();
+  const returnReply = await recorded.waitForHeldReply("return");
+  await reported();
+  expect(settled).toEqual([false, false, false, false]);
+  returnReply.deliver();
   expect(await Promise.all([firstRead, firstReturn, secondReturn, laterRead])).toEqual([
     { done: true, value: undefined },
     { done: true, value: undefined },
