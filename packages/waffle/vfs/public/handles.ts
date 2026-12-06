@@ -5,12 +5,10 @@ import type { FileStageHandle } from "../diskfs/stages.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { VfsEngine } from "../engine.js";
 import type { VfsOpenFile, VfsRevisionReader } from "../ofd.js";
-import type { VfsRootedFilesystem } from "../rooted.js";
+import { readBoundedBytes, validateReadFileMaxBytes, type VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
-  DEFAULT_READ_FILE_MAX_BYTES,
-  MAX_READ_FILE_MAX_BYTES,
   ROOT_CALLER,
   type BytePath,
   type CommitReceipt,
@@ -1520,17 +1518,15 @@ async function readExternalLinkedFile(
   entryVersion: string,
   requestedMaxBytes?: number,
 ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
-  const maxBytes = requestedMaxBytes ?? DEFAULT_READ_FILE_MAX_BYTES;
-  if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_READ_FILE_MAX_BYTES) {
-    throw new VfsErrnoError(Errno.EINVAL, `Invalid maxBytes (${maxBytes})`);
-  }
+  const maxBytes = validateReadFileMaxBytes(requestedMaxBytes);
   const reader = await openExternalRevisionReader(driver, targetIno);
   try {
-    if (reader.size > BigInt(maxBytes)) {
-      throw new VfsErrnoError(Errno.ERANGE, "Linked file exceeds maxBytes");
-    }
-    const bytes = new Uint8Array(Number(reader.size));
-    if (bytes.byteLength > 0) await reader.read(bytes, 0n);
+    const bytes = await readBoundedBytes(
+      reader.size,
+      maxBytes,
+      (buf) => reader.read(buf, 0n),
+      "Linked file exceeds maxBytes",
+    );
     return {
       bytes,
       version: {
