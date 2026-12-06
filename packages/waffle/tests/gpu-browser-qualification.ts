@@ -3,6 +3,7 @@ import { navigateTestPage } from "../testing/browser-navigation.js";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import type { Browser, Page } from "playwright";
+import { launchTracked } from "../testing/browser-processes.js";
 import {
   BrowserRunnerLifecycle,
   browserBundle,
@@ -40,13 +41,17 @@ export class GpuQualificationLifecycle extends BrowserRunnerLifecycle {
   override async launch(engine: Engine): Promise<Browser> {
     if (engine !== "chromium") return super.launch(engine);
     if (this.gpuCleaning || !this.scratch) throw new Error("Qualification runner is not live");
-    const creation = engines.chromium.launch({
-      headless: true,
-      args: swiftShaderArgs,
-      downloadsPath: this.scratch,
-      tracesDir: this.scratch,
-    });
-    const owner = { creation, stopped: false };
+    const { creation, processes } = launchTracked(
+      "chromium",
+      {
+        headless: true,
+        args: swiftShaderArgs,
+        downloadsPath: this.scratch,
+        tracesDir: this.scratch,
+      },
+      (options) => engines.chromium.launch(options),
+    );
+    const owner = { creation, processes, stopped: false };
     this.softwareBrowsers.add(owner);
     const browser = await creation;
     if (this.gpuCleaning) throw new Error("Qualification runner stopped during launch");

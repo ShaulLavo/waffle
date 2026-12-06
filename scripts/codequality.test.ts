@@ -279,7 +279,7 @@ test("CLI leads with a 3 to 25 regression hidden below unchanged maximum, P95 an
     expect(comparison.changes.matched[0]).toMatchObject({
       before: { name: "hiddenRegression", cognitive: 3, cyclomatic: 4 },
       after: { name: "hiddenRegression", cognitive: 25, cyclomatic: 26 },
-      evidence: "unique-name-and-unchanged-start-line",
+      evidence: "unchanged-declaration-line",
     });
     expect(comparison.changes.currentOnly).toEqual([]);
     expect(comparison.changes.baseOnly).toEqual([]);
@@ -424,6 +424,372 @@ test("CLI includes staged, unstaged and untracked source without treating moveme
 function reasons(entries: ChangeSummary["currentOnly"], path: string) {
   return entries.filter((item) => item.entry.path === path).map((item) => item.reason);
 }
+
+test("CLI keeps real additions and removals apart when Git preserves only a declaration line", () => {
+  fixture((root) => {
+    const lines = (...source: string[]) => `${source.join("\n")}\n`;
+    writeFileSync(
+      join(root, "classes.ts"),
+      lines(
+        "export class FileReader {",
+        "  constructor(path: string) {",
+        "    if (path) this.path = path;",
+        "  }",
+        '  path = "";',
+        "}",
+        "export class Keep {",
+        "  constructor() {}",
+        "}",
+      ),
+    );
+    writeFileSync(
+      join(root, "scopes.ts"),
+      lines(
+        "export function parent() {",
+        "function evaluate(",
+        "  path: string,",
+        "): number {",
+        "  return path ? path.length : 0;",
+        "}",
+        "return evaluate;",
+        "}",
+      ),
+    );
+    // Git puts the removed and the added constructor in one hunk; cccc omits both classes.
+    writeFileSync(
+      join(root, "adjacent.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = "";',
+        "  constructor(path: string) {",
+        "    if (path) this.path = path;",
+        "  } }",
+        "export class SocketWriter {",
+        "  port = 0;",
+        "}",
+      ),
+    );
+    const base = commitFixture(root);
+    writeFileSync(
+      join(root, "adjacent.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = ""; }',
+        "export class SocketWriter extends EventTarget {",
+        "  constructor(port: number) {",
+        "    super();",
+        "  }",
+        "  port = 0;",
+        "}",
+      ),
+    );
+    writeFileSync(
+      join(root, "classes.ts"),
+      lines(
+        "export class FileReader {",
+        '  path = "";',
+        "}",
+        "export class Keep {",
+        "  constructor() {}",
+        "}",
+        "export class SocketWriter {",
+        "  constructor(port: number) {}",
+        "}",
+      ),
+    );
+    writeFileSync(
+      join(root, "scopes.ts"),
+      lines(
+        "export function parent() {",
+        "function sibling() {",
+        "function evaluate(",
+        "  port: number,",
+        "): number {",
+        "  return port;",
+        "}",
+        "return evaluate;",
+        "}",
+        "return sibling;",
+        "}",
+      ),
+    );
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const { changes }: Comparison = JSON.parse(result.stdout);
+    const rows = (entries: ChangeSummary["currentOnly"]) =>
+      entries.map(({ entry, reason }) => [entry.path, entry.name, entry.line, reason]);
+    expect(
+      changes.matched.map(({ before, after }) => [
+        before.path,
+        before.name,
+        before.line,
+        after.line,
+      ]),
+    ).toEqual([
+      ["classes.ts", "constructor", 8, 5],
+      ["scopes.ts", "parent", 1, 1],
+    ]);
+    expect(rows(changes.baseOnly)).toEqual([
+      ["adjacent.ts", "constructor", 3, "changed-declaration"],
+      ["classes.ts", "constructor", 2, "no-counterpart"],
+      ["scopes.ts", "evaluate", 2, "no-counterpart"],
+    ]);
+    expect(rows(changes.currentOnly)).toEqual([
+      ["adjacent.ts", "constructor", 4, "changed-declaration"],
+      ["classes.ts", "constructor", 8, "no-counterpart"],
+      ["scopes.ts", "sibling", 2, "no-counterpart"],
+      ["scopes.ts", "evaluate", 3, "unmatched-parent"],
+    ]);
+  });
+});
+
+test("CLI does not pair a repeated method name that Git keeps while it moves to another class", () => {
+  fixture((root) => {
+    const write = (name: string, source: readonly string[]) =>
+      writeFileSync(join(root, name), `${source.join("\n")}\n`);
+    const method = ["  run() {", "    return 1;", "  }", "}"];
+    const directoryReader = ["export class DirectoryReader {", "  run() {", "    return 2;"].concat(
+      "  }",
+      "}",
+    );
+    const fileReader = ["export class FileReader {", '  path = "";', "  size = 0;"];
+    write("owners.ts", fileReader.concat(method, directoryReader));
+    // A header edit keeps each class name, so the constructors keep their owners.
+    const writer = ["export class Writer {", "  constructor() {}", "}"];
+    write("headers.ts", ["export class Reader {", "  constructor() {}", "}"].concat(writer));
+    const base = commitFixture(root);
+    const socketWriter = ["}", "export class SocketWriter {", "  port = 0;", "  open = false;"];
+    write("owners.ts", fileReader.concat(socketWriter, method, directoryReader));
+    write(
+      "headers.ts",
+      ["export class Reader extends EventTarget {", "  constructor() {}", "}"].concat(writer),
+    );
+    const patch = git(root, ["diff", "--unified=0", base, "--", "owners.ts"]);
+    // Git keeps the moved method's lines and reports only the inserted class boundary.
+    expect(patch).toContain("@@ -3,0 +4,4 @@");
+    expect(patch.split("\n").filter((line) => /^[-+](?![-+]{2} )/.test(line))).toEqual([
+      "+}",
+      "+export class SocketWriter {",
+      "+  port = 0;",
+      "+  open = false;",
+    ]);
+
+    const result = runCli(root, ["--base", base, "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const { changes }: Comparison = JSON.parse(result.stdout);
+    const rows = (entries: ChangeSummary["currentOnly"]) =>
+      entries.map(({ entry, reason }) => [entry.path, entry.name, entry.line, reason]);
+    expect(
+      changes.matched.map(({ before, after }) => [
+        before.path,
+        before.name,
+        before.line,
+        after.line,
+      ]),
+    ).toEqual([
+      ["headers.ts", "constructor", 2, 2],
+      ["headers.ts", "constructor", 5, 5],
+      ["owners.ts", "run", 9, 13],
+    ]);
+    expect(rows(changes.baseOnly)).toEqual([["owners.ts", "run", 4, "unmatched-owner"]]);
+    expect(rows(changes.currentOnly)).toEqual([["owners.ts", "run", 8, "unmatched-owner"]]);
+  });
+});
+
+/** Compare one edited file through real Git and cccc, as name and line rows. */
+function changeRows(root: string, base: string) {
+  const result = runCli(root, ["--base", base, "--json"]);
+  expect(result.exitCode).toBe(0);
+  expect(result.stderr).toBe("");
+  const { changes }: Comparison = JSON.parse(result.stdout);
+  const rows = (entries: ChangeSummary["currentOnly"]) =>
+    entries.map(({ entry, reason }) => [entry.name, entry.line, reason]);
+  return {
+    matched: changes.matched.map(({ before, after }) => [before.name, before.line, after.line]),
+    baseOnly: rows(changes.baseOnly),
+    currentOnly: rows(changes.currentOnly),
+  };
+}
+
+function writeLines(root: string, name: string, source: readonly string[]) {
+  writeFileSync(join(root, name), `${source.join("\n")}\n`);
+}
+
+const movedOwner = (lines: number[]) => ({
+  matched: [],
+  baseOnly: lines.map((line) => ["run", line, "unmatched-owner"]),
+  currentOnly: lines.map((line) => ["run", line, "unmatched-owner"]),
+});
+
+test("CLI does not pair members of objects that swap names above an unchanged opening brace", () => {
+  fixture((root) => {
+    const body = (value: number) => [
+      "  {",
+      "    run() {",
+      `      return ${value};`,
+      "    },",
+      "  };",
+    ];
+    const objects = (first: string, second: string) =>
+      [`export const ${first} =`].concat(body(1), `export const ${second} =`, body(2));
+    writeLines(root, "objects.ts", objects("first", "second"));
+    const base = commitFixture(root);
+    writeLines(root, "objects.ts", objects("second", "first"));
+    expect(changeRows(root, base)).toEqual(movedOwner([3, 9]));
+  });
+});
+
+for (const wrapper of ["satisfies Handler", "as const"]) {
+  test(`CLI does not pair members of objects that swap names above an unchanged \`} ${wrapper}\``, () => {
+    fixture((root) => {
+      const body = (value: number) => [
+        "  {",
+        "    run() {",
+        `      return ${value};`,
+        "    },",
+        `  } ${wrapper};`,
+      ];
+      const objects = (first: string, second: string) =>
+        [`export const ${first} =`].concat(body(1), `export const ${second} =`, body(2));
+      writeLines(root, "objects.ts", objects("reader", "writer"));
+      const base = commitFixture(root);
+      writeLines(root, "objects.ts", objects("writer", "reader"));
+      expect(changeRows(root, base)).toEqual(movedOwner([3, 9]));
+    });
+  });
+}
+
+test("CLI pairs wrapped assigned functions only while their assignment target keeps its text", () => {
+  fixture((root) => {
+    const assignments = (first: string) => [
+      "export function A() {}",
+      "export function B() {}",
+      `${first}.prototype.run =`,
+      "  function run() { return 1; } as Run;",
+      "B.prototype.run =",
+      "  (function run() { return 2; })!;",
+    ];
+    writeLines(root, "prototypes.ts", assignments("A"));
+    const base = commitFixture(root);
+    writeLines(root, "prototypes.ts", assignments("C"));
+    expect(changeRows(root, base)).toEqual({
+      matched: [
+        ["A", 1, 1],
+        ["B", 2, 2],
+        ["run", 6, 6],
+      ],
+      baseOnly: [["run", 4, "unmatched-owner"]],
+      currentOnly: [["run", 4, "unmatched-owner"]],
+    });
+  });
+});
+
+test("CLI does not give two reports on one line the owners of the one function parsed there", () => {
+  fixture((root) => {
+    // cccc reports a method whose name and parameters are split on the parameters' line.
+    const objects = (first: string, second: string) => [
+      `export const ${first} = {`,
+      "  run",
+      "  () { return 1; } }; export const other = { run() { return 2; } };",
+      `export const ${second} = {`,
+      "  run",
+      "  () { return 3; } }; export const more = { run() { return 4; } };",
+    ];
+    writeLines(root, "split.ts", objects("first", "second"));
+    const base = commitFixture(root);
+    writeLines(root, "split.ts", objects("third", "second"));
+    expect(changeRows(root, base)).toEqual(movedOwner([3, 3, 6, 6]));
+  });
+});
+
+test("CLI counts lines as Git does when source holds a Unicode line separator", () => {
+  fixture((root) => {
+    const classes = (reader: string) => [
+      "// Notes\u2028continued",
+      `export class ${reader} {`,
+      "  constructor() {}",
+      "}",
+      "export class Writer {",
+      "  constructor() {}",
+      "}",
+    ];
+    writeLines(root, "separators.ts", classes("Reader"));
+    const base = commitFixture(root);
+    writeLines(root, "separators.ts", classes("Reader extends EventTarget"));
+    expect(changeRows(root, base)).toEqual({
+      matched: [
+        ["constructor", 3, 3],
+        ["constructor", 6, 6],
+      ],
+      baseOnly: [],
+      currentOnly: [],
+    });
+  });
+});
+
+test("CLI pairs assigned functions only while their assignment target keeps its text", () => {
+  fixture((root) => {
+    const assignments = (first: string, wiring: readonly string[]) =>
+      [
+        "export function A() {}",
+        "export function B() {}",
+        `${first}.prototype.run =`,
+        "  function run() { return 1; };",
+        "B.prototype.run =",
+        "  function run() { return 2; };",
+        "export function wire(worker) {",
+      ].concat(wiring, [
+        "  worker.onmessage = (event) => event.data;",
+        "  worker.onerror = (event) => event.message;",
+        "}",
+      ]);
+    writeLines(root, "prototypes.js", assignments("A", []));
+    const base = commitFixture(root);
+    writeLines(root, "prototypes.js", assignments("C", ["  worker.start();"]));
+    expect(changeRows(root, base)).toEqual({
+      matched: [
+        ["A", 1, 1],
+        ["B", 2, 2],
+        ["run", 6, 6],
+        ["wire", 7, 7],
+        ["<anonymous>", 8, 9],
+        ["<anonymous>", 9, 10],
+      ],
+      baseOnly: [["run", 4, "unmatched-owner"]],
+      currentOnly: [["run", 4, "unmatched-owner"]],
+    });
+  });
+});
+
+test("CLI reads base owners from the scanned checkout, not through current attributes", () => {
+  fixture((root) => {
+    const classes = (reader: string) => [
+      `export class ${reader} {`,
+      "  constructor() {}",
+      "}",
+      "export class Writer {",
+      "  constructor() {}",
+      "}",
+    ];
+    writeLines(root, "headers.ts", classes("Reader"));
+    const base = commitFixture(root);
+    // A filter added after the base would shift the base text if applied on read.
+    git(root, ["config", "filter.banner.smudge", "echo '// banner'; cat"]);
+    writeFileSync(join(root, ".gitattributes"), "headers.ts filter=banner\n");
+    writeLines(root, "headers.ts", classes("Reader extends EventTarget"));
+    expect(changeRows(root, base)).toEqual({
+      matched: [
+        ["constructor", 2, 2],
+        ["constructor", 5, 5],
+      ],
+      baseOnly: [],
+      currentOnly: [],
+    });
+  });
+});
 
 test("CLI reports a symlink replaced by source as present on both sides without a line map", () => {
   fixture((root) => {

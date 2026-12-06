@@ -1,5 +1,6 @@
 // Type-only imports are erased. The command clock precedes every runtime import.
 import type { Browser, BrowserContext } from "playwright";
+import type { LaunchedBrowserProcesses } from "../testing/browser-processes.js";
 type NavigationObservation = import("./process-navigation-observer.js").NavigationObservation;
 
 const startedAt = performance.now();
@@ -17,6 +18,7 @@ const { navigateTestPage } = await import("../testing/browser-navigation.js");
 const { mkdir, mkdtemp, rm } = await import("node:fs/promises");
 const { resolve } = await import("node:path");
 const { chromium, firefox, webkit } = await import("playwright");
+const { launchTracked } = await import("../testing/browser-processes.js");
 const { installClientWorker } = await import("./process-recycling-browser.js");
 const {
   NavigationObservation,
@@ -41,6 +43,7 @@ type Engine = keyof typeof engines;
 type BrowserOwner = {
   name: Engine;
   creation: Promise<Browser>;
+  processes?: LaunchedBrowserProcesses;
   stopped: boolean;
   stopping?: Promise<void>;
 };
@@ -244,15 +247,12 @@ async function runEngine(name: Engine, failures: string[]): Promise<void> {
   }
   process.env.TMPDIR = name === "firefox" && firefoxScratch ? firefoxScratch : scratch;
   startNavigationEngine(name);
-  const owner: BrowserOwner = {
+  const { creation, processes } = launchTracked(
     name,
-    creation: engines[name].launch({
-      headless: true,
-      downloadsPath: scratch,
-      tracesDir: scratch,
-    }),
-    stopped: false,
-  };
+    { headless: true, downloadsPath: scratch, tracesDir: scratch },
+    (options) => engines[name].launch(options),
+  );
+  const owner: BrowserOwner = { name, creation, processes, stopped: false };
   browsers.add(owner);
   try {
     const browser = await owner.creation;
