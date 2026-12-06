@@ -69,6 +69,8 @@ export interface FileStat {
   /** The inode's owner. Absent when the filesystem records no ownership. */
   uid?: number;
   gid?: number;
+  /** Allocated 512-byte blocks. Absent when the filesystem does not report block counts. */
+  readonly blocks?: bigint;
   /** True only for procfs's own `/proc/self` symlink, never a user symlink. */
   readonly procSelf?: true;
 }
@@ -203,6 +205,14 @@ export interface FileSystem {
   stat(handle: FileHandle): FileStat;
   /** Supported clear bits deny access; unsupported bits carry no answer. */
   permissions?(handle: FileHandle): FilePermissions | undefined;
+  /** Effective permission check relative to `directory` (`F_OK`/`R_OK`/`W_OK`/`X_OK`). */
+  access?(
+    directory: FileHandle,
+    path: string,
+    amode: number,
+    follow?: boolean,
+    rooted?: boolean,
+  ): { readonly errno: number; readonly isDirectory?: boolean };
   /** Change an inode's permission bits. Zero on success, positive WASI errno on failure. */
   setMode?(handle: FileHandle, mode: number): number;
   /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.

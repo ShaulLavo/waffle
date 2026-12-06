@@ -48,5 +48,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

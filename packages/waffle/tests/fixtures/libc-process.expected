@@ -74,4 +74,10 @@ flock between two processes
   child LOCK_SH|LOCK_NB: ok
   child F_SETLK: ok
   contender: exited 0
+self-kill signal delivery
+  probe count: 0
+  immediate handled count: 1
+  blocked count: 1, pending: 1
+  blocked probe count: 1
+  unblocked count: 2, pending: 0
 done

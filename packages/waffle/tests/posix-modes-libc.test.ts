@@ -69,7 +69,7 @@ function runPreview1(
   module: WebAssembly.Module,
   args: readonly string[],
   randomGet?: RandomGet,
-  profile = true,
+  profile: boolean | Record<string, (...args: never[]) => number> = true,
 ): { exit: number; lines: string[] } {
   const stdout: string[] = [];
   let memory: WebAssembly.Memory | undefined;
@@ -89,7 +89,11 @@ function runPreview1(
     if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
     const imports = wasi.imports(module);
     // A host without the profile answers each of its imports with ENOSYS.
-    if (!profile) for (const name in imports.runtime_fs) imports.runtime_fs[name] = () => ENOSYS;
+    if (profile === false) {
+      for (const name in imports.runtime_fs) imports.runtime_fs[name] = () => ENOSYS;
+    } else if (typeof profile === "object") {
+      Object.assign(imports.runtime_fs!, profile);
+    }
     if (randomGet) {
       imports.wasi_snapshot_preview1!.random_get = (ptr: number, length: number) =>
         randomGet(new Uint8Array(memory!.buffer, ptr >>> 0, length >>> 0));
@@ -236,5 +240,22 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
     fs!.mkdirp("/random");
     const result = runPreview1(fs!, module, ["mkstemp-once", "/random"], () => 29);
     expect(result).toEqual({ exit: 0, lines: ["mkstemp-once -1 EIO once.XXXXXX"] });
+  });
+
+  test("faccessat falls back to Preview 1 only on ENOSYS, never on ENOENT, EACCES, or EROFS", async () => {
+    const module = await fixtureModule("posix-modes.wasm");
+    fs!.mkdirp("/access-hook");
+    fs!.writeFile("/access-hook/target", "ok", 0o644);
+    for (const [errno, label] of [
+      [2, "-1 EACCES"],
+      [44, "-1 ENOENT"],
+      [69, "-1 EROFS"],
+      [ENOSYS, "0"],
+    ] as const) {
+      const result = runPreview1(fs!, module, ["access-once", "/access-hook"], undefined, {
+        path_access: () => errno,
+      });
+      expect(result).toEqual({ exit: 0, lines: [`access-once ${label}`] });
+    }
   });
 });

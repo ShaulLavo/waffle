@@ -35,6 +35,10 @@ static const char *error_name(int error) {
     return "EEXIST";
   case EINVAL:
     return "EINVAL";
+  case EACCES:
+    return "EACCES";
+  case EROFS:
+    return "EROFS";
   case EIO:
     return "EIO";
   default:
@@ -287,6 +291,105 @@ static void report_umask(const char *dir, const char *label) {
   printf("%s umask=%04o created=%04o\n", label, (unsigned)mask, (unsigned)(st.st_mode & 07777));
 }
 
+static void print_access(const char *label, int result) {
+  if (result == 0) printf("%s 0\n", label);
+  else printf("%s -1 %s\n", label, error_name(errno));
+}
+
+static void access_case(const char *dir) {
+  const char *rw = at(0, dir, "rw");
+  const char *exec_file = at(1, dir, "exec");
+  const char *zero = at(2, dir, "zero");
+  int fd = create(rw, O_EXCL, 0644);
+  close(fd);
+  fd = create(exec_file, O_EXCL, 0755);
+  close(fd);
+  fd = create(zero, O_EXCL, 0000);
+  close(fd);
+  const char *sub = at(3, dir, "sub");
+  if (mkdir(sub, 0755) != 0) fail("mkdir sub");
+  char locked[512], inside[512];
+  snprintf(locked, sizeof locked, "%s/locked", dir);
+  snprintf(inside, sizeof inside, "%s/locked/inside", dir);
+  if (mkdir(locked, 0755) != 0) fail("mkdir locked");
+  fd = create(inside, O_EXCL, 0755);
+  close(fd);
+  if (chmod(locked, 0600) != 0) fail("chmod locked");
+
+  print_access("zero-f", access(zero, F_OK));
+  print_access("zero-r", access(zero, R_OK));
+  print_access("zero-w", access(zero, W_OK));
+  print_access("zero-x", access(zero, X_OK));
+  print_access("rw-rw", access(rw, R_OK | W_OK));
+  print_access("rw-x", access(rw, X_OK));
+  print_access("exec-x", access(exec_file, X_OK));
+  print_access("sub-x", access(sub, X_OK));
+  print_access("locked-x", access(locked, X_OK));
+  print_access("locked-inside-f", access(inside, F_OK));
+  print_access("missing-f", access(at(3, dir, "missing"), F_OK));
+
+  int parent = open(dir, O_RDONLY | O_DIRECTORY);
+  if (parent < 0) fail("open dir");
+  print_access("faccessat-exec-x", faccessat(parent, "exec", X_OK, 0));
+  print_access("faccessat-eaccess-exec-x", faccessat(parent, "exec", X_OK, AT_EACCESS));
+  print_access("faccessat-eaccess-rw-x", faccessat(parent, "rw", X_OK, AT_EACCESS));
+  print_access("faccessat-fdcwd-exec-x", faccessat(AT_FDCWD, exec_file, X_OK, AT_EACCESS));
+  close(parent);
+
+  if (chmod(locked, 0755) != 0) fail("restore locked");
+}
+
+static void access_once_case(const char *dir) {
+  const char *target = at(0, dir, "target");
+  print_access("access-once", access(target, R_OK));
+}
+
+static void write_sized(const char *path, size_t size) {
+  int fd = create(path, O_EXCL, 0644);
+  if (size > 0) {
+    char *buf = malloc(size);
+    if (!buf) fail("malloc");
+    memset(buf, 'a', size);
+    if (write(fd, buf, size) != (ssize_t)size) fail("write sized");
+    free(buf);
+  }
+  close(fd);
+}
+
+static void stat_blocks_line(const char *label, const char *path, int follow) {
+  struct stat st;
+  if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) fail(label);
+  printf("%s blocks=%lld blksize=%lld\n", label, (long long)st.st_blocks,
+         (long long)st.st_blksize);
+}
+
+static void stat_blocks_case(const char *dir) {
+  write_sized(at(0, dir, "empty"), 0);
+  write_sized(at(0, dir, "tiny"), 1);
+  write_sized(at(0, dir, "inline"), 256);
+  write_sized(at(0, dir, "one-page"), 4096);
+  write_sized(at(0, dir, "two-pages"), 4097);
+  const char *sub = at(1, dir, "sub");
+  if (mkdir(sub, 0755) != 0) fail("mkdir sub");
+  const char *sym = at(2, dir, "sym");
+  if (symlink("one-page", sym) != 0) fail("symlink");
+
+  stat_blocks_line("empty", at(0, dir, "empty"), 1);
+  stat_blocks_line("tiny", at(0, dir, "tiny"), 1);
+  stat_blocks_line("inline", at(0, dir, "inline"), 1);
+  stat_blocks_line("one-page", at(0, dir, "one-page"), 1);
+  stat_blocks_line("two-pages", at(0, dir, "two-pages"), 1);
+  stat_blocks_line("dir", sub, 1);
+  stat_blocks_line("sym", sym, 0);
+
+  struct stat out_st;
+  if (fstat(1, &out_st) != 0) fail("fstat stdout");
+  printf("stdout blocks=%lld blksize=%lld\n", (long long)out_st.st_blocks,
+         (long long)out_st.st_blksize);
+  print_access("faccessat-nofollow",
+               faccessat(AT_FDCWD, at(0, dir, "tiny"), F_OK, AT_SYMLINK_NOFOLLOW));
+}
+
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
 // change, a fixed 022 umask, and the host's default creation modes, which the
 // test reads from the host.
@@ -300,7 +403,12 @@ static void plain_case(const char *dir) {
   printf("plain-umask %04o %04o\n", (unsigned)umask(077), (unsigned)umask(022));
   struct stat st;
   if (stat(path_buffer[0], &st) != 0) fail("plain stat");
-  printf("plain-stat regular=%d\n", S_ISREG(st.st_mode));
+  printf("plain-stat regular=%d blocks=%lld blksize=%lld\n", S_ISREG(st.st_mode),
+         (long long)st.st_blocks, (long long)st.st_blksize);
+  printf("plain-access %d %d\n", access(path_buffer[0], F_OK),
+         faccessat(AT_FDCWD, path_buffer[0], R_OK, AT_EACCESS));
+  int nofollow = faccessat(AT_FDCWD, path_buffer[0], F_OK, AT_SYMLINK_NOFOLLOW);
+  printf("plain-faccessat-nofollow %d %s\n", nofollow, error_name(errno));
   if (mkdir(at(0, dir, "plain-dir"), 0700) != 0) fail("plain mkdir");
   char name[512];
   snprintf(name, sizeof name, "%s/plain.XXXXXX", dir);
@@ -402,6 +510,9 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "mkstemp") == 0) mkstemp_case(dir);
   else if (strcmp(mode, "identity") == 0) identity_case(dir);
   else if (strcmp(mode, "principal") == 0) principal_case();
+  else if (strcmp(mode, "access") == 0) access_case(dir);
+  else if (strcmp(mode, "access-once") == 0) access_once_case(dir);
+  else if (strcmp(mode, "stat-blocks") == 0) stat_blocks_case(dir);
   else if (strcmp(mode, "mkstemp-once") == 0) mkstemp_once_case(dir);
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);

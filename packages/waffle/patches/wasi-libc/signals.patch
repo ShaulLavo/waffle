@@ -245,10 +245,10 @@ index 9db9e1b..0493096 100644
  }
 diff --git c/libc-bottom-half/sources/waffle-signal.c i/libc-bottom-half/sources/waffle-signal.c
 new file mode 100644
-index 0000000..c626c9c
+index 0000000..97c8d5c
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-signal.c
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
 +//
 +// The kernel owns each signal's disposition, its pending delivery and whether the process
@@ -351,8 +351,9 @@ index 0000000..c626c9c
 +  __waffle_runtime_signal_mask(SIG_SETMASK, &old, 0);
 +}
 +
-+// Run every handled signal that is pending and not blocked.
-+static void dispatch(void) {
++// Run every handled signal that is pending and not blocked. Exported hidden so
++// waffle-process.c:kill() can dispatch deliverable handled signals on self-kill.
++__attribute__((__visibility__("hidden"))) void __waffle_signal_dispatch(void) {
 +  for (int sig; (sig = __waffle_runtime_signal(0, 0)) > 0;) run_handler(sig);
 +}
 +
@@ -393,7 +394,7 @@ index 0000000..c626c9c
 +  if (result < 0) return -result;
 +  if (old) store_bits(old, previous);
 +  // Deliver every handled signal this change unblocked before returning.
-+  dispatch();
++  __waffle_signal_dispatch();
 +  return 0;
 +}
 +
@@ -413,7 +414,7 @@ index 0000000..c626c9c
 +  // A terminating default ends the process inside the call. A handled signal runs here.
 +  int result = __waffle_runtime_signal(sig, 3);
 +  if (result < 0) return fail(result);
-+  dispatch();
++  __waffle_signal_dispatch();
 +  return 0;
 +}
 +

@@ -67,12 +67,14 @@ function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
 export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: number } {
   const procSelf =
     stat.kind === "symlink" && stat.ino === 2n && stat.version.content.startsWith("proc:c:");
+  const blocks = stat.kind === "file" && stat.size > 0n ? ((stat.size + 4095n) / 4096n) * 8n : 0n;
   return {
     kind: vfsKindToWasiKind(stat.kind),
     dev: Number(stat.dev),
     ino: Number(stat.ino),
     nlink: Number(stat.nlink),
     size: Number(stat.size),
+    blocks,
     atime: stat.atimeNs >= 0n ? stat.atimeNs : 0n,
     mtime: stat.mtimeNs >= 0n ? stat.mtimeNs : 0n,
     ctime: stat.ctimeNs >= 0n ? stat.ctimeNs : 0n,

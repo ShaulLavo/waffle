@@ -182,10 +182,10 @@ index 0000000..d0428cc
 +#endif
 diff --git c/libc-bottom-half/sources/waffle-process.c i/libc-bottom-half/sources/waffle-process.c
 new file mode 100644
-index 0000000..6213d37
+index 0000000..a69ae41
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-process.c
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,236 @@
 +// Waffle's POSIX process surface over the runtime_proc kernel imports.
 +// Linking waffle-process.o replaces libc.a's stock WASI pipe, dup and
 +// close-on-exec behaviour and adds getpid, getppid, kill and waitpid.
@@ -224,6 +224,12 @@ index 0000000..6213d37
 +                                                     uint32_t count,
 +                                                     int32_t timeout,
 +                                                     void *events);
++
++// Defined in waffle-signal.c (libc.a). Strong reference ensures kill() pulls
++// in signal dispatch regardless of link order and runs deliverable handled
++// signals after a self-kill, matching Linux.
++__attribute__((__visibility__("hidden"))) extern void
++__waffle_signal_dispatch(void);
 +
 +// runtime_proc flag bits (docs/host-abi.md, "Descriptor flags").
 +#define RP_CLOEXEC 1u
@@ -333,9 +339,12 @@ index 0000000..6213d37
 +      sig == 0 ? __waffle_rp_probe_process(pid) : __waffle_rp_kill(pid, sig);
 +  if (result < 0)
 +    return fail(result);
-+  // A fatal signal to the caller ends it before kill returns, as on Linux.
-+  if (sig != 0 && pid == __waffle_rp_process_id())
++  // A fatal or handled signal to the caller takes effect before kill returns,
++  // as on Linux.
++  if (sig != 0 && pid == __waffle_rp_process_id()) {
 +    __waffle_rp_signal(0, RP_SIGNAL_CHECK_FATAL);
++    __waffle_signal_dispatch();
++  }
 +  return 0;
 +}
 +
@@ -446,10 +455,10 @@ index 75b5e55..9688007 100644
  int sigfillset(sigset_t *);
  int sigaddset(sigset_t *, int);
 diff --git c/libc-top-half/musl/include/sys/wait.h i/libc-top-half/musl/include/sys/wait.h
-index 8ced671..59ced5f 100644
+index 8ced671..e4a2d2e 100644
 --- c/libc-top-half/musl/include/sys/wait.h
 +++ i/libc-top-half/musl/include/sys/wait.h
-@@ -17,21 +17,30 @@ typedef enum {
+@@ -17,21 +17,28 @@ typedef enum {
  	P_PIDFD = 3
  } idtype_t;
  
@@ -462,9 +471,7 @@ index 8ced671..59ced5f 100644
  #if defined(_POSIX_SOURCE) || defined(_POSIX_C_SOURCE) \
   || defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) \
   || defined(_BSD_SOURCE)
-+#if defined(__wasilibc_unmodified_upstream) || defined(_WASI_EMULATED_SIGNAL)
  #include <signal.h>
-+#endif
 +#ifdef __wasilibc_unmodified_upstream /* WASI has no siginfo */
  int waitid (idtype_t, id_t, siginfo_t *, int);
  #endif

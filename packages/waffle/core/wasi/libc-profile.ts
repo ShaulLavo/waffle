@@ -1,18 +1,47 @@
 // The libc profile's `runtime_fs` imports (docs/host-abi.md#libc-profile-imports). Only a guest
 // linked with the profile imports them, so the bootstrap loads this module for that guest alone.
 import type { FileStat } from "../filesystem.js";
-import { RIGHT_FD_FILESTAT_GET } from "../rights.js";
+import {
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_READ,
+  RIGHT_FD_READDIR,
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_FILESTAT_GET,
+} from "../rights.js";
 import type { Wasi } from "../wasi.js";
-import { EFAULT, ENOTSUP, SUCCESS } from "./constants.js";
+import {
+  EACCES,
+  EBADF,
+  EFAULT,
+  EINVAL,
+  ENOENT,
+  ENOSYS,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSUP,
+  EROFS,
+  SUCCESS,
+  followsFinal,
+  lookupFlags,
+  wasiReadPathname,
+  wasiRooted,
+  type WasiState,
+} from "./constants.js";
 import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
-import { pathOpen } from "./paths.js";
+import { pathOpen, resolveVirtualMachineId } from "./paths.js";
 
 /** Extended filestat flag: the mode word carries the inode's permission bits. */
 const FILESTAT_EXT_MODE = 1;
 /** Extended filestat flag: the uid and gid words carry the inode's owner. */
 const FILESTAT_EXT_OWNER = 2;
+/** Extended filestat flag: the blocks word carries the inode's 512-byte block count. */
+const FILESTAT_EXT_BLOCKS = 4;
 
-/** {@link encodeFilestat}, then a flags word, the permission bits, the owner uid and gid. */
+const ACCESS_X_OK = 1;
+const ACCESS_W_OK = 2;
+const ACCESS_R_OK = 4;
+
+/** {@link encodeFilestat}, then flags, permission bits, owner uid/gid, and 512-byte blocks. */
 function encodeFilestatExt(
   write: FilestatWriter,
   ptr: number,
@@ -22,26 +51,102 @@ function encodeFilestatExt(
   encodeFilestat(write, ptr, node, streamType);
   const mode = node?.mode;
   const owned = node?.uid !== undefined && node.gid !== undefined;
-  const flags = (mode === undefined ? 0 : FILESTAT_EXT_MODE) | (owned ? FILESTAT_EXT_OWNER : 0);
+  const blocks = node?.blocks;
+  const flags =
+    (mode === undefined ? 0 : FILESTAT_EXT_MODE) |
+    (owned ? FILESTAT_EXT_OWNER : 0) |
+    (blocks === undefined ? 0 : FILESTAT_EXT_BLOCKS);
   write.u32(ptr + 64, flags);
   write.u32(ptr + 68, (mode ?? 0) & 0o7777);
   write.u32(ptr + 72, owned ? node.uid! >>> 0 : 0);
   write.u32(ptr + 76, owned ? node.gid! >>> 0 : 0);
+  write.u64(ptr + 80, blocks ?? 0n);
 }
 
-/** The 80-byte extended filestat: the Preview 1 record, then four u32 words. */
-const EXTENDED_FILESTAT: FilestatRecord = { bytes: 80, encode: encodeFilestatExt };
+/** The 88-byte extended filestat: Preview 1 record, four u32 words, and u64 blocks. */
+const EXTENDED_FILESTAT: FilestatRecord = { bytes: 88, encode: encodeFilestatExt };
+
+function virtualMachineIdAccessError(amode: number): number {
+  if ((amode & ACCESS_W_OK) !== 0) return EROFS;
+  if ((amode & ACCESS_X_OK) !== 0) return EACCES;
+  return SUCCESS;
+}
+
+function dirfdAccessRightsError(inheriting: bigint, amode: number, isDirectory: boolean): number {
+  let required = 0n;
+  if ((amode & ACCESS_R_OK) !== 0) {
+    required |= isDirectory ? RIGHT_FD_READDIR : RIGHT_FD_READ;
+  }
+  if ((amode & ACCESS_W_OK) !== 0) {
+    required |= RIGHT_FD_WRITE;
+  }
+  return (inheriting & required) === required ? SUCCESS : EACCES;
+}
+
+function pathAccess(
+  state: WasiState,
+  fd: number,
+  ptr: number,
+  len: number,
+  amode: number,
+  flags: number,
+): number {
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+  amode >>>= 0;
+  flags >>>= 0;
+  if ((amode & ~7) !== 0 || (flags & ~1) !== 0) return EINVAL;
+  const access = state.opts.fs.access;
+  if (!access) return ENOSYS;
+  const name = wasiReadPathname(state, ptr, len);
+  const follow = followsFinal(lookupFlags(flags), name);
+  const result = access.call(
+    state.opts.fs,
+    entry.resource.handle,
+    name,
+    amode,
+    follow,
+    wasiRooted(state),
+  );
+  let isDirectory = result.isDirectory === true;
+  if (result.errno !== SUCCESS) {
+    if (result.errno !== ENOENT) return result.errno;
+    const virtual = resolveVirtualMachineId(state, entry, name, follow);
+    if (typeof virtual === "number") return virtual;
+    if (virtual !== "machine-id") return ENOENT;
+    const virtualErr = virtualMachineIdAccessError(amode);
+    if (virtualErr !== SUCCESS) return virtualErr;
+    isDirectory = false;
+  }
+  return dirfdAccessRightsError(entry.rightsInheriting, amode, isDirectory);
+}
 
 /** Serve the libc profile's imports from `wasi`. */
 export function installLibcProfile(wasi: Wasi): void {
   const state = wasi.state;
   const fs = state.opts.fs;
   wasi.extendFilesystem({
-    path_filestat_get_ext: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
-      wasi.pathFilestat(fd, flags, ptr, len, buf, EXTENDED_FILESTAT),
-    fd_filestat_get_ext: wasi.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
-      wasi.fdFilestat(resource, ptr, EXTENDED_FILESTAT),
+    path_filestat_ext: (
+      fd: number,
+      flags: number,
+      ptr: number,
+      len: number,
+      buf: number,
+      bufLen: number,
+    ) => {
+      if (bufLen >>> 0 !== EXTENDED_FILESTAT.bytes) return EINVAL;
+      return wasi.pathFilestat(fd, flags, ptr, len, buf, EXTENDED_FILESTAT);
+    },
+    fd_filestat_ext: wasi.descriptorCall(
+      RIGHT_FD_FILESTAT_GET,
+      (resource, ptr: number, bufLen: number) => {
+        if (bufLen >>> 0 !== EXTENDED_FILESTAT.bytes) return EINVAL;
+        return wasi.fdFilestat(resource, ptr, EXTENDED_FILESTAT);
+      },
     ),
+    path_access: pathAccess.bind(null, state),
     path_open_mode: (
       fd: number,
       dirflags: number,

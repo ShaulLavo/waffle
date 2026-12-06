@@ -36,8 +36,9 @@ const profileModule = guestModule("runtime_fs", [
     parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32", "i32"],
   },
   { name: "path_create_directory_mode", parameters: ["i32", "i32", "i32", "i32"] },
-  { name: "fd_filestat_get_ext", parameters: ["i32", "i32"] },
-  { name: "path_filestat_get_ext", parameters: ["i32", "i32", "i32", "i32", "i32"] },
+  { name: "fd_filestat_ext", parameters: ["i32", "i32", "i32"] },
+  { name: "path_filestat_ext", parameters: ["i32", "i32", "i32", "i32", "i32", "i32"] },
+  { name: "path_access", parameters: ["i32", "i32", "i32", "i32", "i32"] },
   { name: "path_filestat_set_mode", parameters: ["i32", "i32", "i32", "i32", "i32"] },
 ]);
 const statModule = guestModule("wasi_snapshot_preview1", [
@@ -51,6 +52,7 @@ interface ExtStat {
   readonly mode: number;
   readonly uid: number;
   readonly gid: number;
+  readonly blocks: bigint;
 }
 
 function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
@@ -101,15 +103,16 @@ function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
     mode: view().getUint32(STAT + 68, true),
     uid: view().getUint32(STAT + 72, true),
     gid: view().getUint32(STAT + 76, true),
+    blocks: view().getBigUint64(STAT + 80, true),
   });
   const pathExt = (name: string, flags = FOLLOW, dirfd = 3): ExtStat => {
-    new Uint8Array(host.memory.buffer, STAT, 80).fill(0xff);
-    expect(call("path_filestat_get_ext")(dirfd, flags, PATH, path(name), STAT)).toBe(0);
+    new Uint8Array(host.memory.buffer, STAT, 88).fill(0xff);
+    expect(call("path_filestat_ext")(dirfd, flags, PATH, path(name), STAT, 88)).toBe(0);
     return ext();
   };
   const fdExt = (fd: number): ExtStat => {
-    new Uint8Array(host.memory.buffer, STAT, 80).fill(0xff);
-    expect(call("fd_filestat_get_ext")(fd, STAT)).toBe(0);
+    new Uint8Array(host.memory.buffer, STAT, 88).fill(0xff);
+    expect(call("fd_filestat_ext")(fd, STAT, 88)).toBe(0);
     return ext();
   };
   const preview1Padding = (name: string) => {
@@ -178,7 +181,7 @@ test("creation applies the requested mode and the live umask in one step", () =>
   expect(created.errno).toBe(0);
   // The first stat anyone can make already sees the requested mode.
   expect(fs.stat(fs.handleForNode(fs.lookup("/file")!)).mode).toBe(0o640);
-  expect(pathExt("file")).toMatchObject({ filetype: 4, flags: 3, mode: 0o640 });
+  expect(pathExt("file")).toMatchObject({ filetype: 4, flags: 7, mode: 0o640, blocks: 0n });
   expect(mkdirMode(3, "dir", 0o777)).toBe(0);
   expect(fs.stat(fs.handleForNode(fs.lookup("/dir")!)).mode).toBe(0o750);
   // An existing file keeps its mode.
@@ -284,24 +287,26 @@ test("the extended filestat reports each inode's own mode and owner, and none fo
   const root = fs.stat(fs.preopen("/"));
   expect(fdExt(3)).toEqual({
     filetype: 3,
-    flags: 3,
+    flags: 7,
     mode: root.mode!,
     uid: root.uid!,
     gid: root.gid!,
+    blocks: 0n,
   });
   const opened = openMode(3, "owned", O_CREAT | O_EXCL, 0o644);
   expect(opened.errno).toBe(0);
   const owned = fs.stat(fs.handleForNode(fs.lookup("/owned")!));
   expect(fdExt(opened.fd)).toEqual({
     filetype: 4,
-    flags: 3,
+    flags: 7,
     mode: 0o644,
     uid: owned.uid!,
     gid: owned.gid!,
+    blocks: 0n,
   });
   expect(pathExt("owned")).toEqual(fdExt(opened.fd));
-  // Standard output is a stream with no inode: no mode and no owner.
-  expect(fdExt(1)).toMatchObject({ flags: 0, mode: 0, uid: 0, gid: 0 });
+  // Standard output is a stream with no inode: no mode, no owner, and no blocks.
+  expect(fdExt(1)).toMatchObject({ flags: 0, mode: 0, uid: 0, gid: 0, blocks: 0n });
   // Preview 1's own record keeps its padding zero.
   expect(preview1Padding("owned")).toEqual([0, 0, 0, 0, 0, 0, 0]);
 });
