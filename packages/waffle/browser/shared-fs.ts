@@ -99,6 +99,10 @@ export interface SharedFilesystemState {
   readonly lockGrantedAt?: number;
 }
 
+/**
+ * Called with each new state. The filesystem does not wait for a returned promise, and a
+ * rejection from it is the observer's own to report.
+ */
 export type SharedFilesystemStateObserver = (
   state: SharedFilesystemState,
 ) => void | PromiseLike<void>;
@@ -1801,7 +1805,8 @@ export class SharedFilesystem {
   }
 
   private notifyState(): void {
-    void this.onStateChange?.(this._state);
+    const observed = this.onStateChange?.(this._state);
+    if (observed) Promise.resolve(observed).catch(() => {});
   }
 }
 
