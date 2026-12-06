@@ -1,4 +1,5 @@
 import {
+  abortSignalAborted,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
@@ -6,17 +7,22 @@ import {
   atomicsStore,
   atomicsWait,
   BigInt64ArrayConstructor,
+  cancelTimeout,
   Int32ArrayConstructor,
   dataViewSetUint32,
+  listenAbort,
   mapDelete,
   mapGet,
   mapSet,
   DataViewConstructor,
   objectKeys,
+  PromiseConstructor,
   reflectApply,
+  scheduleTimeout,
   sharedArrayBufferByteLength,
   typedArrayLength,
   Uint8ArrayConstructor,
+  unlistenAbort,
 } from "../proc/intrinsics.js";
 import {
   GroupErrno,
@@ -158,21 +164,26 @@ const CLOSED_POLL_MS = 50;
 
 /**
  * Resolves on the owner's first message on the member port, its {@link GroupLifetimeAck}.
- * Rejects once `signal` aborts or the owner closed the cells. The owner closes its end of the port
- * only in `release()`, after it closed the cells, so the poll also ends a wait whose port the
- * owner let go of. Every way the owner retires an incarnation closes the cells, so the wait needs
- * no deadline of its own.
+ * Rejects once `signal` aborts or the owner closed the cells. The owner closes the cells before
+ * releasing or retaining an incarnation (including before closing its end of the port), so the
+ * poll ends every owner-controlled shutdown without a wall-clock deadline.
  */
 function acknowledged(
   port: MessagePort,
   closed: () => boolean,
   signal: AbortSignal | undefined,
 ): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  let poll: ReturnType<typeof setTimeout> | undefined;
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new PromiseConstructor<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  let poll: ReturnType<typeof scheduleTimeout> | undefined;
   const end = () => {
-    clearTimeout(poll);
-    signal?.removeEventListener("abort", aborted);
+    if (poll !== undefined) cancelTimeout(poll);
+    poll = undefined;
+    if (signal) unlistenAbort(signal, aborted);
     reflectApply(setPortHandler, port, [null]);
   };
   const fail = (error: unknown) => {
@@ -182,13 +193,13 @@ function acknowledged(
   const aborted = () => fail(signal!.reason);
   const check = () => {
     if (closed()) return fail(retiredMember());
-    poll = setTimeout(check, CLOSED_POLL_MS);
+    poll = scheduleTimeout(check, CLOSED_POLL_MS);
   };
-  if (signal?.aborted) {
+  if (signal && abortSignalAborted(signal)) {
     aborted();
     return promise;
   }
-  signal?.addEventListener("abort", aborted, { once: true });
+  if (signal) listenAbort(signal, aborted);
   reflectApply(setPortHandler, port, [
     (_event: MessageEvent<GroupLifetimeAck>) => {
       end();

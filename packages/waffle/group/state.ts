@@ -461,11 +461,14 @@ export class MemoryGroupOwner {
         if (member.phase !== "released") this.release(member);
       },
       failed: () => {
-        if (member.phase !== "released") {
-          member.phase = "retained";
-          if (this.backing) this.source?.failed(this.backing);
-          this.settleStopping();
-        }
+        if (member.phase === "released") return;
+        member.phase = "retained";
+        // A retained member is never answered, so close its cells: a Worker still waiting for
+        // its acknowledgement refuses to start (holdMemberLifetime). Its pages stay retained,
+        // so this proves nothing about its exit.
+        if (member.reply) Atomics.store(member.reply, WAIT_CLOSED, 1);
+        if (this.backing) this.source?.failed(this.backing);
+        this.settleStopping();
       },
       stopRequested: () => {
         if (this.members[member.index] !== member || !member.reply) return;

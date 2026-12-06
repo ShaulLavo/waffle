@@ -497,7 +497,7 @@ function unacknowledged() {
     await until(() => exiting(fixture.owner) === 0, "the exit is proven");
     fixture.end();
   };
-  return { ...fixture, lease, held, deliver, start, finish };
+  return { ...fixture, lease, request, held, deliver, start, finish };
 }
 
 test("an agent stopped before the owner read its client id never runs guest code", async () => {
@@ -522,15 +522,59 @@ test("a cancelled startup stops waiting for the owner's acknowledgement", async 
 });
 
 test("an acknowledgement sent before the incarnation was closed starts nothing", async () => {
-  const { owner, lease, held, deliver, stop, start, finish } = unacknowledged();
+  const { owner, lease, request, held, deliver, stop, start, finish } = unacknowledged();
   const { settled } = await start();
-  // The broker's stop closes the cells first; the owner still answers the report it reads now.
-  lease.closeParked();
+  // The owner answers while WAIT_CLOSED is still 0, so the poll cannot win. The close lands as
+  // the ack handler runs, cancelling the poll and forcing the post-ack read to refuse the start.
+  const onAck = request.port.onmessage!;
+  let acked = false;
+  request.port.onmessage = (event) => {
+    acked = true;
+    lease.closeParked();
+    onAck.call(request.port, event);
+  };
   deliver(held[0]!);
   expect(identified(owner, lease)).toBe(true);
   expect(String(await settled)).toContain("memory group member was already retired");
+  expect(acked).toBe(true);
   stop(lease);
   await finish();
+});
+
+test("a member whose stop failed while a sibling lives stops waiting for its acknowledgement", async () => {
+  const { owner, join, op, retire, end, lease, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  // The native stop failed while siblings stay live: the owner keeps the member retained,
+  // drops its delayed report, and still ends its acknowledgement wait without freeing its pages.
+  lease.stopRequested();
+  lease.failed();
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(false);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  // A later stop that succeeds still waits for the exit proof before reusing the member's page.
+  lease.stopped();
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 0,
+    exiting: 1,
+    freeBytes: 0,
+  });
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
 });
 
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
