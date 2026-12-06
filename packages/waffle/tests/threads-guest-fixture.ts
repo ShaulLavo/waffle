@@ -1,10 +1,11 @@
-import { admitProcessObservation } from "../proc/observation.ts";
+import { admitProcessObservation, type ProcessObservationTransfer } from "../proc/observation.ts";
 import {
   claimOutcome,
   outcomeWord,
   readOutcome,
   serializeOutcome,
   processOutcome,
+  type OutcomeWord,
 } from "../proc/outcome.ts";
 import {
   createThreadLaneOwner,
@@ -18,6 +19,7 @@ import type { GuestFixtureEvent, GuestFixtureRequest } from "./threads-guest-wor
 import type { CallKey } from "../thread/protocol.ts";
 import type { GuestEntry } from "../thread/entry.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts";
 
 type GuestLogEvent =
   | Exclude<GuestFixtureEvent, { kind: "wait-registered" }>
@@ -46,12 +48,37 @@ interface Guest {
   enter(): void;
 }
 
+/**
+ * A standalone outcome word, or the root row of a process directory, whose outcome is a tagged
+ * cell that checks its incarnation and whose observation reads the directory row.
+ */
+function processRecord(source: "standalone" | "directory"): {
+  outcome: OutcomeWord;
+  observation: ProcessObservationTransfer;
+} {
+  if (source === "standalone") {
+    const outcome = outcomeWord();
+    return { outcome, observation: admitProcessObservation(1, outcome) };
+  }
+  const root = createWorkerProcessTransport({ pid: 1, capacity: 2 });
+  const outcome = workerProcessState(root).signals.outcome;
+  const { directory, slot, pid, lifetime } = root;
+  const observed: ProcessObservationTransfer = {
+    kind: "directory",
+    directory,
+    slot,
+    pid,
+    lifetime,
+  };
+  return { outcome, observation: admitProcessObservation(1, outcome, observed) };
+}
+
 export async function guestFixture(
   memory = new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true }),
+  source: "standalone" | "directory" = "standalone",
 ) {
   const fixture = await serviceFixture("cold", memory);
-  const outcome = outcomeWord();
-  const observation = admitProcessObservation(1, outcome);
+  const { outcome, observation } = processRecord(source);
   const guests: Guest[] = [];
   const requests: { call: CallKey; request: ThreadRequest }[] = [];
   const failures: unknown[] = [];
@@ -75,7 +102,7 @@ export async function guestFixture(
     entry: GuestEntry,
     args: readonly string[] = ["fixture"],
     env: Readonly<Record<string, string>> = {},
-    poison = false,
+    poison: GuestFixtureRequest["poison"] = "none",
   ): Guest {
     const tid = entry.kind === "initial" ? 1 : entry.tid;
     const thread = { directory: "test", pid: 1, tid };
@@ -187,6 +214,7 @@ export async function guestFixture(
   return {
     ...fixture,
     outcome,
+    observation,
     launch,
     guests,
     requests,

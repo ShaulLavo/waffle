@@ -11,10 +11,10 @@ import { serveCollector } from "../../testing/page-runner/suite-host.js";
 class ArrivalControlDriver extends PlaywrightDriver {
   readonly joining = Promise.withResolvers<void>();
   readonly trace: string[] = [];
-  override async script(source: string, signal: AbortSignal): Promise<unknown> {
-    if (!source.includes("__waffleObservationArrival")) return super.script(source, signal);
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
+    if (!source.includes("__waffleObservationArrival")) return super.script(source, signal, until);
     this.joining.resolve();
-    const result = await super.script(source, signal);
+    const result = await super.script(source, signal, until);
     this.trace.push("response-settled");
     return result;
   }

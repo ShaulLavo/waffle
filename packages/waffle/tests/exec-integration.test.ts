@@ -6,7 +6,10 @@ import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { runExecIntegration, type ExecIntegrationMode } from "./fixtures/exec-integration.js";
 import { installExecNodeWorkers } from "./fixtures/exec-node-host.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
+
+useGlobalWorkerRestore();
 
 const modes: ExecIntegrationMode[] = [
   "replace",

@@ -169,6 +169,7 @@ export class ThreadService {
       doorbellPort: connection.port,
       ownerEpoch: connection.ownerEpoch,
       caller: connection.caller,
+      attachGeneration: connection.attachGeneration,
     });
     this.threadClients.set(tid, { client, sab: connection.sab });
   }

@@ -69,7 +69,10 @@ const webkitTasks: SuiteTask[] = runners
     [{ runner: asyncGpuRunner, engines: ["webkit"] }],
   );
 const isolatedTasks: SuiteTask[] = [
-  { runner: "tests/network-browser-runner.ts", engines: ["--page-controls", "chromium"] },
+  {
+    runner: "tests/network-browser-runner.ts",
+    engines: ["--page-controls", "chromium", "webkit"],
+  },
   { runner: "tests/memory-group-browser-runner.ts", engines: ["chromium"] },
   {
     runner: "tests/process-recycling-browser-runner.ts",

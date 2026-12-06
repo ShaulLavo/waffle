@@ -6,6 +6,7 @@ import {
   type OwnerVfsFixture,
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
 // /proc, and `ps`, which reads it, must describe the same processes as the process owner's rows.
 // Today /proc renders the filesystem kernel's own process table with its own pid space, so the
@@ -15,6 +16,7 @@ import {
 // docs/architecture/owners.md), the test must open `/proc/<owner pid>/status` and require it to
 // equal the owner's row.
 setDefaultTimeout(30_000);
+useGlobalWorkerRestore();
 
 const decoder = new TextDecoder();
 const fixtures: OwnerVfsFixture[] = [];

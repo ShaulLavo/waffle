@@ -214,6 +214,30 @@ test("pack checks the archive, so a guest the recipe does not list still needs t
   assert.ok(readFileSync(packProgramPackage(root)).length > 0);
 });
 
+test("pack checks uppercase .WASM guests for wasi-libc notices", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "upper-wasm-notice-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      waffleHostInterface: 1,
+      peerDependencies: { "@waffle-os/runtime": "*" },
+      files: ["dist"],
+    }),
+  );
+  writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files: [] }));
+  mkdirSync(resolve(root, "dist"));
+  writeFileSync(resolve(root, "dist/EXTRA.WASM"), cappedWasiFixture);
+  writeFileSync(resolve(root, "dist/NOTICE"), "fixture license\n");
+  assert.throws(() => packProgramPackage(root), /lacks the wasi-libc notice/);
+  writeFileSync(resolve(root, "dist/NOTICE"), `fixture license\n${wasiLibcNotices()}`);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+});
+
 function digest(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex");
 }

@@ -2,11 +2,17 @@ import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import type { ProcessContext, ProcessHandle } from "./types.js";
+import { threadModuleDeclaration } from "../memory/declarations.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
   readonly kind: "guest" | "host";
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
+  /**
+   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
+   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
+   */
+  readonly threads?: "refuse" | "interpreter";
 }
 
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
@@ -49,6 +55,15 @@ function symlinkExpansionBlocked(
   return seen.has(path) || expansions >= MAX_SYMLINK_EXPANSIONS;
 }
 
+/** The registered interpreter that admission selected for a script, carried to its launch. */
+export interface AdmittedInterpreter {
+  readonly adapter: string;
+  /** Unset for a standalone registry's named adapter; only built-in dispatch requires it. */
+  readonly execution?: AdapterExecution;
+  /** Set when the interpreter is itself a registered script. */
+  readonly interpreter?: AdmittedInterpreter;
+}
+
 export interface Executable {
   /** The loader compiles asynchronously (normally in a compiler worker). Never instantiate here. */
   module: WebAssembly.Module | (() => WebAssembly.Module | Promise<WebAssembly.Module>);
@@ -57,6 +72,8 @@ export interface Executable {
   readonly execution?: AdapterExecution;
   /** True only when admission injected interruption imports. Trusted cooperative modules omit it. */
   readonly interruptible?: boolean;
+  /** Script admission only: the interpreter registration whose module this entry runs. */
+  readonly interpreter?: AdmittedInterpreter;
 }
 export interface ScriptExecutable {
   readonly adapter: string;
@@ -92,6 +109,7 @@ export interface ResolvedModule {
   readonly adapter: string;
   readonly execution?: AdapterExecution;
   readonly interruptible: boolean;
+  readonly interpreter?: AdmittedInterpreter;
   readonly argv?: readonly string[];
 }
 export interface ResolvedCommand {
@@ -181,7 +199,27 @@ export class ExecutableRegistry {
   ): Promise<RegisteredExecutable> {
     return (await this.admit(name, cwd, assertActive, undefined, "access")).entry;
   }
+  /** Admits an execution: prepares the image, then checks it against the selected launcher. */
   async resolve(
+    name: string,
+    cwd = "/",
+    assertActive: () => void = () => {},
+    argv?: readonly string[],
+    commandPrograms?: CommandPrograms,
+  ): Promise<ResolvedExecutable> {
+    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms);
+    if (
+      resolved.kind === "module" &&
+      resolved.execution?.threads === "refuse" &&
+      threadModuleDeclaration(resolved.module)
+    )
+      throw new ExecutableFormatError(
+        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
+      );
+    return resolved;
+  }
+  /** Loads and compiles through the shared module cache without admitting an execution. */
+  async prepare(
     name: string,
     cwd = "/",
     assertActive: () => void = () => {},
@@ -234,6 +272,7 @@ export class ExecutableRegistry {
       adapter: entry.adapter,
       ...(entry.execution ? { execution: entry.execution } : {}),
       interruptible: entry.interruptible,
+      ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
       ...(admitted.argv ? { argv: admitted.argv } : {}),
     };
   }
@@ -469,12 +508,18 @@ export class ExecutableRegistry {
       seen,
       symlinks,
     );
-    if ("command" in admitted.entry)
+    const selected = admitted.entry;
+    if ("command" in selected)
       throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
     const entry = Object.freeze({
-      ...admitted.entry,
+      ...selected,
       adapter: executable.adapter,
-      execution: executable.execution,
+      execution: scriptExecution(executable.execution, selected.execution),
+      interpreter: Object.freeze({
+        adapter: selected.adapter,
+        execution: selected.execution,
+        interpreter: selected.interpreter,
+      }),
     });
     if (mode === "access") return { ...admitted, entry };
     const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
@@ -504,6 +549,15 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
+}
+
+/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
+function scriptExecution(
+  script: AdapterExecution | undefined,
+  interpreter: AdapterExecution | undefined,
+): AdapterExecution | undefined {
+  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script;
+  return Object.freeze({ ...script, threads: "refuse" });
 }
 
 interface Shebang {

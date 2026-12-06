@@ -17,13 +17,18 @@ import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { runtimeStopControlPath } from "./fixtures/runtime-stop-control.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
+useGlobalWorkerRestore();
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-const previousWorker = globalThis.Worker;
 let runtimes: Runtime[];
 let events: string[];
 let kernels: KernelWorkerFake[];
@@ -37,16 +42,17 @@ beforeEach(() => {
     onStart: () => events.push("filesystem:start"),
     onStop: () => events.push("filesystem:stop"),
   });
-  globalThis.Worker = class extends KernelWorker {
-    constructor() {
-      super();
-      kernels.push(this);
-    }
-  } as unknown as typeof Worker;
+  swapGlobalWorker(
+    class extends KernelWorker {
+      constructor() {
+        super();
+        kernels.push(this);
+      }
+    },
+  );
 });
 afterEach(async () => {
   for (const runtime of runtimes) await runtime.dispose().catch(() => {});
-  globalThis.Worker = previousWorker;
 });
 function create(options: RuntimeOptions = {}): Runtime {
   const runtime = createRuntime({
@@ -134,13 +140,18 @@ test("runtime ownership is held while host option getters run", () => {
 });
 
 test("constructor failure releases the owner guard", () => {
-  globalThis.Worker = class {
-    constructor() {
-      throw new Error("worker unavailable");
-    }
-  } as unknown as typeof Worker;
-  expect(() => create()).toThrow("worker unavailable");
-  globalThis.Worker = previousWorker;
+  const restoreWorker = swapGlobalWorker(
+    class {
+      constructor() {
+        throw new Error("worker unavailable");
+      }
+    },
+  );
+  try {
+    expect(() => create()).toThrow("worker unavailable");
+  } finally {
+    restoreWorker();
+  }
   // The guard itself, not an available browser Worker, is what must be reset.
   expect(Object.prototype.hasOwnProperty.call(globalThis, Symbol.for("waffle.runtime.owner"))).toBe(
     false,
@@ -204,12 +215,12 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
 });
 
 test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred ports", () => {
-  const original = globalThis.Worker;
   const tracked = trackClosedPorts();
+  const disarmPorts = onAbandonedTest(() => tracked.restore());
   const transferred: MessagePort[] = [];
   let constructed = 0;
-  try {
-    globalThis.Worker = class extends EventTarget {
+  const restoreWorker = swapGlobalWorker(
+    class extends EventTarget {
       constructor() {
         super();
         // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
@@ -221,7 +232,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
       terminate() {
         events.push("opfs-io:stop");
       }
-    } as unknown as typeof Worker;
+    },
+  );
+  try {
     expect(() => create({ filesystem: { storage: "opfs" } })).toThrow("worker unavailable");
     expect(constructed).toBe(2);
     expect(events).toEqual(["opfs-io:stop"]);
@@ -232,26 +245,28 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
     expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
     tracked.restore();
-    globalThis.Worker = original;
+    restoreWorker();
+    disarmPorts();
   }
   expect(create().disposed).toBe(false);
 });
 
 test("kernel postMessage startup failure fails the filesystem and terminates its worker", async () => {
-  const original = globalThis.Worker;
   let runtime: Runtime;
-  try {
-    globalThis.Worker = class {
+  const restoreWorker = swapGlobalWorker(
+    class {
       postMessage() {
         throw new Error("transfer failed");
       }
       terminate() {
         events.push("filesystem:stop");
       }
-    } as unknown as typeof Worker;
+    },
+  );
+  try {
     runtime = create();
   } finally {
-    globalThis.Worker = original;
+    restoreWorker();
   }
   await expect(runtime.filesystem.ready()).rejects.toThrow("transfer failed");
   expect(runtime.filesystem.state).toMatchObject({ status: "failed" });
@@ -2017,12 +2032,14 @@ test("source registrations compile once across concurrent spawns and replace by 
 test("the borrowed process service creates demand-only workers without exposing the pool", async () => {
   const BaseWorker = globalThis.Worker;
   const observed: Worker[] = [];
-  globalThis.Worker = class extends BaseWorker {
-    constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      observed.push(this);
-    }
-  };
+  const restoreWorker = swapGlobalWorker(
+    class extends BaseWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        observed.push(this);
+      }
+    },
+  );
   const runtime = create();
   const service = await runtime.processes();
   const first = service.takeWorker("https://example.test/process.js");
@@ -2046,6 +2063,7 @@ test("the borrowed process service creates demand-only workers without exposing 
   } finally {
     first.terminate();
     leased?.terminate();
+    restoreWorker();
   }
 });
 

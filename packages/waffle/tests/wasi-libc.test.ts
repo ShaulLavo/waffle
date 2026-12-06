@@ -19,6 +19,9 @@ import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
 import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

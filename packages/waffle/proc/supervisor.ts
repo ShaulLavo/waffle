@@ -1255,6 +1255,7 @@ export class ProcessSupervisor {
       module: executable.module,
       adapter: executable.adapter,
       ...(executable.execution ? { execution: executable.execution } : {}),
+      ...(executable.interpreter ? { interpreter: executable.interpreter } : {}),
       interruptible: executable.interruptible,
     });
   }
