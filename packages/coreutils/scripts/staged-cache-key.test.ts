@@ -269,6 +269,34 @@ test("live key follows Cargo config precedence, includes, CARGO_HOME relative pa
     const beforeLinker = keyFor();
     writeFileSync(resolve(fakeSdk, "bin/wasm-ld"), "lld-bytes-v2");
     expect(keyFor()).not.toBe(beforeLinker);
+
+    // Case 8: Moving `[env] relative = true` between $CARGO_HOME/config.toml and checkout .cargo/config.toml
+    // preserves its origin in `--show-origin` output and changes the live key.
+    const envBlock = '[env]\nFOO_DIR = { value = "sub", relative = true }\n';
+    writeFileSync(resolve(cargoHome, "config.toml"), envBlock);
+    const fromHomeOrigin = keyFor();
+    rmSync(resolve(cargoHome, "config.toml"));
+    mkdirSync(resolve(repo, ".cargo"), { recursive: true });
+    writeFileSync(resolve(repo, ".cargo/config.toml"), envBlock);
+    expect(keyFor()).not.toBe(fromHomeOrigin);
+    rmSync(resolve(repo, ".cargo"), { recursive: true, force: true });
+
+    // Case 9: Bare compiler name in $CARGO_HOME/config.toml resolves via PATH from build root, not config base.
+    const relBinDir = resolve(repo, "rel-bin");
+    writeShim(resolve(relBinDir, "bare-rustc-shim"), "bare-v1");
+    writeFileSync(resolve(cargoHome, "config.toml"), '[build]\nrustc = "bare-rustc-shim"\n');
+    const relPathEnv = { PATH: `rel-bin:${env.PATH ?? ""}` };
+    const bareKey1 = keyFor(relPathEnv);
+    writeShim(resolve(relBinDir, "bare-rustc-shim"), "bare-v2");
+    expect(keyFor(relPathEnv)).not.toBe(bareKey1);
+    rmSync(resolve(cargoHome, "config.toml"));
+    rmSync(relBinDir, { recursive: true, force: true });
+
+    // Case 10: Setting CARGO env var does not divert the probe away from literal `cargo` on PATH.
+    const fakeCargo = resolve(scratch, "fake-cargo.sh");
+    writeFileSync(fakeCargo, '#!/bin/sh\necho "should-not-run" >&2\nexit 99\n');
+    chmodSync(fakeCargo, 0o755);
+    expect(() => keyFor({ CARGO: fakeCargo })).not.toThrow();
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

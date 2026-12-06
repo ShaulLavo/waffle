@@ -204,12 +204,17 @@ export function extractCoreutilsProducerRecipe(workflowText: string) {
   };
 }
 
-function resolveCommandPath(command: string, baseDir: string, env: NodeJS.ProcessEnv): string {
+function resolveCommandPath(
+  command: string,
+  baseDir: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string {
   if (isAbsolute(command) || command.includes("/") || command.includes(sep)) {
     return realpathSync(resolve(baseDir, command));
   }
   const located = execFileSync("sh", ["-c", 'command -v "$1"', "sh", command], {
-    cwd: baseDir,
+    cwd,
     env,
     encoding: "utf8",
   }).trim();
@@ -225,13 +230,13 @@ function readEffectiveCargoConfig(
   cargoCommand: string,
   root: string,
   env: NodeJS.ProcessEnv,
-): unknown {
-  const stdout = execFileSync(
-    cargoCommand,
-    ["-Z", "unstable-options", "config", "get", "--format=json"],
-    { cwd: root, env: cargoConfigProbeEnv(env), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
-  );
-  return JSON.parse(stdout);
+): string {
+  return execFileSync(cargoCommand, ["-Z", "unstable-options", "config", "get", "--show-origin"], {
+    cwd: root,
+    env: cargoConfigProbeEnv(env),
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 function parseOriginFromShowOriginLine(line: string): string {
@@ -310,11 +315,14 @@ function resolveEffectiveWrapper(
   const fromEnv = env[envVar];
   if (fromEnv !== undefined) {
     if (fromEnv.length === 0) return null;
-    return { command: fromEnv, binarySha256: fileSha256(resolveCommandPath(fromEnv, root, env)) };
+    return {
+      command: fromEnv,
+      binarySha256: fileSha256(resolveCommandPath(fromEnv, root, root, env)),
+    };
   }
   const fromCargo = queryCargoBuildProgram(cargoCommand, cargoKey, root, env);
   if (!fromCargo) return null;
-  const resolved = resolveCommandPath(fromCargo.command, fromCargo.baseDir, env);
+  const resolved = resolveCommandPath(fromCargo.command, fromCargo.baseDir, root, env);
   return { command: fromCargo.command, binarySha256: fileSha256(resolved) };
 }
 
@@ -331,7 +339,7 @@ function measureEffectiveCompiler(
           baseDir: root,
         });
 
-  const rustcPath = resolveCommandPath(rustcSpec.command, rustcSpec.baseDir, env);
+  const rustcPath = resolveCommandPath(rustcSpec.command, rustcSpec.baseDir, root, env);
   const execCommand =
     isAbsolute(rustcSpec.command) ||
     rustcSpec.command.includes("/") ||
@@ -456,8 +464,9 @@ function measureLiveToolchains(
     encoding: "utf8",
   }).trim();
 
-  const cargoCommand = env.CARGO && env.CARGO.length > 0 ? env.CARGO : "cargo";
-  const cargoPath = resolveCommandPath(cargoCommand, root, env);
+  // Producers always invoke literal `cargo` via PATH, never `$CARGO`.
+  const cargoCommand = "cargo";
+  const cargoPath = resolveCommandPath(cargoCommand, root, root, env);
 
   return {
     node: measureNodeToolchain(root, env),
