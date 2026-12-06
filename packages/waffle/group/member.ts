@@ -9,7 +9,6 @@ import {
   atomicsWait,
   BigInt64ArrayConstructor,
   cancelTimeout,
-  descriptor,
   Int32ArrayConstructor,
   dataViewSetUint32,
   listenAbort,
@@ -49,12 +48,13 @@ import { holdLifetimeArm } from "./lifetime.js";
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
 const closePort = MessagePort.prototype.close;
-const setPortHandler = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")!.set!;
+const ownPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const setPortHandler = ownPropertyDescriptor(MessagePort.prototype, "onmessage")!.set!;
 const customSections = WebAssembly.Module.customSections;
 const moduleImports = WebAssembly.Module.imports;
 const NativeTable = WebAssembly.Table;
 const NativeGlobal = WebAssembly.Global;
-const memoryBuffer = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, "buffer")!.get!;
+const memoryBuffer = ownPropertyDescriptor(WebAssembly.Memory.prototype, "buffer")!.get!;
 const { ceil, max } = Math;
 const toNumber = Number;
 const asIntN = BigInt.asIntN;
@@ -171,7 +171,9 @@ const CLOSED_POLL_MS = 50;
 function ackIdentified(event: MessageEvent<GroupLifetimeAck>): boolean {
   const data = messageEventData(event);
   return (
-    typeof data === "object" && data !== null && descriptor(data, "identified")?.value === true
+    typeof data === "object" &&
+    data !== null &&
+    ownPropertyDescriptor(data, "identified")?.value === true
   );
 }
 

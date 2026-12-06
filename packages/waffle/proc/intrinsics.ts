@@ -13,7 +13,6 @@ export {
   objectFreeze,
   objectGetPrototypeOf,
   reflectApply,
-  descriptor,
   typedArrayBuffer,
   typedArrayByteOffset,
   typedArrayLength,
