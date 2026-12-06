@@ -910,6 +910,14 @@ export class SharedFilesystem {
     else void exited();
   }
 
+  private isLaneConnected(laneId: number): boolean {
+    if (laneId === this.rootIdentity.laneId || this.lanes.has(laneId)) return true;
+    for (const lanes of this.siblingLanes.values()) {
+      if (lanes.has(laneId)) return true;
+    }
+    return false;
+  }
+
   connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
@@ -919,6 +927,9 @@ export class SharedFilesystem {
       this.stagedPorts.delete(identity.laneId);
       return { ...identity, port: staged };
     }
+    if (this.isLaneConnected(identity.laneId)) {
+      throw new FilesystemError(20, "Filesystem lane is already connected");
+    }
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
@@ -926,6 +937,7 @@ export class SharedFilesystem {
     void this.host
       .attachGuestLane(identity.laneId, identity.pid, identity.sab, channel.port1, identity.caller)
       .catch((error: unknown) => {
+        if (isVfsErrnoError(error) && error.errno === Errno.EEXIST) return;
         revokeVfsIdentity(identity);
         if (
           !this.disposed &&
