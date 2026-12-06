@@ -565,14 +565,45 @@ test("runtime.run returns its child's filesystem lane before resolving when the 
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const {SharedFilesystem}=await import(${url("../browser/shared-fs.ts")});
+    const {ProcessImages}=await import(${url("../browser/process-broker/process-images.ts")});
     const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const attachSpawnedLane=VfsWorkerHostClient.prototype.attachSpawnedLane;
     const exitProcess=VfsWorkerHostClient.prototype.exitProcess;
-    let delayed=0;
+    const releaseLanes=SharedFilesystem.prototype.releaseLanes;
+    const stopNativeResources=ProcessImages.prototype.stopNativeResources;
+    const gate=Promise.withResolvers();
+    let childPid;
+    let gated=0;
+    let ackDelivered=false;
+    let childReleased=0;
+    let releasedBeforeAck=false;
+    VfsWorkerHostClient.prototype.attachSpawnedLane=function(laneId,pid,...rest){
+      childPid=pid;
+      return attachSpawnedLane.call(this,laneId,pid,...rest);
+    };
     VfsWorkerHostClient.prototype.exitProcess=function(pid){
       const pending=exitProcess.call(this,pid);
-      if (pid>=3&&delayed++<2) return pending.then(()=>new Promise((resolve)=>setTimeout(resolve,30)));
+      if (childPid!==undefined&&pid===childPid) {
+        gated++;
+        return pending.then(()=>gate.promise).then(()=>{ ackDelivered=true; });
+      }
+      return pending;
+    };
+    SharedFilesystem.prototype.releaseLanes=function(identity,unmapped){
+      if (childPid!==undefined&&identity.pid===childPid) {
+        childReleased++;
+        if (!ackDelivered) releasedBeforeAck=true;
+      }
+      return releaseLanes.call(this,identity,unmapped);
+    };
+    ProcessImages.prototype.stopNativeResources=function(child){
+      const pending=stopNativeResources.call(this,child);
+      if (childPid!==undefined&&child.filesystem?.pid===childPid) {
+        void pending.finally(()=>setImmediate(()=>gate.resolve()));
+      }
       return pending;
     };
     const {createRuntime}=await import(${url("../runtime.ts")});
@@ -584,8 +615,11 @@ test("runtime.run returns its child's filesystem lane before resolving when the 
     const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
     const before=lanes();
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.equal(gated,1);
+    assert.equal(ackDelivered,true);
+    assert.equal(childReleased,1);
+    assert.equal(releasedBeforeAck,false);
     assert.equal(lanes(),before);
-    assert.ok(delayed>=1);
     await runtime.dispose();
   `);
 });
