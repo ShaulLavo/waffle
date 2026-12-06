@@ -74,20 +74,37 @@ function signalSuite(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+interface Stop {
+  at: number | undefined;
+  reason: string;
+}
+function requestStop(stopped: Stop, reason: string): void {
+  if (stopped.at !== undefined) return;
+  stopped.at = Date.now();
+  stopped.reason = reason;
+}
+
 function monitorSuite(
   pid: number,
+  command: readonly string[],
   parent: number,
   graceMs: number,
-  stopped: { at: number | undefined },
+  stopped: Stop,
 ): ReturnType<typeof setInterval> {
-  const deadline = Date.now() + Number(process.env.WAFFLE_BROWSER_TIMEOUT ?? 600_000);
+  const started = Date.now();
+  const budget = Number(process.env.WAFFLE_BROWSER_TIMEOUT ?? 600_000);
   let forwarded = false;
   let expired = false;
   return setInterval(() => {
-    if (parentOf(process.pid) !== parent || Date.now() >= deadline) stopped.at ??= Date.now();
+    if (parentOf(process.pid) !== parent) requestStop(stopped, "its launcher exited");
+    if (Date.now() - started >= budget) requestStop(stopped, `its ${budget} ms deadline passed`);
     if (stopped.at === undefined) return;
     if (!forwarded) {
       forwarded = true;
+      // A runner only sees an anonymous SIGTERM, so name the sender and the reason here.
+      console.error(
+        `Browser supervisor sent SIGTERM after ${stopped.at - started} ms because ${stopped.reason}: ${command.join(" ")}`,
+      );
       signalSuite(pid, "SIGTERM");
     }
     if (Date.now() - stopped.at < graceMs) return;
@@ -104,10 +121,8 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
   if (!command.length) throw Error("Missing browser suite command");
   if (libc.symbols.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) !== 0)
     throw Error("Cannot own detached browser descendants");
-  const stopped: { at: number | undefined } = { at: undefined };
-  const stop = () => {
-    stopped.at ??= Date.now();
-  };
+  const stopped: Stop = { at: undefined, reason: "" };
+  const stop = (signal: NodeJS.Signals) => requestStop(stopped, `it received ${signal}`);
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   const parent = Number(process.env.WAFFLE_BROWSER_PARENT ?? process.ppid);
@@ -141,7 +156,7 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
       stderr: "inherit",
     });
     retired = false;
-    poll = monitorSuite(child.pid, parent, graceMs, stopped);
+    poll = monitorSuite(child.pid, command, parent, graceMs, stopped);
     const code = await child.exited;
     clearInterval(poll);
     await retireChildren();
