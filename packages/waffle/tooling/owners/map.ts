@@ -164,7 +164,7 @@ const knownViolation = ([violation, change]: string[]): KnownViolation => ({
 
 const isPattern = (token: string) => token.startsWith("/") && token.endsWith("/");
 
-export function parseOwners(markdown: string): OwnersMap {
+export function parseOwners(markdown: string, allowMissingOperations = false): OwnersMap {
   const tables = sections(markdown);
   const parties = new Map(
     table(tables, "Parties", 2).map(([party, files]) => [ticks(party!)[0]!, ticks(files!)]),
@@ -194,8 +194,9 @@ export function parseOwners(markdown: string): OwnersMap {
     }),
   );
   const violations = table(tables, "Known violations", 2).map(knownViolation);
-  const operations = (optionalTable(tables, "Operation sets", 4) ?? []).map(operationSet);
-  const operationViolations = optionalTable(tables, "Operation violations", 2)?.map(knownViolation);
+  const readOpTable = allowMissingOperations ? optionalTable : table;
+  const operations = (readOpTable(tables, "Operation sets", 4) ?? []).map(operationSet);
+  const operationViolations = readOpTable(tables, "Operation violations", 2)?.map(knownViolation);
   return {
     parties,
     owners,
@@ -208,8 +209,8 @@ export function parseOwners(markdown: string): OwnersMap {
   };
 }
 
-export function readOwners(path = ownersPath): OwnersMap {
-  return parseOwners(readFileSync(path, "utf8"));
+export function readOwners(path = ownersPath, allowMissingOperations = false): OwnersMap {
+  return parseOwners(readFileSync(path, "utf8"), allowMissingOperations);
 }
 
 /** Matches a repo-style glob (`**`, `*`, `{a,b}`) against a package-relative path. */

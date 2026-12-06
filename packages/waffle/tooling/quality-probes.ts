@@ -81,6 +81,7 @@ const nestedSeed = join(root, "browser", basename(directory));
 const ownersMap = join(directory, "owners.md");
 // A seeded transport directory for the operation-set probes.
 const transportSeed = join(root, "vfs", `${basename(directory)}-transport`);
+const testingCaller = join(root, "testing", `${basename(directory)}-caller.ts`);
 const realMap = join(repository, "docs", "architecture", "owners.md");
 try {
   await writeFile(probe, "var qualityProbe = 1;\nconsole.log(qualityProbe);\n");
@@ -123,6 +124,7 @@ try {
   await operationProbes();
 } finally {
   await rm(transportSeed, { recursive: true, force: true });
+  await rm(testingCaller, { force: true });
   await rm(kernelSeed, { force: true });
   await rm(nestedSeed, { recursive: true, force: true });
   await rm(directory, { recursive: true, force: true });
@@ -394,25 +396,32 @@ function caseOf(name: string): string {
   return `  switch (op) {\n    case ProbeOp.${name}:\n      return 1;\n  }\n`;
 }
 
-function probeCaller(calls: string): string {
-  return `import type { ProbeClient } from "./client.ts";\nexport function reach(client: ProbeClient): number {\n  return ${calls};\n}\n`;
+function probeCaller(calls: string, client = "./client.ts"): string {
+  return `import type { ProbeClient } from "${client}";\nexport function reach(client: ProbeClient): number {\n  return ${calls};\n}\n`;
 }
 
-async function seedTransport(handler: string, caller: string): Promise<string[]> {
+function seeded(): string {
+  return relative(root, transportSeed);
+}
+
+/** The owners check with a seeded transport; `roots` are extra production roots, as exports. */
+async function seedTransport(
+  handler: string,
+  caller: string,
+  roots: string[] = [`${seeded()}/caller.ts`],
+): Promise<string[]> {
   await mkdir(transportSeed, { recursive: true });
   await writeFile(join(transportSeed, "operations.ts"), probeOperations());
   await writeFile(join(transportSeed, "client.ts"), probeClient());
   await writeFile(join(transportSeed, "dispatch.ts"), handler);
   await writeFile(join(transportSeed, "caller.ts"), caller);
-  const seeded = relative(root, transportSeed);
-  return ownersCheck(
-    await seededMap({
-      "Operation sets": `| Probe | \`${seeded}/operations.ts\` \`ProbeOp\` | \`${seeded}/client.ts\` \`ProbeClient\` | \`${seeded}/dispatch.ts\` |`,
-    }),
-  );
+  const map = await seededMap({
+    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` | \`${seeded()}/dispatch.ts\` |`,
+  });
+  return ownersCheck(map).concat(roots.flatMap((path) => ["--root", path]));
 }
 
-async function operationProbes(): Promise<void> {
+async function opcodeProbes(): Promise<void> {
   const both = caseOf("A") + caseOf("B");
   const reachBoth = probeCaller("client.sendA() + client.sendB()");
   await mustPass(
@@ -435,6 +444,91 @@ async function operationProbes(): Promise<void> {
     await seedTransport(probeHandler(caseOf("A")), probeCaller("client.sendA()")),
     "ProbeOp.B is declared",
   );
+  const ifOnly = probeHandler(caseOf("A") + "  if (op === ProbeOp.B) return 2;\n");
+  await mustFail(
+    "an operation tested by `if` outside the dispatch switch",
+    await seedTransport(ifOnly, reachBoth),
+    "ProbeOp.B is declared",
+  );
+  // Placement does not decide: a caller in testing/ counts only when a production root loads it.
+  await writeFile(
+    testingCaller,
+    probeCaller("client.sendA() + client.sendB()", `../vfs/${basename(transportSeed)}/client.ts`),
+  );
+  const fromTesting = await seedTransport(probeHandler(both), "export {};\n", []);
+  await mustFail(
+    "a caller no production root loads",
+    fromTesting,
+    "handles ProbeOp.A with no production sender",
+  );
+  await mustPass(
+    "a caller a package export loads, wherever it sits",
+    fromTesting.concat(["--root", relative(root, testingCaller)]),
+  );
+  await rm(testingCaller);
+}
+
+async function messageProbes(): Promise<void> {
+  await writeFile(
+    join(transportSeed, "messages.ts"),
+    'export type ProbeMessage = { readonly type: "a" } | { readonly type: "b" } | { readonly type: "c" };\n',
+  );
+  await writeFile(
+    join(transportSeed, "receive.ts"),
+    'import type { ProbeMessage } from "./messages.ts";\nexport function receive(message: ProbeMessage): number {\n  switch (message.type) {\n    case "a":\n      return 1;\n    case "b":\n      return 2;\n    case "c":\n      return 3;\n  }\n}\n',
+  );
+  // Payloads bound to local `as const` values before they are sent.
+  await writeFile(
+    join(transportSeed, "post.ts"),
+    'import type { ProbeMessage } from "./messages.ts";\nconst b = { type: "b" } as const;\nconst c = { type: "c" as const };\nexport function post(send: (message: ProbeMessage) => void): void {\n  send({ type: "a" });\n  send(b);\n  send(c);\n}\n',
+  );
+  const map = await seededMap({
+    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` | \`${seeded()}/receive.ts\` |`,
+  });
+  await mustPass(
+    "a message payload bound to a local `as const` value",
+    ownersCheck(map).concat(["--root", `${seeded()}/post.ts`]),
+  );
+}
+
+async function importProbes(): Promise<void> {
+  await writeFile(join(transportSeed, "abi.md"), "- `probe_mod`: `a`, `b`\n");
+  const map = await seededMap({
+    "Operation sets": `| Probe imports | \`${seeded()}/abi.md\` \`probe_mod\` | \`${seeded()}/\` | \`${seeded()}/imports.ts\` \`probeImports\` |`,
+  });
+  const table = "{ a: () => 0, b: () => 0 }";
+  const imports = join(transportSeed, "imports.ts");
+  await writeFile(imports, `export const probeImports: Record<string, () => number> = ${table};\n`);
+  await mustPass("one import table that matches its index", ownersCheck(map));
+  await writeFile(
+    imports,
+    `export const probeImports: Record<string, () => number> = ${table};\nprobeImports.c = () => 0;\n`,
+  );
+  await mustFail(
+    "an import key assigned after the table literal",
+    ownersCheck(map),
+    "handles probe_mod.c, which",
+  );
+  await writeFile(
+    imports,
+    `export const probeImports: Record<string, () => number> = ${table};\nObject.assign(probeImports, { c: () => 0 });\n`,
+  );
+  await mustFail("an import table mutated with Object.assign", ownersCheck(map), "cannot read");
+  await writeFile(
+    imports,
+    `export function bind(flag: boolean) {\n  const probeImports = flag ? ${table} : ${table};\n  return probeImports;\n}\n`,
+  );
+  await mustFail(
+    "a second import table in the same file",
+    ownersCheck(map),
+    "probe_mod.a is handled at",
+  );
+}
+
+async function operationProbes(): Promise<void> {
+  await opcodeProbes();
+  await messageProbes();
+  await importProbes();
   await rm(transportSeed, { recursive: true });
   const added = await seededMap({
     "Operation violations": "| `VfsOpcode.PROBE has no production sender` | `tty-owner` |",
@@ -443,5 +537,26 @@ async function operationProbes(): Promise<void> {
     "an operation violation recorded in the same change",
     ownersCheck(added, realMap),
     "operation violations may only shrink; added: VfsOpcode.PROBE has no production sender",
+  );
+  const lines = (await readFile(realMap, "utf8")).split("\n");
+  const setsStart = lines.indexOf("## Operation sets");
+  const knownStart = lines.indexOf("## Known violations");
+  const violationsStart = lines.indexOf("## Operation violations");
+  const stripped = lines
+    .slice(0, setsStart)
+    .concat(lines.slice(knownStart, violationsStart))
+    .join("\n");
+  await writeFile(ownersMap, stripped);
+  await mustFail(
+    "operation sections removed from the current map",
+    ownersCheck(ownersMap, ownersMap),
+    'missing section "## Operation sets"',
+  );
+  const withoutVfs = lines.filter((line) => !line.startsWith("| VFS requests ")).join("\n");
+  await writeFile(ownersMap, withoutVfs);
+  await mustFail(
+    "an operation set removed while its declaring file still exists",
+    ownersCheck(ownersMap, realMap),
+    'operation set "VFS requests" was removed',
   );
 }

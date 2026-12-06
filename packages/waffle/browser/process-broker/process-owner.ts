@@ -501,7 +501,8 @@ export class ProcessOwnerHost {
       this.options.launch(message.payload);
       return;
     }
-    this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
+    if (message.type === "fault")
+      this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
   }
 
   private retainForwardedBacking(payload: OwnerLaunchPayload): void {

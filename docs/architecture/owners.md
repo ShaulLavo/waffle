@@ -143,11 +143,19 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 
 Each transport's declared operations, senders and handlers must match both ways: every declared
 operation has a handler, every handler has a production sender, and every sender has a handler.
-For opcodes, a sender passes the opcode to a method of the sender class from a method production
-reaches, or from production code through a value of that class. For messages, a sender is an
-object literal with that `type` in a sender file. For guest imports, the declaring document's index
-and the handler table must match, and every import a guest source here declares needs a handler;
-guests outside this repository may call any listed import.
+A sender counts only in a file that the package.json exports can load, following imports and the
+`new URL("./entry.ts", import.meta.url)` Worker entries; where the file sits does not matter.
+
+- Opcodes: a handler is a `case` of a dispatch switch. A sender passes the opcode to a method of
+  the sender class, from a method production reaches or through a value of that class.
+- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an object literal with
+  that `type` in a sender file.
+- Guest imports: every key of every table bound to a handler name, including keys assigned after
+  the literal and both branches of a conditional, must be in the declaring document's index, and
+  each import has one table. A spread or computed key fails. Every import a guest source here
+  declares needs a handler; guests outside this repository may call any listed import.
+
+An operation set may leave this table only when its declaring file is gone.
 
 | Operations             | Declared                                      | Senders                                                                                                | Handlers                                                              |
 | ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -174,15 +182,11 @@ longer occurs fails the check until it is removed.
 ## Operation violations
 
 What the operation-set check reports today. Like known violations, a row that no longer occurs
-fails the check until it is removed, and no change may add one. Two kinds of row have no change:
-`VfsOpcode.POLL` serves the filesystem kernel's readiness, which no change removes yet, and the page
-handles `OwnerPageMessage.fault` in the final statement after narrowing, which the check does not
-read as a handler.
+fails the check until it is removed, and no change may add one. `VfsOpcode.POLL` has no change yet
+because it serves the filesystem kernel's readiness.
 
 | Violation                                            | Change                |
 | ---------------------------------------------------- | --------------------- |
-| `OwnerPageMessage.fault has no handler`              |                       |
-| `OwnerPageMessage.fault is sent without a handler`   |                       |
 | `VfsOpcode.CHDIR has no production sender`           | `kernel-descriptors`  |
 | `VfsOpcode.CHMOD has no production sender`           | `kernel-descriptors`  |
 | `VfsOpcode.DUP has no production sender`             | `kernel-descriptors`  |

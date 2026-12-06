@@ -13,11 +13,11 @@
 //   ways (see operations.ts), apart from the rows in "Operation violations".
 // State-name patterns are advisory: a match outside the owner is reported and never fails.
 // Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md> | --base-ref <ref>]
-//   [--no-baseline]
+//   [--root <path> ...] [--no-baseline]
 import { parseSync } from "oxc-parser";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, normalize } from "node:path";
+import { join } from "node:path";
 import { resolveBaseRef } from "../../scripts/quality-duplicates.ts";
 import {
   callerGlobs,
@@ -29,18 +29,13 @@ import {
   productionFiles,
   readOwners,
   type Exemption,
+  type OperationSet,
   type OwnerRow,
   type OwnersMap,
   type RetiredImport,
 } from "./map.ts";
-import { isNode as isAstNode, operationViolations, type Node as AstNode } from "./operations.ts";
-
-/** One import edge. `*` in `names` means the importer loads every export of `target`. */
-interface ImportEdge {
-  readonly target: string;
-  readonly line: number;
-  readonly names: readonly string[];
-}
+import { importEdges, lineAt, type ImportEdge, type Parsed } from "./graph.ts";
+import { operationViolations } from "./operations.ts";
 
 interface Named {
   readonly name: string;
@@ -61,80 +56,6 @@ const option = (name: string) => {
 const mapPath = option("--map") ?? ownersPath;
 const map = readOwners(mapPath);
 const useBaseline = !argv.includes("--no-baseline");
-
-/** Resolves a relative specifier to a package-relative `.ts` path. */
-function resolveSpecifier(from: string, specifier: string): string | undefined {
-  if (!specifier.startsWith(".")) return undefined;
-  const target = normalize(join(dirname(from), specifier)).replace(/\/$/, "");
-  if (target.endsWith(".ts")) return target;
-  if (target.endsWith(".js")) return target.slice(0, -3) + ".ts";
-  if (existsSync(join(packageRoot, `${target}.ts`))) return `${target}.ts`;
-  return join(target, "index.ts");
-}
-
-function lineAt(source: string, offset: number): number {
-  return source.slice(0, offset).split("\n").length;
-}
-
-type Parsed = ReturnType<typeof parseSync>;
-type ImportName = { readonly kind: string; readonly name?: string | null };
-
-/** A named import or re-export loads that name; anything else loads the whole module. */
-const loaded = (importName: ImportName) =>
-  importName.kind === "Name" && importName.name ? importName.name : "*";
-
-/** Every `import()` expression and inline `import("…").Type` in the program. */
-function importNodes(program: unknown): AstNode[] {
-  const found: AstNode[] = [];
-  const stack: unknown[] = [program];
-  while (stack.length) {
-    const value = stack.pop();
-    if (Array.isArray(value)) stack.push(...value);
-    if (!isAstNode(value)) continue;
-    if (value.type === "ImportExpression" || value.type === "TSImportType") found.push(value);
-    stack.push(...Object.values(value));
-  }
-  return found;
-}
-
-/** The decoded specifier of a string literal or a template literal without substitutions. */
-function literalValue(node: unknown): string | undefined {
-  if (!isAstNode(node)) return undefined;
-  if (node.type === "Literal" && typeof node.value === "string") return node.value;
-  if (node.type !== "TemplateLiteral" || (node.expressions as unknown[]).length) return undefined;
-  const [quasi] = node.quasis as { value: { cooked: string | null } }[];
-  return quasi?.value.cooked ?? undefined;
-}
-
-/** The name `import("…").Name.Inner` takes from its module: the qualifier's leftmost part. */
-function qualifierName(node: unknown): string {
-  let current = node;
-  while (isAstNode(current) && current.type === "TSQualifiedName") current = current.left;
-  return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
-}
-
-function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
-  const edges: ImportEdge[] = [];
-  const add = (specifier: string, start: number, names: readonly string[]) => {
-    const target = resolveSpecifier(path, specifier);
-    if (target) edges.push({ target, line: lineAt(source, start), names });
-  };
-  for (const item of parsed.module.staticImports) {
-    const names = item.entries.map((entry) => loaded(entry.importName));
-    add(item.moduleRequest.value, item.start, names.length ? names : ["*"]);
-  }
-  for (const item of parsed.module.staticExports)
-    for (const entry of item.entries)
-      if (entry.moduleRequest)
-        add(entry.moduleRequest.value, item.start, [loaded(entry.importName)]);
-  // Computed specifiers are not analyzed.
-  for (const node of importNodes(parsed.program)) {
-    const specifier = literalValue(node.source);
-    const names = node.type === "TSImportType" ? [qualifierName(node.qualifier)] : ["*"];
-    if (specifier) add(specifier, node.start, names);
-  }
-  return edges;
-}
 
 const declarationTypes = new Set([
   "ClassDeclaration",
@@ -172,6 +93,36 @@ function owns(owner: string, path: string): boolean {
   return owner.endsWith("/") ? path.startsWith(owner) : path === owner;
 }
 
+const isGlob = (path: string) => /[*?{]/.test(path);
+
+function operationSetFailures(rows: readonly OperationSet[]): string[] {
+  if (rows.length === 0) return ["operation sets table is empty"];
+  const failures: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row.operations) failures.push("operation set has no name");
+    else if (seen.has(row.operations)) failures.push(`duplicate operation set "${row.operations}"`);
+    seen.add(row.operations);
+    if (!row.declared || !existsSync(join(packageRoot, row.declared)))
+      failures.push(`operation set "${row.operations}": declared ${row.declared} does not exist`);
+    if (!row.declaredSymbol)
+      failures.push(`operation set "${row.operations}": missing declared symbol`);
+    if (row.senders.length === 0)
+      failures.push(`operation set "${row.operations}": missing senders`);
+    for (const sender of row.senders.filter((path) => !isGlob(path)))
+      if (!existsSync(join(packageRoot, sender)))
+        failures.push(`operation set "${row.operations}": sender ${sender} does not exist`);
+    if (row.handlers.length === 0)
+      failures.push(`operation set "${row.operations}": missing handlers`);
+    for (const handler of row.handlers.filter((path) => !isGlob(path)))
+      if (!existsSync(join(packageRoot, handler)))
+        failures.push(`operation set "${row.operations}": handler ${handler} does not exist`);
+    if (row.declared.endsWith(".md") && row.handlerSymbols.length === 0)
+      failures.push(`operation set "${row.operations}": missing handler symbols`);
+  }
+  return failures;
+}
+
 function structureFailures(): string[] {
   const failures: string[] = [];
   const changeOf = (where: string, change: string) => {
@@ -191,7 +142,7 @@ function structureFailures(): string[] {
   }
   for (const known of map.violations.concat(map.operationViolations ?? []))
     changeOf(`known violation ${known.violation}`, known.change);
-  return failures;
+  return failures.concat(operationSetFailures(map.operations));
 }
 
 function callerViolations(files: readonly SourceFile[]): Map<string, string> {
@@ -302,7 +253,7 @@ function git(repository: string, args: readonly string[]): string {
  */
 function baseMap(): OwnersMap | undefined {
   const explicit = option("--base-map");
-  if (explicit) return readOwners(explicit);
+  if (explicit) return readOwners(explicit, true);
   const repository = join(packageRoot, "../..");
   const ref = option("--base-ref") ?? resolveBaseRef(repository, process.env);
   let commit: string;
@@ -314,7 +265,7 @@ function baseMap(): OwnersMap | undefined {
   if (!git(repository, ["ls-tree", commit, "--", ownersRepositoryPath]).trim()) return undefined;
   const source = git(repository, ["show", `${commit}:${ownersRepositoryPath}`]);
   try {
-    return parseOwners(source);
+    return parseOwners(source, true);
   } catch (error) {
     throw new Error(`owners map at comparison base ${ref} does not parse: ${String(error)}`);
   }
@@ -347,13 +298,35 @@ function growthFailures(): string[] {
   const addedEdges = Array.from(allowedEdges(map.exemptions))
     .filter((key) => !baseEdges.has(key))
     .map((key) => `retired import exemptions may only shrink; added: ${key}`);
-  return addedViolations.concat(addedEdges);
+  return addedViolations.concat(addedEdges).concat(removedSets(base));
 }
 
+/** An operation set the base checks stays in the map while its declaring file exists. */
+function removedSets(base: OwnersMap): string[] {
+  const current = new Set(map.operations.map((row) => row.operations));
+  return base.operations
+    .filter((row) => !current.has(row.operations))
+    .filter((row) => existsSync(join(packageRoot, row.declared)))
+    .map(
+      (row) =>
+        `operation set "${row.operations}" was removed while ${row.declared} still declares it`,
+    );
+}
+
+/** Extra production roots, as `--root <path>` (repeatable), for probes of a would-be export. */
+const extraRoots = argv.flatMap((value, index) => (argv[index - 1] === "--root" ? [value] : []));
+
 const files = productionFiles().map(readSource);
+const opStructure = operationSetFailures(map.operations);
+const opChecks = opStructure.length
+  ? []
+  : baselineFailures(
+      operationViolations(map.operations, extraRoots),
+      map.operationViolations ?? [],
+    );
 const failures = structureFailures()
   .concat(baselineFailures(callerViolations(files), map.violations))
-  .concat(baselineFailures(operationViolations(map.operations), map.operationViolations ?? []))
+  .concat(opChecks)
   .concat(retiredFailures(files))
   .concat(growthFailures());
 for (const line of advisoryNames(files)) console.log(line);

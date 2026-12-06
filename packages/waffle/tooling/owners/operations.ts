@@ -3,35 +3,36 @@
 // no declared operation without a handler, no handler without a production sender, and no
 // sender without a handler.
 //
+// Senders count only in files production can load: files reachable from the package.json exports
+// (graph.ts), wherever they sit in the tree.
+//
 // Three transport shapes:
-// - an opcode object (`export const X = { NAME: 1 }`): handlers are `case X.NAME:` clauses; a
-//   sender passes `X.NAME` to a method of the sender class, from a live method of that class or
-//   from a production file through a value typed as that class;
-// - a message union (`type M = { type: "name" } | ...`): handlers are `case "name":` clauses on a
-//   `.type` discriminant; a sender is an object literal `{ type: "name" }` in a sender file;
-// - a guest import module documented in a Markdown file: the documented names and the handler
-//   table's keys must match, and every name a guest source in the repository imports must have a
-//   handler. Guests outside the repository may call any documented import.
+// - an opcode object (`export const X = { NAME: 1 }`): handlers are `case X.NAME:` clauses of the
+//   dispatch switches; a sender passes `X.NAME` to a method of the sender class, from a live method
+//   of that class or from a reachable file through a value typed as that class;
+// - a message union (`type M = { type: "name" } | ...`): handlers are `case "name":` clauses or
+//   `=== "name"` tests on a `.type` discriminant; a sender is an object literal `{ type: "name" }`
+//   in a reachable sender file;
+// - a guest import module documented in a Markdown file: every key of every table bound to a
+//   handler symbol, including keys assigned after the literal, must be documented, each name has
+//   exactly one table, and every name a guest source in the repository imports must have a
+//   handler. A table entry the check cannot read (a spread, a computed key or a computed
+//   assignment) fails. Guests outside the repository may call any documented import.
 import { parseSync } from "oxc-parser";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
+import {
+  isAstNode as isNode,
+  packageRoots,
+  reachableFiles,
+  type AstNode as Node,
+} from "./graph.ts";
 import { globPattern, packageRoot, productionFiles, type OperationSet } from "./map.ts";
-
-// oxc-parser returns an ESTree-shaped tree; the walker only needs type, span and children.
-export interface Node {
-  readonly type: string;
-  readonly start: number;
-  readonly end: number;
-  readonly [key: string]: unknown;
-}
 
 interface Site {
   readonly name: string;
   readonly at: string;
 }
-
-export const isNode = (value: unknown): value is Node =>
-  typeof value === "object" && value !== null && typeof (value as Node).type === "string";
 
 function children(node: Node): Node[] {
   return Object.values(node).flatMap((value) => {
@@ -109,20 +110,18 @@ function ifComparisons(test: Node): [Node, Node][] {
   return pairs;
 }
 
-/** Dispatch clauses: `case` tests, and `if` tests that compare with `===`. */
-function dispatchTests(file: Parsed): Node[] {
+/** Dispatch clauses: the `case` tests of every switch. */
+function caseTests(file: Parsed): Node[] {
   const tests: Node[] = [];
   walk(file.program, (node) => {
     if (node.type === "SwitchCase" && isNode(node.test)) tests.push(node.test);
-    if (node.type === "IfStatement" && isNode(node.test))
-      tests.push(...ifComparisons(node.test).map(([value]) => value));
   });
   return tests;
 }
 
 function opcodeHandlers(files: readonly Parsed[], set: string): Site[] {
   return files.flatMap((file) =>
-    dispatchTests(file).flatMap((test) => {
+    caseTests(file).flatMap((test) => {
       const name = opcodeOf(test, set);
       return name ? [{ name, at: at(file, test) }] : [];
     }),
@@ -318,14 +317,31 @@ function messageHandlers(files: readonly Parsed[], declared: ReadonlySet<string>
   return sites;
 }
 
+/** Expression-level TypeScript wrappers such as `as const` keep a value; other TS nodes are types. */
+const valueWrappers = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSNonNullExpression",
+  "ParenthesizedExpression",
+]);
+const isTypePosition = (node: Node) => node.type.startsWith("TS") && !valueWrappers.has(node.type);
+
+function unwrap(node: Node): Node {
+  let current = node;
+  while (valueWrappers.has(current.type) && isNode(current.expression))
+    current = current.expression;
+  return current;
+}
+
 function messageSenders(files: readonly Parsed[], declared: ReadonlySet<string>): Site[] {
   const sites: Site[] = [];
   for (const file of files)
     walk(file.program, (node, ancestors) => {
       if (node.type !== "Property" || identifierName(node.key) !== "type" || !isNode(node.value))
         return;
-      if (ancestors.some((ancestor) => ancestor.type.startsWith("TS"))) return;
-      const value = node.value.type === "Literal" ? String(node.value.value) : "";
+      if (ancestors.some(isTypePosition)) return;
+      const literal = unwrap(node.value);
+      const value = literal.type === "Literal" ? String(literal.value) : "";
       if (declared.has(value)) sites.push({ name: value, at: at(file, node) });
     });
   return sites;
@@ -341,38 +357,90 @@ function documentedImports(row: OperationSet): string[] {
   return Array.from(line.matchAll(/`([a-z_0-9]+)`/g), (match) => match[1]!).slice(1);
 }
 
-/** The object literal bound to `symbol`: a variable, a `this.symbol =` assignment or a property. */
-function boundObject(node: Node, symbol: string): Node | undefined {
+/** The value bound to `symbol`: a variable, a `this.symbol =` or `symbol =` assignment or a property. */
+function boundValue(node: Node, symbol: string): Node | undefined {
   const pairs: [unknown, unknown][] = [
     [node.type === "VariableDeclarator" ? identifierName(node.id) : undefined, node.init],
-    [
-      node.type === "AssignmentExpression" && isNode(node.left)
-        ? propertyName(node.left)
-        : undefined,
-      node.right,
-    ],
+    [node.type === "AssignmentExpression" ? targetName(node.left) : undefined, node.right],
     [node.type === "Property" ? identifierName(node.key) : undefined, node.value],
   ];
-  const match = pairs.find(
-    ([name, value]) => name === symbol && isNode(value) && value.type === "ObjectExpression",
-  );
+  const match = pairs.find(([name, value]) => name === symbol && isNode(value));
   return match ? (match[1] as Node) : undefined;
 }
 
-function importHandlers(row: OperationSet): Site[] {
-  return row.handlers.flatMap((path) => {
+/** `symbol` or `this.symbol` as an assignment target. */
+const targetName = (node: unknown): string | undefined =>
+  isNode(node) ? (identifierName(node) ?? propertyName(node)) : undefined;
+
+interface TableReading {
+  readonly sites: Site[];
+  readonly unreadable: Site[];
+}
+
+/** The keys of one table literal; a spread or a computed key makes it unreadable. */
+function readTable(file: Parsed, table: Node, reading: TableReading): void {
+  for (const property of table.properties as Node[]) {
+    const name = property.type === "Property" && !property.computed && identifierName(property.key);
+    if (name) reading.sites.push({ name, at: at(file, property) });
+    else reading.unreadable.push({ name: "", at: at(file, property) });
+  }
+}
+
+/** `symbol.name = …` or `this.symbol.name = …` after the literal adds a key. */
+function assignedKey(file: Parsed, node: Node, symbols: readonly string[], reading: TableReading) {
+  if (node.type !== "AssignmentExpression" || !isNode(node.left)) return;
+  const left = node.left;
+  if (left.type !== "MemberExpression" || !symbols.includes(targetName(left.object) ?? "")) return;
+  const name = propertyName(left);
+  if (name) reading.sites.push({ name, at: at(file, node) });
+  else reading.unreadable.push({ name: "", at: at(file, node) });
+}
+
+const tableMutators = new Set([
+  "Object.assign",
+  "Object.defineProperty",
+  "Object.defineProperties",
+  "Reflect.set",
+]);
+
+/** `Object.assign(symbol, …)` / `Object.defineProperty(symbol, …)` / `Reflect.set(symbol, …)`. */
+function mutatedTable(file: Parsed, node: Node, symbols: readonly string[], reading: TableReading) {
+  if (node.type !== "CallExpression" || !isNode(node.callee)) return;
+  const callee = node.callee;
+  if (callee.type !== "MemberExpression") return;
+  const owner = identifierName(callee.object);
+  const method = propertyName(callee);
+  if (!owner || !method || !tableMutators.has(`${owner}.${method}`)) return;
+  const first = (node.arguments as unknown[])[0];
+  if (symbols.includes(targetName(first) ?? ""))
+    reading.unreadable.push({ name: "", at: at(file, node) });
+}
+
+/** The object literals a bound value can evaluate to: itself, or each branch of `?:`, `??`, `||`. */
+function objectBranches(value: Node): Node[] {
+  const inner = unwrap(value);
+  if (inner.type === "ObjectExpression") return [inner];
+  if (inner.type === "ConditionalExpression")
+    return [inner.consequent, inner.alternate].filter(isNode).flatMap(objectBranches);
+  if (inner.type === "LogicalExpression")
+    return [inner.left, inner.right].filter(isNode).flatMap(objectBranches);
+  return [];
+}
+
+function readImportTables(row: OperationSet): TableReading {
+  const reading: TableReading = { sites: [], unreadable: [] };
+  for (const path of row.handlers) {
     const file = parse(path);
-    const sites: Site[] = [];
     walk(file.program, (node) => {
-      const table = row.handlerSymbols
-        .map((symbol) => boundObject(node, symbol))
+      assignedKey(file, node, row.handlerSymbols, reading);
+      mutatedTable(file, node, row.handlerSymbols, reading);
+      const value = row.handlerSymbols
+        .map((symbol) => boundValue(node, symbol))
         .find((candidate) => candidate !== undefined);
-      for (const property of (table?.properties as Node[] | undefined) ?? [])
-        if (property.type === "Property" && identifierName(property.key))
-          sites.push({ name: identifierName(property.key)!, at: at(file, property) });
+      for (const table of value ? objectBranches(value) : []) readTable(file, table, reading);
     });
-    return sites;
-  });
+  }
+  return reading;
 }
 
 function guestSources(directory: string): string[] {
@@ -434,7 +502,7 @@ function compare(
   for (const site of handlers) {
     const earlier = first.get(site.name);
     if (!earlier) first.set(site.name, site);
-    else if (earlier.at.split(":")[0] !== site.at.split(":")[0])
+    else
       violations.set(
         `${label}${site.name} has two handlers`,
         `${row.operations}: ${label}${site.name} is handled at ${earlier.at} and ${site.at}`,
@@ -454,9 +522,23 @@ function matching(globs: readonly string[], files: readonly Parsed[]): Parsed[] 
   return files.filter((file) => patterns.some((pattern) => pattern.test(file.path)));
 }
 
-function checkSet(row: OperationSet, files: readonly Parsed[]): Map<string, string> {
-  if (row.declared.endsWith(".md"))
-    return compare(row, documentedImports(row), guestImports(row), importHandlers(row), true);
+function importViolations(row: OperationSet): Map<string, string> {
+  const tables = readImportTables(row);
+  const violations = compare(row, documentedImports(row), guestImports(row), tables.sites, true);
+  for (const site of tables.unreadable)
+    violations.set(
+      `${row.declaredSymbol} table at ${site.at} cannot be read`,
+      `${row.operations}: ${site.at} builds a ${row.declaredSymbol} table the check cannot read; bind an object literal with plain keys`,
+    );
+  return violations;
+}
+
+function checkSet(
+  row: OperationSet,
+  files: readonly Parsed[],
+  reachable: (file: Parsed) => boolean,
+): Map<string, string> {
+  if (row.declared.endsWith(".md")) return importViolations(row);
   const declaration = parse(row.declared);
   const handlerFiles = matching(row.handlers, files);
   if (row.senderSymbol) {
@@ -464,7 +546,7 @@ function checkSet(row: OperationSet, files: readonly Parsed[]): Map<string, stri
     return compare(
       row,
       declared,
-      opcodeSenders(row, files),
+      opcodeSenders(row, files.filter(reachable)),
       opcodeHandlers(handlerFiles, row.declaredSymbol),
       false,
     );
@@ -474,14 +556,26 @@ function checkSet(row: OperationSet, files: readonly Parsed[]): Map<string, stri
   return compare(
     row,
     declared,
-    messageSenders(matching(row.senders, files), names),
+    messageSenders(matching(row.senders, files).filter(reachable), names),
     messageHandlers(handlerFiles, names),
     false,
   );
 }
 
-/** Violations of every operation set, keyed by the stable text the known-violations table uses. */
-export function operationViolations(sets: readonly OperationSet[]): Map<string, string> {
-  const files = productionFiles().map(parse);
-  return new Map(sets.flatMap((row) => Array.from(checkSet(row, files))));
+/**
+ * Violations of every operation set, keyed by the stable text the violations table uses. Senders
+ * count only in files reachable from the package exports and `extraRoots`.
+ */
+export function operationViolations(
+  sets: readonly OperationSet[],
+  extraRoots: readonly string[] = [],
+): Map<string, string> {
+  const reachable = reachableFiles(packageRoots().concat(extraRoots));
+  const files = productionFiles()
+    .filter((path) => !reachable.has(path))
+    .concat(Array.from(reachable))
+    .map(parse);
+  return new Map(
+    sets.flatMap((row) => Array.from(checkSet(row, files, (file) => reachable.has(file.path)))),
+  );
 }
