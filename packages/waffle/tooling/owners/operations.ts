@@ -959,27 +959,68 @@ function checkCodeSet(
   ]);
 }
 
+interface CachedSourceFile {
+  readonly text: string;
+  readonly languageVersion: ts.ScriptTarget;
+  readonly impliedNodeFormat: ts.ResolutionMode;
+  readonly jsDocParsingMode: ts.JSDocParsingMode | undefined;
+  readonly file: ts.SourceFile;
+}
+
 export interface OperationSession extends ParsedContentCache {
-  readonly sourceFiles: Map<string, { readonly text: string; readonly file: ts.SourceFile }>;
+  readonly sourceFiles: Map<string, CachedSourceFile>;
+}
+
+function parseContext(languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions): {
+  readonly languageVersion: ts.ScriptTarget;
+  readonly impliedNodeFormat: ts.ResolutionMode;
+  readonly jsDocParsingMode: ts.JSDocParsingMode | undefined;
+} {
+  if (typeof languageVersionOrOptions !== "object") {
+    return {
+      languageVersion: languageVersionOrOptions,
+      impliedNodeFormat: undefined,
+      jsDocParsingMode: undefined,
+    };
+  }
+  return {
+    languageVersion: languageVersionOrOptions.languageVersion,
+    impliedNodeFormat: languageVersionOrOptions.impliedNodeFormat,
+    jsDocParsingMode: languageVersionOrOptions.jsDocParsingMode,
+  };
 }
 
 /**
- * Compiler host reusing parsed `ts.SourceFile` ASTs only when disk bytes match verbatim.
- * Never passes `oldProgram` to `ts.createProgram`, so module resolution (including `package.json`
- * `types`/`exports` changes while importers stay byte-identical) always runs fresh.
+ * Compiler host reusing parsed `ts.SourceFile` ASTs only when disk bytes and parse options
+ * (target, implied module format, JSDoc parsing mode) all match and no fresh parse is requested.
+ * Never passes `oldProgram` to `ts.createProgram`, so module resolution always runs fresh.
  */
 function cachedSourceHost(session: OperationSession): ts.CompilerHost {
   const host = ts.createCompilerHost(compilerOptions);
-  host.getSourceFile = (fileName, languageVersion) => {
+  host.getSourceFile = (
+    fileName,
+    languageVersionOrOptions,
+    _onError,
+    shouldCreateNewSourceFile,
+  ) => {
     if (!existsSync(fileName)) {
       session.sourceFiles.delete(fileName);
       return undefined;
     }
     const text = readFileSync(fileName, "utf8");
+    const context = parseContext(languageVersionOrOptions);
     const cached = session.sourceFiles.get(fileName);
-    if (cached?.text === text) return cached.file;
-    const file = ts.createSourceFile(fileName, text, languageVersion, true);
-    session.sourceFiles.set(fileName, { text, file });
+    if (
+      !shouldCreateNewSourceFile &&
+      cached &&
+      cached.text === text &&
+      cached.languageVersion === context.languageVersion &&
+      cached.impliedNodeFormat === context.impliedNodeFormat &&
+      cached.jsDocParsingMode === context.jsDocParsingMode
+    )
+      return cached.file;
+    const file = ts.createSourceFile(fileName, text, languageVersionOrOptions, true);
+    session.sourceFiles.set(fileName, { text, ...context, file });
     return file;
   };
   return host;
