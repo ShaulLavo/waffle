@@ -784,28 +784,39 @@ export class VfsWorkerHostClient {
       name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
     // A kernel that ended its watches answers a later watch with no iterator: it ends at once.
     let opened: Promise<number | undefined> | undefined;
-    let closed = false;
+    let closing: Promise<{ readonly done: true; readonly value: undefined }> | undefined;
     const open = () => {
-      opened ??= this.callRemote(handle, name, sent).then((it) =>
-        it === undefined ? undefined : this.handleOf(it),
+      if (opened) return opened;
+      // Publish before sending so teardown reentered during postMessage awaits the same open.
+      let resolveOpen!: (value: PromiseLike<number | undefined> | number | undefined) => void;
+      opened = new Promise<number | undefined>((resolve) => {
+        resolveOpen = resolve;
+      });
+      resolveOpen(
+        this.callRemote(handle, name, sent).then((it) =>
+          it === undefined ? undefined : this.handleOf(it),
+        ),
       );
       return opened;
     };
     const onAbort = () => void finish();
-    // Ending closes the iterator an open produced. An open that failed reported it to the read
+    // All teardown paths share one close promise. An open that failed reported it to the read
     // that started it, and one never started has nothing to close.
-    const finish = async () => {
-      closed = true;
+    const finish = () => {
+      if (closing) return closing;
       signal?.removeEventListener("abort", onAbort);
-      const it = await opened?.catch(() => undefined);
-      if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
-      return { done: true as const, value: undefined };
+      closing = (async () => {
+        const it = await opened?.catch(() => undefined);
+        if (it !== undefined) await this.callRemote(it, "return", []).catch(() => {});
+        return { done: true as const, value: undefined };
+      })();
+      return closing;
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal && !signal.aborted) signal.addEventListener("abort", onAbort, { once: true });
     const iterator = {
       next: async () => {
-        const it = closed || signal?.aborted ? undefined : await open();
-        if (it === undefined || closed || signal?.aborted) return finish();
+        const it = closing || signal?.aborted ? undefined : await open();
+        if (it === undefined || closing || signal?.aborted) return finish();
         return this.callRemote(it, "next", []);
       },
       return: finish,
