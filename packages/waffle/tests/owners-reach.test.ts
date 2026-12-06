@@ -1,17 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { retireCommandGroup } from "../scripts/owned-command.ts";
+import { startOwned, type OwnedCommand } from "../scripts/owned-command.ts";
 import productionKnipConfig, {
   buildProductionKnipConfig,
   runProductionKnip,
@@ -359,60 +351,109 @@ function assertReachFixture(manifestPath: string): void {
   expect(filteredCli.unreferenced.map((item) => item.name)).toEqual(["onlyDead"]);
 }
 
-function findStagedDir(scratchRoot: string, requireConfig: boolean): string | undefined {
-  for (const name of readdirSync(scratchRoot)) {
-    if (!name.startsWith("waffle-knip-prod-")) continue;
-    const dir = join(scratchRoot, name);
-    if (!requireConfig || existsSync(join(dir, "knip.production.json"))) return dir;
+function findStagedDir(scratchRoot: string): string | undefined {
+  return readdirSync(scratchRoot).find((name) => name.startsWith("waffle-knip-prod-"));
+}
+
+function readProcessCmdline(pid: string): string {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "latin1").replaceAll("\0", " ");
+  } catch {
+    return "";
+  }
+}
+
+function findLiveKnipPid(scratchRoot: string): number | undefined {
+  if (process.platform === "linux") {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const cmdline = readProcessCmdline(entry);
+      if (cmdline.includes(scratchRoot) && cmdline.includes("knip.production.json")) {
+        return Number(entry);
+      }
+    }
+    return undefined;
+  }
+  const output = execFileSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
+  for (const line of output.split("\n")) {
+    if (!line.includes(scratchRoot) || !line.includes("knip.production.json")) continue;
+    const pid = Number(line.trim().split(/\s+/, 1)[0]);
+    if (Number.isInteger(pid) && pid > 0) return pid;
   }
   return undefined;
 }
 
-async function waitForStagedDir(
-  scratchRoot: string,
-  child: Bun.Subprocess,
-  requireConfig: boolean,
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil<T>(
+  probe: () => T | undefined,
+  exited: Promise<number>,
   timeoutMs: number,
-): Promise<boolean> {
+): Promise<T | undefined> {
+  let done = false;
+  void exited.then(() => {
+    done = true;
+  });
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && child.exitCode === null) {
-    if (findStagedDir(scratchRoot, requireConfig)) return true;
+  while (Date.now() < deadline && !done) {
+    const hit = probe();
+    if (hit !== undefined) return hit;
     await Bun.sleep(5);
   }
-  return false;
+  return undefined;
+}
+
+function startUnownedKnipCli(scratchRoot: string, signal: AbortSignal): OwnedCommand {
+  const env: NodeJS.ProcessEnv = { ...process.env, WAFFLE_SCRATCH_ROOT: scratchRoot };
+  delete env.WAFFLE_OWNED_COMMAND;
+  return startOwned([process.execPath, "run", "report:unused:production"], {
+    cwd: packageRoot,
+    env,
+    output: "pipe",
+    signal,
+    timeoutMs: 20_000,
+    marker: "WAFFLE_TEST_KNIP_OWNER",
+  });
 }
 
 async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const scratchRoot = mkdtempSync(
     join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-knip-sig-"),
   );
-  const child = Bun.spawn([process.execPath, "run", "report:unused:production"], {
-    cwd: packageRoot,
-    detached: true,
-    env: { ...process.env, WAFFLE_SCRATCH_ROOT: scratchRoot },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const abort = new AbortController();
+  const owned = startUnownedKnipCli(scratchRoot, abort.signal);
   try {
-    // Wait until knip.production.json is written on SIGTERM so the child analyzer has started.
-    const sawStage = await waitForStagedDir(scratchRoot, child, signal === "SIGTERM", 10_000);
-    if (sawStage) {
-      if (signal === "SIGTERM") await Bun.sleep(50);
-      child.kill(signal);
+    let knipPid: number | undefined;
+    if (signal === "SIGTERM") {
+      knipPid = await waitUntil(() => findLiveKnipPid(scratchRoot), owned.exited, 15_000);
+      expect(knipPid).toBeDefined();
+      expect(pidAlive(knipPid!)).toBe(true);
+    } else {
+      const staged = await waitUntil(() => findStagedDir(scratchRoot), owned.exited, 10_000);
+      expect(staged).toBeDefined();
     }
-    const settled = await Promise.race([
-      child.exited.then(() => "exited" as const),
+    process.kill(owned.pid, signal);
+    const exitCode = await Promise.race([
+      owned.exited,
       Bun.sleep(10_000).then(() => "timeout" as const),
     ]);
-    expect(sawStage).toBe(true);
-    expect(settled).toBe("exited");
-    expect(child.signalCode).toBe(signal);
+    expect(exitCode).not.toBe("timeout");
+    expect(exitCode).toBe(signal === "SIGINT" ? 130 : 143);
+    if (knipPid !== undefined) expect(pidAlive(knipPid)).toBe(false);
     const remaining = readdirSync(scratchRoot).filter((name) =>
       name.startsWith("waffle-knip-prod-"),
     );
     expect(remaining).toEqual([]);
   } finally {
-    retireCommandGroup(child.pid);
+    abort.abort();
+    await owned.result;
     rmSync(scratchRoot, { recursive: true, force: true });
   }
 }
