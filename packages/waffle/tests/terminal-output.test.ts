@@ -479,7 +479,7 @@ describe("generic preview1 Worker terminal output", () => {
     tryOutput?: Pick<BoundedTerminal, "tryWrite">;
     output?: Uint8Array[];
   }) {
-    await runtime.filesystem.writeFile("/bin/writer", "");
+    await runtime.filesystem.writeFile("/bin/writer", "", { mode: 0o755 });
     const service = await runtime.processes();
     const transport = createWorkerProcessTransport({
       pid: runtime.identities.pid(),

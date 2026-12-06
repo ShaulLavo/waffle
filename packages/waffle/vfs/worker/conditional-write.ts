@@ -1,0 +1,368 @@
+import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { DiskfsDriver } from "../diskfs/engine.js";
+import type { VfsEngine } from "../engine.js";
+import { Errno, isVfsErrnoError, VfsErrnoError } from "../errno.js";
+import { readFromRevision } from "../ofd.js";
+import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
+import type { RootedPublishContext, VfsRootedFilesystem } from "../rooted.js";
+import { TmpfsDriver } from "../tmpfs.js";
+import {
+  DEFAULT_GUEST_GID,
+  DEFAULT_GUEST_UID,
+  ROOT_CALLER,
+  type CallerContext,
+  type CommitReceipt,
+  type EntryVersion,
+  type FileIdentity,
+  type InodeId,
+} from "../types.js";
+import type { KernelWorkerRequest } from "./protocol.js";
+
+/** Rights are judged in `replacesExisting` or `matchReplaceCandidate`, against the entry found. */
+export const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
+
+const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
+
+export interface HostPublish {
+  readonly root: VfsRootedFilesystem;
+  readonly leaf: Uint8Array;
+  readonly bytes: Uint8Array;
+  readonly mode: number;
+  readonly exclusive: boolean;
+}
+
+/** A host-created file belongs to the default guest user so guest programs can rewrite it. */
+export function newFile(publish: HostPublish) {
+  return { mode: publish.mode, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID, exclusive: true };
+}
+
+/**
+ * Decided under the mutation lock with the host caller's rights, as `open(O_CREAT)` judges
+ * them: an existing regular file keeps its inode and needs write permission on itself; only a
+ * new file needs write permission on its directory.
+ */
+export async function replacesExisting(
+  ctx: RootedPublishContext,
+  publish: HostPublish,
+  caller: CallerContext,
+): Promise<boolean> {
+  checkInodeAccess(caller, ctx.parent, ACCESS_EXEC, PUBLISH_MOUNT_FLAGS);
+  const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
+  if (!found) {
+    checkInodeAccess(caller, ctx.parent, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
+    return false;
+  }
+  if (publish.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File exists");
+  if (found.inode.kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
+  }
+  checkInodeAccess(caller, found.inode, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
+  return true;
+}
+
+export function emitHostPublish(
+  ctx: RootedPublishContext,
+  replace: boolean,
+  ino: InodeId,
+  published: { readonly mutationSeq: bigint; readonly entryVersion: EntryVersion },
+): Promise<void> {
+  return ctx.emitMutation(
+    replace ? "modify" : "create",
+    "file",
+    ino,
+    published.entryVersion.file,
+    published.mutationSeq,
+    ctx.parent.ino,
+    ctx.leaf,
+  );
+}
+
+/** Where a symlink at `link` points: absolute targets as-is, relative ones from its directory. */
+export function symlinkReferent(link: Uint8Array, target: Uint8Array): Uint8Array {
+  if (target[0] === 0x2f) return target;
+  let end = link.byteLength;
+  while (end > 1 && link[end - 1] === 0x2f) end--;
+  const slash = link.lastIndexOf(0x2f, end - 1);
+  return concatBytes([link.subarray(0, slash + 1), target]);
+}
+
+function hasErrno(err: unknown, errno: number): boolean {
+  return isVfsErrnoError(err) && err.errno === errno;
+}
+
+export function validateWriteFileRequest(
+  req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
+): void {
+  if (req.ifContent !== undefined && !(req.ifContent instanceof Uint8Array)) {
+    throw new VfsErrnoError(Errno.EINVAL, "writeFile ifContent must be a Uint8Array");
+  }
+  if (req.ifIdentity !== undefined && (typeof req.ifIdentity !== "string" || !req.ifIdentity)) {
+    throw new VfsErrnoError(Errno.EINVAL, "writeFile ifIdentity must be a non-empty string");
+  }
+  if (req.ifIdentity !== undefined && req.ifContent === undefined) {
+    throw new VfsErrnoError(Errno.EINVAL, "writeFile ifIdentity requires ifContent");
+  }
+  if (req.ifContent !== undefined && (req.exclusive === true || req.mode !== undefined)) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      "writeFile ifContent cannot be combined with exclusive or mode",
+    );
+  }
+  if (req.mode === undefined) return;
+  if (
+    typeof req.mode !== "number" ||
+    !Number.isInteger(req.mode) ||
+    req.mode < 0 ||
+    req.mode > 0o777
+  ) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid writeFile mode: ${req.mode}`);
+  }
+}
+
+export function validateMatchFileRequest(
+  req: Extract<KernelWorkerRequest, { readonly type: "matchFileContent" }>,
+): void {
+  if (!(req.expected instanceof Uint8Array)) {
+    throw new VfsErrnoError(Errno.EINVAL, "matchFileContent expected must be a Uint8Array");
+  }
+  if (req.ifIdentities === undefined) return;
+  if (!Array.isArray(req.ifIdentities)) {
+    throw new VfsErrnoError(Errno.EINVAL, "matchFileContent ifIdentities must be an array");
+  }
+  for (const id of req.ifIdentities) {
+    if (typeof id !== "string" || !id) {
+      throw new VfsErrnoError(Errno.EINVAL, "matchFileContent identity must be a non-empty string");
+    }
+  }
+}
+
+export interface ConditionalReplaceResult {
+  readonly durable: boolean;
+  readonly file: FileIdentity;
+}
+
+/**
+ * Conditional whole-file replacement (`ifContent` + optional `ifIdentity`) without following a
+ * final symlink and without creating a missing file or directory. Checks the live inode inside
+ * `runRootedPublish`, commits via `expectEntry`, and normalizes only lost preconditions to `EAGAIN`.
+ */
+export async function replaceWholeFileIfMatches(
+  engine: VfsEngine,
+  path: string,
+  bytes: Uint8Array,
+  durable: boolean,
+  ifContent: Uint8Array,
+  ifIdentity: FileIdentity | undefined,
+): Promise<ConditionalReplaceResult> {
+  const target = encodeBytePath(path);
+  if (isDirectoryLeaf(lastComponent(target))) {
+    throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile requires a regular file");
+  }
+  const parent = await openConditionalParent(engine, target);
+  try {
+    if (parent.trailingSlash) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile requires a regular file");
+    }
+    const driver = engine.getDriverForMount(parent.mountId);
+    if (durable && !(driver instanceof DiskfsDriver)) {
+      throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`);
+    }
+    if (driver instanceof TmpfsDriver) {
+      return await publishConditionalTmpfs(
+        engine,
+        driver,
+        parent.parentRoot,
+        parent.leaf,
+        bytes,
+        ifContent,
+        ifIdentity,
+      );
+    }
+    if (driver instanceof DiskfsDriver) {
+      return await publishConditionalDiskfs(
+        engine,
+        driver,
+        parent.mountId,
+        parent.parentRoot,
+        parent.leaf,
+        bytes,
+        durable,
+        ifContent,
+        ifIdentity,
+      );
+    }
+    return await rejectConditionalUnsupported(engine, parent.parentRoot, parent.leaf);
+  } finally {
+    await parent.parentRoot.close();
+  }
+}
+
+async function openConditionalParent(engine: VfsEngine, target: Uint8Array) {
+  try {
+    return await engine.openParentRootForPath(target, ROOT_CALLER);
+  } catch (err) {
+    if (hasErrno(err, Errno.ENOENT) || hasErrno(err, Errno.ENOTDIR)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not exist");
+    }
+    throw err;
+  }
+}
+
+async function publishConditionalTmpfs(
+  engine: VfsEngine,
+  driver: TmpfsDriver,
+  root: VfsRootedFilesystem,
+  leaf: Uint8Array,
+  bytes: Uint8Array,
+  ifContent: Uint8Array,
+  ifIdentity: FileIdentity | undefined,
+): Promise<ConditionalReplaceResult> {
+  let file!: FileIdentity;
+  await engine.runRootedPublish(root, leaf, HOST_PUBLISH, async (ctx) => {
+    if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+    const expectEntry = await matchReplaceCandidate(ctx, ifContent, ifIdentity);
+    const published = replaceTmpfsWithExpected(driver, ctx, bytes, expectEntry);
+    file = published.entryVersion.file;
+    await emitHostPublish(ctx, true, published.inode.ino, published);
+  });
+  return { durable: false, file };
+}
+
+async function publishConditionalDiskfs(
+  engine: VfsEngine,
+  driver: DiskfsDriver,
+  mountId: string,
+  root: VfsRootedFilesystem,
+  leaf: Uint8Array,
+  bytes: Uint8Array,
+  durable: boolean,
+  ifContent: Uint8Array,
+  ifIdentity: FileIdentity | undefined,
+): Promise<ConditionalReplaceResult> {
+  if (engine.listMounts().find((mount) => mount.id === mountId)?.readOnly) {
+    throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
+  }
+  const stage = await driver.openFileStage({
+    mode: 0o644,
+    uid: DEFAULT_GUEST_UID,
+    gid: DEFAULT_GUEST_GID,
+  });
+  let durableCommitted = false;
+  let watermark: CommitReceipt | undefined;
+  let file!: FileIdentity;
+  try {
+    if (bytes.byteLength > 0) await driver.appendFileStage(stage, bytes);
+    await engine.runRootedPublish(root, leaf, HOST_PUBLISH, async (ctx) => {
+      if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+      const expectEntry = await matchReplaceCandidate(ctx, ifContent, ifIdentity);
+      const committed = await replaceDiskfsWithExpected(driver, stage, ctx, durable, expectEntry);
+      file = committed.entryVersion.file;
+      await emitHostPublish(ctx, true, committed.targetIno, committed);
+      durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
+      watermark =
+        ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
+        committed.receipt;
+    });
+  } catch (err) {
+    await driver.abortFileStage(stage).catch(() => {});
+    throw err;
+  }
+  if (!durable || !watermark) return { durable: false, file };
+  await engine.notifyDurableCommit(driver.volumeId, watermark);
+  return { durable: durableCommitted && watermark.kind === "durable", file };
+}
+
+async function rejectConditionalUnsupported(
+  engine: VfsEngine,
+  root: VfsRootedFilesystem,
+  leaf: Uint8Array,
+): Promise<never> {
+  await engine.runRootedPublish(root, leaf, HOST_PUBLISH, async () => {
+    throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
+  });
+  throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
+}
+
+async function matchReplaceCandidate(
+  ctx: RootedPublishContext,
+  ifContent: Uint8Array,
+  ifIdentity: FileIdentity | undefined,
+): Promise<EntryVersion> {
+  const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
+  if (!found || found.inode.kind !== "file") {
+    throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
+  }
+  if (ifIdentity !== undefined && found.inode.fileIdentity !== ifIdentity) {
+    throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile identity does not match");
+  }
+  const rev = await ctx.driver.captureRevision(ROOT_CALLER, found.inode.ino);
+  try {
+    if (rev.size !== BigInt(ifContent.byteLength)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile content does not match");
+    }
+    if (ifContent.byteLength > 0) {
+      const buf = new Uint8Array(ifContent.byteLength);
+      const n = await readFromRevision(ctx.driver, rev, buf, 0n);
+      if (n !== buf.byteLength || !bytesEqual(buf, ifContent)) {
+        throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile content does not match");
+      }
+    }
+    return {
+      file: found.inode.fileIdentity,
+      entry: found.entryVersion,
+      content: rev.contentVersion,
+      metadata: rev.metadataVersion,
+    };
+  } finally {
+    ctx.driver.releaseRevision(rev);
+  }
+}
+
+function replaceTmpfsWithExpected(
+  driver: TmpfsDriver,
+  ctx: RootedPublishContext,
+  bytes: Uint8Array,
+  expectEntry: EntryVersion,
+) {
+  try {
+    return driver.replaceFileContent(ctx.parent.ino, ctx.leaf, bytes, { expectEntry });
+  } catch (err) {
+    if (hasErrno(err, Errno.ESTALE)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target changed");
+    }
+    throw err;
+  }
+}
+
+async function replaceDiskfsWithExpected(
+  driver: DiskfsDriver,
+  stage: Awaited<ReturnType<DiskfsDriver["openFileStage"]>>,
+  ctx: RootedPublishContext,
+  durable: boolean,
+  expectEntry: EntryVersion,
+) {
+  try {
+    return await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, {
+      durable,
+      expectEntry,
+    });
+  } catch (err) {
+    if (hasErrno(err, Errno.ESTALE)) {
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target changed");
+    }
+    throw err;
+  }
+}
+
+export function isDirectoryLeaf(leaf: Uint8Array): boolean {
+  if (leaf.byteLength === 0) return true;
+  if (leaf.byteLength > 2 || leaf[0] !== 0x2e) return false;
+  return leaf.byteLength === 1 || leaf[1] === 0x2e;
+}
+
+/** The final component of `path`, ignoring trailing slashes; empty for the root. */
+export function lastComponent(path: Uint8Array): Uint8Array {
+  let end = path.byteLength;
+  while (end > 0 && path[end - 1] === 0x2f) end--;
+  return path.subarray(path.lastIndexOf(0x2f, end - 1) + 1, end);
+}

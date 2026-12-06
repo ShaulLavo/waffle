@@ -187,7 +187,7 @@ export async function openIntegration(
   for (const name of ["triangle", "scene"]) {
     const source = new Uint8Array(await (await fetch(`/${name}.wasm`)).arrayBuffer());
     runtime.registerProgram(`/bin/${name}`, { adapter: "gpu", source });
-    await runtime.filesystem.writeFile(`/bin/${name}`, "registered");
+    await runtime.filesystem.writeFile(`/bin/${name}`, "registered", { mode: 0o755 });
   }
   return {
     workers: workers.map((item) => item.url),

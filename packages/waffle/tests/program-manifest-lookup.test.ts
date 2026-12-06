@@ -51,7 +51,7 @@ test("optional Git metadata requires an explicitly registered interpreter and ne
       counts.launch++;
       throw new Error("must not launch");
     });
-    await owner.filesystem.writeFile("/bin/bun", "explicit interpreter\n");
+    await owner.filesystem.writeFile("/bin/bun", "explicit interpreter\n", { mode: 0o755 });
     owner.registerProgram("/bin/bun", {
       adapter: "explicit:bun",
       source: async () => {

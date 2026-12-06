@@ -454,7 +454,7 @@ test("a failed loader is observable and retryable, while non-functions fail star
     // @ts-expect-error The runtime also rejects dynamically supplied non-command payloads.
     command: { load: async () => 7 },
   });
-  await owner.filesystem.writeFile("/bad", "bad command\n");
+  await owner.filesystem.writeFile("/bad", "bad command\n", { mode: 0o755 });
   expect(await (await shell.spawn("/bad")).collect()).toMatchObject({ kind: "start-failed" });
 });
 
@@ -476,7 +476,7 @@ test("a registered script rejects command interpreters but a live shebang rewrit
       },
     ],
   });
-  await owner.filesystem.writeFile("/shebang", "#!/bin/fixture --argument\ntext");
+  await owner.filesystem.writeFile("/shebang", "#!/bin/fixture --argument\ntext", { mode: 0o755 });
   const shell = await commandShell(owner, cleanups);
   expect(await (await shell.spawn("/registered")).collect()).toMatchObject({
     kind: "start-failed",

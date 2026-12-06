@@ -18,6 +18,7 @@ import { VfsOwnerLostError } from "../transport/lane-layout.js";
 import type {
   BytePath,
   CallerContext,
+  FileIdentity,
   MountInfo,
   PathStat,
   RootOptions,
@@ -30,6 +31,8 @@ import {
   UnsupportedFormatError,
   type AdmittedGuestLane,
   type Entry,
+  type FileMatchResult,
+  type HostResolvedExecutable,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
@@ -565,14 +568,20 @@ export class VfsWorkerHostClient {
       readonly durable?: boolean;
       readonly exclusive?: boolean;
       readonly mode?: number;
+      readonly ifContent?: Uint8Array;
+      readonly ifIdentity?: FileIdentity;
     } = {},
-  ): Promise<{ readonly durable: boolean }> {
+  ): Promise<{ readonly durable: boolean; readonly file?: FileIdentity }> {
     return this.call({
       type: "writeFile",
       path,
       bytes,
       ...definedOptions(options),
-    }) as Promise<{ readonly durable: boolean }>;
+    }) as Promise<{ readonly durable: boolean; readonly file?: FileIdentity }>;
+  }
+
+  chmod(path: string, mode: number): Promise<void> {
+    return this.call({ type: "chmod", path, mode }) as Promise<void>;
   }
 
   mkdir(
@@ -626,6 +635,26 @@ export class VfsWorkerHostClient {
 
   resolvePath(path: string): Promise<HostResolvedPath | undefined> {
     return this.call({ type: "resolvePath", path }) as Promise<HostResolvedPath | undefined>;
+  }
+
+  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
+    return this.call({
+      type: "resolveExecutable",
+      path,
+    }) as Promise<HostResolvedExecutable | undefined>;
+  }
+
+  matchFileContent(
+    path: string,
+    expected: Uint8Array,
+    ifIdentities?: readonly FileIdentity[],
+  ): Promise<FileMatchResult> {
+    return this.call({
+      type: "matchFileContent",
+      path,
+      expected,
+      ...(ifIdentities !== undefined ? { ifIdentities } : {}),
+    }) as Promise<FileMatchResult>;
   }
 
   symlink(target: string, path: string): Promise<void> {

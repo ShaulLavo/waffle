@@ -51,16 +51,17 @@ import {
   type VfsConnection,
   type VfsDescriptor,
   type VfsIdentity,
-  type WriteFileMode,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
-import type { BytePath, RootOptions, SyncResult, VolumeId } from "../vfs/types.js";
+import type { BytePath, FileIdentity, RootOptions, SyncResult, VolumeId } from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient, type LaneAdmission } from "../vfs/worker/host-client.js";
 import {
   ReplySendError,
   type Entry,
+  type FileMatchResult,
+  type HostResolvedExecutable,
   type KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
@@ -81,6 +82,10 @@ import {
   type PathStat,
   type StorageKind,
 } from "../vfs/worker/shared-fs-helpers.js";
+import {
+  parseWriteFileOptions,
+  type ParsedWriteFileOptions,
+} from "../vfs/worker/write-file-options.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
 
@@ -1581,6 +1586,62 @@ export class SharedFilesystem {
     }
   }
 
+  private async resolveExecutableOp(path: string): Promise<HostResolvedExecutable | undefined> {
+    await this.readyPromise;
+    try {
+      return await this.host.resolveExecutable(path);
+    } catch (err) {
+      if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+      throw err;
+    }
+  }
+
+  private async chmodOp(path: string, mode: number): Promise<void> {
+    if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+      throw new RangeError(`chmod mode must be an integer between 0 and 0o7777, got ${mode}`);
+    }
+    await this.readyPromise;
+    await this.host.chmod(absolutePath(path), mode);
+  }
+
+  private async matchFileContentOp(
+    path: string,
+    expected: Uint8Array,
+    ifIdentities?: readonly FileIdentity[],
+  ): Promise<FileMatchResult> {
+    if (!(expected instanceof Uint8Array)) {
+      throw new TypeError("matchFileContent expected must be a Uint8Array");
+    }
+    const copy = new Uint8Array(expected);
+    const identities = ifIdentities !== undefined ? Array.from(ifIdentities) : undefined;
+    await this.readyPromise;
+    return this.host.matchFileContent(absolutePath(path), copy, identities);
+  }
+
+  private async replaceFileIfMatchesOp(
+    path: string,
+    bytes: Uint8Array,
+    ifContent: Uint8Array,
+    ifIdentity?: FileIdentity,
+  ): Promise<FileIdentity | undefined> {
+    if (!(bytes instanceof Uint8Array) || !(ifContent instanceof Uint8Array)) {
+      throw new TypeError("replaceFileIfMatches requires Uint8Array payloads");
+    }
+    const payloadCopy = new Uint8Array(bytes);
+    const expectedCopy = new Uint8Array(ifContent);
+    await this.readyPromise;
+    try {
+      const result = await this.host.writeFile(absolutePath(path), payloadCopy, {
+        ifContent: expectedCopy,
+        ...(ifIdentity !== undefined ? { ifIdentity } : {}),
+      });
+      return result.file;
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.EAGAIN) return undefined;
+      throw err;
+    }
+  }
+
   private async readOp(path: string, options: ReadFileOptions): Promise<Uint8Array | undefined> {
     if (
       options.maxBytes !== undefined &&
@@ -1632,22 +1693,32 @@ export class SharedFilesystem {
   private async writeOp(
     path: string,
     content: Uint8Array | string,
-    options?: WriteFileOptions | WriteFileMode,
+    options?: WriteFileOptions,
+  ): Promise<boolean> {
+    const parsed = parseWriteFileOptions(options);
+    return this.writeParsedOp(path, content, parsed);
+  }
+
+  private async writeParsedOp(
+    path: string,
+    content: Uint8Array | string,
+    parsed: ParsedWriteFileOptions,
   ): Promise<boolean> {
     await this.readyPromise;
     const norm = absolutePath(path);
     const parent = parentDirOf(norm);
-    if (parent !== "/") {
+    if (parsed.ifContent === undefined && parent !== "/") {
       await this.host.mkdir(parent, { recursive: true, mode: 0o755 });
     }
     const bytes = typeof content === "string" ? textEncoder.encode(content) : content;
-    const durable = typeof options === "object" && options !== null ? options.durable : false;
-    const mode = typeof options === "string" ? options : options?.mode;
-    const exclusive =
-      mode === "exclusive" ||
-      (typeof options === "object" && options !== null && options.exclusive === true);
     try {
-      return (await this.host.writeFile(norm, bytes, { durable, exclusive })).durable;
+      const result = await this.host.writeFile(norm, bytes, {
+        durable: parsed.durable,
+        exclusive: parsed.exclusive,
+        ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+        ...(parsed.ifContent !== undefined ? { ifContent: parsed.ifContent } : {}),
+      });
+      return result.durable;
     } catch (err) {
       if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
         throw new FilesystemError(20, `File exists: ${norm}`);
@@ -1663,13 +1734,14 @@ export class SharedFilesystem {
   writeFileDurable(
     path: string,
     content: Uint8Array | string,
-    options: WriteFileOptions = {},
+    options?: WriteFileOptions,
   ): Promise<DurableWriteReceipt> {
     const norm = absolutePath(path);
     return this.admit(async () => {
       let durable: boolean;
       try {
-        durable = await this.writeOp(norm, content, { ...options, durable: true });
+        const parsed = parseWriteFileOptions(options);
+        durable = await this.writeParsedOp(norm, content, { ...parsed, durable: true });
       } catch (err) {
         throw new DurableWriteError(norm, err instanceof Error ? err.message : String(err), {
           cause: err,
@@ -1801,6 +1873,36 @@ export class SharedFilesystem {
     return this.admit(() => this.resolveOp(path));
   }
 
+  /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
+  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
+    return this.admit(() => this.resolveExecutableOp(path));
+  }
+
+  /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
+  matchFileContent(
+    path: string,
+    expected: Uint8Array,
+    options?: { readonly ifIdentities?: readonly FileIdentity[] },
+  ): Promise<FileMatchResult> {
+    return this.admit(() => this.matchFileContentOp(path, expected, options?.ifIdentities));
+  }
+
+  /** Internal identity-bound conditional replace-only write for `installPrograms`. */
+  replaceFileIfMatches(
+    path: string,
+    bytes: Uint8Array,
+    options: { readonly ifContent: Uint8Array; readonly ifIdentity?: FileIdentity },
+  ): Promise<FileIdentity | undefined> {
+    return this.admit(() =>
+      this.replaceFileIfMatchesOp(path, bytes, options.ifContent, options.ifIdentity),
+    );
+  }
+
+  /** Change POSIX mode bits on `path`, following symlinks across the full page namespace. */
+  chmod(path: string, mode: number): Promise<void> {
+    return this.admit(() => this.chmodOp(path, mode));
+  }
+
   readFile(path: string, options: ReadFileOptions = {}): Promise<Uint8Array | undefined> {
     return this.admit(() => this.readOp(path, options));
   }
@@ -1816,7 +1918,7 @@ export class SharedFilesystem {
   async writeFile(
     path: string,
     content: Uint8Array | string,
-    options?: WriteFileOptions | WriteFileMode,
+    options?: WriteFileOptions,
   ): Promise<void> {
     await this.admit(() => this.writeOp(path, content, options));
   }

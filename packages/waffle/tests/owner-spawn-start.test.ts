@@ -154,7 +154,7 @@ async function fixture(entry: Entry, at?: OwnerSpawnStep) {
     [CHILD, await compile(childWat)],
   ] as const) {
     runtime.registerProgram(path, { adapter: "start-spawn", source });
-    await runtime.filesystem.writeFile(path, source);
+    await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
   }
   const result = await runtime.run(PARENT, []);
   const worker = owner.workers[0]!;

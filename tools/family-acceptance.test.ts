@@ -384,7 +384,7 @@ for (const outcome of ["kill", "start-failure", "EOF"] as const) {
           (resource) => (input = fixture.duplicate(resource)),
         ),
       );
-      await fixture.runtime.filesystem.writeFile("/lifecycle", "fixture");
+      await fixture.runtime.filesystem.writeFile("/lifecycle", "fixture", { mode: 0o755 });
       fixture.runtime.registerProgram("/lifecycle", {
         adapter: "lifecycle",
         module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),

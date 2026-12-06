@@ -35,7 +35,7 @@ export async function runLibcFixture(name: string, source: Uint8Array): Promise<
       }),
     );
     const path = `/${name}`;
-    await runtime.filesystem.writeFile(path, source);
+    await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
     runtime.registerProgram(path, { adapter: "libc-fixture", source });
     // A hang cap only; each fixture finishes in well under a second.
     const result = await runtime.run(path, [], { deadlineMs: 60_000 });

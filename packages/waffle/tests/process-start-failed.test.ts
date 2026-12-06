@@ -38,6 +38,7 @@ for (const [error, code, wasi] of failures) {
       if (result.node === undefined) return undefined;
       const kind = fs.stat(result.node).kind;
       if (kind === "directory") return { path: normalize(path), kind: "dir" };
+      if (kind === "file") return { path: normalize(path), kind: "file", executable: true };
       return { path: normalize(path), kind };
     });
     registry.register("/bin/fixture", {

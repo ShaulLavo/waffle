@@ -40,7 +40,7 @@ async function fixture(context: TestContext) {
     "/tmp/spec/local/tool",
     "/bin/-tool",
   ]) {
-    await owner.filesystem.writeFile(path, new Uint8Array());
+    await owner.filesystem.writeFile(path, new Uint8Array(), { mode: 0o755 });
     registers.push(
       owner.registerProgram(path, {
         adapter: "unlaunched-candidate",

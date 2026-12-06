@@ -15,15 +15,16 @@ export interface AdapterExecution {
   readonly threads?: "refuse" | "interpreter";
 }
 
+export type ExecutableLookupResult = { readonly path: string } & (
+  | { readonly kind: "file"; readonly executable: boolean }
+  | { readonly kind: "dir" | "socket" | "other" }
+  | { readonly kind: "symlink"; readonly target?: string }
+);
+
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
 export type ExecutableLookup = (
   path: string,
-) =>
-  | { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" }
-  | undefined
-  | Promise<
-      { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" } | undefined
-    >;
+) => ExecutableLookupResult | undefined | Promise<ExecutableLookupResult | undefined>;
 export type ExecutableRead = (
   path: string,
 ) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
@@ -32,18 +33,15 @@ const MAX_SHEBANG_DEPTH = 4;
 const MAX_SHEBANG_BYTES = 256;
 const MAX_SYMLINK_EXPANSIONS = 40;
 
-function rejectNonExecutableNode(file: {
-  readonly kind: "file" | "dir" | "symlink" | "socket";
-  readonly path: string;
-}): void {
+function rejectNonExecutableNode(file: ExecutableLookupResult): void {
   if (file.kind === "dir") throw new ExecutableNotRunnable(file.path, true);
-  if (file.kind === "socket") throw new ExecutableNotRunnable(file.path, false);
+  if (file.kind === "socket" || file.kind === "other")
+    throw new ExecutableNotRunnable(file.path, false);
+  if (file.kind === "file" && !file.executable) throw new ExecutableNotRunnable(file.path, false);
 }
 
-function symlinkTarget(file: {
-  readonly kind: "file" | "dir" | "symlink" | "socket";
-}): string | undefined {
-  if (file.kind !== "symlink" || !("target" in file) || typeof file.target !== "string") return;
+function symlinkTarget(file: ExecutableLookupResult): string | undefined {
+  if (file.kind !== "symlink" || typeof file.target !== "string") return;
   return file.target;
 }
 
@@ -429,6 +427,8 @@ export class ExecutableRegistry {
         error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
       if (errno === 44) throw new ExecutableNotFound(path);
       if (errno === 54) throw new ExecutableNotRunnable(path, false, "ENOTDIR");
+      if (errno === 2) throw new ExecutableNotRunnable(path, false, "EACCES");
+      if (errno === 32) throw new ExecutableNotRunnable(path, false, "ELOOP");
       throw error;
     }
   }

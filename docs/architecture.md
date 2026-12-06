@@ -216,7 +216,7 @@ registration does not write, replace or remove filesystem entries. A small marke
 program loading still comes from the registered source or module, not the marker's contents.
 
 ```ts
-await runtime.filesystem.writeFile("/bin/bun", "registered executable\n");
+await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", { mode: 0o755 });
 const unregister = runtime.registerProgram("/bin/bun", {
   adapter: "bun:quickjs",
   module,
@@ -224,13 +224,16 @@ const unregister = runtime.registerProgram("/bin/bun", {
 });
 ```
 
-Pass `{ exclusive: true }` as the third argument when a host must create a file without
-clobbering an existing file or directory. The check and creation are one filesystem operation;
-existing paths reject with Waffle's `EEXIST` filesystem error. The older boolean third argument
-remains the append mode, and ordinary writes still replace existing files.
+Pass `{ exclusive: true, mode: 0o755 }` as the third argument when a host must create an
+executable file without clobbering an existing file or directory. The check and creation are one
+filesystem operation; existing paths reject with Waffle's `EEXIST` filesystem error. Ordinary
+writes default to mode `0o644` on creation and preserve existing mode and owner on overwrite.
 
 ```ts
-await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", { exclusive: true });
+await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", {
+  exclusive: true,
+  mode: 0o755,
+});
 ```
 
 This makes filesystem inspection, a shell's `$PATH` search and process admission agree on the

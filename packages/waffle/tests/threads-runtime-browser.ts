@@ -388,7 +388,7 @@ export async function runThreadsRuntime(
       }),
     );
     runtime.registerProgram("/bin/threads", { adapter: "thread-proof", source });
-    await runtime.filesystem.writeFile("/bin/threads", "registered");
+    await runtime.filesystem.writeFile("/bin/threads", "registered", { mode: 0o755 });
     const service = await runtime.processes();
     const supervisor = await service.ready();
     const root = createWorkerProcessTransport({
@@ -420,7 +420,7 @@ export async function runThreadsRuntime(
     await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
     client.options.processOwner = service.processOwner(root.pid);
     await runtime.filesystem.writeFile("/survivor", "original");
-    await runtime.filesystem.writeFile("/bin/survivor", "registered");
+    await runtime.filesystem.writeFile("/bin/survivor", "registered", { mode: 0o755 });
     runtime.registerProgram("/bin/survivor", {
       adapter: "thread-proof",
       source: runtimeSurvivorModule(),

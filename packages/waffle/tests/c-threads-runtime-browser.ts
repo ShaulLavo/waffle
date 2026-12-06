@@ -257,7 +257,7 @@ export async function runCThreadsRuntime(
       }),
     );
     runtime.registerProgram("/bin/c-threads", { adapter: "c-threads", source });
-    await runtime.filesystem.writeFile("/bin/c-threads", "registered");
+    await runtime.filesystem.writeFile("/bin/c-threads", "registered", { mode: 0o755 });
     const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
       runtime,
       descriptors,

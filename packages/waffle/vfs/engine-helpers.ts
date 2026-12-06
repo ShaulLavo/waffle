@@ -73,6 +73,9 @@ export type UnifiedResolveResult =
       readonly entryVersion: string;
       readonly linkChainTag: string;
       readonly trailingSlash: boolean;
+      readonly parentMount?: MountNode;
+      readonly parentIno?: InodeId;
+      readonly leafName?: Uint8Array;
     }
   | {
       readonly kind: "missing";

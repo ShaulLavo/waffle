@@ -17,7 +17,17 @@ Every Waffle import a guest can call, by module. The sections below specify them
 
 ## Host filesystem writes
 
-`SharedFilesystem.writeFile` accepts a write mode or options with `mode`, `exclusive`, and `durable`. Exclusive creation fails if the target exists. `remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and requests a sync. Page operations use the VFS worker host client.
+`SharedFilesystem.writeFile` accepts options `{ mode?, exclusive?, durable?, ifContent? }`.
+`mode` is a POSIX permission integer (`0..0o777`) applied verbatim on creation (`umask: 0`,
+default `0o644`); overwriting an existing file preserves its mode and owner. `exclusive: true`
+fails with `EEXIST` if the target exists. `ifContent` requests an atomic replace-only content swap
+without following a final symlink or creating missing parent directories; it is mutually exclusive
+with `exclusive` and `mode` and fails with `EAGAIN` when the entry is missing, non-regular, a
+final symlink, or does not match `ifContent`. `chmod(path, mode)` follows symlinks across the full
+page namespace, accepts integer modes `0..0o7777` (rejecting `S_ISUID | S_ISGID` everywhere and
+the sticky bit on non-directories with `ENOTSUP`), and enforces read-only mounts (`EROFS`).
+`remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and
+requests a sync. Page operations use the VFS worker host client.
 
 ## Process admission
 
@@ -520,20 +530,19 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | Error   | Host code | Guest WASI value | Cause                                                                                                     |
 | ------- | --------: | ---------------: | --------------------------------------------------------------------------------------------------------- |
 | ENOENT  |         2 |               44 | Missing executable or missing path component                                                              |
-| EACCES  |        13 |                2 | Directory or existing file without its admitted executable registration                                   |
+| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, denied ancestor search, or missing launchability |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
-| ELOOP   |        40 |               32 | Bounded interpreter-script recursion or an interpreter cycle                                              |
-| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
+| ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
+| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
 
-The current filesystem has no symlinks or name-length limits, so it does not
-produce ELOOP or ENAMETOOLONG; executing a directory uses EACCES, not EISDIR.
-Loader, network, digest and arbitrary adapter exceptions are not evidence of an
-invalid executable and do not become ENOEXEC. RangeError allocation failures map
-to ENOMEM. Filesystem connection, Worker construction, postMessage and early
-Worker error failures use EIO unless they carry a known allocation/capacity cause.
+Executing a directory or non-regular file uses EACCES, not EISDIR. Symlink loops during executable
+lookup map to ELOOP. Loader, network, digest and arbitrary adapter exceptions are not evidence of an
+invalid executable and do not become ENOEXEC. RangeError allocation failures map to ENOMEM.
+Filesystem connection, Worker construction, postMessage and early Worker error failures use EIO
+unless they carry a known allocation/capacity cause.
 
 Spawn reserves synchronously and returns its PID before asynchronous executable
 admission and Worker creation. Before that return, capacity failures return

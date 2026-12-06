@@ -30,7 +30,7 @@ runtime.registerProgram("/fixture", {
   adapter: "control",
   source: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
 });
-await runtime.filesystem.writeFile("/fixture", "");
+await runtime.filesystem.writeFile("/fixture", "", { mode: 0o755 });
 const source = new ReadableStream<Uint8Array>({
   pull: () => new Promise(() => {}),
   cancel: () => cancelled.resolve(),

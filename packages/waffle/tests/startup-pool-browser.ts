@@ -106,8 +106,10 @@ export async function browserStartupPool(): Promise<void> {
     await flush();
   };
   try {
-    await runtime.filesystem.writeFile("/app", source);
-    await runtime.filesystem.writeFile("/loop", preview1CommandBytes({ loop: true }));
+    await runtime.filesystem.writeFile("/app", source, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/loop", preview1CommandBytes({ loop: true }), {
+      mode: 0o755,
+    });
     await service.adoptRuntimeRoot(root, { memory: [] });
     client = connect(service);
     supervisor = await service.ready();
@@ -137,7 +139,7 @@ export async function browserStartupPool(): Promise<void> {
     remove();
     const replacement = new Uint8Array(Array.from(source).concat([0, 2, 1, 120]));
     runtime.registerProgram("/app", { adapter: "fixture", source: replacement });
-    await runtime.filesystem.writeFile("/app", replacement);
+    await runtime.filesystem.writeFile("/app", replacement, { mode: 0o755 });
     await wait(await spawn("replacement"));
     assert(modules.at(-1) !== modules[0], "replacement reused old compiled module");
     assert(

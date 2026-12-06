@@ -79,12 +79,11 @@ export interface ReadFileOptions {
   readonly signal?: AbortSignal;
 }
 
-export type WriteFileMode = "replace" | "exclusive" | "create";
-
 export interface WriteFileOptions {
-  readonly mode?: WriteFileMode;
+  readonly mode?: number;
   readonly exclusive?: boolean;
   readonly durable?: boolean;
+  readonly ifContent?: Uint8Array;
 }
 
 export interface DurableWriteReceipt {

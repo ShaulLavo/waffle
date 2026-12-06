@@ -69,7 +69,7 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
   };
   if (options.pageBusyMs) setTimeout(load, 0);
   try {
-    await runtime.filesystem.writeFile("/exit", source);
+    await runtime.filesystem.writeFile("/exit", source, { mode: 0o755 });
     await service.adoptRuntimeRoot(root, { memory: [] });
     client = connect(service);
     supervisor = await service.ready();

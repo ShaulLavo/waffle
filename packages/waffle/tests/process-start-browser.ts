@@ -87,7 +87,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
   const restoreMessageChannel = poisonMessageChannel();
   try {
     for (const adapter of ["normal", "held", "missing"])
-      await runtime.filesystem.writeFile(`/${adapter}`, source);
+      await runtime.filesystem.writeFile(`/${adapter}`, source, { mode: 0o755 });
     await service.adoptRuntimeRoot(root, { memory: [] });
     const initialClient = connect(service);
     const pipes = new WorkerPipeHost({

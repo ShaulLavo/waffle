@@ -6,6 +6,7 @@ import {
   runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js";
+import { programFsOwners } from "./programs/fs-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -163,6 +164,9 @@ export type RuntimeFilesystem = Omit<
   | "stopWatches"
   | "mounts"
   | "createViewPort"
+  | "resolveExecutable"
+  | "matchFileContent"
+  | "replaceFileIfMatches"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -364,6 +368,7 @@ const filesystemCapabilities = {
   mkdirp: "async",
   writeFile: "async",
   writeFileDurable: "async",
+  chmod: "async",
   remove: "async",
   move: "async",
   root: "async",
@@ -674,7 +679,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const getRegistry = (): Promise<ExecutableRegistry> => {
     registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
       registry = new ExecutableRegistry(
-        (path) => filesystem.resolvePath(path),
+        (path) => filesystem.resolveExecutable(path),
         (path) => filesystem.readFile(path),
       );
       for (const [name, executable] of programs) registry.register(name, executable);
@@ -1394,6 +1399,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
+  // Register private installer filesystem hooks before `ProgramCollection` runs startup installs.
+  programFsOwners.set(runtime, {
+    matchFileContent: (path, expected, opts) => filesystem.matchFileContent(path, expected, opts),
+    replaceFileIfMatches: (path, bytes, opts) => filesystem.replaceFileIfMatches(path, bytes, opts),
+  });
   const programHost: ProgramHost = {
     path: () =>
       Array.from(
