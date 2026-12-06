@@ -384,8 +384,8 @@ function collectDeclarations(
 function collectInheritedMembers(
   checker: ts.TypeChecker,
   decls: DeclIndex,
-): Map<ts.Symbol, TrackedDecl[]> {
-  const targets = new Map<ts.Symbol, TrackedDecl[]>();
+): Map<ts.Node, TrackedDecl[]> {
+  const targets = new Map<ts.Node, TrackedDecl[]>();
   for (const { classNode, members } of decls.classDecls) {
     if (!classNode.heritageClauses || members.length === 0) continue;
     const baseTypes = collectBaseTypes(checker, classNode.heritageClauses);
@@ -456,21 +456,31 @@ function collectBaseTypes(
   return queue;
 }
 
+function addInheritedDeclarations(
+  prop: ts.Symbol,
+  member: TrackedDecl,
+  targets: Map<ts.Node, TrackedDecl[]>,
+): void {
+  for (const declaration of prop.getDeclarations() ?? []) {
+    let list = targets.get(declaration);
+    if (!list) {
+      list = [];
+      targets.set(declaration, list);
+    }
+    if (!list.includes(member)) list.push(member);
+  }
+}
+
 function linkInheritedMember(
   baseTypes: readonly ts.Type[],
   member: TrackedDecl,
-  targets: Map<ts.Symbol, TrackedDecl[]>,
+  targets: Map<ts.Node, TrackedDecl[]>,
 ): void {
   if (!member.memberName) return;
   for (const baseType of baseTypes) {
     const prop = baseType.getProperty(member.memberName);
     if (!prop) continue;
-    let list = targets.get(prop);
-    if (!list) {
-      list = [];
-      targets.set(prop, list);
-    }
-    list.push(member);
+    addInheritedDeclarations(prop, member, targets);
   }
 }
 
@@ -510,13 +520,13 @@ function findOwnerDecl(
 
 function isEagerExportAssignment(node: ts.Node, assignment: ts.ExportAssignment): boolean {
   let current: ts.Node | undefined = node;
-  let sawEagerCall = false;
+  let sawEagerEffect = false;
   while (current && current !== assignment) {
     if (isDeferredBoundary(current)) return false;
-    if (isEagerCallExpr(current)) sawEagerCall = true;
+    if (isEagerEffectExpr(current)) sawEagerEffect = true;
     current = current.parent;
   }
-  return sawEagerCall;
+  return sawEagerEffect;
 }
 
 function refContext(node: ts.Node): "import" | "export" | "use" {
@@ -558,27 +568,42 @@ function isDeferredBoundary(node: ts.Node): boolean {
   return false;
 }
 
-function isEagerCallExpr(node: ts.Node): boolean {
-  return (
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
+}
+
+function isEagerEffectExpr(node: ts.Node): boolean {
+  if (
     ts.isCallExpression(node) ||
     ts.isNewExpression(node) ||
     ts.isTaggedTemplateExpression(node) ||
-    ts.isAwaitExpression(node)
-  );
+    ts.isAwaitExpression(node) ||
+    ts.isDeleteExpression(node) ||
+    ts.isPostfixUnaryExpression(node)
+  ) {
+    return true;
+  }
+  if (ts.isPrefixUnaryExpression(node)) {
+    return (
+      node.operator === ts.SyntaxKind.PlusPlusToken ||
+      node.operator === ts.SyntaxKind.MinusMinusToken
+    );
+  }
+  return ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind);
 }
 
 function isEagerInitializerRef(node: ts.Node, owner: TrackedDecl | undefined): boolean {
   let current: ts.Node | undefined = node;
-  let sawEagerCall = false;
+  let sawEagerEffect = false;
   let inStaticBlock = false;
   while (current && !ts.isSourceFile(current)) {
     if (isDeferredBoundary(current)) return false;
-    if (isEagerCallExpr(current)) sawEagerCall = true;
+    if (isEagerEffectExpr(current)) sawEagerEffect = true;
     if (ts.isClassStaticBlockDeclaration(current)) inStaticBlock = true;
     current = current.parent;
   }
   if (!owner) return true;
-  return inStaticBlock || sawEagerCall;
+  return inStaticBlock || sawEagerEffect;
 }
 
 function isSkippedReferenceNode(node: ts.Identifier | ts.PrivateIdentifier): boolean {
@@ -629,7 +654,7 @@ interface RefGraph {
 interface WalkEnv {
   readonly checker: ts.TypeChecker;
   readonly decls: DeclIndex;
-  readonly inheritedTargets: ReadonlyMap<ts.Symbol, readonly TrackedDecl[]>;
+  readonly inheritedTargets: ReadonlyMap<ts.Node, readonly TrackedDecl[]>;
   readonly graph: ReachableGraph;
   readonly entryRoots: ReadonlySet<string>;
   readonly refs: RefGraph;
@@ -685,10 +710,8 @@ function resolveTargetDecls(
   for (const declaration of sym.getDeclarations() ?? []) {
     const hit = env.decls.byNode.get(declaration);
     if (hit) found.push(hit);
-  }
-  const inherited = env.inheritedTargets.get(sym);
-  if (inherited) {
-    for (const target of inherited) found.push(target);
+    const inherited = env.inheritedTargets.get(declaration);
+    if (inherited) found.push(...inherited);
   }
   return found;
 }

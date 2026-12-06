@@ -57,6 +57,19 @@ const allowedValueFlags = new Set([
   "--trace-export",
 ]);
 
+const allowedReporters = new Set([
+  "symbols",
+  "compact",
+  "codeowners",
+  "cycles",
+  "disclosure",
+  "codeclimate",
+  "json",
+  "markdown",
+  "sarif",
+  "github-actions",
+]);
+
 const stageYieldBatch = 64;
 
 export function buildProductionKnipConfig(manifestPath = join(packageRoot, "package.json")) {
@@ -82,18 +95,29 @@ export function buildProductionKnipConfig(manifestPath = join(packageRoot, "pack
   } satisfies KnipConfig;
 }
 
+function validateFlagValue(flag: string, value: string): void {
+  if (flag === "--reporter" && !allowedReporters.has(value)) {
+    throw new Error(
+      `knip-production: disallowed reporter "${value}"; only built-in reporters are allowed`,
+    );
+  }
+}
+
 function readOptionValue(argv: readonly string[], index: number, flag: string): string {
   const next = argv[index + 1];
   if (!next || next.startsWith("-")) {
     throw new Error(`knip-production: ${flag} requires a value`);
   }
+  validateFlagValue(flag, next);
   return next;
 }
 
 function validateInlineValueFlag(arg: string, flag: string, equals: number): string {
-  if (arg.length === equals + 1) {
+  const value = arg.slice(equals + 1);
+  if (value.length === 0) {
     throw new Error(`knip-production: ${flag} requires a value`);
   }
+  validateFlagValue(flag, value);
   return arg;
 }
 

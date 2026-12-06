@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { retireCommandGroup } from "../scripts/owned-command.ts";
 import productionKnipConfig, {
   buildProductionKnipConfig,
   runProductionKnip,
@@ -60,11 +69,12 @@ function syntheticReachFiles(): Record<string, string> {
     "index.ts": [
       'import "./core/side-effect.ts";',
       'import "./core/default-alias.ts";',
-      'import { Duo, dispatchReceiver, usedFn, type UsedType } from "./core/live.ts";',
+      'import "./core/default-write.ts";',
+      'import { Duo, dispatchGenericReceiver, dispatchReceiver, usedFn, type UsedType } from "./core/live.ts";',
       'import { liveGroupFn, onlyDead } from "./group/helpers.ts";',
       "export function boot(input: UsedType): number {",
       '  void new Worker(new URL("./browser/bg-worker.ts", import.meta.url), { type: "module" });',
-      "  return usedFn(input) + Duo.used() + liveGroupFn() + dispatchReceiver();",
+      "  return usedFn(input) + Duo.used() + liveGroupFn() + dispatchReceiver() + dispatchGenericReceiver().length;",
       "}",
       "function deadFacade(): number {",
       "  return onlyDead();",
@@ -81,6 +91,11 @@ function syntheticReachFiles(): Record<string, string> {
     "core/default-alias.ts": [
       "function bareDefaultAlias(): number { return 3; }",
       "export default bareDefaultAlias;",
+    ].join("\n"),
+    "core/default-write.ts": [
+      "let defaultCurrent = 1;",
+      "const defaultIncrement = 2;",
+      "export default (defaultCurrent += defaultIncrement);",
     ].join("\n"),
     "core/live-types.ts": "export type SharedLiveType = string;\n",
     "core/live.ts": [
@@ -100,6 +115,21 @@ function syntheticReachFiles(): Record<string, string> {
       "  return receiver.read() + (receiver.accept?.() ?? 0);",
       "}",
       "export function dispatchReceiver(): number { return callReceiver(new ChildReceiver()); }",
+      "interface GenericReceiver<T> { read(): T; accept?(): T }",
+      "class GenericBase<T> implements GenericReceiver<T> {",
+      "  constructor(protected readonly val: T) {}",
+      "  read(): T { return this.val; }",
+      "}",
+      "class MidReceiver<T> extends GenericBase<T> {}",
+      "class GenericChild extends MidReceiver<string> {",
+      "  override read(): string { return this.val; }",
+      "  accept(): string { return this.val; }",
+      "  unusedGenericChildMethod(): string { return this.val; }",
+      "}",
+      "function callGenericReceiver(receiver: GenericReceiver<string>): string {",
+      "  return receiver.read() + (receiver.accept?.() ?? '');",
+      "}",
+      "export function dispatchGenericReceiver(): string { return callGenericReceiver(new GenericChild('ok')); }",
       "function installEffect(): number { return 7; }",
       "export const effect = installEffect();",
       "function aliasTarget(): number { return 8; }",
@@ -216,6 +246,12 @@ async function assertKnipFixture(root: string, manifestPath: string): Promise<vo
   await expect(
     runProductionKnip({ manifestPath, extraArgs: ["--allow-remove-files"] }),
   ).rejects.toThrow(/disallowed or mutating option/);
+  await expect(
+    runProductionKnip({ manifestPath, extraArgs: ["--reporter", "./custom.ts"] }),
+  ).rejects.toThrow(/disallowed reporter/);
+  await expect(
+    runProductionKnip({ manifestPath, extraArgs: ["--reporter=./custom.ts"] }),
+  ).rejects.toThrow(/disallowed reporter/);
 
   const cliFix = Bun.spawnSync(
     [process.execPath, "run", "report:unused:production", "--manifest", manifestPath, "--fix"],
@@ -271,10 +307,15 @@ function assertReachFixture(manifestPath: string): void {
   expect(unreferencedNames).not.toContain("installsNamed");
   expect(unreferencedNames).not.toContain("installsDefault");
   expect(unreferencedNames).toContain("bareDefaultAlias");
+  expect(unreferencedNames).not.toContain("defaultCurrent");
+  expect(unreferencedNames).not.toContain("defaultIncrement");
   // Inherited `implements` interface dispatch keeps overridden and optional interface methods live
   expect(unreferencedNames).not.toContain("ChildReceiver.read");
   expect(unreferencedNames).not.toContain("ChildReceiver.accept");
   expect(unreferencedNames).toContain("ChildReceiver.unusedChildMethod");
+  expect(unreferencedNames).not.toContain("GenericChild.read");
+  expect(unreferencedNames).not.toContain("GenericChild.accept");
+  expect(unreferencedNames).toContain("GenericChild.unusedGenericChildMethod");
   // Same-line static + instance methods, anonymous default class, and overload-only types
   expect(unreferencedNames).toContain("Duo.used");
   expect(unreferencedNames).toContain("default.unusedPrivate");
@@ -318,38 +359,60 @@ function assertReachFixture(manifestPath: string): void {
   expect(filteredCli.unreferenced.map((item) => item.name)).toEqual(["onlyDead"]);
 }
 
+function findStagedDir(scratchRoot: string, requireConfig: boolean): string | undefined {
+  for (const name of readdirSync(scratchRoot)) {
+    if (!name.startsWith("waffle-knip-prod-")) continue;
+    const dir = join(scratchRoot, name);
+    if (!requireConfig || existsSync(join(dir, "knip.production.json"))) return dir;
+  }
+  return undefined;
+}
+
+async function waitForStagedDir(
+  scratchRoot: string,
+  child: Bun.Subprocess,
+  requireConfig: boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && child.exitCode === null) {
+    if (findStagedDir(scratchRoot, requireConfig)) return true;
+    await Bun.sleep(5);
+  }
+  return false;
+}
+
 async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const scratchRoot = mkdtempSync(
     join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-knip-sig-"),
   );
+  const child = Bun.spawn([process.execPath, "run", "report:unused:production"], {
+    cwd: packageRoot,
+    detached: true,
+    env: { ...process.env, WAFFLE_SCRATCH_ROOT: scratchRoot },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   try {
-    const child = Bun.spawn([process.execPath, "run", "report:unused:production"], {
-      cwd: packageRoot,
-      env: { ...process.env, WAFFLE_SCRATCH_ROOT: scratchRoot },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    let sawStage = false;
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline && child.exitCode === null) {
-      const staged = readdirSync(scratchRoot).filter((name) =>
-        name.startsWith("waffle-knip-prod-"),
-      );
-      if (staged.length > 0) {
-        sawStage = true;
-        child.kill(signal);
-        break;
-      }
-      await Bun.sleep(5);
+    // Wait until knip.production.json is written on SIGTERM so the child analyzer has started.
+    const sawStage = await waitForStagedDir(scratchRoot, child, signal === "SIGTERM", 10_000);
+    if (sawStage) {
+      if (signal === "SIGTERM") await Bun.sleep(50);
+      child.kill(signal);
     }
-    await child.exited;
+    const settled = await Promise.race([
+      child.exited.then(() => "exited" as const),
+      Bun.sleep(10_000).then(() => "timeout" as const),
+    ]);
     expect(sawStage).toBe(true);
+    expect(settled).toBe("exited");
     expect(child.signalCode).toBe(signal);
     const remaining = readdirSync(scratchRoot).filter((name) =>
       name.startsWith("waffle-knip-prod-"),
     );
     expect(remaining).toEqual([]);
   } finally {
+    retireCommandGroup(child.pid);
     rmSync(scratchRoot, { recursive: true, force: true });
   }
 }
