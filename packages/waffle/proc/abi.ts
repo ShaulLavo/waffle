@@ -250,7 +250,7 @@ function validWakeWord(word: Int32Array | undefined): Int32Array | undefined {
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
  * blocking read/write must expose tryRead/tryWrite. */
 export class ProcessABI {
-  readonly imports: Record<string, (...args: number[]) => number>;
+  readonly imports: Readonly<Record<string, (...args: number[]) => number>>;
   private readonly now: () => number;
   private spawnFailure = "";
   constructor(private readonly options: ProcessABIOptions) {
@@ -262,7 +262,7 @@ export class ProcessABI {
     }
     this.now = options.now ?? clock;
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
-    this.imports = {
+    this.imports = Object.freeze({
       getpid: () => options.pid,
       process_id: () => processIdentity.pid,
       parent_process_id: () => processIdentity.parentPid,
@@ -336,7 +336,7 @@ export class ProcessABI {
       interrupted: () => this.interrupted(),
       signal: (signal, mode) => this.signal(signal!, mode!),
       default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
-    };
+    });
   }
   private spawnDiagnostic(pid: number, ptr: number, capacity: number): number {
     if (

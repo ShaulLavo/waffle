@@ -421,6 +421,57 @@ function captureWorkerHost(host: RuntimeWorkerHost) {
   return { postToHost, addListener, removeListener };
 }
 
+export interface StandaloneProcessImportHooks {
+  checkActive(): void;
+  wasi(): Wasi;
+  inherited(): readonly number[];
+  signal(signal: number, mode: number): number;
+  interrupted(): number;
+  fatal(): number;
+  defaultSignal(signal: number): void;
+}
+
+/** Standalone `runtime_proc` import table before a managed process replaces its shared entries. */
+export function createStandaloneProcessImports(
+  hooks: StandaloneProcessImportHooks,
+): Record<string, (...args: number[]) => number | void> {
+  return {
+    fd_reopen: (
+      fd: number,
+      oflags: number,
+      fdflags: number,
+      base: number | bigint,
+      out: number,
+    ) => {
+      hooks.checkActive();
+      return hooks.wasi().fdReopen(fd, oflags, fdflags, BigInt(base), out);
+    },
+    fd_kind: (fd) => {
+      hooks.checkActive();
+      return hooks.wasi().descriptors.kind(fd! >>> 0);
+    },
+    inherited_fd: (index) => {
+      hooks.checkActive();
+      return hooks.inherited()[index! >>> 0] ?? -44; // WASI ENOENT ends the list
+    },
+    signal: (signal, mode) => hooks.signal(signal!, mode!),
+    // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
+    // Instrumented source checkpoints use the private fatal import below so a pre-existing
+    // interrupted import is never rebound to immutable supervisor-outcome semantics.
+    interrupted: () => hooks.interrupted(),
+    __waffle_fatal: () => hooks.fatal(),
+    default_signal: (signal) => {
+      try {
+        hooks.defaultSignal(signal!);
+        return 0;
+      } catch (error) {
+        if (error instanceof ProcessError) return -error.errno;
+        throw error;
+      }
+    },
+  };
+}
+
 function residentPreopens(_filesystem: FilesystemConnection): Record<string, string> {
   return { "/": "/" };
 }
@@ -1172,44 +1223,18 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     startStep(memorySampler, "group-joined");
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
-    const processImports: Record<string, (...args: number[]) => number | void> = {
-      fd_reopen: (
-        fd: number,
-        oflags: number,
-        fdflags: number,
-        base: number | bigint,
-        out: number,
-      ) => {
-        checkActive();
-        return wasi!.fdReopen(fd, oflags, fdflags, BigInt(base), out);
-      },
-      fd_kind: (fd) => {
-        checkActive();
-        return wasi!.descriptors.kind(fd! >>> 0);
-      },
-      inherited_fd: (index) => {
-        checkActive();
-        return inherited[index! >>> 0] ?? -44; // WASI ENOENT ends the list
-      },
-      signal: (signal, mode) => executor.signal?.(signal!, mode!) ?? -52,
-      // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
-      // Instrumented source checkpoints use the private fatal import below so a pre-existing
-      // interrupted import is never rebound to immutable supervisor-outcome semantics.
+    const processImports = createStandaloneProcessImports({
+      checkActive,
+      wasi: () => wasi!,
+      inherited: () => inherited,
+      signal: (signal, mode) => executor.signal?.(signal, mode) ?? -52,
       interrupted: () => executor.signal?.(0, 0) ?? 0,
-      __waffle_fatal: () => {
+      fatal: () => {
         if (!observer) return fatalInterrupt(outcome);
         return observedOutcome()?.kind === "signaled" ? localOutcome!.code : 0;
       },
-      default_signal: (signal) => {
-        try {
-          defaultSignal(signal!);
-          return 0;
-        } catch (error) {
-          if (error instanceof ProcessError) return -error.errno;
-          throw error;
-        }
-      },
-    };
+      defaultSignal,
+    });
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     wasi = new Wasi({

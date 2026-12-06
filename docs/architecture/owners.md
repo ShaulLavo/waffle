@@ -143,23 +143,23 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 
 Each transport's declared operations, senders and handlers must match both ways: every declared
 operation has a handler, every handler has a production sender, and every sender has a handler.
-A sender counts only in a file that the package.json exports can load, following imports and the
-`new URL("./entry.ts", import.meta.url)` Worker entries; where the file sits does not matter.
+A sender counts only in a file that runtime `package.json` exports (excluding `types`) can load,
+following imports and `new Worker(new URL(…, import.meta.url))` entries; where the file sits does
+not matter.
 
-- Opcodes: a handler is a `case` of a dispatch switch. A sender passes the opcode to a method of
-  the sender class, from a method production reaches or through a value of that class.
-- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an object literal with
-  that `type` in a sender file.
-- Guest imports: every key of every table bound to a handler name, including keys assigned after
-  the literal and both branches of a conditional, must be in the declaring document's index, and
-  each import has one table. A spread or computed key fails. Every import a guest source here
+- Opcodes: a handler is a `case` of a switch inside the named dispatch functions. A sender is a
+  type-checked call on a value of the sender class from a reachable file, closed over `this` calls.
+- Messages: a handler is a `case` or an `===` test on `.type`. A sender is an argument flowing into
+  a parameter typed as the message union in a reachable sender file.
+- Guest imports: handlers are the actual keys registered at runtime by each handler module (plus a
+  static check against conditional duplicate tables in one file). Every import a guest source here
   declares needs a handler; guests outside this repository may call any listed import.
 
 An operation set may leave this table only when its declaring file is gone.
 
-| Operations             | Declared                                      | Senders                                                                                                | Handlers                                                              |
-| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient`                                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` |
+| Operations             | Declared                                      | Senders                                                                                                | Handlers                                                                                                                                                                   |
+| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient`                                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp`         |
 | Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**`                                                                 | `proc/owner/service.ts`                                               |
 | Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**`                                                                                        | `browser/process-broker/**`                                           |
 | `runtime_proc` imports | `../../docs/host-abi.md` `runtime_proc`       | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `proc/abi.ts`, `browser/worker.ts` `imports`, `processImports`        |

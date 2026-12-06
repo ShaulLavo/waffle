@@ -139,6 +139,7 @@ export class Wasi {
   hostCall: ((slot: number, args: number[]) => number) | null = null;
   readonly descriptors = new DescriptorTable();
   private readonly state: WasiState;
+  private readonly filesystem: Readonly<Record<string, (...args: never[]) => number>>;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
@@ -246,6 +247,29 @@ export class Wasi {
     if (opts.fs.locks) {
       this.descriptors.setOnClose((closed) => releasePosixHandle(this.state, closed.resource));
     }
+    const state = this.state;
+    this.filesystem = Object.freeze({
+      path_open_cooperative: pathOpenCooperative.bind(null, state),
+      fd_reopen_alias: reopenAlias.bind(null, state),
+      path_permissions_get: pathPermissions.bind(null, state),
+      path_filestat_set_mode: pathSetMode.bind(null, state),
+      fd_filestat_set_mode: this.descriptorCall(
+        RIGHT_FD_FILESTAT_SET_MODE,
+        (resource, mode: number) => {
+          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
+          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
+        },
+      ),
+      path_realpath: pathRealpath.bind(null, state),
+      path_probe: pathProbe.bind(null, state),
+      watch_open: watchOpen.bind(null, state),
+      watch_ready: () => (state.watches?.ready() ? 1 : 0),
+      watch_read: watchRead.bind(null, state),
+      watch_next: watchNext.bind(null, state),
+      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
+      fd_flock: fdFlock.bind(null, state),
+      fd_lock: fdLock.bind(null, state),
+    });
   }
 
   private openFileAt(
@@ -348,29 +372,7 @@ export class Wasi {
     },
   ): WebAssembly.Imports {
     const impl: Record<string, (...args: never[]) => number | void> = this.functions();
-    const state = this.state;
-    const filesystem: Record<string, (...args: never[]) => number> = {
-      path_open_cooperative: pathOpenCooperative.bind(null, state),
-      fd_reopen_alias: reopenAlias.bind(null, state),
-      path_permissions_get: pathPermissions.bind(null, state),
-      path_filestat_set_mode: pathSetMode.bind(null, state),
-      fd_filestat_set_mode: this.descriptorCall(
-        RIGHT_FD_FILESTAT_SET_MODE,
-        (resource, mode: number) => {
-          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
-          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
-        },
-      ),
-      path_realpath: pathRealpath.bind(null, state),
-      path_probe: pathProbe.bind(null, state),
-      watch_open: watchOpen.bind(null, state),
-      watch_ready: () => (state.watches?.ready() ? 1 : 0),
-      watch_read: watchRead.bind(null, state),
-      watch_next: watchNext.bind(null, state),
-      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
-      fd_flock: fdFlock.bind(null, state),
-      fd_lock: fdLock.bind(null, state),
-    };
+    const filesystem = this.filesystem;
     const resolveSuppliedNamespace = (moduleName: string) => {
       if (
         (moduleName === "env" || moduleName === "GOT.mem" || moduleName === "GOT.func") &&

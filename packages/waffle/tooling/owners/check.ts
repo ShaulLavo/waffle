@@ -13,7 +13,7 @@
 //   ways (see operations.ts), apart from the rows in "Operation violations".
 // State-name patterns are advisory: a match outside the owner is reported and never fails.
 // Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md> | --base-ref <ref>]
-//   [--root <path> ...] [--no-baseline]
+//   [--manifest <package.json>] [--no-baseline]
 import { parseSync } from "oxc-parser";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -119,6 +119,8 @@ function operationSetFailures(rows: readonly OperationSet[]): string[] {
         failures.push(`operation set "${row.operations}": handler ${handler} does not exist`);
     if (row.declared.endsWith(".md") && row.handlerSymbols.length === 0)
       failures.push(`operation set "${row.operations}": missing handler symbols`);
+    if (row.senderSymbol && row.handlerSymbols.length === 0)
+      failures.push(`operation set "${row.operations}": missing dispatch functions`);
   }
   return failures;
 }
@@ -279,7 +281,7 @@ function growthFailures(): string[] {
   } catch (error) {
     return [error instanceof Error ? error.message : String(error)];
   }
-  if (!base) return [];
+  if (!base) return removedSets(undefined);
   const added = (
     table: string,
     current: readonly { readonly violation: string }[],
@@ -301,27 +303,68 @@ function growthFailures(): string[] {
   return addedViolations.concat(addedEdges).concat(removedSets(base));
 }
 
-/** An operation set the base checks stays in the map while its declaring file exists. */
-function removedSets(base: OwnersMap): string[] {
-  const current = new Set(map.operations.map((row) => row.operations));
-  return base.operations
-    .filter((row) => !current.has(row.operations))
+const declarationId = (row: Pick<OperationSet, "declared" | "declaredSymbol">) =>
+  `${row.declared}#${row.declaredSymbol}`;
+
+/** Canonical transport contracts required whenever their declaring file exists. */
+const requiredContracts: readonly {
+  readonly operations: string;
+  readonly declared: string;
+  readonly declaredSymbol: string;
+}[] = [
+  {
+    operations: "VFS requests",
+    declared: "vfs/transport/lane-layout.ts",
+    declaredSymbol: "VfsOpcode",
+  },
+  {
+    operations: "Owner control messages",
+    declared: "proc/owner/service.ts",
+    declaredSymbol: "OwnerControlMessage",
+  },
+  {
+    operations: "Owner page messages",
+    declared: "proc/owner/service.ts",
+    declaredSymbol: "OwnerPageMessage",
+  },
+  {
+    operations: "runtime_proc imports",
+    declared: "../../docs/host-abi.md",
+    declaredSymbol: "runtime_proc",
+  },
+  {
+    operations: "runtime_fs imports",
+    declared: "../../docs/host-abi.md",
+    declaredSymbol: "runtime_fs",
+  },
+  {
+    operations: "runtime_shm imports",
+    declared: "../../docs/host-abi.md",
+    declaredSymbol: "runtime_shm",
+  },
+];
+
+/** An operation set stays in the map (by declaration identity) while its declaring file exists. */
+function removedSets(base: OwnersMap | undefined): string[] {
+  const current = new Set(map.operations.map(declarationId));
+  const expected = base?.operations.length ? base.operations : requiredContracts;
+  return expected
+    .filter((row) => !current.has(declarationId(row)))
     .filter((row) => existsSync(join(packageRoot, row.declared)))
     .map(
       (row) =>
-        `operation set "${row.operations}" was removed while ${row.declared} still declares it`,
+        `operation set "${row.operations}" (${row.declaredSymbol}) was removed while ${row.declared} still declares it`,
     );
 }
 
-/** Extra production roots, as `--root <path>` (repeatable), for probes of a would-be export. */
-const extraRoots = argv.flatMap((value, index) => (argv[index - 1] === "--root" ? [value] : []));
+const manifestPath = option("--manifest");
 
 const files = productionFiles().map(readSource);
 const opStructure = operationSetFailures(map.operations);
 const opChecks = opStructure.length
   ? []
   : baselineFailures(
-      operationViolations(map.operations, extraRoots),
+      await operationViolations(map.operations, manifestPath),
       map.operationViolations ?? [],
     );
 const failures = structureFailures()

@@ -295,13 +295,15 @@ exemption, an already recorded violation, an advisory state name and a compariso
 without the map must pass. The comparison-base probes build their commits in a disposable Git
 repository with a fixed identity, so they need no history, depth or Git identity from the checkout. For operation
 sets: a sender with no handler, a handler whose only other reference is not a sender, a declared
-operation with no handler, an operation tested by `if` outside the dispatch switch, a caller no
-production root loads, an import key assigned after its table, an import table mutated with
-`Object.assign`, a second import table in the same file, an operation violation added in the same
-change, missing operation sections and a removed operation set must fail; senders
-reached only through a value typed as the client, a caller a package export loads from `testing/`,
-a message payload bound to an `as const` value and an import table that matches its index must
-pass. It checks diagnostic evidence as well as exit status, so a
+operation with no handler, a switch guard outside the named dispatch function, a caller no
+runtime export loads (including a types-only export condition and a bare asset URL), a message
+payload only logged and never passed to the typed send boundary, an import key deleted after its
+table, an undocumented import added through an alias or `Object.assign`, a second conditional
+import table in the same file, an operation violation added in the same change, missing operation
+sections, a required operation set removed against a pre-adoption base, and a misspelled
+declaration symbol must fail; senders reached through a typed client or an inferred local alias,
+a caller loaded through a runtime package export, message payloads bound to local `as const`
+values and passed to the send boundary, and an import table matching its index must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every

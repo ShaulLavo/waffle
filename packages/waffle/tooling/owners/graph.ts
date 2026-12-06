@@ -1,20 +1,21 @@
 // The package's module graph: import edges resolved to package-relative files, and the files that
-// production roots reach. Roots are the package.json exports; Worker entries are reached through
-// their `new Worker(new URL(specifier, import.meta.url))` edges.
+// production roots reach. Roots are the runtime package.json exports (excluding the `types`
+// condition); Worker entries are reached through `new Worker(new URL(specifier, import.meta.url))`
+// and `new SharedWorker(new URL(specifier, import.meta.url))` edges.
 import { parseSync } from "oxc-parser";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { packageRoot } from "./map.ts";
 
 /** An oxc-parser ESTree node; walkers only need its type, span and children. */
-export interface AstNode {
+interface AstNode {
   readonly type: string;
   readonly start: number;
   readonly end: number;
   readonly [key: string]: unknown;
 }
 
-export const isAstNode = (value: unknown): value is AstNode =>
+const isAstNode = (value: unknown): value is AstNode =>
   typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
 
 /** One import edge. `*` in `names` means the importer loads every export of `target`. */
@@ -47,11 +48,12 @@ type ImportName = { readonly kind: string; readonly name?: string | null };
 const loaded = (importName: ImportName) =>
   importName.kind === "Name" && importName.name ? importName.name : "*";
 
-/** `new URL("<literal>", import.meta.url)`: how a module names a Worker entry it starts. */
-function isModuleUrl(node: AstNode): boolean {
-  if (node.type !== "NewExpression" || !isAstNode(node.callee)) return false;
-  const [, base] = node.arguments as unknown[];
-  return (
+/** `new URL(<literal>, import.meta.url)` — used only as the entry of a Worker constructor. */
+function moduleUrlSpecifier(node: unknown): AstNode | undefined {
+  if (!isAstNode(node) || node.type !== "NewExpression" || !isAstNode(node.callee))
+    return undefined;
+  const [first, base] = node.arguments as unknown[];
+  const ok =
     node.callee.type === "Identifier" &&
     node.callee.name === "URL" &&
     isAstNode(base) &&
@@ -59,20 +61,32 @@ function isModuleUrl(node: AstNode): boolean {
     isAstNode(base.object) &&
     base.object.type === "MetaProperty" &&
     isAstNode(base.property) &&
-    base.property.name === "url"
-  );
+    base.property.name === "url";
+  return ok && isAstNode(first) ? first : undefined;
 }
 
-/** Every `import()`, inline `import("…").Type` and module `new URL(…)` in the program. */
-function importNodes(program: unknown): AstNode[] {
-  const found: AstNode[] = [];
+const workerConstructors = new Set(["Worker", "SharedWorker"]);
+
+/** `new Worker(new URL(<literal>, import.meta.url), …)`: an actual Worker entry edge. */
+function workerEntrySpecifier(node: AstNode): AstNode | undefined {
+  if (node.type !== "NewExpression" || !isAstNode(node.callee)) return undefined;
+  if (node.callee.type !== "Identifier" || !workerConstructors.has(String(node.callee.name)))
+    return undefined;
+  return moduleUrlSpecifier((node.arguments as unknown[])[0]);
+}
+
+/** Every `import()`, inline `import("…").Type` and `new Worker(new URL(…))` in the program. */
+function dynamicImportNodes(program: unknown): { node: AstNode; source: unknown }[] {
+  const found: { node: AstNode; source: unknown }[] = [];
   const stack: unknown[] = [program];
   while (stack.length) {
     const value = stack.pop();
     if (Array.isArray(value)) stack.push(...value);
     if (!isAstNode(value)) continue;
-    const loads = value.type === "ImportExpression" || value.type === "TSImportType";
-    if (loads || isModuleUrl(value)) found.push(value);
+    if (value.type === "ImportExpression" || value.type === "TSImportType")
+      found.push({ node: value, source: value.source });
+    const workerSource = workerEntrySpecifier(value);
+    if (workerSource) found.push({ node: value, source: workerSource });
     stack.push(...Object.values(value));
   }
   return found;
@@ -94,10 +108,6 @@ function qualifierName(node: unknown): string {
   return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
 }
 
-/** The specifier node of an `import()`, an inline import type or a module URL. */
-const specifierOf = (node: AstNode) =>
-  node.type === "NewExpression" ? (node.arguments as unknown[])[0] : node.source;
-
 export function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
   const edges: ImportEdge[] = [];
   const add = (specifier: string, start: number, names: readonly string[], typeOnly: boolean) => {
@@ -115,8 +125,8 @@ export function importEdges(path: string, source: string, parsed: Parsed): Impor
       if (entry.moduleRequest)
         add(entry.moduleRequest.value, item.start, [loaded(entry.importName)], entry.isType);
   // Computed specifiers are not analyzed.
-  for (const node of importNodes(parsed.program)) {
-    const specifier = literalValue(specifierOf(node));
+  for (const { node, source: specNode } of dynamicImportNodes(parsed.program)) {
+    const specifier = literalValue(specNode);
     const typeOnly = node.type === "TSImportType";
     const names = typeOnly ? [qualifierName(node.qualifier)] : ["*"];
     if (specifier) add(specifier, node.start, names, typeOnly);
@@ -124,6 +134,7 @@ export function importEdges(path: string, source: string, parsed: Parsed): Impor
   return edges;
 }
 
+/** Runtime export targets: skips the type-only `types` condition, which never loads as code. */
 function exportTargets(value: unknown, roots: Set<string>): void {
   if (typeof value === "string") {
     const normalized = value.replace(/^\.\//, "");
@@ -131,12 +142,15 @@ function exportTargets(value: unknown, roots: Set<string>): void {
     return;
   }
   if (typeof value !== "object" || value === null) return;
-  for (const child of Object.values(value)) exportTargets(child, roots);
+  for (const [condition, child] of Object.entries(value)) {
+    if (condition === "types") continue;
+    exportTargets(child, roots);
+  }
 }
 
-/** Package-relative paths of the package.json exports: the production roots. */
-export function packageRoots(): string[] {
-  const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as {
+/** Package-relative runtime targets of the manifest's `exports`: the production roots. */
+export function packageRoots(manifestPath = join(packageRoot, "package.json")): string[] {
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
     readonly exports?: unknown;
   };
   const roots = new Set<string>();

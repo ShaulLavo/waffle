@@ -261,7 +261,7 @@ export function createGroupMember(
     return woken;
   };
 
-  const imports = {
+  const imports = Object.freeze({
     group_grow(pages: number): number {
       pages >>>= 0;
       if (pages === 0) return -GroupErrno.INVAL;
@@ -357,7 +357,7 @@ export function createGroupMember(
     parallelism(): number {
       return request.parallelism;
     },
-  };
+  });
 
   return {
     memory,

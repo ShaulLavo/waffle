@@ -3,347 +3,367 @@
 // no declared operation without a handler, no handler without a production sender, and no
 // sender without a handler.
 //
-// Senders count only in files production can load: files reachable from the package.json exports
-// (graph.ts), wherever they sit in the tree.
+// Senders count only in files reachable from runtime package.json exports (graph.ts).
 //
 // Three transport shapes:
-// - an opcode object (`export const X = { NAME: 1 }`): handlers are `case X.NAME:` clauses of the
-//   dispatch switches; a sender passes `X.NAME` to a method of the sender class, from a live method
-//   of that class or from a reachable file through a value typed as that class;
+// - an opcode object (`export const X = { NAME: 1 }`): handlers are `case X.NAME:` clauses of
+//   switches inside the named dispatch functions; senders are type-checked calls on values of the
+//   sender class (`VfsGuestClient`) from reachable files, closed over `this` calls on that class;
 // - a message union (`type M = { type: "name" } | ...`): handlers are `case "name":` clauses or
-//   `=== "name"` tests on a `.type` discriminant; a sender is an object literal `{ type: "name" }`
-//   in a reachable sender file;
-// - a guest import module documented in a Markdown file: every key of every table bound to a
-//   handler symbol, including keys assigned after the literal, must be documented, each name has
-//   exactly one table, and every name a guest source in the repository imports must have a
-//   handler. A table entry the check cannot read (a spread, a computed key or a computed
-//   assignment) fails. Guests outside the repository may call any documented import.
-import { parseSync } from "oxc-parser";
+//   `=== "name"` tests on `.type`; senders are arguments whose resolved type flows into a
+//   parameter typed as `M` in a reachable sender file;
+// - a guest import module documented in a Markdown index: handlers are the actual runtime keys
+//   registered by each handler module (runtime-imports.ts), plus a static check for duplicate
+//   conditional tables in one file; every import declared by guest C/Rust sources needs a handler.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
-import {
-  isAstNode as isNode,
-  packageRoots,
-  reachableFiles,
-  type AstNode as Node,
-} from "./graph.ts";
+import { join, relative, resolve } from "node:path";
+import ts from "typescript-api";
+import { packageRoots, reachableFiles } from "./graph.ts";
 import { globPattern, packageRoot, productionFiles, type OperationSet } from "./map.ts";
+import { runtimeImportHandlers } from "./runtime-imports.ts";
 
 interface Site {
   readonly name: string;
   readonly at: string;
 }
 
-function children(node: Node): Node[] {
-  return Object.values(node).flatMap((value) => {
-    if (Array.isArray(value)) return value.filter(isNode);
-    return isNode(value) ? [value] : [];
-  });
+const compilerOptions: ts.CompilerOptions = {
+  target: ts.ScriptTarget.ESNext,
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  allowImportingTsExtensions: true,
+  noEmit: true,
+  skipLibCheck: true,
+  lib: ["lib.es5.d.ts"],
+  types: [],
+};
+
+function locationOf(file: ts.SourceFile, node: ts.Node): string {
+  const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+  return `${relative(packageRoot, file.fileName)}:${line + 1}`;
 }
 
-/** Depth-first walk; `visit` sees each node with its ancestors, nearest last. */
-function walk(node: Node, visit: (node: Node, ancestors: readonly Node[]) => void): void {
-  const stack: [Node, Node[]][] = [[node, []]];
-  while (stack.length) {
-    const [current, ancestors] = stack.pop()!;
-    visit(current, ancestors);
-    const path = ancestors.concat(current);
-    for (const child of children(current)) stack.push([child, path]);
-  }
+function walkTs(node: ts.Node, visit: (node: ts.Node) => void): void {
+  visit(node);
+  ts.forEachChild(node, (child) => walkTs(child, visit));
 }
 
-interface Parsed {
-  readonly path: string;
-  readonly source: string;
-  readonly program: Node;
-}
-
-const parsedFiles = new Map<string, Parsed>();
-
-function parse(path: string): Parsed {
-  const cached = parsedFiles.get(path);
-  if (cached) return cached;
-  const source = readFileSync(join(packageRoot, path), "utf8");
-  const program = parseSync(path, source).program as unknown as Node;
-  const parsed = { path, source, program };
-  parsedFiles.set(path, parsed);
-  return parsed;
-}
-
-function at(file: Parsed, node: Node): string {
-  return `${file.path}:${file.source.slice(0, node.start).split("\n").length}`;
-}
-
-const identifierName = (node: unknown): string | undefined =>
-  isNode(node) && node.type === "Identifier" ? (node.name as string) : undefined;
-
-const propertyName = (node: Node): string | undefined =>
-  node.type === "MemberExpression" && !node.computed ? identifierName(node.property) : undefined;
-
-/** `Set.NAME` when `node` is a member expression on the opcode object. */
-function opcodeOf(node: Node, set: string): string | undefined {
-  return node.type === "MemberExpression" && identifierName(node.object) === set
-    ? propertyName(node)
-    : undefined;
-}
-
-function declaredOpcodes(file: Parsed, set: string): string[] {
-  const names: string[] = [];
-  walk(file.program, (node) => {
-    if (node.type !== "VariableDeclarator" || identifierName(node.id) !== set) return;
-    walk(node.init as Node, (inner) => {
-      if (inner.type === "Property" && isNode(inner.key))
-        names.push(String(identifierName(inner.key)));
-    });
-  });
-  return names;
-}
-
-/** Values compared with `===` in an `if` test, paired with the other side. */
-function ifComparisons(test: Node): [Node, Node][] {
-  const pairs: [Node, Node][] = [];
-  walk(test, (node) => {
-    if (node.type !== "BinaryExpression" || node.operator !== "===") return;
-    if (isNode(node.left) && isNode(node.right))
-      pairs.push([node.left, node.right], [node.right, node.left]);
-  });
-  return pairs;
-}
-
-/** Dispatch clauses: the `case` tests of every switch. */
-function caseTests(file: Parsed): Node[] {
-  const tests: Node[] = [];
-  walk(file.program, (node) => {
-    if (node.type === "SwitchCase" && isNode(node.test)) tests.push(node.test);
-  });
-  return tests;
-}
-
-function opcodeHandlers(files: readonly Parsed[], set: string): Site[] {
-  return files.flatMap((file) =>
-    caseTests(file).flatMap((test) => {
-      const name = opcodeOf(test, set);
-      return name ? [{ name, at: at(file, test) }] : [];
-    }),
-  );
-}
-
-function referencesType(annotation: unknown, type: string): boolean {
-  let found = false;
-  if (!isNode(annotation)) return false;
-  walk(annotation, (node) => {
-    if (node.type === "TSTypeReference" && identifierName(node.typeName) === type) found = true;
-  });
-  return found;
-}
-
-/** Fields, parameters and variables of one file that hold a value of class `type`. */
-function typedReceivers(file: Parsed, type: string): Set<string> {
-  const names = new Set<string>();
-  walk(file.program, (node) => {
-    const name =
-      identifierName(node.key) ??
-      identifierName(node.id) ??
-      (node.type === "Identifier" ? (node.name as string) : undefined);
-    if (!name) return;
-    const constructed =
-      node.type === "VariableDeclarator" &&
-      isNode(node.init) &&
-      node.init.type === "NewExpression" &&
-      identifierName(node.init.callee) === type;
-    if (constructed || referencesType(node.typeAnnotation, type)) names.add(name);
-  });
-  return names;
-}
-
-/** The receiver name of `this.name.method(...)` or `name.method(...)`. */
-function receiverOf(callee: Node): string | undefined {
-  const object = callee.object;
-  if (!isNode(object)) return undefined;
-  if (object.type === "Identifier") return object.name as string;
-  return object.type === "MemberExpression" &&
-    isNode(object.object) &&
-    object.object.type === "ThisExpression"
-    ? propertyName(object)
-    : undefined;
-}
-
-const isThisCall = (callee: Node) =>
-  isNode(callee.object) && callee.object.type === "ThisExpression";
-
-interface ClassMethod {
-  readonly name: string;
-  readonly body: Node;
-}
-
-function classMethods(file: Parsed, className: string): ClassMethod[] {
-  const methods: ClassMethod[] = [];
-  walk(file.program, (node) => {
-    if (node.type !== "ClassDeclaration" || identifierName(node.id) !== className) return;
-    for (const member of children(node.body as Node))
-      if (member.type === "MethodDefinition" && identifierName(member.key))
-        methods.push({ name: identifierName(member.key)!, body: member.value as Node });
-  });
-  return methods;
-}
-
-/** Calls in `scope` whose callee is a member call accepted by `accept`. */
-function memberCalls(scope: Node, accept: (callee: Node) => boolean): Node[] {
-  const calls: Node[] = [];
-  walk(scope, (node) => {
-    const callee = node.type === "CallExpression" && isNode(node.callee) ? node.callee : undefined;
-    if (callee?.type === "MemberExpression" && accept(callee)) calls.push(node);
-  });
-  return calls;
-}
-
-/** Client methods called from production through a typed receiver, closed over `this` calls. */
-function liveMethods(client: Parsed, className: string, others: readonly Parsed[]): Set<string> {
-  const live = new Set<string>();
-  for (const file of others) {
-    const receivers = typedReceivers(file, className);
-    if (receivers.size === 0) continue;
-    for (const call of memberCalls(file.program, (callee) =>
-      receivers.has(receiverOf(callee) ?? ""),
-    ))
-      live.add(propertyName(call.callee as Node) ?? "");
-  }
-  const methods = classMethods(client, className);
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const method of methods.filter((candidate) => live.has(candidate.name)))
-      for (const call of memberCalls(method.body, isThisCall)) {
-        const name = propertyName(call.callee as Node) ?? "";
-        grew ||= !live.has(name);
-        live.add(name);
-      }
-  }
-  return live;
-}
-
-/** Opcodes passed to `call`, directly, through a conditional, or through a local constant. */
-function sentOpcodes(call: Node, set: string, locals: ReadonlyMap<string, Node>): string[] {
-  const names: string[] = [];
-  const collect = (argument: Node) =>
-    walk(argument, (node) => {
-      const name = opcodeOf(node, set);
-      if (name) names.push(name);
-    });
-  for (const argument of (call.arguments as Node[]).filter(isNode)) {
-    const local = locals.get(identifierName(argument) ?? "");
-    if (local) collect(local);
-    else if (
-      ["MemberExpression", "ConditionalExpression", "LogicalExpression"].includes(argument.type)
-    )
-      collect(argument);
-  }
-  return names;
-}
-
-function localConstants(scope: Node): Map<string, Node> {
-  const locals = new Map<string, Node>();
-  walk(scope, (node) => {
-    if (node.type === "VariableDeclarator" && identifierName(node.id) && isNode(node.init))
-      locals.set(identifierName(node.id)!, node.init);
-  });
-  return locals;
-}
-
-function sendersIn(
-  file: Parsed,
-  scope: Node,
-  set: string,
-  accept: (callee: Node) => boolean,
-): Site[] {
-  const locals = localConstants(scope);
-  return memberCalls(scope, accept).flatMap((call) =>
-    sentOpcodes(call, set, locals).map((name) => ({ name, at: at(file, call) })),
-  );
-}
-
-function opcodeSenders(row: OperationSet, files: readonly Parsed[]): Site[] {
-  const client = parse(row.senders[0]!);
-  const className = row.senderSymbol;
-  const others = files.filter((file) => file.path !== client.path);
-  const live = liveMethods(client, className, others);
-  const own = classMethods(client, className)
-    .filter((method) => live.has(method.name))
-    .flatMap((method) => sendersIn(client, method.body, row.declaredSymbol, isThisCall));
-  const external = others.flatMap((file) => {
-    const receivers = typedReceivers(file, className);
-    return receivers.size === 0
-      ? []
-      : sendersIn(file, file.program, row.declaredSymbol, (callee) =>
-          receivers.has(receiverOf(callee) ?? ""),
-        );
-  });
-  return own.concat(external);
-}
-
-function unionMembers(file: Parsed, alias: string): string[] {
-  const names: string[] = [];
-  walk(file.program, (node) => {
-    if (node.type !== "TSTypeAliasDeclaration" || identifierName(node.id) !== alias) return;
-    walk(node.typeAnnotation as Node, (inner) => {
-      if (inner.type !== "TSPropertySignature" || identifierName(inner.key) !== "type") return;
-      walk(inner.typeAnnotation as Node, (literal) => {
-        if (literal.type === "Literal" && typeof literal.value === "string")
-          names.push(literal.value);
-      });
-    });
-  });
-  return names;
-}
-
-/** `case "name":` on a `.type` switch, or `if (x.type === "name")`. */
-function messageHandlers(files: readonly Parsed[], declared: ReadonlySet<string>): Site[] {
-  const sites: Site[] = [];
-  const add = (file: Parsed, literal: unknown) => {
-    if (isNode(literal) && literal.type === "Literal" && declared.has(String(literal.value)))
-      sites.push({ name: String(literal.value), at: at(file, literal) });
-  };
-  for (const file of files)
-    walk(file.program, (node) => {
-      if (
-        node.type === "SwitchStatement" &&
-        isNode(node.discriminant) &&
-        propertyName(node.discriminant) === "type"
-      )
-        for (const clause of node.cases as Node[]) add(file, clause.test);
-      if (node.type === "IfStatement" && isNode(node.test))
-        for (const [value, other] of ifComparisons(node.test))
-          if (propertyName(other) === "type") add(file, value);
-    });
-  return sites;
-}
-
-/** Expression-level TypeScript wrappers such as `as const` keep a value; other TS nodes are types. */
-const valueWrappers = new Set([
-  "TSAsExpression",
-  "TSSatisfiesExpression",
-  "TSNonNullExpression",
-  "ParenthesizedExpression",
-]);
-const isTypePosition = (node: Node) => node.type.startsWith("TS") && !valueWrappers.has(node.type);
-
-function unwrap(node: Node): Node {
-  let current = node;
-  while (valueWrappers.has(current.type) && isNode(current.expression))
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current)
+  )
     current = current.expression;
   return current;
 }
 
-function messageSenders(files: readonly Parsed[], declared: ReadonlySet<string>): Site[] {
+function matchingPaths(globs: readonly string[], paths: readonly string[]): string[] {
+  const patterns = globs.map(globPattern);
+  return paths.filter((path) => patterns.some((pattern) => pattern.test(path)));
+}
+
+function sourceFile(program: ts.Program, relPath: string): ts.SourceFile | undefined {
+  return program.getSourceFile(resolve(packageRoot, relPath));
+}
+
+function findVariableDecl(file: ts.SourceFile, name: string): ts.VariableDeclaration | undefined {
+  let found: ts.VariableDeclaration | undefined;
+  walkTs(file, (node) => {
+    if (
+      !found &&
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === name
+    )
+      found = node;
+  });
+  return found;
+}
+
+function findClassDecl(file: ts.SourceFile, name: string): ts.ClassDeclaration | undefined {
+  let found: ts.ClassDeclaration | undefined;
+  walkTs(file, (node) => {
+    if (!found && ts.isClassDeclaration(node) && node.name?.text === name) found = node;
+  });
+  return found;
+}
+
+function findTypeAliasDecl(file: ts.SourceFile, name: string): ts.TypeAliasDeclaration | undefined {
+  let found: ts.TypeAliasDeclaration | undefined;
+  walkTs(file, (node) => {
+    if (!found && ts.isTypeAliasDeclaration(node) && node.name.text === name) found = node;
+  });
+  return found;
+}
+
+function declaredOpcodes(file: ts.SourceFile, name: string): string[] {
+  const decl = findVariableDecl(file, name);
+  if (!decl?.initializer) return [];
+  const init = unwrapExpr(decl.initializer);
+  if (!ts.isObjectLiteralExpression(init)) return [];
+  const names: string[] = [];
+  for (const prop of init.properties)
+    if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) names.push(prop.name.text);
+  return names;
+}
+
+function isOpcodeAccess(
+  node: ts.Node,
+  setName: string,
+  opcodeSymbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+): string | undefined {
+  if (!ts.isPropertyAccessExpression(node)) return undefined;
+  if (ts.isIdentifier(node.expression) && node.expression.text === setName) return node.name.text;
+  if (opcodeSymbol && checker.getSymbolAtLocation(node.expression) === opcodeSymbol)
+    return node.name.text;
+  return undefined;
+}
+
+/** Collects `case Set.NAME:` clauses only inside the named dispatch functions/methods. */
+function opcodeHandlers(
+  row: OperationSet,
+  handlerFiles: readonly ts.SourceFile[],
+  opcodeSymbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+): { sites: Site[]; missingDispatchers: string[] } {
   const sites: Site[] = [];
-  for (const file of files)
-    walk(file.program, (node, ancestors) => {
-      if (node.type !== "Property" || identifierName(node.key) !== "type" || !isNode(node.value))
-        return;
-      if (ancestors.some(isTypePosition)) return;
-      const literal = unwrap(node.value);
-      const value = literal.type === "Literal" ? String(literal.value) : "";
-      if (declared.has(value)) sites.push({ name: value, at: at(file, node) });
+  const expected = new Set(row.handlerSymbols);
+  const foundDispatchers = new Set<string>();
+  for (const file of handlerFiles) {
+    walkTs(file, (node) => {
+      if (!ts.isFunctionDeclaration(node) && !ts.isMethodDeclaration(node)) return;
+      const fnName = node.name && ts.isIdentifier(node.name) ? node.name.text : undefined;
+      if (!fnName || !expected.has(fnName) || !node.body) return;
+      foundDispatchers.add(fnName);
+      walkTs(node.body, (inner) => {
+        if (!ts.isCaseClause(inner)) return;
+        const name = isOpcodeAccess(
+          unwrapExpr(inner.expression),
+          row.declaredSymbol,
+          opcodeSymbol,
+          checker,
+        );
+        if (name) sites.push({ name, at: locationOf(file, inner) });
+      });
     });
+  }
+  const missingDispatchers = Array.from(expected).filter((name) => !foundDispatchers.has(name));
+  return { sites, missingDispatchers };
+}
+
+function hasSymbol(type: ts.Type, target: ts.Symbol): boolean {
+  if (type.getSymbol() === target) return true;
+  if (type.isUnion()) return type.types.some((part) => hasSymbol(part, target));
+  return false;
+}
+
+function opcodeArgsFromExpr(
+  expr: ts.Expression,
+  setName: string,
+  opcodeSymbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+  seen: Set<ts.Symbol>,
+): string[] {
+  const node = unwrapExpr(expr);
+  const direct = isOpcodeAccess(node, setName, opcodeSymbol, checker);
+  if (direct) return [direct];
+  if (ts.isConditionalExpression(node))
+    return opcodeArgsFromExpr(node.whenTrue, setName, opcodeSymbol, checker, seen).concat(
+      opcodeArgsFromExpr(node.whenFalse, setName, opcodeSymbol, checker, seen),
+    );
+  if (ts.isBinaryExpression(node))
+    return opcodeArgsFromExpr(node.left, setName, opcodeSymbol, checker, seen).concat(
+      opcodeArgsFromExpr(node.right, setName, opcodeSymbol, checker, seen),
+    );
+  if (!ts.isIdentifier(node)) return [];
+  const sym = checker.getSymbolAtLocation(node);
+  if (!sym || seen.has(sym)) return [];
+  seen.add(sym);
+  const decl = sym.valueDeclaration;
+  if (decl && ts.isVariableDeclaration(decl) && decl.initializer)
+    return opcodeArgsFromExpr(decl.initializer, setName, opcodeSymbol, checker, seen);
+  return [];
+}
+
+function callOpcodes(
+  file: ts.SourceFile,
+  call: ts.CallExpression,
+  setName: string,
+  opcodeSymbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+): Site[] {
+  const names = call.arguments.flatMap((arg) =>
+    opcodeArgsFromExpr(arg, setName, opcodeSymbol, checker, new Set()),
+  );
+  return names.map((name) => ({ name, at: locationOf(file, call) }));
+}
+
+function opcodeSenders(
+  row: OperationSet,
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  reachable: ReadonlySet<string>,
+  opcodeSymbol: ts.Symbol | undefined,
+): Site[] {
+  const clientFile = sourceFile(program, row.senders[0]!);
+  if (!clientFile) return [];
+  const clientDecl = findClassDecl(clientFile, row.senderSymbol);
+  const clientSymbol = clientDecl?.name ? checker.getSymbolAtLocation(clientDecl.name) : undefined;
+  if (!clientDecl || !clientSymbol) return [];
+
+  const live = new Set<string>();
+  const external: Site[] = [];
+  for (const relPath of reachable) {
+    if (relPath === row.senders[0]) continue;
+    const file = sourceFile(program, relPath);
+    if (!file) continue;
+    walkTs(file, (node) => {
+      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+      const recvType = checker.getTypeAtLocation(node.expression.expression);
+      if (!hasSymbol(recvType, clientSymbol)) return;
+      live.add(node.expression.name.text);
+      external.push(...callOpcodes(file, node, row.declaredSymbol, opcodeSymbol, checker));
+    });
+  }
+
+  const methods = clientDecl.members.filter(
+    (member): member is ts.MethodDeclaration =>
+      ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.body !== undefined,
+  );
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const method of methods.filter((m) => live.has((m.name as ts.Identifier).text))) {
+      walkTs(method.body!, (node) => {
+        if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+        const recvType = checker.getTypeAtLocation(node.expression.expression);
+        if (!hasSymbol(recvType, clientSymbol)) return;
+        const name = node.expression.name.text;
+        grew ||= !live.has(name);
+        live.add(name);
+      });
+    }
+  }
+
+  const own: Site[] = [];
+  for (const method of methods.filter((m) => live.has((m.name as ts.Identifier).text))) {
+    walkTs(method.body!, (node) => {
+      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+      const recvType = checker.getTypeAtLocation(node.expression.expression);
+      if (!hasSymbol(recvType, clientSymbol)) return;
+      own.push(...callOpcodes(clientFile, node, row.declaredSymbol, opcodeSymbol, checker));
+    });
+  }
+  return own.concat(external);
+}
+
+function stringLiteralValues(type: ts.Type): string[] {
+  if (type.isStringLiteral()) return [type.value];
+  if (type.isUnion()) return type.types.flatMap(stringLiteralValues);
+  return [];
+}
+
+function messageVariantTypes(type: ts.Type, checker: ts.TypeChecker, atNode: ts.Node): string[] {
+  const parts = type.isUnion() ? type.types : [type];
+  const values: string[] = [];
+  for (const part of parts) {
+    const prop = part.getProperty("type");
+    if (!prop) continue;
+    values.push(...stringLiteralValues(checker.getTypeOfSymbolAtLocation(prop, atNode)));
+  }
+  return Array.from(new Set(values));
+}
+
+function declaredMessageMembers(
+  file: ts.SourceFile,
+  aliasName: string,
+  checker: ts.TypeChecker,
+): { members: string[]; symbol?: ts.Symbol } {
+  const decl = findTypeAliasDecl(file, aliasName);
+  if (!decl) return { members: [] };
+  const symbol = checker.getSymbolAtLocation(decl.name);
+  const type = checker.getTypeAtLocation(decl);
+  return { members: messageVariantTypes(type, checker, decl), symbol };
+}
+
+function typePropOf(expr: ts.Expression): boolean {
+  const node = unwrapExpr(expr);
+  return ts.isPropertyAccessExpression(node) && node.name.text === "type";
+}
+
+function stringLiteralText(expr: ts.Expression): string | undefined {
+  const node = unwrapExpr(expr);
+  return ts.isStringLiteralLike(node) ? node.text : undefined;
+}
+
+/** `case "name":` on a `.type` switch, or `if (x.type === "name")`. */
+function messageHandlers(files: readonly ts.SourceFile[], declared: ReadonlySet<string>): Site[] {
+  const sites: Site[] = [];
+  const record = (file: ts.SourceFile, node: ts.Expression) => {
+    const text = stringLiteralText(node);
+    if (text && declared.has(text)) sites.push({ name: text, at: locationOf(file, node) });
+  };
+  for (const file of files) {
+    walkTs(file, (node) => {
+      if (ts.isSwitchStatement(node) && typePropOf(node.expression)) {
+        for (const clause of node.caseBlock.clauses)
+          if (ts.isCaseClause(clause)) record(file, clause.expression);
+      }
+      if (!ts.isIfStatement(node)) return;
+      walkTs(node.expression, (cond) => {
+        if (
+          !ts.isBinaryExpression(cond) ||
+          cond.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+        )
+          return;
+        if (typePropOf(cond.left)) record(file, cond.right);
+        else if (typePropOf(cond.right)) record(file, cond.left);
+      });
+    });
+  }
+  return sites;
+}
+
+function matchesUnionParam(paramType: ts.Type, unionSymbol: ts.Symbol): boolean {
+  if (paramType.aliasSymbol === unionSymbol) return true;
+  if (paramType.isUnion()) return paramType.types.some((part) => part.aliasSymbol === unionSymbol);
+  return false;
+}
+
+/** Counts only arguments whose type flows into a parameter typed as the message union. */
+function messageSenders(
+  files: readonly ts.SourceFile[],
+  declared: ReadonlySet<string>,
+  unionSymbol: ts.Symbol,
+  checker: ts.TypeChecker,
+): Site[] {
+  const sites: Site[] = [];
+  for (const file of files) {
+    walkTs(file, (node) => {
+      if (!ts.isCallExpression(node)) return;
+      const sig = checker.getResolvedSignature(node);
+      if (!sig) return;
+      const params = sig.getParameters();
+      for (let i = 0; i < node.arguments.length && i < params.length; i++) {
+        const param = params[i]!;
+        const paramType = checker.getTypeOfSymbolAtLocation(param, node);
+        if (!matchesUnionParam(paramType, unionSymbol)) continue;
+        const arg = node.arguments[i]!;
+        const argType = checker.getTypeAtLocation(arg);
+        // Forwarding an unnarrowed union variable (`this.send(worker, message, transfer)`) is not a sender.
+        if (
+          (ts.isIdentifier(arg) || ts.isPropertyAccessExpression(arg)) &&
+          argType.aliasSymbol === unionSymbol
+        )
+          continue;
+        for (const name of messageVariantTypes(argType, checker, arg))
+          if (declared.has(name)) sites.push({ name, at: locationOf(file, arg) });
+      }
+    });
+  }
   return sites;
 }
 
@@ -355,92 +375,6 @@ function documentedImports(row: OperationSet): string[] {
     .find((candidate) => candidate.startsWith(`- \`${row.declaredSymbol}\`:`));
   if (!line) return [];
   return Array.from(line.matchAll(/`([a-z_0-9]+)`/g), (match) => match[1]!).slice(1);
-}
-
-/** The value bound to `symbol`: a variable, a `this.symbol =` or `symbol =` assignment or a property. */
-function boundValue(node: Node, symbol: string): Node | undefined {
-  const pairs: [unknown, unknown][] = [
-    [node.type === "VariableDeclarator" ? identifierName(node.id) : undefined, node.init],
-    [node.type === "AssignmentExpression" ? targetName(node.left) : undefined, node.right],
-    [node.type === "Property" ? identifierName(node.key) : undefined, node.value],
-  ];
-  const match = pairs.find(([name, value]) => name === symbol && isNode(value));
-  return match ? (match[1] as Node) : undefined;
-}
-
-/** `symbol` or `this.symbol` as an assignment target. */
-const targetName = (node: unknown): string | undefined =>
-  isNode(node) ? (identifierName(node) ?? propertyName(node)) : undefined;
-
-interface TableReading {
-  readonly sites: Site[];
-  readonly unreadable: Site[];
-}
-
-/** The keys of one table literal; a spread or a computed key makes it unreadable. */
-function readTable(file: Parsed, table: Node, reading: TableReading): void {
-  for (const property of table.properties as Node[]) {
-    const name = property.type === "Property" && !property.computed && identifierName(property.key);
-    if (name) reading.sites.push({ name, at: at(file, property) });
-    else reading.unreadable.push({ name: "", at: at(file, property) });
-  }
-}
-
-/** `symbol.name = …` or `this.symbol.name = …` after the literal adds a key. */
-function assignedKey(file: Parsed, node: Node, symbols: readonly string[], reading: TableReading) {
-  if (node.type !== "AssignmentExpression" || !isNode(node.left)) return;
-  const left = node.left;
-  if (left.type !== "MemberExpression" || !symbols.includes(targetName(left.object) ?? "")) return;
-  const name = propertyName(left);
-  if (name) reading.sites.push({ name, at: at(file, node) });
-  else reading.unreadable.push({ name: "", at: at(file, node) });
-}
-
-const tableMutators = new Set([
-  "Object.assign",
-  "Object.defineProperty",
-  "Object.defineProperties",
-  "Reflect.set",
-]);
-
-/** `Object.assign(symbol, …)` / `Object.defineProperty(symbol, …)` / `Reflect.set(symbol, …)`. */
-function mutatedTable(file: Parsed, node: Node, symbols: readonly string[], reading: TableReading) {
-  if (node.type !== "CallExpression" || !isNode(node.callee)) return;
-  const callee = node.callee;
-  if (callee.type !== "MemberExpression") return;
-  const owner = identifierName(callee.object);
-  const method = propertyName(callee);
-  if (!owner || !method || !tableMutators.has(`${owner}.${method}`)) return;
-  const first = (node.arguments as unknown[])[0];
-  if (symbols.includes(targetName(first) ?? ""))
-    reading.unreadable.push({ name: "", at: at(file, node) });
-}
-
-/** The object literals a bound value can evaluate to: itself, or each branch of `?:`, `??`, `||`. */
-function objectBranches(value: Node): Node[] {
-  const inner = unwrap(value);
-  if (inner.type === "ObjectExpression") return [inner];
-  if (inner.type === "ConditionalExpression")
-    return [inner.consequent, inner.alternate].filter(isNode).flatMap(objectBranches);
-  if (inner.type === "LogicalExpression")
-    return [inner.left, inner.right].filter(isNode).flatMap(objectBranches);
-  return [];
-}
-
-function readImportTables(row: OperationSet): TableReading {
-  const reading: TableReading = { sites: [], unreadable: [] };
-  for (const path of row.handlers) {
-    const file = parse(path);
-    walk(file.program, (node) => {
-      assignedKey(file, node, row.handlerSymbols, reading);
-      mutatedTable(file, node, row.handlerSymbols, reading);
-      const value = row.handlerSymbols
-        .map((symbol) => boundValue(node, symbol))
-        .find((candidate) => candidate !== undefined);
-      for (const table of value ? objectBranches(value) : []) readTable(file, table, reading);
-    });
-  }
-  return reading;
 }
 
 function guestSources(directory: string): string[] {
@@ -469,6 +403,81 @@ function guestImports(row: OperationSet): Site[] {
     );
     return fromC.concat(fromRust);
   });
+}
+
+function unwrapFreeze(expr: ts.Expression): ts.Expression {
+  const node = unwrapExpr(expr);
+  if (
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === "Object" &&
+    node.expression.name.text === "freeze" &&
+    node.arguments[0]
+  )
+    return unwrapExpr(node.arguments[0]);
+  return node;
+}
+
+function objectBranches(expr: ts.Expression): ts.ObjectLiteralExpression[] {
+  const node = unwrapFreeze(expr);
+  if (ts.isObjectLiteralExpression(node)) return [node];
+  if (ts.isConditionalExpression(node))
+    return objectBranches(node.whenTrue).concat(objectBranches(node.whenFalse));
+  if (ts.isBinaryExpression(node))
+    return objectBranches(node.left).concat(objectBranches(node.right));
+  return [];
+}
+
+/** Static check for a second conditional import table bound to the same symbol in one file. */
+function conditionalTableDuplicates(row: OperationSet): Map<string, string> {
+  const violations = new Map<string, string>();
+  const symbols = new Set(row.handlerSymbols);
+  for (const path of row.handlers) {
+    const source = readFileSync(join(packageRoot, path), "utf8");
+    const file = ts.createSourceFile(
+      resolve(packageRoot, path),
+      source,
+      ts.ScriptTarget.ESNext,
+      true,
+    );
+    walkTs(file, (node) => {
+      let expr: ts.Expression | undefined;
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        symbols.has(node.name.text)
+      )
+        expr = node.initializer;
+      else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ((ts.isIdentifier(node.left) && symbols.has(node.left.text)) ||
+          (ts.isPropertyAccessExpression(node.left) && symbols.has(node.left.name.text)))
+      )
+        expr = node.right;
+      if (!expr) return;
+      const tables = objectBranches(expr);
+      if (tables.length < 2) return;
+      const first = new Map<string, string>();
+      for (const table of tables) {
+        for (const prop of table.properties) {
+          if (!ts.isPropertyAssignment(prop) && !ts.isMethodDeclaration(prop)) continue;
+          const name = ts.isIdentifier(prop.name) ? prop.name.text : undefined;
+          if (!name) continue;
+          const loc = locationOf(file, prop);
+          const earlier = first.get(name);
+          if (!earlier) first.set(name, loc);
+          else
+            violations.set(
+              `${row.declaredSymbol}.${name} has two handlers`,
+              `${row.operations}: ${row.declaredSymbol}.${name} is handled at ${earlier} and ${loc}`,
+            );
+        }
+      }
+    });
+  }
+  return violations;
 }
 
 function compare(
@@ -517,46 +526,105 @@ function compare(
   return violations;
 }
 
-function matching(globs: readonly string[], files: readonly Parsed[]): Parsed[] {
-  const patterns = globs.map(globPattern);
-  return files.filter((file) => patterns.some((pattern) => pattern.test(file.path)));
-}
-
-function importViolations(row: OperationSet): Map<string, string> {
-  const tables = readImportTables(row);
-  const violations = compare(row, documentedImports(row), guestImports(row), tables.sites, true);
-  for (const site of tables.unreadable)
-    violations.set(
-      `${row.declaredSymbol} table at ${site.at} cannot be read`,
-      `${row.operations}: ${site.at} builds a ${row.declaredSymbol} table the check cannot read; bind an object literal with plain keys`,
-    );
+async function importViolations(row: OperationSet): Promise<Map<string, string>> {
+  const documented = documentedImports(row);
+  if (documented.length === 0) {
+    return new Map([
+      [
+        `${row.declaredSymbol} declaration is missing`,
+        `${row.operations}: ${row.declared} does not index import module ${row.declaredSymbol}`,
+      ],
+    ]);
+  }
+  const handlers = await runtimeImportHandlers(row.handlers, row.handlerSymbols, documented);
+  const violations = compare(row, documented, guestImports(row), handlers, true);
+  for (const [key, message] of conditionalTableDuplicates(row)) violations.set(key, message);
   return violations;
 }
 
-function checkSet(
+function collectProgramRoots(
+  sets: readonly OperationSet[],
+  allPaths: readonly string[],
+  reachable: ReadonlySet<string>,
+): string[] {
+  const roots = new Set<string>();
+  const reachableList = Array.from(reachable);
+  for (const row of sets) {
+    if (row.declared.endsWith(".md")) continue;
+    roots.add(row.declared);
+    for (const handler of matchingPaths(row.handlers, allPaths)) roots.add(handler);
+    if (row.senderSymbol) {
+      roots.add(row.senders[0]!);
+      for (const path of reachableList) roots.add(path);
+      continue;
+    }
+    for (const sender of matchingPaths(row.senders, reachableList)) roots.add(sender);
+  }
+  return Array.from(roots, (path) => resolve(packageRoot, path));
+}
+
+function checkCodeSet(
   row: OperationSet,
-  files: readonly Parsed[],
-  reachable: (file: Parsed) => boolean,
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  allPaths: readonly string[],
+  reachable: ReadonlySet<string>,
 ): Map<string, string> {
-  if (row.declared.endsWith(".md")) return importViolations(row);
-  const declaration = parse(row.declared);
-  const handlerFiles = matching(row.handlers, files);
+  const declFile = sourceFile(program, row.declared);
+  const handlerFiles = matchingPaths(row.handlers, allPaths)
+    .map((path) => sourceFile(program, path))
+    .filter((file): file is ts.SourceFile => file !== undefined);
   if (row.senderSymbol) {
-    const declared = declaredOpcodes(declaration, row.declaredSymbol);
-    return compare(
+    const declared = declFile ? declaredOpcodes(declFile, row.declaredSymbol) : [];
+    if (declared.length === 0) {
+      return new Map([
+        [
+          `${row.declaredSymbol} declaration is missing`,
+          `${row.operations}: ${row.declared} does not declare opcode object ${row.declaredSymbol}`,
+        ],
+      ]);
+    }
+    const opcodeDecl = findVariableDecl(declFile!, row.declaredSymbol);
+    const opcodeSymbol = opcodeDecl ? checker.getSymbolAtLocation(opcodeDecl.name) : undefined;
+    const { sites: handlers, missingDispatchers } = opcodeHandlers(
+      row,
+      handlerFiles,
+      opcodeSymbol,
+      checker,
+    );
+    const violations = compare(
       row,
       declared,
-      opcodeSenders(row, files.filter(reachable)),
-      opcodeHandlers(handlerFiles, row.declaredSymbol),
+      opcodeSenders(row, program, checker, reachable, opcodeSymbol),
+      handlers,
       false,
     );
+    for (const missing of missingDispatchers)
+      violations.set(
+        `${row.declaredSymbol} dispatcher ${missing} is missing`,
+        `${row.operations}: dispatch function ${missing} not found in ${row.handlers.join(", ")}`,
+      );
+    return violations;
   }
-  const declared = unionMembers(declaration, row.declaredSymbol);
-  const names = new Set(declared);
+  const { members, symbol } = declFile
+    ? declaredMessageMembers(declFile, row.declaredSymbol, checker)
+    : { members: [], symbol: undefined };
+  if (members.length === 0 || !symbol) {
+    return new Map([
+      [
+        `${row.declaredSymbol} declaration is missing`,
+        `${row.operations}: ${row.declared} does not declare message union ${row.declaredSymbol}`,
+      ],
+    ]);
+  }
+  const names = new Set(members);
+  const senderFiles = matchingPaths(row.senders, Array.from(reachable))
+    .map((path) => sourceFile(program, path))
+    .filter((file): file is ts.SourceFile => file !== undefined);
   return compare(
     row,
-    declared,
-    messageSenders(matching(row.senders, files).filter(reachable), names),
+    members,
+    messageSenders(senderFiles, names, symbol, checker),
     messageHandlers(handlerFiles, names),
     false,
   );
@@ -564,18 +632,27 @@ function checkSet(
 
 /**
  * Violations of every operation set, keyed by the stable text the violations table uses. Senders
- * count only in files reachable from the package exports and `extraRoots`.
+ * count only in files reachable from runtime exports of `manifestPath`.
  */
-export function operationViolations(
+export async function operationViolations(
   sets: readonly OperationSet[],
-  extraRoots: readonly string[] = [],
-): Map<string, string> {
-  const reachable = reachableFiles(packageRoots().concat(extraRoots));
-  const files = productionFiles()
+  manifestPath?: string,
+): Promise<Map<string, string>> {
+  const reachable = reachableFiles(packageRoots(manifestPath));
+  const allPaths = productionFiles()
     .filter((path) => !reachable.has(path))
-    .concat(Array.from(reachable))
-    .map(parse);
-  return new Map(
-    sets.flatMap((row) => Array.from(checkSet(row, files, (file) => reachable.has(file.path)))),
-  );
+    .concat(Array.from(reachable));
+  const codeSets = sets.filter((row) => !row.declared.endsWith(".md"));
+  const roots = collectProgramRoots(codeSets, allPaths, reachable);
+  const program = roots.length ? ts.createProgram(roots, compilerOptions) : undefined;
+  const checker = program?.getTypeChecker();
+
+  const entries: [string, string][] = [];
+  for (const row of sets) {
+    const found = row.declared.endsWith(".md")
+      ? await importViolations(row)
+      : checkCodeSet(row, program!, checker!, allPaths, reachable);
+    entries.push(...found);
+  }
+  return new Map(entries);
 }
