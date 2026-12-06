@@ -111,9 +111,11 @@ test("ncurses configure environment carries the shared exnref setjmp flags", () 
     { source: "/src", work: "/work", oracleBinDir: "/oracle/bin" },
   );
   assert.equal(env.CC, "/sdk/bin/clang");
-  assert.ok(env.CFLAGS?.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), env.CFLAGS);
+  assert.ok(env.CFLAGS);
+  assert.ok(env.CFLAGS.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), env.CFLAGS);
+  assert.ok(env.LDFLAGS);
   assert.ok(
-    env.LDFLAGS?.endsWith(` ${[commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`),
+    env.LDFLAGS.endsWith(` ${[commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`),
     env.LDFLAGS,
   );
 });

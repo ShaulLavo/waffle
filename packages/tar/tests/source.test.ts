@@ -83,7 +83,8 @@ test("WASI zlib and capability shim compiles carry the shared exnref setjmp flag
   };
   const zlibArgs = wasiZlibCMakeArgs(config);
   const zlibCFlags = zlibArgs.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
-  assert.ok(zlibCFlags?.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), zlibCFlags);
+  assert.ok(zlibCFlags);
+  assert.ok(zlibCFlags.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), zlibCFlags);
   assert.ok(zlibArgs.includes("-DCMAKE_C_COMPILER=/sdk/bin/clang"));
   const shimArgs = wasiShimCompileArgs(config, "/work/shim.o");
   assert.deepEqual(shimArgs.slice(-expectedSjljCompileFlags.length), [...expectedSjljCompileFlags]);

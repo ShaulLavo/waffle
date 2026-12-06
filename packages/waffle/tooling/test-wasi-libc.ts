@@ -306,17 +306,18 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
 function readLeb(bytes: Uint8Array, offset: number): [number, number] {
   let value = 0;
   let shift = 0;
-  let cursor = offset;
-  while (bytes[cursor] >= 0x80) {
-    value += (bytes[cursor] & 0x7f) * 2 ** shift;
+  for (let cursor = offset; cursor < bytes.length; cursor++) {
+    const byte = bytes[cursor];
+    if (byte === undefined) break;
+    value += (byte & 0x7f) * 2 ** shift;
+    if ((byte & 0x80) === 0) return [value, cursor + 1];
     shift += 7;
-    cursor++;
   }
-  return [value + bytes[cursor] * 2 ** shift, cursor + 1];
+  throw new Error(`Truncated LEB128 at offset ${offset}`);
 }
 
 /** Whether a module defines tags (section 13) or imports one: exnref setjmp throws a tag. */
-function hasExceptionTag(bytes: Uint8Array): boolean {
+function hasExceptionTag(bytes: Uint8Array<ArrayBuffer>): boolean {
   const imported = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
     (entry) => String(entry.kind) === "tag",
   );
