@@ -112,34 +112,49 @@ test("Git's Chromium backend-loading check runs in the browser job only for Git 
     );
   const named = (name: string) => browserSteps.find((step) => step.name === name);
   // Playwright and the shared runtime preparation serve libc, browser and Git work alike.
-  for (const name of [
-    "Resolve the Playwright browser cache key",
-    "Install Playwright browsers and system dependencies",
-  ])
-    expect(named(name)?.if, name).toBe("steps.select.outputs.runtime_prep == 'true'");
-  for (const step of [named("Resolve the Playwright browser cache key")].concat(
-    browserSteps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
+  const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
     browserSteps.filter(
       (step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright",
     ),
-  ))
-    expect(step?.if).toBe("steps.select.outputs.runtime_prep == 'true'");
+    browserSteps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
+    [record(named("Install Playwright browsers and system dependencies"))],
+  );
+  // Key, cache, archive and install: each must exist, once, on the shared predicate.
+  expect(playwrightSteps).toHaveLength(4);
+  for (const step of playwrightSteps)
+    expect(step.if, String(step.name ?? step.uses)).toBe(
+      "steps.select.outputs.runtime_prep == 'true'",
+    );
   expect(
     steps("runtime_prep")
       .map((step) => step.run)
       .filter(Boolean),
   ).toContain("bun run prepare:package");
   // Git-only changes never select the SDK, Wasmtime or compiled fixtures.
-  const fixtureSteps = browserSteps.filter((step) =>
-    /fixture|wasmtime|Wasmtime|wasi-sdk|sdk/.test(
-      `${step.name ?? ""} ${step.id ?? ""} ${step.uses ?? ""}`,
-    ),
+  const libcOrBrowser = "steps.select.outputs.libc_or_browser == 'true'";
+  const fixturePredicates: Record<string, string> = {
+    sdk: "steps.select.outputs.need_wasi_sdk == 'true'",
+    "Install pinned wasi-sdk 34":
+      "steps.select.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'",
+    wasmtime: libcOrBrowser,
+    "Add cached Wasmtime to PATH": libcOrBrowser,
+    "group-fixture": libcOrBrowser,
+    "gpu-fixture": libcOrBrowser,
+    "Test the wasm32 source sentinel with the pinned SDK": libcOrBrowser,
+    "Build the memory group fixture once": `${libcOrBrowser} && steps.group-fixture.outputs.cache-hit != 'true'`,
+    "Verify the memory group fixture": libcOrBrowser,
+    "Build the compiled GPU guest once": `${libcOrBrowser} && steps.gpu-fixture.outputs.cache-hit != 'true'`,
+    "Verify the compiled GPU guest": libcOrBrowser,
+    "Test the compiled GPU fixture without rebuilding it": libcOrBrowser,
+  };
+  for (const [key, predicate] of Object.entries(fixturePredicates)) {
+    const matches = browserSteps.filter((step) => step.name === key || step.id === key);
+    expect(matches, key).toHaveLength(1);
+    expect(matches[0]?.if, key).toBe(predicate);
+  }
+  expect(browserSteps.find((step) => step.uses === "./.github/actions/setup-wasmtime")?.if).toBe(
+    `${libcOrBrowser} && steps.wasmtime.outputs.cache-hit != 'true'`,
   );
-  expect(fixtureSteps.length).toBeGreaterThan(0);
-  for (const step of fixtureSteps)
-    expect(String(step.if), String(step.name ?? step.id ?? step.uses)).not.toMatch(
-      /runtime_prep|git_browser/,
-    );
   const install = browserSteps.indexOf(
     record(named("Install Playwright browsers and system dependencies")),
   );

@@ -1,0 +1,16 @@
+{
+  "texts": [
+    {
+      "path": "source-licenses/LGPL-3.0.txt",
+      "spdx": ["LGPL-3.0-only", "LGPL-3.0-or-later"],
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+      "sourceUrl": "https://www.gnu.org/licenses/lgpl-3.0.txt"
+    },
+    {
+      "path": "source-licenses/GPL-3.0.txt",
+      "spdx": ["GPL-3.0-only", "GPL-3.0-or-later"],
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "sourceUrl": "https://www.gnu.org/licenses/gpl-3.0.txt"
+    }
+  ]
+}
