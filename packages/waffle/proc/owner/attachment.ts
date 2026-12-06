@@ -1,0 +1,302 @@
+import { isSharedArrayBuffer } from "../intrinsics.ts";
+import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
+import { ProcessErrno, ProcessError } from "../types.js";
+
+/**
+ * A spawn's descriptors split in two. The request names each one as plain data, so it holds no
+ * shared memory and the owner can check it; the shared cells a child's description needs and
+ * the executor's launch data travel to the page as the request's launch attachment, on the
+ * image's own attachment port. The page joins the two at receipt.
+ */
+
+/** A pipe end as a spawn names it: the parent's process-level hold of one ring. */
+export interface WirePipe {
+  readonly pipeId: string;
+  readonly mode: PipeMode;
+  readonly slot: number;
+  readonly incarnation: number;
+}
+
+export type WireResource =
+  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
+  | ({ readonly kind: "pipe" } & WirePipe)
+  | {
+      readonly kind: "pty";
+      readonly role: "master" | "slave";
+      readonly read: WirePipe;
+      readonly write: WirePipe;
+    }
+  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
+  /** A description with no shared state, such as a terminal or the null device. */
+  | { readonly kind: "plain"; readonly token: unknown };
+
+/** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
+export type CommittedResource =
+  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
+  | { readonly kind: "pipe"; readonly reservation: PipeReservation }
+  | {
+      readonly kind: "pty";
+      readonly role: "master" | "slave";
+      readonly read: PipeReservation;
+      readonly write: PipeReservation;
+    }
+  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
+  | { readonly kind: "plain"; readonly token: unknown };
+
+/** The shared part of one description, by the same reference index as the request. */
+export type AttachmentEntry =
+  | { readonly kind: "vfs"; readonly offset?: SharedArrayBuffer; readonly ofd?: SharedArrayBuffer }
+  | { readonly kind: "pipe"; readonly fdflags: SharedArrayBuffer }
+  | {
+      readonly kind: "pty";
+      readonly geometry: SharedArrayBuffer;
+      readonly read: SharedArrayBuffer;
+      readonly write: SharedArrayBuffer;
+    }
+  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer };
+
+export interface SpawnAttachment {
+  /** One per request resource; null where the description shares nothing. */
+  readonly entries: readonly (AttachmentEntry | null)[];
+  /** The executor's launch data, carried to the child unchanged. */
+  readonly data?: Record<string, unknown>;
+}
+
+/** Guest to page, on the image's attachment port, in the order the guest posted them. */
+export type AttachmentPortMessage =
+  | { readonly type: "attach"; readonly id: number; readonly attachment: SpawnAttachment }
+  | { readonly type: "withdrawn"; readonly id: number }
+  | { readonly type: "pipe"; readonly handle: unknown };
+
+/** The guest's end of its image's attachment port. */
+export class OwnerAttachmentPort {
+  constructor(
+    private readonly port: { postMessage(message: AttachmentPortMessage): void },
+    private readonly announce: () => void,
+  ) {}
+  postAttach(id: number, attachment: SpawnAttachment): void {
+    this.port.postMessage({ type: "attach", id, attachment });
+  }
+  postWithdrawn(id: number): void {
+    this.port.postMessage({ type: "withdrawn", id });
+  }
+  /**
+   * Post a new pipe's notice, then count it. A stop between the two leaves a posted notice
+   * that was never counted, never a count with no notice behind it.
+   */
+  postPipe(handle: PipeEndpointHandle): void {
+    this.port.postMessage({ type: "pipe", handle });
+    this.announce();
+  }
+}
+
+/** A pure function of the request, so the producer and the owner agree on it. */
+export function requestNeedsAttachment(request: {
+  readonly resources: readonly unknown[];
+  readonly launchData?: boolean;
+}): boolean {
+  if (request.launchData === true) return true;
+  for (let index = 0; index < request.resources.length; index++) {
+    const resource = request.resources[index] as { readonly kind?: unknown } | null;
+    if (resource?.kind !== "plain") return true;
+  }
+  return false;
+}
+
+interface DescribedPipe {
+  readonly id: string;
+  readonly mode: PipeMode;
+  readonly slot: number;
+  readonly incarnation: number;
+  readonly fdflags: SharedArrayBuffer;
+}
+
+function wirePipe(endpoint: DescribedPipe): WirePipe {
+  return {
+    pipeId: endpoint.id,
+    mode: endpoint.mode,
+    slot: endpoint.slot,
+    incarnation: endpoint.incarnation,
+  };
+}
+
+function kindOf(token: unknown): unknown {
+  return typeof token === "object" && token !== null ? (token as { kind?: unknown }).kind : null;
+}
+
+interface SplitToken {
+  readonly resource: WireResource;
+  readonly entry: AttachmentEntry | null;
+}
+
+/** Split one described token into what the request names and what the attachment carries. */
+function splitToken(token: unknown): SplitToken {
+  const kind = kindOf(token);
+  if (kind === "filesystem") {
+    const file = token as {
+      resource: "file" | "directory";
+      kernelFd: number;
+      offset?: SharedArrayBuffer;
+      ofd?: SharedArrayBuffer;
+    };
+    return {
+      resource: { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
+      entry: {
+        kind: "vfs",
+        ...(file.offset ? { offset: file.offset } : {}),
+        ...(file.ofd ? { ofd: file.ofd } : {}),
+      },
+    };
+  }
+  if (kind === "pipe") {
+    const endpoint = (token as { endpoint: DescribedPipe }).endpoint;
+    return {
+      resource: { kind: "pipe", ...wirePipe(endpoint) },
+      entry: { kind: "pipe", fdflags: endpoint.fdflags },
+    };
+  }
+  if (kind === "pty") {
+    const pty = token as {
+      role: "master" | "slave";
+      read: DescribedPipe;
+      write: DescribedPipe;
+      geometry: SharedArrayBuffer;
+    };
+    return {
+      resource: {
+        kind: "pty",
+        role: pty.role,
+        read: wirePipe(pty.read),
+        write: wirePipe(pty.write),
+      },
+      entry: {
+        kind: "pty",
+        geometry: pty.geometry,
+        read: pty.read.fdflags,
+        write: pty.write.fdflags,
+      },
+    };
+  }
+  if (kind === "machine-id-file") {
+    const file = token as { machineId: string; fdflags: number; offset: SharedArrayBuffer };
+    return {
+      resource: { kind: "machine-id-file", machineId: file.machineId, fdflags: file.fdflags },
+      entry: { kind: "machine-id-file", offset: file.offset },
+    };
+  }
+  return { resource: { kind: "plain", token }, entry: null };
+}
+
+/**
+ * The guest's described tokens as the owner request names them, and their launch attachment.
+ * The attachment is present exactly when `requestNeedsAttachment` holds for the result.
+ */
+export function splitSpawnResources(
+  tokens: readonly unknown[],
+  data: Record<string, unknown> | undefined,
+): {
+  readonly resources: WireResource[];
+  readonly launchData: boolean;
+  readonly attachment?: SpawnAttachment;
+} {
+  const resources: WireResource[] = [];
+  const entries: (AttachmentEntry | null)[] = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const split = splitToken(tokens[index]);
+    resources[index] = split.resource;
+    entries[index] = split.entry;
+  }
+  const launchData = data !== undefined;
+  if (!requestNeedsAttachment({ resources, launchData })) return { resources, launchData };
+  return { resources, launchData, attachment: { entries, ...(launchData ? { data } : {}) } };
+}
+
+const malformed = (message: string) => new ProcessError(ProcessErrno.INVAL, message);
+
+function checkedCell(value: unknown, bytes: number, label: string): SharedArrayBuffer {
+  if (!isSharedArrayBuffer(value) || value.byteLength < bytes)
+    throw malformed(`malformed launch attachment: ${label}`);
+  return value;
+}
+
+/**
+ * Join a committed resource list with its attachment, one entry per reference, of the right
+ * kind and shape. `bind` turns one reservation into the child's endpoint handle; the caller
+ * owns releasing what is still unbound if this throws.
+ */
+export function joinSpawnResources(
+  committed: readonly CommittedResource[],
+  attachment: SpawnAttachment | undefined,
+  bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
+): unknown[] {
+  const entries = attachment?.entries;
+  if (entries !== undefined && (!Array.isArray(entries) || entries.length !== committed.length))
+    throw malformed("malformed launch attachment: entry count");
+  const tokens: unknown[] = [];
+  for (let index = 0; index < committed.length; index++)
+    tokens.push(joinResource(committed[index]!, entries?.[index] ?? null, bind));
+  return tokens;
+}
+
+function requireEntry<K extends AttachmentEntry["kind"]>(
+  entry: AttachmentEntry | null,
+  kind: K,
+): Extract<AttachmentEntry, { kind: K }> {
+  if (!entry || typeof entry !== "object" || entry.kind !== kind)
+    throw malformed(`malformed launch attachment: missing ${kind} entry`);
+  return entry as Extract<AttachmentEntry, { kind: K }>;
+}
+
+function joinResource(
+  resource: CommittedResource,
+  entry: AttachmentEntry | null,
+  bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
+): unknown {
+  if (resource.kind === "plain") {
+    if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
+    return resource.token;
+  }
+  if (resource.kind === "vfs") {
+    const vfs = requireEntry(entry, "vfs");
+    const offset = vfs.offset === undefined ? undefined : checkedCell(vfs.offset, 8, "offset");
+    const ofd = vfs.ofd === undefined ? undefined : checkedCell(vfs.ofd, 4, "ofd");
+    return {
+      kind: "filesystem",
+      resource: resource.resource,
+      kernelFd: resource.kernelFd,
+      ...(offset ? { offset } : {}),
+      ...(ofd ? { ofd } : {}),
+    };
+  }
+  if (resource.kind === "machine-id-file") {
+    const file = requireEntry(entry, "machine-id-file");
+    return {
+      kind: "machine-id-file",
+      machineId: resource.machineId,
+      fdflags: resource.fdflags,
+      offset: checkedCell(file.offset, 8, "machine-id offset"),
+    };
+  }
+  if (resource.kind === "pipe") {
+    const pipe = requireEntry(entry, "pipe");
+    const fdflags = checkedCell(pipe.fdflags, 4, "pipe flags");
+    return { kind: "pipe", endpoint: bind(resource.reservation, fdflags) };
+  }
+  const pty = requireEntry(entry, "pty");
+  const geometry = checkedCell(pty.geometry, 16, "pty geometry");
+  const readFlags = checkedCell(pty.read, 4, "pty read flags");
+  const writeFlags = checkedCell(pty.write, 4, "pty write flags");
+  const read = bind(resource.read, readFlags);
+  const write = bind(resource.write, writeFlags);
+  return { kind: "pty", role: resource.role, read, write, geometry };
+}
+
+/** Every reservation a committed resource list holds, in order. */
+export function committedReservations(committed: readonly CommittedResource[]): PipeReservation[] {
+  const reservations: PipeReservation[] = [];
+  for (const resource of committed) {
+    if (resource.kind === "pipe") reservations.push(resource.reservation);
+    if (resource.kind === "pty") reservations.push(resource.read, resource.write);
+  }
+  return reservations;
+}

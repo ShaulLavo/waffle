@@ -5,7 +5,7 @@ import { captureProcessObserver } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import type { LinkedWorkerRequest } from "../../link/index.js";
 import { workerProcessPipeRegistry, workerProcessState } from "../../proc/worker-client.js";
-import { WorkerPipeHost } from "../../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
@@ -305,7 +305,10 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       const parentPipes = new WorkerPipeHost({
         transport: root,
         registry: attachPipePublicationRegistry(workerProcessPipeRegistry(root)),
-        postMessage: (message) => notices.push(message),
+        // This page-thread client spawns synchronously, so it holds its pipes the way a
+        // page-held root does: the canonical attach, never a port notice it would block on.
+        notice: (handle) =>
+          void (Reflect.get(owner, "pipes") as WorkerPipeBroker).attach(handle, root.pid),
       });
       const endpoints = parentPipes.createPipe();
       descriptorPipe = endpoints[0];

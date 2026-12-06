@@ -1,6 +1,6 @@
 import { isSharedArrayBuffer, wasmMemoryBuffer } from "../intrinsics.ts";
 
-export interface OwnerSpawnSource {
+interface OwnerSpawnSource {
   readonly id: number;
   readonly image?: number;
 }

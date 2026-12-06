@@ -39,7 +39,7 @@ import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
 import { collectGarbage } from "./collect-garbage.ts";
-import { InProcessOwnerWorker } from "./owner-page-helpers.js";
+import { InProcessOwnerWorker, pipeFreeOwnerHost } from "./owner-page-helpers.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
@@ -515,8 +515,9 @@ for (const stop of ["dispose", "fault"] as const) {
   test(`an owner ${stop} returns its authority lane and charge, and the embedder keeps its filesystem`, async () => {
     const { fs, fake, charges } = await ledgerRealm();
     const worker = forgetfulOwnerWorker();
-    let fenced: Promise<void> | undefined;
+    let fenced: Promise<boolean> | undefined;
     const host = new ProcessOwnerHost({
+      ...pipeFreeOwnerHost,
       worker: () => worker as unknown as Worker,
       kernel: {
         open: (stopped) => fs.openSpawnLane(stopped),
@@ -573,6 +574,7 @@ test("a refused owner lane admission keeps its charge until the owner drops its 
     else post(message);
   };
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     kernel: {
       open: (stopped) => fs.openSpawnLane(stopped),
@@ -627,6 +629,7 @@ function recordedOwner(host: ConstructorParameters<typeof ProcessOwnerHost>[0]["
     else post(message);
   };
   const owner = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     kernel: host,
     allocate: (length) => new SharedArrayBuffer(length),
@@ -3895,6 +3898,7 @@ test("a returned owner terminate releases no authority lane until the owner's ex
   const { fs, fake, charges } = await ledgerRealm();
   const { worker, exit } = slowExitOwnerWorker();
   const owner = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     kernel: {
       open: (stopped) => fs.openSpawnLane(stopped),

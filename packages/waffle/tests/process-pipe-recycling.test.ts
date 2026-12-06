@@ -252,9 +252,7 @@ test("late attached worker startup cannot recreate an already collected enrollme
   const handle = structuredClone(registry.handle());
   registry.collectProcess(transport.pid);
   registry.registerProcess(2);
-  expect(() => new WorkerPipeHost({ transport, registry: handle, postMessage() {} })).toThrow(
-    "revoked",
-  );
+  expect(() => new WorkerPipeHost({ transport, registry: handle })).toThrow("revoked");
   expect(registry.processCount).toBe(1);
   expect(registry.isRevoked(2)).toBe(false);
   registry.collectProcess(2);

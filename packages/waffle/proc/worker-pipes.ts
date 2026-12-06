@@ -1,6 +1,7 @@
 import { OpenDescription } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { isInstance } from "./intrinsics.ts";
+import { allocatePipeBuffer } from "./pipe/control.js";
 import {
   PipeController,
   PipeEndpoint,
@@ -8,9 +9,12 @@ import {
   attachPipeController,
   attachPipeEndpoint,
   attachPipePublicationRegistry,
+  pipeSharedHandle,
   type PipeEndpointHandle,
   type PipeOptions,
   type PipePublicationRegistryHandle,
+  type PipeReservation,
+  type PipeSharedHandle,
 } from "./pipes.js";
 import {
   PtyEndpoint,
@@ -21,7 +25,6 @@ import {
 import {
   workerProcessState,
   type WorkerDescriptorCodec,
-  type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js";
 
@@ -131,43 +134,15 @@ export function retainSuccessorToken(
   return { kind: "pipe", endpoint: endpoint.handle() };
 }
 
-/**
- * Spawn, in the process owner: give the child `pid` its own reference to the parent's pipe or
- * PTY end that `token` describes. The description borrows the parent's reference; only the
- * child's new reference is returned, with its token, for the owner to close on rollback.
- * Returns `undefined` for a non-pipe token.
- */
-export function retainChildToken(
-  token: unknown,
-  parentPid: number,
-  pid: number,
-  options: Pick<PipeOptions, "allocateShared">,
-):
-  | {
-      readonly endpoint: PipeEndpoint | PtyEndpoint;
-      readonly token: WorkerPipeDescriptorToken | WorkerPtyDescriptorToken;
-    }
-  | undefined {
-  if (isWorkerPtyDescriptorToken(token)) {
-    if (token.read.pid !== parentPid || token.write.pid !== parentPid)
-      throw new TypeError("pty descriptor belongs to another process");
-    if (token.role !== "master" && token.role !== "slave")
-      throw new TypeError("invalid pty endpoint role");
-    const read = attachPipeEndpoint(token.read, options);
-    const write = attachPipeEndpoint(token.write, options);
-    const endpoint = new PtyEndpoint(token.role, read, write, token.geometry).forProcess(pid);
-    return { endpoint, token: { kind: "pty", ...endpoint.handle() } };
-  }
-  if (!isWorkerPipeDescriptorToken(token)) return undefined;
-  if (token.endpoint.pid !== parentPid)
-    throw new TypeError("pipe descriptor belongs to another process");
-  const endpoint = attachPipeEndpoint(token.endpoint, options).forProcess(pid);
-  return { endpoint, token: { kind: "pipe", endpoint: endpoint.handle() } };
-}
-
 interface WorkerPipeHostBaseOptions {
   transport: WorkerProcessTransport;
-  postMessage(message: WorkerProcessMessage): void;
+  /**
+   * Publishes a new pipe to the page's canonical attach point before its endpoints reach guest
+   * code: a guest image posts it on its attachment port, a page host attaches it directly.
+   */
+  notice?(handle: PipeEndpointHandle): void;
+  /** Pipe notices no longer travel on the Worker channel; see `notice`. */
+  postMessage?: never;
   fallback?: WorkerDescriptorCodec;
   pipe?: Pick<PipeOptions, "capacity" | "maxWriters" | "maxReaders">;
 }
@@ -216,12 +191,7 @@ export class WorkerPipeHost {
       writer = controller.retain(this.pid, "write");
       // Publish before returning endpoints to guest code. No guest-created MessageChannel or
       // page reply lies on this synchronous path; the page alone starts the relay loop.
-      this.options.postMessage({
-        type: "runtime-proc",
-        operation: "pipe",
-        transport: this.options.transport,
-        handle: reader.handle(),
-      });
+      this.options.notice?.(reader.handle());
       return [reader, writer];
     } catch (error) {
       reader?.close();
@@ -267,21 +237,39 @@ export interface WorkerPipeBrokerOptions extends Pick<
 > {
   /** Production owns an automatic relay; manual mode supports an embedding's shared pump. */
   relay?: "auto" | "manual";
+  /**
+   * Mirrors the canonical attach point to the process owner's per-root pipe directory: a
+   * register when `attach` creates a controller, a retire when `retire` removes one.
+   */
+  forward?: {
+    register(root: number, pipe: PipeSharedHandle): void;
+    retire(root: number, id: string): void;
+  };
+}
+interface AttachedPipe {
+  readonly controller: PipeController;
+  /** The authenticated root the first attach named, if any. */
+  readonly root?: number;
 }
 /** One controller per pipe, identified across structured-cloned SAB wrappers by its stable id. */
 export class WorkerPipeBroker {
-  private readonly controllers = new Map<string, PipeController>();
+  private readonly controllers = new Map<string, AttachedPipe>();
   private disposed = false;
   constructor(private readonly options: WorkerPipeBrokerOptions = {}) {}
   get size(): number {
     return this.controllers.size;
   }
-  attach(handle: PipeEndpointHandle): PipeController {
+  /**
+   * The canonical attach point. `root` is the root the caller authenticated: the image that
+   * posted the notice, the process a descriptor is imported into, or the image launched with
+   * this stderr. A pipe already closed is registered and retired in the same call.
+   */
+  attach(handle: PipeEndpointHandle, root?: number): PipeController {
     if (this.disposed) throw new Error("worker pipe broker is disposed");
     // A cached controller must not stand in for a retired image's handle to the same pipe.
     requireBootstrapClaim(handle);
     const existing = this.controllers.get(handle.id);
-    if (existing) return existing;
+    if (existing) return existing.controller;
     // Register before starting: an already-closed delayed announcement can synchronously
     // report closure as its automatic relay starts, without leaving a stale map entry.
     let controller: PipeController | undefined = undefined;
@@ -293,40 +281,65 @@ export class WorkerPipeBroker {
         if (controller) this.retire(handle.id, controller);
       },
     });
-    this.controllers.set(handle.id, controller);
+    this.controllers.set(handle.id, {
+      controller,
+      ...(root === undefined ? {} : { root }),
+    });
+    if (root !== undefined) this.options.forward?.register(root, pipeSharedHandle(handle));
     if (controller.closed) this.retire(handle.id, controller);
     else if (this.options.relay !== "manual") controller.startRelay();
     return controller;
+  }
+  /**
+   * Receipt: the child's endpoint for a reservation the owner took, with a fresh lifetime
+   * cell charged here. The reservation holds a reference, so its pipe is still attached.
+   */
+  bind(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle {
+    const controller = this.pipe(reservation).controller;
+    const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
+    return controller.bind(reservation, lifetime, fdflags).handle();
+  }
+  /** Receipt refusal or teardown: drop a reservation no endpoint owns. */
+  release(reservation: PipeReservation): void {
+    this.pipe(reservation).controller.release(reservation);
+  }
+  private pipe(reservation: PipeReservation): AttachedPipe {
+    const attached = this.controllers.get(reservation.pipeId);
+    if (!attached) throw new Error("reserved pipe is not attached");
+    return attached;
   }
   /** Exec admission: the successor's own reference to a source pipe or PTY end. */
   retainSuccessor(token: unknown, pid: number) {
     return retainSuccessorToken(token, pid, this.options);
   }
-  codec(fallback?: WorkerDescriptorCodec): WorkerDescriptorCodec {
+  /** `root`: the root of the process the codec imports descriptors into. */
+  codec(fallback?: WorkerDescriptorCodec, root?: number): WorkerDescriptorCodec {
     return createWorkerPipeCodec({
       fallback,
       allocateShared: this.options.allocateShared,
       onPipe: (handle) => {
-        this.attach(handle);
+        this.attach(handle, root);
       },
     });
   }
   pump(): void {
-    for (const [id, controller] of this.controllers) {
+    for (const [id, { controller }] of this.controllers) {
       controller.pumpRelay();
       this.retire(id, controller);
     }
   }
   recoverReservations(owner: number): void {
     if (owner === 0) return;
-    for (const controller of this.controllers.values()) controller.recoverReservations(owner);
+    for (const { controller } of this.controllers.values()) controller.recoverReservations(owner);
   }
   private retire(id: string, controller: PipeController): void {
     // EOF is not terminal: readers may still drain committed bytes, and inherited child
     // endpoints outlive their creator. Only the shared all-references-closed state retires.
-    if (!controller.closed || this.controllers.get(id) !== controller) return;
+    const attached = this.controllers.get(id);
+    if (!controller.closed || attached?.controller !== controller) return;
     this.controllers.delete(id);
     controller.dispose();
+    if (attached.root !== undefined) this.options.forward?.retire(attached.root, id);
   }
   /** Embeddings stop their task's consumers first. Disposing a shared pipe while a background
    * descendant still uses it would revoke that independent process's endpoints as well.
@@ -334,7 +347,7 @@ export class WorkerPipeBroker {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const controller of this.controllers.values()) controller.dispose();
+    for (const { controller } of this.controllers.values()) controller.dispose();
     this.controllers.clear();
   }
 }

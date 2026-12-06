@@ -106,6 +106,26 @@ function withProcessOwner(expected: string[]) {
     )
     .sort();
 }
+/**
+ * Each image's owner request lane grows from 16 to 24 bytes: two Int32 words for the launch
+ * attachment marker and the pipe-notice watermark (proc/owner/lane.ts).
+ */
+function withOwnerLaneWatermarks(expected: string[]) {
+  const lane = '"initial":16,"maximum":16,"growable":false';
+  const events = expected.slice();
+  for (const purpose of ["connection", "group", "guest"])
+    for (const outcome of ["attempt", "success"]) {
+      const index = events.findIndex(
+        (event) =>
+          event.includes(`"purpose":"${purpose}"`) &&
+          event.includes(lane) &&
+          event.includes(`"outcome":"${outcome}"`),
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false');
+    }
+  return events.sort();
+}
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
   const events = expected.slice();
@@ -248,19 +268,21 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withKernelLanes(
-          withProcessOwner(
-            withPublisherFilesystemWorker(
-              withReusableRegistryCells(
-                withGroupMemberCells(
-                  withBootstrapClaims(
-                    withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withOwnerLaneWatermarks(
+          withKernelLanes(
+            withProcessOwner(
+              withPublisherFilesystemWorker(
+                withReusableRegistryCells(
+                  withGroupMemberCells(
+                    withBootstrapClaims(
+                      withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                    ),
                   ),
                 ),
               ),
             ),
+            mode === "fallback",
           ),
-          mode === "fallback",
         ),
       );
       // No page-owned startup construction is a growable buffer sized for a data segment.

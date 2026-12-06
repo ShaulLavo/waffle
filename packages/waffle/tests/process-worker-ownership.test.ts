@@ -239,7 +239,6 @@ async function fixture(
     broker,
     root: transport,
     thread: true,
-    discard: (token) => codec.discard(token),
   });
   cleanups.push(() => owner.dispose());
   const channel = await owner.ready();
@@ -330,7 +329,8 @@ test("the typed Worker field reaches the adapter as an owned copy, and only an o
 
 test("spawned pipe writers survive parent exit before the child worker starts", async () => {
   const transport = createWorkerProcessTransport({ capacity: 16 });
-  const pipes = new WorkerPipeHost({ transport, postMessage() {} });
+  // The root's pipes attach on the page, the way a page-held root's do.
+  const pipes = new WorkerPipeHost({ transport, notice: (handle) => owner.attachNotice(handle) });
   transport.data = { pipeRegistry: pipes.registry.handle() };
   // Launch payloads stay with the owner harness: the child worker never starts here.
   const owner = createOwnerCommits(transport);
@@ -354,7 +354,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       1,
       request({ job: -1, fds: [{ child: 1, parent: writeFd }] }),
     );
-    const leaderTransport = owner.transport(leaderPid);
+    const leaderTransport = await owner.launched(leaderPid);
     const leaderDescriptors = new DescriptorTable();
     try {
       const leader = new WorkerProcessClient({
@@ -376,7 +376,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       leaderDescriptors.dispose();
       const pending = new Uint8Array(1);
       expect(reader.tryRead([pending])).toBe(-6);
-      const childTransport = owner.transport(childPid);
+      const childTransport = await owner.launched(childPid);
       const childDescriptors = new DescriptorTable();
       try {
         expect(workerProcessState(childTransport).pid).toBe(childPid);
@@ -682,7 +682,11 @@ test("broker import and staged release failures finish admission with typed outc
   const failure = rejectedTransfer(createWorkerProcessTransport());
   const broker = new WorkerProcessBroker({
     supervisor: () => Promise.resolve(supervisor),
-    codec: failure.codec,
+    // The receipt bound the child's resources; the page codec then sees the staged bindings.
+    codec: (child) => {
+      stageRejectedBindings(child);
+      return failure.codec;
+    },
   });
   broker.adoptRoot(transport);
   const owner = createOwnerHarness({ broker, root: transport });
@@ -696,7 +700,6 @@ test("broker import and staged release failures finish admission with typed outc
   try {
     owner.hold();
     const pid = await client.spawnAsync(state.pid, request());
-    stageRejectedBindings(owner.transport(pid));
     owner.deliver();
     await owner.admitted(pid);
     expect(launches).toBe(0);
@@ -854,7 +857,7 @@ test("spawn adapter data reaches the child and its spawned hook runs only after 
   // The owner reserved the child row before the guest saw its pid.
   expect(order).toEqual(["spawned:2"]);
   await f.owner.settle();
-  expect(f.owner.transport(pid).data).toMatchObject({ adapter: "child" });
+  expect((await f.owner.launched(pid)).data).toMatchObject({ adapter: "child" });
   expectErrno(() => client.spawn(1, request({ job: 999999 })), ProcessErrno.SRCH);
   expect(order).toEqual(["spawned:2"]);
 });

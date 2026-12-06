@@ -18,7 +18,7 @@ import {
 } from "../../proc/directory.js";
 import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { PipePublicationRegistry } from "../../proc/pipes.js";
+import { PipePublicationRegistry, type PipeEndpointHandle } from "../../proc/pipes.js";
 import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import type { CommandPrograms } from "../../proc/registry.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
@@ -27,7 +27,6 @@ import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
-  type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
@@ -78,14 +77,14 @@ export class CommandScopes {
   pipeHost(
     transport: WorkerProcessTransport,
     registry: PipePublicationRegistry | undefined,
-    postMessage: (message: WorkerProcessMessage) => void,
+    notice: (handle: PipeEndpointHandle) => void,
     owner: { readonly reservations: RuntimeReservations },
   ): WorkerPipeHost {
     if (!registry || !this.rootFor(transport.pid)) throw new Error("Command root is not admitted");
     return new WorkerPipeHost({
       transport,
       registry,
-      postMessage,
+      notice,
       allocateShared: (length) =>
         owner.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
     });

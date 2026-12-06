@@ -58,6 +58,7 @@ import {
 } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   workerProcessDirectoryId,
@@ -66,9 +67,16 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
-import { bytes } from "../memory/reservations.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
-import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { bytes, SharedMemoryLedger } from "../memory/reservations.js";
+import {
+  PipePublicationRegistry,
+  type PipeEndpoint,
+  type PipeEndpointHandle,
+} from "../proc/pipes.js";
+import { collectGarbage } from "./collect-garbage.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { createSharedControlAllocator } from "../memory/control.js";
+import { testReservations, testSharedMemory } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
@@ -133,6 +141,8 @@ async function fixture(
       | import("../proc/types.js").ProcessHandle
       | Promise<import("../proc/types.js").ProcessHandle>;
     hostOnly?: boolean;
+    /** Guest pipe notices never leave the guest, as if still in flight on its port. */
+    dropNotices?: boolean;
     /**
      * Whether a fake guest answers its physical stop's SIGKILL by reporting exit, as a polling
      * guest does; true by default. False leaves the broker to its bounded unwind wait.
@@ -146,6 +156,10 @@ async function fixture(
     wrap?: (
       handle: import("../proc/types.js").ProcessHandle,
     ) => import("../proc/types.js").ProcessHandle;
+    /** The runtime's reservations, from a ledger the test inspects. */
+    reservations?: ReturnType<typeof testReservations>;
+    /** The root's own pipes are charged to its control grant, as a runtime root's are. */
+    chargeRootPipes?: boolean;
   } = {},
 ) {
   const workers: FakeWorker[] = [];
@@ -216,7 +230,7 @@ async function fixture(
       },
     }),
   });
-  const reservations = testReservations();
+  const reservations = options.reservations ?? testReservations();
   const broker = new BrowserProcessBroker({
     identities,
     table,
@@ -307,14 +321,20 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // Every guest pipe host here posts its notices on its image's attachment port.
+  const pipeNotice = (owner: WorkerProcessOwner | undefined) => (handle: PipeEndpointHandle) => {
+    if (!owner) throw new Error("a guest pipe host needs its image's owner channel");
+    if (options.dropNotices) return;
+    ownerAttachmentPort(owner).postPipe(handle);
+  };
   const rootHost = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => pipeNotice(broker.processOwner(root.pid))(handle),
   });
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: rootHost.registry.handle() };
   const spawned: number[] = [];
-  const launches: HeldLaunches = { holding: false, held: [] };
+  const launches: HeldLaunches = { holding: false, held: [], posted: [] };
   /** A guest image's owner channel, as its Worker bootstrap carries it. */
   function ownerChannel(transport: WorkerProcessTransport): WorkerProcessOwner | undefined {
     const worker = workers.findLast(
@@ -325,10 +345,17 @@ async function fixture(
   function client(transport: WorkerProcessTransport, processOwner = ownerChannel(transport)) {
     const fds = new DescriptorTable();
     descriptors.push(fds);
+    const charged = options.chargeRootPipes && transport === root;
+    const rootAllocator = () =>
+      createSharedControlAllocator(broker.rootControlGrant(root.pid), (buffer) =>
+        broker.rootControlAllocated(root.pid, buffer),
+      );
     const host = new WorkerPipeHost({
       transport,
       registry: rootHost.registry,
-      postMessage: (message) => notices.push(message),
+      ...(charged ? { allocateShared: (length: number) => rootAllocator()(length) } : {}),
+      // A page-held client gets its owner channel once attached.
+      notice: (handle) => pipeNotice(processOwner ?? service.options.processOwner)(handle),
     });
     const service = new WorkerProcessClient({
       transport,
@@ -454,6 +481,8 @@ async function fixture(
     close,
     holdLaunches,
     deliverLaunch,
+    /** Every page-to-owner message, in posting order. */
+    posted: launches.posted,
   };
 }
 
@@ -507,6 +536,7 @@ function publishedOutcome(word: OutcomeWord) {
 interface HeldLaunches {
   holding: boolean;
   readonly held: MessageEvent[];
+  readonly posted: unknown[];
   page?: (event: MessageEvent) => void;
 }
 
@@ -522,8 +552,10 @@ function holdableOwner(worker: Worker, launches: HeldLaunches): Worker {
     else launches.page?.(event);
   };
   return {
-    postMessage: (message: unknown, transfer: Transferable[]) =>
-      worker.postMessage(message, transfer),
+    postMessage: (message: unknown, transfer: Transferable[]) => {
+      launches.posted.push(message);
+      worker.postMessage(message, transfer);
+    },
     terminate: () => worker.terminate(),
     set onmessage(handler: ((event: MessageEvent) => void) | null) {
       launches.page = handler ?? undefined;
@@ -909,6 +941,36 @@ test("exec preserves aliases, pipe flags and EOF continuity while closing omitte
     expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
     reader.close();
     omittedReader.close();
+  } finally {
+    await f.close();
+  }
+});
+
+test("an exec successor names an inherited pipe its predecessor's notice never delivered", async () => {
+  // The successor is a new image with its own lane: the predecessor's notices never count for
+  // it. Its pipes reach the owner's directory through the page's exec import instead, on the
+  // same page-to-owner port and before the successor image is registered.
+  const f = await fixture({ dropNotices: true });
+  try {
+    const [reader, writer] = f.caller.host.createPipe();
+    const fd = f.caller.fds.open(writer, 0n, 0n);
+    await f.flush(f.pid);
+    await f.replace(request({ fds: [{ parent: fd, child: 7 }] }));
+    const id = writer.handle().id;
+    const posted = f.posted as { type?: string; key?: number; pipe?: { id?: string } }[];
+    const registered = posted.findIndex((m) => m.type === "pipe-register" && m.pipe?.id === id);
+    const successor = posted.findLastIndex((m) => m.type === "image");
+    expect(registered).toBeGreaterThanOrEqual(0);
+    expect(registered).toBeLessThan(successor);
+    const child = f.caller.service.spawn(f.pid, {
+      ...request({ fds: [{ parent: 7, child: 1 }] }),
+      job: -1,
+    });
+    expect(child).toBeGreaterThan(0);
+    await f.flush(f.pid);
+    f.caller.fds.close(7);
+    writer.close();
+    reader.close();
   } finally {
     await f.close();
   }
@@ -2717,3 +2779,151 @@ function unwindTimers(options: { hold?: boolean } = {}) {
     restore,
   };
 }
+
+/** The guest image's attachment join, through the production broker's owner host. */
+function guestJoin(f: Awaited<ReturnType<typeof fixture>>) {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const images: object = Reflect.get(f.broker, "images");
+  const children: unknown = Reflect.get(images, "children");
+  if (!(children instanceof Map)) throw new Error("missing child ownership map");
+  const key: unknown = Reflect.get(children.get(f.pid) as object, "ownerImage");
+  if (typeof key !== "number") throw new Error("the guest image has no owner registration");
+  const joins = owners.host.joins;
+  const join = () =>
+    (Reflect.get(joins, "joins") as Map<number, { drain?: unknown; portThrough: number }>).get(key);
+  const worker = f.workers.at(-1)!;
+  return { joins, key, join, worker, channel: worker.request.processOwner! };
+}
+
+// The production stop: the kill retires the image, whose image-settled reaches the page before
+// the physical stop; ProcessImages then drains the fenced image's port before terminate().
+test("a stopped image's counted attachment that arrives during its drain is dispatched before terminate()", async () => {
+  const atTerminate: number[] = [];
+  let probe = (): number => -1;
+  const f = await fixture({ stop: () => void atTerminate.push(probe()) });
+  try {
+    const { join, worker, channel } = guestJoin(f);
+    probe = () => join()?.portThrough ?? -1;
+    const lane = new OwnerRequestLane(channel.lane);
+    const id = lane.nextId;
+    // Counted now; on the port only once the stop drains, as a slow delivery would be.
+    lane.markAttached(id);
+    const posting = setInterval(() => {
+      if (!join()?.drain) return;
+      clearInterval(posting);
+      channel.attachments.postMessage({ type: "attach", id, attachment: { entries: [] } });
+    }, 0);
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    await until(() => worker.stops === 1);
+    clearInterval(posting);
+    expect(atTerminate).toEqual([id]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a stopped image's counted attachment that never arrives is refused at once after terminate()", async () => {
+  const f = await fixture();
+  try {
+    const { joins, key, worker, channel } = guestJoin(f);
+    const lane = new OwnerRequestLane(channel.lane);
+    const id = lane.nextId;
+    // Counted, then lost: an engine dropped it when the Worker was terminated.
+    lane.markAttached(id);
+    lane.announce();
+    const payload = joins.payload(key, id, true).then(
+      () => "delivered",
+      (error: unknown) => error,
+    );
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    // Within the test's hang cap, far below the 60 s loss backstop.
+    expect(await payload).toMatchObject({ errno: ProcessErrno.SRCH });
+    await until(() => !joins.has(key));
+    expect(f.diagnostics.filter((error) => String(error).includes("attachment port lost"))).toEqual(
+      [],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+/** Whether the owner host's page side still holds pipe `id` for the owner's directory. */
+function ownerHoldsPipe(f: Awaited<ReturnType<typeof fixture>>, id: string): boolean {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const holds: Map<number, Map<string, unknown>> = Reflect.get(owners.host, "ownerPipes");
+  return Array.from(holds.values()).some((pipes) => pipes.has(id));
+}
+
+/** A charged root pipe whose both ends a guest child inherits; the parent drops its own. */
+async function childOwnedPipe(
+  f: Awaited<ReturnType<typeof fixture>>,
+  values: WeakMap<object, { readonly id: number }>,
+) {
+  const [reader, writer] = f.parent.host.createPipe();
+  const original = writer.handle().buffer;
+  const charge = values.get(original)?.id;
+  const read = f.parent.fds.open(reader, 0n, 0n);
+  const write = f.parent.fds.open(writer, 0n, 0n);
+  // Asynchronous: the owner waits on this page to dispatch the pipe's notice.
+  const pid = await f.parent.service.spawnAsync(f.root.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    fds: [
+      { parent: read, child: 0 },
+      { parent: write, child: 1 },
+    ],
+  });
+  await f.broker.admitted(pid);
+  f.parent.fds.close(read);
+  f.parent.fds.close(write);
+  const worker = f.workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
+  const transport = worker.request.runtimeProcess!;
+  const ends = transport.resources as { endpoint: PipeEndpointHandle }[];
+  return { id: writer.handle().id, charge, original: new WeakRef(original), ends, transport };
+}
+
+test("a page-held image's pipe stays charged while its child maps it after the parent drops it", async () => {
+  const ledger = new SharedMemoryLedger(testSharedMemory);
+  const values: WeakMap<object, { readonly id: number }> = Reflect.get(ledger, "values");
+  const holders: Map<number, unknown> = Reflect.get(ledger, "holders");
+  const f = await fixture({
+    reservations: ledger.openRuntime(testSharedMemory),
+    chargeRootPipes: true,
+  });
+  try {
+    const pipe = await childOwnedPipe(f, values);
+    expect(pipe.charge).toBeNumber();
+    // The child's ring came through the attachment port as a clone of the page's original.
+    for (const { endpoint } of pipe.ends) {
+      expect(endpoint.buffer).not.toBe(pipe.original.deref());
+      expect(values.get(endpoint.buffer)?.id).toBe(pipe.charge!);
+    }
+    // The owner's directory maps the pipe too: the page holds it for the owner.
+    expect(ownerHoldsPipe(f, pipe.id)).toBe(true);
+    expect(await collectGarbage(() => pipe.original.deref() === undefined)).toBe(true);
+    expect(holders.has(pipe.charge!)).toBe(true);
+    // The child, importing its descriptors as its guest would, still writes and reads.
+    const child = f.client(pipe.transport);
+    const reader = child.fds.get(0)!.resource as PipeEndpoint;
+    const writer = child.fds.get(1)!.resource as PipeEndpoint;
+    expect(writer.tryWrite([new TextEncoder().encode("live")])).toBe(4);
+    const bytes = new Uint8Array(4);
+    const admission: { pump(): void } = Reflect.get(f.broker, "transport");
+    let read = 0;
+    await until(() => {
+      admission.pump();
+      read = reader.tryRead([bytes]);
+      return read !== -ProcessErrno.AGAIN;
+    });
+    expect(read).toBe(4);
+    expect(new TextDecoder().decode(bytes)).toBe("live");
+    // Once the child closes it, the pipe retires and the owner's hold ends.
+    child.fds.close(0);
+    child.fds.close(1);
+    await until(() => !ownerHoldsPipe(f, pipe.id));
+  } finally {
+    await f.close();
+  }
+});

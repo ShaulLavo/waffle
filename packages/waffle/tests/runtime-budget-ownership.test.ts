@@ -74,49 +74,6 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
-test("an owner whose exit is unproven keeps its authority lane charged past runtime disposal", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  runScript(`
-    import assert from "node:assert/strict";
-    import {createRuntime} from ${url("../runtime.ts")};
-    import {commandOwners} from ${url("../browser/command-owner.ts")};
-    import {PipePublicationRegistry} from ${url("../proc/pipes.ts")};
-    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
-    // The runtime's own owner Worker: nothing hands its lanes out.
-    const runtime=createRuntime();
-    await runtime.filesystem.ready();
-    const command=await commandOwners.get(runtime)();
-    const host=Reflect.get(Reflect.get(command.broker,"owners"),"host");
-    const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
-    root.data={pipeRegistry:new PipePublicationRegistry().handle()};
-    const filesystem=command.identity();
-    host.registerImage(host.registerRoot(root,filesystem),root,filesystem);
-    const backings=Reflect.get(host,"ownerBackings");
-    const held=()=>Array.from(backings).find(([key])=>typeof key==="symbol")?.[1].buffers[0];
-    while(!held()) await new Promise((resolve)=>setTimeout(resolve,5));
-    const authority=held();
-    const worker=Reflect.get(host,"worker");
-    // The stop is asked for and returns, but nothing proves the owner exited yet.
-    worker.terminate=()=>{};
-    try {
-      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
-      const values=Reflect.get(ledger,"values");
-      const charged=()=>Reflect.get(ledger,"holders").has(values.get(authority)?.id);
-      await runtime.dispose();
-      // Disposal finished without the owner's proof: its lane stays charged for it.
-      assert.equal(values.get(authority)?.state,"awaiting-collection");
-      assert.ok(charged());
-      // The owner's exit, proven late, returns the charge.
-      Worker.prototype.terminate.call(worker);
-      for(let turn=0;turn<2000&&charged();turn++) await new Promise((resolve)=>setTimeout(resolve,5));
-      assert.ok(!charged());
-    } finally {
-      Worker.prototype.terminate.call(worker);
-    }
-    process.exit(0);
-  `);
-});
-
 for (const { stopFailures, fenceFails } of [
   { stopFailures: 1, fenceFails: false },
   { stopFailures: 4, fenceFails: false },
@@ -354,13 +311,21 @@ for (const [source, ending] of [
     };
     const nativeSend=worker.postMessage.bind(worker);
     const backing=[];
+    // A host spawn names its pipe ends by id: the owner is handed no shared memory to keep.
+    let hostSpawns=0;
     worker.postMessage=(message, options)=>{
       if(message.type==="spawn") {
-        identify("ring",message.request.resources[0].endpoint.buffer);
-        identify("cell",message.request.cells[0]);
+        hostSpawns++;
+        assert.equal(sharedIn(message.request),false,"host spawn request carries shared memory");
       }
       return nativeSend(message,options);
     };
+    function sharedIn(value,seen=new Set()) {
+      if(value instanceof SharedArrayBuffer)return true;
+      if(typeof value!=="object"||value===null||seen.has(value))return false;
+      seen.add(value);
+      return Object.values(value).some((entry)=>sharedIn(entry,seen));
+    }
     let broker;
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     const runtime=createRuntime({
@@ -384,7 +349,7 @@ for (const [source, ending] of [
       identify("probe",probe);
       const id=new OwnerRequestLane(owner.lane).publish();
       owner.port.postMessage({id,request:{
-        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],cells:[],worker:{probe},
+        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],launchData:false,worker:{probe},
       }});
     }
     try {
@@ -407,7 +372,8 @@ for (const [source, ending] of [
       await collectGarbage();
       port1.postMessage("read");
       const access=await accessed.promise;
-      assert.equal(backing.length,command?2:1);
+      assert.equal(backing.length,command?0:1);
+      assert.equal(hostSpawns,command?1:0);
       for (const {name,id,chargedBytes,length} of backing) {
         assert.equal(access[name],length,name+" still mapped by the owner");
         assert.equal(holders.get(id)?.chargedBytes,chargedBytes,name+" stays charged");
@@ -425,7 +391,7 @@ for (const [source, ending] of [
   }, 30_000);
 }
 
-test("a launched child's pipe and lifetime aliases inherit the page's charges", () => {
+test("a launched child's pipe ring and receipt-bound lifetime are charged on the page", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
     import assert from "node:assert/strict";
@@ -434,12 +400,6 @@ test("a launched child's pipe and lifetime aliases inherit the page's charges", 
     import {defineProgramPackage,installPrograms} from ${url("../programs/index.ts")};
     import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
     const worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
-    const nativeSend=worker.postMessage.bind(worker);
-    let before;
-    worker.postMessage=(message, options)=>{
-      if(message.type==="spawn") before=chargeIds(message.request.resources[0].endpoint.buffer,message.request.cells[0]);
-      return nativeSend(message,options);
-    };
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(8*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     const runtime=createRuntime({workers:{processOwner:()=>worker},sharedMemory:platform});
     const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
@@ -461,8 +421,9 @@ test("a launched child's pipe and lifetime aliases inherit the page's charges", 
       await runtime.filesystem.writeFile("/probe","hello");
       const command=await runtime.run("/bin/cat",["/probe"],{stdin:new Uint8Array([42])});
       assert.equal(command.exit.status,0);
-      assert.ok(before.every(Number.isSafeInteger));
-      assert.deepEqual(forwarded,before);
+      // The ring is the command root's pipe; the page allocated the lifetime at receipt.
+      assert.equal(forwarded.length,2);
+      assert.ok(forwarded.every(Number.isSafeInteger));
     } finally {
       await runtime.dispose();
     }

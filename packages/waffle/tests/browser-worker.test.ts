@@ -39,7 +39,7 @@ afterEach(() => {
 
 /**
  * A guest's real ProcessABI spawns, committed by the process owner on its own thread (the
- * guest blocks this one) and held there; `spawned` reads the one child's launch transport.
+ * guest blocks this one) and held there; `spawned` reads the one child's joined launch transport.
  */
 async function ownerSpawns(transport = createWorkerProcessTransport()) {
   const runtimeProcess = standaloneRuntimeProcess(transport);
@@ -54,7 +54,8 @@ async function ownerSpawns(transport = createWorkerProcessTransport()) {
       await owner.settle();
       const payloads = Array.from(owner.payloads.values());
       expect(payloads).toHaveLength(1);
-      return payloads[0]!.transport;
+      // Joined with its launch attachment, as the page's receipt admits it.
+      return owner.launched(payloads[0]!.transport.pid);
     },
   };
 }

@@ -45,6 +45,12 @@ import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
+import {
+  OwnerAttachmentPort,
+  splitSpawnResources,
+  type AttachmentPortMessage,
+  type SpawnAttachment,
+} from "./owner/attachment.js";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
@@ -189,7 +195,6 @@ export type WorkerProcessMessage =
       transport: WorkerProcessTransport;
       targets: number[];
     }
-  | { type: "runtime-proc"; operation: "pipe"; transport: WorkerProcessTransport; handle: unknown }
   | { type: "runtime-proc"; operation: "reap-job"; transport: WorkerProcessTransport; job: number }
   | { type: "runtime-proc"; operation: "reap-process"; transport: WorkerProcessTransport }
   | {
@@ -307,6 +312,18 @@ export interface WorkerProcessOwner {
   readonly port: { postMessage(message: unknown): void };
   readonly lane: SharedArrayBuffer;
   readonly fault: SharedArrayBuffer;
+  /** The image's attachment port: launch attachments and pipe notices, in posting order. */
+  readonly attachments: { postMessage(message: AttachmentPortMessage): void };
+}
+/** A spawn as the owner request names it, and the launch attachment its page join needs. */
+export interface OwnerSpawnPlan {
+  readonly request: OwnerSpawnRequest;
+  readonly attachment?: SpawnAttachment;
+}
+/** The image's attachment port; its pipe notices count on the image's owner lane. */
+export function ownerAttachmentPort(owner: WorkerProcessOwner): OwnerAttachmentPort {
+  const turns = ownerLaneTurns(owner.lane);
+  return new OwnerAttachmentPort(owner.attachments, () => turns.lane.announce());
 }
 export interface WorkerSpawnDescription {
   readonly data?: Record<string, unknown>;
@@ -314,12 +331,6 @@ export interface WorkerSpawnDescription {
   readonly codec?: WorkerDescriptorCodec;
   /** The owner created the child. */
   spawned?(): void;
-}
-/** Fresh lifetime cells the owner needs to give the child its own hold on a pipe or PTY end. */
-function childPipeCells(token: unknown): number {
-  if (typeof token !== "object" || token === null || !("kind" in token)) return 0;
-  if (token.kind === "pipe") return 1;
-  return token.kind === "pty" ? 2 : 0;
 }
 /**
  * One request is outstanding per owner lane. Every client over a lane in this realm shares one
@@ -343,7 +354,7 @@ interface DescribedSpawn {
   readonly owner: WorkerProcessOwner;
   readonly turns: OwnerLaneTurns;
   readonly description: WorkerSpawnDescription | undefined;
-  readonly body: OwnerSpawnRequest;
+  readonly plan: OwnerSpawnPlan;
 }
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
@@ -775,19 +786,32 @@ export class WorkerProcessClient {
     if (!owner || !turns)
       throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
-    const body = this.ownerRequest(parentPid, request, description);
-    return { owner, turns, description, body };
+    const plan = this.ownerRequest(parentPid, request, description);
+    return { owner, turns, description, plan };
   }
-  private publishSpawn({ owner, turns, description, body }: DescribedSpawn): OwnerSpawnTicket {
+  private publishSpawn({ owner, turns, description, plan }: DescribedSpawn): OwnerSpawnTicket {
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
     const admission = workerProcessState(this.options.transport).imageAdmission;
     this.checkImage(admission);
     const lane = turns.lane;
+    // Every fallible step precedes the attachment: a failure never leaves one posted with no
+    // publication or withdrawal behind it.
+    lane.checkIdle();
+    const attachment = plan.attachment;
+    const attachments = attachment ? ownerAttachmentPort(owner) : undefined;
+    if (attachment) {
+      const next = lane.nextId;
+      attachments!.postAttach(next, attachment);
+      lane.markAttached(next);
+    }
     const id = lane.publish();
+    const withdraw = () => {
+      if (lane.cancel(id)) attachments?.postWithdrawn(id);
+    };
     try {
-      owner.port.postMessage({ id, request: body });
+      owner.port.postMessage({ id, request: plan.request });
     } catch (error) {
-      lane.cancel(id);
+      withdraw();
       throw error;
     }
     return {
@@ -802,9 +826,7 @@ export class WorkerProcessClient {
         description?.spawned?.();
         return result;
       },
-      cancel: () => {
-        lane.cancel(id);
-      },
+      cancel: withdraw,
     };
   }
   private ownerTurns(): OwnerLaneTurns | undefined {
@@ -818,7 +840,7 @@ export class WorkerProcessClient {
     parentPid: number,
     request: SpawnRequest,
     description?: WorkerSpawnDescription,
-  ): OwnerSpawnRequest {
+  ): OwnerSpawnPlan {
     this.admitTransfer();
     if (parentPid !== this.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
@@ -849,18 +871,16 @@ export class WorkerProcessClient {
       new MapConstructor<OpenDescription, number>(),
       description?.codec ?? this.options.codec,
     );
-    const cells: SharedArrayBuffer[] = [];
-    for (let index = 0; index < described.resources.length; index++) {
-      const count = childPipeCells(described.resources[index]);
-      for (let cell = 0; cell < count; cell++) arrayAppend(cells, allocateSharedControl(4));
-    }
+    const split = splitSpawnResources(described.resources, description?.data);
     return {
-      ...snapshot,
-      processKind,
-      bindings: described.bindings,
-      resources: described.resources,
-      cells,
-      ...(description?.data === undefined ? {} : { data: description.data }),
+      request: {
+        ...snapshot,
+        processKind,
+        bindings: described.bindings,
+        resources: split.resources,
+        launchData: split.launchData,
+      },
+      ...(split.attachment ? { attachment: split.attachment } : {}),
     };
   }
   private spawnSources(request: SpawnRequest): Descriptor[] {

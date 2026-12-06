@@ -10,6 +10,7 @@ import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/ty
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
@@ -272,11 +273,14 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   // A guest that bypasses its client and posts a forged cgroup is refused in the owner's turn P.
   const channel = owner.channel(grandchild.notice.transport);
   const lane = new OwnerRequestLane(channel.lane);
+  const plan = grandchild.child.ownerRequest(grandchild.pid, spec(0));
+  // It still follows the attachment protocol, so only the forged cgroup can refuse it.
+  if (plan.attachment) {
+    ownerAttachmentPort(channel).postAttach(lane.nextId, plan.attachment);
+    lane.markAttached(lane.nextId);
+  }
   const id = lane.publish();
-  channel.port.postMessage({
-    id,
-    request: { ...grandchild.child.ownerRequest(grandchild.pid, spec(0)), cgroup: "forged" },
-  });
+  channel.port.postMessage({ id, request: { ...plan.request, cgroup: "forged" } });
   const deadline = Date.now() + 10_000;
   while (lane.result(id) === undefined && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 1));

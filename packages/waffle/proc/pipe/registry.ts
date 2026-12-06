@@ -123,6 +123,15 @@ export class PipePublicationRegistry {
       if (atomicsLoad(this.owners, slot)) count++;
     return count;
   }
+  /** Every enrolled PID, revoked or not, for the page's sweep of unpublished enrollments. */
+  enrolledPids(): number[] {
+    const pids: number[] = [];
+    for (let slot = 0; slot < typedArrayLength(this.owners); slot++) {
+      const pid = registryPid(atomicsLoad(this.owners, slot));
+      if (pid > 0) pids.push(pid);
+    }
+    return pids;
+  }
   private process(pid: number): { slot: number; value: bigint } | undefined {
     if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff)
       throw new Error("invalid registry process");

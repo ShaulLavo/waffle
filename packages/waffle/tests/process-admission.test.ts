@@ -14,6 +14,7 @@ import { requestSignal } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ProcessTable } from "../proc/table.js";
 import {
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessDirectoryId,
@@ -21,7 +22,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
-import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { inProcessOwner, payloadPipeReleased, spawnableFilesystem } from "./owner-page-helpers.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -112,7 +113,7 @@ async function fixture(
     registry: (
       root.data as { pipeRegistry: ConstructorParameters<typeof WorkerPipeHost>[0]["registry"] }
     ).pipeRegistry,
-    postMessage() {},
+    notice: (handle) => ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle),
     pipe: { capacity: 8, maxReaders: 8, maxWriters: 8 },
   });
   const [reader, writer] = host.createPipe(),
@@ -149,10 +150,7 @@ async function fixture(
       pid,
       payload,
       transport: payload.transport,
-      lifetime: new Int32Array(
-        (payload.transport.resources[0] as { endpoint: { lifetime: SharedArrayBuffer } }).endpoint
-          .lifetime,
-      ),
+      released: payloadPipeReleased(payload, reader),
       deliver: () => owner.deliver(),
     };
   }
@@ -201,11 +199,11 @@ for (const observerFailure of [undefined, "throw", "reject"] as const)
       });
       expect(Object.keys(event).sort()).toEqual(["directory", "job", "parentPid", "pid", "stage"]);
     }
-    expect(Atomics.load(child.lifetime, 0)).toBe(0);
+    expect(Number(child.released())).toBe(0);
     expect(f.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
     supervisor.exit(child.pid, 0);
     await supervisor.waitForExit(workerProcessState(f.root).pid, child.pid);
-    expect(Atomics.load(child.lifetime, 0)).toBe(1);
+    expect(Number(child.released())).toBe(1);
     expect(f.reader.tryRead([new Uint8Array(1)])).toBe(0);
   });
 
@@ -218,7 +216,7 @@ test("errors after a successful adapter launch are not admission rejections", as
   supervisor.failStart(child.pid, new Error("running worker failed"));
   await supervisor.waitForExit(workerProcessState(f.root).pid, child.pid);
   expect(f.events.filter((event) => event.stage === "rejected")).toEqual([]);
-  expect(Atomics.load(child.lifetime, 0)).toBe(1);
+  expect(Number(child.released())).toBe(1);
 });
 
 test("launched waits for adapter promises from another realm", async () => {
@@ -276,7 +274,7 @@ for (const [selected, reason] of [
     expect(
       f.events.some((event) => event.stage === "launching" || event.stage === "launched"),
     ).toBe(false);
-    expect(Atomics.load(child.lifetime, 0)).toBe(1);
+    expect(Number(child.released())).toBe(1);
   });
 
 for (const failure of ["activation", "binding", "start"] as const)
@@ -303,7 +301,7 @@ for (const failure of ["activation", "binding", "start"] as const)
       status: null,
     });
     expect(f.events.some((event) => event.stage === "launched")).toBe(false);
-    expect(Atomics.load(child.lifetime, 0)).toBe(1);
+    expect(Number(child.released())).toBe(1);
   });
 
 test("a receipt whose attach finishes after suspension launches nothing and closes the inherited writer", async () => {
@@ -320,7 +318,7 @@ test("a receipt whose attach finishes after suspension launches nothing and clos
   f.broker.suspend();
   attached.resolve();
   await f.broker.admitted(child.pid).catch(() => {});
-  await until(() => Atomics.load(child.lifetime, 0) === 1);
+  await until(() => Number(child.released()) === 1);
   expect(f.launches).toBe(0);
   expect(f.events.some((event) => event.stage === "launched")).toBe(false);
 });

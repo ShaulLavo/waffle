@@ -1,13 +1,26 @@
 import { bytes } from "../../memory/reservations.js";
-import type { OwnerSpawnRequest } from "../../proc/owner/spawn.js";
+import { findDirectoryProcess } from "../../proc/directory.js";
+import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type {
+  PipeEndpointHandle,
+  PipePublicationRegistry,
+  PipeReservation,
+  PipeSharedHandle,
+} from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import {
+  workerProcessState,
+  type OwnerSpawnPlan,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
+import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
+import type { SpawnAttachment } from "../../proc/owner/attachment.js";
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
@@ -16,7 +29,15 @@ export interface OwnerRootsHost {
   /** True once the page registered `pid`. */
   registered(pid: number): boolean;
   executableName(parentPid: number, executable: string): string;
-  discard(token: unknown): void;
+  /** The page's canonical pipe attach point, under the root `rootPid`. */
+  attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
+  /** The child's endpoint for an owner reservation; `release` drops an unbound one. */
+  bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
+  releasePipe(reservation: PipeReservation): void;
+  /** The page's pipe registry of the served root `rootPid`. */
+  pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
+  /** The image's `settlePorts` step, by owner image key. */
+  settlePorts(key: number): void;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
   /** See `SpawnReceiptsHost.handedOut`. */
@@ -41,9 +62,20 @@ export class OwnerRoots {
   /** Adopted roots the process owner serves, by root pid. */
   private readonly roots = new Map<
     number,
-    { readonly key: number; readonly template: FilesystemIdentity }
+    {
+      readonly key: number;
+      readonly template: FilesystemIdentity;
+      readonly transport: WorkerProcessTransport;
+    }
   >();
   private readonly templates = new Map<number, FilesystemIdentity>();
+  /** Roots awaiting an enrollment sweep after the owner stops and its authority lane fences. */
+  private readonly pendingSweeps = new Map<
+    number,
+    { readonly registry: PipePublicationRegistry; readonly transport: WorkerProcessTransport }
+  >();
+  private readonly sweptRoots = new Set<number>();
+  private fenceReported = false;
   /** Runtime-root and command-root images, registered once per root. */
   private readonly images = new Map<
     number,
@@ -64,7 +96,9 @@ export class OwnerRoots {
       executableName: (parentPid, executable) => broker.executableName(parentPid, executable),
       remembers: (parentPid) => this.roots.has(parentPid),
       registered: (pid) => broker.registered(pid),
-      discard: (token) => broker.discard(token),
+      join: (payload) => this.join(payload),
+      bindPipe: (reservation, fdflags) => broker.bindPipe(reservation, fdflags),
+      releasePipe: (reservation) => broker.releasePipe(reservation),
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
@@ -89,9 +123,86 @@ export class OwnerRoots {
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
+      kernelStopped: () => this.sweepPending(),
+      ownerStopped: () => this.sweepPending(),
       launch: (payload) => this.receipts.receive(payload),
-      fault: (error, fence) => this.enterFault(error, fence),
+      attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
+      rootLive: (rootPid) => this.roots.has(rootPid),
+      settlePorts: (key) => broker.settlePorts(key),
+      report: (error) => broker.report(error),
+      fault: (error) => this.enterFault(error),
     });
+  }
+
+  /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
+  rootKey(rootPid: number): number | undefined {
+    return this.roots.get(rootPid)?.key;
+  }
+
+  /** A canonical attach under a root the owner serves reaches that root's directory. */
+  pipeRegistered(rootPid: number, pipe: PipeSharedHandle): void {
+    const root = this.rootKey(rootPid);
+    if (root !== undefined) this.host.pipeRegistered(root, pipe);
+  }
+
+  pipeRetired(rootPid: number, id: string): void {
+    const root = this.rootKey(rootPid);
+    if (root !== undefined) this.host.pipeRetired(root, id);
+  }
+
+  private attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition {
+    return this.broker.attachPipe(handle as PipeEndpointHandle, rootPid).closed
+      ? "closed"
+      : "accepted";
+  }
+
+  /**
+   * A launch payload's attachment: from the image's join, or for a host spawn from the page
+   * itself. Rejects when the page refuses the payload as a start failure.
+   */
+  private async join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
+    if (payload.id === undefined) {
+      const attachment = this.hostAttachment(payload);
+      if (payload.attachment && !attachment)
+        throw new ProcessError(ProcessErrno.INVAL, "host spawn has no attachment");
+      this.host.retainAttachmentBacking(payload.transport, attachment, true);
+      return attachment;
+    }
+    const attachment = await this.host.joins.payload(
+      payload.sourceImage!,
+      payload.id,
+      payload.attachment,
+    );
+    this.host.retainAttachmentBacking(payload.transport, attachment);
+    return attachment;
+  }
+
+  private hostAttachment(payload: OwnerLaunchPayload): SpawnAttachment | undefined {
+    const id = payload.hostRequest;
+    return id === undefined ? undefined : this.host.takeHostAttachment(id);
+  }
+
+  retryStop(): void {
+    this.host.retryStop();
+    this.sweepPending();
+  }
+
+  /**
+   * §4.6: fence the owner's authority lane and, once the owner is proven stopped, revoke and
+   * collect any unpublished turn-P enrollments. Retains registry references across a failed
+   * stop so a later successful retry still sweeps them.
+   */
+  async fenceAndSweep(): Promise<void> {
+    this.capturePendingSweeps();
+    try {
+      await this.host.fenceKernel();
+    } catch (fenceError) {
+      if (!this.fenceReported) {
+        this.fenceReported = true;
+        this.broker.report(fenceError);
+      }
+    }
+    this.sweepPending();
   }
 
   dispose(teardown: () => Promise<void>): Promise<void> {
@@ -105,8 +216,9 @@ export class OwnerRoots {
     const earlierFailure = this.host.stopFailure;
     const pending = teardown();
     // Suspension may already have retried an owner that faulted before disposal.
-    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
-    void pending.then(() => {
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop();
+    void pending.then(async () => {
+      await this.fenceAndSweep();
       this.releaseAll();
       const failure = this.host.stopFailure;
       if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
@@ -118,7 +230,7 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
-    this.roots.set(transport.pid, { key, template });
+    this.roots.set(transport.pid, { key, template, transport });
     this.templates.set(key, template);
   }
 
@@ -142,7 +254,7 @@ export class OwnerRoots {
     return image.channel;
   }
 
-  commandSpawn(pid: number, request: OwnerSpawnRequest): Promise<number> {
+  commandSpawn(pid: number, request: OwnerSpawnPlan): Promise<number> {
     const image = this.images.get(pid);
     if (!image)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
@@ -194,19 +306,65 @@ export class OwnerRoots {
   }
 
   /**
+   * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; only turn C
+   * publishes its directory row. A fault or disposal between them leaves a pid no row, root or
+   * receipt names, which the suspension walk never visits: revoke it, releasing its ring holds,
+   * and collect its enrollment once both the owner stop and authority-lane fence are proven.
+   */
+  private capturePendingSweeps(): void {
+    for (const [rootPid, root] of this.roots) {
+      if (
+        this.sweptRoots.has(rootPid) ||
+        this.pendingSweeps.has(rootPid) ||
+        !this.host.rootMayBeServed(root.key)
+      )
+        continue;
+      const registry = this.broker.pipeRegistry(rootPid);
+      if (registry) this.pendingSweeps.set(rootPid, { registry, transport: root.transport });
+    }
+  }
+
+  private sweepPending(): void {
+    // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
+    if (!this.host.kernelFenced || !this.host.ownerStopped) return;
+    for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
+      this.pendingSweeps.delete(rootPid);
+      this.sweptRoots.add(rootPid);
+      for (const pid of registry.enrolledPids())
+        this.sweepEnrollment(registry, rootPid, transport, pid);
+    }
+  }
+
+  private sweepEnrollment(
+    registry: PipePublicationRegistry,
+    rootPid: number,
+    transport: WorkerProcessTransport,
+    pid: number,
+  ): void {
+    if (
+      pid === rootPid ||
+      this.receipts.knows(pid) ||
+      findDirectoryProcess(transport, pid) !== undefined
+    )
+      return;
+    try {
+      registry.revoke(pid);
+      registry.collectProcess(pid);
+    } catch (error) {
+      this.broker.report(error);
+    }
+  }
+
+  /**
    * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
    * admission, fence its kernel lane, settle every receipt, then tear the process layer down
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, report the fault, and forget every root the dead owner served.
    */
-  private enterFault(error: unknown, fence: Promise<void>): void {
+  private enterFault(error: unknown): void {
     this.failure = error;
     void (async () => {
-      try {
-        await fence;
-      } catch (fenceError) {
-        this.broker.report(fenceError);
-      }
+      await this.fenceAndSweep();
       await this.receipts.fence();
       const teardown = this.broker.dispose();
       this.broker.report(error);

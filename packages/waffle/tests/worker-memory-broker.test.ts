@@ -1,3 +1,4 @@
+import { OWNER_LANE_BYTES } from "../proc/owner/lane.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
@@ -441,14 +442,14 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await until(
       () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
     );
-    // The physical stop also returns the process's control grant state and its 16-byte
-    // process-owner lane, which went only to its stopped Workers.
+    // The physical stop also returns the process's control grant state and its process-owner
+    // lane, which went only to its stopped Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
       before -
         8 * 65_536 -
         64 * 1024 * 1024 -
         CONTROL_GRANT_STATE_BYTES -
-        16 +
+        OWNER_LANE_BYTES +
         reservations.snapshot().debtBytes,
     );
     expect(f.errors).toEqual([]);

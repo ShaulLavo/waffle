@@ -12,10 +12,15 @@ import {
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../directory.js";
-import { isFilesystemKernelFdToken } from "../filesystem-codec.js";
 import type { ProcessIdentityAllocator } from "../identity.js";
 import { readOutcome } from "../outcome.js";
-import type { PipePublicationRegistry, PipePublicationRegistryHandle } from "../pipes.js";
+import type {
+  PipeMode,
+  PipePublicationRegistry,
+  PipePublicationRegistryHandle,
+  PipeReservation,
+  SharedPipe,
+} from "../pipes.js";
 import { spawnError } from "../start-failure.js";
 import {
   checkedCgroup,
@@ -32,11 +37,17 @@ import {
   type SpawnRequest,
 } from "../types.js";
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
-import { retainChildToken } from "../worker-pipes.js";
 import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
 import type { ForwardedSpawnBacking } from "./backing.js";
+import {
+  requestNeedsAttachment,
+  type CommittedResource,
+  type WirePipe,
+  type WireResource,
+} from "./attachment.js";
+import type { OwnerPipeDirectory } from "./pipe-directory.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -46,6 +57,8 @@ export interface OwnerRoot {
   readonly identities: ProcessIdentityAllocator;
   readonly pipes: PipePublicationRegistry;
   readonly pipeRegistry: PipePublicationRegistryHandle;
+  /** The root's pipes as the page registered them; spawns name pipe ends by id in it. */
+  readonly pipeDirectory: OwnerPipeDirectory;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
 }
@@ -78,12 +91,14 @@ export interface OwnerSpawnRequest {
   readonly cgroup?: string;
   /** One per child fd: which description it names and the guest-side rights to apply. */
   readonly bindings: WorkerDescriptorBinding[];
-  /** One description per distinct source: a kernel fd, a pipe or PTY end, or a data token. */
-  readonly resources: unknown[];
-  /** Fresh lifetime cells, one per pipe end, charged to the requester's own control grant. */
-  readonly cells: SharedArrayBuffer[];
-  /** The executor's adapter data, carried to the child unchanged. */
-  readonly data?: Record<string, unknown>;
+  /**
+   * One description per distinct source, as plain data: a kernel fd, a pipe or PTY end named
+   * by id, or a description that shares nothing. Its shared cells and the executor's launch
+   * data travel in the request's launch attachment.
+   */
+  readonly resources: WireResource[];
+  /** The attachment carries the executor's launch data. */
+  readonly launchData: boolean;
 }
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
@@ -91,7 +106,17 @@ export interface OwnerLaunchPayload {
   readonly forwardedBacking?: ForwardedSpawnBacking;
   readonly sourceImage?: number;
   readonly root: number;
+  /**
+   * The child's transport. Its resources are the committed list: reservations and cloned
+   * kernel fds, which the page joins with the request's attachment and binds at receipt.
+   */
   readonly transport: WorkerProcessTransport;
+  /** The image request id this payload commits, for the page's attachment join. */
+  readonly id?: number;
+  /** A host spawn's request id: the page supplies its attachment itself. */
+  readonly hostRequest?: number;
+  /** Whether the request's launch attachment is on the image's attachment port. */
+  readonly attachment: boolean;
   readonly request: SpawnRequest;
   readonly vfsPid: number;
   /** Whether SPAWN_FDS created the child's kernel record, so the page adopts it. */
@@ -113,6 +138,12 @@ export interface OwnerSpawnHost {
 
 export type OwnerSpawnStep = "prepared" | "cloned" | "committed";
 
+/** Which request a payload commits: an image lane's id, or a host spawn's. */
+export type OwnerRequestSource =
+  | { readonly id: number; readonly hostRequest?: never }
+  | { readonly hostRequest: number; readonly id?: never }
+  | { readonly id?: never; readonly hostRequest?: never };
+
 interface Prepared {
   readonly stamp: DirectoryStampUnit;
   readonly pipes: PipePublicationRegistry;
@@ -126,12 +157,17 @@ interface Prepared {
   readonly vfsPid: number;
   readonly bindings: WorkerDescriptorBinding[];
   readonly resources: unknown[];
-  /** Child-side pipe and PTY references this spawn holds until the page owns the child. */
-  readonly pipeRefs: { close(): void }[];
+  /** Child-side ring reservations this spawn holds until the page owns the child. */
+  readonly reservations: HeldReservation[];
   /** Parent kernel fds to clone, with the resource index each clone replaces. */
   readonly kernelFds: number[];
   readonly kernelResources: number[];
-  readonly data: Record<string, unknown> | undefined;
+  readonly needsAttachment: boolean;
+}
+
+interface HeldReservation {
+  readonly pipe: SharedPipe;
+  readonly reservation: PipeReservation;
 }
 
 const fail = (errno: number, message: string) => new ProcessError(errno, message);
@@ -146,6 +182,7 @@ export async function serveSpawn(
   image: OwnerImage,
   raw: unknown,
   host: OwnerSpawnHost,
+  source: OwnerRequestSource = {},
 ): Promise<number> {
   let stamp: DirectoryStampUnit;
   try {
@@ -180,6 +217,8 @@ export async function serveSpawn(
   host.launch({
     root: image.root.key,
     sourceImage: image.key,
+    ...source,
+    attachment: prepared.needsAttachment,
     transport,
     request: prepared.request,
     vfsPid: prepared.vfsPid,
@@ -216,7 +255,7 @@ function failure(error: unknown): number {
 /** Undo the prepare turn, then the kernel record, and release the stamp unit last. */
 async function rollback(prepared: Prepared, cloned: boolean, host: OwnerSpawnHost): Promise<void> {
   try {
-    for (const ref of prepared.pipeRefs) closeQuietly(ref, host);
+    for (const held of prepared.reservations) releaseQuietly(held, host);
     try {
       // The prepare turn registered the pid, so collection releases exactly its enrollment.
       prepared.pipes.collectProcess(prepared.pid);
@@ -230,9 +269,9 @@ async function rollback(prepared: Prepared, cloned: boolean, host: OwnerSpawnHos
   }
 }
 
-function closeQuietly(ref: { close(): void }, host: OwnerSpawnHost): void {
+function releaseQuietly(held: HeldReservation, host: OwnerSpawnHost): void {
   try {
-    ref.close();
+    held.pipe.release(held.reservation);
   } catch (error) {
     host.report(error);
   }
@@ -284,14 +323,19 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   const job = selector > 0 ? selector : root.identities.job();
   const pid = root.identities.pid();
   root.pipes.registerProcess(pid);
-  const retained: Retained = { pipeRefs: [], kernelFds: [], kernelResources: [], resources: [] };
+  const retained: Retained = {
+    reservations: [],
+    kernelFds: [],
+    kernelResources: [],
+    resources: [],
+  };
   try {
     retainResources(image, pid, request, retained);
     // One SPAWN_FDS carries at most this many: refused before anything reaches the kernel.
     if (retained.kernelFds.length > MAX_SPAWN_FDS)
       throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit");
   } catch (error) {
-    for (const ref of retained.pipeRefs) ref.close();
+    for (const held of retained.reservations) held.pipe.release(held.reservation);
     root.pipes.collectProcess(pid);
     throw error;
   }
@@ -309,7 +353,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     vfsPid,
     bindings: request.bindings,
     ...retained,
-    data: request.data,
+    needsAttachment: requestNeedsAttachment(request),
   };
 }
 
@@ -317,40 +361,78 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
 const MAX_WIRE_FD = 0x7fff_ffff;
 
 interface Retained {
-  readonly pipeRefs: { close(): void }[];
+  readonly reservations: HeldReservation[];
   readonly kernelFds: number[];
   readonly kernelResources: number[];
-  readonly resources: unknown[];
+  readonly resources: CommittedResource[];
 }
 
-/** Retain each child-side description, filling `into` so the caller can release a partial run. */
+/** Take each child-side description, filling `into` so the caller can release a partial run. */
 function retainResources(
   image: OwnerImage,
   pid: number,
   request: OwnerSpawnRequest,
   into: Retained,
 ): void {
-  const cells = request.cells.slice();
-  const allocateShared = () => {
-    const cell = cells.pop();
-    if (!cell) throw fail(ProcessErrno.INVAL, "spawn request is missing pipe lifetime cells");
-    return cell;
-  };
   for (let index = 0; index < request.resources.length; index++) {
-    const token = request.resources[index];
-    if (isFilesystemKernelFdToken(token)) {
+    const resource = request.resources[index]!;
+    if (resource.kind === "vfs") {
       // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
-      if (token.kernelFd > MAX_WIRE_FD)
+      if (resource.kernelFd > MAX_WIRE_FD)
         throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
-      into.kernelFds.push(token.kernelFd);
+      into.kernelFds.push(resource.kernelFd);
       into.kernelResources.push(index);
-      into.resources.push(token);
+      into.resources.push(resource);
       continue;
     }
-    const held = retainChildToken(token, image.handle.pid, pid, { allocateShared });
-    if (held) into.pipeRefs.push(held.endpoint);
-    into.resources.push(held ? held.token : token);
+    if (resource.kind === "pipe") {
+      into.resources.push({
+        kind: "pipe",
+        reservation: reserveChildEnd(image, pid, resource, into),
+      });
+      continue;
+    }
+    if (resource.kind === "pty") {
+      const read = reserveChildEnd(image, pid, resource.read, into);
+      const write = reserveChildEnd(image, pid, resource.write, into);
+      into.resources.push({ kind: "pty", role: resource.role, read, write });
+      continue;
+    }
+    into.resources.push(resource);
   }
+}
+
+/**
+ * The parent's process-level hold of the named end authorizes one more reference for the
+ * child. Reserve first, then verify the hold again: a sibling thread may close the parent's
+ * last description between the two, and then the reservation goes back before anything
+ * could read through it.
+ */
+function reserveChildEnd(
+  image: OwnerImage,
+  pid: number,
+  end: WirePipe,
+  into: Retained,
+): PipeReservation {
+  const pipe = image.root.pipeDirectory.lookup(end.pipeId);
+  if (!pipe) throw fail(ProcessErrno.BADF, "pipe is not registered under this root");
+  if (end.slot >= pipe.ringCount(end.mode))
+    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
+  const parent = image.handle.pid;
+  if (!pipe.holds(parent, end.mode, end.slot, end.incarnation))
+    throw fail(ProcessErrno.BADF, "spawning process does not hold that pipe end");
+  let reservation: PipeReservation;
+  try {
+    reservation = pipe.reserve(pid, end.mode);
+  } catch (error) {
+    throw error instanceof ProcessError ? error : fail(ProcessErrno.BADF, String(error));
+  }
+  if (!pipe.holds(parent, end.mode, end.slot, end.incarnation)) {
+    pipe.release(reservation);
+    throw fail(ProcessErrno.BADF, "spawning process closed that pipe end");
+  }
+  into.reservations.push({ pipe, reservation });
+  return reservation;
 }
 
 /** Turn C: recheck, then publish. After the reservation nothing here can fail. */
@@ -371,10 +453,11 @@ function commit(
     prepared.jobLifetime,
     prepared.processKind,
   );
-  const resources = prepared.resources.slice();
+  const resources: unknown[] = prepared.resources.slice();
   for (let index = 0; index < prepared.kernelResources.length; index++) {
     const at = prepared.kernelResources[index]!;
-    resources[at] = { ...(resources[at] as object), kernelFd: cloned![index]! };
+    const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
+    resources[at] = { ...file, kernelFd: cloned![index]! };
   }
   const transport: WorkerProcessTransport = {
     ...reserved,
@@ -385,7 +468,7 @@ function commit(
     cwd: prepared.cwd,
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
-    data: { ...prepared.data, pipeRegistry: image.root.pipeRegistry },
+    data: { pipeRegistry: image.root.pipeRegistry },
   };
   initializeCommandExec(transport);
   return transport;
@@ -430,9 +513,63 @@ function checkedString(value: unknown): string {
   return value;
 }
 
-function checkedCell(value: unknown): SharedArrayBuffer {
-  if (!(value instanceof SharedArrayBuffer) || value.byteLength !== 4) throw malformed();
+function checkedMode(value: unknown): PipeMode {
+  if (value !== "read" && value !== "write") throw malformed();
   return value;
+}
+
+/** A named pipe end, checked for shape before any ring word is read. */
+function checkedPipe(value: unknown): WirePipe {
+  const end = value as WirePipe;
+  if (
+    !end ||
+    typeof end !== "object" ||
+    typeof end.pipeId !== "string" ||
+    !Number.isInteger(end.slot) ||
+    end.slot < 0 ||
+    !Number.isInteger(end.incarnation) ||
+    end.incarnation < 0
+  )
+    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
+  return {
+    pipeId: end.pipeId,
+    mode: checkedMode(end.mode),
+    slot: end.slot,
+    incarnation: end.incarnation,
+  };
+}
+
+function checkedResource(value: unknown): WireResource {
+  const resource = value as WireResource;
+  if (!resource || typeof resource !== "object") throw malformed();
+  switch (resource.kind) {
+    case "vfs":
+      if (
+        (resource.resource !== "file" && resource.resource !== "directory") ||
+        !Number.isSafeInteger(resource.kernelFd) ||
+        resource.kernelFd < 0
+      )
+        throw malformed();
+      return { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd };
+    case "pipe":
+      return { kind: "pipe", ...checkedPipe(resource) };
+    case "pty":
+      if (resource.role !== "master" && resource.role !== "slave") throw malformed();
+      return {
+        kind: "pty",
+        role: resource.role,
+        read: checkedPipe(resource.read),
+        write: checkedPipe(resource.write),
+      };
+    case "machine-id-file":
+      if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
+        throw malformed();
+      return { kind: "machine-id-file", machineId: resource.machineId, fdflags: resource.fdflags };
+    case "plain":
+      return { kind: "plain", token: resource.token };
+    default:
+      throw malformed();
+  }
 }
 
 function checkedFd(value: unknown): DescriptorBinding {
@@ -477,9 +614,7 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const request = raw as OwnerSpawnRequest;
   if (!request || typeof request !== "object" || typeof request.executable !== "string")
     throw malformed();
-  if (request.data !== undefined && (typeof request.data !== "object" || request.data === null))
-    throw malformed();
-  const resources = copiedArray(request.resources, (resource) => resource);
+  const resources = copiedArray(request.resources, checkedResource);
   return {
     executable: request.executable,
     ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
@@ -493,7 +628,6 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
-    cells: copiedArray(request.cells, checkedCell),
-    ...(request.data === undefined ? {} : { data: request.data }),
+    launchData: request.launchData === true,
   };
 }

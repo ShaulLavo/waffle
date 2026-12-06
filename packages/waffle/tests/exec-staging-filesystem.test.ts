@@ -28,6 +28,7 @@ import {
 } from "../proc/types.js";
 import {
   WorkerProcessClient,
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -35,7 +36,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -197,10 +198,16 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // A runtime root's guest posts pipe notices on its image's attachment port; a command
+  // root's pipes attach on the page, as `commandPipeHost` does.
   const pipes = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => {
+      if (scope !== "command")
+        return ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle);
+      (Reflect.get(broker, "pipes") as WorkerPipeBroker).attach(handle, root.pid);
+    },
   });
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() };
   const parent = new WorkerProcessClient({

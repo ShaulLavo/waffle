@@ -22,6 +22,7 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
 import { serveSpawn, type OwnerImage } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
@@ -127,6 +128,7 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       identities,
       pipes,
       pipeRegistry: pipes.handle(),
+      pipeDirectory: new OwnerPipeDirectory(),
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },

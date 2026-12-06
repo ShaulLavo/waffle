@@ -27,6 +27,7 @@ const runners = [
   "tests/wait-async-browser-runner.ts",
   "tests/process-start-browser-runner.ts",
   "tests/fast-exit-browser-runner.ts",
+  "tests/attachment-delivery-browser-runner.ts",
   "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
   gpuRunner,

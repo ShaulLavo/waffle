@@ -5,7 +5,8 @@ import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import type { SpawnReceipt } from "../proc/worker-broker.js";
 import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
-import { spawnableFilesystem } from "./owner-page-helpers.js";
+import { guestRequest, spawnableFilesystem } from "./owner-page-helpers.js";
+import { PipeController, type PipeReservation } from "../proc/pipes.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
 test("a fence never refuses a waiter whose child registered before its receipt settled", async () => {
@@ -41,7 +42,12 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     executableName: (_parent, executable) => executable,
     remembers: () => false,
     registered: (pid) => open && registered.has(pid),
-    discard() {},
+    // The payload carries no resources and no attachment: nothing joins and nothing binds.
+    join: () => Promise.resolve(undefined),
+    bindPipe() {
+      throw new Error("unused");
+    },
+    releasePipe() {},
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => void errors.push(error),
@@ -56,6 +62,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     parentVfsPid: template.pid,
     parentCaller: template.caller,
     stamp: takeDirectoryStampUnit(transport.directory),
+    attachment: false,
   };
   // The owner's reply reached the embedder before the payload reached the page.
   const admitted = receipts.admitted(transport.pid).then(
@@ -72,4 +79,154 @@ test("a fence never refuses a waiter whose child registered before its receipt s
   expect(await admitted).toBe("admitted");
   expect(errors).toEqual([]);
   revokeVfsIdentity(template);
+});
+
+test("a PTY end whose bind throws closes the bound end and releases the raw reservation", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 4 });
+  const pid = transport.pid;
+  const first: PipeReservation = { pipeId: "a", pid, mode: "read", slot: 0, incarnation: 1 };
+  const second: PipeReservation = { pipeId: "b", pid, mode: "write", slot: 0, incarnation: 1 };
+  transport.resources = [{ kind: "pty", role: "master", read: first, write: second }];
+  const released: PipeReservation[] = [];
+  const reports: unknown[] = [];
+  // The first end binds to a real endpoint, which the failed bind of the second must close.
+  const pipe = new PipeController({ relay: "manual" });
+  const bound = pipe.retain(pid, "read").handle();
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      attachSpawned: async () => ({
+        identity: {},
+        kernelFds: [],
+        publish() {},
+        rollback: async () => {},
+      }),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    admit: async (_transport, _request, receipt) => {
+      await receipt.attached;
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => false,
+    registered: () => false,
+    join: async () => ({
+      entries: [
+        {
+          kind: "pty",
+          geometry: new SharedArrayBuffer(16),
+          read: new SharedArrayBuffer(4),
+          write: new SharedArrayBuffer(4),
+        },
+      ],
+    }),
+    bindPipe: (reservation) => {
+      // The second end's lifetime charge fails.
+      if (reservation === second) throw new RangeError("shared memory budget exhausted");
+      return bound;
+    },
+    releasePipe: (reservation) => void released.push(reservation),
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
+    report: (error) => void reports.push(error),
+  });
+  receipts.receive({
+    root: 1,
+    transport,
+    id: 1,
+    sourceImage: 2,
+    attachment: true,
+    request: guestRequest,
+    vfsPid: 1000,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: {} as never,
+    stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+  } as OwnerLaunchPayload);
+  await receipts.admitted(pid).catch(() => {});
+  const deadline = performance.now() + 2000;
+  while (receipts.size > 0 && performance.now() < deadline) await Bun.sleep(1);
+  expect(receipts.size).toBe(0);
+  // Both halves of the cleanup: the bound end closed, the raw reservation released.
+  expect(new Int32Array(bound.lifetime)[0]).toBe(1);
+  expect(released).toEqual([second]);
+  expect(reports).toEqual([]);
+  pipe.dispose();
+});
+
+test("an early refusal while attaching keeps raw reservations off the transport and skips bind", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 4 });
+  const pid = transport.pid;
+  const plain = { kind: "plain-test-token" };
+  const reservation: PipeReservation = { pipeId: "p", pid, mode: "write", slot: 0, incarnation: 1 };
+  transport.resources = [
+    { kind: "plain", token: plain },
+    { kind: "pipe", reservation },
+  ];
+  const attachGate = Promise.withResolvers<void>();
+  const joinGate = Promise.withResolvers<void>();
+  const released: PipeReservation[] = [];
+  const reports: unknown[] = [];
+  let bound = 0;
+  let seenResources: unknown[] = [];
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      attachSpawned: async () => {
+        await attachGate.promise;
+        return {
+          identity: {},
+          kernelFds: [],
+          publish() {},
+          rollback: async () => {},
+        };
+      },
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    admit: async (child, _request, receipt) => {
+      // Refused in the first admission turn before attach or join settle.
+      const rolling = receipt.rollback();
+      attachGate.resolve();
+      await rolling;
+      seenResources = Array.from(child.resources);
+      throw new Error("command stopped");
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => false,
+    registered: () => false,
+    join: async () => {
+      await joinGate.promise;
+      return { entries: [null, { kind: "pipe", fdflags: new SharedArrayBuffer(4) }] };
+    },
+    bindPipe: () => {
+      bound++;
+      throw new Error("bind must not run after refusal");
+    },
+    releasePipe: (item) => void released.push(item),
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
+    report: (error) => void reports.push(error),
+  });
+  receipts.receive({
+    root: 1,
+    transport,
+    id: 1,
+    sourceImage: 2,
+    attachment: true,
+    request: guestRequest,
+    vfsPid: 1001,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: {} as never,
+    stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+  } as OwnerLaunchPayload);
+  await receipts.admitted(pid).catch(() => {});
+  // Even if the attachment arrives after rollback, the refused receipt must not bind it.
+  joinGate.resolve();
+  await Bun.sleep(5);
+  expect(seenResources).toEqual([plain]);
+  expect(bound).toBe(0);
+  expect(released).toEqual([reservation]);
+  expect(reports).toEqual([]);
 });

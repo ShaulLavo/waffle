@@ -1,3 +1,10 @@
+import {
+  PipeEndpoint,
+  pipeSharedHandle,
+  SharedPipe,
+  type PipeEndpointHandle,
+  type PipeReservation,
+} from "../proc/pipes.js";
 import type { BrowserProcessBroker } from "../browser/process-broker.js";
 import { RollbackError } from "../browser/rollback-error.js";
 import type {
@@ -14,12 +21,15 @@ import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import type { SpawnRequest } from "../proc/types.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
-import type {
-  WorkerDescriptorCodec,
-  WorkerProcessClient,
-  WorkerProcessOwner,
-  WorkerProcessTransport,
+import {
+  ownerAttachmentPort,
+  workerProcessState,
+  type WorkerDescriptorCodec,
+  type WorkerProcessClient,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
@@ -247,10 +257,21 @@ export class InProcessOwnerWorker {
     this.onerror?.({ message, preventDefault() {} } as ErrorEvent);
   }
 
+  /**
+   * The owner's channel is FIFO: an image's later disposition or settlement never overtakes
+   * a launch payload from that image still held in flight.
+   */
+  private ordersAfterHeld(message: OwnerPageMessage): boolean {
+    if (message.type !== "refused" && message.type !== "image-settled") return false;
+    return this.held!.some(
+      (held) => held.type === "launch" && held.payload.sourceImage === message.key,
+    );
+  }
+
   private toPage(message: OwnerPageMessage): void {
     if (message.type === "launch")
       this.payloads.set(message.payload.transport.pid, message.payload);
-    if (this.held && message.type === "launch") {
+    if (this.held && (message.type === "launch" || this.ordersAfterHeld(message))) {
       this.held.push(message);
       return;
     }
@@ -297,13 +318,21 @@ export function guestChannel(
   owner: InProcessOwnerWorker,
   transport: WorkerProcessTransport,
   filesystem: { readonly pid: number; readonly caller: CallerContext },
-  root = 1,
+  broker: BrowserProcessBroker,
 ): WorkerProcessOwner {
   const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
   const { port1, port2 } = new MessageChannel();
+  const attachments = new MessageChannel();
+  // The page's join serves the image's attachment port, as `registerImage` opens it.
+  const owners: OwnerRoots = Reflect.get(broker, "owners");
+  const rootPid = workerProcessState(transport).rootPid;
+  const root = owners.rootKey(rootPid);
+  if (root === undefined) throw new Error(`root ${rootPid} is not served by the owner`);
+  const key = nextGuestImage++;
+  owners.host.joins.open(key, rootPid, attachments.port1);
   owner.handle({
     type: "image",
-    key: nextGuestImage++,
+    key,
     root,
     directory: transport.directory,
     slot: transport.slot,
@@ -316,5 +345,43 @@ export function guestChannel(
     lane,
     port: port2,
   });
-  return { port: port1, lane, fault: owner.fault };
+  return { port: port1, lane, fault: owner.fault, attachments: attachments.port2 };
 }
+
+/**
+ * Whether the child's pipe end at `index` in an owner payload no longer holds its ring. The
+ * owner commits raw reservations; the page binds each to a fresh lifetime at receipt, so the
+ * ring hold, not a lifetime cell, is what survives from commit to the child's close.
+ */
+export function payloadPipeReleased(
+  payload: OwnerLaunchPayload,
+  pipe: PipeEndpoint | PipeEndpointHandle,
+  index = 0,
+): () => boolean {
+  const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation };
+  const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe;
+  const shared = new SharedPipe(pipeSharedHandle(handle));
+  return () =>
+    !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation);
+}
+
+/**
+ * Register a pipe a test created on the page with the owner, as a guest's pipe host does: its
+ * notice goes on the root image's attachment port before any spawn names it.
+ */
+export function announcePipe(
+  broker: { processOwner(pid: number): WorkerProcessOwner },
+  rootPid: number,
+  endpoint: PipeEndpoint,
+): void {
+  ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle());
+}
+
+/** The pipe-notice options of a process owner host whose test serves no pipe notices. */
+export const pipeFreeOwnerHost = {
+  attachPipe: () => "rejected" as const,
+  rootLive: () => false,
+  report(error: unknown): void {
+    throw error;
+  },
+};

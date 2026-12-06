@@ -5,7 +5,7 @@ import { bytes, declareSharedMemoryPlatform } from "../../../memory/index.js";
 import type { DescriptorTable } from "../../../core/descriptors.js";
 import { RIGHTS_ALL } from "../../../core/rights.js";
 import { PipeController } from "../../../proc/pipes.js";
-import { ownerWorker } from "../../owner-page-helpers.js";
+import { announcePipe, ownerWorker } from "../../owner-page-helpers.js";
 
 /** Captured before any page swaps `globalThis.Worker`, so its Worker counts skip the owner. */
 const processOwner = ownerWorker(globalThis.Worker, "/process-owner-worker.js");
@@ -38,11 +38,18 @@ export function createGpuFixtureRuntime(
   );
   return runtime;
 }
-export function gpuFixturePipes(descriptors: DescriptorTable, rootPid: number) {
+/** The root's stdio pipes, announced to the process owner as a guest pipe host's would be. */
+export function gpuFixturePipes(
+  descriptors: DescriptorTable,
+  rootPid: number,
+  broker: Parameters<typeof announcePipe>[0],
+) {
   const stdout = new PipeController({ relay: "manual" }),
     stdin = new PipeController({ relay: "manual" });
   const input = stdin.retain(rootPid, "write"),
     output = stdout.retain(rootPid, "read");
+  announcePipe(broker, rootPid, input);
+  announcePipe(broker, rootPid, output);
   descriptors.close(0);
   descriptors.close(1);
   descriptors.close(2);

@@ -105,6 +105,11 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
       },
       lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
       fault: new SharedArrayBuffer(4),
+      attachments: {
+        postMessage() {
+          throw new Error("stale caller reached its attachment port");
+        },
+      },
     },
   });
   try {

@@ -1473,6 +1473,10 @@ export class ProcessSupervisor {
   onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
     return this.retirement.onProcessQuiescent(listener);
   }
+  /** Require `dependency` to fulfill before `pid`'s exit publishes to any observer. */
+  registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
+    this.retirement.registerProcessQuiescence(pid, dependency);
+  }
   registerRevocation(pid: number, hook: () => void): () => void {
     const record = this.table.get(pid);
     if (!record || record.revoked) this.safely(hook);

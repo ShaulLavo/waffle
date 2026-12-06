@@ -1,13 +1,20 @@
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { controlStore } from "../proc/control.js";
-import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
+import { controlLoad, controlStore } from "../proc/control.js";
+import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
+import {
+  directoryAdmissionVersion,
+  directorySlots,
+  findDirectoryProcess,
+} from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type { AttachmentEntry, SpawnAttachment } from "../proc/owner/attachment.js";
 import {
   attachPipePublicationRegistry,
+  type PipeEndpointHandle,
   type PipePublicationRegistryHandle,
 } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -17,6 +24,7 @@ import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/ty
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessOwner,
@@ -47,9 +55,20 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
-/** Publish a raw request on an image's lane and port, as the guest's `requestSpawn` does. */
-async function publish(channel: WorkerProcessOwner, body: OwnerSpawnRequest): Promise<number> {
+/**
+ * Publish a raw request on an image's lane and port, as the guest's `requestSpawn` does: the
+ * attachment first, then the marker, then the request.
+ */
+async function publish(
+  channel: WorkerProcessOwner,
+  body: OwnerSpawnRequest,
+  attachment?: SpawnAttachment,
+): Promise<number> {
   const lane = new OwnerRequestLane(channel.lane);
+  if (attachment) {
+    channel.attachments.postMessage({ type: "attach", id: lane.nextId, attachment });
+    lane.markAttached(lane.nextId);
+  }
   const id = lane.publish();
   channel.port.postMessage({ id, request: body });
   let result: number | undefined;
@@ -59,7 +78,13 @@ async function publish(channel: WorkerProcessOwner, body: OwnerSpawnRequest): Pr
 
 type Event = (f: ReturnType<typeof fixture>) => void;
 
-function fixture() {
+function fixture(
+  options: {
+    attachSpawned?: ProcessFilesystem["attachSpawned"];
+    onAdmitted?: (transport: ReturnType<typeof createWorkerProcessTransport>) => void;
+    importDescriptor?: () => never;
+  } = {},
+) {
   const identities = new ProcessIdentityAllocator();
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 8 });
   const registry = new ExecutableRegistry();
@@ -84,11 +109,16 @@ function fixture() {
       throw new Error("unused export");
     },
     import(): never {
+      if (options.importDescriptor) return options.importDescriptor();
       throw new Error("unused import");
     },
     discard() {},
   };
-  const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec,
+    ...(options.onAdmitted ? { onAdmitted: options.onAdmitted } : {}),
+  });
   broker.adoptRoot(root);
   const kernel = {
     cloned: [] as number[],
@@ -97,7 +127,6 @@ function fixture() {
     hold: undefined as Promise<void> | undefined,
   };
   const steps: { at?: OwnerSpawnStep; event?: Event; hold?: Promise<void> } = {};
-  const discarded: unknown[] = [];
   const pageExited: number[] = [];
   const owner = createOwnerHarness({
     broker,
@@ -117,15 +146,19 @@ function fixture() {
       steps.event?.(f);
       return steps.hold;
     },
-    discard: (token) => discarded.push(token),
     exitSpawned: async (pid) => {
       pageExited.push(pid);
     },
+    ...(options.attachSpawned ? { attachSpawned: options.attachSpawned } : {}),
   });
   const handle = (root.data as { pipeRegistry: PipePublicationRegistryHandle }).pipeRegistry;
   const pipeRegistry = attachPipePublicationRegistry(handle);
   pipeRegistry.registerProcess(root.pid);
-  const pipes = new WorkerPipeHost({ transport: root, registry: pipeRegistry, postMessage() {} });
+  const pipes = new WorkerPipeHost({
+    transport: root,
+    registry: pipeRegistry,
+    notice: owner.attachNotice,
+  });
   const descriptors = new DescriptorTable();
   const rootChannel = owner.channel(root);
   const client = new WorkerProcessClient({
@@ -145,12 +178,12 @@ function fixture() {
   });
   const f = {
     root,
+    broker,
     identities,
     supervisor,
     owner,
     kernel,
     launched,
-    discarded,
     pageExited,
     steps,
     registry: pipeRegistry,
@@ -183,8 +216,12 @@ function fixture() {
     async spawn(shape?: (body: OwnerSpawnRequest) => void) {
       const [reader, writer] = pipes.createPipe();
       const fd = descriptors.open(writer, WRITE, 0n);
-      const body = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
-      body.resources.push({ kind: "filesystem", resource: "file", kernelFd: 5 });
+      const plan = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
+      const body = plan.request;
+      body.resources.push({ kind: "vfs", resource: "file", kernelFd: 5 });
+      const entries = (plan.attachment?.entries ?? []).concat([
+        { kind: "vfs", offset: new SharedArrayBuffer(8) } satisfies AttachmentEntry,
+      ]);
       body.bindings.push({
         fd: 3,
         reference: body.resources.length - 1,
@@ -193,7 +230,7 @@ function fixture() {
       } as (typeof body.bindings)[number]);
       shape?.(body);
       const pid = identities.pid() + 1;
-      const result = await publish(channel, body);
+      const result = await publish(channel, body, { entries });
       // The parent closes its own writer once the spawn returned, as a shell would.
       descriptors.close(fd);
       return { reader, pid, result };
@@ -231,6 +268,25 @@ async function expectRefused(
 const fatalSignal: Event = (f) =>
   claimOutcome(workerProcessState(f.root).signals.outcome, { kind: "signaled", code: 9 });
 const physicalStop: Event = (f) => controlStore(workerProcessState(f.root).imageAdmission, 0, -1);
+
+test("an image told to stop is refused a new attachment during its drain, which does not wait for it", async () => {
+  const f = fixture();
+  const key = f.owner.key(f.spawnChannel);
+  const slots = directorySlots(f.root.directory).length;
+  let draining: Promise<void> | undefined;
+  // The image has built its request when it is told to stop; it publishes it after.
+  const spawned = await f.spawn(() => {
+    fatalSignal(f);
+    // A notice the image counted before its stop: the drain waits for it.
+    const notice = { id: "counted" } as unknown as PipeEndpointHandle;
+    ownerAttachmentPort(f.spawnChannel).postPipe(notice);
+    draining = f.owner.joins.drain(key, 60_000);
+  });
+  expect(draining).toBeInstanceOf(Promise);
+  await draining;
+  f.owner.joins.terminated(key);
+  await expectRefused(f, spawned, slots, ProcessErrno.SRCH);
+});
 
 for (const [name, event] of [
   ["a fatal signal", fatalSignal],
@@ -295,8 +351,8 @@ test("a payload the page refuses at receipt drops its pipe holds and kernel reco
   f.owner.close();
   f.owner.deliver();
   await until(() => f.owner.receipts.size === 0, "the dropped receipt");
-  // The pipe end and the cloned file description: one discard per payload resource.
-  expect(f.discarded).toHaveLength(2);
+  // The child's pipe end was a raw reservation: released, so the reader sees EOF.
+  expect(spawned.reader.tryRead([new Uint8Array(1)])).toBe(0);
   // The page exits the pending clone through its own kernel connection.
   expect(f.pageExited).toEqual([payload.vfsPid]);
   expect(f.launched.map((context) => context.pid)).not.toContain(spawned.pid);
@@ -453,4 +509,179 @@ test("a released root with no work in flight is reported dropped once its images
   expect(f.owner.rootDropped()).toBe(false);
   f.owner.retire(f.rootChannel);
   await until(() => f.owner.rootDropped(), "the owner's root drop report");
+});
+
+test("an image's attachment still in flight never holds another image's child out of admission", async () => {
+  const f = fixture();
+  // The spawning image's attach(1) is posted but not yet delivered to the page.
+  const port = f.spawnChannel.attachments;
+  const post = port.postMessage.bind(port);
+  const inFlight: Parameters<typeof post>[0][] = [];
+  port.postMessage = (message) => void inFlight.push(message);
+  await f.spawn();
+  // The root's own image spawns a child that needs no attachment.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(inFlight.length).toBeGreaterThan(0);
+  for (const message of inFlight) post(message);
+});
+
+/** A spawned child's page attach, held for the first child until `release`. */
+function heldAttach(rollback: () => Promise<void> = async () => {}) {
+  const gate = Promise.withResolvers<void>();
+  const attaching: number[] = [];
+  const rolledBack: number[] = [];
+  const attachSpawned = async (_template: unknown, child: { pid: number }) => {
+    attaching.push(child.pid);
+    if (attaching.length === 1) await gate.promise;
+    return {
+      identity: { pid: child.pid } as never,
+      kernelFds: [],
+      publish() {},
+      async rollback() {
+        await rollback();
+        rolledBack.push(child.pid);
+      },
+    } satisfies StagedSuccessor;
+  };
+  return { attachSpawned, attaching, rolledBack, release: () => gate.resolve() };
+}
+
+test("a child's filesystem attach still pending never holds another image's child out of admission", async () => {
+  const held = heldAttach();
+  const f = fixture({ attachSpawned: held.attachSpawned });
+  const first = f.spawn();
+  await until(() => held.attaching.length === 1, "the first child's attach");
+  // The root's own image spawns a child while the first attach is held.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(f.launched.map((context) => context.pid)).toEqual([other]);
+  held.release();
+  await first;
+});
+
+test("a refused child's attach rollback runs off the shared admission queue", async () => {
+  const undo = Promise.withResolvers<void>();
+  const held = heldAttach(() => undo.promise);
+  const f = fixture({ attachSpawned: held.attachSpawned });
+  // The spawning image breaks its attachment protocol: its child is refused after attaching.
+  const port = f.spawnChannel.attachments;
+  port.postMessage = (
+    (post) => (message: Parameters<typeof post>[0]) =>
+      post(message.type === "attach" ? { ...message, id: 0 } : message)
+  )(port.postMessage.bind(port));
+  held.release();
+  const first = await f.spawn();
+  await until(() => held.attaching.length === 1, "the refused child's attach");
+  // Its rollback is held; another image's child still admits.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(held.rolledBack).toEqual([]);
+  // The refused child confirms only once its rollback finished.
+  expect(controlLoad(workerProcessState(f.owner.transport(first.pid)).confirmed)).toBe(0);
+  undo.resolve();
+  await until(() => held.rolledBack.length === 1, "the refused child's rollback");
+});
+
+/** Fail a descriptor import after reservation and park its staged rollback behind `undo`. */
+async function parkFailedImport() {
+  const undo = Promise.withResolvers<void>();
+  const held = heldAttach(() => undo.promise);
+  let imported = false;
+  const f = fixture({
+    attachSpawned: held.attachSpawned,
+    importDescriptor() {
+      imported = true;
+      throw new Error("descriptor import failed");
+    },
+  });
+  held.release();
+  const first = await f.spawn();
+  await until(() => imported, "the failing descriptor import");
+  return { f, held, undo, first, firstTransport: f.owner.transport(first.pid) };
+}
+
+test("a failed descriptor import runs rollback off-queue and blocks confirmation until cleanup finishes", async () => {
+  const { f, held, undo, firstTransport } = await parkFailedImport();
+  // While rollback is held, an unrelated image's child must still admit immediately.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(held.rolledBack).toEqual([]);
+  // A kill plus broker pump while rollback is held must not prematurely confirm the child.
+  claimOutcome(workerProcessState(firstTransport).signals.outcome, { kind: "signaled", code: 9 });
+  f.broker.pump();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
+  undo.resolve();
+  await until(() => held.rolledBack.length === 1, "the failed child's rollback");
+  await until(
+    () => controlLoad(workerProcessState(firstTransport).confirmed) === 1,
+    "the failed child's confirmation",
+  );
+  expect(f.launched.map((context) => context.pid)).toEqual([other]);
+});
+
+test("a throwing onAdmitted hook still retires and confirms the reserved child", async () => {
+  const held = heldAttach();
+  let failNext = true;
+  const f = fixture({
+    attachSpawned: held.attachSpawned,
+    onAdmitted() {
+      if (!failNext) return;
+      failNext = false;
+      throw new Error("observation owner differs from admission");
+    },
+  });
+  held.release();
+  const failed = await f.client.spawnAsync(f.root.pid, request);
+  await f.owner.admitted(failed);
+  const failedTransport = f.owner.transport(failed);
+  await until(() => held.rolledBack.length === 1, "the failed child's rollback");
+  await until(
+    () => controlLoad(workerProcessState(failedTransport).confirmed) === 1,
+    "the failed child's confirmation",
+  );
+  expect(readOutcome(workerProcessState(failedTransport).signals.outcome)).toMatchObject({
+    kind: "start-failed",
+  });
+  const record = f.supervisor.get(failed);
+  expect(record?.result?.kind).toBe("start-failed");
+  expect(record?.retirement?.kind).toBe("complete");
+  // An unrelated child afterwards still admits and launches normally.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  await f.owner.admitted(other);
+  await until(() => f.launched.some((context) => context.pid === other), "the later launch");
+});
+
+test("disposing the transport broker while failed admission rollback is parked confirms once rollback succeeds", async () => {
+  const { f, held, undo, first, firstTransport } = await parkFailedImport();
+  f.broker.dispose();
+  f.supervisor.dispose();
+  for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+  expect(findDirectoryProcess(f.root, first.pid)).toBeDefined();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
+  undo.resolve();
+  await f.broker.settled();
+  expect(held.rolledBack).toHaveLength(1);
+  expect(f.launched).toEqual([]);
+  // Root was also disposed, so confirming the child retires its orphan row.
+  expect(findDirectoryProcess(f.root, first.pid)).toBeUndefined();
+});
+
+test("a failed rollback during transport broker disposal keeps shared confirmation blocked", async () => {
+  const { f, undo, first, firstTransport } = await parkFailedImport();
+  f.broker.dispose();
+  f.supervisor.dispose();
+  undo.reject(new Error("rollback failed"));
+  await f.broker.settled();
+  expect(f.launched).toEqual([]);
+  expect(findDirectoryProcess(f.root, first.pid)).toBeDefined();
+  expect(controlLoad(workerProcessState(firstTransport).confirmed)).toBe(0);
 });

@@ -2,7 +2,6 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { createRuntime, type Runtime } from "../../waffle/runtime.ts";
 import { defineProgramPackage } from "../../waffle/programs/catalog.ts";
 import type { HostCommandContext } from "@waffle-os/runtime";
-import { PipeController } from "../../waffle/proc/pipes.ts";
 import { commandShell } from "../../waffle/tests/program-host-command-fixture.ts";
 import { procps } from "../src/catalog.ts";
 
@@ -267,14 +266,10 @@ test("removing pkill after selection revokes genuine authority without signaling
 });
 
 async function outputPipe(shell: Shell) {
-  const pipe = new PipeController({ capacity: 4096, relay: "manual" });
-  const reader = pipe.retain(shell.root, "read");
-  cleanup.push(
-    () => pipe.dispose(),
-    () => reader.close(),
-  );
+  const [reader, writer] = shell.createPipe();
+  cleanup.push(() => reader.close());
   shell.descriptors.close(1);
-  shell.descriptors.openAt(1, pipe.retain(shell.root, "write"), 64n, 0n);
+  shell.descriptors.openAt(1, writer, 64n, 0n);
   return reader;
 }
 
