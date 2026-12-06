@@ -20,10 +20,12 @@ interface SwapWorkerOptions {
 }
 
 const CLEANUP_STEP_MS = 1_500;
+const DRAIN_TOTAL_MS = 3_000;
 
 const realDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker");
 const nativeSetTimeout = globalThis.setTimeout;
 const nativeClearTimeout = globalThis.clearTimeout;
+const nativeDateNow = Date.now;
 
 /** The native `globalThis.Worker` constructor captured once before any test swaps it. */
 export const realGlobalWorker: typeof Worker = globalThis.Worker;
@@ -147,19 +149,30 @@ function resetGlobalWorker(): void {
 
 /**
  * Restores `globalThis.Worker` to the real constructor synchronously, runs every remaining
- * abandoned-test cleanup in reverse registration order under a per-step cap using captured native
- * timers, and guarantees `globalThis.Worker` restoration in `finally`. A failing or hung cleanup
- * never skips older callbacks; any step timeouts are surfaced once every cleanup has been visited.
+ * abandoned-test cleanup in reverse registration order under per-step and total drain caps using
+ * captured native timers, and guarantees `globalThis.Worker` restoration in `finally`. A failing
+ * or hung cleanup never skips older callbacks, and the total cap keeps the drain inside Bun's
+ * default `afterEach` timeout even when several callbacks hang.
  */
-export async function drainGlobalWorkerRestores(stepTimeoutMs = CLEANUP_STEP_MS): Promise<void> {
+export async function drainGlobalWorkerRestores(
+  stepTimeoutMs = CLEANUP_STEP_MS,
+  totalTimeoutMs = DRAIN_TOTAL_MS,
+): Promise<void> {
   const timeouts: Error[] = [];
   try {
     resetGlobalWorker();
     if (abandonedCleanups.size === 0) return;
     const pending = Array.from(abandonedCleanups).reverse();
     abandonedCleanups.clear();
-    for (const cleanup of pending) {
-      const timeoutError = await runBoundedCleanup(cleanup, stepTimeoutMs);
+    const deadline = nativeDateNow() + totalTimeoutMs;
+    for (let index = 0; index < pending.length; index++) {
+      const remainingSteps = pending.length - index;
+      const remainingMs = Math.max(0, deadline - nativeDateNow());
+      const budgetMs = Math.min(
+        stepTimeoutMs,
+        Math.max(1, Math.floor(remainingMs / remainingSteps)),
+      );
+      const timeoutError = await runBoundedCleanup(pending[index]!, budgetMs);
       if (timeoutError) timeouts.push(timeoutError);
     }
   } finally {
