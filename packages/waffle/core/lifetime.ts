@@ -124,8 +124,9 @@ function identifyHolder(
  *   held before the snapshot and still holds after it, with no request of the agent's queued on
  *   it, proves the exit. Before the query, the proof captures what it may count: anchors gained or
  *   an id learned later never count, and an anchor lost meanwhile drops out.
- * - The agent reports its lock client id through its private port (`identify`). Until then the
- *   proof counts every client's requests, so a request queued by anyone delays it.
+ * - The agent reports its lock client id through its private port (`identify`) and runs no guest
+ *   code until the owner acknowledged it. Until then the proof counts every client's requests, so
+ *   a request queued by anyone delays it, but only for an agent that never ran guest code.
  * - An agent that queued after the snapshot must not run: the caller closes the incarnation before
  *   it waits, and the agent reads that only after the lock manager has its requests.
  * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,

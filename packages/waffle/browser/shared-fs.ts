@@ -1313,6 +1313,7 @@ export class SharedFilesystem {
     // The Workers stop whatever the kernel answered; a failed stop outranks the answer.
     try {
       await this.stopWorkers();
+      this.clearLanes();
     } catch (stop) {
       throw this.unstoppedAfterLoss(stop);
     } finally {
@@ -1323,6 +1324,14 @@ export class SharedFilesystem {
     if (outcome.failed) throw outcome.error;
     // A kernel disposal failed may have answered nothing: its loss is the result.
     if (this.shutdownLoss) throw this.shutdownLoss;
+  }
+
+  /** Once the kernel Worker has stopped, the disposed facade keeps no guest lanes or staged ports. */
+  private clearLanes(): void {
+    for (const port of this.stagedPorts.values()) port.close();
+    this.stagedPorts.clear();
+    this.lanes.clear();
+    this.siblingLanes.clear();
   }
 
   /**

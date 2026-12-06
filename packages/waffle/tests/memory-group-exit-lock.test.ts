@@ -21,6 +21,8 @@ import {
   GroupErrno,
   GroupOp,
   PAGE_BYTES,
+  STARTUP_REVOKED,
+  WAIT_CLOSED,
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
@@ -91,12 +93,38 @@ setDefaultTimeout(20_000);
 let clients = 0;
 /**
  * The member's Worker takes its lifetime locks before guest code, as browser/worker.ts does,
- * and reports its lock client id on its port.
+ * reports its lock client id on its port and waits for the owner's acknowledgement. With
+ * `withheld` (see `withholdReports`) the owner never reads the report, so the agent waits
+ * forever; this then resolves once the report was sent.
  */
-async function startAgent(request: MemoryGroupMemberRequest): Promise<string> {
+async function startAgent(
+  request: MemoryGroupMemberRequest,
+  withheld?: readonly MessageEvent[],
+): Promise<string> {
   const client = `agent-${++clients}`;
-  await locks.as(client, () => holdMemberLifetime(request));
+  const running = locks.as(client, () => holdMemberLifetime(request));
+  if (!withheld) {
+    await running;
+    return client;
+  }
+  let failure: unknown;
+  running.catch((error: unknown) => (failure = error));
+  await until(() => failure !== undefined || withheld.length > 0, "the agent sent its report");
+  if (failure !== undefined) throw failure;
   return client;
+}
+
+/**
+ * Keeps every message the owner's end of a member's port receives from the owner, as a Firefox
+ * report can arrive only after the page stopped the Worker. Private on purpose: test-only.
+ */
+function withholdReports(owner: MemoryGroupOwner, lease: MemberLease) {
+  const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
+  const port = Reflect.get(member, "port") as MessagePort;
+  const deliver = port.onmessage!;
+  const held: MessageEvent[] = [];
+  port.onmessage = (event) => held.push(event);
+  return { held, deliver: (event: MessageEvent) => deliver.call(port, event) };
 }
 
 /** Private on purpose: whether the owner received the member's client id report. */
@@ -123,15 +151,15 @@ function group() {
   const owner = groups.owner(leader.group)!;
   let pid = 2;
   /**
-   * Admits and launches a member whose agent runs, so it holds its lifetime locks. `report`
-   * false closes the port first, so the owner never learns the agent's client id.
+   * Admits and launches a member whose agent holds its lifetime locks. `report` false keeps its
+   * report from the owner, so the owner never learns the agent's client id.
    */
   const join = async (report = true) => {
     const lease = groups.admit(pid++, "d", leader.group);
     const { request } = lease.launch();
-    if (!report) request.port.close();
-    const agent = await startAgent(request);
-    if (report) await until(() => identified(owner, lease), "the owner has the client id");
+    const withheld = report ? undefined : withholdReports(owner, lease).held;
+    const agent = await startAgent(request, withheld);
+    if (report) expect(identified(owner, lease)).toBe(true);
     request.port.close();
     return { lease, request, agent };
   };
@@ -435,6 +463,190 @@ test("before the client id report, any queued request delays the proof", async (
   end();
 });
 
+test("a member's agent runs guest code only once the owner has its client id", async () => {
+  const { groups, owner, stop, end } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  const ran = locks.as("agent-acked", () => holdMemberLifetime(request));
+  expect(await ran.then(() => identified(owner, lease))).toBe(true);
+  request.port.close();
+  stop(lease);
+  locks.exit("agent-acked");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  end();
+});
+
+/** A member whose report the owner holds back; `start` runs its agent once its report is held. */
+function unacknowledged() {
+  const fixture = group();
+  const lease = fixture.groups.admit(10, "d", fixture.owner.handle);
+  const { request } = lease.launch();
+  const { held, deliver } = withholdReports(fixture.owner, lease);
+  const start = async (signal?: AbortSignal) => {
+    const running = locks.as("agent-late", () => holdMemberLifetime(request, signal));
+    // Observed at once, so the case's own rejection is never reported as unhandled.
+    const settled = running.then(
+      () => "ran",
+      (error: unknown) => error,
+    );
+    await until(() => held.length === 1, "the report reached the owner's port");
+    // Wrapped, or awaiting `start` would wait for the agent itself.
+    return { settled };
+  };
+  /** The agent's thread exits; its exit is proven and the group ends. */
+  const finish = async () => {
+    locks.exit("agent-late");
+    await until(() => exiting(fixture.owner) === 0, "the exit is proven");
+    fixture.end();
+  };
+  return { ...fixture, lease, request, held, deliver, start, finish };
+}
+
+test("an agent stopped before the owner read its client id never runs guest code", async () => {
+  const { lease, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // Release closes the cells and then the owner's end of the port, as a stopped Worker's is.
+  stop(lease);
+  deliver(held[0]!);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  await finish();
+});
+
+test("a cancelled startup stops waiting for the owner's acknowledgement", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const cancel = new AbortController();
+  const { settled } = await start(cancel.signal);
+  const reason = new Error("startup cancelled");
+  cancel.abort(reason);
+  expect(await settled).toBe(reason);
+  stop(lease);
+  await finish();
+});
+
+test("an acknowledgement sent before the incarnation was closed starts nothing", async () => {
+  const { owner, lease, request, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // The owner answers while WAIT_CLOSED is still 0, so the poll cannot win. The close lands as
+  // the ack handler runs, cancelling the poll and forcing the post-ack read to refuse the start.
+  const onAck = request.port.onmessage!;
+  let acked = false;
+  request.port.onmessage = (event) => {
+    acked = true;
+    lease.closeParked();
+    onAck.call(request.port, event);
+  };
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  expect(acked).toBe(true);
+  stop(lease);
+  await finish();
+});
+
+test("a member whose stop failed while a sibling lives stops waiting for its acknowledgement", async () => {
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  // The native stop failed while siblings stay live: the owner keeps the member retained,
+  // leaves WAIT_CLOSED at 0 (no futex cancellation wake), drops its delayed report, and still
+  // ends its acknowledgement wait without freeing its pages.
+  lease.stopRequested();
+  lease.failed();
+  deliver(held[0]!);
+  expect(Atomics.load(new Int32Array(request.reply), WAIT_CLOSED)).toBe(0);
+  expect(identified(owner, lease)).toBe(false);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  // A later stop that succeeds still waits for the exit proof before reusing the member's page.
+  lease.stopped();
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 0,
+    exiting: 1,
+    freeBytes: 0,
+  });
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
+});
+
+test("a member whose stop failed after its acknowledgement was queued still refuses to start", async () => {
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  const received: unknown[] = [];
+  const onAck = request.port.onmessage!;
+  request.port.onmessage = (event) => {
+    received.push(event.data);
+    onAck.call(request.port, event);
+  };
+  // The owner accepts the lifetime report and queues `identified: true`, then `failed()` runs
+  // before the Worker receives it. WAIT_CLOSED stays 0 (no futex cancellation wake), while
+  // STARTUP_REVOKED makes the Worker reject the stale acknowledgement with SRCH.
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  lease.stopRequested();
+  lease.failed();
+  const cells = new Int32Array(request.reply);
+  expect(Atomics.load(cells, WAIT_CLOSED)).toBe(0);
+  expect(Atomics.load(cells, STARTUP_REVOKED)).toBe(1);
+  const result = await settled;
+  expect(received[0]).toEqual({ identified: true });
+  expect(result).toMatchObject({ errno: GroupErrno.SRCH });
+  expect(String(result)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  lease.stopped();
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
+});
+
+test("cancelling an acknowledgement wait ignores a tampered AbortSignal.prototype.reason getter", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const controller = new AbortController();
+  const { settled } = await start(controller.signal);
+  const originalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "reason")!;
+  let tamperedCalls = 0;
+  Object.defineProperty(AbortSignal.prototype, "reason", {
+    configurable: true,
+    get() {
+      tamperedCalls++;
+      throw new Error("tampered reason getter");
+    },
+  });
+  try {
+    controller.abort(new Error("cancelled startup"));
+    expect(String(await settled)).toContain("cancelled startup");
+    expect(tamperedCalls).toBe(0);
+  } finally {
+    Object.defineProperty(AbortSignal.prototype, "reason", originalReason);
+    stop(lease);
+    await finish();
+  }
+});
+
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
   const { groups, owner } = group();
   const quiet = groups.admit(10, "d", owner.handle);
@@ -487,9 +699,8 @@ test("anchors the owner could not take leave the member's pages withheld", async
   const lease = groups.admit(10, "d", owner.handle);
   const { request } = lease.launch();
   locks.refuse = () => false;
-  request.port.close();
   // The arm went out with the launch; the member still runs, but nothing can prove its exit.
-  const agent = await startAgent(request);
+  const agent = await startAgent(request, withholdReports(owner, lease).held);
   const [page] = op(lease, GroupOp.GROW, 1);
   stop(lease);
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 1 });
@@ -654,8 +865,8 @@ const draining = {
 async function soleMember(groups: MemoryGroups) {
   const only = groups.admit(1, "d", "new");
   const { request } = only.launch();
-  request.port.close();
-  return { only, agent: await startAgent(request) };
+  const { held } = withholdReports(groups.owner(only.group)!, only);
+  return { only, agent: await startAgent(request, held) };
 }
 
 test("the last exit proof releases a drained group without any snapshot() call", async () => {
