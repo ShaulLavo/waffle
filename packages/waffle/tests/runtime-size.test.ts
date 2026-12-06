@@ -90,7 +90,7 @@ for (const entry of ["core/index.ts", "proc/index.ts"]) {
   });
 }
 
-const allowedLinkLeaves: Readonly<Record<string, readonly string[]>> = {
+const allowedLinkLeaves: Readonly<Record<string, string[]>> = {
   "index.ts": ["link/issuance.ts"],
   "browser/worker.ts": ["link/dylink.ts"],
 };
