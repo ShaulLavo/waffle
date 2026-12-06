@@ -2593,17 +2593,39 @@ function cachedPreparedArchiveFiles(
   return parsed;
 }
 
+function expandFirstPreparedSymlink(
+  symlinks: ReadonlyMap<string, string>,
+  relPath: string,
+): string | undefined {
+  const parts = relPath.split("/");
+  for (let index = 0; index < parts.length; index++) {
+    const prefix = parts.slice(0, index + 1).join("/");
+    const target = symlinks.get(prefix);
+    if (!target) continue;
+    if (target.startsWith("/")) return undefined;
+    const baseDir = index === 0 ? "" : parts.slice(0, index).join("/");
+    const resolvedPrefix = posix.normalize(baseDir ? `${baseDir}/${target}` : target);
+    if (resolvedPrefix === ".." || resolvedPrefix.startsWith("../")) return undefined;
+    const rest = parts.slice(index + 1).join("/");
+    return rest ? posix.normalize(`${resolvedPrefix}/${rest}`) : resolvedPrefix;
+  }
+  return undefined;
+}
+
 function resolvePreparedEntryBytes(
   archive: PreparedArchiveEntries,
   innerPath: string,
 ): Buffer | undefined {
-  let current = innerPath;
+  let current = posix.normalize(innerPath);
   for (let hops = 0; hops < 8; hops++) {
+    if (!current || current === "." || current.startsWith("/") || current.startsWith("..")) {
+      return undefined;
+    }
     const file = archive.files.get(current);
     if (file) return file;
-    const target = archive.symlinks.get(current);
-    if (!target) return undefined;
-    current = posix.normalize(posix.join(posix.dirname(current), target));
+    const expanded = expandFirstPreparedSymlink(archive.symlinks, current);
+    if (!expanded) return undefined;
+    current = expanded;
   }
   return undefined;
 }

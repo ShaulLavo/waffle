@@ -732,6 +732,43 @@ describe("artifact-level SPDX license closure", () => {
       verifyWithWasiRefs([{ path: "dist/THIRD_PARTY_NOTICES.txt", sha256: "0".repeat(64) }]),
     ).toThrow(/wasi-libc license text hash differs: dist\/THIRD_PARTY_NOTICES\.txt/);
     expect(() => verifyWithWasiRefs([])).toThrow(/wasi-libc has no license texts/);
+    // Pointing wasi-libc at the package's ordinary LICENSE must fail even with a matching hash,
+    // both while the pinned notice is present and after the pinned notice is removed.
+    expect(() =>
+      verifyWithWasiRefs([{ path: "LICENSE", sha256: licenseSha }]),
+    ).toThrow(/wasi-libc license texts do not match packed wasi-libc notices/);
+
+    const withoutNoticeRoot = resolve(scratch, "packed-check-no-notice");
+    cpSync(root, withoutNoticeRoot, { recursive: true, verbatimSymlinks: true });
+    rmSync(resolve(withoutNoticeRoot, "dist/THIRD_PARTY_NOTICES.txt"));
+    const licenseOnlyArtifacts = artifacts.filter(
+      (artifact) => artifact.path !== "dist/THIRD_PARTY_NOTICES.txt",
+    );
+    const licenseOnlyClosure = {
+      ...closure,
+      licenseTexts: closure.licenseTexts.filter(
+        (text) => text.path !== "dist/THIRD_PARTY_NOTICES.txt",
+      ),
+      artifacts: closure.artifacts.filter(
+        (artifact) => artifact.path !== "dist/THIRD_PARTY_NOTICES.txt",
+      ),
+      components: closure.components.map((component) =>
+        component.role === "wasi-libc"
+          ? { ...component, licenseTexts: [{ path: "LICENSE", sha256: licenseSha }] }
+          : component,
+      ),
+    };
+    expect(() =>
+      verifyPackedSpdxClosure(
+        withoutNoticeRoot,
+        "@waffle-os/packed-check",
+        licenseOnlyClosure,
+        licenseOnlyArtifacts,
+        true,
+        new Set(),
+        "packed-check",
+      ),
+    ).toThrow(/lacks the wasi-libc notice for:/);
 
     // Duplicate components cannot hide an earlier bad license reference.
     const wasiComponent = closure.components.find((component) => component.role === "wasi-libc")!;
@@ -803,6 +840,62 @@ describe("artifact-level SPDX license closure", () => {
         true,
         new Set(),
         "unlisted-wasm",
+      ),
+    ).toThrow(/missing wasi-libc component for packed Wasm module/);
+  });
+
+  test("unlisted .WASM files under node_modules in a packed tarball require wasi-libc closure", () => {
+    const root = resolve(scratch, "bundled-node-modules-wasm");
+    mkdirSync(resolve(root, "node_modules/bundled-dep"), { recursive: true });
+    cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(root, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(root, "node_modules/bundled-dep/EXTRA.WASM"), wasmBytes);
+    const manifest = { name: "@waffle-os/bundled-wasm", version: "0.0.0", license: "MIT" };
+    const collect = () =>
+      collectPackageSpdxClosure({
+        repoRoot: repository,
+        packageName: "@waffle-os/bundled-wasm",
+        packageDirectory: "bundled-wasm",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest,
+        artifacts: [],
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      });
+
+    expect(() => collect()).toThrow(/lacks the wasi-libc notice for:/);
+
+    const noticePath = resolve(root, "THIRD-PARTY-NOTICES.md");
+    writeFileSync(noticePath, wasiLibcNotices());
+    const closure = collect();
+    const wasiLibc = closure.components.find((component) => component.role === "wasi-libc");
+    expect(wasiLibc?.licenseTexts).toEqual([
+      { path: "THIRD-PARTY-NOTICES.md", sha256: sha256(readFileSync(noticePath)) },
+    ]);
+    verifyPackedSpdxClosure(
+      root,
+      "@waffle-os/bundled-wasm",
+      closure,
+      [],
+      true,
+      new Set(),
+      "bundled-wasm",
+    );
+
+    const withoutWasi = {
+      ...closure,
+      components: closure.components.filter((component) => component.role !== "wasi-libc"),
+    };
+    expect(() =>
+      verifyPackedSpdxClosure(
+        root,
+        "@waffle-os/bundled-wasm",
+        withoutWasi,
+        [],
+        true,
+        new Set(),
+        "bundled-wasm",
       ),
     ).toThrow(/missing wasi-libc component for packed Wasm module/);
   });

@@ -1397,12 +1397,14 @@ function withSourceFiles(pkg: ResolvedNpmPackage, read: Iterable<string>): Sourc
   return { ...pkg, files: Array.from(files).sort() };
 }
 
-/** Package-relative paths of the regular files under `directory`, outside `node_modules`. */
-function regularFiles(directory: string, rel = ""): string[] {
+/** Package-relative paths of regular files under `directory`, optionally including `node_modules`. */
+function regularFiles(directory: string, includeNodeModules = false, rel = ""): string[] {
   return readdirSync(rel ? resolve(directory, rel) : directory, { withFileTypes: true }).flatMap(
     (entry) => {
       const path = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory() && entry.name !== "node_modules") return regularFiles(directory, path);
+      if (entry.isDirectory() && (includeNodeModules || entry.name !== "node_modules")) {
+        return regularFiles(directory, includeNodeModules, path);
+      }
       return entry.isFile() ? [path] : [];
     },
   );
@@ -1458,26 +1460,25 @@ function hasPackedWasm(
 
 /** The packed notices that carry the pinned wasi-libc texts, never a file outside the package. */
 function wasiLibcLicenseRefs(
-  options: CollectSpdxOptions,
+  packedRoot: string,
+  packageName: string,
   packedFiles: readonly string[],
 ): LicenseTextRecord[] {
   const notices = packedFiles
     .filter((path) => noticeFile.test(path))
-    .map((path) => ({ path, text: readFileSync(resolve(options.packedRoot, path), "utf8") }));
-  return wasiLibcNoticePaths(notices, options.packageName).map((path) =>
-    readLocalFile(options.packedRoot, path),
-  );
+    .map((path) => ({ path, text: readFileSync(resolve(packedRoot, path), "utf8") }));
+  return wasiLibcNoticePaths(notices, packageName).map((path) => readLocalFile(packedRoot, path));
 }
 
 function collectWasiLibcComponent(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
 ): { readonly component?: SpdxComponentRecord; readonly extraTexts: LicenseTextRecord[] } {
-  const packedFiles = regularFiles(options.packedRoot);
+  const packedFiles = regularFiles(options.packedRoot, true);
   if (!hasPackedWasm(packedFiles, options.artifacts)) {
     return { extraTexts: [] };
   }
-  const records = wasiLibcLicenseRefs(options, packedFiles);
+  const records = wasiLibcLicenseRefs(options.packedRoot, options.packageName, packedFiles);
   return {
     component: buildComponent(
       "wasi-libc",
@@ -1811,7 +1812,9 @@ export function verifyPackedSpdxClosure(
   assert.ok(spdx.components.length > 0, `${packageName}: SPDX closure has no components`);
   assertUniqueSpdxComponents(spdx.components, packageName);
   assert.ok(spdx.licenseTexts.length > 0, `${packageName}: SPDX closure has no license texts`);
-  if (hasPackedWasm(regularFiles(packedRoot), expectedArtifacts)) {
+  const packedFiles = regularFiles(packedRoot, true);
+  const shipsWasm = hasPackedWasm(packedFiles, expectedArtifacts);
+  if (shipsWasm) {
     assert.ok(
       spdx.components.some((component) => component.role === "wasi-libc"),
       `${packageName}: SPDX closure missing wasi-libc component for packed Wasm module`,
@@ -1878,6 +1881,17 @@ export function verifyPackedSpdxClosure(
     );
   }
   assertComponentTextsPacked(packedRoot, packageName, spdx.components);
+  if (shipsWasm) {
+    const wasiLibc = spdx.components.find((component) => component.role === "wasi-libc")!;
+    const expectedWasiRefs = wasiLibcLicenseRefs(packedRoot, packageName, packedFiles).map(
+      (item) => ({ path: item.path, sha256: item.sha256 }),
+    );
+    assert.deepEqual(
+      wasiLibc.licenseTexts,
+      expectedWasiRefs,
+      `${packageName}: wasi-libc license texts do not match packed wasi-libc notices`,
+    );
+  }
   if (category === "copyleft") {
     assertCopyleftTextPacked(packedRoot, packageName, spdx.effectiveSpdx);
   }

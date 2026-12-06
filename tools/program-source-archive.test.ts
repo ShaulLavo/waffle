@@ -1758,12 +1758,11 @@ describe("content-addressed corresponding source archive", () => {
         bytes: path === "source-manifest.json" ? nextManifestBytes : bytes,
         mode: 0o644,
       }));
-      const symlinkEntries: TarEntry[] = Array.from(symlinks, ([path, linkTarget]) => ({
+      const symlinkEntries: TarEntry[] = Array.from(symlinks, ([path, linkname]) => ({
         path,
         bytes: Buffer.alloc(0),
         mode: 0o777,
-        type: "symlink",
-        linkTarget,
+        linkname,
       }));
       const rebuilt = createDeterministicTarGz(fileEntries.concat(symlinkEntries));
       const nextSha = sha256(rebuilt);
@@ -1990,5 +1989,143 @@ describe("content-addressed corresponding source archive", () => {
     expect(() =>
       verifyCorrespondingSourceBytes(rebuilt, "@waffle-os/git", nextReceipt, [], nextSpdx),
     ).toThrow(/duplicate SPDX component npm-dependency:/);
+  }, 60_000);
+
+  test("prepared-source license verification resolves internal directory symlinks and checks hashes", () => {
+    const sedDir = resolve(repository, "packages/sed");
+    const sedPacked = resolve(scratch, "sed-dir-symlink-packed");
+    mkdirSync(resolve(sedPacked, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(sedPacked, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(sedPacked, "dist/sed.wasm"), wasmBytes);
+    writeFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const noticeBytes = readFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"));
+    const sedArtifacts = [
+      { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const commit = git(repository, ["rev-parse", "HEAD"]);
+    const sedTree = git(repository, ["rev-parse", "HEAD:packages/sed"]);
+    const sedManifest = JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8"));
+    const sedSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      artifacts: sedArtifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const sedOutDir = resolve(scratch, "sed-dir-symlink-out");
+    const sedReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      sourceDirectory: "packages/sed",
+      sourceCommit: commit,
+      sourceTree: sedTree,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      spdx: sedSpdx,
+      artifacts: sedArtifacts,
+      destinationDir: sedOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const sedArchive = resolve(sedOutDir, sedReceipt.filename);
+    const { files, symlinks } = readDeterministicTarGzEntries(
+      readFileSync(sedArchive),
+      "prepared-dir-symlink",
+    );
+    const manifest = JSON.parse(
+      files.get("source-manifest.json")!.toString("utf8"),
+    ) as CorrespondingSourceManifest;
+    const localCrate = manifest.spdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("packages/")),
+    )!;
+    const licenseBody = Buffer.from("Prepared crate MIT license text\n", "utf8");
+    const licenseSha = sha256(licenseBody);
+    const preparedTar = createDeterministicTarGz([
+      { path: "linked-src/real-docs/LICENSE", bytes: licenseBody, mode: 0o644 },
+      {
+        path: "linked-src/docs-link",
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        linkname: "real-docs",
+      },
+    ]);
+    const preparedPath = "prepared/packages/sed/linked-src.tar.gz";
+    const refPath = "packages/sed/linked-src/docs-link/LICENSE";
+
+    const buildWithRefSha = (refSha: string) => {
+      const nextSpdx: CorrespondingSourceManifest["spdx"] = {
+        ...manifest.spdx,
+        components: manifest.spdx.components.map((item) =>
+          item.role === "cargo-dependency" && item.name === localCrate.name
+            ? { ...item, licenseTexts: [{ path: refPath, sha256: refSha }] }
+            : item,
+        ),
+      };
+      const nextManifest: CorrespondingSourceManifest = {
+        ...manifest,
+        spdx: nextSpdx,
+        preparedArchives: (manifest.preparedArchives ?? []).concat([
+          { path: preparedPath, bytes: preparedTar.length, sha256: sha256(preparedTar) },
+        ]),
+      };
+      const nextManifestBytes = Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, "utf8");
+      const entries: TarEntry[] = Array.from(files, ([path, bytes]) => ({
+        path,
+        bytes: path === "source-manifest.json" ? nextManifestBytes : bytes,
+        mode: 0o644,
+      }))
+        .concat([{ path: preparedPath, bytes: preparedTar, mode: 0o644 }])
+        .concat(
+          Array.from(symlinks, ([path, linkname]) => ({
+            path,
+            bytes: Buffer.alloc(0),
+            mode: 0o777,
+            linkname,
+          })),
+        );
+      const rebuilt = createDeterministicTarGz(entries);
+      const nextSha = sha256(rebuilt);
+      const nextFilename = sourceArchiveFilename("@waffle-os/sed", nextSha);
+      const nextReceipt: CorrespondingSourceReceipt = {
+        ...sedReceipt,
+        filename: nextFilename,
+        url: sedReceipt.url.replace(sedReceipt.filename, nextFilename),
+        bytes: rebuilt.length,
+        sha256: nextSha,
+        manifestSha256: sha256(nextManifestBytes),
+      };
+      return { rebuilt, nextReceipt, nextSpdx };
+    };
+
+    const valid = buildWithRefSha(licenseSha);
+    verifyCorrespondingSourceBytes(
+      valid.rebuilt,
+      "@waffle-os/sed",
+      valid.nextReceipt,
+      sedArtifacts,
+      valid.nextSpdx,
+    );
+
+    const mismatched = buildWithRefSha("0".repeat(64));
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        mismatched.rebuilt,
+        "@waffle-os/sed",
+        mismatched.nextReceipt,
+        sedArtifacts,
+        mismatched.nextSpdx,
+      ),
+    ).toThrow(/corresponding source .* license hash differs: packages\/sed\/linked-src\/docs-link\/LICENSE/);
   }, 60_000);
 });
