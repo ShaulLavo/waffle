@@ -4,52 +4,41 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { CallerContext, DirectoryEntry } from "../types.js";
 import { encodeDirectoryEntries } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
-
-type PathOpRequest = Phase2OpRequest & { readonly auxLen: number };
 import { LANE_PAYLOAD_BYTES, RenameFlagBit, StatFlagBit, VfsOpcode } from "./lane-layout.js";
 
+type PathOpRequest = Phase2OpRequest & { readonly auxLen: number };
+
 /** Dispatch path-based namespace and directory opcodes (`MKDIR`, `UNLINK`, `RENAME`, `READDIR`, etc.). */
-export async function dispatchPathOp(
+export function dispatchPathOp(
   host: Phase2DispatchHost,
   pid: number,
   req: PathOpRequest,
-): Promise<boolean> {
+): Promise<void> | undefined {
   switch (req.opcode) {
     case VfsOpcode.TRUNCATE:
-      await handleTruncatePath(host, pid, req);
-      return true;
+      return handleTruncatePath(host, pid, req);
     case VfsOpcode.MKDIR:
-      await handleMkdir(host, pid, req);
-      return true;
+      return handleMkdir(host, pid, req);
     case VfsOpcode.UNLINK:
-      await handleUnlink(host, pid, req);
-      return true;
+      return handleUnlink(host, pid, req);
     case VfsOpcode.RMDIR:
-      await handleRmdir(host, pid, req);
-      return true;
+      return handleRmdir(host, pid, req);
     case VfsOpcode.RENAME:
-      await handleRename(host, pid, req);
-      return true;
+      return handleRename(host, pid, req);
     case VfsOpcode.LINK:
-      await handleLink(host, pid, req);
-      return true;
+      return handleLink(host, pid, req);
     case VfsOpcode.SYMLINK:
-      await handleSymlink(host, pid, req);
-      return true;
+      return handleSymlink(host, pid, req);
     case VfsOpcode.READLINK:
-      await handleReadlink(host, pid, req);
-      return true;
+      return handleReadlink(host, pid, req);
     case VfsOpcode.CHMOD:
-      await handleChmod(host, pid, req);
-      return true;
+      return handleChmod(host, pid, req);
     case VfsOpcode.SET_TIMES:
-      await handleSetTimes(host, pid, req);
-      return true;
+      return handleSetTimes(host, pid, req);
     case VfsOpcode.READDIR:
-      await handleReaddir(host, pid, req);
-      return true;
+      return handleReaddir(host, pid, req);
     default:
-      return false;
+      return undefined;
   }
 }
 

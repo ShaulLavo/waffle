@@ -60,8 +60,11 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
+  compareAttachGeneration,
   loadI64,
   loadU64,
+  maxAttachGeneration,
+  nextAttachGeneration,
   storeI64,
   wakeLaneWaiters,
   type LaneView,
@@ -328,12 +331,17 @@ export class VfsKernelDispatcher {
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
     const proc = this.ensureProcess(caller);
     const attachGeneration =
-      options.generation ??
-      Math.max(
-        Atomics.load(view.ctrl, WORD_ATTACH_GENERATION),
-        previous?.attachGeneration ?? 0,
-        pending?.attachGeneration ?? 0,
-      ) + 1;
+      options.generation !== undefined
+        ? options.generation | 0
+        : nextAttachGeneration(
+            maxAttachGeneration(
+              maxAttachGeneration(
+                Atomics.load(view.ctrl, WORD_ATTACH_GENERATION),
+                previous?.attachGeneration ?? 0,
+              ),
+              pending?.attachGeneration ?? 0,
+            ),
+          );
     const state: AttachedLaneState = {
       view,
       port,
@@ -362,14 +370,10 @@ export class VfsKernelDispatcher {
 
   private async finishPendingAttach(
     state: AttachedLaneState,
-    initialRetiring: Promise<void>,
+    retiring: Promise<void>,
   ): Promise<boolean> {
-    let retiring: Promise<void> | undefined = initialRetiring;
-    while (retiring) {
-      await retiring;
-      if (state.detached || this.pendingAttach.get(state.view.laneId) !== state) return false;
-      retiring = this.retiring.get(state.view.laneId);
-    }
+    await retiring;
+    if (state.detached || this.pendingAttach.get(state.view.laneId) !== state) return false;
     this.pendingAttach.delete(state.view.laneId);
     if (!this.canAdmit(state)) {
       this.retireLaneState(state, true);
@@ -397,7 +401,11 @@ export class VfsKernelDispatcher {
       // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
       needsDrain = true;
     }
-    if (Atomics.load(ctrl, WORD_ATTACH_GENERATION) < state.attachGeneration) {
+    if (
+      state.attachGeneration !== 0 &&
+      compareAttachGeneration(Atomics.load(ctrl, WORD_ATTACH_GENERATION), state.attachGeneration) <
+        0
+    ) {
       Atomics.store(ctrl, WORD_ATTACH_GENERATION, state.attachGeneration);
       wakeLaneWaiters(ctrl);
     }
@@ -419,11 +427,8 @@ export class VfsKernelDispatcher {
   async detachLaneSettled(laneId: number): Promise<void> {
     this.supervisor.releaseLane(laneId);
     this.detachLane(laneId);
-    while (true) {
-      const retiring = this.retiring.get(laneId);
-      if (!retiring) return;
-      await retiring;
-    }
+    const retiring = this.retiring.get(laneId);
+    if (retiring) await retiring;
   }
 
   /**
@@ -494,16 +499,10 @@ export class VfsKernelDispatcher {
   }
 
   private trackRetiringTask(laneId: number, task: Promise<void>): void {
-    const previous = this.retiring.get(laneId);
-    const done = previous
-      ? Promise.allSettled([previous, task])
-      : task.then(
-          () => undefined,
-          () => undefined,
-        );
-    const settled = done.then(() => {
+    const clear = () => {
       if (this.retiring.get(laneId) === settled) this.retiring.delete(laneId);
-    });
+    };
+    const settled: Promise<void> = task.then(clear, clear);
     this.retiring.set(laneId, settled);
   }
 
@@ -733,8 +732,9 @@ export class VfsKernelDispatcher {
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
         );
+        const pathOp = dispatchPathOp(host, state.pid, req);
+        if (pathOp !== undefined) return pathOp;
         const handled =
-          (await dispatchPathOp(host, state.pid, req)) ||
           (await dispatchPhase2Op(host, state.pid, req, signal)) ||
           (await dispatchPhase3Op(host, state.pid, req)) ||
           (await dispatchWasiOp(host, state.pid, req)) ||

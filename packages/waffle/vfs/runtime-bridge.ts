@@ -4,6 +4,7 @@ import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import {
   Int32ArrayConstructor,
   atomicsAdd,
+  atomicsCompareExchange,
   atomicsLoad,
   atomicsStore,
 } from "../proc/intrinsics/core.js";
@@ -26,6 +27,8 @@ import {
   WORD_OWNER_EPOCH,
   WORD_STATE,
   WORD_TARGET_GENERATION,
+  maxAttachGeneration,
+  nextAttachGeneration,
   wakeLaneWaiters,
   wakeWatchWaiters,
 } from "./transport/lane-layout.js";
@@ -164,14 +167,14 @@ function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: num
   return sab;
 }
 
-/** Claim the next attachment generation for `sab` before posting its attach request to the kernel. */
+/** Claim the next non-zero signed Int32 attachment generation before posting attach to the kernel. */
 export function beginLaneAttach(sab: SharedArrayBuffer): number {
   const ctrl = new Int32ArrayConstructor(sab, 0, 64);
   for (;;) {
     const target = atomicsLoad(ctrl, WORD_TARGET_GENERATION);
     const ack = atomicsLoad(ctrl, WORD_ATTACH_GENERATION);
-    const next = Math.max(target, ack) + 1;
-    if (Atomics.compareExchange(ctrl, WORD_TARGET_GENERATION, target, next) === target) {
+    const next = nextAttachGeneration(maxAttachGeneration(target, ack));
+    if (atomicsCompareExchange(ctrl, WORD_TARGET_GENERATION, target, next) === target) {
       return next;
     }
   }

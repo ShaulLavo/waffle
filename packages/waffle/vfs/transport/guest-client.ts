@@ -8,9 +8,15 @@ import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
 import {
+  decodeAppendReply,
   decodeDirectoryEntries,
   decodeEntryVersion,
+  decodeFdPair,
   decodePathStat,
+  decodePollResults,
+  decodeRecvMsgPayload,
+  encodePollFds,
+  encodeSendMsgPayload,
   gatherFromIovecs,
   packTwoPaths,
   scatterIntoIovecs,
@@ -61,6 +67,7 @@ import {
   WORD_STATE,
   WORD_TARGET_GENERATION,
   WORD_WAIT_SEQ,
+  compareAttachGeneration,
   createLaneView,
   loadI64,
   storeI64,
@@ -176,6 +183,8 @@ export class VfsGuestClient {
   private readonly port: MessagePort;
   private readonly attachGeneration: number;
   private attachReady: boolean;
+  private cancelAttachWait: (() => void) | undefined;
+  private attachCancelled = false;
   private caller: CallerContext;
   private callerGeneration = 1;
   private nextIncarnation = 1;
@@ -192,9 +201,9 @@ export class VfsGuestClient {
     this.port = options.doorbellPort;
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
-      options.attachGeneration ?? Atomics.load(this.view.ctrl, WORD_TARGET_GENERATION);
+      (options.attachGeneration ?? Atomics.load(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
     this.attachReady =
-      this.attachGeneration <= 0 ||
+      this.attachGeneration === 0 ||
       Atomics.load(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
     this.caller = { ...options.caller, groups: Array.from(options.caller.groups ?? []) };
     this.maxStatCacheEntries = options.maxStatCacheEntries ?? 256;
@@ -222,7 +231,12 @@ export class VfsGuestClient {
 
   /** Request signal cancellation on the currently active syscall and wake the kernel. */
   requestCancel(): void {
-    if (!this.attachReady) return;
+    if (!this.attachReady) {
+      if (!this.cancelAttachWait) return;
+      this.attachCancelled = true;
+      this.cancelAttachWait();
+      return;
+    }
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
   }
@@ -343,7 +357,7 @@ export class VfsGuestClient {
   appendvSync(fd: number, iovecs: readonly Uint8Array[]): AppendResult {
     const total = totalIovecBytes(iovecs);
     return this.withLaneSync((inc) =>
-      decodeAppend(this.streamWriteSync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, total)),
+      decodeAppendReply(this.streamWriteSync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, total)),
     );
   }
 
@@ -407,7 +421,7 @@ export class VfsGuestClient {
   async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
     const iovecs = [data];
     return this.withLaneAsync(async (inc) =>
-      decodeAppend(
+      decodeAppendReply(
         await this.streamWriteAsync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, data.byteLength),
       ),
     );
@@ -1023,7 +1037,9 @@ export class VfsGuestClient {
   private async withLaneAsync<T>(fn: (inc: number) => Promise<T>): Promise<T> {
     const inc = this.acquireLane();
     try {
-      await this.waitForAttachAsync();
+      if (!this.attachReady && !this.checkAttachReady()) {
+        await this.waitForAttachAsync();
+      }
       return await fn(inc);
     } finally {
       this.inFlight = false;
@@ -1047,12 +1063,26 @@ export class VfsGuestClient {
   }
 
   private async waitForAttachAsync(): Promise<void> {
-    if (this.attachReady) return;
+    const cancel = Promise.withResolvers<void>();
+    this.attachCancelled = false;
+    this.cancelAttachWait = cancel.resolve;
+    try {
+      await this.pollAttachReadyAsync(cancel.promise);
+    } finally {
+      this.cancelAttachWait = undefined;
+      this.attachCancelled = false;
+    }
+  }
+
+  private async pollAttachReadyAsync(cancelled: Promise<void>): Promise<void> {
     const ctrl = this.view.ctrl;
     while (true) {
+      if (this.attachCancelled) {
+        throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
+      }
       const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
       if (this.checkAttachReady()) return;
-      await this.waitForSeqChangeAsync(seq);
+      await Promise.race([this.waitForSeqChangeAsync(seq), cancelled]);
     }
   }
 
@@ -1062,9 +1092,12 @@ export class VfsGuestClient {
     if (Atomics.load(ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
       throw new VfsOwnerLostError();
     }
-    const ack = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
-    if (ack < this.attachGeneration) return false;
-    if (ack > this.attachGeneration) {
+    const order = compareAttachGeneration(
+      Atomics.load(ctrl, WORD_ATTACH_GENERATION),
+      this.attachGeneration,
+    );
+    if (order < 0) return false;
+    if (order > 0) {
       throw new VfsOwnerLostError("Filesystem lane attachment was replaced");
     }
     this.attachReady = true;
@@ -1572,11 +1605,6 @@ export class VfsGuestClient {
 
 const EMPTY = new Uint8Array(0);
 
-function decodeAppend(reply: { readonly res: bigint; readonly payload: Uint8Array }): AppendResult {
-  const end = new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true);
-  return { written: Number(reply.res), offset: Number(end) };
-}
-
 function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {
   try {
     control.checkActive?.();
@@ -1600,31 +1628,6 @@ function encodeFcntlLockFlags(
   return cmd | (FLOCK_MODE_CODE[type] << 8);
 }
 
-function encodePollFds(
-  fds: readonly { readonly fd: number; readonly events: number }[],
-): Uint8Array {
-  const payload = new Uint8Array(fds.length * 8);
-  const v = new DataView(payload.buffer);
-  for (let i = 0; i < fds.length; i++) {
-    v.setInt32(i * 8, fds[i]!.fd, true);
-    v.setInt32(i * 8 + 4, fds[i]!.events, true);
-  }
-  return payload;
-}
-
-function decodePollResults(res: {
-  readonly res: bigint;
-  readonly payload: Uint8Array;
-}): readonly { readonly fd: number; readonly revents: number }[] {
-  const count = Number(res.res);
-  const out: { readonly fd: number; readonly revents: number }[] = [];
-  const rv = new DataView(res.payload.buffer, res.payload.byteOffset, count * 8);
-  for (let i = 0; i < count; i++) {
-    out.push({ fd: rv.getInt32(i * 8, true), revents: rv.getInt32(i * 8 + 4, true) });
-  }
-  return out;
-}
-
 function encodeSockFlags(options?: {
   readonly type?: "stream" | "dgram";
   readonly cloexec?: boolean;
@@ -1635,30 +1638,4 @@ function encodeSockFlags(options?: {
     (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
     (options?.nonBlock ? SockFlagBit.NONBLOCK : 0)
   );
-}
-
-function decodeFdPair(payload: Uint8Array): readonly [number, number] {
-  const v = new DataView(payload.buffer, payload.byteOffset, 8);
-  return [v.getInt32(0, true), v.getInt32(4, true)];
-}
-
-function encodeSendMsgPayload(data: Uint8Array, fds: readonly number[]): Uint8Array {
-  const header = 4 + fds.length * 4;
-  const payload = new Uint8Array(header + data.byteLength);
-  const v = new DataView(payload.buffer);
-  v.setUint32(0, fds.length, true);
-  for (let i = 0; i < fds.length; i++) v.setInt32(4 + i * 4, fds[i]!, true);
-  payload.set(data, header);
-  return payload;
-}
-
-function decodeRecvMsgPayload(payload: Uint8Array): {
-  readonly data: Uint8Array;
-  readonly fds: readonly number[];
-} {
-  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const fdCount = v.getUint32(0, true);
-  const fds: number[] = [];
-  for (let i = 0; i < fdCount; i++) fds.push(v.getInt32(4 + i * 4, true));
-  return { data: payload.slice(4 + fdCount * 4), fds };
 }

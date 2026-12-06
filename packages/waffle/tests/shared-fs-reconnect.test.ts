@@ -1,15 +1,37 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
-import { isVfsIdentityRevoked, type VfsConnection } from "../vfs/runtime-bridge.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import {
+  isVfsIdentityRevoked,
+  laneTargetGeneration,
+  type VfsConnection,
+} from "../vfs/runtime-bridge.js";
 import {
   DoorbellState,
   LaneState,
   VfsGuestClient,
+  VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_DOORBELL_STATE,
+  WORD_GUEST_FRAME_SEQ,
   WORD_REQUEST_INCARNATION,
   WORD_STATE,
 } from "../vfs/transport/index.js";
+import {
+  WORD_ARG0_HI,
+  WORD_ARG0_LO,
+  WORD_ARG1_HI,
+  WORD_ARG1_LO,
+  WORD_ARG2_HI,
+  WORD_ARG2_LO,
+  WORD_AUX_LEN,
+  WORD_CANCEL,
+  WORD_FLAGS,
+  WORD_FRAME_LEN,
+  WORD_OPCODE,
+  WORD_TARGET_GENERATION,
+  storeI64,
+} from "../vfs/transport/lane-layout.js";
 
 /** Fail with `label` if `promise` has not settled within `ms`, instead of a bare test timeout. */
 function hangCap<T>(promise: Promise<T>, label: string, ms = 2000): Promise<T> {
@@ -35,6 +57,40 @@ async function waitForLaneState(sab: SharedArrayBuffer, expected: number): Promi
   const ctrl = new Int32Array(sab, 0, 64);
   while (Atomics.load(ctrl, WORD_STATE) !== expected) {
     await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+/** Publish one blocking pipe read directly on the lane without a guest JS reply waiter. */
+function publishParkedPipeRead(
+  sab: SharedArrayBuffer,
+  port: MessagePort,
+  incarnation: number,
+  fd: number,
+  length: number,
+): void {
+  const ctrl = new Int32Array(sab, 0, 64);
+  const words: readonly (readonly [number, number])[] = [
+    [WORD_OPCODE, VfsOpcode.READ],
+    [WORD_FLAGS, 0],
+    [WORD_FRAME_LEN, 0],
+    [WORD_AUX_LEN, 0],
+    [WORD_CANCEL, 0],
+    [WORD_GUEST_FRAME_SEQ, 0],
+    [WORD_REQUEST_INCARNATION, incarnation],
+  ];
+  for (const [word, value] of words) Atomics.store(ctrl, word, value);
+  storeI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, BigInt(fd));
+  storeI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, 0n);
+  storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, BigInt(length));
+  Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
+  const prev = Atomics.compareExchange(
+    ctrl,
+    WORD_DOORBELL_STATE,
+    DoorbellState.IDLE,
+    DoorbellState.SCHEDULED,
+  );
+  if (prev === DoorbellState.IDLE && Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1) === 0) {
+    port.postMessage(0);
   }
 }
 
@@ -145,10 +201,11 @@ test("reconnecting an idle identity keeps it and serves the new client from inca
 test("reconnecting while the previous client has a read parked hands the lane to the new client", async () => {
   await withFilesystem(async (filesystem) => {
     const identity = filesystem.createIdentity();
-    const first = guestOf(filesystem.connect(identity));
+    const firstConn = filesystem.connect(identity);
+    const first = guestOf(firstConn);
     const [reader, writer] = await hangCap(first.pipe(), "first client's pipe");
-    // Park a blocking pipe read in the kernel, then drop the old client before reconnecting.
-    void first.readv(reader, [new Uint8Array(8)]).catch(() => {});
+    // Park a blocking pipe read in the kernel without a live guest JS waiter, then close and reconnect.
+    publishParkedPipeRead(identity.sab, firstConn.port, 2, reader, 8);
     await hangCap(waitForLaneState(identity.sab, LaneState.IN_PROGRESS), "parked read claimed");
     first.close();
     const second = guestOf(filesystem.connect(identity));
@@ -208,6 +265,135 @@ test("replacement client cannot publish or ring the lane before the Worker ackno
         held.releaseAttach();
         second.close();
       }
+    },
+    { storage: "memory", worker: held.worker },
+  );
+}, 15_000);
+
+test("already-attached async client cancels a read started in the same turn with EINTR", async () => {
+  await withFilesystem(async (filesystem) => {
+    const identity = filesystem.createIdentity();
+    const guest = guestOf(filesystem.connect(identity));
+    try {
+      const [reader] = await hangCap(guest.pipe(), "pipe setup");
+      const pendingRead = guest.readv(reader, [new Uint8Array(1)]);
+      guest.requestCancel();
+      const error = await hangCap(
+        pendingRead.then(
+          () => undefined,
+          (err: unknown) => err,
+        ),
+        "same-turn cancelled read",
+      );
+      expect(error).toBeInstanceOf(VfsErrnoError);
+      expect((error as VfsErrnoError).errno).toBe(Errno.EINTR);
+      expect((await hangCap(guest.stat("/"), "stat after cancel")).kind).toBe("directory");
+    } finally {
+      guest.close();
+    }
+  });
+}, 15_000);
+
+test("requestCancel while waiting on a held attach fails locally with EINTR without touching the lane", async () => {
+  const held = createHeldAttachWorker();
+  await withFilesystem(
+    async (filesystem) => {
+      const identity = filesystem.createIdentity();
+      const ctrl = new Int32Array(identity.sab, 0, 64);
+      const first = guestOf(filesystem.connect(identity));
+      await hangCap(first.mkdir("/cancel-held", 0o755), "first client's mkdir");
+      first.close();
+
+      const attachHeld = held.holdNextAttach();
+      const second = guestOf(filesystem.connect(identity));
+      try {
+        await hangCap(attachHeld, "reconnect attach intercepted");
+        const pending = second.stat("/cancel-held");
+        second.requestCancel();
+        const error = await hangCap(
+          pending.then(
+            () => undefined,
+            (err: unknown) => err,
+          ),
+          "cancel while awaiting held attach",
+        );
+        expect(error).toBeInstanceOf(VfsErrnoError);
+        expect((error as VfsErrnoError).errno).toBe(Errno.EINTR);
+        expect(Atomics.load(ctrl, WORD_CANCEL)).toBe(0);
+        expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+        expect(Atomics.load(ctrl, WORD_DOORBELL_STATE)).toBe(DoorbellState.IDLE);
+        expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(1);
+
+        held.releaseAttach();
+        const stat = await hangCap(second.stat("/cancel-held"), "stat after attach ack");
+        expect(stat.kind).toBe("directory");
+        expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(2);
+      } finally {
+        held.releaseAttach();
+        second.close();
+      }
+    },
+    { storage: "memory", worker: held.worker },
+  );
+}, 15_000);
+
+async function verifyHeldRollover(
+  filesystem: SharedFilesystem,
+  held: ReturnType<typeof createHeldAttachWorker>,
+  identity: ReturnType<SharedFilesystem["createIdentity"]>,
+  seed: number,
+  expectedNext: number,
+  label: string,
+): Promise<void> {
+  const ctrl = new Int32Array(identity.sab, 0, 64);
+  Atomics.store(ctrl, WORD_ATTACH_GENERATION, seed);
+  Atomics.store(ctrl, WORD_TARGET_GENERATION, seed);
+  const attachHeld = held.holdNextAttach();
+  const conn = filesystem.connect(identity);
+  const replacement = guestOf(conn);
+  try {
+    await hangCap(attachHeld, `${label} attach intercepted`);
+    expect(conn.attachGeneration).toBe(expectedNext);
+    expect(laneTargetGeneration(identity.sab)).toBe(expectedNext);
+    let settled = false;
+    const pendingStat = replacement.stat("/rollover").finally(() => {
+      settled = true;
+    });
+    expect(
+      (await hangCap(filesystem.stat("/rollover"), `${label} host stat while held`))?.kind,
+    ).toBe("dir");
+    expect(settled).toBe(false);
+    expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(seed);
+
+    held.releaseAttach();
+    const stat = await hangCap(pendingStat, `${label} replacement stat`);
+    expect(stat.kind).toBe("directory");
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(expectedNext);
+  } finally {
+    held.releaseAttach();
+    replacement.close();
+  }
+}
+
+test("reconnecting across signed Int32 generation rollover (0x7fff_ffff -> -0x8000_0000 and -1 -> 1) succeeds", async () => {
+  const held = createHeldAttachWorker();
+  await withFilesystem(
+    async (filesystem) => {
+      const identity = filesystem.createIdentity();
+      const first = guestOf(filesystem.connect(identity));
+      await hangCap(first.mkdir("/rollover", 0o755), "first client's mkdir");
+      first.close();
+
+      await verifyHeldRollover(
+        filesystem,
+        held,
+        identity,
+        0x7fff_ffff,
+        -0x8000_0000,
+        "0x7fff_ffff -> -0x8000_0000",
+      );
+      await verifyHeldRollover(filesystem, held, identity, -1, 1, "-1 -> 1");
     },
     { storage: "memory", worker: held.worker },
   );

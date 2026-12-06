@@ -52,7 +52,7 @@ export const WORD_REPLY_INCARNATION = 24;
 export const WORD_GUEST_FRAME_SEQ = 25;
 /** Kernel-acknowledged attachment generation; a guest waits until this matches its connection. */
 export const WORD_ATTACH_GENERATION = 26;
-/** Page-assigned latest attachment generation for this lane (monotonic per lane). */
+/** Page-assigned latest attachment generation for this lane (non-zero signed Int32; 0 means unset). */
 export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
@@ -294,4 +294,28 @@ export function wakeLaneWaiters(ctrl: Int32Array): void {
 export function wakeWatchWaiters(ctrl: Int32Array): void {
   Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
   Atomics.notify(ctrl, WORD_WATCH_SEQ);
+}
+
+/** Advance a non-zero signed Int32 attachment generation, wrapping past reserved 0. */
+export function nextAttachGeneration(prev: number): number {
+  const next = ((prev | 0) + 1) | 0;
+  return next === 0 ? 1 : next;
+}
+
+/**
+ * Compare two signed Int32 attachment generations in modular serial-number order.
+ * Zero is reserved for "unacknowledged / no handoff" and always orders before any non-zero value.
+ */
+export function compareAttachGeneration(a: number, b: number): number {
+  const ai = a | 0;
+  const bi = b | 0;
+  if (ai === bi) return 0;
+  if (ai === 0) return -1;
+  if (bi === 0) return 1;
+  return (ai - bi) | 0;
+}
+
+/** Return the newer of two signed Int32 attachment generations. */
+export function maxAttachGeneration(a: number, b: number): number {
+  return compareAttachGeneration(a, b) >= 0 ? a | 0 : b | 0;
 }

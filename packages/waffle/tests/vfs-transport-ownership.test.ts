@@ -410,7 +410,10 @@ test("detachLaneSettled waits for an earlier retired attachment's in-flight task
       caller: ROOT_CALLER,
       attachGeneration: nextGen,
     });
-    const nextStat = next.stat("/dir");
+    const nextStatError = next.stat("/dir").then(
+      () => undefined,
+      (error: unknown) => error,
+    );
 
     let detachResolved = false;
     const detaching = dispatcher.detachLaneSettled(laneId).then(() => {
@@ -422,7 +425,7 @@ test("detachLaneSettled waits for an earlier retired attachment's in-flight task
     hook.release();
     await hangCap(detaching, "detach settled after old task finished");
     expect(await hangCap(reattach, "superseded re-attach settled")).toBe(false);
-    await expect(hangCap(nextStat, "detached replacement fails")).rejects.toBeInstanceOf(
+    expect(await hangCap(nextStatError, "detached replacement fails")).toBeInstanceOf(
       VfsOwnerLostError,
     );
   } finally {
