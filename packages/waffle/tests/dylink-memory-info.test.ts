@@ -67,6 +67,38 @@ test("readDylinkMemoryInfo decodes memory-info alone and alongside skipped subse
     tableSize: 300,
     tableAlignment: 31,
   });
+
+  // High-bit subsection kind (0x80) is a single byte per spec; 5-byte padded LEB128 u32 is valid.
+  const paddedMemorySize = [0x90, 0x80, 0x80, 0x80, 0x00]; // 16
+  const paddedSub1Size = [0x88, 0x80, 0x80, 0x80, 0x00]; // 8
+  const padded = new Uint8Array(
+    [0x80, 1, 0x55, 1].concat(paddedSub1Size, paddedMemorySize, [2, 1, 0]),
+  );
+  expect(readDylinkMemoryInfo(padded)).toEqual({
+    memorySize: 16,
+    memoryAlignment: 2,
+    tableSize: 1,
+    tableAlignment: 0,
+  });
+});
+
+test("readDylinkMemoryInfo throws captured TypeError even if global TypeError is replaced", () => {
+  const OriginalTypeError = globalThis.TypeError;
+  globalThis.TypeError = function FakeTypeError(): never {
+    throw new Error("replacement TypeError must not be called");
+  } as unknown as TypeErrorConstructor;
+  try {
+    let caught: unknown;
+    try {
+      readDylinkMemoryInfo(new Uint8Array([]));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(OriginalTypeError);
+    expect((caught as Error).message).toBe("dylink.0 lacks memory-info");
+  } finally {
+    globalThis.TypeError = OriginalTypeError;
+  }
 });
 
 for (const [label, bytes, pattern] of [

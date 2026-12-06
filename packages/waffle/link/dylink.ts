@@ -67,8 +67,10 @@ export function decodeDylinkMemoryInfo(
   return { memorySize, memoryAlignment, tableSize, tableAlignment };
 }
 
+const NativeTypeError = TypeError;
+
 function failType(message: string): never {
-  throw new TypeError(message);
+  throw new NativeTypeError(message);
 }
 
 /** Reads `memory-info` (subsection 1) from a `dylink.0` payload, skipping other valid subsections. */

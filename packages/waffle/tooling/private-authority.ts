@@ -175,6 +175,7 @@ export const enforcedModules = [
   "core/descriptors.ts",
   "group/member.ts",
   "group/protocol.ts",
+  "link/dylink.ts",
   "proc/abi.ts",
   "proc/access.ts",
   "proc/admission.ts",
