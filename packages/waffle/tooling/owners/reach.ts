@@ -1,15 +1,16 @@
 // Advisory production reachability discovery report.
 // Reuses graph.ts (resolved runtime package exports + Worker/SharedWorker entries) and map.ts
-// (production file inventory) with typescript-api to report:
+// (production and test file inventory) with typescript-api to report:
 // - production files unreachable from resolved runtime exports + Worker entries;
 // - production declarations referenced only from tests/ or unreferenced anywhere.
+// Always computes liveness on the full package graph first, then applies path filters only to the
+// reported findings and summary counts.
 // Discovery report only; never a blocking CI gate or sole authorization to delete code.
 // Usage: bun tooling/owners/reach.ts [--manifest <package.json>] [--json] [path-filter...]
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import ts from "typescript-api";
 import { packageRoots, reachableGraph, type ReachableGraph } from "./graph.ts";
-import { isProduction, packageRoot, productionFiles } from "./map.ts";
+import { isProduction, packageRoot, productionFiles, testFiles } from "./map.ts";
 
 type DeclarationKind =
   | "function"
@@ -58,25 +59,41 @@ export interface ReachReport {
 interface TrackedDecl {
   readonly id: string;
   readonly file: string;
-  readonly absFile: string;
   readonly line: number;
+  readonly start: number;
   readonly name: string;
   readonly kind: DeclarationKind;
   readonly exported: boolean;
   readonly node: ts.Node;
-  readonly nameNode: ts.Node;
   readonly ownerClassId?: string;
   readonly memberName?: string;
+  readonly isStaticMember?: boolean;
   readonly isPrivateMember?: boolean;
 }
 
 interface DeclIndex {
   readonly list: TrackedDecl[];
   readonly byNode: Map<ts.Node, TrackedDecl>;
+  readonly declNameNodes: Set<ts.Node>;
+  readonly classDecls: {
+    readonly classNode: ts.ClassDeclaration;
+    readonly members: TrackedDecl[];
+  }[];
 }
 
 const implicitMemberNames = new Set(["toString", "valueOf", "toJSON", "then", "handleEvent"]);
-const skippedDirs = new Set(["node_modules", "dist", "target"]);
+
+const compilerOptions: ts.CompilerOptions = {
+  target: ts.ScriptTarget.ES2023,
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  allowImportingTsExtensions: true,
+  noEmit: true,
+  skipLibCheck: true,
+  strict: true,
+  types: [],
+  allowJs: false,
+};
 
 function toPosix(path: string): string {
   return path.replaceAll("\\", "/");
@@ -94,21 +111,6 @@ function matchesFilters(path: string, filters: readonly string[]): boolean {
       ? path.startsWith(filter)
       : path === filter || path.startsWith(`${filter}/`),
   );
-}
-
-function walkTestFiles(directory: string, root: string, found: string[]): string[] {
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (skippedDirs.has(entry.name) || entry.name.startsWith(".")) continue;
-    const fullPath = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      walkTestFiles(fullPath, root, found);
-      continue;
-    }
-    const relPath = toPosix(relative(root, fullPath));
-    if (!relPath.endsWith(".ts") || relPath.endsWith(".d.ts")) continue;
-    if (relPath.startsWith("tests/") || relPath.endsWith(".test.ts")) found.push(relPath);
-  }
-  return found;
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -144,70 +146,33 @@ function isPureTypeFile(sourceFile: ts.SourceFile): boolean {
   return sourceFile.statements.length > 0 && sourceFile.statements.every(isTypeOnlyStatement);
 }
 
-function createService(root: string, fileNames: readonly string[]): ts.LanguageService {
-  const snapshots = new Map<string, ts.IScriptSnapshot | undefined>();
-  const host: ts.LanguageServiceHost = {
-    getScriptFileNames: () => Array.from(fileNames),
-    getScriptVersion: () => "1",
-    getScriptSnapshot: (fileName) => {
-      if (snapshots.has(fileName)) return snapshots.get(fileName);
-      let snapshot: ts.IScriptSnapshot | undefined;
-      try {
-        snapshot = ts.ScriptSnapshot.fromString(readFileSync(fileName, "utf8"));
-      } catch {
-        snapshot = undefined;
-      }
-      snapshots.set(fileName, snapshot);
-      return snapshot;
-    },
-    getCurrentDirectory: () => root,
-    getCompilationSettings: () => ({
-      target: ts.ScriptTarget.ES2023,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      allowImportingTsExtensions: true,
-      noEmit: true,
-      skipLibCheck: true,
-      strict: true,
-      types: [],
-      allowJs: false,
-    }),
-    getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
-    fileExists: ts.sys.fileExists,
-    readFile: ts.sys.readFile,
-    readDirectory: ts.sys.readDirectory,
-    directoryExists: ts.sys.directoryExists,
-    getDirectories: ts.sys.getDirectories,
-  };
-  return ts.createLanguageService(host, ts.createDocumentRegistry());
-}
-
 function addDecl(
   index: DeclIndex,
   file: string,
   sourceFile: ts.SourceFile,
   node: ts.Node,
-  nameNode: ts.Node,
+  nameNode: ts.Node | undefined,
   name: string,
   kind: DeclarationKind,
   exported: boolean,
-  extra?: Pick<TrackedDecl, "ownerClassId" | "memberName" | "isPrivateMember">,
+  extra?: Pick<TrackedDecl, "ownerClassId" | "memberName" | "isStaticMember" | "isPrivateMember">,
 ): TrackedDecl {
-  const line = sourceFile.getLineAndCharacterOfPosition(nameNode.getStart(sourceFile)).line + 1;
+  const start = (nameNode ?? node).getStart(sourceFile);
+  const line = sourceFile.getLineAndCharacterOfPosition(start).line + 1;
   const decl: TrackedDecl = {
-    id: `${file}:${line}:${name}`,
+    id: `${file}:${node.getStart(sourceFile)}:${node.getEnd()}`,
     file,
-    absFile: sourceFile.fileName,
     line,
+    start,
     name,
     kind,
     exported,
     node,
-    nameNode,
     ...extra,
   };
   index.list.push(decl);
   index.byNode.set(node, decl);
+  if (nameNode) index.declNameNodes.add(nameNode);
   return decl;
 }
 
@@ -219,6 +184,12 @@ function memberKind(member: ts.ClassElement): "method" | "accessor" | undefined 
   return undefined;
 }
 
+function memberKeyName(member: ts.ClassElement, sourceFile: ts.SourceFile): string | undefined {
+  if (!member.name || ts.isComputedPropertyName(member.name)) return undefined;
+  if (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) return member.name.text;
+  return member.name.getText(sourceFile);
+}
+
 function collectClassMembers(
   index: DeclIndex,
   file: string,
@@ -226,29 +197,90 @@ function collectClassMembers(
   classDecl: ts.ClassDeclaration,
   classRecord: TrackedDecl,
 ): void {
-  const className = classDecl.name?.text;
-  if (!className) return;
+  const members: TrackedDecl[] = [];
+  const methodImpls = new Map<string, TrackedDecl>();
+  const overloadMethods: { readonly member: ts.MethodDeclaration; readonly key: string }[] = [];
+
   for (const member of classDecl.members) {
+    const memberName = memberKeyName(member, sourceFile);
+    if (!memberName || !member.name) continue;
+    const isStaticMember = hasModifier(member, ts.SyntaxKind.StaticKeyword);
+    const key = `${isStaticMember ? "static:" : "inst:"}${memberName}`;
+    if (ts.isMethodDeclaration(member) && !member.body) {
+      overloadMethods.push({ member, key });
+      continue;
+    }
     const kind = memberKind(member);
-    if (!kind || !member.name || ts.isComputedPropertyName(member.name)) continue;
-    const memberName =
-      ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)
-        ? member.name.text
-        : member.name.getText(sourceFile);
+    if (!kind) continue;
     const isPrivateMember =
       ts.isPrivateIdentifier(member.name) || hasModifier(member, ts.SyntaxKind.PrivateKeyword);
-    addDecl(
+    const record = addDecl(
       index,
       file,
       sourceFile,
       member,
       member.name,
-      `${className}.${memberName}`,
+      `${classRecord.name}.${memberName}`,
       kind,
       false,
-      { ownerClassId: classRecord.id, memberName, isPrivateMember },
+      { ownerClassId: classRecord.id, memberName, isStaticMember, isPrivateMember },
     );
+    members.push(record);
+    if (kind === "method") methodImpls.set(key, record);
   }
+
+  for (const { member, key } of overloadMethods) {
+    const impl = methodImpls.get(key);
+    if (!impl) continue;
+    index.byNode.set(member, impl);
+    if (member.name) index.declNameNodes.add(member.name);
+  }
+  index.classDecls.push({ classNode: classDecl, members });
+}
+
+function collectFunctionOrClass(
+  index: DeclIndex,
+  file: string,
+  sourceFile: ts.SourceFile,
+  statement: ts.FunctionDeclaration | ts.ClassDeclaration,
+  exported: boolean,
+  fnImpls: Map<string, TrackedDecl>,
+  fnOverloads: ts.FunctionDeclaration[],
+): void {
+  const isDefault = hasModifier(statement, ts.SyntaxKind.DefaultKeyword);
+  if (ts.isFunctionDeclaration(statement)) {
+    if (!statement.body) {
+      if (statement.name) fnOverloads.push(statement);
+      return;
+    }
+    const name = statement.name?.text ?? (isDefault ? "default" : undefined);
+    if (!name) return;
+    const record = addDecl(
+      index,
+      file,
+      sourceFile,
+      statement,
+      statement.name,
+      name,
+      "function",
+      exported,
+    );
+    if (statement.name) fnImpls.set(statement.name.text, record);
+    return;
+  }
+  const className = statement.name?.text ?? (isDefault ? "default" : undefined);
+  if (!className) return;
+  const record = addDecl(
+    index,
+    file,
+    sourceFile,
+    statement,
+    statement.name,
+    className,
+    "class",
+    exported,
+  );
+  collectClassMembers(index, file, sourceFile, statement, record);
 }
 
 function collectStatementDecls(
@@ -256,19 +288,12 @@ function collectStatementDecls(
   file: string,
   sourceFile: ts.SourceFile,
   statement: ts.Statement,
+  fnImpls: Map<string, TrackedDecl>,
+  fnOverloads: ts.FunctionDeclaration[],
 ): void {
   const exported = hasModifier(statement, ts.SyntaxKind.ExportKeyword);
-  if (ts.isFunctionDeclaration(statement) && statement.name && statement.body) {
-    addDecl(
-      index,
-      file,
-      sourceFile,
-      statement,
-      statement.name,
-      statement.name.text,
-      "function",
-      exported,
-    );
+  if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+    collectFunctionOrClass(index, file, sourceFile, statement, exported, fnImpls, fnOverloads);
     return;
   }
   if (ts.isVariableStatement(statement)) {
@@ -285,20 +310,6 @@ function collectStatementDecls(
         exported,
       );
     }
-    return;
-  }
-  if (ts.isClassDeclaration(statement) && statement.name) {
-    const record = addDecl(
-      index,
-      file,
-      sourceFile,
-      statement,
-      statement.name,
-      statement.name.text,
-      "class",
-      exported,
-    );
-    collectClassMembers(index, file, sourceFile, statement, record);
     return;
   }
   if (ts.isInterfaceDeclaration(statement)) {
@@ -344,17 +355,92 @@ function collectStatementDecls(
 function collectDeclarations(
   program: ts.Program,
   root: string,
-  targetFiles: readonly string[],
+  prodFiles: readonly string[],
 ): DeclIndex {
-  const index: DeclIndex = { list: [], byNode: new Map() };
-  for (const relPath of targetFiles) {
+  const index: DeclIndex = {
+    list: [],
+    byNode: new Map(),
+    declNameNodes: new Set(),
+    classDecls: [],
+  };
+  for (const relPath of prodFiles) {
     const sourceFile = program.getSourceFile(resolve(root, relPath));
     if (!sourceFile) continue;
+    const fnImpls = new Map<string, TrackedDecl>();
+    const fnOverloads: ts.FunctionDeclaration[] = [];
     for (const statement of sourceFile.statements) {
-      collectStatementDecls(index, relPath, sourceFile, statement);
+      collectStatementDecls(index, relPath, sourceFile, statement, fnImpls, fnOverloads);
+    }
+    for (const overload of fnOverloads) {
+      const impl = overload.name ? fnImpls.get(overload.name.text) : undefined;
+      if (!impl) continue;
+      index.byNode.set(overload, impl);
+      if (overload.name) index.declNameNodes.add(overload.name);
     }
   }
   return index;
+}
+
+function collectInheritedMembers(
+  checker: ts.TypeChecker,
+  decls: DeclIndex,
+): Map<ts.Symbol, TrackedDecl[]> {
+  const targets = new Map<ts.Symbol, TrackedDecl[]>();
+  for (const { classNode, members } of decls.classDecls) {
+    if (!classNode.heritageClauses || members.length === 0) continue;
+    const baseTypes = collectBaseTypes(checker, classNode.heritageClauses);
+    if (baseTypes.length === 0) continue;
+    for (const member of members) {
+      if (member.isStaticMember || member.isPrivateMember || !member.memberName) continue;
+      linkInheritedMember(baseTypes, member, targets);
+    }
+  }
+  return targets;
+}
+
+function collectBaseTypes(
+  checker: ts.TypeChecker,
+  clauses: ts.NodeArray<ts.HeritageClause>,
+): ts.Type[] {
+  const seen = new Set<ts.Type>();
+  const queue: ts.Type[] = [];
+  for (const clause of clauses) {
+    for (const expr of clause.types) {
+      const type = checker.getTypeAtLocation(expr);
+      if (!seen.has(type)) {
+        seen.add(type);
+        queue.push(type);
+      }
+    }
+  }
+  for (let index = 0; index < queue.length; index += 1) {
+    const baseType = queue[index]!;
+    if (!baseType.isClassOrInterface()) continue;
+    for (const parent of checker.getBaseTypes(baseType)) {
+      if (seen.has(parent)) continue;
+      seen.add(parent);
+      queue.push(parent);
+    }
+  }
+  return queue;
+}
+
+function linkInheritedMember(
+  baseTypes: readonly ts.Type[],
+  member: TrackedDecl,
+  targets: Map<ts.Symbol, TrackedDecl[]>,
+): void {
+  if (!member.memberName) return;
+  for (const baseType of baseTypes) {
+    const prop = baseType.getProperty(member.memberName);
+    if (!prop) continue;
+    let list = targets.get(prop);
+    if (!list) {
+      list = [];
+      targets.set(prop, list);
+    }
+    list.push(member);
+  }
 }
 
 function collectPublicExportNodes(
@@ -376,17 +462,6 @@ function collectPublicExportNodes(
     }
   }
   return nodes;
-}
-
-function nodeAt(sourceFile: ts.SourceFile, pos: number): ts.Node {
-  let found: ts.Node = sourceFile;
-  const visit = (node: ts.Node) => {
-    if (pos < node.getStart(sourceFile) || pos >= node.getEnd()) return;
-    found = node;
-    ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(sourceFile, visit);
-  return found;
 }
 
 function findOwnerDecl(
@@ -412,6 +487,81 @@ function refContext(node: ts.Node): "import" | "export" | "use" {
   return "use";
 }
 
+function isIife(fn: ts.FunctionExpression | ts.ArrowFunction): boolean {
+  let current: ts.Node = fn;
+  while (current.parent && ts.isParenthesizedExpression(current.parent)) {
+    current = current.parent;
+  }
+  return Boolean(
+    current.parent && ts.isCallExpression(current.parent) && current.parent.expression === current,
+  );
+}
+
+function isDeferredBoundary(node: ts.Node): boolean {
+  if (ts.isTypeNode(node)) return true;
+  if (
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  ) {
+    return true;
+  }
+  if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return !isIife(node);
+  if (ts.isPropertyDeclaration(node)) return !hasModifier(node, ts.SyntaxKind.StaticKeyword);
+  return false;
+}
+
+function isEagerCallExpr(node: ts.Node): boolean {
+  return (
+    ts.isCallExpression(node) ||
+    ts.isNewExpression(node) ||
+    ts.isTaggedTemplateExpression(node) ||
+    ts.isAwaitExpression(node)
+  );
+}
+
+function isEagerInitializerRef(node: ts.Node, owner: TrackedDecl | undefined): boolean {
+  let current: ts.Node | undefined = node;
+  let sawEagerCall = false;
+  let inStaticBlock = false;
+  while (current && !ts.isSourceFile(current)) {
+    if (isDeferredBoundary(current)) return false;
+    if (isEagerCallExpr(current)) sawEagerCall = true;
+    if (ts.isClassStaticBlockDeclaration(current)) inStaticBlock = true;
+    current = current.parent;
+  }
+  if (!owner) return true;
+  return inStaticBlock || sawEagerCall;
+}
+
+function isSkippedReferenceNode(node: ts.Identifier | ts.PrivateIdentifier): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+  if (ts.isLabeledStatement(parent) && parent.label === node) return true;
+  if (ts.isBreakOrContinueStatement(parent) && parent.label === node) return true;
+  if (ts.isBindingElement(parent)) {
+    // Only the property key of an object binding element references a property on the RHS type.
+    if (!ts.isObjectBindingPattern(parent.parent)) return true;
+    const keyNode = parent.propertyName ?? parent.name;
+    return keyNode !== node;
+  }
+  if (
+    (ts.isParameter(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isTypeParameterDeclaration(parent)) &&
+    parent.name === node
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isTypeDecl(decl: TrackedDecl): boolean {
   return decl.kind === "type" || decl.kind === "interface";
 }
@@ -431,28 +581,27 @@ interface RefGraph {
   readonly testRefs: Map<string, Set<string>>;
 }
 
-interface ClassifyEnv {
-  readonly root: string;
-  readonly program: ts.Program;
-  readonly service: ts.LanguageService;
+interface WalkEnv {
+  readonly checker: ts.TypeChecker;
   readonly decls: DeclIndex;
+  readonly inheritedTargets: ReadonlyMap<ts.Symbol, readonly TrackedDecl[]>;
   readonly graph: ReachableGraph;
   readonly entryRoots: ReadonlySet<string>;
-  readonly prodSet: ReadonlySet<string>;
+  readonly refs: RefGraph;
 }
 
 function seedPublicAndImplicitRoots(
-  env: ClassifyEnv,
+  decls: DeclIndex,
   publicNodes: ReadonlySet<ts.Node>,
   refs: RefGraph,
 ): void {
   const publicClassIds = new Set<string>();
-  for (const decl of env.decls.list) {
+  for (const decl of decls.list) {
     if (!publicNodes.has(decl.node)) continue;
     refs.liveRoots.add(decl.id);
     if (decl.kind === "class") publicClassIds.add(decl.id);
   }
-  for (const decl of env.decls.list) {
+  for (const decl of decls.list) {
     if (!decl.ownerClassId) continue;
     if (!decl.isPrivateMember && publicClassIds.has(decl.ownerClassId)) {
       refs.liveRoots.add(decl.id);
@@ -463,59 +612,123 @@ function seedPublicAndImplicitRoots(
   }
 }
 
-function recordReference(
-  env: ClassifyEnv,
-  decl: TrackedDecl,
-  ref: ts.ReferencedSymbolEntry,
-  refs: RefGraph,
-): void {
-  if (ref.isDefinition) return;
-  const refRel = toPosix(relative(env.root, ref.fileName));
-  if (refRel.startsWith("tests/") || refRel.endsWith(".test.ts")) {
-    addSetEntry(refs.testRefs, decl.id, refRel);
-    return;
+function resolveNodeSymbol(
+  checker: ts.TypeChecker,
+  node: ts.Identifier | ts.PrivateIdentifier,
+): ts.Symbol | undefined {
+  const parent = node.parent;
+  if (parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node) {
+    return checker.getShorthandAssignmentValueSymbol(parent);
   }
-  if (!env.prodSet.has(refRel)) return;
-  const refFile = env.program.getSourceFile(ref.fileName);
-  if (!refFile) return;
-  const node = nodeAt(refFile, ref.textSpan.start);
-  const context = refContext(node);
-  if (context === "import") return;
+  if (parent && ts.isBindingElement(parent) && ts.isObjectBindingPattern(parent.parent)) {
+    const patternType = checker.getTypeAtLocation(parent.parent);
+    return patternType.getProperty(node.text);
+  }
+  return checker.getSymbolAtLocation(node);
+}
+
+function resolveTargetDecls(
+  env: WalkEnv,
+  node: ts.Identifier | ts.PrivateIdentifier,
+): TrackedDecl[] {
+  let sym = resolveNodeSymbol(env.checker, node);
+  if (!sym) return [];
+  if (sym.flags & ts.SymbolFlags.Alias) {
+    sym = env.checker.getAliasedSymbol(sym);
+  }
+  const found: TrackedDecl[] = [];
+  for (const declaration of sym.getDeclarations() ?? []) {
+    const hit = env.decls.byNode.get(declaration);
+    if (hit) found.push(hit);
+  }
+  const inherited = env.inheritedTargets.get(sym);
+  if (inherited) {
+    for (const target of inherited) found.push(target);
+  }
+  return found;
+}
+
+function recordProductionUse(
+  env: WalkEnv,
+  relPath: string,
+  node: ts.Node,
+  context: "export" | "use",
+  target: TrackedDecl,
+): void {
   if (context === "export") {
-    if (env.entryRoots.has(refRel)) refs.liveRoots.add(decl.id);
+    if (env.entryRoots.has(relPath)) env.refs.liveRoots.add(target.id);
     return;
   }
   const owner = findOwnerDecl(node, env.decls.byNode);
-  if (owner) {
-    if (owner.id !== decl.id) addSetEntry(refs.edges, owner.id, decl.id);
+  if (owner?.id === target.id) return;
+  if (env.graph.files.has(relPath) && !isTypeDecl(target) && isEagerInitializerRef(node, owner)) {
+    env.refs.liveRoots.add(target.id);
     return;
   }
-  const reachableSet = isTypeDecl(decl) ? env.graph.allFiles : env.graph.files;
-  if (reachableSet.has(refRel)) refs.liveRoots.add(decl.id);
+  if (owner) {
+    addSetEntry(env.refs.edges, owner.id, target.id);
+    return;
+  }
+  const reachableSet = isTypeDecl(target) ? env.graph.allFiles : env.graph.files;
+  if (reachableSet.has(relPath)) env.refs.liveRoots.add(target.id);
 }
 
-function findDeclReferences(env: ClassifyEnv, decl: TrackedDecl): ts.ReferencedSymbol[] {
-  const sourceFile = env.program.getSourceFile(decl.absFile);
-  if (!sourceFile) return [];
-  try {
-    return env.service.findReferences(decl.absFile, decl.nameNode.getStart(sourceFile)) ?? [];
-  } catch {
-    return [];
+function scanReferenceNode(env: WalkEnv, node: ts.Node, relPath: string, fromTest: boolean): void {
+  if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) return;
+  if (env.decls.declNameNodes.has(node) || isSkippedReferenceNode(node)) return;
+  const context = refContext(node);
+  if (context === "import") return;
+  for (const target of resolveTargetDecls(env, node)) {
+    if (fromTest) addSetEntry(env.refs.testRefs, target.id, relPath);
+    else recordProductionUse(env, relPath, node, context, target);
   }
 }
 
-function buildReferenceGraph(env: ClassifyEnv): RefGraph {
+function scanSourceFile(
+  env: WalkEnv,
+  sourceFile: ts.SourceFile,
+  relPath: string,
+  fromTest: boolean,
+): void {
+  const visit = (node: ts.Node): void => {
+    scanReferenceNode(env, node, relPath, fromTest);
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(sourceFile, visit);
+}
+
+function buildReferenceGraph(
+  program: ts.Program,
+  root: string,
+  allProd: readonly string[],
+  allTests: readonly string[],
+  decls: DeclIndex,
+  graph: ReachableGraph,
+  entryRoots: ReadonlySet<string>,
+): RefGraph {
+  const checker = program.getTypeChecker();
   const refs: RefGraph = {
     liveRoots: new Set(),
     edges: new Map(),
     testRefs: new Map(),
   };
-  const publicNodes = collectPublicExportNodes(env.program, env.root, env.entryRoots);
-  seedPublicAndImplicitRoots(env, publicNodes, refs);
-  for (const decl of env.decls.list) {
-    for (const symbol of findDeclReferences(env, decl)) {
-      for (const ref of symbol.references) recordReference(env, decl, ref, refs);
-    }
+  const publicNodes = collectPublicExportNodes(program, root, entryRoots);
+  seedPublicAndImplicitRoots(decls, publicNodes, refs);
+  const env: WalkEnv = {
+    checker,
+    decls,
+    inheritedTargets: collectInheritedMembers(checker, decls),
+    graph,
+    entryRoots,
+    refs,
+  };
+  for (const relPath of allProd) {
+    const sourceFile = program.getSourceFile(resolve(root, relPath));
+    if (sourceFile) scanSourceFile(env, sourceFile, relPath, false);
+  }
+  for (const relPath of allTests) {
+    const sourceFile = program.getSourceFile(resolve(root, relPath));
+    if (sourceFile) scanSourceFile(env, sourceFile, relPath, true);
   }
   return refs;
 }
@@ -561,52 +774,25 @@ function compareFindings(left: DeclarationFinding, right: DeclarationFinding): n
   return left.name.localeCompare(right.name);
 }
 
-export function analyzeReachability(options: ReachOptions = {}): ReachReport {
-  const manifestPath = resolve(options.manifestPath ?? join(packageRoot, "package.json"));
-  const root = dirname(manifestPath);
-  const filters = (options.filters ?? []).map(normalizeFilter).filter((value) => value.length > 0);
-
-  const exportRoots = packageRoots(manifestPath).filter(isProduction).sort();
-  const graph = reachableGraph(exportRoots, root);
-  const entryRoots = new Set(exportRoots.concat(graph.workers));
-
-  const allProd = productionFiles(root).map(toPosix).sort();
-  const prodSet = new Set(allProd);
-  const targetFiles = allProd.filter((path) => matchesFilters(path, filters));
-  const testFiles = walkTestFiles(root, root, []);
-
-  const programFiles = allProd.concat(testFiles).map((path) => resolve(root, path));
-  const service = createService(root, programFiles);
-  const program = service.getProgram();
-  if (!program) throw new Error(`reach: failed to build TypeScript program for ${manifestPath}`);
-
-  const unreachableFiles = findUnreachableFiles(program, root, targetFiles, graph);
-  const decls = collectDeclarations(program, root, targetFiles);
-  const env: ClassifyEnv = {
-    root,
-    program,
-    service,
-    decls,
-    graph,
-    entryRoots,
-    prodSet,
-  };
-  const refs = buildReferenceGraph(env);
-  const live = propagate(refs.liveRoots, refs.edges);
-
-  const deadEdges = new Map<string, Set<string>>();
-  for (const [from, targets] of refs.edges) {
-    if (live.has(from)) continue;
-    deadEdges.set(from, targets);
-  }
-  const directTestSeeds = Array.from(refs.testRefs.keys()).filter((id) => !live.has(id));
-  const testReached = propagate(directTestSeeds, deadEdges);
-
+function partitionFindings(
+  decls: readonly TrackedDecl[],
+  live: ReadonlySet<string>,
+  testReached: ReadonlySet<string>,
+  testRefs: ReadonlyMap<string, ReadonlySet<string>>,
+  filters: readonly string[],
+): {
+  readonly checked: number;
+  readonly testOnly: DeclarationFinding[];
+  readonly unreferenced: DeclarationFinding[];
+} {
+  let checked = 0;
   const testOnly: DeclarationFinding[] = [];
   const unreferenced: DeclarationFinding[] = [];
-  for (const decl of decls.list) {
+  for (const decl of decls) {
+    if (!matchesFilters(decl.file, filters)) continue;
+    checked += 1;
     if (live.has(decl.id)) continue;
-    const directTests = Array.from(refs.testRefs.get(decl.id) ?? []).sort();
+    const directTests = Array.from(testRefs.get(decl.id) ?? []).sort();
     if (testReached.has(decl.id)) {
       testOnly.push({
         file: decl.file,
@@ -630,8 +816,39 @@ export function analyzeReachability(options: ReachOptions = {}): ReachReport {
   }
   testOnly.sort(compareFindings);
   unreferenced.sort(compareFindings);
+  return { checked, testOnly, unreferenced };
+}
 
-  const liveCount = decls.list.length - testOnly.length - unreferenced.length;
+export function analyzeReachability(options: ReachOptions = {}): ReachReport {
+  const manifestPath = resolve(options.manifestPath ?? join(packageRoot, "package.json"));
+  const root = dirname(manifestPath);
+  const filters = (options.filters ?? []).map(normalizeFilter).filter((value) => value.length > 0);
+
+  const exportRoots = packageRoots(manifestPath).filter(isProduction).sort();
+  const graph = reachableGraph(exportRoots, root);
+  const entryRoots = new Set(exportRoots.concat(graph.workers));
+
+  const allProd = productionFiles(root).sort();
+  const allTests = testFiles(root).sort();
+  const programFiles = allProd.concat(allTests).map((path) => resolve(root, path));
+  const program = ts.createProgram(programFiles, compilerOptions);
+
+  const decls = collectDeclarations(program, root, allProd);
+  const refs = buildReferenceGraph(program, root, allProd, allTests, decls, graph, entryRoots);
+  const live = propagate(refs.liveRoots, refs.edges);
+  const directTestSeeds = Array.from(refs.testRefs.keys()).filter((id) => !live.has(id));
+  const testReached = propagate(directTestSeeds, refs.edges);
+
+  const targetFiles = allProd.filter((path) => matchesFilters(path, filters));
+  const unreachableFiles = findUnreachableFiles(program, root, targetFiles, graph);
+  const { checked, testOnly, unreferenced } = partitionFindings(
+    decls.list,
+    live,
+    testReached,
+    refs.testRefs,
+    filters,
+  );
+  const liveCount = checked - testOnly.length - unreferenced.length;
   return {
     manifest: manifestPath,
     filters,
@@ -641,7 +858,7 @@ export function analyzeReachability(options: ReachOptions = {}): ReachReport {
       productionFiles: targetFiles.length,
       reachableFiles: targetFiles.length - unreachableFiles.length,
       unreachableFiles: unreachableFiles.length,
-      declarationsChecked: decls.list.length,
+      declarationsChecked: checked,
       liveDeclarations: liveCount,
       testOnlyDeclarations: testOnly.length,
       unreferencedDeclarations: unreferenced.length,

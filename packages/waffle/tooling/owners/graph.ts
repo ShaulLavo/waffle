@@ -258,5 +258,5 @@ export function reachableGraph(roots: readonly string[], root = packageRoot): Re
 
 /** Files that code loaded from `roots` can load, following every edge that loads code. */
 export function reachableFiles(roots: readonly string[], root = packageRoot): Set<string> {
-  return reachableGraph(roots, root).files;
+  return walkReachable(roots, root, new Map(), false);
 }

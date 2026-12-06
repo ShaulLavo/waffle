@@ -78,16 +78,19 @@ bun run --cwd packages/waffle report:unused:production
 bun run --cwd packages/waffle report:reach [path-filter...] [--json]
 ```
 
-- `report:unused:production` runs Knip in production mode with
-  `tooling/owners/knip-production.ts`, deriving entries dynamically from
-  `tooling/owners/graph.ts` and excluding `tests/`, `tooling/`, `scripts/` and
-  `*.test.ts`. It lists production-only unused files, exports and types.
-- `report:reach` uses `typescript-api` and `tooling/owners/graph.ts` to report
-  production files unreachable from runtime exports and Worker entries, plus
-  production declarations (top-level functions, classes, variables, types and class
-  methods) referenced only from `tests/` or unreferenced anywhere. Pass one or more
-  path filters such as `group/` or `vfs/kernel/` for targeted scans, or `--json` for
-  machine-readable output.
+- `report:unused:production` runs Knip in production mode via
+  `tooling/owners/knip-production.ts`, staging only production files with a
+  stripped manifest and entries derived dynamically from `tooling/owners/graph.ts`
+  so shadowed conditions, `types` targets and excluded directories (`tests/`,
+  `tooling/`, `scripts/`, `*.test.ts`) cannot pull production files into the
+  graph. It lists production-only unused files, exports and types.
+- `report:reach` uses `typescript-api` and `tooling/owners/graph.ts` to compute
+  full-package production reachability from runtime exports and Worker entries,
+  then reports unreachable production files and production declarations (top-level
+  functions, classes, variables, types and class methods) referenced only from
+  `tests/` or unreferenced anywhere. Pass one or more path filters such as `group/`
+  or `vfs/kernel/` to filter the reported subset without changing liveness, or
+  `--json` for machine-readable output.
 
 Both commands are advisory discovery reports. Neither runs in `bun run quality`,
 neither blocks CI, and neither authorizes deleting code without verifying runtime

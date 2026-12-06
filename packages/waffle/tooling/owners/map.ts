@@ -15,18 +15,24 @@ export const productionGlobs: readonly string[] = [
 
 const productionPatterns = productionGlobs.map(globPattern);
 
+const generatedRootDirs = new Set(["node_modules", "dist"]);
+
+function isSkippedDir(relPath: string, name: string): boolean {
+  if (name.startsWith(".")) return true;
+  if (generatedRootDirs.has(name)) return true;
+  return relPath === "network/target";
+}
+
 function walk(directory: string, root: string, files: string[]): string[] {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (
-      entry.name === "node_modules" ||
-      entry.name === "dist" ||
-      entry.name === "target" ||
-      entry.name.startsWith(".")
-    )
-      continue;
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) walk(path, root, files);
-    else files.push(relative(root, path));
+    const relPath = relative(root, path).replaceAll("\\", "/");
+    if (entry.isDirectory()) {
+      if (isSkippedDir(relPath, entry.name)) continue;
+      walk(path, root, files);
+      continue;
+    }
+    files.push(relPath);
   }
   return files;
 }
@@ -36,9 +42,29 @@ export function isProduction(path: string): boolean {
   return productionPatterns.some((pattern) => pattern.test(path));
 }
 
+export function isProductionSourceOrDeclaration(path: string): boolean {
+  if (!path.endsWith(".ts") || path.endsWith(".test.ts")) return false;
+  return productionPatterns.some((pattern) => pattern.test(path));
+}
+
+function isTestFile(path: string): boolean {
+  if (!path.endsWith(".ts") || path.endsWith(".d.ts")) return false;
+  return path.startsWith("tests/") || path.endsWith(".test.ts");
+}
+
+/** Package-relative paths of all non-ignored files in the package directory. */
+export function packageFiles(root = packageRoot): string[] {
+  return walk(root, root, []);
+}
+
 /** Package-relative paths of every production TypeScript file. */
 export function productionFiles(root = packageRoot): string[] {
-  return walk(root, root, []).filter(isProduction);
+  return packageFiles(root).filter(isProduction);
+}
+
+/** Package-relative paths of every test TypeScript file. */
+export function testFiles(root = packageRoot): string[] {
+  return packageFiles(root).filter(isTestFile);
 }
 
 export interface OwnerRow {
