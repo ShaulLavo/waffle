@@ -30,16 +30,23 @@ export function closePort(receiver: MessagePort): void {
 }
 
 export const atomicsOr = Atomics.or;
+export type WaitAsyncResult =
+  | { async: false; value: string }
+  | { async: true; value: Promise<string> };
 export const atomicsWaitAsync = (
   Atomics as unknown as {
-    waitAsync(
-      array: Int32Array,
-      index: number,
-      value: number,
-      timeout?: number,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+    waitAsync(array: Int32Array, index: number, value: number, timeout?: number): WaitAsyncResult;
   }
 ).waitAsync;
+export const hasAtomicsWaitAsync = typeof atomicsWaitAsync === "function";
+export function tryAtomicsWaitAsync(
+  array: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number,
+): WaitAsyncResult | null {
+  return hasAtomicsWaitAsync ? atomicsWaitAsync(array, index, value, timeout) : null;
+}
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
@@ -377,11 +384,11 @@ export const atomicsWaitAsyncBigInt = (
       array: BigInt64Array,
       index: number,
       value: bigint,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+      timeout?: number,
+    ): WaitAsyncResult;
   }
 ).waitAsync;
 
-type WaitAsyncResult = { async: false; value: string } | { async: true; value: Promise<string> };
 const LONGEST_TIMER_MS = 0x7fffffff;
 // The backstop fires just after the native deadline, so the native timeout normally wins.
 const BACKSTOP_GRACE_MS = 2;

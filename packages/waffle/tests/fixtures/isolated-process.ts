@@ -6,8 +6,6 @@ import * as native from "../../proc/intrinsics.ts";
 
 const processRoot = fileURLToPath(new URL("../../proc/", import.meta.url));
 const controlCells = resolve(processRoot, "../core/control/cells.ts");
-const waitAsyncModule = resolve(processRoot, "../memory/wait-async.ts");
-const waitAsyncJsModule = resolve(processRoot, "../memory/wait-async.js");
 const require = createRequire(import.meta.url);
 const modules = readdirSync(processRoot).filter(
   (name) => name.endsWith(".ts") && name !== "intrinsics.ts",
@@ -26,13 +24,31 @@ export async function isolatedProcess() {
     encodeUtf8Prefix: native.encodeUtf8Prefix,
   };
   const intrinsics: Record<string, unknown> = { ...native };
-  for (const key of Object.keys(native)) {
-    if (!key.startsWith("atomics")) continue;
+  const atomicMethod = (key: string): string => {
+    if (key === "atomicsWaitAsyncBigInt") return "waitAsync";
     const suffix = key.slice("atomics".length);
-    const name = suffix[0]!.toLowerCase() + suffix.slice(1);
+    return suffix[0]!.toLowerCase() + suffix.slice(1);
+  };
+  for (const key of Object.keys(native)) {
+    if (!key.startsWith("atomics") || key === "atomicsWaitAsyncFor") continue;
+    const name = atomicMethod(key);
     intrinsics[key] = (...args: unknown[]) =>
       Reflect.apply(Reflect.get(atomics, name), atomics, args);
   }
+  intrinsics.atomicsWaitAsyncFor = native.timedWaitAsync(
+    intrinsics.atomicsWaitAsync as Parameters<typeof native.timedWaitAsync>[0],
+  );
+  intrinsics.tryAtomicsWaitAsync = (
+    array: Int32Array,
+    index: number,
+    value: number,
+    timeout?: number,
+  ) => {
+    const waitAsync: unknown = Reflect.get(atomics, "waitAsync");
+    return typeof waitAsync === "function"
+      ? Reflect.apply(waitAsync, atomics, [array, index, value, timeout])
+      : null;
+  };
   intrinsics.typedArraySubarray = (view: Uint8Array, begin?: number, end?: number) =>
     hooks.typedArraySubarray(view, begin, end);
   intrinsics.typedArrayCopy = (
@@ -70,18 +86,10 @@ export async function isolatedProcess() {
           }));
           build.onResolve({ filter: /^(?:\.\.?\/|\/)/ }, (args) => {
             const path = resolve(args.resolveDir || dirname(args.importer), args.path);
-            return path.startsWith(processRoot) ||
-              path === controlCells ||
-              path === waitAsyncModule ||
-              path === waitAsyncJsModule
+            return path.startsWith(processRoot) || path === controlCells
               ? undefined
               : { path, external: true };
           });
-          build.onLoad({ filter: /\/memory\/wait-async\.ts$/ }, () => ({
-            loader: "ts",
-            contents:
-              "export const waitAsync = __processIntrinsics.atomicsWaitAsync;\nexport const waitAsyncBigInt = __processIntrinsics.atomicsWaitAsyncBigInt;\nexport const isSharedBuffer = __processIntrinsics.isSharedArrayBuffer;\nexport const isNativeInt32Array = __processIntrinsics.isInt32Array;\n",
-          }));
           build.onLoad(
             { filter: /\/proc\/(?:intrinsics\.ts|intrinsics\/core\.ts|intrinsics\/host\.ts)$/ },
             () => ({

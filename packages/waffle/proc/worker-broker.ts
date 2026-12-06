@@ -2,7 +2,7 @@ import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync, isSharedArrayBuffer } from "./intrinsics/host.js";
 import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
@@ -217,7 +217,7 @@ export class WorkerProcessBroker {
             return result;
           }
           // No timeout: completion, cancellation and revocation all notify this word.
-          await waitAsync(wake, 0, expected).value;
+          await atomicsWaitAsync(wake, 0, expected).value;
         }
       } finally {
         stop();
@@ -530,7 +530,7 @@ export class WorkerProcessBroker {
     // Success completes only at the commit, so the successor becomes visible exactly then.
     if (result === 0) this.options.publishExec?.(message.transport);
     if (
-      !isSharedBuffer(message.completion) ||
+      !isSharedArrayBuffer(message.completion) ||
       message.completion.byteLength !== EXEC_COMPLETION_BYTES
     )
       return;
@@ -934,7 +934,7 @@ export class WorkerProcessBroker {
         if (pending === undefined) return false;
         if (pending === 0) return true;
       }
-      await waitAsync(wake, 0, expected).value;
+      await atomicsWaitAsync(wake, 0, expected).value;
     }
   }
   private async rejectSpawn(
