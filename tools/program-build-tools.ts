@@ -83,6 +83,26 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/command-cwd-startup.patch",
   "patches/wasi-libc/process-descriptors.patch",
   "patches/wasi-libc/signals.patch",
+  "patches/wasi-libc/posix-wiring.patch",
+] as const;
+
+/**
+ * setjmp/longjmp as Wasm exceptions in the exnref encoding, the only one Waffle's rewriter
+ * accepts. wasi-sdk's `-wasm-enable-sjlj` alone emits legacy exception handling, which Waffle
+ * refuses at load with ENOEXEC.
+ */
+export const wasiSjljCompileFlags = [
+  "-mllvm",
+  "-wasm-enable-sjlj",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+] as const;
+
+/** The same backend options for code that LTO generates at link time, and libc's setjmp. */
+export const wasiSjljLinkFlags = [
+  "-Wl,-mllvm,-wasm-enable-sjlj",
+  "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+  "-lsetjmp",
 ] as const;
 
 export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
@@ -108,7 +128,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const sysroot = resolve(directory, "sysroot");
   const linker = resolve(sdk, "bin/clang");
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
-  const cLinkFlags = options.commandCwd ? [commandCwdObject] : [];
+  const cFlags: readonly string[] = wasiSjljCompileFlags;
+  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : []).concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
     "link-self-contained=no",
@@ -122,7 +143,9 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     `link-arg=--sysroot=${sysroot}`,
     "-C",
     "link-arg=-Wl,--max-memory=268435456",
-  ].concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : []);
+  ]
+    .concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : [])
+    .concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`]));
   return {
     sdk,
     builder,
@@ -130,17 +153,24 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     sysroot,
     linker,
     commandCwdObject,
+    cFlags,
     cLinkFlags,
     rustflags,
     identity,
   };
 }
 
+/** What a patched sysroot must contain before it is accepted or receipted. */
+const wasiSysrootOutputs = [
+  "libc.a",
+  "waffle-command-cwd.o",
+  "waffle-process.o",
+  "waffle-locks.o",
+] as const;
+
 function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
-  return (
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, "libc.a")) &&
-    existsSync(config.commandCwdObject) &&
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, "waffle-process.o"))
+  return wasiSysrootOutputs.every((name) =>
+    existsSync(resolve(config.sysroot, "lib", wasiTarget, name)),
   );
 }
 
@@ -221,7 +251,9 @@ export function wasiCargoEnvironment(
     // archived-source callers must receive exactly the same final link recipe.
     CARGO_ENCODED_RUSTFLAGS: config.rustflags.join("\x1f"),
     CC_wasm32_wasip1: config.linker,
-    CFLAGS_wasm32_wasip1: `--target=${wasiTarget} --sysroot=${config.sysroot}`,
+    CFLAGS_wasm32_wasip1: [`--target=${wasiTarget}`, `--sysroot=${config.sysroot}`]
+      .concat(config.cFlags)
+      .join(" "),
   };
   delete result.RUSTFLAGS;
   delete result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS;

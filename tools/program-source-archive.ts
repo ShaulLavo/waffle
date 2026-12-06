@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, posix, relative, resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { releaseDownload } from "./ci-release-download.ts";
+import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "./program-build-tools.ts";
 import { transformationSourceIdentity } from "./program-derivation.ts";
 import {
   assertUniqueSpdxComponents,
@@ -42,7 +43,6 @@ import {
   programOptimizationPolicy,
   programOptimizer,
 } from "./program-optimize.ts";
-import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "./program-build-tools.ts";
 
 const localCommandTimeoutMs = 120_000;
 const defaultRepoUpstreamCache = resolve(import.meta.dirname, "../.build/upstream-cache");

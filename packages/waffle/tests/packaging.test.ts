@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network";
 import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build";
-import { assertWasiLibcBuildInputs } from "../tooling/package-inputs";
+import { assertWasiLibcBuildInputs, wasiLibcPatchPaths } from "../tooling/package-inputs";
 import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -87,22 +87,11 @@ test("WASI libc package-input check rejects a missing patch", async () => {
     await mkdir(join(root, "patches/wasi-libc"), { recursive: true });
     expect(() => assertWasiLibcBuildInputs(packageRoot)).not.toThrow();
     await copyFile(join(packageRoot, "scripts/build-wasi-libc.sh"), builder);
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("preopen-scan.patch");
-    await copyFile(
-      join(packageRoot, "patches/wasi-libc/preopen-scan.patch"),
-      join(root, "patches/wasi-libc/preopen-scan.patch"),
-    );
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("command-cwd-startup.patch");
-    await copyFile(
-      join(packageRoot, "patches/wasi-libc/command-cwd-startup.patch"),
-      join(root, "patches/wasi-libc/command-cwd-startup.patch"),
-    );
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("process-descriptors.patch");
-    await copyFile(
-      join(packageRoot, "patches/wasi-libc/process-descriptors.patch"),
-      join(root, "patches/wasi-libc/process-descriptors.patch"),
-    );
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("signals.patch");
+    for (const patch of wasiLibcPatchPaths) {
+      expect(() => assertWasiLibcBuildInputs(root)).toThrow(patch);
+      await copyFile(join(packageRoot, patch), join(root, patch));
+    }
+    expect(() => assertWasiLibcBuildInputs(root)).not.toThrow();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

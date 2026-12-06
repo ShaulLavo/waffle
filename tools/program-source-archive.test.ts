@@ -828,6 +828,8 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
       true,
     );
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-wiring.patch")).toBe(true);
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/command-cwd-startup.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);
@@ -836,6 +838,12 @@ describe("content-addressed corresponding source archive", () => {
     );
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-descriptors.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-wiring.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),

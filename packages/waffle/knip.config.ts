@@ -106,9 +106,10 @@ export default {
         "tests/process-start-browser{,-runner}.ts",
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
-        // The libc process fixture (tooling/test-wasi-libc.ts). Its runner bundles the page.
-        "tests/libc-process-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Libc C fixtures compared with native output (tooling/test-wasi-libc.ts). Its runner
+        // bundles the page.
+        "tests/libc-fixture-browser{,-runner}.ts",
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",

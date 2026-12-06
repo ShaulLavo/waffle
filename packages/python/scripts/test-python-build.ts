@@ -1,4 +1,10 @@
 import { validateProgramDerivation } from "../../../tools/program-derivation.ts";
+import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import {
+  createReceiptedWasiRecipe,
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -16,9 +22,9 @@ import test, { type TestContext } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
   commandHarness,
+  compilePythonWasi,
   familyRecipe,
   familyTargetRoot,
-  pythonBuildRecipe,
   pythonAuditScript,
   pythonHostRunnerTemplate,
   pythonStartupRouteId,
@@ -138,24 +144,61 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
   assert.equal(familyRecipe.waffle, resolve(repositoryRoot, "packages/waffle"));
   assert.equal(familyTargetRoot, resolve(import.meta.dirname, "../.build/python"));
   const source = readFileSync(new URL("./build-python.ts", import.meta.url), "utf8");
-  assert.match(source, /wasiSysrootCommand\(familyRecipe\)/);
+  assert.match(source, /wasiSysrootCommand\(recipe\)/);
   assert.match(
     source,
-    /wasiBuildConfiguration\(\{ \.\.\.familyRecipe, env \}, \{ commandCwd: true \}\)/,
+    /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, \{ commandCwd: true \}\)/,
   );
-  assert.match(source, /verifyWasiGuest\(guest, \{ sdk: config\.sdk, commandCwd: "shared" \}\)/);
-  assert.match(source, /verifyLinkedInventoryArtifacts\(/);
+  assert.match(source, /verifyLinkedInventoryArtifacts/);
   assert.doesNotMatch(source, /\.\/wasi-build\.ts|\.\/verify-wasi-guests\.ts/);
 });
 
-test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", () => {
-  const recipe = pythonBuildRecipe("/sdk34", "/patched-sysroot", {
-    PATH: "/tools",
-    CFLAGS: "foreign flags",
-    LDFLAGS: "foreign link flags",
+test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", async (context) => {
+  const wasiFixture = createReceiptedWasiRecipe({
+    env: {
+      PATH: "/tools",
+      CFLAGS: "foreign flags",
+      LDFLAGS: "foreign link flags",
+    },
+    extraLibraries: [
+      "libwasi-emulated-signal.a",
+      "libwasi-emulated-getpid.a",
+      "libwasi-emulated-process-clocks.a",
+    ],
   });
+  context.after(wasiFixture.cleanup);
+  const calls: Array<{
+    command: string;
+    args: readonly string[];
+    cwd: string | undefined;
+    env: NodeJS.ProcessEnv;
+  }> = [];
+  const verified: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
+  const inventoryChecks: Array<{
+    artifacts: ReadonlyArray<{ readonly routeId: string; readonly wasmPath: string }>;
+    options: { readonly sdk?: string } | undefined;
+  }> = [];
+  const work = resolve(wasiFixture.root, "work");
+  const result = await compilePythonWasi(work, {
+    recipe: wasiFixture.recipe,
+    prepare: async () => ({ source: "/src", initialLib: "/src/Lib" }),
+    execute(command, args, options) {
+      calls.push({ command, args, cwd: options.cwd, env: options.env });
+    },
+    verifier(path, options) {
+      verified.push({ path, options });
+    },
+    verifyInventory(artifacts, options) {
+      inventoryChecks.push({ artifacts, options });
+    },
+  });
+  assert.equal(result.guest, "/src/cross-build/wasm32-wasip1/python.wasm");
+  assert.equal(calls.length, 8);
+  assert.equal(calls[0]?.command, "python3");
+  assert.equal(calls[1]?.command, "flock");
+  const steps = calls.slice(2);
   assert.deepEqual(
-    recipe.map((step) => step.args[0]),
+    steps.map((step) => step.args[3]),
     [
       "configure-build-python",
       "make-build-python",
@@ -165,31 +208,46 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
       "pythoninfo-host",
     ],
   );
-  for (const step of recipe) {
-    assert.equal(step.env.WASI_SDK_PATH, "/sdk34");
+  for (const step of steps) {
+    assert.equal(step.command, "python3");
+    assert.equal(step.cwd, "/src");
+    assert.deepEqual(step.args.slice(0, 3), ["-X", "cpu_count=2", "Platforms/WASI"]);
+    const stageArgs = step.args.slice(3);
+    assert.equal(step.env.WASI_SDK_PATH, wasiFixture.sdk);
     assert.equal(step.env.PATH, "/tools");
-    assert.doesNotMatch(step.args.join(" "), /pthread|emscripten|import-memory|--wasi-sdk/);
-    if (step.args[0] !== "configure-host") {
+    assert.doesNotMatch(stageArgs.join(" "), /pthread|emscripten|import-memory|--wasi-sdk/);
+    if (stageArgs[0] !== "configure-host") {
       assert.equal(step.env.CFLAGS, undefined);
       assert.equal(step.env.CPPFLAGS, undefined);
       assert.equal(step.env.LDFLAGS, undefined);
       continue;
     }
-    assert.deepEqual(step.args, [
+    assert.deepEqual(stageArgs, [
       "configure-host",
       "--host-runner",
       pythonHostRunnerTemplate(),
       "--",
       "--config-cache",
     ]);
-    assert.ok(step.args[2]?.includes(commandHarness));
-    assert.equal(step.env.CFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot -Oz -flto");
-    assert.equal(step.env.CPPFLAGS, "--target=wasm32-wasip1 --sysroot=/patched-sysroot");
+    assert.ok(stageArgs[2]?.includes(commandHarness));
+    const optimized = `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot} -Oz -flto`;
+    assert.equal(step.env.CFLAGS, `${optimized} ${expectedSjljCompileFlags.join(" ")}`);
+    assert.equal(step.env.CPPFLAGS, `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot}`);
+    // LTO generates code at the final link, so the link carries the backend SjLj flags.
     assert.equal(
       step.env.LDFLAGS,
-      `${step.env.CFLAGS} -Wl,--max-memory=268435456 /patched-sysroot/lib/wasm32-wasip1/waffle-command-cwd.o`,
+      `${optimized} -Wl,--max-memory=268435456 ${[wasiFixture.config.commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`,
     );
   }
+  assert.deepEqual(verified, [
+    { path: result.guest, options: { sdk: wasiFixture.sdk, commandCwd: "shared" } },
+  ]);
+  assert.deepEqual(inventoryChecks, [
+    {
+      artifacts: [{ routeId: pythonStartupRouteId, wasmPath: result.guest }],
+      options: { sdk: wasiFixture.sdk },
+    },
+  ]);
 });
 
 test("full initial Lib and actual generated tree are staged with relocatable URLs and byte hashes", (context) => {

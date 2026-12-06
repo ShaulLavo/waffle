@@ -11,12 +11,18 @@ import {
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageProgram, verifyWasiGuest } from "../../../tools/program-build-tools.ts";
+import {
+  stageProgram,
+  verifyWasiGuest,
+  wasiSjljCompileFlags,
+  wasiSjljLinkFlags,
+} from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
+import { rewriteInterrupts } from "../interrupt/rewriter.ts";
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
@@ -78,6 +84,12 @@ function assertCompleted(result: OwnedResult): void {
   assert.equal(result.stopped, false, `stopped before completion\n${result.stderr}`);
   assert.equal(result.exitCode, 0, result.stderr);
 }
+// C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
+const nativeComparedFixtures = ["libc-posix-wiring"] as const;
+// Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
+const sjljFixture = "libc-sjlj";
+const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
+
 const preopenVariants = [
   ["patched", false],
   ["patched", true],
@@ -167,6 +179,8 @@ async function buildFixtures(): Promise<void> {
   ]);
   await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
+  await buildNativeComparedFixtures(sysroot, commandCwdObject);
+  await buildSplitLtoSjljFixtures(sysroot);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -192,10 +206,12 @@ async function buildFixtures(): Promise<void> {
   }
 }
 
-/** The POSIX process fixture for Waffle and natively, plus the stock-WASI close-on-exec control. */
+/** The POSIX process fixture for Waffle and natively, plus the stock-WASI control. */
 async function buildProcessFixtures(sysroot: string): Promise<void> {
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
+  const locksObject = join(sysroot, "lib/wasm32-wasip1/waffle-locks.o");
   assert.ok(existsSync(processObject), `Missing process surface object: ${processObject}`);
+  assert.ok(existsSync(locksObject), `Missing advisory lock object: ${locksObject}`);
   const wasm = [
     join(sdk, "bin/clang"),
     "--target=wasm32-wasip1",
@@ -210,6 +226,7 @@ async function buildProcessFixtures(sysroot: string): Promise<void> {
       "-D_WASI_EMULATED_SIGNAL",
       join(repo, "tests/fixtures/libc-process.c"),
       processObject,
+      locksObject,
       "-o",
       join(root, "libc-process.wasm"),
     ]),
@@ -241,7 +258,9 @@ async function runProcessFixtures(): Promise<void> {
   assert.equal(native.stdout, expected);
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
-    WebAssembly.Module.imports(stock).filter((entry) => entry.module === "runtime_proc"),
+    WebAssembly.Module.imports(stock).filter(
+      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+    ),
     [],
   );
   const control = await capture([
@@ -252,9 +271,140 @@ async function runProcessFixtures(): Promise<void> {
     join(fixtures, "libc-cloexec-stock.wasm"),
   ]);
   assertCompleted(control);
-  assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
+  assert.equal(
+    control.stdout,
+    "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\nF_SETLK: -1 ENOTSUP\nflock: -1 ENOTSUP\n",
+  );
+}
+
+async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
+  for (const name of nativeComparedFixtures) {
+    const source = join(repo, `tests/fixtures/${name}.c`);
+    await run([
+      join(sdk, "bin/clang"),
+      "--target=wasm32-wasip1",
+      `--sysroot=${sysroot}`,
+      "-O2",
+      "-Wall",
+      "-Werror",
+      "-Wl,--max-memory=268435456",
+      source,
+      commandCwdObject,
+      "-o",
+      join(root, `${name}.wasm`),
+    ]);
+    await run([
+      process.env.CC ?? "cc",
+      "-O2",
+      "-Wall",
+      "-Werror",
+      source,
+      "-o",
+      join(root, `${name}-native`),
+    ]);
+  }
+}
+
+/** Whether a module defines a Wasm TAG section or imports a tag: exnref setjmp throws a tag. */
+async function hasExceptionTag(path: string, bytes: Uint8Array<ArrayBuffer>): Promise<boolean> {
+  const imported = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
+    (entry) => String(entry.kind) === "tag",
+  );
+  if (imported) return true;
+  const headers = await capture([join(sdk, "bin/llvm-objdump"), "--section-headers", path]);
+  assertCompleted(headers);
+  return /^\s*\d+\s+TAG\s+[0-9a-f]+/m.test(headers.stdout);
+}
+
+/**
+ * Compiles setjmp code as one -flto object and links both the exnref guest (with the shared
+ * recipe's flags) and the legacy-EH negative control (without `-wasm-use-legacy-eh=false`),
+ * plus the native oracle binary.
+ */
+async function buildSplitLtoSjljFixtures(sysroot: string): Promise<void> {
+  const clang = join(sdk, "bin/clang");
+  const target = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`, "-O2", "-flto"];
+  const source = join(repo, `tests/fixtures/${sjljFixture}.c`);
+  const object = join(root, `${sjljFixture}.o`);
   await run(
-    ["bun", join(repo, "tests/libc-process-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    [clang].concat(target, ["-Wall", "-Werror", "-c"], wasiSjljCompileFlags, [
+      source,
+      "-o",
+      object,
+    ]),
+  );
+  const link = (flags: readonly string[], output: string) =>
+    run([clang].concat(target, ["-Wl,--max-memory=268435456", object], flags, ["-o", output]));
+
+  await link(wasiSjljLinkFlags, join(root, `${sjljFixture}.wasm`));
+  const withoutExnref = wasiSjljLinkFlags.filter(
+    (flag) => flag !== "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+  );
+  assert.equal(withoutExnref.length, wasiSjljLinkFlags.length - 1);
+  await link(withoutExnref, join(root, sjljLegacyArtifact));
+
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    source,
+    "-o",
+    join(root, `${sjljFixture}-native`),
+  ]);
+}
+
+/**
+ * Runs on both cold builds and warm fixture cache hits: verifies the exception tag, modern
+ * exnref acceptance by Waffle's interrupt rewriter, Wasmtime output parity, and rejection of
+ * the cached legacy-EH negative control.
+ */
+async function verifySplitLtoSjljFixtures(): Promise<void> {
+  const guest = join(fixtures, `${sjljFixture}.wasm`);
+  const bytes = readFileSync(guest);
+  assert.ok(await hasExceptionTag(guest, bytes), "the -flto setjmp guest has no exception tag");
+  rewriteInterrupts(bytes);
+  // A second engine runs the exnref longjmp round trip before the browser runs.
+  const wasmtime = await capture([
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    "run",
+    "-W",
+    "exceptions=y",
+    guest,
+  ]);
+  assertCompleted(wasmtime);
+  assert.equal(
+    wasmtime.stdout,
+    readFileSync(join(repo, `tests/fixtures/${sjljFixture}.expected`), "utf8"),
+  );
+
+  const legacy = join(fixtures, sjljLegacyArtifact);
+  assert.throws(() => rewriteInterrupts(readFileSync(legacy)), /legacy EH/);
+}
+
+/** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
+ * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
+async function runNativeComparedFixtures(): Promise<void> {
+  const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
+  for (const name of compared) {
+    const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
+    const cwd = mkdtempSync(join(root, `${name}-native-`));
+    const native = spawnSync(join(fixtures, `${name}-native`), {
+      cwd,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(native.error);
+    assert.equal(native.status, 0, native.stderr);
+    assert.equal(native.stderr, "");
+    assert.equal(native.stdout, expected);
+  }
+  await run(
+    ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
+      ["--fixture", "libc-process"],
+      compared.flatMap((name) => ["--fixture", name]),
+      ["chromium", "firefox", "webkit"],
+    ),
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
   );
 }
@@ -450,7 +600,12 @@ const fixtureNames = [
   "libc-process.wasm",
   "libc-process-native",
   "libc-cloexec-stock.wasm",
-];
+  sjljLegacyArtifact,
+].concat(
+  (nativeComparedFixtures as readonly string[])
+    .concat([sjljFixture])
+    .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
+);
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
   if (fixtures === root) await buildFixtures();
@@ -468,6 +623,10 @@ try {
         wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
       },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
+      {
+        routeId: "waffle-libc-posix-wiring-fixture",
+        wasmPath: join(fixtures, "libc-posix-wiring.wasm"),
+      },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
       {
         routeId: "waffle-libc-cloexec-stock-control",
@@ -530,6 +689,7 @@ try {
     root,
   ]);
   await runProcessFixtures();
+  await verifySplitLtoSjljFixtures();
   for (const guest of [
     "command-cwd-c.wasm",
     "command-cwd-c-opt.wasm",
@@ -539,6 +699,7 @@ try {
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
   }
+  await runNativeComparedFixtures();
   if (cache && fixtures === root) {
     mkdirSync(cache);
     for (const name of fixtureNames) copyFileSync(join(root, name), join(cache, name));
