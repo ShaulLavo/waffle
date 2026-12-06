@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -10,10 +10,9 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { TOML, YAML } from "bun";
+import { YAML } from "bun";
 import { wasiBuildConfiguration } from "../../../tools/program-build-tools.ts";
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts";
 import {
@@ -31,7 +30,6 @@ export interface CoreutilsExecutableFingerprint {
 }
 
 export interface CoreutilsCompilerFingerprint {
-  readonly manifestDir: string;
   readonly command: string;
   readonly version: string;
   readonly sysroot: string;
@@ -52,11 +50,12 @@ export interface CoreutilsStagedKeyToolchains {
     readonly version: string;
     readonly revision: string;
   };
-  readonly compilers: readonly CoreutilsCompilerFingerprint[];
+  readonly compiler: CoreutilsCompilerFingerprint;
   readonly cargo: {
     readonly command: string;
     readonly version: string;
     readonly binarySha256: string;
+    readonly effectiveConfig: unknown;
   };
   readonly wasiSdk: {
     readonly identity: string;
@@ -81,7 +80,6 @@ export interface CoreutilsStagedKeyOptions {
   readonly workflowText?: string;
   readonly toolchains?: CoreutilsStagedKeyToolchains;
   readonly fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
-  readonly cargoConfigs?: readonly { readonly path: string; readonly sha256: string }[];
 }
 
 const buildEnvPattern =
@@ -101,17 +99,6 @@ const requiredProducerAnchors = [
   "build:checksums",
   "build:remaining",
   "staged-cache.ts populate",
-] as const;
-
-const coreutilsManifestDirs = [
-  "packages/coreutils",
-  "packages/coreutils/crates/echo",
-  "packages/coreutils/crates/date",
-  "packages/coreutils/crates/cut",
-  "packages/coreutils/crates/tr",
-  "packages/coreutils/crates/wc",
-  "packages/coreutils/crates/checksums",
-  "packages/coreutils/crates/utilities",
 ] as const;
 
 export const coreutilsStagedTrackedInputPaths = [
@@ -217,12 +204,12 @@ export function extractCoreutilsProducerRecipe(workflowText: string) {
   };
 }
 
-function resolveCommandPath(command: string, cwd: string, env: NodeJS.ProcessEnv): string {
+function resolveCommandPath(command: string, baseDir: string, env: NodeJS.ProcessEnv): string {
   if (isAbsolute(command) || command.includes("/") || command.includes(sep)) {
-    return realpathSync(resolve(cwd, command));
+    return realpathSync(resolve(baseDir, command));
   }
   const located = execFileSync("sh", ["-c", 'command -v "$1"', "sh", command], {
-    cwd,
+    cwd: baseDir,
     env,
     encoding: "utf8",
   }).trim();
@@ -230,129 +217,154 @@ function resolveCommandPath(command: string, cwd: string, env: NodeJS.ProcessEnv
   return realpathSync(located);
 }
 
-function cargoHomeDir(root: string, env: NodeJS.ProcessEnv): string {
-  if (env.CARGO_HOME && env.CARGO_HOME.length > 0) return resolve(root, env.CARGO_HOME);
-  return resolve(env.HOME ?? homedir(), ".cargo");
+function cargoConfigProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, RUSTC_BOOTSTRAP: "1" };
 }
 
-function ancestorChain(startDir: string): string[] {
-  const dirs: string[] = [];
-  let current = resolve(startDir);
-  for (;;) {
-    dirs.push(current);
-    const parent = dirname(current);
-    if (parent === current) return dirs;
-    current = parent;
-  }
-}
-
-function cargoConfigFilesInPrecedence(startDir: string, root: string, env: NodeJS.ProcessEnv): string[] {
-  const candidates: string[] = [];
-  for (const dir of ancestorChain(startDir)) {
-    candidates.push(resolve(dir, ".cargo/config.toml"), resolve(dir, ".cargo/config"));
-  }
-  const cargoHome = cargoHomeDir(root, env);
-  candidates.push(resolve(cargoHome, "config.toml"), resolve(cargoHome, "config"));
-  return candidates.filter((filePath) => existsSync(filePath) && statSync(filePath).isFile());
-}
-
-function readCargoBuildSetting(
-  files: readonly string[],
-  key: "rustc" | "rustc-wrapper" | "rustc-workspace-wrapper",
-): string | undefined {
-  for (const filePath of files) {
-    const parsed: unknown = TOML.parse(readFileSync(filePath, "utf8"));
-    if (!isRecord(parsed) || !isRecord(parsed.build)) continue;
-    const value = parsed.build[key];
-    if (typeof value !== "string") continue;
-    if (value.length === 0 || isAbsolute(value)) return value;
-    if (!value.includes("/") && !value.includes(sep)) return value;
-    const baseDir = dirname(filePath).endsWith(`${sep}.cargo`)
-      ? dirname(dirname(filePath))
-      : dirname(filePath);
-    return resolve(baseDir, value);
-  }
-  return undefined;
-}
-
-function resolveEffectiveCompilerSpec(manifestDir: string, root: string, env: NodeJS.ProcessEnv) {
-  const configFiles = cargoConfigFilesInPrecedence(resolve(root, manifestDir), root, env);
-  const rustc =
-    (env.RUSTC && env.RUSTC.length > 0 ? env.RUSTC : undefined) ??
-    (env.CARGO_BUILD_RUSTC && env.CARGO_BUILD_RUSTC.length > 0
-      ? env.CARGO_BUILD_RUSTC
-      : undefined) ??
-    readCargoBuildSetting(configFiles, "rustc") ??
-    "rustc";
-  const wrapper =
-    env.RUSTC_WRAPPER ??
-    env.CARGO_BUILD_RUSTC_WRAPPER ??
-    readCargoBuildSetting(configFiles, "rustc-wrapper") ??
-    "";
-  const workspaceWrapper =
-    env.RUSTC_WORKSPACE_WRAPPER ??
-    env.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER ??
-    readCargoBuildSetting(configFiles, "rustc-workspace-wrapper") ??
-    "";
-  return {
-    rustc: rustc.length > 0 ? rustc : "rustc",
-    wrapper: wrapper.length > 0 ? wrapper : null,
-    workspaceWrapper: workspaceWrapper.length > 0 ? workspaceWrapper : null,
-  };
-}
-
-function fingerprintWrapper(
-  command: string | null,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): CoreutilsExecutableFingerprint | null {
-  if (!command) return null;
-  const resolved = resolveCommandPath(command, cwd, env);
-  return { command, binarySha256: fileSha256(resolved) };
-}
-
-function measureCompilers(
+function readEffectiveCargoConfig(
+  cargoCommand: string,
   root: string,
   env: NodeJS.ProcessEnv,
-): CoreutilsCompilerFingerprint[] {
-  const probeCache = new Map<
-    string,
-    { version: string; sysroot: string; binarySha256: string; sysrootBinarySha256: string | null }
-  >();
-  return coreutilsManifestDirs.map((manifestDir) => {
-    const spec = resolveEffectiveCompilerSpec(manifestDir, root, env);
-    const rustcPath = resolveCommandPath(spec.rustc, root, env);
-    let probed = probeCache.get(rustcPath);
-    if (!probed) {
-      const version = execFileSync(spec.rustc, ["--version", "--verbose"], {
-        cwd: root,
-        env,
-        encoding: "utf8",
-      }).trim();
-      const sysroot = execFileSync(spec.rustc, ["--print", "sysroot"], {
-        cwd: root,
-        env,
-        encoding: "utf8",
-      }).trim();
-      const sysrootRustc = resolve(sysroot, "bin/rustc");
-      probed = {
-        version,
-        sysroot,
-        binarySha256: fileSha256(rustcPath),
-        sysrootBinarySha256: existsSync(sysrootRustc)
-          ? fileSha256(realpathSync(sysrootRustc))
-          : null,
-      };
-      probeCache.set(rustcPath, probed);
+): unknown {
+  const stdout = execFileSync(
+    cargoCommand,
+    ["-Z", "unstable-options", "config", "get", "--format=json"],
+    { cwd: root, env: cargoConfigProbeEnv(env), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+  );
+  return JSON.parse(stdout);
+}
+
+function parseOriginFromShowOriginLine(line: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let index = 0; index < line.length; index++) {
+    const ch = line[index];
+    if (escaped) {
+      escaped = false;
+      continue;
     }
-    return {
-      manifestDir,
-      command: spec.rustc,
-      ...probed,
-      wrapper: fingerprintWrapper(spec.wrapper, root, env),
-      workspaceWrapper: fingerprintWrapper(spec.workspaceWrapper, root, env),
-    };
-  });
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#") return line.slice(index + 1).trim();
+  }
+  throw new Error(`Missing origin comment in cargo config get --show-origin output: ${line}`);
+}
+
+function cargoOriginBaseDir(origin: string, root: string): string {
+  if (origin.startsWith("environment variable ")) return root;
+  if (origin.startsWith("--config ")) return root;
+  assert.ok(isAbsolute(origin), `Unsupported cargo config origin: ${origin}`);
+  // Cargo resolves relative paths in any config file (`.cargo/config(.toml)`, included files,
+  // or `$CARGO_HOME/config(.toml)`) against `path.parent().parent()` (`Definition::root()`).
+  return dirname(dirname(origin));
+}
+
+function queryCargoBuildProgram(
+  cargoCommand: string,
+  key: "build.rustc" | "build.rustc-wrapper" | "build.rustc-workspace-wrapper",
+  root: string,
+  env: NodeJS.ProcessEnv,
+): { readonly command: string; readonly baseDir: string } | null {
+  const probeEnv = cargoConfigProbeEnv(env);
+  const valueResult = spawnSync(
+    cargoCommand,
+    ["-Z", "unstable-options", "config", "get", "--format=json-value", key],
+    { cwd: root, env: probeEnv, encoding: "utf8" },
+  );
+  if (valueResult.status !== 0) {
+    const stderr = valueResult.stderr ?? "";
+    if (stderr.includes(`config value \`${key}\` is not set`)) return null;
+    throw new Error(`cargo config get ${key} failed (${valueResult.status}): ${stderr}`);
+  }
+  const value: unknown = JSON.parse(valueResult.stdout);
+  assert.equal(typeof value, "string", `Expected string for cargo config ${key}`);
+  if ((value as string).length === 0) return null;
+
+  const originOutput = execFileSync(
+    cargoCommand,
+    ["-Z", "unstable-options", "config", "get", "--show-origin", key],
+    { cwd: root, env: probeEnv, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const firstLine = originOutput.split("\n")[0] ?? "";
+  const origin = parseOriginFromShowOriginLine(firstLine);
+  return { command: value as string, baseDir: cargoOriginBaseDir(origin, root) };
+}
+
+function resolveEffectiveWrapper(
+  envVar: "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER",
+  cargoKey: "build.rustc-wrapper" | "build.rustc-workspace-wrapper",
+  cargoCommand: string,
+  root: string,
+  env: NodeJS.ProcessEnv,
+): CoreutilsExecutableFingerprint | null {
+  const fromEnv = env[envVar];
+  if (fromEnv !== undefined) {
+    if (fromEnv.length === 0) return null;
+    return { command: fromEnv, binarySha256: fileSha256(resolveCommandPath(fromEnv, root, env)) };
+  }
+  const fromCargo = queryCargoBuildProgram(cargoCommand, cargoKey, root, env);
+  if (!fromCargo) return null;
+  const resolved = resolveCommandPath(fromCargo.command, fromCargo.baseDir, env);
+  return { command: fromCargo.command, binarySha256: fileSha256(resolved) };
+}
+
+function measureEffectiveCompiler(
+  cargoCommand: string,
+  root: string,
+  env: NodeJS.ProcessEnv,
+): CoreutilsCompilerFingerprint {
+  const rustcSpec =
+    env.RUSTC && env.RUSTC.length > 0
+      ? { command: env.RUSTC, baseDir: root }
+      : (queryCargoBuildProgram(cargoCommand, "build.rustc", root, env) ?? {
+          command: "rustc",
+          baseDir: root,
+        });
+
+  const rustcPath = resolveCommandPath(rustcSpec.command, rustcSpec.baseDir, env);
+  const execCommand =
+    isAbsolute(rustcSpec.command) ||
+    rustcSpec.command.includes("/") ||
+    rustcSpec.command.includes(sep)
+      ? resolve(rustcSpec.baseDir, rustcSpec.command)
+      : rustcSpec.command;
+  const version = execFileSync(execCommand, ["--version", "--verbose"], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  }).trim();
+  const sysroot = execFileSync(execCommand, ["--print", "sysroot"], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  }).trim();
+  const sysrootRustc = resolve(sysroot, "bin/rustc");
+
+  return {
+    command: rustcSpec.command,
+    version,
+    sysroot,
+    binarySha256: fileSha256(rustcPath),
+    sysrootBinarySha256: existsSync(sysrootRustc) ? fileSha256(realpathSync(sysrootRustc)) : null,
+    wrapper: resolveEffectiveWrapper("RUSTC_WRAPPER", "build.rustc-wrapper", cargoCommand, root, env),
+    workspaceWrapper: resolveEffectiveWrapper(
+      "RUSTC_WORKSPACE_WRAPPER",
+      "build.rustc-workspace-wrapper",
+      cargoCommand,
+      root,
+      env,
+    ),
+  };
 }
 
 function hashSymlinkEntry(
@@ -450,7 +462,7 @@ function measureLiveToolchains(
   return {
     node: measureNodeToolchain(root, env),
     bun: { version: Bun.version, revision: Bun.revision },
-    compilers: measureCompilers(root, env),
+    compiler: measureEffectiveCompiler(cargoCommand, root, env),
     cargo: {
       command: cargoCommand,
       version: execFileSync(cargoCommand, ["--version"], {
@@ -459,6 +471,7 @@ function measureLiveToolchains(
         encoding: "utf8",
       }).trim(),
       binarySha256: fileSha256(cargoPath),
+      effectiveConfig: readEffectiveCargoConfig(cargoCommand, root, env),
     },
     wasiSdk: {
       identity: wasiConfig.identity,
@@ -476,23 +489,6 @@ function measureLiveToolchains(
     clearOracle: clearOracleIdentity(),
     locales: programLocaleImplementation(),
   };
-}
-
-/** Finds and hashes all effective Cargo config files (workspace, ancestors, crate dirs, and CARGO_HOME). */
-export function hashEffectiveCargoConfigs(
-  root: string,
-  env: NodeJS.ProcessEnv,
-): { path: string; sha256: string }[] {
-  const discovered = new Set<string>();
-  for (const filePath of cargoConfigFilesInPrecedence(root, root, env)) discovered.add(filePath);
-  for (const manifestDir of coreutilsManifestDirs) {
-    for (const filePath of cargoConfigFilesInPrecedence(resolve(root, manifestDir), root, env)) {
-      discovered.add(filePath);
-    }
-  }
-  return Array.from(discovered)
-    .toSorted()
-    .map((filePath) => ({ path: filePath, sha256: fileSha256(filePath) }));
 }
 
 function hashTrackedInputs(root: string): { path: string; sha256: string }[] {
@@ -529,7 +525,8 @@ function requiredEnv(env: NodeJS.ProcessEnv, name: string): string {
 
 /**
  * Computes the exact-input Coreutils staged cache key from the workflow producer recipe,
- * live runner and toolchain identities, checkout root, effective Cargo configs and build env, and tracked files.
+ * live runner and toolchain identities, Cargo's effective configuration and compiler, checkout root,
+ * effective build environment, and tracked files.
  */
 export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {}): string {
   const root = realpathSync(resolve(options.root ?? familyRecipe.root));
@@ -553,7 +550,6 @@ export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {})
     workflowProducer: extractCoreutilsProducerRecipe(workflowText),
     toolchains: options.toolchains ?? measureLiveToolchains(root, env),
     effectiveEnv: effectiveBuildEnv(env),
-    cargoConfigs: options.cargoConfigs ?? hashEffectiveCargoConfigs(root, env),
     files: options.fileHashes ?? hashTrackedInputs(root),
   };
 
