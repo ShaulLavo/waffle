@@ -50,6 +50,13 @@ import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -83,8 +90,8 @@ async function fixture(
   scope: "runtime" | "command" = "runtime",
   embedderKernel = false,
 ) {
-  const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
+  const owners: Worker[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -103,9 +110,9 @@ async function fixture(
       this.onmessage?.({ data } as MessageEvent);
     }
   }
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(FakeWorker);
   cleanup.push(() => {
-    globalThis.Worker = previous;
+    restoreWorker();
   });
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
@@ -134,7 +141,11 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
-    processOwnerWorker: ownerWorker(previous),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: {
       connect: (identity, headroom) => fs.connect(identity, headroom),
       connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
@@ -160,8 +171,12 @@ async function fixture(
     });
   }
   cleanup.push(async () => {
-    await broker.dispose().catch(() => {});
-    await fs.dispose();
+    try {
+      await broker.dispose().catch(() => {});
+      await fs.dispose();
+    } finally {
+      for (const owner of owners) owner.terminate();
+    }
   });
   const plain = createWorkerProcessTransport({ identity: identities.buffer, capacity: 64 });
   // A command root owns a transfer buffer its scoped execs hand off and confirm through.

@@ -22,6 +22,7 @@ import {
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { execCallerGuest } from "./exec-guest.js";
 import { installExecNodeWorkers } from "./exec-node-host.js";
+import { onAbandonedTest, realGlobalWorker } from "../helpers/global-worker.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "../owner-page-helpers.js";
 
 const encoder = new TextEncoder();
@@ -160,8 +161,16 @@ export async function runCommandCwdIntegration(
   options: CommandCwdRunOptions,
 ): Promise<CommandCwdRunResult> {
   // The process owner runs as a Web Worker; guests run on the installed Node workers.
-  const owner = ownerWorker(globalThis.Worker);
+  const owners: Worker[] = [];
+  const owner = () => {
+    const worker = ownerWorker(realGlobalWorker)();
+    owners.push(worker);
+    return worker;
+  };
   const restoreWorkers = installExecNodeWorkers();
+  const disarmOwners = onAbandonedTest(() => {
+    for (const worker of owners) worker.terminate();
+  });
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
   const identities = new ProcessIdentityAllocator();
@@ -273,6 +282,7 @@ export async function runCommandCwdIntegration(
       for (const dispose of disposals) dispose();
       reservations.dispose();
       restoreWorkers();
+      disarmOwners();
     }
   }
 }

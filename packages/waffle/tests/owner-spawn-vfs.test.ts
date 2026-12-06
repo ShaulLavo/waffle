@@ -16,9 +16,11 @@ import {
   type OwnerVfsFixture,
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
+useGlobalWorkerRestore();
 
 // §7 owner-spawn checks that need the real kernel: SPAWN_FDS, attachSpawnedLane, procfs and
 // the runtime lane ledger, behind the real page broker and process owner.

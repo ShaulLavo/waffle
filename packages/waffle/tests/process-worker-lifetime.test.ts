@@ -3,7 +3,14 @@ import { createRuntime } from "../runtime.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WorkerProcessClient, createWorkerProcessTransport } from "../proc/worker-client.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 
+useGlobalWorkerRestore();
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
 
 async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void> {
@@ -67,26 +74,39 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
 
 for (const delayed of [false, true])
   test(`stopped process Worker releases launch closures after physical stop, delayed=${delayed}`, async () => {
-    const NativeWorker = globalThis.Worker;
     const workers: Worker[] = [];
+    const allWorkers: Worker[] = [];
     const stopping = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    globalThis.Worker = class extends NativeWorker {
-      private readonly processWorker: boolean;
-      constructor(url: string | URL, options?: WorkerOptions) {
-        super(url, options);
-        this.processWorker = String(url) === workerUrl;
-        if (this.processWorker) workers.push(this);
-      }
-      override async terminate(): Promise<void> {
-        if (this.processWorker && delayed) {
-          stopping.resolve();
-          await release.promise;
+    const restoreWorker = swapGlobalWorker(
+      class extends realGlobalWorker {
+        private readonly processWorker: boolean;
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          allWorkers.push(this);
+          this.processWorker = String(url) === workerUrl;
+          if (this.processWorker) workers.push(this);
         }
-        await super.terminate();
-      }
-    };
+        override async terminate(): Promise<void> {
+          if (this.processWorker && delayed) {
+            stopping.resolve();
+            await release.promise;
+          }
+          await super.terminate();
+        }
+      },
+    );
     let runtime: ReturnType<typeof createRuntime> | undefined;
+    const stopAllWorkers = () =>
+      Promise.all(
+        allWorkers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+      );
+    const disarm = onAbandonedTest(async () => {
+      restoreWorker();
+      release.resolve();
+      await stopAllWorkers();
+      await runtime?.dispose().catch(() => {});
+    });
     try {
       runtime = createRuntime({
         workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
@@ -108,12 +128,13 @@ for (const delayed of [false, true])
       expect(workers[0]!.onmessage).toBeNull();
       expect(workers[0]!.onerror).toBeNull();
     } finally {
-      globalThis.Worker = NativeWorker;
+      restoreWorker();
       release.resolve();
       try {
         await runtime?.dispose();
       } finally {
-        await Promise.all(workers.map((worker) => worker.terminate()));
+        await stopAllWorkers();
+        disarm();
       }
     }
   });
