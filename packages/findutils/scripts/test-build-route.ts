@@ -73,10 +73,8 @@ test("find and xargs use separate catalog transactions with exact bins, SjLj fla
       assert.ok(rustflags.includes(`link-arg=${flag}`), flag);
     }
     assert.equal(invocation.env.CC_wasm32_wasip1, fixture.config.linker);
-    assert.ok(
-      (invocation.env.CFLAGS_wasm32_wasip1 ?? "").includes(expectedSjljCompileFlags.join(" ")),
-      invocation.env.CFLAGS_wasm32_wasip1,
-    );
+    const cflags = invocation.env.CFLAGS_wasm32_wasip1 ?? "";
+    assert.ok(cflags.includes(expectedSjljCompileFlags.join(" ")), cflags);
   }
   assert.deepEqual(
     checks,

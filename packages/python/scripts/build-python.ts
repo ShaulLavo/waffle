@@ -43,10 +43,10 @@ const waffleSourceRoot = resolve(repositoryRoot, "packages/waffle");
 export const pythonStartupRouteId = "python-cpython-c" as const;
 export const commandHarness = resolve(repositoryRoot, "tools/program-wasi-command.ts");
 export const nodeWorkerHost = resolve(root, "test/node-worker-host.ts");
-export const familyRecipe = {
+export const familyRecipe: WasiBuildRecipe = {
   root: repositoryRoot,
   waffle: waffleSourceRoot,
-} satisfies WasiBuildRecipe;
+};
 const buildPrefix = "cross-build/wasm32-wasip1";
 
 export function pythonHostRunnerTemplate(
