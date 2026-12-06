@@ -1446,9 +1446,25 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     expect(selected("coreutils", path), path).toBe(true);
   }
 
+  const stagedRestore = programsSteps.find((step) => step.id === "coreutils-staged");
+  expect(stagedRestore?.uses).toBe("actions/cache/restore@v4");
+  expect(stagedRestore?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(stagedRestore?.with).path).toBe("${{ runner.temp }}/coreutils-staged");
+  expect(record(stagedRestore?.with)["restore-keys"]).toBeUndefined();
+  expect(record(stagedRestore?.with).key).toBe("${{ steps.coreutils-staged-key.outputs.key }}");
+  const stagedSave = programsSteps.find(
+    (step) =>
+      step.uses === "actions/cache/save@v4" &&
+      record(step.with).path === "${{ runner.temp }}/coreutils-staged",
+  );
+  expect(stagedSave?.if).toBe(
+    "success() && needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(record(stagedSave?.with).key).toBe(record(stagedRestore?.with).key);
+
   const checksumCache = programsSteps.find((step) => step.id === "checksum-cache");
   expect(checksumCache?.if).toBe(
-    "needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'",
+    "(needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'",
   );
   const checksumDiscard = programsSteps.findIndex(
     (step) => step.name === "Discard a generated source restored from a different checksum recipe",
@@ -1469,6 +1485,9 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     ),
   ).toHaveLength(1);
 
+  const restoreIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("staged-cache.ts restore"),
+  );
   const echoIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
   );
@@ -1481,20 +1500,36 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   const checksumsIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:checksums"),
   );
-  const remainingIndex = programsSteps.findIndex(
-    (step) => step.name === "Build remaining coreutils, pack and qualify packed worker cwd",
+  const remainingIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:remaining"),
   );
-  const remainingStep = programsSteps[remainingIndex];
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils");
+  const populateIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("staged-cache.ts populate"),
+  );
+  const packStep = programsSteps[packIndex];
 
+  expect(restoreIndex).toBeGreaterThan(0);
+  expect(programsSteps[restoreIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit == 'true'",
+  );
+  expect(echoIndex).toBeGreaterThan(restoreIndex);
   expect(remainingIndex).toBeGreaterThan(echoIndex);
   expect(remainingIndex).toBeGreaterThan(utilitiesIndex);
   expect(remainingIndex).toBeGreaterThan(clearIndex);
   expect(remainingIndex).toBeGreaterThan(checksumsIndex);
-  expect(remainingStep?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
-  expect(record(remainingStep?.env).CLEAR_SCRATCH_ROOT).toBe("${{ runner.temp }}");
-  expect(record(remainingStep?.env).PROGRAM_CONSUMER_SCRATCH).toBe("${{ runner.temp }}");
-  expect(String(remainingStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/coreutils build:remaining",
+  expect(packIndex).toBeGreaterThan(remainingIndex);
+  expect(populateIndex).toBeGreaterThan(packIndex);
+  expect(programsSteps[remainingIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(programsSteps[populateIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(packStep?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(packStep?.env).CLEAR_SCRATCH_ROOT).toBe("${{ runner.temp }}");
+  expect(record(packStep?.env).PROGRAM_CONSUMER_SCRATCH).toBe("${{ runner.temp }}");
+  expect(String(packStep?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/coreutils notices",
     "pack_output=$(bun run --cwd packages/coreutils pack)",
     "printf '%s\\n' \"$pack_output\"",

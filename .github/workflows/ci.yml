@@ -1144,8 +1144,28 @@ jobs:
         run: |
           node packages/coreutils/scripts/prepare-utilities-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
+      - name: Compute exact-input coreutils staged cache key
+        if: needs.artifacts.outputs.coreutils == 'true'
+        id: coreutils-staged-key
+        env:
+          INPUT_HASH: ${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', '.github/actions/program-optimizer/action.yml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-symbols.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/program-locales/**', 'packages/program-support/**', 'packages/process-consumer/**', 'packages/coreutils/Cargo.toml', 'packages/coreutils/package.json', 'packages/coreutils/package-artifacts.json', 'packages/coreutils/programs.provisional.json', 'packages/coreutils/sources.lock.json', 'packages/coreutils/src/**', 'packages/coreutils/crates/**', 'packages/coreutils/vendor/**', 'packages/coreutils/clear/**', 'packages/coreutils/provenance/**', 'packages/coreutils/scripts/**') }}
+        run: |
+          set -euo pipefail
+          test -n "${ImageOS:-}"
+          test -n "${ImageVersion:-}"
+          test -n "$INPUT_HASH"
+          clear_identity=$(node packages/coreutils/scripts/build-clear.ts --identity)
+          test -n "$clear_identity"
+          echo "key=${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-${ImageVersion}-sdk34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4-coreutils-staged-v1-${clear_identity}-${INPUT_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true'
+        id: coreutils-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/coreutils-staged
+          key: ${{ steps.coreutils-staged-key.outputs.key }}
       - uses: actions/cache@v4
-        if: needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'
+        if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: checksum-cache
         with:
           path: |
@@ -1155,7 +1175,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
       - name: Discard a generated source restored from a different checksum recipe
-        if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.checksum-cache.outputs.cache-hit != 'true'
+        if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.checksum-cache.outputs.cache-hit != 'true'
         run: rm -rf packages/coreutils/.sources/checksums
       - name: Fetch locked Cargo sources for coreutils checksums
         if: needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'
@@ -1503,7 +1523,19 @@ jobs:
           pack_output=$(bun run --cwd packages/findutils pack)
           printf '%s\n' "$pack_output"
           FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts
-      - name: Build and qualify coreutils echo with the same-run xargs artifact
+      - name: Verify and restore staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node packages/coreutils/scripts/staged-cache.ts restore "$RUNNER_TEMP/coreutils-staged"
+      - name: Build coreutils echo
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils build:echo
+      - name: Qualify coreutils echo with the same-run xargs artifact
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -1512,7 +1544,6 @@ jobs:
           ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
         run: |
           bun run --cwd packages/coreutils test:echo:types
-          bun run --cwd packages/coreutils build:echo
           bun run --cwd packages/coreutils test:echo:wasi
           bun packages/coreutils/scripts/echo-artifact.ts
       - uses: actions/upload-artifact@v4
@@ -1523,7 +1554,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Cache upstream coreutils utilities build outputs
-        if: needs.artifacts.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: utilities-cache
         uses: actions/cache@v4
         with:
@@ -1534,17 +1565,22 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
       - name: Discard a generated source restored from a different utilities recipe
-        if: needs.artifacts.outputs.coreutils == 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
         run: rm -rf packages/coreutils/.sources/utilities
-      - name: Build and qualify upstream cat, mkdir, seq, tail and head
+      - name: Build upstream cat, mkdir, seq, tail and head
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils build:utilities
+      - name: Qualify upstream cat, mkdir, seq, tail and head
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
-        run: |
-          bun run --cwd packages/coreutils build:utilities
-          bun run --cwd packages/coreutils test:utilities:wasi
+        run: bun run --cwd packages/coreutils test:utilities:wasi
       - name: Compute pinned ncurses 6.6 native oracle identity
         if: needs.artifacts.outputs.coreutils == 'true'
         id: clear-oracle-identity
@@ -1555,17 +1591,19 @@ jobs:
         with:
           path: .build/clear
           key: ${{ runner.os }}-${{ runner.arch }}-ncurses-6.6-clear-v1-${{ steps.clear-oracle-identity.outputs.key }}
-      - name: Build coreutils clear
+      - name: Check coreutils clear types and source
         if: needs.artifacts.outputs.coreutils == 'true'
+        run: |
+          bun run --cwd packages/coreutils test:clear:types
+          bun run --cwd packages/coreutils test:clear:source
+      - name: Build coreutils clear
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
-        run: |
-          bun run --cwd packages/coreutils test:clear:types
-          bun run --cwd packages/coreutils test:clear:source
-          bun run --cwd packages/coreutils build:clear
+        run: bun run --cwd packages/coreutils build:clear
 
       # coreutils-checksums
       - name: Identify the pinned GNU checksum source and native toolchain
@@ -1595,7 +1633,7 @@ jobs:
           GNU_CHECKSUM_ORACLE_ROOT: ${{ github.workspace }}/.build/gnu-checksum-native-oracle
         run: node packages/coreutils/scripts/build-native-checksum-oracle.ts --verify-only
       - name: Build the nine checksum guests once through the existing leaf route
-        if: needs.artifacts.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         run: bun run --cwd packages/coreutils build:checksums
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -1622,7 +1660,15 @@ jobs:
             .build/gnu-checksum-native-oracle/metadata.json
           if-no-files-found: error
           retention-days: 7
-      - name: Build remaining coreutils, pack and qualify packed worker cwd
+      - name: Build remaining coreutils
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils build:remaining
+      - name: Pack and qualify coreutils
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -1631,7 +1677,6 @@ jobs:
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
         run: |
-          bun run --cwd packages/coreutils build:remaining
           bun run --cwd packages/coreutils notices
           pack_output=$(bun run --cwd packages/coreutils pack)
           printf '%s\n' "$pack_output"
@@ -1640,8 +1685,19 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
+      - name: Populate and verify staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node packages/coreutils/scripts/staged-cache.ts populate "$RUNNER_TEMP/coreutils-staged"
 
       # Caches are saved last, once every gate above has passed.
+      - name: Save validated coreutils staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/coreutils-staged
+          key: ${{ steps.coreutils-staged-key.outputs.key }}
       - name: Save only a validated curl oracle after the job passes
         if: success() && needs.artifacts.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

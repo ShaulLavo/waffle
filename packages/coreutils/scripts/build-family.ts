@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import {
   stageProgram,
@@ -34,6 +35,10 @@ export interface BuildOptions {
   locales?: typeof prepareProgramLocales;
 }
 
+export function cargoJobs(): string {
+  return String(Math.max(1, Math.min(4, availableParallelism())));
+}
+
 export function buildFamilyPackages(args: readonly string[], options: BuildOptions = {}) {
   const execute = options.execute ?? execFileSync;
   const environment = options.environment ?? wasiBuildEnvironment;
@@ -49,7 +54,7 @@ export function buildFamilyPackages(args: readonly string[], options: BuildOptio
     wasiTarget,
     "--manifest-path",
     resolve(packageRoot, "Cargo.toml"),
-    "-j2",
+    `-j${cargoJobs()}`,
   ].concat(args);
   const flagsEnv = { ...env, CARGO_ENCODED_RUSTFLAGS: encoded.join("\x1f") };
   const program = options.localeProgram;

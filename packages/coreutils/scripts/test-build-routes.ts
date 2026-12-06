@@ -12,7 +12,7 @@ import type {
 } from "../../../tools/program-build-tools.ts";
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts";
 import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts";
-import { buildFamilyPrograms } from "./build-family.ts";
+import { buildFamilyPrograms, cargoJobs } from "./build-family.ts";
 import { buildWc } from "./build-wc.ts";
 import type { prepareProgramLocales } from "../../../tools/program-locales/prepare.ts";
 import {
@@ -78,7 +78,7 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     "wasm32-wasip1",
     "--manifest-path",
     resolve(packageRoot, "Cargo.toml"),
-    "-j2",
+    `-j${cargoJobs()}`,
   ]);
   assert.equal(calls[0].env.CARGO_ENCODED_RUSTFLAGS, "fixture-flags");
   assert.equal(checks.length, 10);

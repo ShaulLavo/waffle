@@ -56,14 +56,22 @@ test("echo-only changes select a same-run xargs producer without repeating its u
   const xargsSuite = gateSteps.find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
-  const echoStep = gateSteps.find((step) => String(step.run ?? "").includes("build:echo"));
-  assert.ok(xargsBuild && xargsSuite && echoStep);
+  const echoBuild = gateSteps.find((step) => String(step.run ?? "").includes("build:echo"));
+  const echoQualify = gateSteps.find((step) =>
+    String(step.run ?? "").includes("echo-artifact.ts"),
+  );
+  assert.ok(xargsBuild && xargsSuite && echoBuild && echoQualify);
   assert.equal(xargsBuild.if, "needs.artifacts.outputs.xargs_or_echo == 'true'");
   assert.equal(xargsSuite.if, "needs.artifacts.outputs.findutils == 'true'");
-  assert.equal(echoStep.if, "needs.artifacts.outputs.coreutils == 'true'");
-  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(echoStep));
   assert.equal(
-    record(echoStep.env).ECHO_XARGS_ARTIFACT,
+    echoBuild.if,
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  assert.equal(echoQualify.if, "needs.artifacts.outputs.coreutils == 'true'");
+  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(echoBuild));
+  assert.ok(gateSteps.indexOf(echoBuild) < gateSteps.indexOf(echoQualify));
+  assert.equal(
+    record(echoQualify.env).ECHO_XARGS_ARTIFACT,
     "${{ github.workspace }}/.build/xargs-process-input",
   );
   assert.ok(String(xargsBuild.run).includes("xargs-artifact.ts .build/xargs-process-input"));
@@ -79,7 +87,7 @@ test("echo-only changes select a same-run xargs producer without repeating its u
     "echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
   );
   assert.equal(record(echoUpload.with)["if-no-files-found"], "error");
-  assert.ok(gateSteps.indexOf(echoStep) < gateSteps.indexOf(echoUpload));
+  assert.ok(gateSteps.indexOf(echoQualify) < gateSteps.indexOf(echoUpload));
   const suite = steps(producer).find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
