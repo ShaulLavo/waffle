@@ -120,12 +120,12 @@ function withBootstrapClaims(expected: string[]) {
       );
   return events.sort();
 }
-/** Nine reply words and four private futex-record words replace the original five replies. */
+/** Nine reply words, four private futex-record words and one startup-revocation word replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
   const oldReply = '"initial":20,"maximum":20,"growable":false';
   expect(expected.filter((event) => event.includes(oldReply))).toHaveLength(2);
   return expected
-    .map((event) => event.replace(oldReply, '"initial":52,"maximum":52,"growable":false'))
+    .map((event) => event.replace(oldReply, '"initial":56,"maximum":56,"growable":false'))
     .sort();
 }
 /** Reused pipe registry cells: 65,536 cells replace 1,048,576 append-only ones. */

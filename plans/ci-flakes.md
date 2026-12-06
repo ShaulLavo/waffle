@@ -920,3 +920,30 @@ timeout under load plausible, but that is not proven.
 
 Other test files swap `globalThis.Worker` the same way and restore it only in `finally`. They have
 the same hang after a timeout. A shared restore mechanism for them is the next change.
+
+## Firefox queue-anchors exit never proven, 2026-12-05
+
+Status: Fixed.
+
+`packages/waffle/tests/running-member-reuse-browser-runner.ts chromium firefox` failed with
+`queue-anchors 1: 1 exits never proven` in the "Browser and libc" job of run 47523863090
+(job 145688098325) on PR 1006. Firefox proved 5 of 6 exits; the sixth ran into the 10 s cap with
+its thread stopped and the exit not counted as unprovable.
+
+Cause: the member's worker reported its Web Lock client id on its private port and started guest
+code at once. Firefox routes a transferred port through its parent process, while the worker's
+own `postMessage` goes straight to the page, so the report can arrive after the page has
+terminated the worker and released the incarnation, which closes the port and drops it. Pinned to
+2 cores with 4 busy loops, the report arrived after the worker's "running" message in 113 of 200
+Firefox runs (up to 51 ms later) and 0 of 200 Chromium runs. Without the id the owner counts every
+client's queued requests on the anchors, so the attacker that queues on both and stays kept the
+exit unproven.
+
+Fix: the owner acknowledges the report on the port, and `holdMemberLifetime` waits for that before
+any guest code. That covers every member that reached guest code; a member stopped before the
+owner read its id never ran guest code, and its exit can still wait on another client's queued
+anchor requests, which only withholds its pages longer. The `queue-anchors` case now queues before the worker starts, so the page never
+yields between "running" and the stop. With that case and main's `group/` code, Firefox failed 50
+of 60 runs under the same load, each with no client id at the stop; with the fix 0 of 120 Firefox
+and 0 of 120 Chromium runs failed. Two unit cases in `tests/memory-group-exit-lock.test.ts` fail
+on the old code and pass with the fix.

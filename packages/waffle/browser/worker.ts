@@ -1168,7 +1168,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const settings = executorStartupOptions(context);
     if (!settings) return;
     const { env, namespaces } = settings;
-    groupMember = await attachGroupMember(req, checkActive, runtime);
+    groupMember = await attachGroupMember(req, checkActive, cancellation.signal, runtime);
     startStep(memorySampler, "group-joined");
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
@@ -1557,6 +1557,7 @@ const noGroup: GroupAttachment = {
 async function attachGroupMember(
   req: RuntimeWorkerRequest,
   checkActive: () => void,
+  signal: AbortSignal,
   runtime: typeof import("../proc/worker-client.js") | null,
 ): Promise<GroupAttachment> {
   if (!req.memoryGroup) return noGroup;
@@ -1566,7 +1567,13 @@ async function attachGroupMember(
     throw new ExecutableFormatError("memory group members load through waffle/link plans");
   const { createGroupMember, holdMemberLifetime } = await import("../group/member.js");
   // Before any guest code: the owner reuses this member's pages only once these prove its exit.
-  await holdMemberLifetime(req.memoryGroup);
+  // A cancelled startup unwinds as the outcome it claimed, like any other startup step.
+  try {
+    await holdMemberLifetime(req.memoryGroup, signal);
+  } catch (error) {
+    checkActive();
+    throw error;
+  }
   const transport = req.runtimeProcess;
   return createGroupMember(req.memoryGroup, {
     checkActive,
