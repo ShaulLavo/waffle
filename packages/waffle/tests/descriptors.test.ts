@@ -399,4 +399,208 @@ for (const method of ["inherit", "restore"] as const) {
     expect(installed.references).toBe(1);
     expect(incoming.references).toBe(1);
   });
+  test(`${method} releases both descriptions when the replaced binding's close hook throws`, () => {
+    const table = new DescriptorTable();
+    let incomingReleased = 0;
+    let replacedReleased = 0;
+    const incoming = pipeDescription(() => {
+      incomingReleased++;
+    });
+    const replaced = pipeDescription(() => {
+      replacedReleased++;
+    });
+    const sourceFd = table.addAt(0, incoming, rights);
+    table.addAt(9, replaced, rights);
+    table.setOnClose(() => {
+      throw new Error("close hook failed");
+    });
+    expect(() => table[method](9, table.get(sourceFd)!)).toThrow("close hook failed");
+    expect(table.get(9)).toBeUndefined();
+    expect(replaced.references).toBe(0);
+    expect(replacedReleased).toBe(1);
+    expect(incoming.references).toBe(1);
+    expect(incomingReleased).toBe(0);
+    table.setOnClose(undefined);
+    table.dispose();
+    expect(incoming.references).toBe(0);
+    expect(incomingReleased).toBe(1);
+  });
+  test(`${method} releases the incoming retain when the replaced binding's release throws`, () => {
+    const table = new DescriptorTable();
+    let incomingReleased = 0;
+    let replacedReleased = 0;
+    const incoming = pipeDescription(() => {
+      incomingReleased++;
+    });
+    const replaced = pipeDescription(() => {
+      replacedReleased++;
+      throw new Error("release failed");
+    });
+    const sourceFd = table.addAt(0, incoming, rights);
+    table.addAt(9, replaced, rights);
+    expect(() => table[method](9, table.get(sourceFd)!)).toThrow("release failed");
+    expect(table.get(9)).toBeUndefined();
+    expect(replaced.references).toBe(0);
+    expect(replacedReleased).toBe(1);
+    expect(incoming.references).toBe(1);
+    table.dispose();
+    expect(incoming.references).toBe(0);
+    expect(incomingReleased).toBe(1);
+  });
+  test(`${method} surfaces close, replaced-release, and rollback-release errors without leaking`, () => {
+    const table = new DescriptorTable();
+    let incomingReleased = 0;
+    let replacedReleased = 0;
+    const incoming = pipeDescription(() => {
+      incomingReleased++;
+      throw new Error("incoming release failed");
+    });
+    const replaced = pipeDescription(() => {
+      replacedReleased++;
+      throw new Error("replaced release failed");
+    });
+    table.addAt(9, replaced, rights);
+    table.setOnClose(() => {
+      throw new Error("close hook failed");
+    });
+    let thrown: unknown;
+    try {
+      table[method](9, {
+        description: incoming,
+        resource: incoming.resource,
+        rightsBase: rights.rightsBase,
+        rightsInheriting: rights.rightsInheriting,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AggregateError);
+    const outer = thrown instanceof AggregateError ? thrown.errors : [];
+    expect(outer.length).toBe(2);
+    expect(outer[0]).toBeInstanceOf(AggregateError);
+    const inner = outer[0] instanceof AggregateError ? outer[0].errors : [];
+    expect(inner.map((error: Error) => error.message)).toEqual([
+      "close hook failed",
+      "replaced release failed",
+    ]);
+    expect(outer[1]).toBeInstanceOf(Error);
+    expect((outer[1] as Error).message).toBe("incoming release failed");
+    expect(table.get(9)).toBeUndefined();
+    expect(replaced.references).toBe(0);
+    expect(replacedReleased).toBe(1);
+    expect(incoming.references).toBe(0);
+    expect(incomingReleased).toBe(1);
+  });
+  test(`${method} preserves a competing target installed before a throwing close hook`, () => {
+    const table = new DescriptorTable();
+    const incoming = pipeDescription();
+    const replaced = pipeDescription();
+    const installed = pipeDescription();
+    const sourceFd = table.addAt(0, incoming, rights);
+    table.addAt(9, replaced, rights);
+    table.setOnClose(() => {
+      table.setOnClose(undefined);
+      table.addAt(9, installed, rights);
+      throw new Error("close hook failed");
+    });
+    expect(() => table[method](9, table.get(sourceFd)!)).toThrow("close hook failed");
+    expect(table.get(9)!.description).toBe(installed);
+    expect(installed.references).toBe(1);
+    expect(replaced.references).toBe(0);
+    expect(incoming.references).toBe(1);
+    table.dispose();
+    expect(installed.references).toBe(0);
+    expect(incoming.references).toBe(0);
+  });
 }
+test("close and dispose drop descriptions even when the close hook throws", () => {
+  const table = new DescriptorTable();
+  let firstReleased = 0;
+  let secondReleased = 0;
+  const first = pipeDescription(() => {
+    firstReleased++;
+    throw new Error("first release failed");
+  });
+  const second = pipeDescription(() => {
+    secondReleased++;
+  });
+  const fd1 = table.add(first, rights);
+  table.add(second, rights);
+  table.setOnClose(() => {
+    throw new Error("close hook failed");
+  });
+  let closeError: unknown;
+  try {
+    table.close(fd1);
+  } catch (error) {
+    closeError = error;
+  }
+  expect(closeError).toBeInstanceOf(AggregateError);
+  const closeMessages =
+    closeError instanceof AggregateError
+      ? closeError.errors.map((error: Error) => error.message)
+      : [];
+  expect(closeMessages).toEqual(["close hook failed", "first release failed"]);
+  expect(first.references).toBe(0);
+  expect(firstReleased).toBe(1);
+  let disposeError: unknown;
+  try {
+    table.dispose();
+  } catch (error) {
+    disposeError = error;
+  }
+  expect(disposeError).toBeInstanceOf(AggregateError);
+  const disposeMessages =
+    disposeError instanceof AggregateError
+      ? disposeError.errors.map((error: Error) => error.message)
+      : [];
+  expect(disposeMessages).toEqual(["close hook failed"]);
+  expect(second.references).toBe(0);
+  expect(secondReleased).toBe(1);
+});
+test("renumber releases the replaced binding when the close hook throws or reenters", () => {
+  const table = new DescriptorTable();
+  let movedReleased = 0;
+  let replacedReleased = 0;
+  const moved = pipeDescription(() => {
+    movedReleased++;
+  });
+  const replaced = pipeDescription(() => {
+    replacedReleased++;
+  });
+  const from = table.add(moved, rights);
+  const to = table.add(replaced, rights);
+  table.setOnClose(() => {
+    throw new Error("close hook failed");
+  });
+  expect(() => table.renumber(from, to)).toThrow("close hook failed");
+  expect(table.get(from)).toBeUndefined();
+  expect(table.get(to)!.description).toBe(moved);
+  expect(replaced.references).toBe(0);
+  expect(replacedReleased).toBe(1);
+  expect(moved.references).toBe(1);
+  table.setOnClose(undefined);
+  table.dispose();
+  expect(moved.references).toBe(0);
+  expect(movedReleased).toBe(1);
+
+  const reentrant = new DescriptorTable();
+  const source = pipeDescription();
+  const target = pipeDescription();
+  const reopened = pipeDescription();
+  const reFrom = reentrant.add(source, rights);
+  const reTo = reentrant.add(target, rights);
+  reentrant.setOnClose(() => {
+    reentrant.setOnClose(undefined);
+    reentrant.close(reTo);
+    reentrant.addAt(reFrom, reopened, rights);
+  });
+  expect(reentrant.renumber(reFrom, reTo)).toBe(true);
+  expect(target.references).toBe(0);
+  expect(source.references).toBe(0);
+  expect(reentrant.get(reTo)).toBeUndefined();
+  expect(reentrant.get(reFrom)!.description).toBe(reopened);
+  expect(reopened.references).toBe(1);
+  reentrant.dispose();
+  expect(reopened.references).toBe(0);
+});
