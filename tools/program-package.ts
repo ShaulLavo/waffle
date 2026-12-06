@@ -17,7 +17,7 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
 import { stripWasmNames } from "./program-build-tools.ts";
 import { programSymbolsReference } from "./program-symbols.ts";
-import { wasiLibcLicenseTexts } from "./program-notices.ts";
+import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts";
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -178,9 +178,6 @@ function packedMembers(archive: string): string[] {
     .map((member) => member.slice("package/".length));
 }
 
-/** Packed files that carry license or notice text, the ones a reader is pointed at. */
-export const noticeFile = /(?:^|\/)(?:[^/]*NOTICES?[^/]*|licenses\/[^/]+\.txt)$/i;
-
 /**
  * Every WASI program links wasi-libc, so an archive that ships one must ship the pinned wasi-libc
  * license texts verbatim in a notice file. It reads the archive, not the recipe: `files` rules
@@ -190,24 +187,18 @@ export function assertPackedWasiLibcNotice(
   archive: string,
   members: readonly string[] = packedMembers(archive),
 ): void {
-  if (!members.some((member) => member.endsWith(".wasm"))) return;
+  if (!members.some((member) => wasmFile.test(member))) return;
   const notices = members
     .filter((member) => noticeFile.test(member))
-    .map((member) =>
-      execFileSync("tar", ["-xOf", archive, `package/${member}`], {
+    .map((member) => ({
+      path: member,
+      text: execFileSync("tar", ["-xOf", archive, `package/${member}`], {
         encoding: "utf8",
         stdio: "pipe",
         maxBuffer: 256 * 1024 * 1024,
       }),
-    );
-  const missing = wasiLibcLicenseTexts()
-    .filter(({ text }) => !notices.some((notice) => notice.includes(text)))
-    .map(({ sourcePath }) => sourcePath);
-  assert.equal(
-    missing.length,
-    0,
-    `Packed Wasm program lacks the wasi-libc notice for: ${missing.join(" ")}`,
-  );
+    }));
+  wasiLibcNoticePaths(notices, "Packed Wasm program");
 }
 
 function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<string> } {
