@@ -5,10 +5,7 @@ import { writeResult } from "../../testing/page-runner/result-file.js";
 import { swiftShaderArgs } from "../gpu-browser-qualification.js";
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
-import {
-  PlaywrightDriver,
-  scriptProbeLimitMs,
-} from "../../testing/page-runner/playwright-driver.js";
+import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -508,20 +505,28 @@ test.each(["confirmed", "failed"])(
 );
 
 for (const late of [false, true]) {
-  test(`an answer past its owner's deadline ${late ? "and the probe bound marks" : "but within the probe bound keeps"} the driver ${late ? "uncertain" : "certain"}`, async () => {
+  test(`a short owner deadline ${late ? "still times out after" : "does not race"} the probe bound`, async () => {
     const raw = Promise.withResolvers<unknown>();
     const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline");
     Reflect.set(driver, "page", { evaluate: () => raw.promise });
     try {
-      await expect(
-        driver.script("return true;", new AbortController().signal, performance.now() + 20),
-      ).rejects.toMatchObject({ name: "WebDriverError", code: "script timeout" });
-      expect(driver.uncertain).toBe(false);
-      if (!late) raw.resolve(JSON.stringify({ value: true }));
-      await Bun.sleep(10);
-      const settledBy = performance.now() + scriptProbeLimitMs + 2000;
-      while (driver.uncertain !== late && performance.now() < settledBy) await Bun.sleep(25);
-      expect(driver.uncertain).toBe(late);
+      const pending = driver.script(
+        "return true;",
+        new AbortController().signal,
+        performance.now() + 20,
+      );
+      if (!late) {
+        await Bun.sleep(40);
+        raw.resolve(JSON.stringify({ value: true }));
+        expect(await pending).toBe(true);
+        expect(driver.uncertain).toBe(false);
+        return;
+      }
+      await expect(pending).rejects.toMatchObject({
+        name: "WebDriverError",
+        code: "script timeout",
+      });
+      expect(driver.uncertain).toBe(true);
     } finally {
       raw.resolve(null);
     }
