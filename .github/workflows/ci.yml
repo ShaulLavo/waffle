@@ -1672,6 +1672,14 @@ jobs:
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
+            git_browser:
+              - ".github/workflows/ci.yml"
+              - "packages/git/package.json"
+              - "packages/git/src/**"
+              - "packages/git/scripts/build-git.ts"
+              - "packages/git/scripts/patch-git-source.ts"
+              - "packages/git/scripts/test-git-six-browser.ts"
+              - "packages/git/tests/browser/**"
       - name: Resolve browser and libc checks
         id: select
         env:
@@ -1679,6 +1687,7 @@ jobs:
           PATHS_OUTCOME: ${{ steps.paths.outcome }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
+          P_GIT_BROWSER: ${{ steps.paths.outputs.git_browser }}
         run: |
           set -euo pipefail
           fallback=false
@@ -1687,40 +1696,44 @@ jobs:
           fi
           browser=$([[ "$fallback" == true || "$P_BROWSER" != false ]] && echo true || echo false)
           libc=$([[ "$fallback" == true || "$P_LIBC" == true ]] && echo true || echo false)
+          git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" == true ]] && echo true || echo false)
           libc_or_browser=$([[ "$libc" == true || "$browser" == true ]] && echo true || echo false)
+          runtime_prep=$([[ "$libc_or_browser" == true || "$git_browser" == true ]] && echo true || echo false)
           {
             echo "browser=$browser"
+            echo "git_browser=$git_browser"
             echo "libc=$libc"
             echo "libc_or_browser=$libc_or_browser"
+            echo "runtime_prep=$runtime_prep"
             echo "need_wasi_sdk=$libc_or_browser"
           } | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/release-downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - uses: ./.github/actions/setup-tools
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         with:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: "26.12.1"
       - name: Restore Bun package downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
       - name: Install shared network artifact
         id: network-artifact
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         uses: actions/download-artifact@v4
         with:
           name: waffle-network-artifact
           path: packages/waffle/browser/net
       - name: Verify exact-input network artifact before installation
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - name: Install native relay fixture
         if: steps.select.outputs.browser == 'true'
         uses: actions/download-artifact@v4
@@ -1734,7 +1747,7 @@ jobs:
           chmod +x "$binary"
           echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run prepare:package
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - uses: actions/cache@v4
         id: sdk
         if: steps.select.outputs.need_wasi_sdk == 'true'
@@ -1888,7 +1901,7 @@ jobs:
 
       # Browser matrix (all runtime + reporter checks on this same runner).
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1896,15 +1909,22 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: steps.select.outputs.runtime_prep == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      - name: Check Git's lazy backend loading in Chromium
+        if: steps.select.outputs.git_browser == 'true'
+        env:
+          GIT_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/git build
+          bun run --cwd packages/git test:browser:api
       # The libc gate runs its process fixture on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: steps.select.outputs.libc == 'true'

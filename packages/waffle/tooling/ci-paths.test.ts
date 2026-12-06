@@ -92,7 +92,141 @@ test("CI runs core, browser and relay-server in parallel after shared artifacts,
   expect(browserSteps.indexOf(record(browserPaths))).toBeLessThan(
     browserSteps.indexOf(record(browserSelect)),
   );
-  expect(browserFilters).toEqual({ browser: filters.browser, libc: filters.libc });
+  const { git_browser: gitBrowserFilter, ...mirrored } = browserFilters;
+  expect(mirrored).toEqual({ browser: filters.browser, libc: filters.libc });
+  expect(Array.isArray(gitBrowserFilter)).toBe(true);
+});
+
+test("Git's Chromium backend-loading check runs in the browser job only for Git or runtime changes", () => {
+  const patterns = browserFilters.git_browser as string[];
+  const gitSelected = (path: string) => patterns.some((pattern) => new Glob(pattern).match(path));
+  for (const path of [
+    "packages/git/src/git.ts",
+    "packages/git/scripts/test-git-six-browser.ts",
+    "packages/git/tests/browser/api.ts",
+    "packages/git/package.json",
+  ])
+    expect(gitSelected(path), path).toBe(true);
+  expect(gitSelected("packages/git/docs/git-local.md")).toBe(false);
+  expect(gitSelected("packages/grep/src/index.ts")).toBe(false);
+  const steps = (predicate: string) =>
+    browserSteps.filter((step) =>
+      String(step.if ?? "").startsWith(`steps.select.outputs.${predicate} ==`),
+    );
+  const named = (name: string) => browserSteps.find((step) => step.name === name);
+  // Playwright and the shared runtime preparation serve libc, browser and Git work alike.
+  const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
+    browserSteps.filter(
+      (step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright",
+    ),
+    browserSteps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
+    [record(named("Install Playwright browsers and system dependencies"))],
+  );
+  // Key, cache, archive and install: each must exist, once, on the shared predicate.
+  expect(playwrightSteps).toHaveLength(4);
+  for (const step of playwrightSteps)
+    expect(step.if, String(step.name ?? step.uses)).toBe(
+      "steps.select.outputs.runtime_prep == 'true'",
+    );
+  expect(
+    steps("runtime_prep")
+      .map((step) => step.run)
+      .filter(Boolean),
+  ).toContain("bun run prepare:package");
+  // Git-only changes never select the SDK, Wasmtime or compiled fixtures.
+  const libcOrBrowser = "steps.select.outputs.libc_or_browser == 'true'";
+  const fixturePredicates: Record<string, string> = {
+    sdk: "steps.select.outputs.need_wasi_sdk == 'true'",
+    "Install pinned wasi-sdk 34":
+      "steps.select.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'",
+    wasmtime: libcOrBrowser,
+    "Add cached Wasmtime to PATH": libcOrBrowser,
+    "group-fixture": libcOrBrowser,
+    "gpu-fixture": libcOrBrowser,
+    "Test the wasm32 source sentinel with the pinned SDK": libcOrBrowser,
+    "Build the memory group fixture once": `${libcOrBrowser} && steps.group-fixture.outputs.cache-hit != 'true'`,
+    "Verify the memory group fixture": libcOrBrowser,
+    "Build the compiled GPU guest once": `${libcOrBrowser} && steps.gpu-fixture.outputs.cache-hit != 'true'`,
+    "Verify the compiled GPU guest": libcOrBrowser,
+    "Test the compiled GPU fixture without rebuilding it": libcOrBrowser,
+  };
+  for (const [key, predicate] of Object.entries(fixturePredicates)) {
+    const matches = browserSteps.filter((step) => step.name === key || step.id === key);
+    expect(matches, key).toHaveLength(1);
+    expect(matches[0]?.if, key).toBe(predicate);
+  }
+  expect(browserSteps.find((step) => step.uses === "./.github/actions/setup-wasmtime")?.if).toBe(
+    `${libcOrBrowser} && steps.wasmtime.outputs.cache-hit != 'true'`,
+  );
+  const install = browserSteps.indexOf(
+    record(named("Install Playwright browsers and system dependencies")),
+  );
+  const check = browserSteps.indexOf(record(named("Check Git's lazy backend loading in Chromium")));
+  expect(check).toBeGreaterThan(install);
+  expect(browserSteps[check]?.if).toBe("steps.select.outputs.git_browser == 'true'");
+  // Building the bundles is enough; release notices are not part of this check.
+  expect(String(browserSteps[check]?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/git build",
+    "bun run --cwd packages/git test:browser:api",
+  ]);
+});
+
+test("browser job selection runs Playwright for libc-only, browser and Git changes", () => {
+  const runSelect = (env: Record<string, string>) => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-browser-select-"));
+    const out = join(scratch, "output");
+    try {
+      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(browserSelect?.run)], {
+        env: {
+          ...process.env,
+          GITHUB_OUTPUT: out,
+          EVENT_NAME: "pull_request",
+          PATHS_OUTCOME: "success",
+          P_BROWSER: "false",
+          P_LIBC: "false",
+          P_GIT_BROWSER: "false",
+          ...env,
+        },
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return Object.fromEntries(
+        readFileSync(out, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("=")),
+      );
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  expect(runSelect({})).toEqual({
+    browser: "false",
+    git_browser: "false",
+    libc: "false",
+    libc_or_browser: "false",
+    runtime_prep: "false",
+    need_wasi_sdk: "false",
+  });
+  // The libc gate runs its fixture in all three engines, so Playwright setup must run.
+  expect(runSelect({ P_LIBC: "true" })).toEqual({
+    browser: "false",
+    git_browser: "false",
+    libc: "true",
+    libc_or_browser: "true",
+    runtime_prep: "true",
+    need_wasi_sdk: "true",
+  });
+  expect(runSelect({ P_GIT_BROWSER: "true" })).toEqual({
+    browser: "false",
+    git_browser: "true",
+    libc: "false",
+    libc_or_browser: "false",
+    runtime_prep: "true",
+    need_wasi_sdk: "false",
+  });
+  const browserOnly = runSelect({ P_BROWSER: "true" });
+  expect(browserOnly.git_browser).toBe("true");
+  expect(browserOnly.runtime_prep).toBe("true");
 });
 
 test("selection step resolves path filters, workflow dispatch and filter-failure fallbacks", () => {
