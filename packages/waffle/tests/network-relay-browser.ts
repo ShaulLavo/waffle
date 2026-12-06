@@ -327,7 +327,10 @@ function configuration(value: unknown): RelayBrowserConfig {
   check(value && typeof value === "object", "Invalid relay fixture config");
   check("endpoint" in value && typeof value.endpoint === "string", "Invalid relay endpoint");
   check("token" in value && typeof value.token === "string", "Invalid relay fixture token");
-  check("native" in value && typeof value.native === "boolean", "Invalid relay native mode");
+  check(
+    "webtransport" in value && typeof value.webtransport === "boolean",
+    "Invalid relay WebTransport mode",
+  );
   check(
     "targets" in value && value.targets && typeof value.targets === "object",
     "Invalid relay targets",
@@ -340,7 +343,7 @@ function configuration(value: unknown): RelayBrowserConfig {
   return {
     endpoint: value.endpoint,
     token: value.token,
-    native: value.native,
+    webtransport: value.webtransport,
     targets: {
       echo: target(targets.echo),
       ssl: target(targets.ssl),
@@ -372,7 +375,7 @@ export async function networkRelayBrowserCases(
   const response = await environment.fetchFixture("/relay-config");
   check(response.ok, "Relay fixture config is missing");
   const config = configuration(await response.json());
-  const modes: RelayMode[] = config.native
+  const modes: RelayMode[] = config.webtransport
     ? ["selected", "websocket", "bad-certificate"]
     : ["websocket"];
   const results: RelayModeResult[] = [];

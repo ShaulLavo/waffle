@@ -262,9 +262,7 @@ export class WebTransportCarrier {
         ),
         options.signal,
       );
-      const reply = parseReply(
-        await cancellable(channel.header(MAX_OPEN_BYTES, true), options.signal),
-      );
+      const reply = parseReply(await cancellable(channel.header(MAX_OPEN_BYTES), options.signal));
       replied = true;
       if (!reply.ok) {
         if (channel.bufferedBytes) throw new RelayConnectError("ECONNRESET");

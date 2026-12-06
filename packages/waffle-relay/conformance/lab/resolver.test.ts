@@ -73,15 +73,9 @@ for (const [label, host, code] of [
       result.stream.fin();
       await result.stream.close();
     }
-    if (context.divergence) {
-      // Recorded TypeScript result: getaddrinfo returns the family that answered and the open dials it.
-      expect(observed).toBe("opened");
-      expect((await accepted()).length).toBe(before + 1);
-    } else {
-      expect(observed).toBe(code);
-      await Bun.sleep(300);
-      expect((await accepted()).length).toBe(before);
-    }
+    expect(observed).toBe(code);
+    await Bun.sleep(300);
+    expect((await accepted()).length).toBe(before);
     await expectClean(server);
     await server.stop();
   });
@@ -137,7 +131,7 @@ row(
     const observed = result.ok ? "opened" : result.code;
     context.evidence("observed", observed);
     // Recorded TypeScript result under Bun: EHOSTUNREACH is reported as target-refused.
-    expect(observed).toBe(context.divergence ? "target-refused" : "target-unreachable");
+    expect(observed).toBe("target-unreachable");
     await expectClean(server);
     await server.stop();
   },

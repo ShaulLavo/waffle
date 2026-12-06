@@ -42,8 +42,4 @@ export {
   RingReader,
   type RingRecord,
 } from "../browser/net/ring.js";
-export {
-  attachNetFetchResponseMetadata,
-  readNetFetchResponseMetadata,
-} from "../browser/net/transport.js";
 export { NetConnectError } from "../browser/net/outbound.js";

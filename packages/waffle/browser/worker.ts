@@ -1168,7 +1168,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const settings = executorStartupOptions(context);
     if (!settings) return;
     const { env, namespaces } = settings;
-    groupMember = await attachGroupMember(req, checkActive, runtime);
+    groupMember = await attachGroupMember(req, checkActive, cancellation.signal, runtime);
     startStep(memorySampler, "group-joined");
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
@@ -1192,6 +1192,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         return inherited[index! >>> 0] ?? -44; // WASI ENOENT ends the list
       },
       signal: (signal, mode) => executor.signal?.(signal!, mode!) ?? -52,
+      // The mask calls need the kernel's signal cells; without a runtime process they report
+      // ENOSYS like `signal`, and a runtime process replaces them below.
+      signal_mask: () => -52,
+      signal_pending: () => -52,
       // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
       // Instrumented source checkpoints use the private fatal import below so a pre-existing
       // interrupted import is never rebound to immutable supervisor-outcome semantics.
@@ -1337,6 +1341,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         signals: runtimeProcess.signals,
         wake: runtimeProcess.wake,
         futexReady: groupMember.watchReady,
+        threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),
         createPty: (cols, rows) => runtimeProcess!.createPty(cols, rows),
         wait,
@@ -1552,6 +1557,7 @@ const noGroup: GroupAttachment = {
 async function attachGroupMember(
   req: RuntimeWorkerRequest,
   checkActive: () => void,
+  signal: AbortSignal,
   runtime: typeof import("../proc/worker-client.js") | null,
 ): Promise<GroupAttachment> {
   if (!req.memoryGroup) return noGroup;
@@ -1561,7 +1567,13 @@ async function attachGroupMember(
     throw new ExecutableFormatError("memory group members load through waffle/link plans");
   const { createGroupMember, holdMemberLifetime } = await import("../group/member.js");
   // Before any guest code: the owner reuses this member's pages only once these prove its exit.
-  await holdMemberLifetime(req.memoryGroup);
+  // A cancelled startup unwinds as the outcome it claimed, like any other startup step.
+  try {
+    await holdMemberLifetime(req.memoryGroup, signal);
+  } catch (error) {
+    checkActive();
+    throw error;
+  }
   const transport = req.runtimeProcess;
   return createGroupMember(req.memoryGroup, {
     checkActive,
