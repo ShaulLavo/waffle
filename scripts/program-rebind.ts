@@ -1103,6 +1103,8 @@ async function stageReboundPackage(
   const allowCopyleft = new Set(sourceProof.licenseGate.allowCopyleftFamilies);
   const inBase = baseClosure.has(item.name);
   const packageDirectory = item.sourceDirectory.replace(/^packages\//, "");
+  // Pre-cutover receipts pointing `wasi-libc` at external repo paths (such as
+  // `packages/waffle/LICENSES/Apache-2.0.txt`) are intentionally refused here; no legacy fallback.
   verifyPackedSpdxClosure(
     original,
     item.name,

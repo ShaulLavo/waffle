@@ -1,35 +1,48 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, test } from "bun:test";
 import { notificationParker } from "./fixtures/notification-park.js";
 import {
   createNotificationBridge,
   type NotificationBridge,
 } from "../browser/notification-relay.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 
+useGlobalWorkerRestore();
 const relayUrl = new URL("../browser/notification-worker.ts", import.meta.url).href;
 
-const NativeWorker = globalThis.Worker;
 let constructed: string[] = [];
 let terminated: string[] = [];
+let liveWorkers: Worker[] = [];
 
 beforeEach(() => {
   constructed = [];
   terminated = [];
-  globalThis.Worker = class extends NativeWorker {
-    private readonly url: string;
-    constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      this.url = String(url);
-      constructed.push(this.url);
-    }
-    override terminate(): void {
-      terminated.push(this.url);
-      super.terminate();
-    }
-  } as typeof Worker;
-});
-
-afterEach(() => {
-  globalThis.Worker = NativeWorker;
+  liveWorkers = [];
+  swapGlobalWorker(
+    class extends realGlobalWorker {
+      private readonly url: string;
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.url = String(url);
+        constructed.push(this.url);
+        liveWorkers.push(this);
+      }
+      override terminate(): void {
+        terminated.push(this.url);
+        const index = liveWorkers.indexOf(this);
+        if (index !== -1) liveWorkers.splice(index, 1);
+        super.terminate();
+      }
+    },
+  );
+  onAbandonedTest(() => {
+    for (const worker of liveWorkers.splice(0))
+      Reflect.apply(realGlobalWorker.prototype.terminate, worker, []);
+  });
 });
 
 interface Guest {
@@ -163,12 +176,15 @@ test("termination of the last connection settles earlier unacknowledged drops wi
   const stalled = new URL("./fixtures/notification-stalled-worker.ts", import.meta.url).href;
   const gate = Promise.withResolvers<void>();
   const Patched = globalThis.Worker;
-  globalThis.Worker = class extends Patched {
-    override terminate(): void {
-      super.terminate();
-      return gate.promise as unknown as void;
-    }
-  } as typeof Worker;
+  const restoreNested = swapGlobalWorker(
+    class extends Patched {
+      override terminate(): void {
+        super.terminate();
+        return gate.promise as unknown as void;
+      }
+    },
+  );
+  const disarmGate = onAbandonedTest(() => gate.resolve());
   const first = createNotificationBridge(stalled);
   const last = createNotificationBridge(stalled);
   const failure = new Error("relay termination failed");
@@ -186,7 +202,8 @@ test("termination of the last connection settles earlier unacknowledged drops wi
     ]);
   } finally {
     gate.resolve();
-    globalThis.Worker = Patched;
+    restoreNested();
+    disarmGate();
   }
 });
 

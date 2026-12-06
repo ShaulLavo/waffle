@@ -61,8 +61,13 @@ import {
 } from "../proc/worker-client.js";
 import { logicalProcessContextGuest as processContextGuest } from "./fixtures/logical-process-context-guest.js";
 import { ownerWorker } from "./owner-page-helpers.js";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 
-const nativeWorker = globalThis.Worker;
+useGlobalWorkerRestore();
 let runtime: Runtime | undefined;
 let ports: MessagePort[];
 let requests: RuntimeWorkerRequest[];
@@ -137,17 +142,19 @@ beforeEach(() => {
   completions = [];
   launches = 0;
   descriptorTables = [];
-  globalThis.Worker = class extends IdentityFixtureWorker {
-    constructor(url: string) {
-      if (String(url).endsWith("filesystem.js")) {
-        launches++;
-        return new nativeWorker(new URL("../browser/fs-worker.ts", import.meta.url), {
-          type: "module",
-        }) as unknown as IdentityFixtureWorker;
+  swapGlobalWorker(
+    class extends IdentityFixtureWorker {
+      constructor(url: string) {
+        if (String(url).endsWith("filesystem.js")) {
+          launches++;
+          return new realGlobalWorker(new URL("../browser/fs-worker.ts", import.meta.url), {
+            type: "module",
+          }) as unknown as IdentityFixtureWorker;
+        }
+        super(url);
       }
-      super(url);
-    }
-  } as unknown as typeof Worker;
+    },
+  );
 });
 
 afterEach(async () => {
@@ -158,13 +165,15 @@ afterEach(async () => {
     runtime = undefined;
     for (const table of descriptorTables) table.dispose();
     for (const port of ports) port.close();
-    globalThis.Worker = nativeWorker;
   }
 });
 
 function page(hostIdentity?: RuntimeHostIdentity) {
   runtime = createRuntime({
-    workers: { fs: "https://fixture.test/filesystem.js", processOwner: ownerWorker(nativeWorker) },
+    workers: {
+      fs: "https://fixture.test/filesystem.js",
+      processOwner: ownerWorker(realGlobalWorker),
+    },
     filesystem: { storage: "memory" },
     hostIdentity,
   });

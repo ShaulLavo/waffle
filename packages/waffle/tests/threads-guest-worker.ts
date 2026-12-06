@@ -5,7 +5,8 @@ import {
 } from "../thread/guest-worker.ts";
 
 export interface GuestFixtureRequest extends GuestWorkerRequest {
-  poison: boolean;
+  /** "ready" replaces natives once the guest is admitted; "iterator" poisons array iteration first. */
+  poison: "none" | "ready" | "iterator";
 }
 export type GuestFixtureEvent = GuestWorkerEvent | { kind: "poison-armed" };
 function poisonNatives(): void {
@@ -38,11 +39,20 @@ function poisonNatives(): void {
   if (!armed) throw new Error("native observer did not arm");
   self.postMessage({ kind: "poison-armed" } satisfies GuestFixtureEvent);
 }
+function poisonArrayIteration(): void {
+  const denied = () => {
+    throw new Error("guest-mutable array iterator observed private state");
+  };
+  const arrayIterator = Object.getPrototypeOf([][Symbol.iterator]());
+  Array.prototype[Symbol.iterator] = denied;
+  arrayIterator.next = denied;
+}
 self.onmessage = ({ data }: MessageEvent<GuestFixtureRequest>) => {
   self.onmessage = null;
+  if (data.poison === "iterator") poisonArrayIteration();
   void bootstrapGuestWorker(data, {
     postMessage(event) {
-      if (event.kind === "ready" && data.poison) poisonNatives();
+      if (event.kind === "ready" && data.poison === "ready") poisonNatives();
       self.postMessage(event);
     },
     addEventListener: (type, listener) => self.addEventListener(type, listener),

@@ -585,6 +585,8 @@ a preview1 blocking stdin callback accidentally.
 
 `SharedFilesystem` owns the VFS kernel worker and exposes asynchronous page operations. The worker owns `VfsEngine`, the lane supervisor, dispatcher, and mounted drivers. Guest WASI calls use shared-memory lanes; the page uses the worker host client. The default root is tmpfs, with tmpfs at `/run`, procfs at `/proc`, and devfs at `/dev`.
 
+Each VFS identity has one lane, and a lane carries one guest client at a time. `connect(identity)` on an identity that is already connected replaces the previous connection: the kernel retires and interrupts the previous attachment, joins its in-flight kernel task, and only then acknowledges the replacement so the new guest cannot publish or ring the lane before handoff finishes. The caller must ensure the previous client is gone or terminated first: `VfsGuestClient.close()` closes only its doorbell port and does not cancel an async call still running in JavaScript, which shares the same lane memory and could observe the replacement's traffic. A request left parked in the kernel by the departed client is interrupted during handoff and receives no reply.
+
 Set `filesystem.storage` to `"indexeddb"` or `"opfs"` for a diskfs root, or to `"auto"` to select an available persistent backend. OPFS uses a separate I/O worker for synchronous access handles. Persistent workspaces use a cross-tab writer lease. See [Filesystem storage](vfs.md) and [Startup observation](runtime-startup.md).
 
 ## Lazy network implementation

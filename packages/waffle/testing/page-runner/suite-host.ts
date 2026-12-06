@@ -632,12 +632,16 @@ export async function runPageSuiteWith<R>(
   process.on("SIGTERM", interrupted);
   options.signal?.addEventListener("abort", interrupted, { once: true });
   if (options.signal?.aborted) interrupted();
-  const checkDeadline = () => {
-    if (signal.aborted || performance.now() - started < budgets.run) return;
+  const signal = controller.signal;
+  const expireRun = () => {
+    if (signal.aborted) return;
     collector.fail("run-timeout", "Absolute run deadline");
     controller.abort("run-timeout");
   };
-  const signal = controller.signal;
+  const checkDeadline = () => {
+    if (signal.aborted || performance.now() - started < budgets.run) return;
+    expireRun();
+  };
   const checkExecution = () => {
     checkDeadline();
     signal.throwIfAborted();
@@ -747,6 +751,7 @@ export async function runPageSuiteWith<R>(
             },
             fixture.assetOwner,
             observation,
+            expireRun,
           )
         : undefined;
       if (host) hostCases.push(host);
