@@ -35,3 +35,12 @@ export function setProcessCaller(
   else table.ensureProcess(normalized);
   (Reflect.get(dispatcher, "supervisor") as LaneSupervisor).bumpNamespaceEpoch();
 }
+
+/** Thread-cancel hooks registered for `pid`'s lane `laneId`; an attached lane holds exactly one. */
+export function laneCancelHookCount(
+  dispatcher: KernelDispatcher,
+  pid: number,
+  laneId: number,
+): number {
+  return processTableOf(dispatcher).getProcess(pid)?.threadCancels.get(laneId)?.size ?? 0;
+}

@@ -21,12 +21,14 @@ import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
 
 const utf8Encoder = new TextEncoder();
 
+// Guest fixtures replace the global constructor while the shared filesystem starts lazily.
+const NativeWorker = globalThis.Worker;
 let sharedWorker: Worker | undefined;
 let nextInstanceId = 1;
 
 function getSharedWorker(): Worker {
   if (sharedWorker) return sharedWorker;
-  const worker = new Worker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
+  const worker = new NativeWorker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
     type: "module",
   });
   if (typeof (worker as unknown as { unref?: () => void }).unref === "function") {
@@ -175,12 +177,9 @@ export class TestVfs extends VfsWasiFileSystem {
       const root = this.preopen("/");
       const res = this.resolve(root, cur.slice(1), false, true);
       if (typeof res === "number") throw new FilesystemError(res);
-      const created = this.create(res, "directory");
-      if (typeof created === "object") {
-        if (created.error !== 20) throw new FilesystemError(created.error);
-      } else if (mode !== 0o755) {
-        this.setMode(created, mode);
-      }
+      const created = this.create(res, "directory", false, undefined, mode);
+      if (typeof created === "object" && created.error !== 20)
+        throw new FilesystemError(created.error);
     }
   }
 

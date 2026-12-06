@@ -1,4 +1,6 @@
 import {
+  abortSignalAborted,
+  abortSignalReason,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
@@ -6,41 +8,53 @@ import {
   atomicsStore,
   atomicsWait,
   BigInt64ArrayConstructor,
+  cancelTimeout,
   Int32ArrayConstructor,
   dataViewSetUint32,
+  listenAbort,
   mapDelete,
   mapGet,
   mapSet,
+  messageEventData,
   DataViewConstructor,
   objectKeys,
+  PromiseConstructor,
   reflectApply,
+  scheduleTimeout,
   sharedArrayBufferByteLength,
   typedArrayLength,
   Uint8ArrayConstructor,
+  unlistenAbort,
 } from "../proc/intrinsics.js";
 import {
   GroupErrno,
   GroupOp,
   MEMBER_CELL_WORDS,
   PAGE_BYTES,
+  STARTUP_REVOKED,
   WAIT_ADDR,
   WAIT_CLOSED,
   WAIT_EPOCH,
   WAIT_WIDTH,
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
+  type GroupLifetimeAck,
+  type GroupLifetimeMessage,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
+import { holdLifetimeArm } from "../core/lifetime.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
 const closePort = MessagePort.prototype.close;
+const ownPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const setPortHandler = ownPropertyDescriptor(MessagePort.prototype, "onmessage")!.set!;
 const customSections = WebAssembly.Module.customSections;
 const moduleImports = WebAssembly.Module.imports;
 const NativeTable = WebAssembly.Table;
 const NativeGlobal = WebAssembly.Global;
-const memoryBuffer = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, "buffer")!.get!;
+const memoryBuffer = ownPropertyDescriptor(WebAssembly.Memory.prototype, "buffer")!.get!;
 const { ceil, max } = Math;
 const toNumber = Number;
 const asIntN = BigInt.asIntN;
@@ -109,24 +123,107 @@ interface Watch {
 }
 
 /**
- * Takes this incarnation's exit lock before any guest code runs and holds it until the thread
- * exits, which is the owner's proof that the agent stopped writing group memory. The owner
- * takes the lock when it retires an incarnation, so an agent that arrives later refuses to run.
+ * Takes this incarnation's lifetime locks before any guest code runs and holds them until the
+ * thread exits: requests queued on the owner's anchors, which are the owner's proof that the
+ * agent stopped writing group memory, and the exit lock, whose release is the owner's hint to
+ * check that proof (core/lifetime.ts, `LifetimeAnchors`). Then reports this agent's lock
+ * client id on the private port, so the owner's proof ignores other clients' requests, and
+ * resolves only once the owner acknowledged it. Without the id the owner counts every client's
+ * queued requests, which a same-origin guest can keep on the anchors indefinitely. Posting alone
+ * is not enough: Firefox routes a transferred port through its parent process, so the report can
+ * arrive after the owner released an incarnation stopped right after it started, which drops
+ * the report. An agent released before its acknowledgement never runs guest code.
+ *
+ * Refuses to run once the owner retired the incarnation. The owner closes it (WAIT_CLOSED)
+ * before it checks the proof, and the lock manager has this agent's requests before the read
+ * below, so either the read sees the close or the owner's snapshot sees the requests. The cells
+ * are private to the owner and this worker, so no other script can reopen them. Also refuses,
+ * with every request withdrawn, when the lock manager refused one of its anchor requests.
+ *
+ * The wait for the acknowledgement ends with the startup: it rejects with `signal`'s reason once
+ * the startup is cancelled, and refuses once the owner closed the cells or revoked startup
+ * (`STARTUP_REVOKED`, e.g. on a retained failed stop), read again after the acknowledgement so
+ * one queued just before retirement or a failed stop starts nothing.
  */
-export function holdExitLock(name: string | undefined): Promise<void> {
-  if (name === undefined) return Promise.resolve();
-  const held = Promise.withResolvers<void>();
-  navigator.locks
-    .request(name, { ifAvailable: true }, (lock) => {
-      if (!lock) {
-        held.reject(new ProcessError(GroupErrno.SRCH, "memory group member was already retired"));
-        return undefined;
-      }
-      held.resolve();
-      return new Promise<never>(() => {});
-    })
-    .catch(held.reject);
-  return held.promise;
+export async function holdMemberLifetime(
+  request: MemoryGroupMemberRequest,
+  signal?: AbortSignal,
+): Promise<void> {
+  const reply = new Int32ArrayConstructor(request.reply);
+  const revoked = () =>
+    atomicsLoad(reply, WAIT_CLOSED) !== 0 || atomicsLoad(reply, STARTUP_REVOKED) !== 0;
+  const client = request.lifetime ? await holdLifetimeArm(request.lifetime, revoked) : undefined;
+  if (client === undefined && (request.lifetime || revoked())) throw retiredMember();
+  if (client === undefined) return;
+  const report: GroupLifetimeMessage = { lifetime: client };
+  const identified = acknowledged(request.port, revoked, signal);
+  reflectApply(postPort, request.port, [report]);
+  await identified;
+  if (revoked()) throw retiredMember();
+}
+
+const retiredMember = () =>
+  new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+
+/** How often a member waiting for its acknowledgement reads its closed cell again. */
+const CLOSED_POLL_MS = 50;
+
+function ackIdentified(event: MessageEvent<GroupLifetimeAck>): boolean {
+  const data = messageEventData(event);
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    ownPropertyDescriptor(data, "identified")?.value === true
+  );
+}
+
+/**
+ * Resolves once the owner acknowledges {@link GroupLifetimeMessage} with `identified: true`.
+ * Rejects once `signal` aborts, the owner refuses startup (`identified: false`, e.g. on a
+ * retained failed stop), or the owner closes the cells (including before closing its end of the
+ * port), ending every owner-controlled shutdown without a wall-clock deadline.
+ */
+function acknowledged(
+  port: MessagePort,
+  closed: () => boolean,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new PromiseConstructor<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  let poll: ReturnType<typeof scheduleTimeout> | undefined;
+  const end = () => {
+    if (poll !== undefined) cancelTimeout(poll);
+    poll = undefined;
+    if (signal) unlistenAbort(signal, aborted);
+    reflectApply(setPortHandler, port, [null]);
+  };
+  const fail = (error: unknown) => {
+    end();
+    reject(error);
+  };
+  const aborted = () => fail(abortSignalReason(signal!));
+  const check = () => {
+    if (closed()) return fail(retiredMember());
+    poll = scheduleTimeout(check, CLOSED_POLL_MS);
+  };
+  if (signal && abortSignalAborted(signal)) {
+    aborted();
+    return promise;
+  }
+  if (signal) listenAbort(signal, aborted);
+  reflectApply(setPortHandler, port, [
+    (event: MessageEvent<GroupLifetimeAck>) => {
+      if (!ackIdentified(event)) return fail(retiredMember());
+      end();
+      resolve();
+    },
+  ]);
+  check();
+  return promise;
 }
 
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */
@@ -256,7 +353,7 @@ export function createGroupMember(
     return woken;
   };
 
-  const imports = {
+  const imports = Object.freeze({
     group_grow(pages: number): number {
       pages >>>= 0;
       if (pages === 0) return -GroupErrno.INVAL;
@@ -352,7 +449,7 @@ export function createGroupMember(
     parallelism(): number {
       return request.parallelism;
     },
-  };
+  });
 
   return {
     memory,

@@ -35,9 +35,9 @@ import {
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import {
+  AuthorityOpcode,
   LANE_TOTAL_BYTES,
   LaneState,
-  VfsOpcode,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
   WORD_STATE,
@@ -131,7 +131,7 @@ async function fixture(options: FixtureOptions = {}) {
       const ctrl = new Int32Array(kernel.lane);
       return (
         Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY &&
-        Atomics.load(ctrl, WORD_OPCODE) === VfsOpcode.SPAWN_FDS
+        Atomics.load(ctrl, WORD_OPCODE) === AuthorityOpcode.SPAWN_FDS
       );
     },
     /** Loses the VFS kernel Worker: the page clears the lane's epoch and wakes it. */
@@ -533,7 +533,7 @@ test("R1 #3: losing the VFS kernel while the owner waits on SPAWN_FDS refuses th
     const spawn = f.spawn(vfsRequest).catch((error: unknown) => error);
     await until(() => f.kernel.cloning(), "SPAWN_FDS");
     f.kernel.lose();
-    // Sol R5: the kernel may have taken the clone, so its rollback keeps the stamp unit until
+    // The kernel may have taken the clone, so its rollback keeps the stamp unit until
     // the kernel stop proves the record gone.
     await until(() => f.kernel.held === 1, "the rollback's exit waiting for the stop");
     expect(idleDirectoryAdmission(f.root.directory)).toBeUndefined();
@@ -605,10 +605,16 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
 });
 
-test("a released root is proven dropped only by the owner's report, never by its fault", async () => {
+test("a released root needs the owner's acknowledgement or a proven stop", async () => {
   for (const owner of ["unstarted", "started", "faulted"] as const) {
     const park = parkAt("prepared");
-    const worker = new InProcessOwnerWorker({ barrier: park.barrier });
+    const resume = Promise.withResolvers<void>();
+    const worker = new InProcessOwnerWorker({
+      barrier(step) {
+        park.reached.push(step);
+        if (step === "prepared") return resume.promise;
+      },
+    });
     let started = false;
     const host = new ProcessOwnerHost({
       ...pipeFreeOwnerHost,
@@ -644,6 +650,7 @@ test("a released root is proven dropped only by the owner's report, never by its
         continue;
       }
       // A host spawn the owner accepted still writes the root's directory.
+      const lateKey = host.registerRoot(root, filesystem);
       const image = host.registerHostImage(key, root, filesystem);
       const client = new WorkerProcessClient({
         transport: root,
@@ -655,9 +662,27 @@ test("a released root is proven dropped only by the owner's report, never by its
       await until(() => park.reached.includes("prepared"), "the prepare turn");
       host.retireImage(image);
       const released = host.releaseRoot(key);
+      const stop = worker.terminate.bind(worker);
+      worker.terminate = () => {
+        worker.terminate = stop;
+        throw new Error("owner stop refused");
+      };
       worker.fail();
-      expect(await settles(released, "the root release")).toBe(false);
+      const late = host.releaseRoot(lateKey);
+      const dropped: boolean[] = [];
+      void released.then((result) => dropped.push(result));
+      void late.then((result) => dropped.push(result));
+      await Promise.resolve();
+      expect(dropped).toEqual([]);
+      expect(worker.terminated).toBe(false);
+      resume.resolve();
+      expect(await settles(released, "the running owner's acknowledgement")).toBe(true);
+      expect(dropped).toEqual([true]);
+      host.retryStop();
+      expect(await settles(late, "the later root release")).toBe(true);
+      expect(worker.terminated).toBe(true);
     } finally {
+      resume.resolve();
       host.dispose();
     }
   }
@@ -848,7 +873,7 @@ function holdsOwnerPipe(host: ProcessOwnerHost, id: string): boolean {
 const registeredPipe = (id: string) =>
   ({ id, buffer: new SharedArrayBuffer(64) }) as unknown as PipeSharedHandle;
 
-test("a registered pipe stays held for the owner through a failed stop, until one succeeds", () => {
+test("a registered pipe stays held for the owner through a failed stop, until one succeeds", async () => {
   const { nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
   try {
     register();
@@ -860,14 +885,14 @@ test("a registered pipe stays held for the owner through a failed stop, until on
     expect(holdsOwnerPipe(host, "held")).toBe(true);
     stop.mockRestore();
     host.retryStop();
-    expect(holdsOwnerPipe(host, "held")).toBe(false);
+    await until(() => !holdsOwnerPipe(host, "held"), "owner exit");
   } finally {
     stop.mockRestore();
     nativeStop();
   }
 });
 
-test("an uncertain pipe registration send retains its hold across a failed stop until proven stop", () => {
+test("an uncertain pipe registration send retains its hold across a failed stop until proven stop", async () => {
   const { worker, nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
   try {
     register();
@@ -883,7 +908,7 @@ test("an uncertain pipe registration send retains its hold across a failed stop 
     expect(holdsOwnerPipe(host, "uncertain")).toBe(true);
     stop.mockRestore();
     host.retryStop();
-    expect(holdsOwnerPipe(host, "uncertain")).toBe(false);
+    await until(() => !holdsOwnerPipe(host, "uncertain"), "owner exit");
   } finally {
     stop.mockRestore();
     nativeStop();
@@ -977,7 +1002,6 @@ test("a retired pipe's hold ends once the owner reports it dropped the pipe", as
     for (const pipe of pipes) pipe.dispose();
   }
 });
-
 function chargedOwner(worker: () => Worker, reservations = testReservations()) {
   const host = new ProcessOwnerHost({
     ...pipeFreeOwnerHost,
@@ -1103,7 +1127,8 @@ for (const phase of ["direct", "startup"] as const) {
         }
         stop.mockImplementation(nativeStop);
         host.dispose();
-        if (delivery === "uncertain") expect(reservations.snapshot().reservedBytes).toBe(before);
+        if (delivery === "uncertain")
+          await until(() => reservations.snapshot().reservedBytes === before, "owner exit refund");
       } finally {
         stop.mockRestore();
         nativeStop();
@@ -1199,7 +1224,7 @@ for (const end of ["disposal", "fault"] as const) {
       expect(reservations.snapshot().reservedBytes).toBe(charged);
       stop.mockImplementation(realStop);
       host.dispose();
-      expect(lanes.size).toBe(0);
+      await until(() => lanes.size === 0, "owner exit");
       expect(reservations.snapshot().reservedBytes).toBe(charged - laneBytes);
     } finally {
       stop.mockRestore();

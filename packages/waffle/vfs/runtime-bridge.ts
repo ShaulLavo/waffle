@@ -1,7 +1,13 @@
 import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
-import { Int32ArrayConstructor, atomicsAdd, atomicsStore } from "../proc/intrinsics/core.js";
+import {
+  Int32ArrayConstructor,
+  atomicsAdd,
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsStore,
+} from "../proc/intrinsics/core.js";
 import {
   SharedArrayBufferConstructor,
   sharedArrayBufferByteLength,
@@ -14,11 +20,15 @@ import {
   LANE_TOTAL_BYTES,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
+  WORD_ATTACH_GENERATION,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
   WORD_STATE,
+  WORD_TARGET_GENERATION,
+  maxAttachGeneration,
+  nextAttachGeneration,
   wakeLaneWaiters,
   wakeWatchWaiters,
 } from "./transport/lane-layout.js";
@@ -134,6 +144,8 @@ export interface VfsIdentity {
  */
 export interface VfsConnection extends VfsIdentity {
   readonly port: MessagePort;
+  /** Monotonic attachment generation this connection waits for before publishing on the lane. */
+  readonly attachGeneration?: number;
 }
 
 const VFS_OWNER_STATE_SLOTS = 4096;
@@ -151,7 +163,27 @@ export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpo
   atomicsStore(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
   atomicsStore(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
   atomicsStore(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  atomicsStore(ctrl, WORD_ATTACH_GENERATION, 0);
+  atomicsStore(ctrl, WORD_TARGET_GENERATION, 0);
   return sab;
+}
+
+/** Claim the next non-zero signed Int32 attachment generation before posting attach to the kernel. */
+export function beginLaneAttach(sab: SharedArrayBuffer): number {
+  const ctrl = new Int32ArrayConstructor(sab, 0, 64);
+  for (;;) {
+    const target = atomicsLoad(ctrl, WORD_TARGET_GENERATION);
+    const ack = atomicsLoad(ctrl, WORD_ATTACH_GENERATION);
+    const next = nextAttachGeneration(maxAttachGeneration(target, ack));
+    if (atomicsCompareExchange(ctrl, WORD_TARGET_GENERATION, target, next) === target) {
+      return next;
+    }
+  }
+}
+
+/** Latest attachment generation assigned to `sab`. */
+export function laneTargetGeneration(sab: SharedArrayBuffer): number {
+  return atomicsLoad(new Int32ArrayConstructor(sab, 0, 64), WORD_TARGET_GENERATION);
 }
 
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
@@ -395,6 +427,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       doorbellPort: connection.port,
       ownerEpoch: connection.ownerEpoch,
       caller: connection.caller,
+      attachGeneration: connection.attachGeneration,
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;

@@ -20,6 +20,10 @@ export const commandOwners = new WeakMap<Runtime, () => Promise<CommandOwner>>()
  * hands the service, and every process directory it reaches, to embedder code.
  */
 export const trustedLaunchers = new WeakSet<GuestLauncher>();
+/** The runtime's own dispatch from a script to its registered interpreter's adapter. */
+export const runtimeInterpreterLaunchers = new WeakSet<object>();
+/** Package script launchers with no hook that run only that dispatch. */
+export const interpreterLaunchers = new WeakSet<GuestLauncher>();
 export const commandDisposals = new WeakMap<Runtime, AbortController>();
 
 type Release = ReturnType<typeof Promise.withResolvers<void>>;

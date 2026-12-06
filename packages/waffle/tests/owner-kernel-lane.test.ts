@@ -6,10 +6,10 @@ import { VfsEngine } from "../vfs/engine.js";
 import type { AuthorityRequest } from "../vfs/transport/authority-lane.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import {
+  AuthorityOpcode,
   DoorbellState,
   LANE_TOTAL_BYTES,
   LaneState,
-  VfsOpcode,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
   WORD_DOORBELL_STATE,
@@ -72,7 +72,7 @@ function authority(
 
 /** The owner's publication, inline: frame, state CAS, doorbell CAS and its notify. */
 function publishExit(ctrl: Int32Array, pid: number, incarnation: number): void {
-  Atomics.store(ctrl, WORD_OPCODE, VfsOpcode.EXIT_PROCESS);
+  Atomics.store(ctrl, WORD_OPCODE, AuthorityOpcode.EXIT_PROCESS);
   Atomics.store(ctrl, WORD_ARG0_LO, pid);
   Atomics.store(ctrl, WORD_ARG0_HI, 0);
   Atomics.store(ctrl, WORD_FRAME_LEN, 0);

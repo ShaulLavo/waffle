@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Waffle's single guest-libc patch, based on the revision shipped by wasi-sdk 34.
+# Waffle's guest-libc patches, based on the revision shipped by wasi-sdk 34.
 readonly revision=2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13
 readonly archive_sha256=f25ccd526235f7b351f9b49451b75fdd8e23250b9ad8fc9f8f2a19f517a4892f
 readonly repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -72,6 +72,10 @@ mkdir "$work/source"
 run tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/preopen-scan.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/command-cwd-startup.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/process-descriptors.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/signals.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-wiring.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-modes.patch"
 run cmake -S "$work/source" -B "$work/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$sdk/bin/clang" \

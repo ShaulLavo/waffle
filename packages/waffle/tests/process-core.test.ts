@@ -1,8 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import type { ProcessContext, SpawnRequest } from "../proc/index.js";
 type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -15,6 +18,8 @@ const {
   workerProcessState,
   ProcessIdentityAllocator,
   ProcessSupervisor,
+  ProcessError,
+  ProcessErrno,
   Signal,
   SignalDisposition,
   SIGNAL_PENDING,
@@ -30,6 +35,8 @@ const {
 
 const { reserveDirectoryProcess } =
   isolated.load<typeof import("../proc/directory.js")>("directory");
+const { SignalMaskHow, changeSignalMask, signalMask, blockedPendingSignals } =
+  isolated.load<typeof import("../proc/signals.js")>("signals");
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 function deferred<T>() {
@@ -996,6 +1003,28 @@ test("adopted signal state is not reset and children start with independent defa
   supervisor.dispose();
 });
 
+test("ordinary reservation rejects supplied signal state with pending deliveries before mutating it", () => {
+  const { supervisor, root, contexts } = fixture();
+  const state = createSignalState();
+  const termBit = 1n << BigInt(Signal.SIGTERM - 1);
+  changeSignalMask(state, SignalMaskHow.BLOCK, termBit);
+  expect(publishSignal(state, Signal.SIGTERM)).toBe("blocked");
+  expect(blockedPendingSignals(state)).toBe(termBit);
+
+  let caught: unknown;
+  try {
+    supervisor.reserveSpawn(root, request(), { signalState: state });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessError);
+  expect((caught as InstanceType<typeof ProcessError>).errno).toBe(ProcessErrno.INVAL);
+  expect(signalMask(state)).toBe(termBit);
+  expect(blockedPendingSignals(state)).toBe(termBit);
+  expect(contexts.size).toBe(0);
+  supervisor.dispose();
+});
+
 test("shared request preclaims default before delayed host observation", async () => {
   const { supervisor, root, contexts } = fixture();
   const pid = supervisor.spawn(root, request());
@@ -1216,7 +1245,7 @@ test("shared signal helper imports directly under Node strip-only TypeScript", (
   `;
   const result = spawnSync("node", ["--input-type=module", "-e", script], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

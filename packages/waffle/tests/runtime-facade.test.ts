@@ -1,20 +1,34 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
-import { moduleMemoryDeclarations, parseModuleMemory } from "../memory/declarations.js";
+import { ExecutableFormatError } from "../proc/start-errno.js";
+import {
+  moduleMemoryDeclarations,
+  parseModuleMemory,
+  UnsupportedThreadImportError,
+} from "../memory/declarations.js";
+import { guestModule as threadedModule } from "./threads-guest-module.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { runtimeStopControlPath } from "./fixtures/runtime-stop-control.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+useGlobalWorkerRestore();
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-const previousWorker = globalThis.Worker;
 let runtimes: Runtime[];
 let events: string[];
 let kernels: KernelWorkerFake[];
@@ -28,16 +42,17 @@ beforeEach(() => {
     onStart: () => events.push("filesystem:start"),
     onStop: () => events.push("filesystem:stop"),
   });
-  globalThis.Worker = class extends KernelWorker {
-    constructor() {
-      super();
-      kernels.push(this);
-    }
-  } as unknown as typeof Worker;
+  swapGlobalWorker(
+    class extends KernelWorker {
+      constructor() {
+        super();
+        kernels.push(this);
+      }
+    },
+  );
 });
 afterEach(async () => {
   for (const runtime of runtimes) await runtime.dispose().catch(() => {});
-  globalThis.Worker = previousWorker;
 });
 function create(options: RuntimeOptions = {}): Runtime {
   const runtime = createRuntime({
@@ -125,13 +140,18 @@ test("runtime ownership is held while host option getters run", () => {
 });
 
 test("constructor failure releases the owner guard", () => {
-  globalThis.Worker = class {
-    constructor() {
-      throw new Error("worker unavailable");
-    }
-  } as unknown as typeof Worker;
-  expect(() => create()).toThrow("worker unavailable");
-  globalThis.Worker = previousWorker;
+  const restoreWorker = swapGlobalWorker(
+    class {
+      constructor() {
+        throw new Error("worker unavailable");
+      }
+    },
+  );
+  try {
+    expect(() => create()).toThrow("worker unavailable");
+  } finally {
+    restoreWorker();
+  }
   // The guard itself, not an available browser Worker, is what must be reset.
   expect(Object.prototype.hasOwnProperty.call(globalThis, Symbol.for("waffle.runtime.owner"))).toBe(
     false,
@@ -140,7 +160,12 @@ test("constructor failure releases the owner guard", () => {
 
 /** Runs `script` as an isolated Bun page, asserts a clean exit, and parses its stdout JSON report. */
 async function evalPageReport(script: string): Promise<unknown> {
-  const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+  const page = Bun.spawn([process.execPath, "--eval", script], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: CHILD_LIMIT_MS,
+    killSignal: "SIGKILL",
+  });
   try {
     const [exitCode, stdout, stderr] = await Promise.all([
       page.exited,
@@ -190,12 +215,12 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
 });
 
 test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred ports", () => {
-  const original = globalThis.Worker;
   const tracked = trackClosedPorts();
+  const disarmPorts = onAbandonedTest(() => tracked.restore());
   const transferred: MessagePort[] = [];
   let constructed = 0;
-  try {
-    globalThis.Worker = class extends EventTarget {
+  const restoreWorker = swapGlobalWorker(
+    class extends EventTarget {
       constructor() {
         super();
         // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
@@ -207,7 +232,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
       terminate() {
         events.push("opfs-io:stop");
       }
-    } as unknown as typeof Worker;
+    },
+  );
+  try {
     expect(() => create({ filesystem: { storage: "opfs" } })).toThrow("worker unavailable");
     expect(constructed).toBe(2);
     expect(events).toEqual(["opfs-io:stop"]);
@@ -218,26 +245,28 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
     expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
     tracked.restore();
-    globalThis.Worker = original;
+    restoreWorker();
+    disarmPorts();
   }
   expect(create().disposed).toBe(false);
 });
 
 test("kernel postMessage startup failure fails the filesystem and terminates its worker", async () => {
-  const original = globalThis.Worker;
   let runtime: Runtime;
-  try {
-    globalThis.Worker = class {
+  const restoreWorker = swapGlobalWorker(
+    class {
       postMessage() {
         throw new Error("transfer failed");
       }
       terminate() {
         events.push("filesystem:stop");
       }
-    } as unknown as typeof Worker;
+    },
+  );
+  try {
     runtime = create();
   } finally {
-    globalThis.Worker = original;
+    restoreWorker();
   }
   await expect(runtime.filesystem.ready()).rejects.toThrow("transfer failed");
   expect(runtime.filesystem.state).toMatchObject({ status: "failed" });
@@ -791,7 +820,7 @@ test("compiled program loaders release their owned source while registration sta
         },
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 4000,
+        timeout: CHILD_LIMIT_MS,
         killSignal: "SIGKILL",
       },
     );
@@ -848,6 +877,45 @@ test("compiled program loaders release their owned source while registration sta
     typeof executable.module === "function" ? await executable.module() : executable.module;
   expect(reloaded).toBe(first.module);
 }, 30_000);
+
+// The thread route serves Preview 1 and wasi.thread-spawn only; the libc profile is not on it yet.
+for (const [module, name, params] of [
+  ["runtime_fs", "umask", [0x7f, 0x7f]],
+  ["runtime_fs", "fd_filestat_get_ext", [0x7f, 0x7f]],
+  ["runtime_proc", "cwd", [0x7f, 0x7f]],
+] as const) {
+  test(`ordinary admission refuses a threaded program importing ${module}.${name}`, async () => {
+    let registry: Parameters<NonNullable<RuntimeOptions["processHost"]>>[0]["registry"] | undefined;
+    const factory = processHost();
+    const runtime = create({
+      processHost: (options) => {
+        registry = options.registry;
+        return factory(options);
+      },
+    });
+    runtime.registerAdapter("test", () => ({ terminate() {} }));
+    const source = threadedModule({
+      imports: [
+        { module: "wasi", name: "thread-spawn", params: [0x7f] },
+        { module, name, params: Array.from(params) },
+      ],
+    });
+    runtime.registerProgram("/threaded", { adapter: "test", source });
+    await runtime.filesystem.writeFile("/threaded", "");
+    await runtime.processes();
+    const error = await registry!.resolve("/threaded").then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    // Spawning reports ENOEXEC, naming the import, with the admission error as its cause.
+    expect(error).toBeInstanceOf(ExecutableFormatError);
+    expect(error).toMatchObject({ code: "ENOEXEC" });
+    expect((error as Error).message).toContain(`${module}.${name}`);
+    const cause = (error as Error).cause;
+    expect(cause).toBeInstanceOf(UnsupportedThreadImportError);
+    expect(cause).toMatchObject({ module, field: name });
+  });
+}
 
 test("disposal blocks previously borrowed capabilities and never activates unused processes", async () => {
   const runtime = create({
@@ -1490,7 +1558,7 @@ test.each([
   const page = Bun.spawn([process.execPath, runtimeStopControlPath, mode, reason], {
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 3000,
+    timeout: CHILD_LIMIT_MS,
     killSignal: "SIGKILL",
   });
   try {
@@ -1964,12 +2032,14 @@ test("source registrations compile once across concurrent spawns and replace by 
 test("the borrowed process service creates demand-only workers without exposing the pool", async () => {
   const BaseWorker = globalThis.Worker;
   const observed: Worker[] = [];
-  globalThis.Worker = class extends BaseWorker {
-    constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      observed.push(this);
-    }
-  };
+  const restoreWorker = swapGlobalWorker(
+    class extends BaseWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        observed.push(this);
+      }
+    },
+  );
   const runtime = create();
   const service = await runtime.processes();
   const first = service.takeWorker("https://example.test/process.js");
@@ -1993,6 +2063,7 @@ test("the borrowed process service creates demand-only workers without exposing 
   } finally {
     first.terminate();
     leased?.terminate();
+    restoreWorker();
   }
 });
 

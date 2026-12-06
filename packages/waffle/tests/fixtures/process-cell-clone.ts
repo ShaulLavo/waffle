@@ -315,6 +315,8 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     releasePipe: () => {
       throw new Error("the clone fixture spawns no pipes");
     },
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => errors.push(error),
   };
   const receipts = new SpawnReceipts(host);
@@ -582,7 +584,7 @@ async function runWorker(): Promise<void> {
           waiting = resolve;
         }));
       if (command.command === "exit") {
-        client!.exit(23);
+        client!.exit({ kind: "exited", code: 23 });
         return;
       }
       if (command.command === "terminal") {

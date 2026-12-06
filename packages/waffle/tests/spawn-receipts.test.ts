@@ -48,6 +48,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
       throw new Error("unused");
     },
     releasePipe() {},
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => void errors.push(error),
   });
   const transport = createWorkerProcessTransport({ pid: 2 });
@@ -124,6 +126,8 @@ test("a PTY end whose bind throws closes the bound end and releases the raw rese
       return bound;
     },
     releasePipe: (reservation) => void released.push(reservation),
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => void reports.push(error),
   });
   receipts.receive({
@@ -200,6 +204,8 @@ test("an early refusal while attaching keeps raw reservations off the transport 
       throw new Error("bind must not run after refusal");
     },
     releasePipe: (item) => void released.push(item),
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
     report: (error) => void reports.push(error),
   });
   receipts.receive({

@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { wasiLibcBuildInputs } from "../../../tools/program-build-tools.ts";
+import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "../../../tools/program-build-tools.ts";
 
-export { wasiLibcBuildInputs };
+export { wasiLibcBuildInputs, wasiLibcPatchPaths };
 
 function inputPath(root: string, relativePath: string): string {
   return join(resolve(root), relativePath);

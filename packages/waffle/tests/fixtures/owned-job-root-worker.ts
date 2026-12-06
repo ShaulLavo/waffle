@@ -84,7 +84,7 @@ try {
     second,
     outcome: Array.from(new Int32Array(memory.buffer, 0, 2)),
   });
-  client.exit(0);
+  client.exit({ kind: "exited", code: 0 });
 } catch (error) {
   if (!(error instanceof ProcessSignalExit)) throw error;
   parentPort!.postMessage({ kind: "fatal", signal: error.signal });

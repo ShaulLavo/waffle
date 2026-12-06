@@ -200,6 +200,7 @@ export class InProcessOwnerWorker {
   /** Every launch payload the owner posted, by child pid. */
   readonly payloads = new Map<number, OwnerLaunchPayload>();
   private held?: OwnerPageMessage[];
+  private onclose?: (event: Pick<Event, "isTrusted">) => void;
   /** Ports the owner holds; a Worker's exit would free them, so `terminate` closes them. */
   private readonly ports: MessagePort[] = [];
 
@@ -227,11 +228,16 @@ export class InProcessOwnerWorker {
   }
 
   terminate(): void {
+    if (this.terminated) return;
     this.terminated = true;
     for (const port of this.ports.splice(0)) port.close();
+    this.onclose?.({ isTrusted: true });
   }
 
-  addEventListener(): void {}
+  addEventListener(type: string, listener: (event: Pick<Event, "isTrusted">) => void): void {
+    if (type === "close") this.onclose = listener;
+  }
+
   removeEventListener(): void {}
 
   hold(): void {

@@ -137,7 +137,7 @@ export class GpuScheduler {
     for (let visit = 0; visit < count; visit++) {
       const index = (this.#next + visit) % count;
       const result = this.#connections[index]?.slice(budget);
-      if (result && result.bytes > 0) progress = true;
+      if (result && (result.bytes > 0 || result.kind === "yield")) progress = true;
     }
     this.#next = count ? (this.#next + 1) % count : 0;
     return progress;

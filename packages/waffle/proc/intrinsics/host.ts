@@ -43,7 +43,6 @@ export const atomicsWaitAsync = (
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
-export const objectHasOwn = Object.hasOwn;
 export const objectCreate = Object.create;
 export const objectEntries = Object.entries;
 export const objectValues = Object.values;
@@ -154,7 +153,6 @@ export function isBigInt64Array(value: unknown): value is BigInt64Array {
   return apply(tagGetter, value, noArguments) === "BigInt64Array";
 }
 
-export const BigIntConstructor = BigInt;
 const bigintToStringMethod = BigInt.prototype.toString;
 export function bigintToString(value: bigint, radix = 10): string {
   return apply(bigintToStringMethod, value, [radix]);
@@ -291,7 +289,6 @@ const arrayBufferByteLength = (buffer: ArrayBuffer): number =>
   apply(arrayBufferByteLengthGetter, buffer, noArguments);
 export const ArrayBufferConstructor = ArrayBuffer;
 export const RangeErrorConstructor = RangeError;
-export const symbolIterator: typeof Symbol.iterator = Symbol.iterator;
 /** The native byte length of a genuine non-shared ArrayBuffer, or undefined for anything else. */
 export function arrayBufferLength(value: unknown): number | undefined {
   try {
@@ -348,10 +345,19 @@ export const wasmModuleImports = WebAssembly.Module.imports;
 
 export const PromiseConstructor = Promise;
 const abortedGetter = descriptor(AbortSignal.prototype, "aborted")!.get!;
+const reasonGetter = descriptor(AbortSignal.prototype, "reason")!.get!;
+const messageEventDataGetter =
+  typeof MessageEvent === "function" ? descriptor(MessageEvent.prototype, "data")?.get : undefined;
 const eventAdd = EventTarget.prototype.addEventListener;
 const eventRemove = EventTarget.prototype.removeEventListener;
 export function abortSignalAborted(signal: AbortSignal): boolean {
   return apply(abortedGetter, signal, noArguments);
+}
+export function abortSignalReason(signal: AbortSignal): unknown {
+  return apply(reasonGetter, signal, noArguments);
+}
+export function messageEventData(event: MessageEvent): unknown {
+  return messageEventDataGetter ? apply(messageEventDataGetter, event, noArguments) : undefined;
 }
 export function listenAbort(signal: AbortSignal, listener: () => void): void {
   apply(eventAdd, signal, ["abort", listener]);

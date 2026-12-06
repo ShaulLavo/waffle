@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import {
   defineProgramPackage,
@@ -14,6 +14,9 @@ import { createProgramShell } from "./fixtures/program-shell.js";
 import { waitStatus } from "../proc/outcome.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 let runtime: Runtime | undefined;
 let tables: DescriptorTable[] = [];
@@ -422,7 +425,7 @@ test("the actual prepared runtime executes through its default prepared preview1
   const result = spawnSync(
     process.execPath,
     [fileURLToPath(new URL("./fixtures/prepared-program-loading-control.ts", import.meta.url))],
-    { encoding: "utf8", timeout: 10000 },
+    { encoding: "utf8", timeout: CHILD_LIMIT_MS },
   );
   expect(result.stderr).toBe("");
   expect(result.status).toBe(0);
@@ -654,7 +657,7 @@ test("S8: failed activity.fence preserves installed leases and skips package dis
   const result = spawnSync(
     process.execPath,
     [fileURLToPath(new URL("./fixtures/program-fence-failure-control.ts", import.meta.url))],
-    { encoding: "utf8", timeout: 10000 },
+    { encoding: "utf8", timeout: CHILD_LIMIT_MS },
   );
   expect(result.status).toBe(0);
 });

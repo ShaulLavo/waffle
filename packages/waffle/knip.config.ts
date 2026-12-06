@@ -45,11 +45,15 @@ export default {
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
+        // Launched in a separate Bun process that counts Map lookups before importing the table.
+        "tests/fixtures/descriptor-lookups.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.
         "tests/fixtures/root-return-gc.ts",
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
+        // Bundled and launched in a separate Node process with a real kernel Worker.
+        "tests/fixtures/kernel-{exit-node-control,node-worker}.ts",
         // Pre-import native getter control and the separate shared-memory growing Worker.
         "tests/fixtures/stable-memory-{reader,grow-worker}.ts",
         // The spawn-latency gate's CLI; it bundles its page fixture by path.
@@ -72,6 +76,10 @@ export default {
         "tests/page-runner/key-press-controls-native.ts",
         "tests/page-runner/browser-controls-suite.ts",
         "tests/page-runner/browser-controls-process-fixture.ts",
+        // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
+        "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
+        // reporter.test.ts runs this in its own process by path.
+        "tests/page-runner/reporter-intrinsics-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
@@ -79,12 +87,17 @@ export default {
         "tests/network-listener-browser{,-runner}.ts",
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
+        // CI runs the libc file-mode fixture in each engine after test:libc builds it.
+        "tests/posix-modes-browser-runner.ts",
         "tests/link-browser-runner.ts",
+        // tooling/test-wasi-libc.ts runs this by path with the built signal guest.
+        "tests/signal-libc-browser-runner.ts",
         // Local passive WebKit/native-wait control, bundled and served by its runner.
         "tests/group-futex-browser-runner.ts",
         // Gap 1 regression test (scripts/test-browser.ts). Its runner bundles the page and worker.
         "tests/running-member-reuse-browser{,-runner}.ts",
         "tests/fixtures/running-member-worker.ts",
+        "tests/fixtures/lock-attacker-worker.ts",
         // pipe-relay-inflight-readiness.test.ts starts these Workers through a fixtures URL.
         "tests/fixtures/pipe-{scan,supervisor}-worker.ts",
         // Broker stop order test (scripts/test-browser.ts). Its runner bundles page and worker.
@@ -101,9 +114,15 @@ export default {
         // Attachment port delivery conformance (scripts/test-browser.ts). Its runner bundles both.
         "tests/attachment-delivery-browser{,-runner}.ts",
         "tests/fixtures/attachment-delivery-worker.ts",
+        // Libc C fixtures compared with native output (tooling/test-wasi-libc.ts). Its runner
+        // bundles the page.
+        "tests/libc-fixture-browser{,-runner}.ts",
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",
+        // The silent-exit runner bundles this page and its busy Worker fixtures by path.
+        "tests/process-owner-exit-browser.ts",
+        "tests/fixtures/{busy-exit-fs,process-owner-exit}-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",
@@ -139,7 +158,7 @@ export default {
         "tests/interrupt-browser.ts",
         "tests/interrupt-admitted-browser-runner.ts",
         "tests/fixtures/{browser-cell-clone,interrupt-browser-worker,preopen-node-host,startup-pool-worker}.ts",
-        "tests/fixtures/wasi-command-host.ts",
+        "tests/fixtures/{wasi-command,signal-step}-host.ts",
         "tests/fixtures/{diagnostic-public,start-failure-public}.ts",
         "tests/fixtures/private-authority-cases.ts",
         "tests/fixtures/preview-wire-headers-page.ts",

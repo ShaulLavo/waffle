@@ -274,7 +274,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     expect(controlLoad(parent.wake, 0)).toBeGreaterThan(before);
     expect(parent.startStatus(parent.pid, pid)).toBe(0);
     expect(readOutcome(state.signals.outcome)).toBeNull();
-    child.exit(127);
+    child.exit({ kind: "exited", code: 127 });
     captureNativeReturn(oldTransport)();
     controlStore(state.confirmed, 0, 1);
     confirmWorkerProcessJob(oldTransport);

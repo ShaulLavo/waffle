@@ -16,6 +16,7 @@ export {
   installWorkerBindings,
   wakeWorkerProcess,
   WorkerProcessClient,
+  type WorkerExitRequest,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
   type WorkerDescriptorCodec,

@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { rewriteInterrupts } from "../interrupt/rewriter.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Small binary fixtures keep the decoder tests independent of a WAT compiler.
 const header = [0, 97, 115, 109, 1, 0, 0, 0];
@@ -100,7 +103,7 @@ test("runs under Node's native strip-only TypeScript and WebAssembly engine", ()
   `;
   const result = spawnSync("node", ["--input-type=module", "--eval", source], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");
@@ -444,7 +447,10 @@ test("admits exact runtime_proc imports and rejects forged or malformed imports"
     ["kill_job", type([0x7f, 0x7f], [0x7f])],
     ["probe_process", type([0x7f], [0x7f])],
     ["pipe", type([0x7f], [0x7f])],
+    ["pipe2", type([0x7f, 0x7f], [0x7f])],
     ["dup", type([0x7f], [0x7f])],
+    ["fd_dup", type([0x7f, 0x7f, 0x7f], [0x7f])],
+    ["fd_cloexec", type([0x7f, 0x7f], [0x7f])],
     ["inherited_fd", type([0x7f], [0x7f])],
     ["read", type([0x7f, 0x7f, 0x7f], [0x7f])],
     ["write", type([0x7f, 0x7f, 0x7f], [0x7f])],

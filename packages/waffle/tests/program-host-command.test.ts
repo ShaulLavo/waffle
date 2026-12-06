@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createRuntime, type HostCommand, type Runtime } from "../index.js";
 import { defineProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -235,6 +235,10 @@ test("removal closes admission synchronously and waits for a pending loader", as
 
 import { commandShell } from "./program-host-command-fixture.js";
 import { CommandStdioError, type HostCommandContext } from "../proc/command.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+
 let cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.toReversed()) await cleanup();

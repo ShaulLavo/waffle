@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +16,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import {
+  buildClear,
   clearSourceLock,
   ensureNativeClearOracle,
   publishDirectoryAtomically,
@@ -23,6 +26,12 @@ import {
 import { packageRoot, workspaceRoot } from "./build-config.ts";
 import { coreutilsNames, coreutilsPackageNames, verificationOptions } from "./programs.ts";
 import { usesProgramCatalogs } from "../../../tools/program-locales/selection.ts";
+import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import {
+  createReceiptedWasiRecipe,
+  expectedSjljCompileFlags,
+  expectedSjljLinkFlags,
+} from "../../../tools/wasi-sjlj-flags-fixture.ts";
 
 function scratchBase(): string {
   const configured =
@@ -38,7 +47,7 @@ test("clear source lock, license, patch, and termios shim match pinned ncurses 6
     clearSourceLock.upstream.archiveSha256,
     "355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11",
   );
-  assert.equal(clearSourceLock.license.spdx, "MIT-open-group");
+  assert.equal(clearSourceLock.license.spdx, "X11-distribute-modifications-variant");
   assert.equal(
     clearSourceLock.license.sha256,
     "708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226",
@@ -82,7 +91,6 @@ test("obsolete Rust clear producer is removed and clear uses the common wasi-lib
   assert.match(builder, /wasiSysrootCommand/);
   assert.match(builder, /verifyWasiGuest/);
   assert.match(builder, /commandCwd:\s*true/);
-  assert.match(builder, /config\.cLinkFlags/);
   assert.match(builder, /commandCwd:\s*"shared"/);
   assert.doesNotMatch(builder, /runtime_proc|set_current_dir/);
   assert.doesNotMatch(builder, /rmSync\(root\b/);
@@ -90,6 +98,57 @@ test("obsolete Rust clear producer is removed and clear uses the common wasi-lib
   assert.equal(coreutilsPackageNames.includes("clear"), false);
   assert.equal(usesProgramCatalogs("clear"), false);
   assert.deepEqual(verificationOptions("clear"), { commandCwd: "shared" });
+});
+
+test("ncurses configure and make execution carries the shared exnref setjmp flags", async (context) => {
+  const fixture = createReceiptedWasiRecipe();
+  context.after(fixture.cleanup);
+  const calls: Array<{
+    command: string;
+    args: readonly string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv | undefined;
+  }> = [];
+  const checks: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
+  const releaseDir = resolve(fixture.root, "out");
+  const guest = await buildClear({
+    recipe: fixture.recipe,
+    releaseDir,
+    oracleBinDir: "/oracle/bin",
+    prepareSource: async () => {},
+    execute(command, args, options) {
+      calls.push({ command, args, cwd: options.cwd, env: options.env });
+      if (command === "make" && args.includes("clear")) {
+        const progs = resolve(options.cwd, "progs");
+        mkdirSync(progs, { recursive: true });
+        writeFileSync(resolve(progs, "clear"), "fixture-clear");
+      }
+      return Buffer.alloc(0);
+    },
+    verifier(path, options) {
+      checks.push({ path, options });
+    },
+  });
+  assert.equal(guest, resolve(releaseDir, "clear.wasm"));
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0]?.command, "flock");
+  const configure = calls[1];
+  assert.ok(configure);
+  assert.ok(configure.command.endsWith("/configure"));
+  const expectedLdSuffix = ` ${[fixture.config.commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`;
+  for (const step of calls.slice(1)) {
+    assert.equal(step.env?.CC, fixture.config.linker);
+    assert.ok(step.env?.CFLAGS);
+    assert.ok(
+      step.env.CFLAGS.endsWith(` ${expectedSjljCompileFlags.join(" ")}`),
+      step.env.CFLAGS,
+    );
+    assert.ok(step.env?.LDFLAGS);
+    assert.ok(step.env.LDFLAGS.endsWith(expectedLdSuffix), step.env.LDFLAGS);
+  }
+  assert.deepEqual(checks, [
+    { path: guest, options: { sdk: fixture.sdk, commandCwd: "shared" } },
+  ]);
 });
 
 test("native oracle publication never deletes unowned sentinel entries, symlinks, or stale metadata", async () => {
@@ -149,20 +208,12 @@ test("native oracle publication never deletes unowned sentinel entries, symlinks
   }
 });
 
-test("atomic publication handles empty placeholders, failed verification cleanup, and cross-device staging", () => {
-  const destBase = scratchBase();
-  mkdirSync(destBase, { recursive: true });
-  const destScratch = mkdtempSync(resolve(destBase, "waffle-clear-pub-dest-"));
-  const sourceBase = existsSync("/tmp") ? "/tmp" : destBase;
+function exercisePublication(sourceBase: string, destScratch: string): void {
   const sourceScratch = mkdtempSync(resolve(sourceBase, "waffle-clear-pub-src-"));
   try {
     const sourceStage = resolve(sourceScratch, "stage");
     mkdirSync(resolve(sourceStage, "bin"), { recursive: true });
-    writeFileSync(resolve(sourceStage, "bin/marker"), "cross-device-payload\n");
-    const crossDevice = statSync(sourceStage).dev !== statSync(destScratch).dev;
-    if (process.platform === "linux" && existsSync("/tmp") && destBase === "/work/tmp") {
-      assert.equal(crossDevice, true, "expected /tmp and /work/tmp to be distinct filesystems");
-    }
+    writeFileSync(resolve(sourceStage, "bin/marker"), "staged-payload\n");
 
     const placeholder = resolve(destScratch, "empty-placeholder");
     mkdirSync(placeholder);
@@ -170,16 +221,10 @@ test("atomic publication handles empty placeholders, failed verification cleanup
     publishDirectoryAtomically(sourceStage, placeholder, (stagedDir) => {
       verified.push(stagedDir);
       assert.equal(statSync(stagedDir).dev, statSync(destScratch).dev);
-      assert.equal(
-        readFileSync(resolve(stagedDir, "bin/marker"), "utf8"),
-        "cross-device-payload\n",
-      );
+      assert.equal(readFileSync(resolve(stagedDir, "bin/marker"), "utf8"), "staged-payload\n");
     });
     assert.equal(verified.length, 1);
-    assert.equal(
-      readFileSync(resolve(placeholder, "bin/marker"), "utf8"),
-      "cross-device-payload\n",
-    );
+    assert.equal(readFileSync(resolve(placeholder, "bin/marker"), "utf8"), "staged-payload\n");
     assert.deepEqual(
       readdirSync(destScratch).filter((name) => name.startsWith(".ncurses-oracle-stage-")),
       [],
@@ -199,7 +244,54 @@ test("atomic publication handles empty placeholders, failed verification cleanup
       [],
     );
   } finally {
-    rmSync(destScratch, { recursive: true, force: true });
     rmSync(sourceScratch, { recursive: true, force: true });
   }
+}
+
+function withPublicationDestination(run: (destScratch: string) => void): void {
+  const destBase = scratchBase();
+  mkdirSync(destBase, { recursive: true });
+  const destScratch = mkdtempSync(resolve(destBase, "waffle-clear-pub-dest-"));
+  try {
+    run(destScratch);
+  } finally {
+    rmSync(destScratch, { recursive: true, force: true });
+  }
+}
+
+function isWritableDirectory(path: string): boolean {
+  try {
+    accessSync(path, constants.W_OK);
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** A writable mount on a different device from `reference`, if this host has one. */
+function otherDeviceScratch(reference: string): string | undefined {
+  const device = statSync(reference).dev;
+  const candidates = [process.env.CLEAR_CROSS_DEVICE_ROOT, "/dev/shm", tmpdir(), "/tmp"];
+  return candidates.find(
+    (candidate): candidate is string =>
+      candidate !== undefined &&
+      isWritableDirectory(candidate) &&
+      statSync(candidate).dev !== device,
+  );
+}
+
+test("atomic publication handles empty placeholders and failed verification cleanup on one device", () => {
+  withPublicationDestination((destScratch) => exercisePublication(destScratch, destScratch));
+});
+
+test("atomic publication stages across devices", (t) => {
+  withPublicationDestination((destScratch) => {
+    const sourceBase = otherDeviceScratch(destScratch);
+    if (sourceBase === undefined) {
+      t.skip("no second writable mount on a different device");
+      return;
+    }
+    assert.notEqual(statSync(sourceBase).dev, statSync(destScratch).dev);
+    exercisePublication(sourceBase, destScratch);
+  });
 });

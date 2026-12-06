@@ -41,6 +41,14 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { memoryObservationGuest } from "./fixtures/memory-observation-guest.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 async function until(predicate: () => boolean) {
   const deadline = Date.now() + 2000;
@@ -67,8 +75,8 @@ async function fixture(
     launchGate?: () => Promise<void> | undefined;
   } = {},
 ) {
-  const previousWorker = globalThis.Worker;
   const workers: EmbeddingWorker[] = [];
+  const owners: Worker[] = [];
   const connections: ReturnType<typeof connectTestVfsIdentity>[] = [];
 
   const errors: unknown[] = [];
@@ -131,7 +139,11 @@ async function fixture(
     table,
     registry,
     onError: (error) => errors.push(error),
-    processOwnerWorker: ownerWorker(previousWorker),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = connectTestVfsIdentity(identity);
@@ -174,6 +186,14 @@ async function fixture(
       notices.push(message);
     },
   });
+  let restoreWorker = () => {};
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    for (const owner of owners) owner.terminate();
+    await terminateNativeWorkers(workers);
+    for (const connection of connections) connection.dispose();
+    descriptors.dispose();
+  });
   const dispose = async () => {
     try {
       await broker.dispose().catch((error) => errors.push(error));
@@ -181,10 +201,11 @@ async function fixture(
       await terminateNativeWorkers(workers);
       for (const connection of connections) connection.dispose();
       descriptors.dispose();
-      globalThis.Worker = previousWorker;
+      restoreWorker();
+      disarm();
     }
   };
-  globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
+  restoreWorker = swapGlobalWorker(EmbeddingWorker);
   try {
     await broker.adoptRuntimeRoot(root, { memory: [], retired: rootRetired });
     attachOwner(broker, parent);

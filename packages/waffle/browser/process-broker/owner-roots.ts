@@ -15,7 +15,7 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { BrowserProcessBrokerOptions } from "./contracts.js";
+import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
@@ -38,6 +38,10 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
+  /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
+  rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** See `SpawnReceiptsHost.handedOut`. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -95,6 +99,8 @@ export class OwnerRoots {
       join: (payload) => this.join(payload),
       bindPipe: (reservation, fdflags) => broker.bindPipe(reservation, fdflags),
       releasePipe: (reservation) => broker.releasePipe(reservation),
+      rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
+      handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -113,10 +119,12 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      // A private command tree's aliases are covered by the proof that every image unmapped.
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       kernelStopped: () => this.sweepPending(),
+      ownerStopped: () => this.sweepPending(),
       launch: (payload) => this.receipts.receive(payload),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
@@ -152,14 +160,21 @@ export class OwnerRoots {
    * A launch payload's attachment: from the image's join, or for a host spawn from the page
    * itself. Rejects when the page refuses the payload as a start failure.
    */
-  private join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
+  private async join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
     if (payload.id === undefined) {
       const attachment = this.hostAttachment(payload);
       if (payload.attachment && !attachment)
-        return Promise.reject(new ProcessError(ProcessErrno.INVAL, "host spawn has no attachment"));
-      return Promise.resolve(attachment);
+        throw new ProcessError(ProcessErrno.INVAL, "host spawn has no attachment");
+      this.host.retainAttachmentBacking(payload.transport, attachment, true);
+      return attachment;
     }
-    return this.host.joins.payload(payload.sourceImage!, payload.id, payload.attachment);
+    const attachment = await this.host.joins.payload(
+      payload.sourceImage!,
+      payload.id,
+      payload.attachment,
+    );
+    this.host.retainAttachmentBacking(payload.transport, attachment);
+    return attachment;
   }
 
   private hostAttachment(payload: OwnerLaunchPayload): SpawnAttachment | undefined {
@@ -306,7 +321,7 @@ export class OwnerRoots {
 
   private sweepPending(): void {
     // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
-    if (!this.host.kernelFenced || this.host.stopFailure) return;
+    if (!this.host.kernelFenced || !this.host.ownerStopped) return;
     for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
       this.pendingSweeps.delete(rootPid);
       this.sweptRoots.add(rootPid);

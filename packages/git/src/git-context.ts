@@ -201,6 +201,22 @@ export function selected(path: string, specs: readonly string[]) {
   );
 }
 
+/**
+ * Whether the pathspecs select a status row. Native `treat_directory` skips an embedded
+ * repository's row (`sub/`) when its best match is a pathspec leading into it (`sub/t`), which
+ * ranks above `sub` or `.`; only an operand written as `sub/`, in `exact`, names it exactly.
+ */
+export function selectedRow(path: string, specs: readonly string[], exact: ReadonlySet<string>) {
+  if (!path.endsWith("/") || exact.has(path)) return selected(path, specs);
+  return selected(path, specs) && !specs.some((spec) => spec.startsWith(path));
+}
+
+/** The operands written as a directory, `sub/` or `sub/.`, as `selectedRow` takes them. */
+export function directoryOperands(paths: readonly string[], specs: readonly string[]) {
+  const named = specs.filter((_, at) => /\/\.?$/u.test(paths[at]!));
+  return new Set(named.map((spec) => `${spec}/`));
+}
+
 export async function text(fs: GitFilesystem, path: string): Promise<string> {
   const contents = await fs.promises.readFile(path, "utf8");
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
@@ -258,7 +274,8 @@ async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
   return /^ref:\s*refs\//u.test(head) || /^[0-9a-f]{40}/iu.test(head);
 }
 
-async function searchable(fs: GitFilesystem, path: string) {
+/** Native `access(path, X_OK)` on a directory: whether the caller may search it. */
+export async function searchable(fs: GitFilesystem, path: string) {
   const stats = await fs.promises.stat(path).catch(() => undefined);
   if (!stats || (stats.mode & 0o170000) !== 0o040000) return false;
   return mayExecute(stats, fs.caller);
@@ -396,11 +413,19 @@ export async function clean(context: GitContext) {
     throw new GitFailure("local changes would be overwritten", 1);
 }
 
-function statusLine([path, head, work, stage]: git.StatusRow): string {
+/** A row's porcelain line; `typeChanged` marks a work-tree file a repository replaced. */
+function statusLine([path, head, work, stage]: git.StatusRow, typeChanged = false): string {
   if (head === 0 && stage === 0) return work === 0 ? "" : `?? ${quote(path)}\n`;
   const index = stage === head ? " " : stage === 0 ? "D" : head === 0 ? "A" : "M";
-  const working = work === stage ? " " : work === 0 ? "D" : "M";
+  const working = workingColumn(work, stage, typeChanged);
   return index === " " && working === " " ? "" : `${index}${working} ${quote(path)}\n`;
+}
+
+/** Native compares the work tree with index entries only, so a path with none has no change. */
+function workingColumn(work: number, stage: number, typeChanged: boolean) {
+  if (typeChanged) return "T";
+  if (stage === 0 || work === stage) return " ";
+  return work === 0 ? "D" : "M";
 }
 
 export function porcelain(
@@ -408,13 +433,31 @@ export function porcelain(
   conflicts: ReadonlyMap<string, string> = new Map(),
 ) {
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
-  const untracked = rows.filter(([, head, , stage]) => head === 0 && stage === 0);
+  const changedType = replacedFiles(rows, tracked);
+  const replaced = (path: string) => path.endsWith("/") && changedType.has(path.slice(0, -1));
+  const untracked = rows.filter(
+    ([path, head, , stage]) => head === 0 && stage === 0 && !replaced(path),
+  );
   return tracked
     .concat(untracked)
     .map((row) =>
-      conflicts.has(row[0]) ? `${conflicts.get(row[0])} ${quote(row[0])}\n` : statusLine(row),
+      conflicts.has(row[0])
+        ? `${conflicts.get(row[0])} ${quote(row[0])}\n`
+        : statusLine(row, changedType.has(row[0])),
     )
     .join("");
+}
+
+/**
+ * The files a repository replaced: a repository at a path the index has a file for is that file
+ * changed in type, and native `index_name_is_other` keeps it out of the untracked list.
+ */
+function replacedFiles(rows: readonly git.StatusRow[], tracked: readonly git.StatusRow[]) {
+  const repositories = rows.filter(([path]) => path.endsWith("/"));
+  if (!repositories.length) return new Set<string>();
+  const indexed = new Set(tracked.filter(([, , , stage]) => stage !== 0).map(([path]) => path));
+  const names = repositories.map(([path]) => path.slice(0, -1));
+  return new Set(names.filter((name) => indexed.has(name)));
 }
 
 function quote(path: string): string {

@@ -1,45 +1,6 @@
---- a/libarchive/archive_umask.c
-+++ b/libarchive/archive_umask.c
-@@ -96,6 +96,11 @@
- 		return (smask);
- #endif
- 
-+#ifdef __wasi__
-+	(void)mask;
-+	return (0022);
-+#else
- 	umask(mask = umask(0));
- 	return (mask);
-+#endif
- }
---- a/libarchive_fe/lafe_setmode.c
-+++ b/libarchive_fe/lafe_setmode.c
-@@ -193,7 +193,11 @@
- 	 * Get a copy of the mask for the permissions that are mask relative.
- 	 * Flip the bits, we want what's not set.
- 	 */
-+#ifdef __wasi__
-+	mask = 0022;
-+#else
- 	umask(mask = umask(0));
-+#endif
- 	mask = ~mask;
- 
- 	setlen = SET_LEN + 2;
 --- a/libarchive/archive_read_disk_posix.c
 +++ b/libarchive/archive_read_disk_posix.c
-@@ -97,6 +97,10 @@
- #include "archive_private.h"
- #include "archive_read_disk_private.h"
- 
-+#ifdef __wasi__
-+extern int waffle_augment_stat_mode(int dirfd, const char *path, int follow, struct stat *st);
-+#endif
-+
- #ifndef O_BINARY
- #define O_BINARY	0
- #endif
-@@ -2017,6 +2021,13 @@
+@@ -2017,6 +2017,13 @@
  static int
  tree_dup(int fd)
  {
@@ -53,7 +14,7 @@
  	int new_fd;
  #ifdef F_DUPFD_CLOEXEC
  	static volatile int can_dupfd_cloexec = 1;
-@@ -2034,6 +2045,7 @@
+@@ -2034,6 +2041,7 @@
  	new_fd = dup(fd);
  	__archive_ensure_cloexec_flag(new_fd);
  	return (new_fd);
@@ -61,72 +22,9 @@
  }
  
  /*
-@@ -2439,6 +2451,11 @@
- 		if (la_stat(tree_current_access_path(t), &t->st) != 0)
- #endif
- 			return NULL;
-+#ifdef __wasi__
-+		if (waffle_augment_stat_mode(tree_current_dir_fd(t),
-+		    tree_current_access_path(t), 1, &t->st) != 0)
-+			return NULL;
-+#endif
- 		t->flags |= hasStat;
- 	}
- 	return (&t->st);
-@@ -2465,6 +2482,11 @@
- #endif
- #endif
- 			return NULL;
-+#ifdef __wasi__
-+		if (waffle_augment_stat_mode(tree_current_dir_fd(t),
-+		    tree_current_access_path(t), 0, &t->lst) != 0)
-+			return NULL;
-+#endif
- 		t->flags |= hasLstat;
- 	}
- 	return (&t->lst);
---- a/libarchive/archive_read_disk_entry_from_file.c
-+++ b/libarchive/archive_read_disk_entry_from_file.c
-@@ -96,6 +96,10 @@
- #include "archive_private.h"
- #include "archive_read_disk_private.h"
- 
-+#ifdef __wasi__
-+extern int waffle_augment_stat_mode(int dirfd, const char *path, int follow, struct stat *st);
-+#endif
-+
- #ifndef O_CLOEXEC
- #define O_CLOEXEC	0
- #endif
-@@ -199,6 +203,14 @@
- 				    "Can't stat %s", path);
- 				return (ARCHIVE_FAILED);
- 			}
-+#ifdef __wasi__
-+			if (path != NULL && waffle_augment_stat_mode(AT_FDCWD,
-+			    path, a->follow_symlinks, &s) != 0) {
-+				archive_set_error(&a->archive, errno,
-+				    "Can't read permissions for %s", path);
-+				return (ARCHIVE_FAILED);
-+			}
-+#endif
- 			st = &s;
- 		}
- 		archive_entry_copy_stat(entry, st);
 --- a/libarchive/archive_write_disk_posix.c
 +++ b/libarchive/archive_write_disk_posix.c
-@@ -2024,7 +2024,9 @@
- 	a->start_time = time(NULL);
- 	/* Query the umask. */
- 	a->user_umask = __archive_get_umask();
--#ifdef HAVE_GETEUID
-+#ifdef __wasi__
-+	a->user_uid = 1;
-+#elif defined(HAVE_GETEUID)
- 	a->user_uid = geteuid();
- #endif /* HAVE_GETEUID */
- 	if (archive_string_ensure(&a->path_safe, 512) == NULL) {
-@@ -2435,6 +2437,10 @@
+@@ -2435,6 +2435,10 @@
  	}
  
  	switch (a->mode & AE_IFMT) {
@@ -137,7 +35,7 @@
  	default:
  		/* POSIX requires that we fall through here. */
  		/* FALLTHROUGH */
-@@ -2453,9 +2459,13 @@
+@@ -2453,9 +2457,13 @@
  		    archive_entry_rdev(a->entry));
  		break;
  #else
@@ -151,7 +49,7 @@
  #endif /* HAVE_MKNOD */
  	case AE_IFBLK:
  #ifdef HAVE_MKNOD
-@@ -2463,9 +2473,13 @@
+@@ -2463,9 +2471,13 @@
  		    archive_entry_rdev(a->entry));
  		break;
  #else
@@ -165,24 +63,7 @@
  #endif /* HAVE_MKNOD */
  	case AE_IFDIR:
  		mode = (mode | MINIMUM_DIR_MODE) & MAXIMUM_DIR_MODE;
-@@ -2475,11 +2489,16 @@
- 			a->deferred |= (a->todo & TODO_TIMES);
- 			a->todo &= ~TODO_TIMES;
- 			/* Never use an immediate chmod(). */
-+#ifdef __wasi__
-+			/* WASI path_create_directory ignores mode; always defer chmod. */
-+			a->deferred |= (a->todo & TODO_MODE);
-+#else
- 			/* We can't avoid the chmod() entirely if EXTRACT_PERM
- 			 * because of SysV SGID inheritance. */
- 			if ((mode != final_mode)
- 			    || (a->flags & ARCHIVE_EXTRACT_PERM))
- 				a->deferred |= (a->todo & TODO_MODE);
-+#endif
- 			a->todo &= ~TODO_MODE;
- 		}
- 		break;
-@@ -2488,9 +2507,13 @@
+@@ -2488,9 +2500,13 @@
  		r = mkfifo(a->name, mode);
  		break;
  #else
@@ -196,19 +77,7 @@
  #endif /* HAVE_MKFIFO */
  	}
  
-@@ -2498,9 +2521,11 @@
- 	if (r)
- 		return (errno);
- 
-+#ifndef __wasi__
- 	/* If we managed to set the final mode, we've avoided a chmod(). */
- 	if (mode == final_mode)
- 		a->todo &= ~TODO_MODE;
-+#endif
- 	return (0);
- }
- 
-@@ -2629,15 +2654,26 @@
+@@ -2629,15 +2645,26 @@
  			    p->ctime, p->ctime_nanos);
  		}
  		if (p->fixup & TODO_MODE_BASE) {
@@ -238,25 +107,7 @@
  #endif
  		}
  		if (p->fixup & TODO_ACLS)
-@@ -3450,10 +3486,16 @@
- 	mode |= MINIMUM_DIR_MODE;
- 	mode &= MAXIMUM_DIR_MODE;
- 	if (mkdir(path, mode) == 0) {
--		if (mode != mode_final) {
-+#ifndef __wasi__
-+		if (mode != mode_final)
-+#endif
-+		{
- 			le = new_fixup(a, path);
- 			if (le == NULL)
- 				return (ARCHIVE_FATAL);
-+#ifdef __wasi__
-+			le->filetype = AE_IFDIR;
-+#endif
- 			le->fixup |= TODO_MODE_BASE;
- 			le->mode = mode_final;
- 		}
-@@ -3757,6 +3799,10 @@
+@@ -3757,6 +3784,10 @@
  	int r2;
  	mode &= 07777; /* Strip off file type bits. */
  
@@ -267,7 +118,7 @@
  	if (a->todo & TODO_SGID_CHECK) {
  		/*
  		 * If we don't know the GID is right, we must stat()
-@@ -3809,6 +3855,7 @@
+@@ -3809,6 +3840,7 @@
  		}
  		a->todo &= ~TODO_SUID_CHECK;
  	}
@@ -294,28 +145,7 @@
  
 --- a/tar/bsdtar.c
 +++ b/tar/bsdtar.c
-@@ -205,7 +205,11 @@
- 	possible_help_request = 0;
- 
- 	/* Look up uid of current user for future reference */
-+#ifdef __wasi__
-+	bsdtar->user_uid = 1;
-+#else
- 	bsdtar->user_uid = geteuid();
-+#endif
- 
- 	/* Default: open tape drive. */
- 	bsdtar->filename = getenv("TAPE");
-@@ -236,7 +240,7 @@
- 	/* Default: Perform basic security checks. */
- 	bsdtar->extract_flags |= SECURITY;
- 
--#ifndef _WIN32
-+#if !defined(_WIN32) && !defined(__wasi__)
- 	/* On POSIX systems, assume --same-owner and -p when run by
- 	 * the root user.  This doesn't make any sense on Windows. */
- 	if (bsdtar->user_uid == 0) {
-@@ -290,6 +294,9 @@
+@@ -290,6 +290,9 @@
  			bsdtar->flags |= OPTFLAG_AUTO_COMPRESS;
  			break;
  		case OPTION_ACLS: /* GNU tar */
@@ -325,7 +155,7 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_ACL;
  			bsdtar->readdisk_flags &= ~ARCHIVE_READDISK_NO_ACL;
  			bsdtar->flags |= OPTFLAG_ACLS;
-@@ -332,6 +339,9 @@
+@@ -332,6 +335,9 @@
  			bsdtar->flags |= OPTFLAG_WARN_LINKS;
  			break;
  		case OPTION_CHROOT: /* NetBSD */
@@ -335,7 +165,7 @@
  			bsdtar->flags |= OPTFLAG_CHROOT;
  			break;
  		case OPTION_CLEAR_NOCHANGE_FFLAGS:
-@@ -354,6 +364,9 @@
+@@ -354,6 +360,9 @@
  			}
  			break;
  		case OPTION_FFLAGS:
@@ -345,7 +175,7 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_FFLAGS;
  			bsdtar->readdisk_flags &= ~ARCHIVE_READDISK_NO_FFLAGS;
  			bsdtar->flags |= OPTFLAG_FFLAGS;
-@@ -425,6 +438,9 @@
+@@ -425,6 +434,9 @@
  			long_help();
  			/* NOTREACHED*/
  		case OPTION_HFS_COMPRESSION: /* Mac OS X v10.6 or later */
@@ -355,7 +185,7 @@
  			bsdtar->extract_flags |=
  			    ARCHIVE_EXTRACT_HFS_COMPRESSION_FORCED;
  			break;
-@@ -509,6 +525,9 @@
+@@ -509,6 +521,9 @@
  			bsdtar->extract_flags &= ~ARCHIVE_EXTRACT_TIME;
  			break;
  		case OPTION_MAC_METADATA: /* Mac OS X */
@@ -365,7 +195,7 @@
  			bsdtar->readdisk_flags |= ARCHIVE_READDISK_MAC_COPYFILE;
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_MAC_METADATA;
  			bsdtar->flags |= OPTFLAG_MAC_METADATA;
-@@ -719,10 +738,12 @@
+@@ -719,10 +734,12 @@
  			break;
  		case 'p': /* GNU tar, star */
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_PERM;
@@ -378,7 +208,7 @@
  			break;
  		case OPTION_PASSPHRASE:
  			bsdtar->passphrase = bsdtar->argument;
-@@ -756,6 +777,9 @@
+@@ -756,6 +773,9 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_SAFE_WRITES;
  			break;
  		case OPTION_SAME_OWNER: /* GNU tar */
@@ -388,7 +218,7 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_OWNER;
  			break;
  		case OPTION_STRIP_COMPONENTS: /* GNU tar 1.15 */
-@@ -835,6 +859,9 @@
+@@ -835,6 +855,9 @@
  			set_mode(bsdtar, opt);
  			break;
  		case OPTION_XATTRS: /* GNU tar */
@@ -398,7 +228,7 @@
  			bsdtar->extract_flags |= ARCHIVE_EXTRACT_XATTR;
  			bsdtar->readdisk_flags &= ~ARCHIVE_READDISK_NO_XATTR;
  			bsdtar->flags |= OPTFLAG_XATTRS;
-@@ -948,6 +975,12 @@
+@@ -948,6 +971,12 @@
  	if (bsdtar->flags & OPTFLAG_WARN_LINKS)
  		only_mode(bsdtar, "--check-links", "cr");
  
@@ -411,7 +241,7 @@
  	if ((bsdtar->flags & OPTFLAG_AUTO_COMPRESS) &&
  	    cset_auto_compress(bsdtar->cset, bsdtar->filename)) {
  		/* Ignore specified compressions if auto-compress works. */
-@@ -956,6 +989,9 @@
+@@ -956,6 +985,9 @@
  	}
  	/* Check other parameters only permitted in certain modes. */
  	if (compress_program != NULL) {
@@ -421,7 +251,7 @@
  		only_mode(bsdtar, "--use-compress-program", "cxt");
  		cset_add_filter_program(bsdtar->cset, compress_program);
  		/* Ignore specified compressions. */
-@@ -1096,7 +1132,11 @@
+@@ -1096,7 +1128,11 @@
  	"  -w    Interactive\n"
  	"Create: %p -c [options] [<file> | <dir> | @<archive> | -C <dir> ]\n"
  	"  <file>, <dir>  add these items to archive\n"
@@ -433,7 +263,7 @@
  	"  --format {ustar|pax|cpio|shar}  Select archive format\n"
  	"  --exclude <pattern>  Skip files that match pattern\n"
  	"  --mtime <date>  Set modification times for added files\n"
-@@ -1110,7 +1150,11 @@
+@@ -1110,7 +1146,11 @@
  	"  -k    Keep (don't overwrite) existing files\n"
  	"  -m    Don't restore modification times\n"
  	"  -O    Write entries to stdout, don't restore to disk\n"
@@ -473,3 +303,4 @@
  	_cset_add_filter(cset, 0, filter);
  }
  
+

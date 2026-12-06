@@ -1,0 +1,69 @@
+import type { FileStat } from "../filesystem.ts";
+
+/** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
+export const FILESTAT_BYTES = 64;
+/**
+ * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
+ * guest worker can use its own captured intrinsics and this module calls no global at runtime.
+ */
+export interface FilestatWriter {
+  u32(pointer: number, value: number): void;
+  u64(pointer: number, value: bigint): void;
+  /** Store a non-negative safe integer as a u64. */
+  u64Number(pointer: number, value: number): void;
+}
+
+/** A reusable {@link FilestatWriter}: {@link at} points it at the current memory per record. */
+export class DataViewFilestatWriter implements FilestatWriter {
+  constructor(private view: DataView<ArrayBufferLike>) {}
+  at(view: DataView<ArrayBufferLike>): this {
+    this.view = view;
+    return this;
+  }
+  u32(pointer: number, value: number): void {
+    this.view.setUint32(pointer, value, true);
+  }
+  u64(pointer: number, value: bigint): void {
+    this.view.setBigUint64(pointer, value, true);
+  }
+  u64Number(pointer: number, value: number): void {
+    this.view.setBigUint64(pointer, BigInt(value), true);
+  }
+}
+
+function filetype(kind: FileStat["kind"]): number {
+  if (kind === "directory") return 3;
+  if (kind === "symlink") return 7;
+  if (kind === "socket") return 6;
+  return 4;
+}
+
+/**
+ * Write a Preview 1 `filestat` for `node`, or for a descriptor-only stream of `streamType` when
+ * there is no inode. Padding stays zero.
+ */
+export function encodeFilestat(
+  write: FilestatWriter,
+  ptr: number,
+  node: FileStat | null,
+  streamType: number,
+): void {
+  write.u64(ptr, 0n); // dev
+  write.u64Number(ptr + 8, node?.ino ?? 0);
+  // filetype is one byte, followed by seven padding bytes.
+  write.u64Number(ptr + 16, node ? filetype(node.kind) : streamType);
+  write.u64Number(ptr + 24, node?.nlink ?? 1);
+  write.u64Number(ptr + 32, node?.size ?? 0);
+  write.u64(ptr + 40, node?.atime ?? 0n);
+  write.u64(ptr + 48, node?.mtime ?? 0n);
+  write.u64(ptr + 56, node?.ctime ?? 0n);
+}
+
+/** A filestat layout: its size in guest memory and the encoder that fills it. */
+export interface FilestatRecord {
+  readonly bytes: number;
+  readonly encode: typeof encodeFilestat;
+}
+
+/** The Preview 1 `filestat` record. */
+export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat };

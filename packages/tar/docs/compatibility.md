@@ -14,13 +14,14 @@ This package compiles upstream `libarchive` 3.8.11 (`bsdtar`) linked statically 
 
 Waffle runs every guest under one virtual filesystem principal. The WASI build enforces those bounds directly rather than fabricating success:
 
-- Default extraction (`-x`) strips SUID, SGID, and sticky bits and applies a `0022` umask without attempting UID or GID restoration. `-o` and `--no-same-owner` are accepted as the default.
+- Default extraction (`-x`) strips SUID, SGID, and sticky bits and applies the umask tar inherits from the process that started it, without attempting UID or GID restoration. `-o` and `--no-same-owner` are accepted as the default.
 - `--same-owner`, `--acls`, `--xattrs`, `--fflags`, `--mac-metadata`, `--hfsCompression`, and `--chroot` exit nonzero before opening an archive or changing the filesystem.
-- Preserving permissions (`-p`) restores `0777` on regular files and `01777` on directories through `runtime_fs.fd_filestat_set_mode` and `runtime_fs.path_filestat_set_mode`. Unsupported SUID (`04000`), SGID (`02000`), and regular-file sticky (`01000`) bits return `ENOTSUP`, print a diagnostic, and exit nonzero.
+- Preserving permissions (`-p`) restores `0777` on regular files and `01777` on directories through the shared libc's `fchmod` and `fchmodat`. Unsupported SUID (`04000`), SGID (`02000`), and regular-file sticky (`01000`) bits return `ENOTSUP`, print a diagnostic, and exit nonzero.
 - Extracting FIFOs, character devices, block devices, or sockets fails with `ENOTSUP` without creating placeholder files.
 - Unsupported compression options (`-j`, `-J`, `-y`, `-Z`, `--zstd`, `--lzma`, `--lzip`, `--lz4`, `--lzop`, `--lrzip`, `--grzip`, `--use-compress-program`) fail in `-c`, `-t`, and `-x`. Auto-detected streams requiring an external decompressor (such as `.tar.xz` or `.tar.zst`) fail with a diagnostic naming the unavailable filter.
 
 ## Shared runtime dependencies
 
 - Guest `cwd` comes from Waffle's shared patched `wasi-libc` CRT (`waffle-command-cwd.o`, K2), verified via `tools/wasi-command-startup-inventory.ts` (`tar-libarchive-c`). This package adds no per-program `cwd` startup shim.
-- Non-UTF-8 raw byte filenames preserve exact bytes in `libarchive` and in `wasi/waffle_wasi_shim.c`, and require Waffle's byte-aware WASI and `runtime_fs` pathname codec (K10) for end-to-end guest round trips.
+- File modes, ownership and the umask come from the same shared libc (`stat`, `chmod`, `umask`, `geteuid`); tar adds no mode adapter of its own.
+- Non-UTF-8 raw byte filenames preserve exact bytes in `libarchive`, and require Waffle's byte-aware WASI and `runtime_fs` pathname codec (K10) for end-to-end guest round trips.
