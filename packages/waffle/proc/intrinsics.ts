@@ -82,6 +82,7 @@ export {
   wasmModuleImports,
   PromiseConstructor,
   abortSignalAborted,
+  abortSignalReason,
   listenAbort,
   unlistenAbort,
   observeRejectedPromise,

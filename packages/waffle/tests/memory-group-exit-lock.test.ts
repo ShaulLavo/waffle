@@ -577,6 +577,30 @@ test("a member whose stop failed while a sibling lives stops waiting for its ack
   end();
 });
 
+test("cancelling an acknowledgement wait ignores a tampered AbortSignal.prototype.reason getter", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const controller = new AbortController();
+  const { settled } = await start(controller.signal);
+  const originalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "reason")!;
+  let tamperedCalls = 0;
+  Object.defineProperty(AbortSignal.prototype, "reason", {
+    configurable: true,
+    get() {
+      tamperedCalls++;
+      throw new Error("tampered reason getter");
+    },
+  });
+  try {
+    controller.abort(new Error("cancelled startup"));
+    expect(String(await settled)).toContain("cancelled startup");
+    expect(tamperedCalls).toBe(0);
+  } finally {
+    Object.defineProperty(AbortSignal.prototype, "reason", originalReason);
+    stop(lease);
+    await finish();
+  }
+});
+
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
   const { groups, owner } = group();
   const quiet = groups.admit(10, "d", owner.handle);

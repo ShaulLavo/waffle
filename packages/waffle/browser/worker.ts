@@ -1563,10 +1563,12 @@ async function attachGroupMember(
   const { createGroupMember, holdMemberLifetime } = await import("../group/member.js");
   // Before any guest code: the owner reuses this member's pages only once these prove its exit.
   // A cancelled startup unwinds as the outcome it claimed, like any other startup step.
-  await holdMemberLifetime(req.memoryGroup, signal).catch((error: unknown) => {
+  try {
+    await holdMemberLifetime(req.memoryGroup, signal);
+  } catch (error) {
     checkActive();
     throw error;
-  });
+  }
   const transport = req.runtimeProcess;
   return createGroupMember(req.memoryGroup, {
     checkActive,

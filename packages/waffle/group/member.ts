@@ -1,5 +1,6 @@
 import {
   abortSignalAborted,
+  abortSignalReason,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
@@ -190,7 +191,7 @@ function acknowledged(
     end();
     reject(error);
   };
-  const aborted = () => fail(signal!.reason);
+  const aborted = () => fail(abortSignalReason(signal!));
   const check = () => {
     if (closed()) return fail(retiredMember());
     poll = scheduleTimeout(check, CLOSED_POLL_MS);
