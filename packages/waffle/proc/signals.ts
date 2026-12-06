@@ -219,9 +219,13 @@ function unblockedCell(signal: number, cell: number): number {
   const next = cell & ~SIGNAL_BLOCKED;
   return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_PENDING;
 }
-/** Give an unpublished child its parent's mask; its cells already hold default dispositions
- * with nothing pending. Only the cells' creator calls this, once, before publication. */
+/** Give an unpublished child its parent's mask; its cells must have no pending deliveries.
+ * Only the cells' creator calls this, once, before publication. */
 export function initializeSpawnSignals(child: ControlCells, parentMask: bigint): void {
+  for (let signal = 1; signal <= 64; signal++) {
+    if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_PENDING)
+      throw new ProcessError(ProcessErrno.INVAL, "spawn signal state has pending deliveries");
+  }
   changeSignalMask(child, SignalMaskHow.SETMASK, parentMask);
 }
 
@@ -240,11 +244,7 @@ export function resetImageSignals(state: ControlCells, interrupt: ControlCells):
  * default terminates; unblocking later applies the default then. The caller claims the outcome
  * when this returns true.
  */
-export function execDefaultSignal(
-  state: ControlCells,
-  signal: number,
-  interrupt: ControlCells,
-): boolean {
+function execDefaultSignal(state: ControlCells, signal: number, interrupt: ControlCells): boolean {
   const { fatal } = updateCell(state, signal, (cell) => {
     if ((cell & DISPOSITION_MASK) !== SignalDisposition.HANDLE) return cell;
     const kept =
