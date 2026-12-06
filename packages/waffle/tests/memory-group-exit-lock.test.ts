@@ -21,6 +21,7 @@ import {
   GroupErrno,
   GroupOp,
   PAGE_BYTES,
+  WAIT_CLOSED,
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
@@ -542,15 +543,17 @@ test("an acknowledgement sent before the incarnation was closed starts nothing",
 });
 
 test("a member whose stop failed while a sibling lives stops waiting for its acknowledgement", async () => {
-  const { owner, join, op, retire, end, lease, held, deliver, start } = unacknowledged();
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
   const sibling = await join();
   const [page] = op(lease, GroupOp.GROW, 1);
   const { settled } = await start();
   // The native stop failed while siblings stay live: the owner keeps the member retained,
-  // drops its delayed report, and still ends its acknowledgement wait without freeing its pages.
+  // leaves WAIT_CLOSED at 0 (no futex cancellation wake), drops its delayed report, and still
+  // ends its acknowledgement wait without freeing its pages.
   lease.stopRequested();
   lease.failed();
   deliver(held[0]!);
+  expect(Atomics.load(new Int32Array(request.reply), WAIT_CLOSED)).toBe(0);
   expect(identified(owner, lease)).toBe(false);
   expect(String(await settled)).toContain("memory group member was already retired");
   expect(owner.snapshot()).toMatchObject({

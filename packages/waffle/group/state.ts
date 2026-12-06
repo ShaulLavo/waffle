@@ -269,6 +269,7 @@ const SMALL_REGION = 32 * 1024;
 const UNIT = 16;
 
 const identified: GroupLifetimeAck = Object.freeze({ identified: true });
+const refused: GroupLifetimeAck = Object.freeze({ identified: false });
 
 function lifetimeReport(data: unknown): data is GroupLifetimeMessage {
   return (
@@ -463,10 +464,10 @@ export class MemoryGroupOwner {
       failed: () => {
         if (member.phase === "released") return;
         member.phase = "retained";
-        // A retained member is never answered, so close its cells: a Worker still waiting for
-        // its acknowledgement refuses to start (holdMemberLifetime). Its pages stay retained,
-        // so this proves nothing about its exit.
-        if (member.reply) Atomics.store(member.reply, WAIT_CLOSED, 1);
+        // Keep WAIT_CLOSED at 0 so an unattempted blocker gets no futex cancellation wake, and
+        // keep its pages retained. Notify its port so a Worker still waiting on acknowledgement
+        // refuses to start without treating the failed stop as exit proof.
+        member.port?.postMessage(refused);
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();
       },
@@ -541,13 +542,17 @@ export class MemoryGroupOwner {
   }
 
   private answer(member: Member, data: GroupRequestMessage | GroupLifetimeMessage): void {
-    if (!this.receives(member) || !member.reply) return;
     if (lifetimeReport(data)) {
+      if (!this.receives(member) || !member.reply) {
+        if (member.phase === "retained") member.port?.postMessage(refused);
+        return;
+      }
       member.lifetime?.identify(data.lifetime);
       // The agent runs guest code only after this, so the proof never waits on its id.
       member.port?.postMessage(identified);
       return;
     }
+    if (!this.receives(member) || !member.reply) return;
     if (
       typeof data !== "object" ||
       data === null ||

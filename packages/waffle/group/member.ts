@@ -9,12 +9,14 @@ import {
   atomicsWait,
   BigInt64ArrayConstructor,
   cancelTimeout,
+  descriptor,
   Int32ArrayConstructor,
   dataViewSetUint32,
   listenAbort,
   mapDelete,
   mapGet,
   mapSet,
+  messageEventData,
   DataViewConstructor,
   objectKeys,
   PromiseConstructor,
@@ -163,11 +165,18 @@ const retiredMember = () =>
 /** How often a member waiting for its acknowledgement reads its closed cell again. */
 const CLOSED_POLL_MS = 50;
 
+function ackIdentified(event: MessageEvent<GroupLifetimeAck>): boolean {
+  const data = messageEventData(event);
+  return (
+    typeof data === "object" && data !== null && descriptor(data, "identified")?.value === true
+  );
+}
+
 /**
- * Resolves on the owner's first message on the member port, its {@link GroupLifetimeAck}.
- * Rejects once `signal` aborts or the owner closed the cells. The owner closes the cells before
- * releasing or retaining an incarnation (including before closing its end of the port), so the
- * poll ends every owner-controlled shutdown without a wall-clock deadline.
+ * Resolves once the owner acknowledges {@link GroupLifetimeMessage} with `identified: true`.
+ * Rejects once `signal` aborts, the owner refuses startup (`identified: false`, e.g. on a
+ * retained failed stop), or the owner closes the cells (including before closing its end of the
+ * port), ending every owner-controlled shutdown without a wall-clock deadline.
  */
 function acknowledged(
   port: MessagePort,
@@ -202,7 +211,8 @@ function acknowledged(
   }
   if (signal) listenAbort(signal, aborted);
   reflectApply(setPortHandler, port, [
-    (_event: MessageEvent<GroupLifetimeAck>) => {
+    (event: MessageEvent<GroupLifetimeAck>) => {
+      if (!ackIdentified(event)) return fail(retiredMember());
       end();
       resolve();
     },

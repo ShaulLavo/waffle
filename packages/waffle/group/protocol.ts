@@ -43,11 +43,12 @@ export interface GroupLifetimeMessage {
 }
 
 /**
- * The owner's only message on a member port: it recorded the client id of
- * {@link GroupLifetimeMessage}. The member runs no guest code before it arrives.
+ * The owner's reply on a member port to {@link GroupLifetimeMessage}: `identified: true` once it
+ * recorded the client id, or `identified: false` if the member was retained after a failed stop.
+ * The member runs no guest code before `identified: true` arrives.
  */
 export interface GroupLifetimeAck {
-  readonly identified: true;
+  readonly identified: boolean;
 }
 
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
