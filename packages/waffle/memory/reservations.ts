@@ -332,6 +332,8 @@ export interface LaunchedTicket {
   failed(errors: readonly unknown[]): void;
 }
 export interface BufferCharge {
+  /** Whether the ledger still holds this charge; false once released or collected. */
+  readonly charged: boolean;
   /** Mark the buffer handed out beyond this runtime without holding it strongly. */
   expose(): void;
   /** Return the buffer's charge if still live and unexposed, even after collection. */
@@ -356,13 +358,13 @@ export interface RuntimeReservations {
    * or an embedder's Worker. Disposal then leaves its charge to finalization.
    */
   expose(buffer: SharedArrayBuffer): void;
-  /** Keep the original charge through a proven structured-clone handoff. */
+  /** Keep the original charge on clone. Expose aliases that can outlive the private tree's stop proof. */
   retainAlias(original: SharedArrayBuffer, alias: SharedArrayBuffer, exposed: boolean): boolean;
   /**
    * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
    * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
-   * A later finalization receipt only clears the record. An exposed buffer, or anything
-   * else, is ignored: only its own receipt can prove it unreachable.
+   * The proof may arrive after disposal. A later finalization receipt only clears the record.
+   * An exposed buffer waits for its own receipt.
    */
   release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
   /**
@@ -547,7 +549,7 @@ export class SharedMemoryLedger {
         const holder = this.values.get(buffer);
         if (holder?.runtime === runtime) holder.exposed = true;
       },
-      release: (label, buffer) => this.releaseLive(buffer, runtime, label),
+      release: (label, buffer) => this.releaseProven(buffer, runtime, label),
       charge: (label, buffer) => this.bufferCharge(runtime, label, buffer),
       retainAlias: (original, alias, exposed) => {
         const holder = this.values.get(original);
@@ -1038,7 +1040,7 @@ export class SharedMemoryLedger {
         this.holders.delete(holder.id);
         // The grant's state word went only to the stopped Worker. A memory group member's stop
         // is no exit proof, so its Worker may still map the word: it waits for its receipt.
-        if (stopUnmaps) this.releaseLive(state);
+        if (stopUnmaps) this.releaseProven(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1521,8 +1523,8 @@ export class SharedMemoryLedger {
       else holder.state = "awaiting-collection";
     }
   }
-  /** Return a live buffer's charge, if it is still live and matches the given owner. */
-  private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
+  /** An exact runtime's later unmapping proof can retire its charge after ledger disposal. */
+  private releaseProven(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
     const holder = this.values.get(buffer);
     if (holder) this.releaseHolder(holder, runtime, label);
   }
@@ -1533,7 +1535,11 @@ export class SharedMemoryLedger {
   ): BufferCharge | undefined {
     const holder = this.values.get(buffer);
     if (!holder || holder.runtime !== runtime || holder.label !== label) return undefined;
+    const holders = this.holders;
     return {
+      get charged() {
+        return holders.get(holder.id) === holder;
+      },
       expose: () => {
         holder.exposed = true;
       },
@@ -1541,9 +1547,11 @@ export class SharedMemoryLedger {
     };
   }
   private releaseHolder(holder: Holder, runtime?: symbol, label?: HolderLabel): void {
-    if (holder.state !== "live" || holder.exposed || this.holders.get(holder.id) !== holder) return;
+    if (holder.exposed || holder.unproven || this.holders.get(holder.id) !== holder) return;
     if (runtime !== undefined && holder.runtime !== runtime) return;
     if (label !== undefined && holder.label !== label) return;
+    const awaitingProof = runtime !== undefined && holder.state === "awaiting-collection";
+    if (holder.state !== "live" && !awaitingProof) return;
     this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {

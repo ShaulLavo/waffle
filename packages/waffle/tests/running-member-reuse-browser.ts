@@ -5,7 +5,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.ts";
-import { RECHECK_MS, type LifetimeArm } from "../group/lifetime.ts";
+import { RECHECK_MS, type LifetimeArm } from "../core/lifetime.ts";
 import { lockAttacker, type LockAttacker } from "./fixtures/lock-attacker.ts";
 import { runningMemberModule } from "./fixtures/running-member-wasm.ts";
 import type { RunningMemberRequest } from "./fixtures/running-member-worker.ts";

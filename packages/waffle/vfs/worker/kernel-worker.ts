@@ -366,17 +366,20 @@ export class VfsKernelWorkerHost {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
       case "attachLane": {
-        const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
-        const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-        const attached = await this.dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
-          caller: laneCaller,
-          generation: req.generation,
-        });
-        return ok(
-          req.id,
-          undefined,
-          attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined,
-        );
+        let registered = false;
+        try {
+          const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
+          registered = true;
+          const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+          const opts = { caller, generation: req.generation };
+          const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts);
+          const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined;
+          return ok(req.id, undefined, undo);
+        } catch (err) {
+          req.doorbellPort.close();
+          if (registered) await this.dispatcher.detachLaneSettled(req.laneId);
+          throw err;
+        }
       }
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId);

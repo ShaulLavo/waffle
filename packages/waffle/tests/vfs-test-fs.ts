@@ -21,12 +21,14 @@ import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
 
 const utf8Encoder = new TextEncoder();
 
+// Guest fixtures replace the global constructor while the shared filesystem starts lazily.
+const NativeWorker = globalThis.Worker;
 let sharedWorker: Worker | undefined;
 let nextInstanceId = 1;
 
 function getSharedWorker(): Worker {
   if (sharedWorker) return sharedWorker;
-  const worker = new Worker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
+  const worker = new NativeWorker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
     type: "module",
   });
   if (typeof (worker as unknown as { unref?: () => void }).unref === "function") {

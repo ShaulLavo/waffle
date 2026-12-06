@@ -1,5 +1,6 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   bootstrap,
   type RuntimeWorkerMessage,
@@ -35,6 +36,24 @@ import {
 } from "./helpers/test-worker.js";
 
 useGlobalWorkerRestore();
+
+test("the shared VFS fixture starts its native Worker under a guest Worker mock", () => {
+  const fixture = JSON.stringify(new URL("./vfs-test-fs.ts", import.meta.url).href);
+  const source = `
+    import {startTestVfsWorker} from ${fixture};
+    globalThis.Worker=class {
+      constructor(){throw new Error("guest Worker mock used for the shared VFS")}
+    };
+    await startTestVfsWorker();
+  `;
+  const result = spawnSync(process.execPath, ["--eval", source], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+}, 30_000);
 
 const expectedFailure = { kind: "start-failed", code: 5, error: "EIO", status: null } as const;
 type Shape = "valid" | "missing-start" | "invalid-start" | "missing-memory" | "invalid-memory";

@@ -155,6 +155,9 @@ export type RuntimeFilesystem = Omit<
   | "detachSibling"
   | "beginShutdown"
   | "beginRuntimeDispose"
+  | "cancelUnsentStartup"
+  | "retire"
+  | "boundedByKernelExit"
   | "drainForDisposal"
   | "stopWatches"
   | "mounts"
@@ -632,6 +635,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const releaseOnceStopped = () => {
     if (filesystem.stopped) releaseConstruction();
   };
+  /** Release once the filesystem's whole disposal, not a caller's bounded wait on it, settles. */
+  const releaseOnceRetired = () => {
+    void filesystem
+      .retire()
+      .catch(() => {})
+      .then(releaseOnceStopped);
+  };
   /**
    * A construction failed after the filesystem started: stop its Workers and free this page, as a
    * failed startup does. Workers that cannot be stopped keep the charges and the page guard until
@@ -641,13 +651,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     try {
       filesystem.abandon(failure);
     } catch (kept) {
-      void filesystem
-        .dispose()
-        .catch(() => {})
-        .then(releaseOnceStopped);
+      releaseOnceRetired();
       throw kept;
     }
-    releaseConstruction();
+    // A requested stop is not a proven one: an unproven kernel exit keeps the page until its proof.
+    if (filesystem.stopped) releaseConstruction();
+    else releaseOnceRetired();
     throw failure;
   };
   /** A construction step after the filesystem started; see `abandonConstruction`. */
@@ -1232,9 +1241,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return activateProcesses();
     },
     dispose() {
-      if (disposal) return disposal;
-      if (disposalPreparation) return finishDisposal(disposalPreparation, true);
+      // A caller stops waiting once the kernel's exit is overdue; disposal itself goes on.
+      if (disposal) return filesystem.boundedByKernelExit(disposal);
+      if (disposalPreparation)
+        return filesystem.boundedByKernelExit(finishDisposal(disposalPreparation, true));
       disposed = true;
+      filesystem.cancelUnsentStartup();
       // Every wait on the kernel from here on, requests already in flight included, is timed.
       filesystem.beginShutdown();
       networkOwner?.fenceListeners();
@@ -1329,7 +1341,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           disposalHooks.clear();
           await Promise.all(hooks.map((hook) => attempt(hook)));
           consumers.clear();
-          await attempt(() => filesystem.dispose());
+          await attempt(() => filesystem.retire());
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
@@ -1376,7 +1388,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       } catch (error) {
         failures.push(error);
       }
-      return pendingDisposal;
+      return filesystem.boundedByKernelExit(pendingDisposal);
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);

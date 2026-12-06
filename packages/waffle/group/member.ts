@@ -43,7 +43,7 @@ import {
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
-import { holdLifetimeArm } from "./lifetime.js";
+import { holdLifetimeArm } from "../core/lifetime.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
@@ -126,7 +126,7 @@ interface Watch {
  * Takes this incarnation's lifetime locks before any guest code runs and holds them until the
  * thread exits: requests queued on the owner's anchors, which are the owner's proof that the
  * agent stopped writing group memory, and the exit lock, whose release is the owner's hint to
- * check that proof (group/lifetime.ts, `LifetimeAnchors`). Then reports this agent's lock
+ * check that proof (core/lifetime.ts, `LifetimeAnchors`). Then reports this agent's lock
  * client id on the private port, so the owner's proof ignores other clients' requests, and
  * resolves only once the owner acknowledged it. Without the id the owner counts every client's
  * queued requests, which a same-origin guest can keep on the anchors indefinitely. Posting alone

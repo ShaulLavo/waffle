@@ -1,5 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
+import { RECHECK_MS } from "../core/lifetime.js";
+import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -187,22 +189,30 @@ export class FilesystemStartupStopError extends AggregateError {
 }
 
 /**
+ * How long a caller of `dispose()` waits for the kernel's exit proof once its stop is requested.
+ * It bounds only that caller's wait, measured in elapsed time because it limits how long an
+ * active page asks its caller to wait: the proof is still checked afterwards, a late proof
+ * finishes the cleanup, and a later `dispose()` joins it again with a fresh bound.
+ */
+const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
+
+/**
  * A stop from an event or a settled startup, where nothing can report a throw. One that fails
  * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
  * reports that failure.
  */
-function attemptStop(stop: () => void): void {
+function attemptStop(stop: () => void | Promise<void>): void {
   try {
-    stop();
+    void stop()?.catch(() => {});
   } catch {
     // Retried, and reported, by disposal.
   }
 }
 
 /** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
-function stopAfterFailure(failure: unknown, stop: () => void): void {
+function stopAfterFailure(failure: unknown, stop: () => void | Promise<void>): void {
   try {
-    stop();
+    void stop()?.catch(() => {});
   } catch (error) {
     throw new FilesystemStartupStopError(failure, error);
   }
@@ -228,12 +238,21 @@ function resolveStorageKind(
   return "memory";
 }
 
+interface ChargedLane {
+  readonly charge: BufferCharge;
+  /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
+  pinned?: SharedArrayBuffer;
+}
+
 /** A process's charged lanes, and the kernel's release of its pid once one was asked for. */
 interface ChargedLanes {
-  readonly lanes: BufferCharge[];
+  readonly lanes: Map<number, ChargedLane>;
   kernel?: Promise<void>;
   kernelReleased?: boolean;
 }
+
+// A kernel without exit proof may still map the runtime's lanes after native termination.
+const unprovenKernelStops = new Set<SharedFilesystem>();
 
 /** The page's OPFS I/O Worker and the channels handed to the kernel. */
 interface PageOpfsIo {
@@ -493,10 +512,10 @@ export class SharedFilesystem {
   /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
   /**
-   * Ledger lane charge handles by the VFS pid whose Workers they were posted to, without holding
-   * the buffers strongly so finalization stays the backstop, with the kernel's release of that
-   * pid once one was asked for. `releaseLanes` returns them once those Workers have physically
-   * stopped and the kernel let go.
+   * Ledger lane charge handles by the VFS pid whose Workers they were posted to, pinning each
+   * buffer only while the kernel may still map it so finalization stays the backstop once the
+   * kernel lets go, with the kernel's release of that pid once one was asked for. `releaseLanes`
+   * returns them once those Workers have physically stopped and the kernel let go.
    */
   private readonly chargedLanes = new Map<number, ChargedLanes>();
   /**
@@ -523,9 +542,16 @@ export class SharedFilesystem {
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
   private sealed = false;
-  private workersStopped = false;
-  /** The kernel Worker is terminated: nothing it would answer can arrive. */
+  /** The kernel's exit is proven and the OPFS Worker has stopped. */
   private kernelStopped = false;
+  /** The kernel's exit proof, once its stop is requested; it alone finishes the stop. */
+  private kernelExit?: Promise<void>;
+  /** Bounds each caller's wait on the kernel's exit proof; see `boundedByKernelExit`. */
+  private readonly exitDeadline = new ExitDeadline(
+    KERNEL_EXIT_WAIT_MS,
+    "Kernel Worker exit is unproven",
+  );
+  private readonly kernelRetirement = Promise.withResolvers<void>();
   /**
    * The kernel refused startup. The host client is fenced with the startup error: nothing the
    * kernel was asked can still settle, and only its shutdown can be asked for. Not proof that
@@ -696,6 +722,9 @@ export class SharedFilesystem {
     } catch (error) {
       abort?.();
       stopAfterFailure(error, () => this.stopWorkers());
+      // Construction throws with no instance left to retire; report an unproven stop directly.
+      if (!this.kernelStopped)
+        throw new FilesystemStartupStopError(error, new Error("Kernel Worker exit is unproven"));
       throw error;
     }
   }
@@ -709,7 +738,7 @@ export class SharedFilesystem {
       // Settle the startup with the signal's reason now: the kernel's answer may still arrive first.
       this.abandonment = { reason: signal.reason };
       this.abandonStartup(signal.reason);
-      void this.dispose().catch(() => {});
+      void this.retire().catch(() => {});
     };
     if (signal.aborted) {
       queueMicrotask(abandon);
@@ -771,22 +800,53 @@ export class SharedFilesystem {
   private chargeLane(identity: VfsIdentity): VfsIdentity {
     const charge = this.reservations?.charge("filesystem-root", identity.sab);
     if (!charge) return identity;
-    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: [] };
-    charged.lanes.push(charge);
+    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
+    this.pruneDetachedLanes(charged);
+    charged.lanes.set(identity.laneId, { charge });
     this.chargedLanes.set(identity.pid, charged);
     if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) charge.expose();
     return identity;
   }
 
+  private laneCanRefund(pid: number): boolean {
+    return !this.lanesHandedOut && !this.exposedPids.has(pid) && !this.postedPids.has(pid);
+  }
+
+  private pruneDetachedLanes(charged: ChargedLanes): void {
+    for (const [laneId, lane] of charged.lanes) {
+      if (!lane.pinned && !lane.charge.charged) charged.lanes.delete(laneId);
+    }
+  }
+
   /**
-   * `identity`'s lane is posted to the kernel Worker now. An embedder's own Worker keeps what it is
-   * posted, so the lane is never refunded or reused before its receipt. A lane that never reaches
-   * it, such as a command root's, the lane of an exec successor whose clone was refused, or one
-   * whose post the host refuses after disposal or a kernel failure, stays the runtime's own.
+   * The kernel confirmed `laneId` is unmapped (or never attached it). Clear its strong pin so
+   * GC can collect it and return its receipt while `pid` lives; drop the entry altogether when
+   * direct refund is impossible.
+   */
+  private unpinLane(pid: number, laneId: number): void {
+    const charged = this.chargedLanes.get(pid);
+    if (!charged) return;
+    const entry = charged.lanes.get(laneId);
+    if (!entry) return;
+    entry.pinned = undefined;
+    if (this.laneCanRefund(pid)) return;
+    charged.lanes.delete(laneId);
+    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
+  }
+
+  /**
+   * `identity`'s lane is posted to the kernel Worker now. Pin the page wrapper while the kernel
+   * may still map it, and for an embedder's own Worker mark it exposed so it never refunds or
+   * reuses before its receipt. A lane that never reaches the kernel, such as a command root's,
+   * an exec successor whose clone was refused, or one whose post the host refuses after disposal
+   * or a kernel failure, stays unpinned and the runtime's own.
    * Callers post in the same synchronous step, so `accepting` is exact.
    */
   private postingLane(identity: VfsIdentity): void {
-    if (!this.embedderKernel || !this.host.accepting) return;
+    if (!this.host.accepting) return;
+    const entry = this.chargedLanes.get(identity.pid)?.lanes.get(identity.laneId);
+    if (entry) entry.pinned = identity.sab;
+    if (!this.embedderKernel) return;
     this.reservations?.expose(identity.sab);
     this.postedPids.add(identity.pid);
   }
@@ -805,7 +865,13 @@ export class SharedFilesystem {
    */
   exposeProcess(pid: number): void {
     this.exposedPids.add(pid);
-    for (const lane of this.chargedLanes.get(pid)?.lanes ?? []) lane.expose();
+    const charged = this.chargedLanes.get(pid);
+    if (!charged) return;
+    for (const [laneId, lane] of charged.lanes) {
+      lane.charge.expose();
+      if (!lane.pinned) charged.lanes.delete(laneId);
+    }
+    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
   }
 
   /**
@@ -814,12 +880,12 @@ export class SharedFilesystem {
    */
   private kernelReleasing<T>(pid: number, pending: Promise<T>): Promise<T> {
     const charged = this.chargedLanes.get(pid);
-    if (charged && !charged.kernel) {
-      charged.kernel = pending.then(() => {
-        charged.kernelReleased = true;
-      });
-      charged.kernel.catch(() => {});
-    }
+    if (!charged || charged.kernel) return pending;
+    charged.kernel = pending.then(() => {
+      charged.kernelReleased = true;
+      for (const lane of charged.lanes.values()) lane.pinned = undefined;
+    });
+    charged.kernel.catch(() => {});
     return pending;
   }
 
@@ -836,15 +902,14 @@ export class SharedFilesystem {
     this.chargedLanes.delete(identity.pid);
     const exposed = this.exposedPids.delete(identity.pid);
     const posted = this.postedPids.delete(identity.pid);
-    if (!unmapped || exposed || posted || !charged) return;
+    if (!unmapped || this.lanesHandedOut || exposed || posted || !charged) return;
     const refund = () => {
-      for (const lane of charged.lanes) lane.release();
+      for (const lane of charged.lanes.values()) lane.charge.release();
     };
     if (this.kernelStopped || charged.kernelReleased) return refund();
-    const stopped = () => {
-      if (this.kernelStopped) refund();
-    };
-    void charged.kernel?.then(refund, stopped);
+    const exited = () => this.kernelRetirement.promise.then(refund);
+    if (charged.kernel) void charged.kernel.then(refund, exited);
+    else void exited();
   }
 
   /**
@@ -877,8 +942,18 @@ export class SharedFilesystem {
         identity.caller,
         attachGeneration,
       )
-      .catch(() => {
-        if (laneTargetGeneration(identity.sab) === attachGeneration) revokeVfsIdentity(identity);
+      .catch((error: unknown) => {
+        if (laneTargetGeneration(identity.sab) !== attachGeneration) return;
+        revokeVfsIdentity(identity);
+        if (
+          !this.disposed &&
+          !this.kernelHalted &&
+          !this.ownershipLost &&
+          !(error instanceof VfsOwnerLostError)
+        ) {
+          this.lanes.delete(identity.laneId);
+          this.unpinLane(identity.pid, identity.laneId);
+        }
       });
     return { ...identity, port: channel.port2, attachGeneration };
   }
@@ -1009,7 +1084,7 @@ export class SharedFilesystem {
 
   /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
   exitSpawned(pid: number): Promise<void> {
-    if (this.kernelStopped) return Promise.resolve();
+    if (this.kernelHalted) return Promise.resolve();
     return this.released(this.track(this.kernelReleasing(pid, this.host.exitProcess(pid))));
   }
 
@@ -1026,7 +1101,7 @@ export class SharedFilesystem {
 
   /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
   fenceSpawnPort(tag: number): Promise<void> {
-    if (this.kernelStopped) return Promise.resolve();
+    if (this.kernelHalted) return Promise.resolve();
     return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
@@ -1038,11 +1113,7 @@ export class SharedFilesystem {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
     // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
-    if (
-      this.lanesHandedOut ||
-      this.exposedPids.has(identity.pid) ||
-      this.postedPids.has(identity.pid)
-    ) {
+    if (!this.laneCanRefund(identity.pid)) {
       this.releaseLanes(identity);
       return;
     }
@@ -1094,10 +1165,18 @@ export class SharedFilesystem {
         sibling.caller,
         attachGeneration,
       )
-      .catch(() => {
+      .catch((error: unknown) => {
         if (laneTargetGeneration(sibling.sab) !== attachGeneration) return;
         this.forgetSibling(sibling);
         wakeVfsLaneLost(sibling);
+        if (
+          !this.disposed &&
+          !this.kernelHalted &&
+          !this.ownershipLost &&
+          !(error instanceof VfsOwnerLostError)
+        ) {
+          this.unpinLane(sibling.pid, sibling.laneId);
+        }
       });
     return { ...sibling, port: channel.port2, attachGeneration };
   }
@@ -1105,7 +1184,11 @@ export class SharedFilesystem {
   detachSibling(sibling: VfsIdentity): void {
     const lane = this.forgetSibling(sibling) ?? sibling;
     wakeVfsLaneLost(lane);
-    void this.track(this.host.detachGuestLane(lane.laneId)).catch(() => {});
+    const detach = this.track(this.host.detachGuestLane(lane.laneId));
+    void detach.then(
+      () => this.unpinLane(lane.pid, lane.laneId),
+      () => {},
+    );
   }
 
   /** Forget one thread lane by id; returns the retained identity, if it was still tracked. */
@@ -1154,7 +1237,7 @@ export class SharedFilesystem {
     const exit = this.kernelReleasing(identity.pid, this.host.exitProcess(identity.pid));
     const tracked = this.track(exit);
     void tracked.catch(() => {});
-    if (this.ownershipLost || this._state.status !== "ready" || this.kernelStopped)
+    if (this.ownershipLost || this._state.status !== "ready" || this.kernelHalted)
       return Promise.resolve();
     return this.released(tracked);
   }
@@ -1195,10 +1278,16 @@ export class SharedFilesystem {
    * at startup or in an admitted `mounts.mount`, so the drain that follows never joins one.
    */
   beginRuntimeDispose(): void {
+    this.cancelUnsentStartup();
     this.beginShutdown();
     this.sealed = true;
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
+  }
+
+  /** An owned kernel awaiting admission has received no backing and need not answer shutdown. */
+  cancelUnsentStartup(): void {
+    this.host.cancelUnsentStartup();
   }
 
   stopWatches(): void {
@@ -1218,11 +1307,17 @@ export class SharedFilesystem {
     try {
       stopAfterFailure(failure, () => this.stopWorkers());
     } finally {
-      void this.dispose().catch(() => {});
+      void this.retire().catch(() => {});
     }
   }
 
+  /** Dispose, reporting an unproven kernel exit once it is overdue. A later call joins again. */
   dispose(): Promise<void> {
+    return this.boundedByKernelExit(this.retire());
+  }
+
+  /** The whole disposal, which waits as long as the kernel's exit proof can still come. */
+  retire(): Promise<void> {
     if (this.disposal) return this.disposal;
     // Claim disposal before it calls out: a reentrant `dispose()`, such as from an abort that a
     // kernel request fired synchronously, joins this one instead of starting a second.
@@ -1232,13 +1327,22 @@ export class SharedFilesystem {
     return disposal.promise;
   }
 
+  /**
+   * `pending`, or a rejection once the kernel's exit has been unproven for `KERNEL_EXIT_WAIT_MS`
+   * since the later of its stop request and the wait's first call. Charges, the page guard and
+   * `pending` itself stay as they are: only the callers stop waiting. Calls share one promise
+   * until that rejection; a call after it waits again with a fresh bound.
+   */
+  boundedByKernelExit<T>(pending: Promise<T>): Promise<T> {
+    return this.exitDeadline.wait(pending);
+  }
+
   private async performDispose(): Promise<void> {
     this.disposed = true;
-    // Spare lanes go with the facade; the runtime's ledger disposal returns their charges.
-    this.spareLanes.length = 0;
-    this.chargedLanes.clear();
     this.exposedPids.clear();
     this.postedPids.clear();
+    // A kernel awaiting admission is not asked anything, so no deadline runs on it.
+    this.cancelUnsentStartup();
     this.beginShutdown();
     const shutdown = async () => {
       this.beginRuntimeDispose();
@@ -1250,7 +1354,7 @@ export class SharedFilesystem {
     );
     // The Workers stop whatever the kernel answered; a failed stop outranks the answer.
     try {
-      this.stopWorkers();
+      await this.stopWorkers();
       this.clearLanes();
     } catch (stop) {
       throw this.unstoppedAfterLoss(stop);
@@ -1289,7 +1393,7 @@ export class SharedFilesystem {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     const host = this.host as VfsWorkerHostClient | undefined;
-    if (!host || this.kernelStopped || this.ownershipLost) return;
+    if (!host || this.kernelHalted || this.ownershipLost) return;
     host.onKernelWait = (awaiting, answered) => {
       if (answered) this.clearShutdownDeadline();
       if (awaiting > 0) this.armShutdownDeadline();
@@ -1303,7 +1407,7 @@ export class SharedFilesystem {
   }
 
   private armShutdownDeadline(): void {
-    if (this.shutdownDeadline !== undefined || this.kernelStopped || this.ownershipLost) return;
+    if (this.shutdownDeadline !== undefined || this.kernelHalted || this.ownershipLost) return;
     this.shutdownDeadline = setTimeout(() => {
       this.shutdownDeadline = undefined;
       this.shutdownLoss = new VfsOwnerLostError(
@@ -1333,9 +1437,9 @@ export class SharedFilesystem {
     // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
     const abandoned = this.startupPending() ? this.host.dispose() : undefined;
     await this.joinAdmitted();
-    // A lost owner cannot be asked; a refused startup's kernel, if still live, still can.
+    // A lost owner or a terminated kernel cannot be asked; a refused startup's live kernel can.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped && !this.ownershipLost) await this.host.dispose();
+    else if (!this.kernelHalted && !this.ownershipLost) await this.host.dispose();
   }
 
   /**
@@ -1357,35 +1461,55 @@ export class SharedFilesystem {
   }
 
   private startupPending(): boolean {
-    return this.vfs.persistent && this._state.status === "opening" && !this.kernelStopped;
+    return this.vfs.persistent && this._state.status === "opening" && !this.kernelHalted;
   }
 
   /**
    * The facade created the Workers, so it terminates them. Each is terminated once; a terminate
    * that throws is tried again on the next call.
    */
-  private stopWorkers(): void {
-    if (this.workersStopped) return;
+  private stopWorkers(): void | Promise<void> {
+    if (this.kernelStopped) return;
+    if (this.kernelExit) return this.kernelExit;
     // A failed OPFS stop leaves the kernel, and the workspace lock it holds, alive (#911): the
     // I/O Worker may still hold the workspace's handles.
     this.opfsIo?.stop();
-    this.stopKernel();
-    // Only once both stopped: `stopped` is the runtime's proof that nothing here maps a lane.
-    this.workersStopped = true;
+    return this.stopKernel();
   }
 
-  private stopKernel(): void {
-    if (this.kernelStopped) return;
-    this.kernelWorker.terminate();
-    this.kernelStopped = true;
+  private stopKernel(): void | Promise<void> {
+    unprovenKernelStops.add(this);
+    // A terminated kernel answers nothing more; its exit proof has its own bound.
     this.clearShutdownDeadline();
-    // Its exit is this page's own doing, not a loss. Startup may have failed before a client.
-    (this.host as VfsWorkerHostClient | undefined)?.stopExitWatch();
+    const host: VfsWorkerHostClient | undefined = this.host;
+    const proof = host ? host.stopOwnedWorker() : this.kernelWorker.terminate();
+    const stopped = () => {
+      this.kernelStopped = true;
+      this.kernelRetirement.resolve();
+      this.spareLanes.length = 0;
+      this.chargedLanes.clear();
+      unprovenKernelStops.delete(this);
+    };
+    if (!proof) return stopped();
+    this.kernelExit = proof.then(stopped);
+    const deadline = this.exitDeadline;
+    deadline.start();
+    const settled = () => deadline.settled();
+    this.kernelExit.then(settled, settled);
+    return this.kernelExit;
   }
 
-  /** Whether this facade terminated its kernel and OPFS I/O Workers. */
+  /**
+   * The kernel was terminated: it answers no request any more, even while its exit is unproven.
+   * Only `kernelStopped` lets backing go.
+   */
+  private get kernelHalted(): boolean {
+    return this.kernelStopped || this.kernelExit !== undefined;
+  }
+
+  /** Whether the kernel's exit is proven and the OPFS I/O Worker stopped. */
   get stopped(): boolean {
-    return this.workersStopped;
+    return this.kernelStopped;
   }
 
   /**

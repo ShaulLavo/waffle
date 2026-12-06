@@ -18,7 +18,7 @@ import {
   type CoordinationMessage,
 } from "../vfs/ownership/takeover.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
-import { DurableWriteError } from "../vfs/runtime-bridge.js";
+import { DurableWriteError, isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
@@ -28,8 +28,11 @@ import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/
 import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
 import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
+import { collectGarbage } from "./collect-garbage.ts";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
+  hookKernelRequests,
   kernelWorkerClass,
   useKernelWorkerLocation,
   type KernelWorkerFake,
@@ -411,6 +414,339 @@ test("P1 #5: thread churn retains no sibling lanes or kernel lane registrations"
   expect(laneCount(fake)).toBe(1);
   await fs.quiesce(identity);
   expect(laneCount(fake)).toBe(0);
+});
+
+async function boundedFilesystemFixture() {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(64 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const ledger = new SharedMemoryLedger(platform);
+  const reservations = ledger.openRuntime(platform);
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: () => fake as unknown as Worker },
+    undefined,
+    reservations,
+  );
+  cleanup.push(async () => {
+    await fs.dispose();
+    reservations.dispose();
+  });
+  await fs.ready();
+  const rootLanes = () =>
+    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+  return { platform, reservations, Kernel, fake, fs, rootLanes };
+}
+
+test("detached sibling lanes unpin after kernel detach so thread churn returns receipts while the pid lives", async () => {
+  const { platform, Kernel, fs, rootLanes } = await boundedFilesystemFixture();
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, unknown> }
+  >;
+
+  const churnOnce = (identity: ReturnType<SharedFilesystem["createPrivateIdentity"]>) => {
+    const thread = fs.connectSibling(identity);
+    const ref = new WeakRef(thread.sab);
+    thread.port.close();
+    fs.detachSibling({ ...thread });
+    return ref;
+  };
+
+  // Private PID: detached siblings unpin once the kernel detach settles and return receipts under GC.
+  const privateId = fs.createPrivateIdentity();
+  const privatePrimary = fs.connect(privateId);
+  cleanup.push(() => privatePrimary.port.close());
+  const privateBaseline = rootLanes();
+  const privateRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) privateRefs.push(churnOnce(privateId));
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () =>
+        privateRefs.every((ref) => ref.deref() === undefined) && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+  // A subsequent thread prunes already-collected detached entries from the live PID's map.
+  const pruneRef = churnOnce(privateId);
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pruneRef.deref() === undefined && rootLanes() === privateBaseline),
+  ).toBe(true);
+  const afterPruneRef = churnOnce(privateId);
+  expect(chargedLanes.get(privateId.pid)?.lanes.size).toBe(2);
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () => afterPruneRef.deref() === undefined && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+
+  // Exposed PID: detached siblings drop from chargedLanes immediately on detach and collect while PID lives.
+  const exposedId = fs.createPrivateIdentity();
+  const exposedPrimary = fs.connect(exposedId);
+  cleanup.push(() => exposedPrimary.port.close());
+  fs.exposeProcess(exposedId.pid);
+  const exposedBaseline = rootLanes();
+  const exposedRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) exposedRefs.push(churnOnce(exposedId));
+  await fs.drain();
+  expect(chargedLanes.get(exposedId.pid)?.lanes.size).toBe(1);
+  expect(
+    await collectGarbage(
+      () =>
+        exposedRefs.every((ref) => ref.deref() === undefined) && rootLanes() === exposedBaseline,
+    ),
+  ).toBe(true);
+
+  // Detach in flight: a sibling stays pinned until the kernel confirms detach, then collects.
+  const detachGate = Promise.withResolvers<void>();
+  const detachGuestLane = fs.host.detachGuestLane.bind(fs.host);
+  let gatedLaneId: number | undefined;
+  fs.host.detachGuestLane = (laneId) => {
+    const pending = detachGuestLane(laneId);
+    if (gatedLaneId === undefined) {
+      gatedLaneId = laneId;
+      return detachGate.promise.then(() => pending);
+    }
+    return pending;
+  };
+  const pendingRef = churnOnce(privateId);
+  await collectGarbage();
+  expect(pendingRef.deref()).toBeDefined();
+  expect(rootLanes()).toBe(exposedBaseline + 1);
+  detachGate.resolve();
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pendingRef.deref() === undefined && rootLanes() === exposedBaseline),
+  ).toBe(true);
+
+  // Withheld finalization: detached private siblings still refund on PID release after detach.
+  const withheldLedger = new SharedMemoryLedger(platform, undefined, () => ({ register() {} }));
+  const withheldReservations = withheldLedger.openRuntime(platform);
+  const withheldFake = new Kernel() as FakeWorker;
+  const withheldFs = new SharedFilesystem(
+    { storage: "memory", worker: () => withheldFake as unknown as Worker },
+    undefined,
+    withheldReservations,
+  );
+  cleanup.push(async () => {
+    await withheldFs.dispose();
+    withheldReservations.dispose();
+  });
+  await withheldFs.ready();
+  const withheldLanes = () =>
+    withheldReservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
+      .length;
+  const withheldBase = withheldLanes();
+  const withheldId = withheldFs.createPrivateIdentity();
+  const withheldPrimary = withheldFs.connect(withheldId);
+  const withheldSibling = withheldFs.connectSibling(withheldId);
+  withheldSibling.port.close();
+  withheldFs.detachSibling({ ...withheldSibling });
+  await withheldFs.drain();
+  // Still charged before PID release because finalization is withheld and the process is live.
+  expect(withheldLanes()).toBe(withheldBase + 2);
+  withheldPrimary.port.close();
+  await withheldFs.reapProcess(withheldId);
+  withheldFs.releaseLanes(withheldId, true);
+  expect(withheldLanes()).toBe(withheldBase);
+});
+
+test("a refused ordinary or sibling lane attach rolls back kernel registration before unpinning", async () => {
+  const { fake, fs, rootLanes } = await boundedFilesystemFixture();
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
+  >;
+  const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
+
+  // Intercept attachGuestLane so we can gate kernel execution and observe reply delivery before page catch.
+  const hooks = hookKernelRequests(fake.kernel);
+  let gate: PromiseWithResolvers<void> | undefined;
+  hooks.onRequest = (req) => {
+    if (req.type !== "attachLane" || !gate) return;
+    const held = gate.promise;
+    gate = undefined;
+    return held;
+  };
+  let onReplyRejection: ((error: unknown) => void) | undefined;
+  let lastAttach: Promise<void> | undefined;
+  const attachGuestLane = fs.host.attachGuestLane.bind(fs.host);
+  fs.host.attachGuestLane = (...args) => {
+    const pending = attachGuestLane(...args).then(
+      () => {},
+      (error: unknown) => {
+        const inspect = onReplyRejection;
+        onReplyRejection = undefined;
+        inspect?.(error);
+        throw error;
+      },
+    );
+    lastAttach = pending;
+    return pending;
+  };
+
+  // Case 1: connectSibling() races with kernel exitProcess (processTable.ensureProcess throws EBADF after registerExternalLane).
+  const retiredParent = fs.createPrivateIdentity();
+  const retiredConn = fs.connect(retiredParent);
+  cleanup.push(() => retiredConn.port.close());
+  await lastAttach;
+  const baseline = rootLanes();
+
+  const siblingGate = Promise.withResolvers<void>();
+  gate = siblingGate;
+  let siblingLaneId = -1;
+  const siblingRef = (() => {
+    const conn = fs.connectSibling(retiredParent);
+    siblingLaneId = conn.laneId;
+    conn.port.close();
+    return new WeakRef(conn.sab);
+  })();
+  // Process exits in the kernel while the sibling attachLane request is still in flight.
+  await fake.request({ type: "exitProcess", pid: retiredParent.pid });
+  // Real accounting pin holds the sibling lane before the refusal arrives.
+  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBe(
+    siblingRef.deref(),
+  );
+  expect(siblingRef.deref()).toBeDefined();
+
+  let siblingReplyObserved = false;
+  let siblingMappedAtReply: boolean | undefined;
+  let siblingPinnedAtReply = false;
+  let siblingErr: unknown;
+  onReplyRejection = (err) => {
+    siblingReplyObserved = true;
+    siblingErr = err;
+    // At reply delivery, the kernel has already rolled back supervisor registration while the page still holds its pin.
+    siblingMappedAtReply = supervisor.hasLane(siblingLaneId);
+    siblingPinnedAtReply =
+      chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned === siblingRef.deref();
+  };
+  siblingGate.resolve();
+  await lastAttach?.catch(() => {});
+  expect(siblingReplyObserved).toBe(true);
+  expect(siblingErr).toBeInstanceOf(VfsErrnoError);
+  expect((siblingErr as VfsErrnoError).errno).toBe(Errno.EBADF);
+  expect(siblingMappedAtReply).toBe(false);
+  expect(siblingPinnedAtReply).toBe(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBeUndefined();
+  expect(
+    await collectGarbage(() => siblingRef.deref() === undefined && rootLanes() === baseline),
+  ).toBe(true);
+
+  // Case 2: connect() whose attachLane fails in dispatcher.attachLane also rolls back supervisor registration and unpins.
+  const directBaseline = rootLanes();
+  const directGate = Promise.withResolvers<void>();
+  gate = directGate;
+  let directLaneId = -1;
+  let directPid = -1;
+  const directRef = (() => {
+    const identity = fs.createPrivateIdentity();
+    directLaneId = identity.laneId;
+    directPid = identity.pid;
+    const conn = fs.connect(identity);
+    conn.port.close();
+    return new WeakRef(identity.sab);
+  })();
+  // Force dispatcher.attachLaneSettled to throw ESRCH after registerExternalLane has registered directLaneId.
+  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+  const origAttach = dispatcher.attachLaneSettled.bind(dispatcher);
+  dispatcher.attachLaneSettled = (...args) => {
+    dispatcher.attachLaneSettled = origAttach;
+    if (args[0].laneId === directLaneId) throw new VfsErrnoError(Errno.ESRCH, "retired process");
+    return origAttach(...args);
+  };
+  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBe(directRef.deref());
+  expect(directRef.deref()).toBeDefined();
+
+  let directReplyObserved = false;
+  let directMappedAtReply: boolean | undefined;
+  let directPinnedAtReply = false;
+  let directErr: unknown;
+  onReplyRejection = (err) => {
+    directReplyObserved = true;
+    directErr = err;
+    directMappedAtReply = supervisor.hasLane(directLaneId);
+    directPinnedAtReply =
+      chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned === directRef.deref();
+  };
+  directGate.resolve();
+  await lastAttach?.catch(() => {});
+  expect(directReplyObserved).toBe(true);
+  expect(directErr).toBeInstanceOf(VfsErrnoError);
+  expect((directErr as VfsErrnoError).errno).toBe(Errno.ESRCH);
+  expect(directMappedAtReply).toBe(false);
+  expect(directPinnedAtReply).toBe(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(lanesMap.has(directLaneId)).toBe(false);
+  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
+  expect(
+    await collectGarbage(() => directRef.deref() === undefined && rootLanes() === directBaseline),
+  ).toBe(true);
+});
+
+test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {
+  const { fake, fs } = await boundedFilesystemFixture();
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
+  >;
+  const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
+
+  const identity = fs.createPrivateIdentity();
+  const firstReject = Promise.withResolvers<void>();
+  const attachGuestLane = fs.host.attachGuestLane.bind(fs.host);
+  let calls = 0;
+  let secondAttach: Promise<void> | undefined;
+  fs.host.attachGuestLane = (...args) => {
+    calls++;
+    if (calls === 1) {
+      args[3].close();
+      return firstReject.promise;
+    }
+    secondAttach = attachGuestLane(...args);
+    return secondAttach;
+  };
+
+  // First connect's attach RPC is still pending when a second connect replaces it.
+  const first = fs.connect(identity);
+  first.port.close();
+  const replacement = fs.connect(identity);
+  cleanup.push(() => replacement.port.close());
+  await secondAttach;
+
+  // Now the superseded first attach fails: its catch must leave the newer attachment intact.
+  firstReject.reject(new VfsErrnoError(Errno.EIO, "superseded attach"));
+  await Promise.resolve();
+  await Promise.resolve();
+  await fs.drain();
+
+  const ctrl = new Int32Array(identity.sab, 0, 64);
+  expect(supervisor.hasLane(identity.laneId)).toBe(true);
+  expect(lanesMap.get(identity.laneId)).toBe(identity);
+  expect(chargedLanes.get(identity.pid)?.lanes.get(identity.laneId)?.pinned).toBe(identity.sab);
+  expect(isVfsIdentityRevoked(identity)).toBe(false);
+  expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+
+  const guest = new VfsGuestClient({
+    laneId: replacement.laneId,
+    sab: replacement.sab,
+    doorbellPort: replacement.port,
+    ownerEpoch: replacement.ownerEpoch,
+    caller: replacement.caller,
+    attachGeneration: replacement.attachGeneration,
+  });
+  await guest.mkdir("/after-reconnect");
+  expect(await fs.stat("/after-reconnect")).toMatchObject({ kind: "dir" });
 });
 
 async function socketFixture() {

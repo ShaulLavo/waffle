@@ -1449,6 +1449,41 @@ test("a memory group member's lanes are forgotten at its stop, never refunded", 
   expect(chargedLanes(reservations)).toBe(before + 1);
 });
 
+test("a posted lane with an embedder kernel registers no kernel-retirement reaction when its ack fails or is absent", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const retirement = (Reflect.get(f.fs, "kernelRetirement") as { promise: Promise<void> }).promise;
+  let reactions = 0;
+  const then = retirement.then;
+  Reflect.set(retirement, "then", function (this: Promise<void>, ...args: unknown[]) {
+    reactions++;
+    return Reflect.apply(then, this, args);
+  });
+  try {
+    // Failed exitProcess acknowledgement while the kernel is still running.
+    const image = await f.source();
+    const host = Reflect.get(f.fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const exitProcess = host.exitProcess.bind(host);
+    host.exitProcess = (pid) =>
+      pid === image.identity.pid ? Promise.reject(new Error("ack unavailable")) : exitProcess(pid);
+    image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
+    await image.exit;
+    await ownerLanesReturned(f);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+
+    // Posted lane retired without any kernel exitProcess acknowledgement.
+    const direct = f.fs.createPrivateIdentity();
+    const connection = f.fs.connect(direct);
+    connection.port.close();
+    f.fs.releaseLanes(direct);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+  } finally {
+    Reflect.deleteProperty(retirement, "then");
+  }
+});
+
 test("a refused spawn's lane never reaches the spare pool while its transport is served, and returns once it drops", async () => {
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations);

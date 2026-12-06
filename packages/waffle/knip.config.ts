@@ -52,6 +52,8 @@ export default {
         // Bundled and launched in a separate Node --expose-gc process.
         "tests/fixtures/root-return-gc.ts",
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
+        // Bundled and launched in a separate Node process with a real kernel Worker.
+        "tests/fixtures/kernel-{exit-node-control,node-worker}.ts",
         // Pre-import native getter control and the separate shared-memory growing Worker.
         "tests/fixtures/stable-memory-{reader,grow-worker}.ts",
         // The spawn-latency gate's CLI; it bundles its page fixture by path.
@@ -113,6 +115,9 @@ export default {
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",
+        // The silent-exit runner bundles this page and its busy Worker fixtures by path.
+        "tests/process-owner-exit-browser.ts",
+        "tests/fixtures/{busy-exit-fs,process-owner-exit}-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",
