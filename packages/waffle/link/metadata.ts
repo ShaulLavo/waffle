@@ -1,3 +1,4 @@
+import { decodeWasmLimits } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-errno.js";
 import { decodeDylinkMemoryInfo, readDylinkSubsections, type MemoryInfo } from "./dylink.js";
 
@@ -95,11 +96,13 @@ class Reader {
 
 /** Relocatable images may import a shared memory (flags 3); memory64 stays unsupported. */
 function limits(reader: Reader, shared = false): void {
-  const flags = reader.u32();
-  if (flags > 1 && !(shared && flags === 3))
-    invalid(reader.member, "shared/memory64 limits are unsupported");
-  reader.u32();
-  if (flags & 1) reader.u32();
+  decodeWasmLimits(
+    () => reader.u32(),
+    (flags) => {
+      if (flags > 1 && !(shared && flags === 3))
+        invalid(reader.member, "shared/memory64 limits are unsupported");
+    },
+  );
 }
 
 function importGlobal(

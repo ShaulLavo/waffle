@@ -1,4 +1,7 @@
+import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
 import { pages, SharedMemoryAdmissionError, type WasmPages } from "./reservations.js";
+
+export { decodeWasmLimits, type WasmLimits };
 export type MemoryDeclaration =
   | {
       readonly kind: "private";
@@ -40,22 +43,21 @@ class Reader {
     this.take(this.u32());
   }
 }
-function limits(
-  reader: Reader,
-  memory: boolean,
-): { initial: number; maximum?: number; shared: boolean } {
-  const flags = reader.u32();
-  if (flags & 4)
-    throw new SharedMemoryAdmissionError({
-      kind: "configuration",
-      configuration: "memory64-module",
-    });
-  if (flags & ~3) throw new WebAssembly.CompileError("Unknown memory limits");
-  const initial = reader.u32();
-  const maximum = flags & 1 ? reader.u32() : undefined;
-  if (memory && flags & 2 && maximum === undefined)
+function limits(reader: Reader, memory: boolean): WasmLimits {
+  const value = decodeWasmLimits(
+    () => reader.u32(),
+    (flags) => {
+      if (flags & 4)
+        throw new SharedMemoryAdmissionError({
+          kind: "configuration",
+          configuration: "memory64-module",
+        });
+      if (flags & ~3) throw new WebAssembly.CompileError("Unknown memory limits");
+    },
+  );
+  if (memory && value.shared && value.maximum === undefined)
     throw new WebAssembly.CompileError("Shared memory requires maximum");
-  return { initial, maximum, shared: Boolean(flags & 2) };
+  return value;
 }
 function memory(reader: Reader, origin: MemoryDeclaration["origin"]): MemoryDeclaration {
   const value = limits(reader, true);

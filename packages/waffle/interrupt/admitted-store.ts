@@ -1,7 +1,11 @@
-import { type InterruptRewriteProfile, INTERRUPT_REWRITER_REVISION } from "./rewriter-internal.js";
+import {
+  INTERRUPT_INTERVAL,
+  INTERRUPT_POLICY,
+  INTERRUPT_REWRITER_REVISION,
+  type InterruptRewriteProfile,
+} from "./rewriter-internal.js";
 
-export const INTERRUPT_INTERVAL = 4096;
-export const INTERRUPT_POLICY = "countdown";
+export { INTERRUPT_INTERVAL, INTERRUPT_POLICY };
 export const ADMITTED_CACHE_PREFIX = "waffle-admitted:";
 export const ADMITTED_DIGEST_HEADER = "x-waffle-admitted-sha256";
 export const ADMITTED_STORE_LIMITS = Object.freeze({
