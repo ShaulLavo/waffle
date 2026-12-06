@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { RIGHT_FD_READ } from "../core/rights.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 
@@ -6,6 +7,7 @@ const O_CREAT = 1;
 const O_EXCL = 4;
 const O_TRUNC = 8;
 const ROOT = 3;
+const EISDIR = 31;
 const ELOOP = 32;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -166,4 +168,38 @@ test("O_EXCL still fails when a competing creator wins", () => {
   const f = fixture();
   competingCreator(f, "");
   expect(f.open("raced.txt", O_CREAT | O_EXCL).errno).toBe(20);
+});
+
+test("read-only O_CREAT racing with directory creation fails with EISDIR instead of opening a directory as a file", () => {
+  const f = fixture();
+  const create = f.fs.create.bind(f.fs);
+  spyOn(f.fs, "create").mockImplementationOnce((...args) => {
+    f.fs.mkdirp("/raced-dir");
+    return create(...args);
+  });
+  const opened = f.host.openRaw(ROOT, "raced-dir", {
+    oflags: O_CREAT,
+    base: RIGHT_FD_READ,
+    inheriting: 0n,
+  });
+  expect(opened.errno).toBe(EISDIR);
+  expect(opened.fd).toBe(-1);
+});
+
+test("read-only O_CREAT racing with file-to-directory replacement fails with EISDIR", () => {
+  const f = fixture();
+  f.fs.writeFile("/raced-dir", "old");
+  const create = f.fs.create.bind(f.fs);
+  spyOn(f.fs, "create").mockImplementationOnce((...args) => {
+    expect(f.fs.remove("/raced-dir")).toBe(true);
+    f.fs.mkdirp("/raced-dir");
+    return create(...args);
+  });
+  const opened = f.host.openRaw(ROOT, "raced-dir", {
+    oflags: O_CREAT,
+    base: RIGHT_FD_READ,
+    inheriting: 0n,
+  });
+  expect(opened.errno).toBe(EISDIR);
+  expect(opened.fd).toBe(-1);
 });

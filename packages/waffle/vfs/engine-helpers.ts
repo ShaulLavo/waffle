@@ -636,8 +636,11 @@ export function validateOpenTarget(params: {
   ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
-  if (params.inode.kind === "directory" && (wantsWrite || params.options.truncate)) {
-    throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory for writing");
+  if (
+    params.inode.kind === "directory" &&
+    (wantsWrite || params.options.truncate || params.options.create)
+  ) {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
   if (params.createdNow) return;
   const effectiveFlags =

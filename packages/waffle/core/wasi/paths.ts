@@ -30,6 +30,7 @@ import {
   EEXIST,
   EFAULT,
   EINVAL,
+  EISDIR,
   ELOOP,
   ENOBUFS,
   ENOENT,
@@ -520,24 +521,15 @@ function openResolvedPath(
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && (stat === undefined || stat.kind === "file")) {
-    // One kernel open on the original name creates the file or opens the entry there now, and
-    // alone decides access and truncation for the inode it returns.
-    const result = createFile(state, path, oflags, rightsBase, fdflags, follow, mode);
-    if (typeof result !== "number") return result.error;
-    return wasiWriteResult(
+    return openCreatedFile(
       state,
-      openInode(
-        state.descriptors,
-        state.opts.fs,
-        result,
-        "file",
-        oflags & ~O_TRUNC,
-        fdflags,
-        rightsBase,
-        rightsInheriting,
-        state.opts.fs.stat(result),
-        true,
-      ),
+      path,
+      oflags,
+      rightsBase,
+      rightsInheriting,
+      fdflags,
+      follow,
+      mode,
       fdOut,
     );
   }
@@ -570,6 +562,40 @@ function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: num
 }
 
 /** One atomic open that creates the file or opens the entry already there. */
+function openCreatedFile(
+  state: WasiState,
+  path: ResolvedPath,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  follow: boolean,
+  mode: number | undefined,
+  fdOut: number,
+): number {
+  const result = createFile(state, path, oflags, rightsBase, fdflags, follow, mode);
+  if (typeof result !== "number") return result.error;
+  const createdStat = state.opts.fs.stat(result);
+  if (createdStat.kind === "directory") {
+    state.opts.fs.release(result);
+    return EISDIR;
+  }
+  const opened = openInode(
+    state.descriptors,
+    state.opts.fs,
+    result,
+    "file",
+    oflags & ~O_TRUNC,
+    fdflags,
+    rightsBase,
+    rightsInheriting,
+    createdStat,
+    true,
+  );
+  if (opened < 0) state.opts.fs.release(result);
+  return wasiWriteResult(state, opened, fdOut);
+}
+
 function createFile(
   state: WasiState,
   path: ResolvedPath,

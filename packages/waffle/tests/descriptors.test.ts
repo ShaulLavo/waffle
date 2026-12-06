@@ -814,3 +814,94 @@ test("closeUnlisted drops every unlisted description and keeps listed fds when a
   expect(kept.references).toBe(0);
   expect(keptReleased).toBe(1);
 });
+function errorMessages(error: unknown): string[] {
+  if (!(error instanceof AggregateError)) return [];
+  return error.errors.map((entry: unknown) =>
+    entry instanceof Error ? entry.message : String(entry),
+  );
+}
+test("dispose surfaces reentrant dupTo failures alongside prior and close errors on the first call", () => {
+  const table = new DescriptorTable();
+  let priorReleased = 0;
+  let triggerReleased = 0;
+  let sourceReleased = 0;
+  let targetReleased = 0;
+  const prior = pipeDescription(() => {
+    priorReleased++;
+    throw new Error("prior release failed");
+  });
+  const trigger = pipeDescription(() => {
+    triggerReleased++;
+  });
+  const source = pipeDescription(() => {
+    sourceReleased++;
+  });
+  const target = pipeDescription(() => {
+    targetReleased++;
+    throw new Error("replaced release failed");
+  });
+  const triggerFd = table.add(trigger, rights);
+  const sourceFd = table.add(source, rights);
+  const targetFd = table.add(target, rights);
+  const priorFd = table.add(prior, rights);
+  expect(table.dupTo(sourceFd, priorFd, false)).toBe(priorFd);
+  table.setOnClose((binding) => {
+    if (binding.description === trigger) {
+      expect(table.dupTo(sourceFd, targetFd, false)).toBe(targetFd);
+      expect(table.dupTo(sourceFd, 9, false)).toBe(9);
+      throw new Error("trigger hook failed");
+    }
+    if (binding.description === target) throw new Error("replaced hook failed");
+  });
+  const firstError = captureError(() => table.dispose());
+  expect(firstError).toBeInstanceOf(AggregateError);
+  expect(errorMessages(firstError)).toEqual([
+    "prior release failed",
+    "trigger hook failed",
+    "replaced hook failed",
+    "replaced release failed",
+  ]);
+  expect(prior.references).toBe(0);
+  expect(priorReleased).toBe(1);
+  expect(trigger.references).toBe(0);
+  expect(triggerReleased).toBe(1);
+  expect(source.references).toBe(0);
+  expect(sourceReleased).toBe(1);
+  expect(target.references).toBe(0);
+  expect(targetReleased).toBe(1);
+  for (const fd of [triggerFd, sourceFd, targetFd, priorFd, 9])
+    expect(table.get(fd)).toBeUndefined();
+  expect(captureError(() => table.dispose())).toBeUndefined();
+});
+test("dispose surfaces a reentrant dupTo release failure during drop even when no close throws", () => {
+  const table = new DescriptorTable();
+  let triggerReleased = 0;
+  let sourceReleased = 0;
+  let targetReleased = 0;
+  let sourceFd = -1;
+  let targetFd = -1;
+  const trigger = pipeDescription(() => {
+    triggerReleased++;
+    expect(table.dupTo(sourceFd, targetFd, false)).toBe(targetFd);
+  });
+  const source = pipeDescription(() => {
+    sourceReleased++;
+  });
+  const target = pipeDescription(() => {
+    targetReleased++;
+    throw new Error("reentrant dupTo release failed");
+  });
+  table.add(trigger, rights);
+  sourceFd = table.add(source, rights);
+  targetFd = table.add(target, rights);
+  const firstError = captureError(() => table.dispose());
+  expect(firstError).toBeInstanceOf(AggregateError);
+  expect(errorMessages(firstError)).toEqual(["reentrant dupTo release failed"]);
+  expect(trigger.references).toBe(0);
+  expect(triggerReleased).toBe(1);
+  expect(source.references).toBe(0);
+  expect(sourceReleased).toBe(1);
+  expect(target.references).toBe(0);
+  expect(targetReleased).toBe(1);
+  expect(captureError(() => table.dispose())).toBeUndefined();
+});

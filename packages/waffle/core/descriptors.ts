@@ -425,6 +425,12 @@ export class DescriptorTable {
     this.#closeEntry(replaced);
     return true;
   }
+  #drainCleanupFailures(errors: unknown[]): void {
+    const pending = this.cleanupFailures;
+    if (pending.length === 0) return;
+    this.cleanupFailures = [];
+    for (let index = 0; index < pending.length; index++) arrayAppend(errors, pending[index]);
+  }
   dispose(): void {
     const errors = this.cleanupFailures;
     this.cleanupFailures = [];
@@ -434,6 +440,7 @@ export class DescriptorTable {
       } catch (error) {
         arrayAppend(errors, error);
       }
+      this.#drainCleanupFailures(errors);
     });
     if (errors.length) throw createAggregateError(errors, "descriptor release failed");
   }
