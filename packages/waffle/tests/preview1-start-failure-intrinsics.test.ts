@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 import type { RuntimeWorkerMessage } from "../browser/worker.js";
 import { readOutcome, readStartDiagnostic } from "../proc/outcome.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
@@ -10,6 +11,8 @@ import type {
   StartFailureMode,
 } from "./fixtures/preview1-start-failure-intrinsics-worker.js";
 import { createTestVfsConnection } from "./vfs-test-fs.js";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cases = [
   {
@@ -83,7 +86,7 @@ async function runStartupFailure(mode: StartFailureMode) {
 }
 
 for (const entry of cases)
-  test(`preview1 worker publishes ${entry.expected.error} after guest replaces Array.prototype.find (${entry.mode})`, async () => {
+  test(`preview1 worker publishes ${entry.expected.error} after guest replaces Array.prototype.find and iterator (${entry.mode})`, async () => {
     const result = await runStartupFailure(entry.mode);
     expect(result.metrics).toEqual({ observed: 0, entered: false });
     expect(result.outcome).toEqual(entry.expected);

@@ -40,16 +40,24 @@ function poisonGuestBuiltins(): () => number {
     throw new Error("guest-replaced builtin reached");
   };
   Array.prototype.find = denied;
+  Array.prototype[Symbol.iterator] = denied;
   Object.keys = denied as unknown as typeof Object.keys;
   Object.hasOwn = denied as unknown as typeof Object.hasOwn;
   globalThis.RangeError = denied as unknown as RangeErrorConstructor;
-  let armed = false;
+  let findArmed = false;
   try {
     [1].find(() => true);
   } catch {
-    armed = true;
+    findArmed = true;
   }
-  if (!armed || observed !== 1) throw new Error("Array.prototype.find canary did not arm");
+  let iterArmed = false;
+  try {
+    [1][Symbol.iterator]();
+  } catch {
+    iterArmed = true;
+  }
+  if (!findArmed || !iterArmed || observed !== 2)
+    throw new Error("Array.prototype.find/iterator canaries did not arm");
   observed = 0;
   return () => observed;
 }
