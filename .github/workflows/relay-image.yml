@@ -58,7 +58,6 @@ jobs:
       - name: Run the smoke rows on the image digest
         working-directory: packages/waffle-relay
         env:
-          WAFFLE_RELAY_CONFORMANCE_SERVER: native
           WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
           CONFORMANCE_CONTAINER_PREFIX: relay-image-
           CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}

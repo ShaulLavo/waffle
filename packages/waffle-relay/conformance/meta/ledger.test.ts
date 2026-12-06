@@ -21,6 +21,9 @@ interface Entry {
   readonly exports?: readonly string[];
   readonly file?: string;
   readonly text?: string;
+  /** Retired command names owned by the package manifest in `file`. */
+  readonly packageScript?: string;
+  readonly packageBin?: string;
   readonly slice: string;
   readonly replacement?: readonly string[];
   readonly reason?: string;
@@ -93,6 +96,41 @@ export function needles(entry: Entry): string[] {
   if (!entry.path) return own.slice();
   const relative = /^packages\/[^/]+\/(.+)$/.exec(entry.path)?.[1];
   return [entry.path].concat(relative?.includes("/") ? [relative] : [], own);
+}
+
+function literalScope(entry: Entry, name: string): string {
+  if (!entry.path || name === entry.path || entry.references?.includes(name)) return "";
+  return /^packages\/[^/]+\//.exec(entry.path)?.[0] ?? "";
+}
+
+const regexpLiteral = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function qualifiedCommand(entry: Entry): RegExp | undefined {
+  if (entry.packageBin) {
+    const bin = regexpLiteral(entry.packageBin);
+    return new RegExp(
+      `\\b(?:(?:bunx|npx|bun\\s+x|npm\\s+exec(?:\\s+--)?)\\s+["']?${bin}(?=$|[\\s"'\\x60;&|])|node_modules/\\.bin/${bin}(?=$|[\\s\\x60;&|]))`,
+      "m",
+    );
+  }
+  const scope = entry.path ? literalScope(entry, "") : dirname(entry.file ?? "");
+  const member = entry.packageScript ?? entry.path?.slice(scope.length);
+  if (!scope.startsWith("packages/") || !member) return;
+  const cwd = regexpLiteral(scope.replace(/\/$/, ""));
+  const name = regexpLiteral(member);
+  return new RegExp(
+    `\\b(?:bun\\s+(?:run\\s+)?--cwd|npm\\s+--prefix)(?:=|\\s+)["']?(?:\\./)?${cwd}/?["']?\\s+(?:run\\s+)?["']?(?:\\./)?${name}(?=$|[\\s"'\\x60;&|])`,
+    "m",
+  );
+}
+
+function commandFindings(entry: Entry, text: ReadonlyMap<string, string>): string[] {
+  const command = qualifiedCommand(entry);
+  if (!command) return [];
+  const name = entry.packageScript ?? entry.packageBin ?? entry.path;
+  return Array.from(text)
+    .filter(([, body]) => command.test(body))
+    .map(([file]) => `${file} invokes retired command ${name}`);
 }
 
 test("ledger entries are well formed", () => {
@@ -186,6 +224,7 @@ export function audit(
   const bodies = Array.from(text.values());
   for (const entry of entries) {
     const retired = order(entry.slice) <= currentIndex;
+    if (retired) problems.push(...commandFindings(entry, text));
     if (entry.file && entry.text) {
       const present = (text.get(entry.file) ?? "").includes(entry.text);
       if (present === retired)
@@ -213,12 +252,14 @@ export function audit(
     }
     const allowed = new Set((entry.allowedReferences ?? []).map((reference) => reference.file));
     const live = Array.from(text).filter(([file]) => !allowed.has(file));
-    for (const name of needles(entry))
+    for (const name of needles(entry)) {
+      const scope = literalScope(entry, name);
       problems.push(
         ...live
-          .filter(([, body]) => body.includes(name))
+          .filter(([file, body]) => file.startsWith(scope) && body.includes(name))
           .map(([file]) => `${file} references retired ${name}`),
       );
+    }
     for (const name of entry.exports ?? [])
       problems.push(
         ...live
@@ -296,5 +337,27 @@ test("retired exports and relative imports of a retired file are references", ()
   const pending = { ...gone, slice: ledger.slices.at(-1)! };
   expect(audit([pending], order(ledger.slices[0]!), new Map(), () => true)).toEqual([
     "matcher createGone for pending packages/example/src/gone.ts matches nothing",
+  ]);
+});
+
+test("qualified commands are checked in docs and workflows throughout the repo", () => {
+  const manifest = "packages/example/package.json";
+  const entries = [
+    { path: "packages/example/scripts/retired.ts", slice: "S7", reason: "synthetic" },
+    { file: manifest, text: '"test:retired"', packageScript: "test:retired", slice: "S7" },
+    { file: manifest, text: '"bin":', packageBin: "example", slice: "S7" },
+  ];
+  const files = new Map([
+    ["docs/setup.md", 'bun --cwd "./packages/example/" scripts/retired.ts'],
+    [".github/workflows/test.yml", "run: bun run --cwd packages/example test:retired"],
+    ["docs/npm.md", "npx example serve"],
+    ["scripts/other.sh", "bun run --cwd packages/other test:retired"],
+    ["docs/native.md", "example serve"],
+    ["tests/install.ts", 'existsSync("node_modules/.bin/example")'],
+  ]);
+  expect(audit(entries, current, files, () => false)).toEqual([
+    "docs/setup.md invokes retired command packages/example/scripts/retired.ts",
+    ".github/workflows/test.yml invokes retired command test:retired",
+    "docs/npm.md invokes retired command example",
   ]);
 });

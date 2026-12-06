@@ -1,5 +1,5 @@
 [Unit]
-Description=Private Waffle relay
+Description=Waffle relay
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
@@ -7,12 +7,15 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=/work/services/waffle-relay/current
-ExecStart=/home/shaul/.local/share/mise/installs/node/26.12.1/bin/node /work/services/waffle-relay/current/node_modules/waffle-relay/dist/cli.js serve --config /work/services/waffle-relay/config.json
+# A dedicated account that owns the config and its protected secret files.
+User=waffle-relay
+Group=waffle-relay
+ExecStart=/usr/local/bin/waffle-relay serve --config /etc/waffle-relay/relay.json
 Environment=PATH=/usr/bin:/bin
 Restart=on-failure
 RestartSec=2
-TimeoutStopSec=15
+# 5 s graceful drain + 5 s cancellation + 5 s QUIC idle + 2 s log drain + 8 s headroom.
+TimeoutStopSec=25
 KillMode=control-group
 UMask=0077
 NoNewPrivileges=true
@@ -22,4 +25,4 @@ LogRateLimitIntervalSec=30s
 LogRateLimitBurst=100
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

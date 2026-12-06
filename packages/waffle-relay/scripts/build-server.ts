@@ -56,6 +56,11 @@ export function buildServer(args: readonly string[]): string {
   return build.binary;
 }
 
+/** Local test entry points reuse the supplied artifact or build once with the package producer. */
+export function relayServerBinary(): string {
+  return (process.env.WAFFLE_RELAY_SERVER_BIN ??= buildServer([]));
+}
+
 if (import.meta.main) {
   try {
     process.stdout.write(`${buildServer(process.argv.slice(2))}\n`);

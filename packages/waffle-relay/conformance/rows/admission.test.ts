@@ -35,14 +35,12 @@ const count = (logs: readonly { event: string }[], event: string) =>
 
 /**
  * An attempt that must be refused as a limit: a `limit` reply, then exactly one denial log entry
- * (under the TypeScript divergence, one close with reason carrier-loss and reset code 1). The open
  * and close entries of earlier streams must be in before the attempt, so `earlier` counts them.
  */
 async function refused(
   server: RunningServer,
   token: string,
   earlier: { opened: number; closed: number },
-  divergence: boolean,
 ): Promise<void> {
   await server.untilLog(
     (logs) => count(logs, "open") >= earlier.opened && count(logs, "close") >= earlier.closed,
@@ -51,7 +49,7 @@ async function refused(
   const before = server.logs.length;
   expect((await attempt(server, token)).result).toBe("limit");
   await server.untilLog((logs) => logs.length > before, 5000);
-  expect(denialLogMismatch(server.logs.slice(before), "limit", divergence)).toBeUndefined();
+  expect(denialLogMismatch(server.logs.slice(before), "limit")).toBeUndefined();
 }
 
 /**
@@ -59,16 +57,11 @@ async function refused(
  * Then the server stops, and its complete log, output drained, holds those opens and their closes
  * and the one denial, with nothing later.
  */
-async function dialledAndStopped(
-  server: RunningServer,
-  destination: Target,
-  admitted: number,
-  divergence: boolean,
-) {
+async function dialledAndStopped(server: RunningServer, destination: Target, admitted: number) {
   await expectClean(server, [destination]);
   expect(destination.accepted).toHaveLength(admitted);
   await server.stop();
-  expect(admissionLogMismatch(server.logs, admitted, "limit", divergence)).toBeUndefined();
+  expect(admissionLogMismatch(server.logs, admitted, "limit")).toBeUndefined();
 }
 
 for (const [label, limits, concurrent, perMinute] of [
@@ -93,7 +86,7 @@ for (const [label, limits, concurrent, perMinute] of [
         expect(value.result).toBe("ok");
         held.push(value.stream!);
       }
-      await refused(server, token, { opened: concurrent, closed: 0 }, Boolean(context.divergence));
+      await refused(server, token, { opened: concurrent, closed: 0 });
       const other = await attempt(server, mint(server.secret, { sub: `a7-${label}-other` }));
       expect(other.result).toBe("ok");
       await closeAll([held.pop()!, other.stream!]);
@@ -101,7 +94,7 @@ for (const [label, limits, concurrent, perMinute] of [
       const again = await attempt(server, token);
       expect(again.result).toBe("ok");
       await closeAll(held.concat(again.stream!));
-      await dialledAndStopped(server, destination, concurrent + 2, Boolean(context.divergence));
+      await dialledAndStopped(server, destination, concurrent + 2);
     },
   );
 
@@ -122,13 +115,8 @@ for (const [label, limits, concurrent, perMinute] of [
         expect(value.result, `attempt ${i + 1}`).toBe("ok");
         await closeAll([value.stream!]);
       }
-      await refused(
-        server,
-        token,
-        { opened: perMinute, closed: perMinute },
-        Boolean(context.divergence),
-      );
-      await dialledAndStopped(server, destination, perMinute, Boolean(context.divergence));
+      await refused(server, token, { opened: perMinute, closed: perMinute });
+      await dialledAndStopped(server, destination, perMinute);
     },
   );
 }
