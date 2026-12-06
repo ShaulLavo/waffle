@@ -1,24 +1,32 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import { chromium, type Browser } from "@playwright/test";
+import { chromium, type Browser, type Page } from "@playwright/test";
 
 /** Chromium proofs on real Bun. `six` (default): the six local commands through the API and
- * `/usr/bin/git`. `lookup`: Bash PATH and Bun.spawn find `git` by name; it also needs the staged
+ * `/usr/bin/git`. `api`: no Bun; installing the in-page API fetches no backend, and first use
+ * fetches `/git-command.js` exactly once. `lookup`: Bash PATH and Bun.spawn find `git` by name; it also needs the staged
  * bash-web source (GIT_BASH_SOURCE) and its CI shell guest (GIT_SHELL_GUEST), both read-only.
  * `dispose`: filesystem only, no Bun; program dispose preserves caller replacements.
  * Owns its scratch build, loopback listener and browser; all three are removed on every exit path.
  */
 const page = process.argv[2] ?? "six";
-const entryNames: Record<string, string> = { six: "main", lookup: "lookup", dispose: "dispose" };
+const entryNames: Record<string, string> = {
+  six: "main",
+  lookup: "lookup",
+  dispose: "dispose",
+  api: "api",
+};
 const globals: Record<string, string> = {
   six: "gitSix",
   lookup: "gitLookup",
   dispose: "gitDispose",
+  api: "gitApi",
 };
+const needsBun = page === "six" || page === "lookup";
 assert.ok(page in entryNames, `unknown page ${page}`);
 const bunGuest = process.env.GIT_BUN_GUEST;
-if (page !== "dispose")
+if (needsBun)
   assert.ok(
     bunGuest && resolve(bunGuest) === bunGuest,
     "GIT_BUN_GUEST must be the absolute published bun.wasm path",
@@ -43,8 +51,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => void cleanup().finally(() => process.exit(1)));
 try {
   const entry = entryNames[page];
-  const workers =
-    page === "dispose" ? [] : page === "lookup" ? ["worker", "shell-worker"] : ["worker"];
+  const workerNames: Record<string, string[]> = { six: ["worker"], lookup: ["worker", "shell-worker"] };
+  const workers = workerNames[page] ?? [];
   const entries = [entry, "fs-worker"].concat(workers);
   const built = await Bun.build({
     entrypoints: entries.map((name) => join(root, "tests/browser", `${name}.ts`)),
@@ -56,6 +64,11 @@ try {
       {
         name: "staged-bash-web",
         setup(builder) {
+          // Serve the prepared backend as its own request so the runner can count its loads.
+          builder.onResolve({ filter: /\/dist\/git-command\.js$/ }, () => ({
+            path: "/git-command.js",
+            external: true,
+          }));
           builder.onResolve({ filter: /^bash-web(\/worker)?$/ }, (args) => ({
             path: join(
               bashSource!,
@@ -74,6 +87,7 @@ try {
   const files: Record<string, string> = {
     "/git-cli.js": join(root, "dist/git-cli.js"),
     "/dist/git-cli.js": join(root, "dist/git-cli.js"),
+    "/git-command.js": join(root, "dist/git-command.js"),
     "/network.wasm": join(root, "node_modules/@waffle-os/runtime/browser/net/network.wasm"),
   };
   if (bunGuest) files["/bun.wasm"] = bunGuest;
@@ -102,6 +116,10 @@ try {
   });
   browser = await chromium.launch({ headless: true });
   const tab = await browser.newPage();
+  const backendRequests: string[] = [];
+  tab.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/git-command.js") backendRequests.push(request.url());
+  });
   const errors: string[] = [];
   tab.on("pageerror", (error) => errors.push(error.message));
   tab.on("console", (message) => {
@@ -110,7 +128,11 @@ try {
   await tab.goto(`http://127.0.0.1:${server.port}/`);
   const name = globals[page];
   await tab.waitForFunction((name) => Reflect.has(globalThis, name), name);
-  const result = await tab.evaluate((name) => Reflect.get(globalThis, name)(), name);
+  if (page === "api") await checkApi(tab, backendRequests);
+  const result =
+    page === "api"
+      ? { ok: true }
+      : await tab.evaluate((name) => Reflect.get(globalThis, name)(), name);
   console.log(JSON.stringify({ browser: browser.version(), result, errors }, null, 1));
   assert.equal(result.ok, true, result.error);
   if (page === "six") assert.equal(await tab.locator("body").getAttribute("data-disposed"), "true");
@@ -131,6 +153,21 @@ try {
       cleanup: { scratchRemoved: true, browserClosed: true, listenerStopped: true },
     }),
   );
+}
+
+async function checkApi(tab: Page, backendRequests: readonly string[]) {
+  try {
+    const installed = await tab.evaluate(() => Reflect.get(globalThis, "gitApi").install());
+    assert.deepEqual(installed, { admissions: 0, disposed: false });
+    assert.deepEqual(backendRequests, [], "install fetches no Git backend");
+    assert.deepEqual(await tab.evaluate(() => Reflect.get(globalThis, "gitApi").use()), {
+      admissions: 0,
+    });
+    assert.equal(backendRequests.length, 1, "first use fetches one shared backend");
+  } finally {
+    await tab.evaluate(() => Reflect.get(globalThis, "gitApi").cleanup());
+  }
+  console.log(JSON.stringify({ api: { backendRequests: backendRequests.length, admissions: 0 } }));
 }
 
 type Spawned = { argv: string[]; cwd: string; status: number; stdout: string; stderr: string };
