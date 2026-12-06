@@ -2,6 +2,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProcessHandle } from "../testing/pidfd.ts";
 
 const PR_SET_CHILD_SUBREAPER = 36;
 const WNOHANG = 1;
@@ -11,12 +12,6 @@ const libc = dlopen("libc.so.6", {
     returns: FFIType.i32,
   },
   waitpid: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-  pidfd_open: { args: [FFIType.i32, FFIType.u32], returns: FFIType.i32 },
-  pidfd_send_signal: {
-    args: [FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32],
-    returns: FFIType.i32,
-  },
-  close: { args: [FFIType.i32], returns: FFIType.i32 },
 });
 
 function parentOf(pid: number): number {
@@ -44,13 +39,13 @@ function children(): number[] {
   return Array.from(pids);
 }
 function killAdopted(pid: number): void {
-  const fd = libc.symbols.pidfd_open(pid, 0);
-  if (fd < 0) return;
+  const handle = ProcessHandle.open(pid);
+  if (!handle) return;
   try {
     // A pidfd prevents PID reuse from turning cleanup into an unrelated-process kill.
-    if (parentOf(pid) === process.pid) libc.symbols.pidfd_send_signal(fd, 9, null, 0);
+    if (parentOf(pid) === process.pid) handle.signal(9);
   } finally {
-    libc.symbols.close(fd);
+    handle.close();
   }
 }
 async function retireChildren(): Promise<void> {
