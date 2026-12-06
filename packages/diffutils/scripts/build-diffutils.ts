@@ -19,6 +19,7 @@ import {
   wasiBuildConfiguration,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import {
   buildDirectory,
@@ -46,9 +47,9 @@ export type Execute = (
 ) => unknown;
 
 export interface DiffutilsBuildOptions {
+  readonly recipe?: WasiBuildRecipe;
+  readonly buildDir?: string;
   readonly execute?: Execute;
-  readonly environment?: typeof wasiBuildEnvironment;
-  readonly configuration?: typeof wasiBuildConfiguration;
   readonly verifier?: typeof verifyWasiGuest;
   readonly prepare?: () => Promise<void>;
 }
@@ -96,14 +97,15 @@ export async function prepareDiffutilsSource() {
 }
 
 export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
+  const recipe = options.recipe ?? familyRecipe;
+  const activeBuildDir = options.buildDir ?? buildDirectory;
+  const activeReleaseDir = options.buildDir ? resolve(options.buildDir, "src") : releaseDirectory;
   const prepare = options.prepare ?? prepareDiffutilsSource;
   const execute = options.execute ?? execFileSync;
-  const environment = options.environment ?? wasiBuildEnvironment;
-  const configuration = options.configuration ?? wasiBuildConfiguration;
   const verifier = options.verifier ?? verifyWasiGuest;
   await prepare();
-  const config = configuration(familyRecipe, { commandCwd: true });
-  const inherited = environment(familyRecipe, ".build/diffutils", { commandCwd: true });
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const inherited = wasiBuildEnvironment(recipe, ".build/diffutils", { commandCwd: true });
   const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
   const ldFlags = [targetFlags, "-Wl,--max-memory=268435456"]
     .concat(config.cLinkFlags, [
@@ -126,7 +128,7 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
       .join(" "),
     LDFLAGS: ldFlags,
   };
-  mkdirSync(buildDirectory, { recursive: true });
+  mkdirSync(activeBuildDir, { recursive: true });
   execute(
     resolve(source, "configure"),
     [
@@ -137,25 +139,25 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
       "--without-libintl-prefix",
       "gl_cv_func_strcasecmp_works=yes",
     ],
-    { cwd: buildDirectory, env, stdio: "inherit" },
+    { cwd: activeBuildDir, env, stdio: "inherit" },
   );
-  execute("make", ["-C", resolve(buildDirectory, "lib"), "-j2"], {
+  execute("make", ["-C", resolve(activeBuildDir, "lib"), "-j2"], {
     cwd: workspaceRoot,
     env,
     stdio: "inherit",
   });
   if (options.execute === undefined) {
     // Automake does not relink existing executables when only LDFLAGS changes.
-    rmSync(resolve(releaseDirectory, "diff"), { force: true });
-    rmSync(resolve(releaseDirectory, "cmp"), { force: true });
+    rmSync(resolve(activeReleaseDir, "diff"), { force: true });
+    rmSync(resolve(activeReleaseDir, "cmp"), { force: true });
   }
-  execute("make", ["-C", releaseDirectory, "-j2", "paths.h", "version.h", "diff", "cmp"], {
+  execute("make", ["-C", activeReleaseDir, "-j2", "paths.h", "version.h", "diff", "cmp"], {
     cwd: workspaceRoot,
     env,
     stdio: "inherit",
   });
-  verifier(resolve(releaseDirectory, "diff"), { sdk: config.sdk, commandCwd: "shared" });
-  verifier(resolve(releaseDirectory, "cmp"), { sdk: config.sdk, commandCwd: "shared" });
+  verifier(resolve(activeReleaseDir, "diff"), { sdk: config.sdk, commandCwd: "shared" });
+  verifier(resolve(activeReleaseDir, "cmp"), { sdk: config.sdk, commandCwd: "shared" });
 }
 
 interface ProgramSize {

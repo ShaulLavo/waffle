@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts";
 import {
+  createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
   expectedSjljLinkFlags,
 } from "../../../tools/wasi-sjlj-flags-fixture.ts";
@@ -15,7 +16,6 @@ import {
   packageRoot,
   patchPath,
   readSourceLock,
-  releaseDirectory,
   sourceFiles,
   workspaceRoot,
   type Execute,
@@ -30,7 +30,11 @@ interface Call {
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", async (context) => {
+  assert.equal(familyRecipe.root, workspaceRoot);
+  assert.equal(familyRecipe.waffle, resolve(workspaceRoot, "packages/waffle"));
   const lock = readSourceLock();
+  const fixture = createReceiptedWasiRecipe();
+  context.after(fixture.cleanup);
   const calls: Call[] = [];
   const execute: Execute = (command, args, options) => {
     calls.push({ command, args, cwd: options.cwd });
@@ -42,65 +46,44 @@ test("grep builds pinned FreeBSD grep against the shared patched WASI sysroot", 
   mkdirSync(scratchRoot, { recursive: true });
   const scratch = mkdtempSync(resolve(scratchRoot, "waffle-grep-route-"));
   context.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const releaseDir = resolve(fixture.root, "out");
 
   await buildGrep({
+    recipe: fixture.recipe,
+    releaseDir,
     sourceDir: scratch,
     execute,
-    sysrootCommand(recipe) {
-      assert.deepEqual(recipe, familyRecipe);
-      return ["flock", ["build.lock", "prepare"]];
-    },
-    buildConfig(recipe, options) {
-      assert.deepEqual(recipe, familyRecipe);
-      assert.deepEqual(options, { commandCwd: true });
-      const commandCwdObject = "/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
-      return {
-        sdk: "/fake/wasi-sdk",
-        builder: "/fake/build-wasi-libc.sh",
-        directory: "/fake/.build/wasi-libc/id",
-        sysroot: "/fake/.build/wasi-libc/id/sysroot",
-        linker: "/fake/wasi-sdk/bin/clang",
-        commandCwdObject,
-        cFlags: expectedSjljCompileFlags,
-        cLinkFlags: [commandCwdObject].concat(expectedSjljLinkFlags),
-        rustflags: [],
-        identity: "fake-identity",
-      };
-    },
     verifier(path, options = {}) {
       checks.push({ path, options });
     },
   });
 
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0], {
-    command: "flock",
-    args: ["build.lock", "prepare"],
-    cwd: workspaceRoot,
-  });
+  assert.equal(calls[0]?.command, "flock");
+  assert.equal(calls[0]?.cwd, fixture.root);
   assert.deepEqual(calls[1], {
-    command: "/fake/wasi-sdk/bin/clang",
+    command: fixture.config.linker,
     args: [
       "--target=wasm32-wasip1",
-      "--sysroot=/fake/.build/wasi-libc/id/sysroot",
+      `--sysroot=${fixture.config.sysroot}`,
       "-D_GNU_SOURCE",
       "-Oz",
       `-ffile-prefix-map=${scratch}=freebsd-grep`,
       "-Wl,--max-memory=268435456",
       "-o",
-      resolve(releaseDirectory, "grep.wasm"),
+      resolve(releaseDir, "grep.wasm"),
     ].concat(
       expectedSjljCompileFlags,
       sourceFiles,
-      ["/fake/.build/wasi-libc/id/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"],
+      [fixture.config.commandCwdObject],
       expectedSjljLinkFlags,
     ),
     cwd: scratch,
   });
   assert.deepEqual(checks, [
     {
-      path: resolve(releaseDirectory, "grep.wasm"),
-      options: { sdk: "/fake/wasi-sdk", commandCwd: "shared" },
+      path: resolve(releaseDir, "grep.wasm"),
+      options: { sdk: fixture.sdk, commandCwd: "shared" },
     },
   ]);
   assert.equal(lock.upstream.revision, "16a79708d089423ec0c3d32f25e7ca97ae58e97b");

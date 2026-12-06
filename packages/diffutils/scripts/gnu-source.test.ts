@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import {
+  createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
   expectedSjljLinkFlags,
 } from "../../../tools/wasi-sjlj-flags-fixture.ts";
@@ -45,33 +46,17 @@ test("catalog exposes only separately selectable lazy diff and cmp guests", () =
   assert.throws(() => diffutils.pick("diff3"), /Unknown program/);
 });
 
-test("build recipe compiles only optimized diff and cmp guests", async () => {
+test("build recipe compiles only optimized diff and cmp guests", async (context) => {
+  const fixture = createReceiptedWasiRecipe({ env: { INHERITED: "yes" } });
+  context.after(fixture.cleanup);
   const invocations: Array<{ command: string; args: readonly string[]; env: NodeJS.ProcessEnv }> = [];
   const verified: Array<{ path: string; options: unknown }> = [];
-  const commandCwdObject = "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
   await buildDiffutils({
+    recipe: fixture.recipe,
+    buildDir: resolve(fixture.root, "build"),
     prepare: async () => {},
     execute: (command, args, options) => {
       invocations.push({ command, args, env: options.env });
-    },
-    environment: (_recipe, _target, options) => {
-      assert.deepEqual(options, { commandCwd: true });
-      return { INHERITED: "yes" };
-    },
-    configuration: (_recipe, options) => {
-      assert.deepEqual(options, { commandCwd: true });
-      return {
-        sdk: "/sdk",
-        builder: "/builder",
-        directory: "/cache",
-        sysroot: "/sysroot",
-        linker: "/clang",
-        commandCwdObject,
-        cFlags: expectedSjljCompileFlags,
-        cLinkFlags: [commandCwdObject].concat(expectedSjljLinkFlags),
-        rustflags: [],
-        identity: "test",
-      };
     },
     verifier: (path, options) => verified.push({ path, options }),
   });
@@ -81,15 +66,17 @@ test("build recipe compiles only optimized diff and cmp guests", async () => {
   assert.ok(configure.command.endsWith("/.sources/diffutils/configure"));
   assert.ok(configure.args.includes("--disable-nls"));
   assert.match(configure.env.CFLAGS ?? "", /-Oz/);
-  assert.ok((configure.env.LDFLAGS ?? "").includes(commandCwdObject));
+  assert.ok((configure.env.LDFLAGS ?? "").includes(fixture.config.commandCwdObject));
   assert.ok((configure.env.CFLAGS ?? "").includes(expectedSjljCompileFlags.join(" ")));
   assert.ok((configure.env.LDFLAGS ?? "").includes(expectedSjljLinkFlags.join(" ")));
+  assert.equal(configure.env.CC, fixture.config.linker);
+  assert.equal(configure.env.WASI_SDK_PATH, fixture.sdk);
   assert.equal(configure.env.INHERITED, "yes");
   const targets = invocations[2];
   assert.ok(targets);
   assert.deepEqual(targets.args.slice(-2), ["diff", "cmp"]);
   assert.equal(verified.length, 2);
   for (const check of verified) {
-    assert.deepEqual(check.options, { sdk: "/sdk", commandCwd: "shared" });
+    assert.deepEqual(check.options, { sdk: fixture.sdk, commandCwd: "shared" });
   }
 });

@@ -20,6 +20,7 @@ import {
   wasiBuildConfiguration,
   wasiBuildEnvironment,
   wasiTarget,
+  type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import {
@@ -55,9 +56,8 @@ export type Execute = (
 ) => unknown;
 
 export interface JqBuildOptions {
+  readonly recipe?: WasiBuildRecipe;
   readonly execute?: Execute;
-  readonly environment?: typeof wasiBuildEnvironment;
-  readonly configuration?: typeof wasiBuildConfiguration;
   readonly verifier?: typeof verifyWasiGuest;
   readonly prepare?: (sourceDir: string) => Promise<void>;
   readonly sourceDirectory?: string;
@@ -141,7 +141,7 @@ function libtoolLinkFlags(flags: readonly string[]): string[] {
   return flags.map((flag) => (flag.endsWith(".o") ? `-Wl,${flag}` : flag));
 }
 
-export function jqCompilerFlags(
+function jqCompilerFlags(
   sourceDir: string,
   buildDir: string,
   sysroot: string,
@@ -173,18 +173,17 @@ export function jqCompilerFlags(
 }
 
 export async function buildJq(options: JqBuildOptions = {}): Promise<string> {
+  const recipe = options.recipe ?? familyRecipe;
   const sourceDir = options.sourceDirectory ?? source;
   const buildDir = options.buildDirectory ?? buildDirectory;
   const prepare = options.prepare ?? ((dir: string) => prepareJqSource(dir, options.archivePath));
   const execute = options.execute ?? execFileSync;
-  const environment = options.environment ?? wasiBuildEnvironment;
-  const configuration = options.configuration ?? wasiBuildConfiguration;
   const verifier = options.verifier ?? verifyWasiGuest;
   const jobs = options.jobs ?? 4;
 
   await prepare(sourceDir);
-  const config = configuration(familyRecipe, { commandCwd: true });
-  const inherited = environment(familyRecipe, targetDirectory, { commandCwd: true });
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const inherited = wasiBuildEnvironment(recipe, targetDirectory, { commandCwd: true });
   const { cflags, ldflags } = jqCompilerFlags(
     sourceDir,
     buildDir,

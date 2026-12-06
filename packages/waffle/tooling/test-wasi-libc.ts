@@ -85,8 +85,9 @@ function assertCompleted(result: OwnedResult): void {
 }
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
 const nativeComparedFixtures = ["libc-posix-wiring"] as const;
-// Built by proveSplitLtoSjlj from one -flto object, then compared with native like the rest.
+// Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj";
+const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
 
 const preopenVariants = [
   ["patched", false],
@@ -178,7 +179,7 @@ async function buildFixtures(): Promise<void> {
   await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
   await buildNativeComparedFixtures(sysroot, commandCwdObject);
-  await proveSplitLtoSjlj(sysroot);
+  await buildSplitLtoSjljFixtures(sysroot);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -302,42 +303,23 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
   }
 }
 
-/** Reads an unsigned LEB128 at `offset`; returns the value and the offset after it. */
-function readLeb(bytes: Uint8Array, offset: number): [number, number] {
-  let value = 0;
-  let shift = 0;
-  for (let cursor = offset; cursor < bytes.length; cursor++) {
-    const byte = bytes[cursor];
-    if (byte === undefined) break;
-    value += (byte & 0x7f) * 2 ** shift;
-    if ((byte & 0x80) === 0) return [value, cursor + 1];
-    shift += 7;
-  }
-  throw new Error(`Truncated LEB128 at offset ${offset}`);
-}
-
-/** Whether a module defines tags (section 13) or imports one: exnref setjmp throws a tag. */
-function hasExceptionTag(bytes: Uint8Array<ArrayBuffer>): boolean {
+/** Whether a module defines a Wasm TAG section or imports a tag: exnref setjmp throws a tag. */
+async function hasExceptionTag(path: string, bytes: Uint8Array<ArrayBuffer>): Promise<boolean> {
   const imported = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
     (entry) => String(entry.kind) === "tag",
   );
   if (imported) return true;
-  let offset = 8;
-  while (offset < bytes.length) {
-    const id = bytes[offset];
-    if (id === 13) return true;
-    const [size, body] = readLeb(bytes, offset + 1);
-    offset = body + size;
-  }
-  return false;
+  const headers = await capture([join(sdk, "bin/llvm-objdump"), "--section-headers", path]);
+  assertCompleted(headers);
+  return /^\s*\d+\s+TAG\s+[0-9a-f]+/m.test(headers.stdout);
 }
 
 /**
- * Compiles setjmp code as one -flto object and links it with the shared recipe's flags, so the
- * longjmp code is generated at link time. Waffle's rewriter refuses legacy exception handling,
- * and the control link without the link-time exnref option proves that this check notices.
+ * Compiles setjmp code as one -flto object and links both the exnref guest (with the shared
+ * recipe's flags) and the legacy-EH negative control (without `-wasm-use-legacy-eh=false`),
+ * plus the native oracle binary.
  */
-async function proveSplitLtoSjlj(sysroot: string): Promise<void> {
+async function buildSplitLtoSjljFixtures(sysroot: string): Promise<void> {
   const clang = join(sdk, "bin/clang");
   const target = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`, "-O2", "-flto"];
   const source = join(repo, `tests/fixtures/${sjljFixture}.c`);
@@ -352,10 +334,33 @@ async function proveSplitLtoSjlj(sysroot: string): Promise<void> {
   const link = (flags: readonly string[], output: string) =>
     run([clang].concat(target, ["-Wl,--max-memory=268435456", object], flags, ["-o", output]));
 
-  const guest = join(root, `${sjljFixture}.wasm`);
-  await link(wasiSjljLinkFlags, guest);
+  await link(wasiSjljLinkFlags, join(root, `${sjljFixture}.wasm`));
+  const withoutExnref = wasiSjljLinkFlags.filter(
+    (flag) => flag !== "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+  );
+  assert.equal(withoutExnref.length, wasiSjljLinkFlags.length - 1);
+  await link(withoutExnref, join(root, sjljLegacyArtifact));
+
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    source,
+    "-o",
+    join(root, `${sjljFixture}-native`),
+  ]);
+}
+
+/**
+ * Runs on both cold builds and warm fixture cache hits: verifies the exception tag, modern
+ * exnref acceptance by Waffle's interrupt rewriter, Wasmtime output parity, and rejection of
+ * the cached legacy-EH negative control.
+ */
+async function verifySplitLtoSjljFixtures(): Promise<void> {
+  const guest = join(fixtures, `${sjljFixture}.wasm`);
   const bytes = readFileSync(guest);
-  assert.ok(hasExceptionTag(bytes), "the -flto setjmp guest has no exception tag");
+  assert.ok(await hasExceptionTag(guest, bytes), "the -flto setjmp guest has no exception tag");
   rewriteInterrupts(bytes);
   // A second engine runs the exnref longjmp round trip before the browser runs.
   const wasmtime = await capture([
@@ -371,23 +376,8 @@ async function proveSplitLtoSjlj(sysroot: string): Promise<void> {
     readFileSync(join(repo, `tests/fixtures/${sjljFixture}.expected`), "utf8"),
   );
 
-  const legacy = join(root, `${sjljFixture}-legacy.wasm`);
-  const withoutExnref = wasiSjljLinkFlags.filter(
-    (flag) => flag !== "-Wl,-mllvm,-wasm-use-legacy-eh=false",
-  );
-  assert.equal(withoutExnref.length, wasiSjljLinkFlags.length - 1);
-  await link(withoutExnref, legacy);
+  const legacy = join(fixtures, sjljLegacyArtifact);
   assert.throws(() => rewriteInterrupts(readFileSync(legacy)), /legacy EH/);
-
-  await run([
-    process.env.CC ?? "cc",
-    "-O2",
-    "-Wall",
-    "-Werror",
-    source,
-    "-o",
-    join(root, `${sjljFixture}-native`),
-  ]);
 }
 
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
@@ -513,6 +503,7 @@ const fixtureNames = [
   "libc-process.wasm",
   "libc-process-native",
   "libc-cloexec-stock.wasm",
+  sjljLegacyArtifact,
 ].concat(
   (nativeComparedFixtures as readonly string[])
     .concat([sjljFixture])
@@ -584,6 +575,7 @@ try {
     root,
   ]);
   await runProcessFixtures();
+  await verifySplitLtoSjljFixtures();
   for (const guest of [
     "command-cwd-c.wasm",
     "command-cwd-c-opt.wasm",

@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import {
+  buildClear,
   clearSourceLock,
-  clearWasiEnvironment,
   ensureNativeClearOracle,
   publishDirectoryAtomically,
   verifyClearSourceFiles,
@@ -26,7 +26,9 @@ import {
 import { packageRoot, workspaceRoot } from "./build-config.ts";
 import { coreutilsNames, coreutilsPackageNames, verificationOptions } from "./programs.ts";
 import { usesProgramCatalogs } from "../../../tools/program-locales/selection.ts";
+import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts";
 import {
+  createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
   expectedSjljLinkFlags,
 } from "../../../tools/wasi-sjlj-flags-fixture.ts";
@@ -98,26 +100,55 @@ test("obsolete Rust clear producer is removed and clear uses the common wasi-lib
   assert.deepEqual(verificationOptions("clear"), { commandCwd: "shared" });
 });
 
-test("ncurses configure environment carries the shared exnref setjmp flags", () => {
-  const commandCwdObject = "/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o";
-  const env = clearWasiEnvironment(
-    {
-      sysroot: "/sysroot",
-      sdk: "/sdk",
-      linker: "/sdk/bin/clang",
-      cFlags: expectedSjljCompileFlags,
-      cLinkFlags: [commandCwdObject].concat(expectedSjljLinkFlags),
+test("ncurses configure and make execution carries the shared exnref setjmp flags", async (context) => {
+  const fixture = createReceiptedWasiRecipe();
+  context.after(fixture.cleanup);
+  const calls: Array<{
+    command: string;
+    args: readonly string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv | undefined;
+  }> = [];
+  const checks: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
+  const releaseDir = resolve(fixture.root, "out");
+  const guest = await buildClear({
+    recipe: fixture.recipe,
+    releaseDir,
+    oracleBinDir: "/oracle/bin",
+    prepareSource: async () => {},
+    execute(command, args, options) {
+      calls.push({ command, args, cwd: options.cwd, env: options.env });
+      if (command === "make" && args.includes("clear")) {
+        const progs = resolve(options.cwd, "progs");
+        mkdirSync(progs, { recursive: true });
+        writeFileSync(resolve(progs, "clear"), "fixture-clear");
+      }
+      return Buffer.alloc(0);
     },
-    { source: "/src", work: "/work", oracleBinDir: "/oracle/bin" },
-  );
-  assert.equal(env.CC, "/sdk/bin/clang");
-  assert.ok(env.CFLAGS);
-  assert.ok(env.CFLAGS.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), env.CFLAGS);
-  assert.ok(env.LDFLAGS);
-  assert.ok(
-    env.LDFLAGS.endsWith(` ${[commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`),
-    env.LDFLAGS,
-  );
+    verifier(path, options) {
+      checks.push({ path, options });
+    },
+  });
+  assert.equal(guest, resolve(releaseDir, "clear.wasm"));
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0]?.command, "flock");
+  const configure = calls[1];
+  assert.ok(configure);
+  assert.ok(configure.command.endsWith("/configure"));
+  const expectedLdSuffix = ` ${[fixture.config.commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`;
+  for (const step of calls.slice(1)) {
+    assert.equal(step.env?.CC, fixture.config.linker);
+    assert.ok(step.env?.CFLAGS);
+    assert.ok(
+      step.env.CFLAGS.endsWith(` ${expectedSjljCompileFlags.join(" ")}`),
+      step.env.CFLAGS,
+    );
+    assert.ok(step.env?.LDFLAGS);
+    assert.ok(step.env.LDFLAGS.endsWith(expectedLdSuffix), step.env.LDFLAGS);
+  }
+  assert.deepEqual(checks, [
+    { path: guest, options: { sdk: fixture.sdk, commandCwd: "shared" } },
+  ]);
 });
 
 test("native oracle publication never deletes unowned sentinel entries, symlinks, or stale metadata", async () => {

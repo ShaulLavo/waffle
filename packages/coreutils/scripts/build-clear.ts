@@ -24,6 +24,7 @@ import {
   wasiBuildConfiguration,
   wasiSysrootCommand,
   wasiTarget,
+  type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import clearProvenance from "../provenance/clear.source.json" with { type: "json" };
 import { familyRecipe, packageRoot, releaseDirectory, workspaceRoot } from "./build-config.ts";
@@ -421,14 +422,14 @@ export async function ensureNativeClearOracle(root = oracleRoot()): Promise<Nati
   return verifyNativeClearOracle(root);
 }
 
-export interface ClearBuildPaths {
+interface ClearBuildPaths {
   readonly source: string;
   readonly work: string;
   readonly oracleBinDir: string;
 }
 
 /** The compiler and configure environment the ncurses WASI build runs under. */
-export function clearWasiEnvironment(
+function clearWasiEnvironment(
   config: Pick<
     ReturnType<typeof wasiBuildConfiguration>,
     "sysroot" | "sdk" | "linker" | "cFlags" | "cLinkFlags"
@@ -477,22 +478,44 @@ export function clearWasiEnvironment(
   };
 }
 
+export type ClearExecute = (
+  command: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env?: NodeJS.ProcessEnv;
+    input?: Uint8Array;
+    inherit?: boolean;
+  },
+) => Buffer;
+
 export interface ClearBuildOptions {
+  readonly recipe?: WasiBuildRecipe;
+  readonly releaseDir?: string;
+  readonly oracleBinDir?: string;
+  readonly execute?: ClearExecute;
+  readonly prepareSource?: (sourceDir: string) => Promise<void>;
   readonly verifier?: typeof verifyWasiGuest;
-  readonly sysrootCommand?: typeof wasiSysrootCommand;
-  readonly buildConfig?: typeof wasiBuildConfiguration;
+}
+
+async function prepareClearSource(source: string, execute: ClearExecute): Promise<void> {
+  const archive = await ensureArchive();
+  extractArchive(archive, source);
+  execute("patch", ["--batch", "--forward", "-p1"], {
+    cwd: source,
+    input: readFileSync(patchPath),
+  });
 }
 
 export async function buildClear(options: ClearBuildOptions = {}): Promise<string> {
   verifyClearSourceFiles();
-  const archive = await ensureArchive();
-  const oracle = await ensureNativeClearOracle();
-  const buildConfig = options.buildConfig ?? wasiBuildConfiguration;
-  const sysrootCommand = options.sysrootCommand ?? wasiSysrootCommand;
+  const recipe = options.recipe ?? familyRecipe;
+  const execute = options.execute ?? runCommand;
   const verifier = options.verifier ?? verifyWasiGuest;
-  const config = buildConfig(familyRecipe, { commandCwd: true });
-  const [command, args] = sysrootCommand(familyRecipe);
-  runCommand(command, args, { cwd: familyRecipe.root, inherit: true });
+  const oracleBinDir = options.oracleBinDir ?? (await ensureNativeClearOracle()).binDir;
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const [command, args] = wasiSysrootCommand(recipe);
+  execute(command, args, { cwd: recipe.root, inherit: true });
 
   const baseScratch = existsSync(scratchRoot()) ? scratchRoot() : tmpdir();
   mkdirSync(baseScratch, { recursive: true });
@@ -500,20 +523,17 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
   try {
     const source = resolve(work, "source");
     const build = resolve(work, "build");
-    extractArchive(archive, source);
-    runCommand("patch", ["--batch", "--forward", "-p1"], {
-      cwd: source,
-      input: readFileSync(patchPath),
-    });
+    if (options.prepareSource) await options.prepareSource(source);
+    else await prepareClearSource(source, execute);
     mkdirSync(build, { recursive: true });
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      ...clearWasiEnvironment(config, { source, work, oracleBinDir: oracle.binDir }),
+      ...clearWasiEnvironment(config, { source, work, oracleBinDir }),
     };
 
     const fallbacks = clearSourceLock.upstream.fallbacks.join(",");
-    runCommand(
+    execute(
       resolve(source, "configure"),
       [
         `--host=${wasiTarget}`,
@@ -538,14 +558,14 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
       ],
       { cwd: build, env },
     );
-    runCommand("make", ["-C", resolve(build, "include"), "-j4"], { cwd: build, env });
-    runCommand("make", ["-C", resolve(build, "ncurses"), "-j4", "../lib/libtinfo.a"], {
+    execute("make", ["-C", resolve(build, "include"), "-j4"], { cwd: build, env });
+    execute("make", ["-C", resolve(build, "ncurses"), "-j4", "../lib/libtinfo.a"], {
       cwd: build,
       env,
     });
-    runCommand("make", ["-C", resolve(build, "progs"), "-j4", "clear"], { cwd: build, env });
+    execute("make", ["-C", resolve(build, "progs"), "-j4", "clear"], { cwd: build, env });
 
-    const guest = resolve(releaseDirectory, "clear.wasm");
+    const guest = resolve(options.releaseDir ?? releaseDirectory, "clear.wasm");
     mkdirSync(dirname(guest), { recursive: true });
     copyFileSync(resolve(build, "progs/clear"), guest);
     verifier(guest, { sdk: config.sdk, commandCwd: "shared" });

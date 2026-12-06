@@ -1,20 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
+  buildWasi,
   packageRoot,
   releaseDirectory,
   sha256,
   sourceIdentity,
   startupInventoryRouteId,
-  wasiCMakeConfiguration,
-  wasiShimCompileArgs,
-  wasiZlibCMakeArgs,
 } from "../scripts/build-tar.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import {
+  createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
   expectedSjljLinkFlags,
 } from "../../../tools/wasi-sjlj-flags-fixture.ts";
@@ -46,52 +45,99 @@ test("tar upstream pins, patch, WASI shim, and license closure have immutable id
   assert.doesNotMatch(lock.spdxClosure, /GPL|LGPL|AGPL/i);
 });
 
-test("WASI CMake build disables external libraries, links shared command-cwd, and wraps mode syscalls cleanly", () => {
-  const cfg = wasiCMakeConfiguration({
-    linker: "/sdk/bin/clang",
-    sdk: "/sdk",
-    sysroot: "/sysroot",
-    zlibIncludeDir: "/zlib/include",
-    zlibLibrary: "/zlib/libz.a",
-    shimObject: "/work/waffle_wasi_shim.o",
-    cFlags: expectedSjljCompileFlags,
-    cLinkFlags: ["/sysroot/lib/wasm32-wasip1/waffle-command-cwd.o"].concat(expectedSjljLinkFlags),
+test("WASI build passes shared exnref setjmp flags and command-cwd to zlib, shim, and libarchive", async (context) => {
+  const fixture = createReceiptedWasiRecipe();
+  context.after(fixture.cleanup);
+  const zlibSource = resolve(fixture.root, "zlib-src");
+  const libarchiveSource = resolve(fixture.root, "libarchive-src");
+  const releaseDir = resolve(fixture.root, "out");
+  mkdirSync(zlibSource, { recursive: true });
+  mkdirSync(libarchiveSource, { recursive: true });
+  writeFileSync(resolve(zlibSource, "zlib.h"), "/* fixture zlib.h */\n");
+  const calls: Array<{ command: string; args: readonly string[]; cwd: string }> = [];
+  const verified: Array<{
+    artifacts: ReadonlyArray<{ readonly routeId: string; readonly wasmPath: string }>;
+    options: { readonly sdk?: string } | undefined;
+  }> = [];
+  const built = await buildWasi({
+    recipe: fixture.recipe,
+    releaseDir,
+    zlibSourceRoot: zlibSource,
+    libarchiveSourceRoot: libarchiveSource,
+    prepare: async () => {},
+    execute(command, args, cwd) {
+      calls.push({ command, args, cwd });
+      if (command === "cmake" && args[0] === "--build") {
+        const buildDir = args[1];
+        assert.ok(buildDir);
+        if (args.includes("zlibstatic")) {
+          mkdirSync(buildDir, { recursive: true });
+          writeFileSync(resolve(buildDir, "libz.a"), "fixture-libz");
+          writeFileSync(resolve(buildDir, "zconf.h"), "/* fixture zconf.h */\n");
+        }
+        if (args.includes("bsdtar")) {
+          mkdirSync(resolve(buildDir, "bin"), { recursive: true });
+          writeFileSync(resolve(buildDir, "bin/bsdtar"), "fixture-bsdtar");
+        }
+      }
+      return Buffer.alloc(0);
+    },
+    verify(artifacts, options) {
+      verified.push({ artifacts, options });
+    },
   });
-  assert.ok(cfg.cFlags.endsWith(expectedSjljCompileFlags.join(" ")));
-  assert.ok(cfg.linkerFlags.includes(expectedSjljLinkFlags.join(" ")));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZLIB=ON"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_BZip2=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_LZMA=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_ZSTD=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_ACL=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_XATTR=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DENABLE_ICONV=OFF"));
-  assert.ok(cfg.cmakeArgs.includes("-DPOSIX_REGEX_LIB=LIBC"));
-  assert.match(cfg.linkerFlags, /-Wl,--max-memory=268435456/);
-  assert.match(cfg.linkerFlags, /\/sysroot\/lib\/wasm32-wasip1\/waffle-command-cwd\.o/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=chmod/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmod/);
-  assert.match(cfg.linkerFlags, /-Wl,--wrap=fchmodat/);
-});
+  assert.equal(built.guest, resolve(releaseDir, "tar.wasm"));
+  assert.equal(calls.length, 6);
+  assert.equal(calls[0]?.command, "flock");
 
-test("WASI zlib and capability shim compiles carry the shared exnref setjmp flags", () => {
-  const config = {
-    linker: "/sdk/bin/clang",
-    sdk: "/sdk",
-    sysroot: "/sysroot",
-    cFlags: expectedSjljCompileFlags,
-  };
-  const zlibArgs = wasiZlibCMakeArgs(config);
-  const zlibCFlags = zlibArgs.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
+  const zlibConfigure = calls[1];
+  assert.ok(zlibConfigure && zlibConfigure.command === "cmake");
+  const zlibCFlags = zlibConfigure.args.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
   assert.ok(zlibCFlags);
   assert.ok(zlibCFlags.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), zlibCFlags);
-  assert.ok(zlibArgs.includes("-DCMAKE_C_COMPILER=/sdk/bin/clang"));
-  const shimArgs = wasiShimCompileArgs(config, "/work/shim.o");
-  assert.deepEqual(shimArgs.slice(-expectedSjljCompileFlags.length), [...expectedSjljCompileFlags]);
-  assert.ok(shimArgs.includes("--sysroot=/sysroot"));
-  assert.deepEqual(shimArgs.slice(shimArgs.indexOf("-o"), shimArgs.indexOf("-o") + 2), [
-    "-o",
-    "/work/shim.o",
+  assert.ok(zlibConfigure.args.includes(`-DCMAKE_C_COMPILER=${fixture.config.linker}`));
+
+  const shimCompile = calls[3];
+  assert.ok(shimCompile && shimCompile.command === fixture.config.linker);
+  assert.deepEqual(
+    shimCompile.args.slice(-expectedSjljCompileFlags.length),
+    Array.from(expectedSjljCompileFlags),
+  );
+  assert.ok(shimCompile.args.includes(`--sysroot=${fixture.config.sysroot}`));
+  assert.ok(shimCompile.args[shimCompile.args.indexOf("-o") + 1]?.endsWith("waffle_wasi_shim.o"));
+
+  const libarchiveConfigure = calls[4];
+  assert.ok(libarchiveConfigure && libarchiveConfigure.command === "cmake");
+  const archiveCFlags = libarchiveConfigure.args.find((arg) => arg.startsWith("-DCMAKE_C_FLAGS="));
+  const archiveLdFlags = libarchiveConfigure.args.find((arg) =>
+    arg.startsWith("-DCMAKE_EXE_LINKER_FLAGS="),
+  );
+  assert.ok(archiveCFlags);
+  assert.ok(archiveLdFlags);
+  assert.ok(archiveCFlags.endsWith(` ${expectedSjljCompileFlags.join(" ")}`), archiveCFlags);
+  assert.ok(archiveLdFlags.includes(expectedSjljLinkFlags.join(" ")), archiveLdFlags);
+  assert.ok(archiveLdFlags.includes(fixture.config.commandCwdObject), archiveLdFlags);
+  assert.match(archiveLdFlags, /-Wl,--max-memory=268435456/);
+  assert.match(archiveLdFlags, /-Wl,--wrap=chmod/);
+  assert.match(archiveLdFlags, /-Wl,--wrap=fchmod/);
+  assert.match(archiveLdFlags, /-Wl,--wrap=fchmodat/);
+  for (const required of [
+    "-DENABLE_ZLIB=ON",
+    "-DENABLE_BZip2=OFF",
+    "-DENABLE_LZMA=OFF",
+    "-DENABLE_ZSTD=OFF",
+    "-DENABLE_ACL=OFF",
+    "-DENABLE_XATTR=OFF",
+    "-DENABLE_ICONV=OFF",
+    "-DPOSIX_REGEX_LIB=LIBC",
+  ]) {
+    assert.ok(libarchiveConfigure.args.includes(required), required);
+  }
+  assert.deepEqual(verified, [
+    {
+      artifacts: [{ routeId: startupInventoryRouteId, wasmPath: built.guest }],
+      options: { sdk: fixture.sdk },
+    },
   ]);
 });
 

@@ -9,6 +9,7 @@ import {
   verifyWasiGuest,
   wasiBuildConfiguration,
   wasiSysrootCommand,
+  type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { familyRecipe, packageRoot, releaseDirectory } from "./build-config.ts";
 import { generateNotices } from "./notices.ts";
@@ -85,31 +86,43 @@ function buildNative(source: string): void {
   );
 }
 
-/** One clang invocation compiles and links every awk source into the WASI guest. */
-export function awkWasiCompileArgs(
-  config: Pick<ReturnType<typeof wasiBuildConfiguration>, "sysroot" | "cFlags" | "cLinkFlags">,
-  source: string,
-  guest: string,
-): string[] {
-  return [
-    "--target=wasm32-wasip1",
-    `--sysroot=${config.sysroot}`,
-    "-Oz",
-    `-ffile-prefix-map=${source}=onetrue-awk`,
-    "-Wl,--max-memory=268435456",
-    "-o",
-    guest,
-  ].concat(config.cFlags, files, config.cLinkFlags, ["-lm"]);
+export type AwkExecute = (
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  input?: Uint8Array,
+) => unknown;
+
+export interface AwkWasiBuildOptions {
+  readonly recipe?: WasiBuildRecipe;
+  readonly releaseDir?: string;
+  readonly execute?: AwkExecute;
+  readonly verifier?: typeof verifyWasiGuest;
 }
 
-function buildWasi(source: string): string {
-  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
-  const [command, args] = wasiSysrootCommand(familyRecipe);
-  run(command, args, familyRecipe.root);
-  const guest = resolve(releaseDirectory, "awk.wasm");
+export function buildAwkWasi(source: string, options: AwkWasiBuildOptions = {}): string {
+  const recipe = options.recipe ?? familyRecipe;
+  const execute = options.execute ?? run;
+  const verifier = options.verifier ?? verifyWasiGuest;
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const [command, args] = wasiSysrootCommand(recipe);
+  execute(command, args, recipe.root);
+  const guest = resolve(options.releaseDir ?? releaseDirectory, "awk.wasm");
   mkdirSync(dirname(guest), { recursive: true });
-  run(config.linker, awkWasiCompileArgs(config, source, guest), source);
-  verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });
+  execute(
+    config.linker,
+    [
+      "--target=wasm32-wasip1",
+      `--sysroot=${config.sysroot}`,
+      "-Oz",
+      `-ffile-prefix-map=${source}=onetrue-awk`,
+      "-Wl,--max-memory=268435456",
+      "-o",
+      guest,
+    ].concat(config.cFlags, files, config.cLinkFlags, ["-lm"]),
+    source,
+  );
+  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
   return guest;
 }
 
@@ -150,7 +163,7 @@ export async function buildAwk(nativeOnly = false): Promise<void> {
   try {
     const source = await prepareSource(work);
     buildNative(source);
-    if (!nativeOnly) stage(buildWasi(source));
+    if (!nativeOnly) stage(buildAwkWasi(source));
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

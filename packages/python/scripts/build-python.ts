@@ -56,14 +56,14 @@ export function pythonHostRunnerTemplate(
 }
 
 /** The shared recipe's C toolchain: the sysroot and its compile and link flags. */
-export interface PythonToolchain {
+interface PythonToolchain {
   readonly sdk: string;
   readonly sysroot: string;
   readonly cFlags: readonly string[];
   readonly cLinkFlags: readonly string[];
 }
 
-export function pythonBuildRecipe(
+function pythonBuildRecipe(
   { sdk, sysroot, cFlags, cLinkFlags }: PythonToolchain,
   env: NodeJS.ProcessEnv = process.env,
 ) {
@@ -573,21 +573,37 @@ async function buildPython(output: string, parent: string) {
   return withPythonWorkspace(parent, (work) => runPythonBuild(output, work));
 }
 
-async function runPythonBuild(output: string, work: string) {
-  auditWaffleSource(repositoryRoot);
-  assert.ok(
-    !existsSync(resolve(output, "python-stdlib.json")),
-    "Use a fresh output directory or --stage an artifact",
-  );
-  const env = {
-    ...process.env,
+export type PythonExecute = (
+  command: string,
+  args: readonly string[],
+  options: { cwd?: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
+) => unknown;
+
+export interface PythonCompileOptions {
+  readonly recipe?: WasiBuildRecipe;
+  readonly prepare?: (
+    work: string,
+  ) => Promise<{ readonly source: string; readonly initialLib: string }>;
+  readonly execute?: PythonExecute;
+  readonly verifier?: typeof verifyWasiGuest;
+  readonly verifyInventory?: typeof verifyLinkedInventoryArtifacts;
+}
+
+export async function compilePythonWasi(work: string, options: PythonCompileOptions = {}) {
+  const recipe = options.recipe ?? familyRecipe;
+  const execute = options.execute ?? execFileSync;
+  const verifier = options.verifier ?? verifyWasiGuest;
+  const verifyInventory = options.verifyInventory ?? verifyLinkedInventoryArtifacts;
+  const tmpDir = resolve(work, "tmp");
+  mkdirSync(tmpDir, { recursive: true });
+  const env: NodeJS.ProcessEnv = {
+    ...(recipe.env ?? process.env),
     WASI_LIBC_JOBS: "2",
     WASI_LIBC_SCRATCH_ROOT: work,
-    TMPDIR: resolve(work, "tmp"),
+    TMPDIR: tmpDir,
     GIT_CEILING_DIRECTORIES: work,
   };
-  mkdirSync(env.TMPDIR, { recursive: true });
-  execFileSync(
+  execute(
     "python3",
     [
       "-X",
@@ -597,10 +613,12 @@ async function runPythonBuild(output: string, work: string) {
     ],
     { env, stdio: "inherit" },
   );
-  const { source, initialLib } = await preparePythonSource(root, work);
-  const [command, args] = wasiSysrootCommand(familyRecipe);
-  execFileSync(command, args, { cwd: repositoryRoot, env, stdio: "inherit" });
-  const config = wasiBuildConfiguration({ ...familyRecipe, env }, { commandCwd: true });
+  const { source, initialLib } = options.prepare
+    ? await options.prepare(work)
+    : await preparePythonSource(root, work);
+  const [command, args] = wasiSysrootCommand(recipe);
+  execute(command, args, { cwd: recipe.root, env, stdio: "inherit" });
+  const config = wasiBuildConfiguration({ ...recipe, env }, { commandCwd: true });
   for (const library of [
     "libc.a",
     "waffle-command-cwd.o",
@@ -610,9 +628,9 @@ async function runPythonBuild(output: string, work: string) {
   ]) {
     assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1", library)), library);
   }
-  const recipe = pythonBuildRecipe(config, env);
-  for (const step of recipe) {
-    execFileSync("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {
+  const steps = pythonBuildRecipe(config, env);
+  for (const step of steps) {
+    execute("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {
       cwd: source,
       env: step.env,
       stdio: "inherit",
@@ -620,10 +638,20 @@ async function runPythonBuild(output: string, work: string) {
   }
   const host = resolve(source, buildPrefix);
   const guest = resolve(host, "python.wasm");
-  verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });
-  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath: guest }], {
+  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
+  verifyInventory([{ routeId: pythonStartupRouteId, wasmPath: guest }], {
     sdk: config.sdk,
   });
+  return { source, initialLib, host, guest };
+}
+
+async function runPythonBuild(output: string, work: string) {
+  auditWaffleSource(repositoryRoot);
+  assert.ok(
+    !existsSync(resolve(output, "python-stdlib.json")),
+    "Use a fresh output directory or --stage an artifact",
+  );
+  const { source, initialLib, host, guest } = await compilePythonWasi(work);
   mkdirSync(output, { recursive: true });
   copyFileSync(guest, resolve(output, "python.wasm"));
   stagePythonPayload(initialLib, host, output);

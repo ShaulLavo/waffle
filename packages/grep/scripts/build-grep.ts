@@ -47,12 +47,12 @@ export type Execute = (
 
 export interface GrepBuildOptions {
   readonly nativeOnly?: boolean;
+  readonly recipe?: WasiBuildRecipe;
+  readonly releaseDir?: string;
   readonly sourceDir?: string;
   readonly execute?: Execute;
   readonly fetchFile?: (url: string) => Promise<Uint8Array>;
   readonly verifier?: typeof verifyWasiGuest;
-  readonly sysrootCommand?: typeof wasiSysrootCommand;
-  readonly buildConfig?: typeof wasiBuildConfiguration;
 }
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -186,15 +186,15 @@ function buildNative(source: string, lock: GrepSourceLock, execute: Execute): vo
 
 function buildWasi(
   source: string,
+  recipe: WasiBuildRecipe,
+  releaseDir: string,
   execute: Execute,
   verifier: typeof verifyWasiGuest,
-  sysrootCommand: typeof wasiSysrootCommand,
-  buildConfig: typeof wasiBuildConfiguration,
 ): { guest: string; sdk: string; identity: string; sysroot: string; linker: string } {
-  const config = buildConfig(familyRecipe, { commandCwd: true });
-  const [command, args] = sysrootCommand(familyRecipe);
-  execute(command, args, { cwd: familyRecipe.root });
-  const guest = resolve(releaseDirectory, "grep.wasm");
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const [command, args] = wasiSysrootCommand(recipe);
+  execute(command, args, { cwd: recipe.root });
+  const guest = resolve(releaseDir, "grep.wasm");
   mkdirSync(dirname(guest), { recursive: true });
   execute(
     config.linker,
@@ -234,11 +234,11 @@ export function stageGrep(sdk?: string) {
 }
 
 export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
+  const recipe = options.recipe ?? familyRecipe;
+  const releaseDir = options.releaseDir ?? releaseDirectory;
   const execute = options.execute ?? defaultExecute;
   const fetchFile = options.fetchFile ?? defaultFetchFile;
   const verifier = options.verifier ?? verifyWasiGuest;
-  const sysrootCommand = options.sysrootCommand ?? wasiSysrootCommand;
-  const buildConfig = options.buildConfig ?? wasiBuildConfiguration;
   const lock = readSourceLock();
   const scratch = scratchRoot();
   mkdirSync(scratch, { recursive: true });
@@ -249,7 +249,7 @@ export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
       buildNative(source, lock, execute);
       return;
     }
-    const built = buildWasi(source, execute, verifier, sysrootCommand, buildConfig);
+    const built = buildWasi(source, recipe, releaseDir, execute, verifier);
     if (options.execute !== undefined) return;
     const derivation = stageGrep(built.sdk);
     const output = resolve(packageRoot, "dist/grep.wasm");
