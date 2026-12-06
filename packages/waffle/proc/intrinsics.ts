@@ -25,6 +25,7 @@ export {
   mapSize,
   mapForEach,
   objectDefineProperty,
+  descriptor as objectGetOwnPropertyDescriptor,
   ErrorConstructor,
   symbolIterator,
   createAggregateError,

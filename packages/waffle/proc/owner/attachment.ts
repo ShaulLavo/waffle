@@ -1,10 +1,12 @@
 import {
-  arrayIsArray,
   isSharedArrayBuffer,
+  objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
   objectHasOwn,
   objectKeys,
-  reflectGet,
+  SetConstructor,
+  setAdd,
+  setHas,
   stringIsWellFormed,
 } from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
@@ -150,9 +152,47 @@ export function isPlainObject(value: unknown): value is object {
   return prototype === null || objectGetPrototypeOf(prototype) === null;
 }
 
-/** True when `value` can be encoded inline in the request body without a launch attachment. */
-function canEncodeInlineValue(value: unknown, depth = 0): boolean {
-  if (depth > MAX_INLINE_VALUE_DEPTH) return false;
+const objectPrototype = objectGetPrototypeOf({});
+
+function ownDataProperty(
+  target: object,
+  key: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  const desc = objectGetOwnPropertyDescriptor(target, key);
+  if (!desc || !desc.enumerable || !desc.writable || !desc.configurable || desc.get || desc.set)
+    return { ok: false };
+  return { ok: true, value: desc.value };
+}
+
+function isBuiltInPlainToken(value: unknown): boolean {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    objectGetPrototypeOf(value) !== objectPrototype
+  )
+    return false;
+  const keys = objectKeys(value);
+  const kind = ownDataProperty(value, "kind");
+  if (!kind.ok) return false;
+  if (kind.value === "web-terminal") {
+    if (keys.length !== 2 && keys.length !== 3) return false;
+    const target = ownDataProperty(value, "target");
+    if (!target.ok || (target.value !== 0 && target.value !== 1 && target.value !== 2))
+      return false;
+    if (keys.length === 2) return true;
+    const pipe = ownDataProperty(value, "pipe");
+    return pipe.ok && pipe.value === true;
+  }
+  if (kind.value !== "null-device" || keys.length !== 2) return false;
+  const fdflags = ownDataProperty(value, "fdflags");
+  return fdflags.ok && typeof fdflags.value === "number";
+}
+
+/**
+ * True only when `value` round-trips identically to structured clone without an attachment:
+ * scalars (excluding lone-surrogate strings) and unaliased built-in terminal/null tokens.
+ */
+function isLosslessInlineToken(value: unknown, allowInlineObject: boolean): boolean {
   if (
     value === undefined ||
     value === null ||
@@ -161,26 +201,28 @@ function canEncodeInlineValue(value: unknown, depth = 0): boolean {
   )
     return true;
   if (typeof value === "string") return stringIsWellFormed(value);
-  if (arrayIsArray(value)) return canEncodeInlineArray(value, depth);
-  if (!isPlainObject(value)) return false;
-  const keys = objectKeys(value);
-  for (let index = 0; index < keys.length; index++) {
-    const key = keys[index]!;
-    if (!stringIsWellFormed(key)) return false;
-    if (!canEncodeInlineValue(reflectGet(value, key), depth + 1)) return false;
-  }
-  return true;
+  return allowInlineObject && isBuiltInPlainToken(value);
 }
 
-function canEncodeInlineArray(items: readonly unknown[], depth: number): boolean {
-  for (let index = 0; index < items.length; index++) {
-    if (!canEncodeInlineValue(items[index], depth + 1)) return false;
+function repeatedObjects(tokens: readonly unknown[]): ReadonlySet<object> | undefined {
+  if (tokens.length < 2) return undefined;
+  const seen = new SetConstructor<object>();
+  let repeated: Set<object> | undefined;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (typeof token !== "object" || token === null) continue;
+    if (!setHas(seen, token)) {
+      setAdd(seen, token);
+      continue;
+    }
+    repeated ??= new SetConstructor();
+    setAdd(repeated, token);
   }
-  return true;
+  return repeated;
 }
 
 /** Split one described token into what the request names and what the attachment carries. */
-function splitToken(token: unknown): SplitToken {
+function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
   const kind = kindOf(token);
   if (kind === "filesystem") {
     const file = token as {
@@ -234,7 +276,8 @@ function splitToken(token: unknown): SplitToken {
       entry: { kind: "machine-id-file", offset: file.offset },
     };
   }
-  if (canEncodeInlineValue(token)) return { resource: { kind: "plain", token }, entry: null };
+  if (isLosslessInlineToken(token, allowInlineObject))
+    return { resource: { kind: "plain", token }, entry: null };
   return { resource: { kind: "plain-attached" }, entry: { kind: "plain", token } };
 }
 
@@ -250,14 +293,22 @@ export function splitSpawnResources(
   readonly launchData: boolean;
   readonly attachment?: SpawnAttachment;
 } {
+  const launchData = data !== undefined;
+  const repeated = launchData ? undefined : repeatedObjects(tokens);
   const resources: WireResource[] = [];
   const entries: (AttachmentEntry | null)[] = [];
   for (let index = 0; index < tokens.length; index++) {
-    const split = splitToken(tokens[index]);
+    const token = tokens[index];
+    const allowInlineObject =
+      !launchData &&
+      (repeated === undefined ||
+        typeof token !== "object" ||
+        token === null ||
+        !setHas(repeated, token));
+    const split = splitToken(token, allowInlineObject);
     resources[index] = split.resource;
     entries[index] = split.entry;
   }
-  const launchData = data !== undefined;
   if (!requestNeedsAttachment({ resources, launchData })) return { resources, launchData };
   return { resources, launchData, attachment: { entries, ...(launchData ? { data } : {}) } };
 }

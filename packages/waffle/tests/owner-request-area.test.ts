@@ -235,8 +235,19 @@ describe("owner request codec", () => {
     expect(decodeOwnerRequest(padded.subarray(9, 9 + encoded.byteLength))).toEqual(request);
   });
 
-  test("inline scalar and object plain tokens round-trip without an attachment", () => {
-    const tokens: unknown[] = [true, false, null, undefined, 42, "tty", { kind: "terminal" }];
+  test("inline scalars and unaliased built-in plain tokens round-trip without an attachment", () => {
+    const tokens: unknown[] = [
+      true,
+      false,
+      null,
+      undefined,
+      42,
+      -0,
+      "tty",
+      { kind: "web-terminal", target: 1 },
+      { kind: "web-terminal", target: 2, pipe: true },
+      { kind: "null-device", fdflags: 0 },
+    ];
     for (const token of tokens) {
       const split = splitSpawnResources([token], undefined);
       expect(split.attachment).toBeUndefined();
@@ -253,6 +264,60 @@ describe("owner request codec", () => {
       );
       expect(joined).toEqual([token]);
     }
+  });
+
+  test("structured, sparse, and shared-reference plain tokens preserve clone semantics via attachment", () => {
+    const roundTrip = (tokens: unknown[], data?: Record<string, unknown>) => {
+      const split = splitSpawnResources(tokens, data);
+      expect(requestNeedsAttachment(split)).toBe(true);
+      expect(split.attachment).toBeDefined();
+      const encoded = encodeOwnerRequest(
+        body({ resources: split.resources, launchData: split.launchData }),
+      );
+      const decoded = decodeOwnerRequest(encoded);
+      expect(decoded.resources).toEqual(tokens.map(() => ({ kind: "plain-attached" })));
+      const clonedAttachment = structuredClone(split.attachment);
+      const joined = joinSpawnResources(
+        decoded.resources as CommittedResource[],
+        clonedAttachment,
+        () => {
+          throw new Error("no pipe bind expected");
+        },
+      );
+      return { joined, clonedAttachment };
+    };
+
+    const sparse: unknown[] = [];
+    sparse[1] = "b";
+    Object.assign(sparse, { label: "x" });
+    const sparseArrived = roundTrip([sparse]).joined[0] as unknown[] & { label?: string };
+    expect(sparseArrived.length).toBe(2);
+    expect(0 in sparseArrived).toBe(false);
+    expect(Object.keys(sparseArrived)).toEqual(["1", "label"]);
+    expect(sparseArrived[1]).toBe("b");
+    expect(sparseArrived.label).toBe("x");
+
+    const cell = { n: 1 };
+    const shared = { read: cell, write: cell };
+    const sharedArrived = roundTrip([shared]).joined[0] as { read: unknown; write: unknown };
+    expect(sharedArrived.read).toBe(sharedArrived.write);
+    expect(sharedArrived.read).toEqual(cell);
+
+    const tty = { kind: "web-terminal", target: 1 };
+    const repeated = roundTrip([tty, tty]).joined;
+    expect(repeated[0]).toBe(repeated[1]);
+    expect(repeated[0]).toEqual(tty);
+
+    const withData = roundTrip([tty], { ref: tty });
+    expect(withData.joined[0]).toBe(withData.clonedAttachment?.data?.ref);
+
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
+      kind: "null-device",
+      fdflags: 0,
+    });
+    const arbitrary = { kind: "terminal", fd: 1 };
+    expect(roundTrip([nullProto]).joined[0]).toEqual(nullProto);
+    expect(roundTrip([arbitrary]).joined[0]).toEqual(arbitrary);
   });
 
   test("opaque cloneable descriptor tokens travel through the launch attachment", () => {
