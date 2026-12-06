@@ -1,0 +1,73 @@
+@waffle-os/git
+Copyright (c) 2026 Shaul Lavo. Portions adapted from Git, copyright the Git authors.
+
+This package is licensed under the GNU General Public License, version 2 only
+(SPDX: GPL-2.0-only). LICENSE is Git's COPYING, copied unchanged from Git v2.56.0
+(https://github.com/git/git, revision a018953688f1b10bddf91bff8747068f5f4746a4).
+
+Git is a separate program from the Waffle runtime. Waffle's MIT runtime runs it as a
+process and never imports this package's source.
+
+The in-page installGit() API in src/git.ts is different: it loads
+dist/git-command.js into the embedding page and calls it there, so that page runs
+GPL-2.0-only code in its own JavaScript realm. installGitProgram() from
+src/program.ts installs dist/git-cli.js on the runtime's filesystem as a separate
+program instead.
+
+dist/git-command.js and dist/git-cli.js are built from src/ and the patched
+isomorphic-git that scripts/patch-git-source.ts produces. None of the following can
+be combined with GPL-2.0-only, so the patched isomorphic-git imports a module of
+this package in place of each: its Apache-2.0 dependencies clean-git-ref and crc-32
+(src/git-ref-clean.ts and src/git-crc32.ts), and the path.join its entry files copy
+from ZenFS under LGPL-3.0-or-later (src/git-path.ts). The bundles contain none of
+their code. The corresponding-source archive of a release holds isomorphic-git's
+unmodified entry files, which the build reads and which still carry that copy and
+those imports. For that copy, the archive carries the texts of LGPL-3.0 and of
+GPL-3.0, whose terms LGPL-3.0 adds to, in licenses/source/, copied unchanged from
+gnu.org; source-licenses/ in this package's directory of the Waffle repository holds
+the same files. Notices for the npm packages the bundles contain follow this notice
+in dist/git.NOTICES.txt.
+
+Adapted Git source
+------------------
+
+Each group below rewrites behaviour from Git v2.56.0 (revision
+a018953688f1b10bddf91bff8747068f5f4746a4, GPL-2.0-only) in TypeScript and lists the
+upstream paths it follows. scripts/git-notice.ts generates this list from the Git
+rows of docs/bun-patches.md in the Waffle repository, which holds the full record.
+
+scripts/patch-git-source.ts
+  branch.c, builtin/reset.c, commit.c, config.c, ctype.c, dir.c, lockfile.c,
+  merge-ort.c, object-file.c, odb/source-loose.c, packfile.c, read-cache.c, refs.c,
+  refs/files-backend.c, refs/packed-backend.c, setup.c, shallow.c, symlinks.c,
+  tempfile.c, unpack-trees.c, wrapper.c
+
+src/git-index.ts
+  builtin/add.c, object-file.c, read-cache.c
+
+src/git-nested.ts, and the nested-repository handling in src/git-index.ts (gitlink),
+src/git-command.ts, src/git-stash.ts and src/git-context.ts
+  builtin/add.c, dir.c, object-file.c, read-cache.c, refs.c, refs/files-backend.c,
+  setup.c, wt-status.c
+
+src/git-refs.ts
+  advice.c, branch.c, builtin/checkout.c, checkout.c, config.c, environment.c,
+  object-name.c, odb.c, parse.c, refs.c, refs/files-backend.c,
+  refs/packed-backend.c, refspec.c, remote.c, shallow.c, wrapper.c
+
+src/git-ref-clean.ts
+  refs.c
+
+src/git-merge.ts, src/git-history.ts, src/git-stash.ts (merge, commit, checkout and
+switch state)
+  advice.c, branch.c, builtin/checkout.c, builtin/commit.c, builtin/merge.c,
+  builtin/stash.c, entry.c, environment.c, merge-ort-wrappers.c, merge-ort.c,
+  read-cache.c, reflog.c, refs.c, refs/files-backend.c, sequencer.c, symlinks.c,
+  unpack-trees.c, wt-status.c
+
+src/git-convert.ts, src/git-wildmatch.ts, src/git-worktree.ts
+  attr.c, builtin/add.c, builtin/clean.c, builtin/stash.c, config.c, convert.c,
+  environment.c, read-cache.c, symlinks.c, wildmatch.c
+
+src/git-log-format.ts
+  builtin/log.c, config.c, pretty.c, revision.c, strbuf.c

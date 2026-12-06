@@ -197,15 +197,74 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
   cause is now found and fixed: see "GPU completions terminal decision" below.
 
-## WebKit IndexedDB page crash, 2026-12-04
+## WebKit IndexedDB page crash, 2026-12-04 (fixed)
 
 Run 47418842800 (job 145341688090, PR 941 at fd9340c9), browser matrix,
 `testing/storage-browser-runner.ts webkit`: "IndexedDB independent workspaces never observe each
 other's files" failed when the WebKit page crashed (`page crash` in the case diagnostics, right
 after it loaded `/fs-worker.js`), then `evaluate: Target page, context or browser has been
-closed`. The other 20 IndexedDB and 12 OPFS WebKit cases passed. PR 941 changes no storage or
-browser code, and this job passed at its four earlier heads, including d92d8773 with the same
-production change. No owner yet; the next occurrence needs WebKit stderr from the runner.
+closed`. Run 47517414591 (job 145665943193) failed the same way in "IndexedDB reports a future
+control schema over a superblock at a key extending slot 0 as an I/O error".
+
+**Cause.** WebKit bug 316265, fixed upstream in 324808@main (2026-10-27) but not in any Playwright
+WebKit build yet: Playwright's newest roll is based on WebKit from 2026-09-17. WebKit delivers a
+Worker's IndexedDB replies on the main thread. For a commit, the old
+`IDBConnectionProxy::didCommitTransaction` takes the Worker's transaction into a local reference,
+posts `didCommit` to the Worker, and only then drops that reference. The storage cases run the
+filesystem in a dedicated Worker, so the kernel Worker is nested and its owner terminates it from
+a worker thread as soon as the kernel answers `dispose`, or a failed `init`. Under CPU load the
+main thread can still be between that post and that release when the kernel has seen `complete`,
+closed the volume, replied, and been torn down. The main thread then drops the last reference and
+destroys a Worker-owned `EventTarget`, and `EventListenerMap`'s thread-affinity `RELEASE_ASSERT`
+aborts WebContent. The main-thread stack in the core dump: `abort` ← `WTFCrashWithInfo` ←
+`EventListenerMap::releaseAssertOrSetThreadUID` ← `EventTarget::~EventTarget` ←
+`IDBTransaction::~IDBTransaction` ← `IDBConnectionToServer::didCommitTransaction` ←
+`WebIDBConnectionToServer` IPC. Playwright's `libWPEWebKit` is stripped, so the frames were named
+from the file and function strings each `WTFCrashWithInfo` call passes, and from
+`IDBConnectionProxy`'s member offsets. WebKit reports the crash only after the core dump is
+written, 85 to 190 s later with the large Wasm reservations, so the page looks hung until then.
+
+**Fix.** Before the kernel sends a message that lets its owner stop it, it waits for one
+main-thread round trip (`vfs/worker/main-thread-grace.ts`, `navigator.locks.query()`, which WebKit
+answers through the main thread). Those messages are the `dispose` reply, a failed `init` reply,
+and the `owner-lost` notification after a cooperative takeover, which follows that takeover's
+receipts. The main thread runs one task at a time, so an answered round trip proves that every
+IndexedDB reply the kernel had already observed has finished its delivery there, the same
+guarantee as an RCU grace period. It says nothing about replies the kernel has not observed
+yet. The wait is bounded at 1 s. A scope without Web Locks, a rejected query, or one still
+unanswered by then lets the message go out with no ordering guarantee at all, so a stuck lock
+manager can't hold disposal. The workspace catalog read now settles on its transaction's
+`complete`, so its commit is observed too. `tests/kernel-main-thread-grace.test.ts` and the
+takeover case in `tests/vfs-owner-review-regressions.test.ts` hold the ordering.
+
+**Evidence.** WebKit 2370 with the runner, WebKit and `stress-ng --cpu 8` pinned to 4 CPUs:
+
+- Before (main with the per-case browser log): "IndexedDB independent workspaces never observe
+  each other's files" crashed 4 times in 200 runs, every time with the stack above. The five
+  "reports a future control schema over ..." cases passed 375 runs (75 each); that family
+  crashed once in CI but did not reproduce here.
+- After: "independent workspaces" passed 600 of 600 runs, and the five failed-open cases passed
+  750 of 750 (150 each). No WebContent process aborted.
+
+Each storage case keeps its `pw:browser` log in its failure report: WebKit's stderr, with
+`WEBKIT_DEBUG=Process,MemoryPressure`, and the browser's exit. A page crash also records the host's
+free memory. Reproduce with, from the repository root:
+
+```sh
+stress-ng --cpu 8 --taskset 0-3 &
+taskset -c 0-3 env STORAGE_TEST_FILTER="IndexedDB independent workspaces" STORAGE_TEST_REPEAT=200 \
+  bun packages/waffle/testing/storage-browser-runner.ts webkit
+kill %1
+```
+
+The runs above exercise disposal only: the two case families named there. The failed-`init` and
+takeover paths are covered by unit tests, not by loaded browser runs.
+
+Not covered: replies the kernel stops waiting for before they arrive can still be answered while
+its Worker is torn down. One case is an open cancelled by a disposal during an abandoned startup.
+Another is a failed IndexedDB operation: `runTx` (`vfs/diskfs/idb-disk.ts`) settles on the
+transaction's `error` event, before WebKit delivers the abort that follows. Each needs a teardown
+racing that reply. Both go away once Playwright ships a WebKit with 324808@main.
 
 ## Known cleanup limit
 
@@ -502,6 +561,32 @@ kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: 
 MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
 passes its bound.
 
+Recurred on 2026-12-05 in PR 1001's CI run 47512875800 (job 145656449558), WebKit `opfs`,
+`OPFS diskfs physical size stays bounded under overwrite and delete churn`, again for a persistent
+context and its browser. The PR that adds this paragraph makes the shared teardown
+(`stopBrowserResource`) escalate, for every launch through `BrowserRunnerLifecycle` or
+`launchTracked`. A launch carries a tag (an environment variable, and a no-op switch for
+Chromium, which rewrites both its environ and its command line). Once the launch resolves, the
+tracker finds our tagged child that leads its own process group and keeps its PID and start
+time; Playwright starts every browser that way and WebKit's network and web processes stay in
+the group. Teardown never reads process memory: when a close passes its bound, it reopens the
+leader through a pidfd and checks its start time and group from stat, reads the group's other
+members from stat, and checks the leader again, since a group ID can be reused only after every
+member, leader included, has been reaped. Stat reads run on the thread pool under a 3 s bound,
+since a read can block behind a stuck `exec`; a read that does not finish fails teardown
+without a signal. It prints the members with `ps --forest` and `wchan` (abandoned after 2 s, so
+a stuck `ps` cannot delay the kill), sends SIGKILL through each member's pidfd, and waits up to
+5 s for those processes and the group to empty. Exit is read from pidfd readiness, not the stat
+state: a process whose main thread exited while another thread runs shows `Z` but is alive. A recovered
+hang prints `Process browser resource closure recovered: SIGKILL stopped <PIDs>`. When the
+leader is gone but its group still has live processes, they cannot be proven the browser's, so
+nothing is signalled and teardown fails. So does a process that outlives SIGKILL, a failed
+signal, or a browser whose leader was never recorded, each with the hang as the cause. The
+escalation is Linux-only: it relies on procfs and pidfds, and on macOS WebKit's XPC helpers can
+sit outside the browser's process group. Elsewhere nothing is recorded and a hung close fails
+teardown as before. Next step: when CI prints a captured tree, record here which process was
+stuck and in which wait channel.
+
 The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
 on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
 4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
@@ -609,6 +694,58 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
 
+## Link runner WebKit page hang, 2026-12-05
+
+PR 994 at 28098842 (run 47499783050, job 145610968278), "Browser and libc",
+`tests/link-browser-runner.ts webkit`: the page logged
+`{"webkitPage":"link","event":"failure","phase":"signal shutdown"}`, then
+`evaluate: Target page, context or browser has been closed` at `link-browser-runner.ts:59`.
+The task started at 08:44:36.70 and the browser began its graceful close at 08:54:36.44, the
+browser supervisor's default 600 s deadline (`WAFFLE_BROWSER_TIMEOUT`). The supervisor sent
+SIGTERM, the runner closed its own page, and the evaluate failed. No GitHub signal and no GPU
+failure were involved: `scripts/test-browser.ts` collects sibling failures without aborting
+the batch. Run 44729859695 (job 136266989067, 2026-11-20) shows the same 10-minute stop.
+
+Cause: the link fixtures' compiler-observer controls awaited
+`WebAssembly.compile(<empty module>)` (and `compileStreaming` in the relay worker) inside a
+fresh Worker, only to prove the patched function counted the call. On Playwright's WebKit 2370
+that promise sometimes never settles. With four CPU cores shared with the WebKit storage and
+guest-watch runners, the link runner hung in 5 of about 750 runs.
+Page and worker step logs placed all three instrumented hangs after the second member worker
+logged `launch` and before it logged `compiled`. A standalone page with no Waffle code
+reproduced it: awaited compiles in a fresh Worker never settled in 27 of 15,000 rounds, while
+synchronous `new WebAssembly.Module` (3,000 rounds) and a compile started without awaiting
+it, followed by a timer and a fetch (6,000 rounds), never hung. Production compiles happen on the page and hand modules to workers, so only the fixtures used
+this path.
+
+Fixed by the PR that adds this entry. The controls still call the patched functions, so the
+counts still prove the observer is armed, but they no longer wait on the engine's promise.
+Under the same contention, 800 of 800 link runs passed after the change.
+The same PR makes the next hang of this kind name itself. The supervisor prints
+`Browser supervisor sent SIGTERM after <ms> ms because <reason>`, with the deadline, the
+launcher's exit or a received signal as the reason. The WebKit page observer keeps the
+phase the page was in and reports the shutdown reason separately. The link runner prints the
+last page step it saw.
+
+## Process recycling quiet nested start failure, Firefox, 2026-12-05
+
+Main at ffc04432, run 47479488360 (job 145546776245), "Browser and libc":
+`tests/process-recycling-browser-runner.ts firefox` failed
+`startup diagnostic: quiet nested (terminal)` with
+`expected exactly one full host diagnostic: Error: quiet lazy loader rejected; ProcessError: process incarnation was collected`
+(`tests/start-failure-quiet-browser.ts:241`). It was the only failed runner in that run.
+The other `fail …` lines in the log come from negative controls that passed, and main
+passed at 30b6548e and 019865bf. It shares no cause with the two failures above: it is not a
+deadline, and no GPU fixture is involved. No earlier occurrence appears in the failed
+browser jobs since 2026-11-06.
+
+Lead: in the `nested` stage the shell-like parent collects the failing grandchild. A late
+host-side path then reports the expected `SRCH process incarnation was collected` as a second
+host diagnostic instead of treating the collected incarnation as benign, as
+`browser/worker.ts` does for a delayed Worker. Not fixed yet. Next step: loop
+`bun tests/process-recycling-browser-runner.ts firefox` filtered to the quiet startup cases
+under CPU contention, and record which path raised the second diagnostic.
+
 ## Native relay start with every released UDP port taken, 2026-12-05
 
 `packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
@@ -701,3 +838,49 @@ Fix direction: give the deadline mode a timeout with a startup margin, about 2 s
 subprocess hang caps, named as a constant with its reason, instead of 100 ms that races startup.
 The test keeps asserting the deadline outcome: the supervisor exits non-zero, the detached browser
 is gone and the scratch directories are removed.
+
+## Replacement fixture timeout hangs the whole run, 2026-12-05
+
+`packages/waffle/tests/process-replacement.test.ts`, test `cancel-before-adapter settles an exact
+earlier acquisition without waiting for its row to be consumed`. In a local `bun run test` with
+four other suites on the machine, the test hit Bun's 5 s per-test timeout, and the run then hung
+with no further output until it was stopped. The test passed when run alone.
+
+Why the run hung (confirmed and fixed): Bun abandons a timed-out test body and never runs its
+`finally`. The fixture swaps `globalThis.Worker` for a fake and starts the real process-owner
+Worker, and only its `close()` restored them. After a timeout, every later fixture captured the
+fake as its "original" constructor and built its owner from it. The fixture's first `spawn` is the
+blocking one: it parks the test thread in an untimed `atomicsWait` until the owner answers, and
+Bun's timeout cannot interrupt that. The live owner Worker also kept the process alive. Running the
+test with `--timeout 300` on main reproduces it: the run hangs until killed. The fixture and the
+`setTimeout` spy of the unwind-timer tests now register their teardown, and an `afterEach`
+terminates the owner Worker, closes the ports and restores `Worker` and `setTimeout` for anything
+the test left behind. A pair of tests abandons a fixture and a spy on purpose and checks that the
+next test starts from the real globals.
+
+Why it was slow (fixed): the fake guest Worker never reported exit, so each physical stop waited
+the full 1 s guest-unwind cap (`STOP_UNWIND_MS`). 33 of the file's 78 tests paid it, often next to
+a 2 s `until` cap, and the file took 34.6 s idle. A real guest captures its outcome word when it
+claims its bootstrap, polls it, and posts its exit once the stop has published an outcome (normally
+SIGKILL). The fixture's fake guest now does the same: it captures the word when it claims its
+bootstrap, and it reports from its own task only when the stop published an outcome. A fake that
+never claimed its bootstrap holds no word and never reports, so a direct stop can still retire it
+without joining its filesystem sections; a test covers that. A test checks both cases, so a lost publication fails it. Seven tests opt out with
+`unwinds: false` and keep covering the bounded wait: the five `stopTimed` tests and the two
+fenced-stop tests for never-reported successors. The "never reports exit" test now holds the unwind
+timer and expires it itself instead of measuring elapsed time. The file takes about 4 s idle.
+
+What the load runs proved: the whole file, before and after the fix interleaved on the same cores
+(four lanes of two pinned cores, each shared with four `stress-ng` workers). Before: 100 of 100
+passed, 38.5 s average, 43 s at most. After: 100 of 100 passed, 8.4 s average, 10 s at most. In one
+heavier pass (six `stress-ng` workers per two cores, the fixed file on slower cores, about 21×
+slower), one fixed-file run timed out in a different test, `dispose during terminal handoff`, at
+5.7 s. The run still finished and reported it instead of hanging.
+
+Still unknown: why the original test hit its 5 s timeout. It never reproduced, and its log was not
+kept. The test alone on one core shared with four `stress-ng` workers passed 3 of 3, an expired 2 s
+`until` cap fails cleanly at about 1 s, and both 100-run loads passed. The removed 1 s waits made a
+timeout under load plausible, but that is not proven.
+
+Other test files swap `globalThis.Worker` the same way and restore it only in `finally`. They have
+the same hang after a timeout. A shared restore mechanism for them is the next change.

@@ -1,5 +1,5 @@
 import * as git from "#isomorphic-git";
-import type { GitFilesystem, GitInvocation } from "./git-types";
+import type { GitFilesystem, GitInvocation, RunGit } from "./git-types";
 import {
   absolute,
   advice,
@@ -84,6 +84,8 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     return error instanceof GitFailure ? error.status : 128;
   }
 }
+
+runGit satisfies RunGit;
 
 /** One `warning:` line on the command's stderr, as native `warning()` prints it. */
 async function warning(invocation: GitInvocation, message: string) {
