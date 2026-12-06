@@ -21,7 +21,10 @@ let fs: VfsRuntimeClient;
 let network: NetHost;
 let scope: NotificationWaitScope;
 let waitSet: NotificationWaitSet;
-let progress: Int32Array;
+
+/** Escalating poll windows: if host contention consumes a short window during the first wait,
+ * the next window still proves one monotonic deadline across multiple irrelevant wakes. */
+const DEADLINE_WINDOWS_MS = [200, 400, 800, 1600] as const;
 
 async function arm(connection: NotificationConnection): Promise<void> {
   scope = new NotificationWaitScope(connection, fs);
@@ -32,12 +35,36 @@ async function arm(connection: NotificationConnection): Promise<void> {
 
 function deadline(): void {
   const original = Date.now;
+  const wait = waitSet.wait;
+  try {
+    globalThis.postMessage({ type: "waiting" });
+    const result = measureDeadline(wait);
+    globalThis.postMessage({ type: "deadline", ...result });
+  } finally {
+    waitSet.wait = wait;
+    Date.now = original;
+  }
+}
+
+function measureDeadline(wait: NotificationWaitSet["wait"]) {
+  for (const windowMs of DEADLINE_WINDOWS_MS) {
+    const attempt = runDeadlineWindow(wait, windowMs);
+    if (attempt.calls >= 2) return attempt;
+  }
+  throw new Error(
+    `finite operation did not receive sustained irrelevant wakes across windows ${DEADLINE_WINDOWS_MS.join("/")}`,
+  );
+}
+
+function runDeadlineWindow(
+  wait: NotificationWaitSet["wait"],
+  windowMs: number,
+): { elapsed: number; calls: number; deadlines: number } {
   let calls = 0;
   let first: number | undefined;
-  const wait = waitSet.wait;
   const before = waitSet.sample();
   const deadlines = new Set<number>();
-  const hangCap = performance.now() + 5000;
+  const hangCap = performance.now() + windowMs + 5000;
   waitSet.wait = (sample, limit) => {
     deadlines.add(limit);
     first ??= limit;
@@ -45,34 +72,29 @@ function deadline(): void {
     Date.now = () => (calls % 2 ? -1e12 : 1e15);
     // Complete a real FS write after the readiness sample. Every wait races
     // unrelated news, including after the original operation deadline.
-    const round = Atomics.load(progress, 1);
-    waitForWrites(round);
+    waitForFilesystemChange(sample.filesystem);
     if (performance.now() >= hangCap)
       throw new Error("finite poll hung under irrelevant writes past its absolute deadline");
-    return wait(sample, limit);
+    const result = wait(sample, limit);
+    if (result !== "not-equal")
+      throw new Error(`finite wait ignored irrelevant filesystem write: ${result}`);
+    return result;
   };
-  try {
-    const start = performance.now();
-    globalThis.postMessage({ type: "waiting" });
-    if (network.poll(100) !== 0) throw new Error("irrelevant filesystem wake became readiness");
-    const elapsed = performance.now() - start;
-    if (deadlines.size !== 1 || first === undefined || performance.now() < first)
-      throw new Error("finite operation changed or ignored its monotonic deadline");
-    if (calls < 2 || waitSet.sample().filesystem === before.filesystem)
-      throw new Error(
-        `finite operation did not receive sustained irrelevant wakes: ${JSON.stringify({ calls, before, after: waitSet.sample(), elapsed })}`,
-      );
-    globalThis.postMessage({ type: "deadline", elapsed, calls, deadlines: deadlines.size });
-  } finally {
-    waitSet.wait = wait;
-    Date.now = original;
-  }
+  const start = performance.now();
+  if (network.poll(windowMs) !== 0) throw new Error("irrelevant filesystem wake became readiness");
+  const elapsed = performance.now() - start;
+  if (deadlines.size !== 1 || first === undefined || performance.now() < first)
+    throw new Error("finite operation changed or ignored its monotonic deadline");
+  if (waitSet.sample().filesystem === before.filesystem)
+    throw new Error(
+      `finite operation did not observe irrelevant filesystem wakes: ${JSON.stringify({ calls, before, after: waitSet.sample(), elapsed })}`,
+    );
+  return { elapsed, calls, deadlines: deadlines.size };
 }
 
-function waitForWrites(round: number): void {
-  while (Atomics.load(progress, 1) <= round + 1) {
-    const seen = Atomics.load(progress, 1);
-    if (Atomics.wait(progress, 1, seen, 5000) === "timed-out")
+function waitForFilesystemChange(seen: number): void {
+  while (Atomics.load(fs.watches.cells, 3) === seen) {
+    if (Atomics.wait(fs.watches.cells, 3, seen, 5000) === "timed-out")
       throw new Error("irrelevant write handshake missing");
   }
 }
@@ -81,7 +103,6 @@ async function receive(request: Request): Promise<void> {
   if (request.type === "init") {
     fs = new VfsRuntimeClient(request.filesystem);
     fs.watches.open(fs.preopen("/"), true, 0);
-    progress = request.progress;
     network = new NetHost(request.ring, () => {});
     if (network.fetch('{"url":"https://fairness.invalid"}') !== 1)
       throw new Error("network handle missing");
