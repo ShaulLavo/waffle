@@ -54,7 +54,7 @@ test("tooling conventions cover build and config files without swallowing applic
     "packages/waffle/browser/runtime-terminals.ts",
     "packages/waffle/vite.ts",
     "packages/waffle-relay/server/src/config.rs",
-    "packages/waffle-relay/src/cli-config.ts",
+    "packages/waffle-relay/src/tcp-client.ts",
     "src/latest.ts",
     "src/special.ts",
     "src/contest/runner.ts",
@@ -79,7 +79,7 @@ test("language classification retains declarations, JS variants, Rust, Go and un
 test("module labels are stable across nesting and normalize analyzer path prefixes", () => {
   const examples = [
     ["./packages/waffle/core/wasi/paths.ts", "packages/waffle/core"],
-    ["packages/waffle/browser/net/transport.ts", "packages/waffle/browser"],
+    ["packages/waffle/browser/net/host.ts", "packages/waffle/browser"],
     ["packages/waffle/runtime.ts", "packages/waffle"],
     ["packages/waffle-relay/server/src/main.rs", "packages/waffle-relay"],
     ["packages/git/src/refs.ts", "packages/git"],

@@ -6,17 +6,11 @@ import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 
 const root = resolve(import.meta.dir, "../../..");
-const base = process.argv[2] ?? "e956c496c16a0e84b0ed3ab667ae9fa269f5f725";
-const helper = "packages/waffle/browser/net/helper.ts";
-const baseline = execFileSync("git", ["show", `${base}:${helper}`], {
-  cwd: root,
-  encoding: "utf8",
-});
 const temporary =
   process.env.WAFFLE_RELAY_TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 const scratch = mkdtempSync(join(temporary, "waffle-relay-size-"));
 
-async function bundle(entry: string, before = false) {
+async function bundle(entry: string) {
   const result = await Bun.build({
     entrypoints: [resolve(root, entry)],
     target: "browser",
@@ -25,19 +19,6 @@ async function bundle(entry: string, before = false) {
     splitting: true,
     outdir: scratch,
     metafile: true,
-    plugins: before
-      ? [
-          {
-            name: "relay-baseline",
-            setup(build) {
-              build.onLoad({ filter: /\/browser\/net\/helper\.ts$/ }, () => ({
-                contents: baseline,
-                loader: "ts",
-              }));
-            },
-          },
-        ]
-      : [],
   });
   assert.ok(result.success, result.logs.map(String).join("\n"));
   assert.ok(result.metafile);
@@ -71,15 +52,14 @@ async function bundle(entry: string, before = false) {
 }
 
 try {
-  const before = await bundle("packages/waffle/index.ts", true);
   const after = await bundle("packages/waffle/index.ts");
   assert.ok(
     !after.allInputs.some((input) => input.includes("@waffle-os/relay")),
     "Relay entered the runtime dependency graph",
   );
   assert.ok(
-    !after.initialInputs.some((input) => /net\/(helper|transport)\.ts$/.test(input)),
-    "Fetch metadata entered the eager runtime graph",
+    !after.initialInputs.some((input) => /net\/helper\.ts$/.test(input)),
+    "Network helper entered the eager runtime graph",
   );
   const client = await bundle("packages/waffle-relay/src/index.ts");
   assert.ok(
@@ -87,24 +67,16 @@ try {
     "TCP carrier entered the eager client graph",
   );
   assert.ok(
-    !client.allInputs.some((input) => /node-websocket|node-webtransport|tcp-server/.test(input)),
-    "Node TCP implementation entered the browser graph",
+    !client.allInputs.some((input) => /node-websocket/.test(input)),
+    "Node WebSocket adapter entered the browser graph",
   );
-  const worker = await bundle("packages/waffle-relay/src/worker.ts");
   console.log(
     JSON.stringify(
       {
-        base,
-        runtimeInitial: {
-          before: { raw: before.raw, gzip: before.gzip },
-          after: { raw: after.raw, gzip: after.gzip },
-          rawDelta: after.raw - before.raw,
-          gzipDelta: after.gzip - before.gzip,
-        },
+        runtimeInitial: { raw: after.raw, gzip: after.gzip },
         client: { raw: client.raw, gzip: client.gzip },
-        worker: { raw: worker.raw, gzip: worker.gzip },
         relayInRuntimeGraph: false,
-        transportInInitialGraph: false,
+        networkHelperInInitialGraph: false,
       },
       null,
       2,
