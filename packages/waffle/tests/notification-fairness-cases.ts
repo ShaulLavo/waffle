@@ -218,7 +218,7 @@ async function relayTraffic(
     await probe(worker, notices, "hold");
     await start();
     await notices.wait("held-1");
-    const initialOps = Atomics.load(progress, 3);
+    const initialRounds = Atomics.load(progress, 1);
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
     worker.postMessage({ probe: "control" });
@@ -226,14 +226,21 @@ async function relayTraffic(
     const control = await notices.wait("control");
     const controlMs = performance.now() - controlStart;
     const timer = await notices.wait("timer");
-    await moved(progress, 3, initialOps, "traffic made no further progress before release");
+    await moved(progress, 1, initialRounds, "traffic made no further progress before release");
     check(Atomics.load(state, 0) === sequence, "relay published without a source completion");
+    // Establish a waiter on guest 1's sequence word before draining so the held completion
+    // must notify a real waiting agent, not merely write the sequence word.
+    const waiter = Atomics.waitAsync(state, 0, sequence, 10_000);
+    check(waiter.async, "guest 1 sequence changed before drain");
     // Deliver only the completions held so far; later ones stay held, so the wake must come
     // from a completion that was held through the probes.
     const drained = await probe(worker, notices, "drain");
+    void waiter.value;
     const delivered = drained.delivered as Record<string, number>;
+    const notified = drained.notified as Record<string, number>;
     check((delivered["1"] ?? 0) > 0, "relay held no source completion for this guest");
-    await moved(state, 0, sequence, "actual relay did not forward sustained traffic");
+    check(Atomics.load(state, 0) !== sequence, "actual relay did not forward sustained traffic");
+    check((notified["1"] ?? 0) > 0, "relay updated guest 1 sequence without notifying its waiter");
     await probe(worker, notices, "open");
     check(
       sources.every(
@@ -268,12 +275,14 @@ async function relayTraffic(
       disposeMs,
       timer,
       delivered,
+      notified,
       idle: quiet,
       coverage,
     };
   } finally {
     second?.close();
     Atomics.store(state, 1, 1);
+    Atomics.notify(state, 0);
     channel.port1.close();
     channel.port2.close();
     await worker.terminate();
@@ -423,7 +432,6 @@ async function deadlineTraffic(
         mode: "deadline",
         filesystem: connection,
         ring,
-        progress,
         connection: bridge.connection,
       },
       [connection.port, bridge.connection.port],
@@ -446,7 +454,6 @@ async function deadlineTraffic(
         mode: "replacement",
         filesystem: next,
         ring,
-        progress,
         connection: replacement.connection,
       },
       [next.port, replacement.connection.port],

@@ -59,6 +59,46 @@ function workerOnmessage(): PropertyDescriptor {
   throw new Error("Worker has no onmessage accessor");
 }
 
+/** Each connection's notification state view, used to attribute Atomics.notify wakes. */
+const connectionStates = new Map<number, Int32Array>();
+
+interface DrainObservation {
+  readonly before: Map<number, number>;
+  readonly notified: Record<string, number>;
+}
+
+const nativeNotify = Atomics.notify;
+let drainObservation: DrainObservation | undefined;
+Atomics.notify = ((
+  typedArray: Int32Array<ArrayBufferLike> | BigInt64Array<ArrayBufferLike>,
+  index: number,
+  count?: number,
+) => {
+  const woken =
+    count === undefined
+      ? Reflect.apply(nativeNotify, Atomics, [typedArray, index])
+      : Reflect.apply(nativeNotify, Atomics, [typedArray, index, count]);
+  if (drainObservation && woken > 0) recordDrainNotify(drainObservation, typedArray, index, woken);
+  return woken;
+}) as typeof Atomics.notify;
+
+function recordDrainNotify(
+  observation: DrainObservation,
+  typedArray: Int32Array<ArrayBufferLike> | BigInt64Array<ArrayBufferLike>,
+  index: number,
+  woken: number,
+): void {
+  const byteOffset = typedArray.byteOffset + index * typedArray.BYTES_PER_ELEMENT;
+  for (const [id, state] of connectionStates) {
+    if (typedArray.buffer !== state.buffer || byteOffset !== state.byteOffset) continue;
+    // Count only wakes sent after the sequence word actually advanced during this drain.
+    if (Atomics.load(state, 0) === observation.before.get(id)) return;
+    const key = String(id);
+    observation.notified[key] = (observation.notified[key] ?? 0) + woken;
+    return;
+  }
+}
+
 globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
   timers++;
   return Reflect.apply(timer, globalThis, args);
@@ -69,7 +109,12 @@ globalThis.onmessage = (
 ) => {
   const data = event.data;
   if (!("probe" in data)) {
-    if ("port" in data) answerSyncs(data.id, data.port);
+    if ("port" in data) {
+      connectionStates.set(data.id, data.state);
+      answerSyncs(data.id, data.port);
+    } else if ("drop" in data) {
+      connectionStates.delete(data.drop);
+    }
     if (production) Reflect.apply(production, globalThis, [event]);
     return;
   }
@@ -80,10 +125,24 @@ globalThis.onmessage = (
     return;
   }
   if (data.probe === "hold") holding = true;
-  if (data.probe === "drain") return report("drain", undefined, drain());
+  if (data.probe === "drain") return drainHeld();
   if (data.probe === "open") open();
   report(data.probe);
 };
+
+/** Drains held completions and reports both deliveries and real wakes after settlement. */
+function drainHeld(): void {
+  const before = new Map<number, number>();
+  for (const [id, state] of connectionStates) before.set(id, Atomics.load(state, 0));
+  const observation: DrainObservation = { before, notified: {} };
+  drainObservation = observation;
+  const delivered = drain();
+  // Blocking wait promises settle in microtasks before posting the drain reply.
+  queueMicrotask(() => {
+    drainObservation = undefined;
+    report("drain", undefined, delivered, observation.notified);
+  });
+}
 
 /** Stops holding and delivers everything still held. */
 function open(): void {
@@ -102,15 +161,20 @@ function drain(): Record<string, number> {
   return delivered;
 }
 
-function report(type: string, elapsed?: number, delivered?: Record<string, number>): void {
+function report(
+  type: string,
+  elapsed?: number,
+  delivered?: Record<string, number>,
+  notified?: Record<string, number>,
+): void {
   globalThis.postMessage({
     type,
     registrations,
     timers,
     sources: Array.from(sources.values()),
     elapsed,
-    held: held.length,
     delivered,
+    notified,
   });
 }
 
@@ -142,7 +206,7 @@ function syncing(
   return (event: MessageEvent) => {
     if ((event.data as { type?: unknown } | null)?.type !== "probe-sync")
       return owned(id, handler(), event);
-    port.postMessage({ type: "synced", registrations });
+    port.postMessage({ type: "synced" });
   };
 }
 

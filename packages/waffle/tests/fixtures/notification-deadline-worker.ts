@@ -12,7 +12,6 @@ type Request =
       filesystem: VfsConnection;
       ring: SharedArrayBuffer;
       connection: NotificationConnection;
-      progress: Int32Array;
       mode: "deadline" | "replacement";
     }
   | { type: "deadline" };
@@ -22,9 +21,10 @@ let network: NetHost;
 let scope: NotificationWaitScope;
 let waitSet: NotificationWaitSet;
 
-/** Escalating poll windows: if host contention consumes a short window during the first wait,
- * the next window still proves one monotonic deadline across multiple irrelevant wakes. */
-const DEADLINE_WINDOWS_MS = [200, 400, 800, 1600] as const;
+const REAL_POLL_MS = 200;
+const CONTROLLED_POLL_MS = 5000;
+const REQUIRED_CONTROLLED_WAKES = 2;
+const clockPause = new Int32Array(new SharedArrayBuffer(4));
 
 async function arm(connection: NotificationConnection): Promise<void> {
   scope = new NotificationWaitScope(connection, fs);
@@ -38,58 +38,120 @@ function deadline(): void {
   const wait = waitSet.wait;
   try {
     globalThis.postMessage({ type: "waiting" });
-    const result = measureDeadline(wait);
-    globalThis.postMessage({ type: "deadline", ...result });
+    const real = runRealDeadlinePoll(wait);
+    Date.now = original;
+    const controlled = runControlledDeadlineWakes(wait);
+    globalThis.postMessage({
+      type: "deadline",
+      elapsed: real.elapsed,
+      calls: real.calls,
+      deadlines: real.deadlines,
+      controlledCalls: controlled.calls,
+      controlledDeadlines: controlled.deadlines,
+    });
   } finally {
     waitSet.wait = wait;
     Date.now = original;
   }
 }
 
-function measureDeadline(wait: NotificationWaitSet["wait"]) {
-  for (const windowMs of DEADLINE_WINDOWS_MS) {
-    const attempt = runDeadlineWindow(wait, windowMs);
-    if (attempt.calls >= 2) return attempt;
-  }
-  throw new Error(
-    `finite operation did not receive sustained irrelevant wakes across windows ${DEADLINE_WINDOWS_MS.join("/")}`,
-  );
-}
-
-function runDeadlineWindow(
-  wait: NotificationWaitSet["wait"],
-  windowMs: number,
-): { elapsed: number; calls: number; deadlines: number } {
+function runRealDeadlinePoll(wait: NotificationWaitSet["wait"]): {
+  elapsed: number;
+  calls: number;
+  deadlines: number;
+} {
   let calls = 0;
   let first: number | undefined;
   const before = waitSet.sample();
   const deadlines = new Set<number>();
-  const hangCap = performance.now() + windowMs + 5000;
+  const hangCap = performance.now() + REAL_POLL_MS + 5000;
   waitSet.wait = (sample, limit) => {
-    deadlines.add(limit);
     first ??= limit;
     calls++;
-    Date.now = () => (calls % 2 ? -1e12 : 1e15);
-    // Complete a real FS write after the readiness sample. Every wait races
-    // unrelated news, including after the original operation deadline.
-    waitForFilesystemChange(sample.filesystem);
+    Date.now = () => (calls % 2 ? 1e15 : -1e12);
+    const result = completeIrrelevantWait(wait, sample, limit, deadlines);
     if (performance.now() >= hangCap)
       throw new Error("finite poll hung under irrelevant writes past its absolute deadline");
-    const result = wait(sample, limit);
-    if (result !== "not-equal")
-      throw new Error(`finite wait ignored irrelevant filesystem write: ${result}`);
     return result;
   };
   const start = performance.now();
-  if (network.poll(windowMs) !== 0) throw new Error("irrelevant filesystem wake became readiness");
-  const elapsed = performance.now() - start;
-  if (deadlines.size !== 1 || first === undefined || performance.now() < first)
+  if (network.poll(REAL_POLL_MS) !== 0)
+    throw new Error("irrelevant filesystem wake became readiness");
+  const finished = performance.now();
+  const elapsed = finished - start;
+  if (calls === 0) {
+    // Contention before the first readiness check can consume the whole window before `wait` runs.
+    if (finished < start + REAL_POLL_MS)
+      throw new Error("finite operation changed or ignored its monotonic deadline");
+    return { elapsed, calls, deadlines: 0 };
+  }
+  if (
+    deadlines.size !== 1 ||
+    first === undefined ||
+    first < start + REAL_POLL_MS ||
+    finished < first
+  )
     throw new Error("finite operation changed or ignored its monotonic deadline");
   if (waitSet.sample().filesystem === before.filesystem)
     throw new Error(
       `finite operation did not observe irrelevant filesystem wakes: ${JSON.stringify({ calls, before, after: waitSet.sample(), elapsed })}`,
     );
   return { elapsed, calls, deadlines: deadlines.size };
+}
+
+function runControlledDeadlineWakes(wait: NotificationWaitSet["wait"]): {
+  calls: number;
+  deadlines: number;
+} {
+  let calls = 0;
+  let first: number | undefined;
+  const before = waitSet.sample();
+  const deadlines = new Set<number>();
+  waitSet.wait = (sample, limit) => {
+    first ??= limit;
+    calls++;
+    Date.now = () => (calls % 2 ? -1e12 : 1e15);
+    const entered = performance.now();
+    const result = completeIrrelevantWait(wait, sample, limit, deadlines);
+    if (calls >= REQUIRED_CONTROLLED_WAKES) return "closed";
+    // Advance past `entered` so a per-call deadline cannot match inside one clock tick.
+    advanceClock(entered);
+    return result;
+  };
+  const start = performance.now();
+  if (network.poll(CONTROLLED_POLL_MS) !== 0)
+    throw new Error("irrelevant filesystem wake became readiness");
+  if (deadlines.size !== 1 || first === undefined || first < start + CONTROLLED_POLL_MS)
+    throw new Error("finite operation changed or ignored its monotonic deadline");
+  if (calls < REQUIRED_CONTROLLED_WAKES || waitSet.sample().filesystem === before.filesystem)
+    throw new Error(
+      `finite operation did not observe multiple irrelevant wakes: ${JSON.stringify({ calls, before, after: waitSet.sample() })}`,
+    );
+  return { calls, deadlines: deadlines.size };
+}
+
+function completeIrrelevantWait(
+  wait: NotificationWaitSet["wait"],
+  sample: ReturnType<NotificationWaitSet["sample"]>,
+  limit: number,
+  deadlines: Set<number>,
+): ReturnType<NotificationWaitSet["wait"]> {
+  deadlines.add(limit);
+  if (deadlines.size !== 1 || !Number.isFinite(limit))
+    throw new Error("finite operation changed or ignored its monotonic deadline");
+  // Complete a real FS write after the readiness sample. Every wait races
+  // unrelated news, including after the original operation deadline.
+  waitForFilesystemChange(sample.filesystem);
+  const result = wait(sample, limit);
+  if (result !== "not-equal")
+    throw new Error(`finite wait ignored irrelevant filesystem write: ${result}`);
+  return result;
+}
+
+function advanceClock(since: number): void {
+  for (let attempt = 0; attempt < 50 && performance.now() <= since; attempt++) {
+    Atomics.wait(clockPause, 0, 0, 1);
+  }
 }
 
 function waitForFilesystemChange(seen: number): void {
