@@ -75,6 +75,9 @@ export function mapForEach<K, V>(
   apply(mapForEachMethod, map, [callback]);
 }
 export const objectDefineProperty = Object.defineProperty;
+export const ErrorConstructor = Error;
+const AggregateErrorConstructor = AggregateError;
+export const symbolIterator: typeof Symbol.iterator = Symbol.iterator;
 const functionHasInstance = Function.prototype[Symbol.hasInstance];
 export function isInstance<T>(
   value: unknown,
@@ -92,4 +95,26 @@ export function arrayAppend<T>(array: T[], value: T): void {
     configurable: true,
   };
   objectDefineProperty(array, array.length, descriptor);
+}
+function errorIterator(errors: readonly unknown[], length: number) {
+  let index = 0;
+  return {
+    __proto__: null,
+    next() {
+      if (index >= length) return { __proto__: null, done: true as const, value: undefined };
+      return { __proto__: null, done: false as const, value: errors[index++] };
+    },
+  };
+}
+/** Construct an AggregateError without consulting mutable error globals,
+ * Array.prototype[Symbol.iterator], or Object.prototype iteration properties. */
+export function createAggregateError(errors: readonly unknown[], message: string): AggregateError {
+  const length = errors.length;
+  const iterable = {
+    __proto__: null,
+    [symbolIterator]() {
+      return errorIterator(errors, length);
+    },
+  };
+  return new AggregateErrorConstructor(iterable, message);
 }

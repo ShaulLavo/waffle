@@ -1,6 +1,8 @@
 import {
   arrayAppend,
+  createAggregateError,
   descriptor,
+  ErrorConstructor,
   objectHasOwn,
   MapConstructor,
   mapGet,
@@ -80,11 +82,11 @@ export class OpenDescription {
     private readonly release?: () => void,
   ) {}
   retain(): void {
-    if (this.released) throw new Error("open description is closed");
+    if (this.released) throw new ErrorConstructor("open description is closed");
     this.count++;
   }
   drop(): void {
-    if (this.count === 0) throw new Error("open description has no references");
+    if (this.count === 0) throw new ErrorConstructor("open description has no references");
     if (--this.count === 0) {
       this.released = true;
       this.release?.();
@@ -218,7 +220,7 @@ export class DescriptorTable {
   addAt(fd: number, description: OpenDescription, rights: DescriptorRights): number {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
-    if (mapHas(this.entries, fd)) throw new Error(`descriptor ${fd} is already open`);
+    if (mapHas(this.entries, fd)) throw new ErrorConstructor(`descriptor ${fd} is already open`);
     if (mapSize(this.entries) > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
     const binding = this.#binding(description, rights);
     description.retain();
@@ -242,11 +244,21 @@ export class DescriptorTable {
   /** Publishes a binding whose description the caller just retained. Retaining or closing can run
    * outside code; if that filled `fd`, the new reference is dropped instead of overwriting. */
   #commit(fd: number, binding: Binding): void {
-    if (mapHas(this.entries, fd)) {
-      binding.description.drop();
-      throw new Error(`descriptor ${fd} is already open`);
+    if (!mapHas(this.entries, fd)) {
+      this.#publish(fd, binding);
+      return;
     }
-    this.#publish(fd, binding);
+    let dropThrew = false;
+    let dropError: unknown;
+    try {
+      binding.description.drop();
+    } catch (error) {
+      dropThrew = true;
+      dropError = error;
+    }
+    const collision = new ErrorConstructor(`descriptor ${fd} is already open`);
+    if (dropThrew) throw createAggregateError([collision, dropError], "descriptor release failed");
+    throw collision;
   }
   #publish(fd: number, binding: Binding): void {
     mapSet(this.entries, fd, binding);
@@ -318,13 +330,14 @@ export class DescriptorTable {
     return target;
   }
   #releaseReplaced(entry: Binding): void {
+    const description = entry.description;
     try {
       this.#onClose?.(entry);
     } catch (error) {
       this.recordCleanupFailure(error);
     }
     try {
-      entry.description.drop();
+      description.drop();
     } catch (error) {
       this.recordCleanupFailure(error);
     }
@@ -344,14 +357,11 @@ export class DescriptorTable {
   inherit(fd: number, source: Descriptor): void {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
-    const description = source.description;
-    const binding = this.#binding(description, {
+    const binding = this.#binding(source.description, {
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });
-    description.retain();
-    this.close(fd);
-    this.#commit(fd, binding);
+    this.#replace(fd, binding);
   }
   /** Restore a complete descriptor binding, including preopen metadata, after a failed transaction. */
   restore(fd: number, source: Descriptor): void {
@@ -359,27 +369,60 @@ export class DescriptorTable {
       throw new RangeError("invalid descriptor number");
     // A source this table handed out carries its own flag; any other source restores unflagged.
     const binding = this.#binding(source.description, source);
+    this.#replace(fd, binding);
+  }
+  #replace(fd: number, binding: Binding): void {
     binding.description.retain();
-    this.close(fd);
+    try {
+      this.close(fd);
+    } catch (error) {
+      this.#rollbackRetain(binding.description, error);
+    }
     this.#commit(fd, binding);
+  }
+  #rollbackRetain(description: OpenDescription, cause: unknown): never {
+    try {
+      description.drop();
+    } catch (dropError) {
+      throw createAggregateError([cause, dropError], "descriptor release failed");
+    }
+    throw cause;
   }
   close(fd: number): boolean {
     const entry = mapGet(this.entries, fd);
     if (!entry) return false;
     mapDelete(this.entries, fd);
-    this.next = Math.min(this.next, fd);
-    this.#onClose?.(entry);
-    entry.description.drop();
+    if (fd < this.next) this.next = fd;
+    this.#closeEntry(entry);
     return true;
+  }
+  #closeEntry(entry: Binding): void {
+    const description = entry.description;
+    let hookThrew = false;
+    let hookError: unknown;
+    try {
+      this.#onClose?.(entry);
+    } catch (error) {
+      hookThrew = true;
+      hookError = error;
+    }
+    try {
+      description.drop();
+    } catch (error) {
+      if (hookThrew) throw createAggregateError([hookError, error], "descriptor close failed");
+      throw error;
+    }
+    if (hookThrew) throw hookError;
   }
   renumber(from: number, to: number): boolean {
     const entry = mapGet(this.entries, from);
-    if (!entry || !mapHas(this.entries, to)) return false;
+    const replaced = mapGet(this.entries, to);
+    if (!entry || !replaced) return false;
     if (from === to) return true;
-    this.close(to);
     mapSet(this.entries, to, entry);
     mapDelete(this.entries, from);
-    this.next = Math.min(this.next, from);
+    if (from < this.next) this.next = from;
+    this.#closeEntry(replaced);
     return true;
   }
   dispose(): void {
@@ -392,7 +435,7 @@ export class DescriptorTable {
         arrayAppend(errors, error);
       }
     });
-    if (errors.length) throw new AggregateError(errors, "descriptor release failed");
+    if (errors.length) throw createAggregateError(errors, "descriptor release failed");
   }
   closeUnlisted(fds: readonly number[]): void {
     const keep = new MapConstructor<number, true>();
@@ -406,6 +449,6 @@ export class DescriptorTable {
         arrayAppend(errors, error);
       }
     });
-    if (errors.length) throw new AggregateError(errors, "unlisted descriptor release failed");
+    if (errors.length) throw createAggregateError(errors, "unlisted descriptor release failed");
   }
 }
