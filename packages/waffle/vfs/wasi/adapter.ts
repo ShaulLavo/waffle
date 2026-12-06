@@ -37,6 +37,7 @@ import type {
 } from "../transport/kernel-ops-wasi-ext.js";
 import {
   FcntlLockCmd,
+  FtruncateFlagBit,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
@@ -666,27 +667,22 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (this.unopenedErrno(handle) === 60) return 60;
-    if (!truncate) {
-      const current = this.stat(handle).size;
-      if (size <= current) return 0;
-    }
+    const growFlag = truncate ? 0 : FtruncateFlagBit.GROW_ONLY;
     // An open description carries its own access: the kernel decides from it, not from the mode.
     if (rec.kind === "open") {
       const reply = this.client.invokeSync(
         VfsOpcode.FTRUNCATE,
-        0,
+        growFlag,
         BigInt(rec.fd),
         BigInt(size),
         0n,
       );
       return posixToWasiErrno(reply.errno);
     }
-    const perms = this.permissions(handle);
-    if (perms && (perms.accessSupported & 2) !== 0 && (perms.access & 2) === 0) return 2;
     const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
     const reply = this.client.invokeSync(
       VfsOpcode.TRUNCATE_AT,
-      rec.rooted ? StatFlagBit.ROOTED : 0,
+      (rec.rooted ? FtruncateFlagBit.ROOTED : 0) | growFlag,
       BigInt(rec.dirFd),
       BigInt(size),
       0n,
