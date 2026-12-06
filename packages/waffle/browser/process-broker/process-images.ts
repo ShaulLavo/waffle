@@ -124,6 +124,7 @@ interface RuntimeChild {
   failed: boolean;
   stopped: boolean;
   quiescence?: Promise<void>;
+  reaped?: void | Promise<void>;
   stopping?: Promise<void>;
   /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
   nativeStopping?: Promise<void>;
@@ -312,18 +313,14 @@ export class ProcessImages {
       this.#directories.forget(workerProcessDirectoryId(root));
       return;
     }
-    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) => ({
-      label,
-      buffer: new WeakRef(buffer),
-    }));
+    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) =>
+      this.options.reservations.charge(label, buffer),
+    );
     const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
     void Promise.all([ownerDropped, unmapped, commandRootReleased(root)]).then(
       ([dropped, stopped]) => {
         if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
-        for (const { label, buffer } of held) {
-          const backing = buffer.deref();
-          if (backing) this.options.reservations.release(label, backing);
-        }
+        for (const charge of held) charge?.release();
       },
     );
   }
@@ -1079,7 +1076,8 @@ export class ProcessImages {
     this.disposeNotifications(child);
     this.disposeNetwork(child);
     child.acknowledged = true;
-    this.options.filesystem.reap(filesystem);
+    child.reaped = this.options.filesystem.reap(filesystem);
+    if (child.reaped) void child.reaped.catch(() => {});
     if (data.cleanupErrors?.length)
       this.host.report(new Error(`Worker cleanup: ${data.cleanupErrors.join("; ")}`));
     if (data.type === "exit" && data.signal) context.defaultSignal(data.signal);
@@ -1147,8 +1145,8 @@ export class ProcessImages {
     if (!this.settlePorts(child))
       return (child.quiescence = this.options.filesystem.quiesce(child.filesystem));
     // A guest stopped before it started has no section to join: release it like an exit.
-    this.options.filesystem.reap(child.filesystem);
-    return (child.quiescence = Promise.resolve());
+    child.reaped = this.options.filesystem.reap(child.filesystem);
+    return (child.quiescence = Promise.resolve(child.reaped).catch(() => {}));
   }
   /**
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
@@ -1347,7 +1345,9 @@ export class ProcessImages {
       // The launch revocation backing stays strongly owned through physical guest stop.
       child.graphics = undefined;
       child.controllerNativeStop?.imageReturned();
-      if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
+      if (child.replacementAcknowledged)
+        child.reaped = this.options.filesystem.reap(child.filesystem);
+      if (child.reaped) await child.reaped.catch(() => {});
       child.group?.stopped();
       child.workerImage?.retireAllocation();
       // A group member's stop is no exit proof: its Worker may still map its lanes.

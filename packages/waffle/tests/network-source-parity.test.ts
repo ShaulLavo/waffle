@@ -82,12 +82,12 @@ test("parity rejects moving controller identity check after the original POST", 
 
 test("parity rejects delaying cancellation until after the next listener acquisition", async () => {
   const text = await Bun.file(new URL("./network-relay-fixture.ts", import.meta.url)).text();
-  const original = `      const echoPort = await listen(echo);
-      signal?.throwIfAborted();
-      const sslPort = await listen(ssl);`;
-  const changed = `      const echoPort = await listen(echo);
-      const sslPort = await listen(ssl);
-      signal?.throwIfAborted();`;
+  const original = `    const echoPort = await listen(echo);
+    signal?.throwIfAborted();
+    const sslPort = await listen(ssl);`;
+  const changed = `    const echoPort = await listen(echo);
+    const sslPort = await listen(ssl);
+    signal?.throwIfAborted();`;
   expect(text).toContain(original);
   expect(() =>
     assertParity(text.replace(original, changed), baseline["network-relay-fixture.ts"]),

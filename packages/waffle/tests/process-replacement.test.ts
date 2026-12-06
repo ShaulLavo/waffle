@@ -22,6 +22,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import {
   connectTestVfsPair as connectFilesystemIdentity,
   createTestVfsIdentity as createFilesystemIdentity,
+  TestVfs,
 } from "./vfs-test-fs.js";
 import {
   reapVfsIdentity,
@@ -41,8 +42,10 @@ import { captureProcessObserver } from "../proc/observation.js";
 import { readOutcome, type OutcomeWord } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
+  changeSignalMask,
   setSignalDisposition,
   SignalDisposition,
+  SignalMaskHow,
   signalDisposition,
   requestSignal,
 } from "../proc/signals.js";
@@ -69,7 +72,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
-import type { OwnerSpawnTicket } from "../proc/abi.js";
+import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/abi.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -1330,6 +1333,69 @@ for (const failure of ["worker-error", "cleanup-error"] as const)
       expect(f.workers[0]!.stops).toBe(1);
       expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
     } finally {
+      await f.close();
+    }
+  });
+
+const execMaskCases = [
+  { name: "a handled SIGUSR1", signal: 10, handled: true, end: { kind: "signaled", code: 10 } },
+  { name: "a default SIGINT", signal: 2, handled: false, end: { kind: "signaled", code: 2 } },
+  { name: "a handled SIGCHLD", signal: 17, handled: true, end: { kind: "exited", code: 0 } },
+] as const;
+
+for (const { name, signal, handled, end } of execMaskCases)
+  test(`the successor sees ${name} blocked and pending across exec, and unblocking applies the default`, async () => {
+    const f = await fixture();
+    const descriptors = new DescriptorTable();
+    try {
+      const record = f.table.require(f.pid);
+      const bit = 1n << BigInt(signal - 1);
+      if (handled)
+        setSignalDisposition(
+          record.signalState,
+          signal,
+          SignalDisposition.HANDLE,
+          record.interrupt,
+        );
+      changeSignalMask(record.signalState, SignalMaskHow.BLOCK, bit, record.interrupt);
+      f.supervisor.kill(f.pid, signal);
+      await f.replace();
+      expect(record.result).toBeNull();
+      // The successor image reads its state through its own runtime_proc imports.
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      const words = new BigUint64Array(memory.buffer);
+      const abi = new ProcessABI({
+        processIdentity: record.processIdentity,
+        memory,
+        descriptors,
+        fs: new TestVfs(),
+        pid: f.pid,
+        signals: workerProcessState(f.broker.transportFor(f.pid)!).signals,
+        service: f.caller.service,
+      });
+      expect(abi.imports.signal!(signal, 5)).toBe(SignalDisposition.DEFAULT);
+      expect(abi.imports.signal_pending!(8)).toBe(0);
+      expect(words[1]).toBe(bit);
+      expect(abi.imports.signal_mask!(SignalMaskHow.BLOCK, 0, 16)).toBe(0);
+      expect(words[2]).toBe(bit);
+      words[3] = bit;
+      if (end.kind === "signaled") {
+        expect(() => abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, 24, 0)).toThrow(
+          ProcessSignalExit,
+        );
+        await f.flush(f.pid);
+      } else {
+        // SIGCHLD's default ignores it: unblocking discards the delivery.
+        expect(abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, 24, 0)).toBe(0);
+        expect(abi.imports.signal_pending!(8)).toBe(0);
+        expect(words[1]).toBe(0n);
+        expect(record.result).toBeNull();
+        f.workers.at(-1)!.emit({ type: "exit", code: 0 });
+      }
+      await until(() => record.result !== null);
+      expect(record.result).toMatchObject(end);
+    } finally {
+      descriptors.dispose();
       await f.close();
     }
   });

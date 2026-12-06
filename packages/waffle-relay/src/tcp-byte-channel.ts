@@ -42,14 +42,13 @@ export class ByteChannel {
     return this.rest?.length ?? 0;
   }
 
-  async header(maximum: number, allowPayload: boolean): Promise<string> {
+  async header(maximum: number): Promise<string> {
     const decoder = new OpenHeaderDecoder(maximum);
     for (;;) {
       const bytes = await this.read();
       if (!bytes) throw new TcpFailure("protocol");
       const result = decoder.push(bytes);
       if (!result) continue;
-      if (!allowPayload && result.rest.length) throw new TcpFailure("protocol");
       this.rest = result.rest;
       return result.header;
     }

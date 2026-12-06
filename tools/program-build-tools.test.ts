@@ -21,6 +21,7 @@ function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
     put("waffle/patches/wasi-libc/preopen-scan.patch", "fixture scanner patch");
     put("waffle/patches/wasi-libc/command-cwd-startup.patch", "fixture command cwd patch");
     put("waffle/patches/wasi-libc/process-descriptors.patch", "fixture process patch");
+    put("waffle/patches/wasi-libc/signals.patch", "fixture signal patch");
     put(
       "waffle/scripts/build-wasi-libc.sh",
       `#!/bin/bash
@@ -103,7 +104,11 @@ test("changing any pinned libc patch builds a fresh output instead of accepting 
     const changedProcess = wasiBuildConfiguration(recipe);
     assert.notEqual(changedStartup.sysroot, changedProcess.sysroot);
     wasiBuildEnvironment(recipe, ".build/guest");
-    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\nbuild\n");
+    writeFileSync(resolve(root, "waffle/patches/wasi-libc/signals.patch"), "changed signals");
+    const changedSignals = wasiBuildConfiguration(recipe);
+    assert.notEqual(changedProcess.sysroot, changedSignals.sysroot);
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\nbuild\nbuild\n");
   });
 });
 
