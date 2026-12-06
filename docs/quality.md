@@ -78,12 +78,14 @@ bun run --cwd packages/waffle report:unused:production
 bun run --cwd packages/waffle report:reach [path-filter...] [--json]
 ```
 
-- `report:unused:production` runs Knip in production mode via
-  `tooling/owners/knip-production.ts`, staging only production files with a
+- `report:unused:production` runs Knip in read-only production mode via
+  `tooling/owners/knip-production.ts`, staging copied production files with a
   stripped manifest and entries derived dynamically from `tooling/owners/graph.ts`
   so shadowed conditions, `types` targets and excluded directories (`tests/`,
   `tooling/`, `scripts/`, `*.test.ts`) cannot pull production files into the
-  graph. It lists production-only unused files, exports and types.
+  graph. Only read-only reporting flags are forwarded, mutating flags such as
+  `--fix` are rejected, and staged scratch is cleaned up on exit or signal. It
+  lists production-only unused files, exports and types.
 - `report:reach` uses `typescript-api` and `tooling/owners/graph.ts` to compute
   full-package production reachability from runtime exports and Worker entries,
   then reports unreachable production files and production declarations (top-level

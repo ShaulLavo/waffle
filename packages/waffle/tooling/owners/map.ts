@@ -47,7 +47,7 @@ export function isProductionSourceOrDeclaration(path: string): boolean {
   return productionPatterns.some((pattern) => pattern.test(path));
 }
 
-function isTestFile(path: string): boolean {
+export function isTestFile(path: string): boolean {
   if (!path.endsWith(".ts") || path.endsWith(".d.ts")) return false;
   return path.startsWith("tests/") || path.endsWith(".test.ts");
 }
@@ -60,11 +60,6 @@ export function packageFiles(root = packageRoot): string[] {
 /** Package-relative paths of every production TypeScript file. */
 export function productionFiles(root = packageRoot): string[] {
   return packageFiles(root).filter(isProduction);
-}
-
-/** Package-relative paths of every test TypeScript file. */
-export function testFiles(root = packageRoot): string[] {
-  return packageFiles(root).filter(isTestFile);
 }
 
 export interface OwnerRow {

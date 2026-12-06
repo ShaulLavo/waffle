@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import productionKnipConfig, {
@@ -14,10 +14,10 @@ import {
   type ReachReport,
 } from "../tooling/owners/reach.ts";
 
-function withTempFixture<T>(
+async function withTempFixture<T>(
   files: Record<string, string>,
-  run: (root: string, manifestPath: string) => T,
-): T {
+  run: (root: string, manifestPath: string) => Promise<T> | T,
+): Promise<T> {
   const root = mkdtempSync(
     join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-owners-reach-"),
   );
@@ -27,7 +27,7 @@ function withTempFixture<T>(
       mkdirSync(dirname(fullPath), { recursive: true });
       writeFileSync(fullPath, content, "utf8");
     }
-    return run(root, join(root, "package.json"));
+    return await run(root, join(root, "package.json"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -58,11 +58,13 @@ function syntheticReachFiles(): Record<string, string> {
       2,
     ),
     "index.ts": [
-      'import { Duo, usedFn, type UsedType } from "./core/live.ts";',
+      'import "./core/side-effect.ts";',
+      'import "./core/default-alias.ts";',
+      'import { Duo, dispatchReceiver, usedFn, type UsedType } from "./core/live.ts";',
       'import { liveGroupFn, onlyDead } from "./group/helpers.ts";',
       "export function boot(input: UsedType): number {",
       '  void new Worker(new URL("./browser/bg-worker.ts", import.meta.url), { type: "module" });',
-      "  return usedFn(input) + Duo.used() + liveGroupFn();",
+      "  return usedFn(input) + Duo.used() + liveGroupFn() + dispatchReceiver();",
       "}",
       "function deadFacade(): number {",
       "  return onlyDead();",
@@ -70,6 +72,16 @@ function syntheticReachFiles(): Record<string, string> {
       "void (false && deadFacade());",
     ].join("\n"),
     "browser/bg-worker.ts": ["function startBg(): void {}", "startBg();"].join("\n"),
+    "core/side-effect.ts": [
+      "function installsDefault(): number { return 1; }",
+      "function installsNamed(): number { return 2; }",
+      "export const namedEffect = installsNamed();",
+      "export default installsDefault();",
+    ].join("\n"),
+    "core/default-alias.ts": [
+      "function bareDefaultAlias(): number { return 3; }",
+      "export default bareDefaultAlias;",
+    ].join("\n"),
     "core/live-types.ts": "export type SharedLiveType = string;\n",
     "core/live.ts": [
       'import type { SharedLiveType } from "./live-types.ts";',
@@ -77,6 +89,17 @@ function syntheticReachFiles(): Record<string, string> {
       "export type TestOnlyType = { readonly flag: boolean };",
       "export type UnusedType = { readonly neverUsed: string };",
       "export interface OverloadOnlyType { readonly tag: string }",
+      "interface Receiver { read(): number; accept?(): number }",
+      "class BaseReceiver implements Receiver { read(): number { return 1; } }",
+      "class ChildReceiver extends BaseReceiver {",
+      "  override read(): number { return 2; }",
+      "  accept(): number { return 3; }",
+      "  unusedChildMethod(): number { return 4; }",
+      "}",
+      "function callReceiver(receiver: Receiver): number {",
+      "  return receiver.read() + (receiver.accept?.() ?? 0);",
+      "}",
+      "export function dispatchReceiver(): number { return callReceiver(new ChildReceiver()); }",
       "function installEffect(): number { return 7; }",
       "export const effect = installEffect();",
       "function aliasTarget(): number { return 8; }",
@@ -166,11 +189,11 @@ function knipUnusedFiles(report: KnipJsonReport): string[] {
   return unused;
 }
 
-function assertKnipFixture(manifestPath: string): void {
+async function assertKnipFixture(root: string, manifestPath: string): Promise<void> {
   const synthetic = buildProductionKnipConfig(manifestPath);
   expect(synthetic.entry).toEqual(["browser/bg-worker.ts!", "core/anon.ts!", "index.ts!"]);
 
-  const jsonOutput = runProductionKnip({
+  const jsonOutput = await runProductionKnip({
     manifestPath,
     extraArgs: ["--reporter", "json"],
   });
@@ -184,6 +207,23 @@ function assertKnipFixture(manifestPath: string): void {
   expect(unusedFiles).not.toContain("index.ts");
   expect(unusedFiles).not.toContain("core/live.ts");
   expect(unusedFiles).not.toContain("browser/bg-worker.ts");
+
+  const livePath = join(root, "core/live.ts");
+  const beforeLive = readFileSync(livePath, "utf8");
+  await expect(runProductionKnip({ manifestPath, extraArgs: ["--fix"] })).rejects.toThrow(
+    /disallowed or mutating option/,
+  );
+  await expect(
+    runProductionKnip({ manifestPath, extraArgs: ["--allow-remove-files"] }),
+  ).rejects.toThrow(/disallowed or mutating option/);
+
+  const cliFix = Bun.spawnSync(
+    [process.execPath, "run", "report:unused:production", "--manifest", manifestPath, "--fix"],
+    { cwd: packageRoot, stdout: "pipe", stderr: "pipe" },
+  );
+  expect(cliFix.exitCode).not.toBe(0);
+  expect(cliFix.stderr.toString()).toContain("disallowed or mutating option");
+  expect(readFileSync(livePath, "utf8")).toBe(beforeLive);
 }
 
 function assertReachFixture(manifestPath: string): void {
@@ -219,6 +259,7 @@ function assertReachFixture(manifestPath: string): void {
   expect(unreferencedNames).toContain("LiveService.unusedMethod");
   expect(unreferencedNames).toContain("orphanFn");
   expect(unreferencedNames).toContain("onlyDead");
+  // Eager module, static and default-export call initializers keep callees live
   expect(unreferencedNames).toContain("effect");
   expect(unreferencedNames).not.toContain("installEffect");
   expect(unreferencedNames).toContain("deadAlias");
@@ -226,6 +267,15 @@ function assertReachFixture(manifestPath: string): void {
   expect(unreferencedNames).toContain("UnusedStatic");
   expect(unreferencedNames).not.toContain("initStaticField");
   expect(unreferencedNames).not.toContain("runStaticBlock");
+  expect(unreferencedNames).toContain("namedEffect");
+  expect(unreferencedNames).not.toContain("installsNamed");
+  expect(unreferencedNames).not.toContain("installsDefault");
+  expect(unreferencedNames).toContain("bareDefaultAlias");
+  // Inherited `implements` interface dispatch keeps overridden and optional interface methods live
+  expect(unreferencedNames).not.toContain("ChildReceiver.read");
+  expect(unreferencedNames).not.toContain("ChildReceiver.accept");
+  expect(unreferencedNames).toContain("ChildReceiver.unusedChildMethod");
+  // Same-line static + instance methods, anonymous default class, and overload-only types
   expect(unreferencedNames).toContain("Duo.used");
   expect(unreferencedNames).toContain("default.unusedPrivate");
   expect(unreferencedNames).not.toContain("default.livePublic");
@@ -268,10 +318,46 @@ function assertReachFixture(manifestPath: string): void {
   expect(filteredCli.unreferenced.map((item) => item.name)).toEqual(["onlyDead"]);
 }
 
+async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): Promise<void> {
+  const scratchRoot = mkdtempSync(
+    join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-knip-sig-"),
+  );
+  try {
+    const child = Bun.spawn([process.execPath, "run", "report:unused:production"], {
+      cwd: packageRoot,
+      env: { ...process.env, WAFFLE_SCRATCH_ROOT: scratchRoot },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let sawStage = false;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && child.exitCode === null) {
+      const staged = readdirSync(scratchRoot).filter((name) =>
+        name.startsWith("waffle-knip-prod-"),
+      );
+      if (staged.length > 0) {
+        sawStage = true;
+        child.kill(signal);
+        break;
+      }
+      await Bun.sleep(5);
+    }
+    await child.exited;
+    expect(sawStage).toBe(true);
+    expect(child.signalCode).toBe(signal);
+    const remaining = readdirSync(scratchRoot).filter((name) =>
+      name.startsWith("waffle-knip-prod-"),
+    );
+    expect(remaining).toEqual([]);
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}
+
 describe("production reachability discovery reports", () => {
   test(
-    "knip-production constrains Knip to resolved graph roots even with shadowed, types and excluded-dir manifest exports",
-    () => {
+    "knip-production constrains Knip to resolved roots, rejects mutating flags and runs cleanly",
+    async () => {
       const entries = productionKnipConfig.entry;
       expect(entries).toContain("index.ts!");
       expect(entries).toContain("browser/opfs-io-worker.ts!");
@@ -280,8 +366,8 @@ describe("production reachability discovery reports", () => {
       expect(entries.some((entry) => entry.startsWith("tests/"))).toBe(false);
       expect(entries.some((entry) => entry.startsWith("tooling/"))).toBe(false);
 
-      withTempFixture(syntheticReachFiles(), (_root, manifestPath) =>
-        assertKnipFixture(manifestPath),
+      await withTempFixture(syntheticReachFiles(), (root, manifestPath) =>
+        assertKnipFixture(root, manifestPath),
       );
 
       const realOutput = execFileSync(process.execPath, ["run", "report:unused:production"], {
@@ -296,19 +382,27 @@ describe("production reachability discovery reports", () => {
   );
 
   test(
-    "reach.ts classifies files, eager initializers, overloads, same-line statics, anonymous defaults and preserves liveness under filters",
-    () => {
-      const files = syntheticReachFiles();
-      // Remove the `void (false && deadFacade())` line so deadFacade is genuinely unreferenced.
-      files["index.ts"] = files["index.ts"]!.replace("\nvoid (false && deadFacade());", "");
-
-      withTempFixture(files, (_root, manifestPath) => assertReachFixture(manifestPath));
+    "knip-production removes its staged directory on SIGTERM and SIGINT",
+    async () => {
+      await assertInterruptedKnipCleansStage("SIGTERM");
+      await assertInterruptedKnipCleansStage("SIGINT");
     },
     { timeout: 30_000 },
   );
 
-  test("productionFiles keeps production target subdirectories and prunes only generated roots", () => {
-    withTempFixture(
+  test(
+    "reach.ts classifies files, initializers, heritage implements, overloads, defaults and preserves liveness under filters",
+    async () => {
+      const files = syntheticReachFiles();
+      files["index.ts"] = files["index.ts"]!.replace("\nvoid (false && deadFacade());", "");
+
+      await withTempFixture(files, (_root, manifestPath) => assertReachFixture(manifestPath));
+    },
+    { timeout: 30_000 },
+  );
+
+  test("productionFiles keeps production target subdirectories and prunes only generated roots", async () => {
+    await withTempFixture(
       {
         "group/target/transport.ts": "export const transport = 1;\n",
         "network/target/debug/generated.ts": "export const generated = 1;\n",
@@ -324,14 +418,15 @@ describe("production reachability discovery reports", () => {
   });
 
   test(
-    "report:reach runs cleanly on the real package with a narrow directory filter",
+    "report:reach runs cleanly on the real package and tracks inherited interface dispatch",
     () => {
-      const stdout = execFileSync(process.execPath, ["run", "report:reach", "group/", "--json"], {
-        cwd: packageRoot,
-        encoding: "utf8",
-      });
+      const stdout = execFileSync(
+        process.execPath,
+        ["run", "report:reach", "group/", "browser/preview1-socket.ts", "--json"],
+        { cwd: packageRoot, encoding: "utf8" },
+      );
       const report = JSON.parse(stdout) as ReachReport;
-      expect(report.filters).toEqual(["group/"]);
+      expect(report.filters).toEqual(["group/", "browser/preview1-socket.ts"]);
       expect(report.exportRoots).toContain("index.ts");
       expect(report.workerEntries).toContain("browser/opfs-io-worker.ts");
       expect(report.summary.productionFiles).toBeGreaterThan(0);
@@ -342,6 +437,7 @@ describe("production reachability discovery reports", () => {
           report.summary.testOnlyDeclarations +
           report.summary.unreferencedDeclarations,
       ).toBe(report.summary.declarationsChecked);
+      expect(report.unreferenced.map((item) => item.name)).not.toContain("ListenerStream.accept");
     },
     { timeout: 30_000 },
   );

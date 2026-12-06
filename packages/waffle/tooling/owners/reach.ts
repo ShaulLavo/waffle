@@ -10,7 +10,7 @@
 import { dirname, join, resolve } from "node:path";
 import ts from "typescript-api";
 import { packageRoots, reachableGraph, type ReachableGraph } from "./graph.ts";
-import { isProduction, packageRoot, productionFiles, testFiles } from "./map.ts";
+import { isProduction, isTestFile, packageFiles, packageRoot } from "./map.ts";
 
 type DeclarationKind =
   | "function"
@@ -398,23 +398,54 @@ function collectInheritedMembers(
   return targets;
 }
 
+function enqueueHeritageTypes(
+  checker: ts.TypeChecker,
+  clauses: ts.NodeArray<ts.HeritageClause>,
+  seen: Set<ts.Type>,
+  queue: ts.Type[],
+): void {
+  for (const clause of clauses) {
+    for (const expr of clause.types) {
+      const type = checker.getTypeAtLocation(expr);
+      if (seen.has(type)) continue;
+      seen.add(type);
+      queue.push(type);
+    }
+  }
+}
+
+function enqueueDeclaredHeritage(
+  checker: ts.TypeChecker,
+  baseType: ts.Type,
+  seen: Set<ts.Type>,
+  queue: ts.Type[],
+): void {
+  const declarations = baseType.getSymbol()?.getDeclarations();
+  if (!declarations) return;
+  for (const declaration of declarations) {
+    if (
+      !ts.isClassDeclaration(declaration) &&
+      !ts.isClassExpression(declaration) &&
+      !ts.isInterfaceDeclaration(declaration)
+    ) {
+      continue;
+    }
+    if (declaration.heritageClauses) {
+      enqueueHeritageTypes(checker, declaration.heritageClauses, seen, queue);
+    }
+  }
+}
+
 function collectBaseTypes(
   checker: ts.TypeChecker,
   clauses: ts.NodeArray<ts.HeritageClause>,
 ): ts.Type[] {
   const seen = new Set<ts.Type>();
   const queue: ts.Type[] = [];
-  for (const clause of clauses) {
-    for (const expr of clause.types) {
-      const type = checker.getTypeAtLocation(expr);
-      if (!seen.has(type)) {
-        seen.add(type);
-        queue.push(type);
-      }
-    }
-  }
+  enqueueHeritageTypes(checker, clauses, seen, queue);
   for (let index = 0; index < queue.length; index += 1) {
     const baseType = queue[index]!;
+    enqueueDeclaredHeritage(checker, baseType, seen, queue);
     if (!baseType.isClassOrInterface()) continue;
     for (const parent of checker.getBaseTypes(baseType)) {
       if (seen.has(parent)) continue;
@@ -477,11 +508,25 @@ function findOwnerDecl(
   return undefined;
 }
 
+function isEagerExportAssignment(node: ts.Node, assignment: ts.ExportAssignment): boolean {
+  let current: ts.Node | undefined = node;
+  let sawEagerCall = false;
+  while (current && current !== assignment) {
+    if (isDeferredBoundary(current)) return false;
+    if (isEagerCallExpr(current)) sawEagerCall = true;
+    current = current.parent;
+  }
+  return sawEagerCall;
+}
+
 function refContext(node: ts.Node): "import" | "export" | "use" {
   let current: ts.Node | undefined = node;
   while (current) {
     if (ts.isImportDeclaration(current) || ts.isImportEqualsDeclaration(current)) return "import";
-    if (ts.isExportDeclaration(current) || ts.isExportAssignment(current)) return "export";
+    if (ts.isExportDeclaration(current)) return "export";
+    if (ts.isExportAssignment(current)) {
+      return isEagerExportAssignment(node, current) ? "use" : "export";
+    }
     current = current.parent;
   }
   return "use";
@@ -828,8 +873,9 @@ export function analyzeReachability(options: ReachOptions = {}): ReachReport {
   const graph = reachableGraph(exportRoots, root);
   const entryRoots = new Set(exportRoots.concat(graph.workers));
 
-  const allProd = productionFiles(root).sort();
-  const allTests = testFiles(root).sort();
+  const files = packageFiles(root);
+  const allProd = files.filter(isProduction).sort();
+  const allTests = files.filter(isTestFile).sort();
   const programFiles = allProd.concat(allTests).map((path) => resolve(root, path));
   const program = ts.createProgram(programFiles, compilerOptions);
 
@@ -908,6 +954,14 @@ interface ParsedArgs {
   readonly filters: string[];
 }
 
+function readManifestArg(argv: readonly string[], index: number): string {
+  const next = argv[index + 1];
+  if (!next || next.startsWith("--")) {
+    throw new Error("reach: --manifest requires a path to package.json");
+  }
+  return next;
+}
+
 function parseArgs(argv: readonly string[]): ParsedArgs {
   let manifestPath: string | undefined;
   let json = false;
@@ -919,11 +973,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     if (arg === "--manifest") {
-      const next = argv[index + 1];
-      if (!next || next.startsWith("--")) {
-        throw new Error("reach: --manifest requires a path to package.json");
-      }
-      manifestPath = next;
+      manifestPath = readManifestArg(argv, index);
       index += 1;
       continue;
     }

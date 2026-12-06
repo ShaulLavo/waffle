@@ -1,16 +1,15 @@
 // Advisory Knip runner and configuration for production-only unused files, exports and types.
 // Derives its entry points dynamically from package.json runtime exports and Worker/SharedWorker
 // entries discovered through graph.ts, excluding tests, tooling and scripts.
-// Runs Knip against a staged production-only workspace with a stripped manifest so Knip cannot
-// independently pull in shadowed conditions, types-only targets, or excluded-directory exports.
+// Runs Knip against a staged copy of production files with a stripped manifest so Knip cannot
+// independently pull in shadowed conditions, types-only targets, or excluded-directory exports,
+// and never shares inodes with repository source files.
 // Discovery report only; never a blocking quality gate or sole authorization to delete code.
-// Usage: bun tooling/owners/knip-production.ts [--manifest <package.json>] [knip-args...]
+// Usage: bun tooling/owners/knip-production.ts [--manifest <package.json>] [read-only knip-args...]
 import type { KnipConfig } from "knip";
-import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -20,6 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { startOwned } from "../../scripts/owned-command.ts";
 import { packageRoots, reachableGraph } from "./graph.ts";
 import {
   isProduction,
@@ -28,6 +28,36 @@ import {
   packageRoot,
   productionGlobs,
 } from "./map.ts";
+
+const allowedBooleanFlags = new Set([
+  "--no-progress",
+  "-n",
+  "--no-exit-code",
+  "--no-config-hints",
+  "--no-tag-hints",
+  "--debug",
+  "-d",
+  "--trace",
+  "--duration",
+  "-u",
+  "--performance",
+  "--help",
+  "-h",
+]);
+
+const allowedValueFlags = new Set([
+  "--reporter",
+  "--reporter-options",
+  "--max-issues",
+  "--max-show-issues",
+  "--include",
+  "--exclude",
+  "--tags",
+  "--trace-file",
+  "--trace-export",
+]);
+
+const stageYieldBatch = 64;
 
 export function buildProductionKnipConfig(manifestPath = join(packageRoot, "package.json")) {
   const root = dirname(manifestPath);
@@ -52,13 +82,49 @@ export function buildProductionKnipConfig(manifestPath = join(packageRoot, "pack
   } satisfies KnipConfig;
 }
 
-function linkOrCopy(sourcePath: string, targetPath: string): void {
-  mkdirSync(dirname(targetPath), { recursive: true });
-  try {
-    linkSync(sourcePath, targetPath);
-  } catch {
-    copyFileSync(sourcePath, targetPath);
+function readOptionValue(argv: readonly string[], index: number, flag: string): string {
+  const next = argv[index + 1];
+  if (!next || next.startsWith("-")) {
+    throw new Error(`knip-production: ${flag} requires a value`);
   }
+  return next;
+}
+
+function validateInlineValueFlag(arg: string, flag: string, equals: number): string {
+  if (arg.length === equals + 1) {
+    throw new Error(`knip-production: ${flag} requires a value`);
+  }
+  return arg;
+}
+
+function validateForwardedArgs(args: readonly string[]): string[] {
+  const validated: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    const equals = arg.indexOf("=");
+    const flag = equals >= 0 ? arg.slice(0, equals) : arg;
+    if (equals < 0 && allowedBooleanFlags.has(flag)) {
+      validated.push(arg);
+      continue;
+    }
+    if (!allowedValueFlags.has(flag)) {
+      throw new Error(
+        `knip-production: disallowed or mutating option "${arg}"; only read-only reporting options are allowed`,
+      );
+    }
+    if (equals >= 0) {
+      validated.push(validateInlineValueFlag(arg, flag, equals));
+      continue;
+    }
+    validated.push(arg, readOptionValue(args, index, flag));
+    index += 1;
+  }
+  return validated;
+}
+
+function copyIsolated(sourcePath: string, targetPath: string): void {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  copyFileSync(sourcePath, targetPath);
 }
 
 function writeStagedManifest(manifestPath: string, stagedRoot: string): void {
@@ -95,14 +161,25 @@ function writeStagedTsConfig(sourceRoot: string, stagedRoot: string): void {
   writeFileSync(join(stagedRoot, "tsconfig.json"), JSON.stringify(stagedConfig, null, 2), "utf8");
 }
 
-function stageProductionWorkspace(manifestPath: string, stagedRoot: string): string {
+async function stageProductionWorkspace(
+  manifestPath: string,
+  stagedRoot: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
   const sourceRoot = dirname(manifestPath);
   writeStagedManifest(manifestPath, stagedRoot);
   writeStagedTsConfig(sourceRoot, stagedRoot);
-  for (const relPath of packageFiles(sourceRoot)) {
-    if (!isProductionSourceOrDeclaration(relPath)) continue;
-    linkOrCopy(join(sourceRoot, relPath), join(stagedRoot, relPath));
+  const files = packageFiles(sourceRoot).filter(isProductionSourceOrDeclaration);
+  for (let index = 0; index < files.length; index += 1) {
+    if (index % stageYieldBatch === 0) {
+      await Bun.sleep(0);
+      signal?.throwIfAborted();
+    }
+    const relPath = files[index]!;
+    copyIsolated(join(sourceRoot, relPath), join(stagedRoot, relPath));
   }
+  signal?.throwIfAborted();
   const sourceNodeModules = join(sourceRoot, "node_modules");
   if (existsSync(sourceNodeModules)) {
     symlinkSync(sourceNodeModules, join(stagedRoot, "node_modules"), "dir");
@@ -116,17 +193,21 @@ function stageProductionWorkspace(manifestPath: string, stagedRoot: string): str
 interface RunProductionKnipOptions {
   readonly manifestPath?: string;
   readonly extraArgs?: readonly string[];
+  readonly signal?: AbortSignal;
 }
 
-export function runProductionKnip(options: RunProductionKnipOptions = {}): string {
+export async function runProductionKnip(options: RunProductionKnipOptions = {}): Promise<string> {
+  const forwarded = validateForwardedArgs(options.extraArgs ?? []);
   const manifestPath = resolve(options.manifestPath ?? join(packageRoot, "package.json"));
+  options.signal?.throwIfAborted();
   const stagedRoot = mkdtempSync(
     join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-knip-prod-"),
   );
   try {
-    const configPath = stageProductionWorkspace(manifestPath, stagedRoot);
+    const configPath = await stageProductionWorkspace(manifestPath, stagedRoot, options.signal);
     const knipBin = join(packageRoot, "node_modules", ".bin", "knip");
-    const args = [
+    const command = [
+      knipBin,
       "--directory",
       stagedRoot,
       "--config",
@@ -137,8 +218,23 @@ export function runProductionKnip(options: RunProductionKnipOptions = {}): strin
       "--no-gitignore",
       "--no-progress",
       "--no-exit-code",
-    ].concat(options.extraArgs ?? []);
-    return execFileSync(knipBin, args, { cwd: stagedRoot, encoding: "utf8" });
+    ].concat(forwarded);
+    const result = await startOwned(command, {
+      cwd: stagedRoot,
+      output: "pipe",
+      signal: options.signal,
+      timeoutMs: 300_000,
+    }).result;
+    if (result.stopped) {
+      throw new Error(`knip-production: knip ${result.timedOut ? "timed out" : "was interrupted"}`);
+    }
+    if (result.exitCode !== 0) {
+      const detail = result.stderr.trim() || result.stdout.trim();
+      throw new Error(
+        `knip-production: knip failed (${result.exitCode})${detail ? `: ${detail}` : ""}`,
+      );
+    }
+    return result.stdout;
   } finally {
     rmSync(stagedRoot, { recursive: true, force: true });
   }
@@ -151,31 +247,43 @@ interface ParsedCli {
 
 function parseCliArgs(argv: readonly string[]): ParsedCli {
   let manifestPath: string | undefined;
-  const extraArgs: string[] = [];
+  const rawExtra: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     if (arg !== "--manifest") {
-      extraArgs.push(arg);
+      rawExtra.push(arg);
       continue;
     }
-    const next = argv[index + 1];
-    if (!next || next.startsWith("--")) {
-      throw new Error("knip-production: --manifest requires a path to package.json");
-    }
-    manifestPath = next;
+    manifestPath = readOptionValue(argv, index, "--manifest");
     index += 1;
   }
-  return { manifestPath, extraArgs };
+  return { manifestPath, extraArgs: validateForwardedArgs(rawExtra) };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const { manifestPath, extraArgs } = parseCliArgs(process.argv.slice(2));
-  const output = runProductionKnip({ manifestPath, extraArgs });
-  if (output.length > 0) process.stdout.write(output);
+  const controller = new AbortController();
+  let interrupted: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals) => {
+    interrupted = signal;
+    controller.abort(signal);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    const output = await runProductionKnip({ manifestPath, extraArgs, signal: controller.signal });
+    if (output.length > 0) process.stdout.write(output);
+  } catch (error) {
+    if (!interrupted) throw error;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+  if (interrupted) process.kill(process.pid, interrupted);
 }
 
 export default buildProductionKnipConfig();
 
 if (import.meta.main) {
-  main();
+  await main();
 }
