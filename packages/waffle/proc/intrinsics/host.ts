@@ -345,10 +345,19 @@ export const wasmModuleImports = WebAssembly.Module.imports;
 
 export const PromiseConstructor = Promise;
 const abortedGetter = descriptor(AbortSignal.prototype, "aborted")!.get!;
+const reasonGetter = descriptor(AbortSignal.prototype, "reason")!.get!;
+const messageEventDataGetter =
+  typeof MessageEvent === "function" ? descriptor(MessageEvent.prototype, "data")?.get : undefined;
 const eventAdd = EventTarget.prototype.addEventListener;
 const eventRemove = EventTarget.prototype.removeEventListener;
 export function abortSignalAborted(signal: AbortSignal): boolean {
   return apply(abortedGetter, signal, noArguments);
+}
+export function abortSignalReason(signal: AbortSignal): unknown {
+  return apply(reasonGetter, signal, noArguments);
+}
+export function messageEventData(event: MessageEvent): unknown {
+  return messageEventDataGetter ? apply(messageEventDataGetter, event, noArguments) : undefined;
 }
 export function listenAbort(signal: AbortSignal, listener: () => void): void {
   apply(eventAdd, signal, ["abort", listener]);

@@ -1,5 +1,4 @@
-// The server contract the conformance suite drives. Any relay server binary implements these shapes;
-// the TypeScript launcher adapts the current server to them without changing it.
+// The server contract the conformance suite drives. The release binary implements these shapes.
 
 export type Carrier = "websocket" | "webtransport";
 
@@ -64,8 +63,8 @@ export interface FlowDiagnostics {
   readonly toClientBytes: number;
   /** Target bytes read and not yet handed to the carrier (group 6, A4). */
   readonly serverBufferedBytes: number;
-  /** Cumulative target bytes read. `null` when the server cannot report it (group 6). */
-  readonly targetReadBytes: number | null;
+  /** Cumulative target bytes read (group 6). */
+  readonly targetReadBytes: number;
   /** Cumulative download payload handed to the carrier (group 6). */
   readonly payloadHandedToCarrier: number;
   /** Cumulative upload credit handed to the carrier (group 6). */
@@ -79,10 +78,10 @@ export interface Diagnostics {
   readonly ready: boolean;
   /** Admitted carrier streams, from upgrade or stream acceptance to cleanup (A3, group 1). */
   readonly activeStreams: number;
-  /** WebTransport sessions; `null` when the server reports none (A3, group 4). */
-  readonly activeSessions: number | null;
-  /** Leases from the global pre-auth budget; `null` when the server reports none (A2, group 4). */
-  readonly activeLeases: number | null;
+  /** WebTransport sessions (A3, group 4). */
+  readonly activeSessions: number;
+  /** Leases from the global pre-auth budget (A2, group 4). */
+  readonly activeLeases: number;
   readonly flows: readonly FlowDiagnostics[];
 }
 
@@ -93,11 +92,14 @@ export type LogEvent =
       readonly event: "open";
       readonly id: number | string;
       readonly carrier: Carrier;
+      readonly destination?: { readonly host: string; readonly port: number };
     }
   | {
       readonly event: "close";
       readonly id: number | string;
       readonly carrier: Carrier;
+      /** Present once the stream's token was admitted. */
+      readonly destination?: { readonly host: string; readonly port: number };
       readonly reason: string;
       readonly sentBytes: number;
       readonly receivedBytes: number;

@@ -40,6 +40,7 @@ import {
   programOptimizationPolicy,
   programOptimizer,
 } from "./program-optimize.ts";
+import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "./program-build-tools.ts";
 
 const localCommandTimeoutMs = 120_000;
 const defaultRepoUpstreamCache = resolve(import.meta.dirname, "../.build/upstream-cache");
@@ -60,11 +61,7 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
   "packages/waffle/package.json",
-  "packages/waffle/scripts/build-wasi-libc.sh",
-  "packages/waffle/patches/wasi-libc/preopen-scan.patch",
-  "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
-  "packages/waffle/patches/wasi-libc/process-descriptors.patch",
-] as const;
+].concat(Array.from(wasiLibcBuildInputs, (path) => `packages/waffle/${path}`));
 
 export interface FileDigestRecord {
   readonly path: string;
@@ -119,9 +116,8 @@ export interface ToolchainIdentity {
     readonly version: string;
     readonly wasiLibc: string;
     readonly builderSha256: string;
-    readonly patchSha256: string;
-    readonly commandCwdPatchSha256: string;
-    readonly processDescriptorsPatchSha256: string;
+    /** sha256 of each wasi-libc patch, keyed by its path under `packages/waffle/`. */
+    readonly patchSha256: Readonly<Record<string, string>>;
   };
   readonly optimizer: {
     readonly policy: string;
@@ -1072,13 +1068,10 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
   const rustBytes = fileBytes.get("rust-toolchain.toml");
   const rustChannel = rustBytes?.toString("utf8").match(/channel\s*=\s*"([^"]+)"/)?.[1];
   const builderBytes = fileBytes.get("packages/waffle/scripts/build-wasi-libc.sh");
-  const patchBytes = fileBytes.get("packages/waffle/patches/wasi-libc/preopen-scan.patch");
-  const commandCwdPatchBytes = fileBytes.get(
-    "packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
-  );
-  const processDescriptorsPatchBytes = fileBytes.get(
-    "packages/waffle/patches/wasi-libc/process-descriptors.patch",
-  );
+  const patches = wasiLibcPatchPaths.map((path) => ({
+    path,
+    bytes: fileBytes.get(`packages/waffle/${path}`),
+  }));
   const fallbackTransformer = transformationSourceIdentity();
   const buildToolsBytes = fileBytes.get("tools/program-build-tools.ts");
   const optimizerBytes = fileBytes.get("tools/program-optimize.ts");
@@ -1099,15 +1092,15 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
           },
         }
       : {}),
-    ...(builderBytes && patchBytes && commandCwdPatchBytes && processDescriptorsPatchBytes
+    ...(builderBytes && patches.every(({ bytes }) => bytes)
       ? {
           wasiSdk: {
             version: "34.0",
             wasiLibc: "2e6fb9d8ee0c",
             builderSha256: sha256(builderBytes),
-            patchSha256: sha256(patchBytes),
-            commandCwdPatchSha256: sha256(commandCwdPatchBytes),
-            processDescriptorsPatchSha256: sha256(processDescriptorsPatchBytes),
+            patchSha256: Object.fromEntries(
+              patches.map(({ path, bytes }) => [path, sha256(bytes!)]),
+            ),
           },
         }
       : {}),
@@ -2319,40 +2312,26 @@ function assertToolchainIdentityMatchesArchive(
       `${packageName}: corresponding source missing wasiSdk toolchain identity for Wasm artifact`,
     );
     const builderBytes = entries.get("repo/packages/waffle/scripts/build-wasi-libc.sh");
-    const patchBytes = entries.get("repo/packages/waffle/patches/wasi-libc/preopen-scan.patch");
-    const commandCwdBytes = entries.get(
-      "repo/packages/waffle/patches/wasi-libc/command-cwd-startup.patch",
-    );
     assert.ok(builderBytes, `${packageName}: missing archived build-wasi-libc.sh`);
-    assert.ok(patchBytes, `${packageName}: missing archived preopen-scan.patch`);
-    const processDescriptorsBytes = entries.get(
-      "repo/packages/waffle/patches/wasi-libc/process-descriptors.patch",
-    );
-    assert.ok(commandCwdBytes, `${packageName}: missing archived command-cwd-startup.patch`);
-    assert.ok(
-      processDescriptorsBytes,
-      `${packageName}: missing archived process-descriptors.patch`,
-    );
     assert.equal(
       sdk.builderSha256,
       sha256(builderBytes),
       `${packageName}: wasiSdk.builderSha256 differs from archived build-wasi-libc.sh`,
     );
-    assert.equal(
-      sdk.patchSha256,
-      sha256(patchBytes),
-      `${packageName}: wasiSdk.patchSha256 differs from archived preopen-scan.patch`,
+    assert.deepEqual(
+      Object.keys(sdk.patchSha256).toSorted(),
+      wasiLibcPatchPaths.toSorted(),
+      `${packageName}: wasiSdk.patchSha256 does not list exactly the wasi-libc patches`,
     );
-    assert.equal(
-      sdk.commandCwdPatchSha256,
-      sha256(commandCwdBytes),
-      `${packageName}: wasiSdk.commandCwdPatchSha256 differs from archived command-cwd-startup.patch`,
-    );
-    assert.equal(
-      sdk.processDescriptorsPatchSha256,
-      sha256(processDescriptorsBytes),
-      `${packageName}: wasiSdk.processDescriptorsPatchSha256 differs from archived process-descriptors.patch`,
-    );
+    for (const path of wasiLibcPatchPaths) {
+      const bytes = entries.get(`repo/packages/waffle/${path}`);
+      assert.ok(bytes, `${packageName}: missing archived ${path}`);
+      assert.equal(
+        sdk.patchSha256[path],
+        sha256(bytes),
+        `${packageName}: wasiSdk.patchSha256 differs from archived ${path}`,
+      );
+    }
   }
   const rustBytes = entries.get("repo/rust-toolchain.toml");
   if (rustBytes || manifest.toolchain.rustToolchain !== undefined) {
