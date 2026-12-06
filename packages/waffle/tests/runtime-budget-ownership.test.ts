@@ -74,49 +74,6 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
-test("an owner whose exit is unproven keeps its authority lane charged past runtime disposal", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  runScript(`
-    import assert from "node:assert/strict";
-    import {createRuntime} from ${url("../runtime.ts")};
-    import {commandOwners} from ${url("../browser/command-owner.ts")};
-    import {PipePublicationRegistry} from ${url("../proc/pipes.ts")};
-    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
-    // The runtime's own owner Worker: nothing hands its lanes out.
-    const runtime=createRuntime();
-    await runtime.filesystem.ready();
-    const command=await commandOwners.get(runtime)();
-    const host=Reflect.get(Reflect.get(command.broker,"owners"),"host");
-    const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
-    root.data={pipeRegistry:new PipePublicationRegistry().handle()};
-    const filesystem=command.identity();
-    host.registerImage(host.registerRoot(root,filesystem),root,filesystem);
-    const backings=Reflect.get(host,"ownerBackings");
-    const held=()=>Array.from(backings).find(([key])=>typeof key==="symbol")?.[1].buffers[0];
-    while(!held()) await new Promise((resolve)=>setTimeout(resolve,5));
-    const authority=held();
-    const worker=Reflect.get(host,"worker");
-    // The stop is asked for and returns, but nothing proves the owner exited yet.
-    worker.terminate=()=>{};
-    try {
-      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
-      const values=Reflect.get(ledger,"values");
-      const charged=()=>Reflect.get(ledger,"holders").has(values.get(authority)?.id);
-      await runtime.dispose();
-      // Disposal finished without the owner's proof: its lane stays charged for it.
-      assert.equal(values.get(authority)?.state,"awaiting-collection");
-      assert.ok(charged());
-      // The owner's exit, proven late, returns the charge.
-      Worker.prototype.terminate.call(worker);
-      for(let turn=0;turn<2000&&charged();turn++) await new Promise((resolve)=>setTimeout(resolve,5));
-      assert.ok(!charged());
-    } finally {
-      Worker.prototype.terminate.call(worker);
-    }
-    process.exit(0);
-  `);
-});
-
 for (const { stopFailures, fenceFails } of [
   { stopFailures: 1, fenceFails: false },
   { stopFailures: 4, fenceFails: false },

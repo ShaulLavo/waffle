@@ -313,7 +313,12 @@ export class OwnerRoots {
    */
   private capturePendingSweeps(): void {
     for (const [rootPid, root] of this.roots) {
-      if (this.sweptRoots.has(rootPid) || this.pendingSweeps.has(rootPid)) continue;
+      if (
+        this.sweptRoots.has(rootPid) ||
+        this.pendingSweeps.has(rootPid) ||
+        !this.host.rootMayBeServed(root.key)
+      )
+        continue;
       const registry = this.broker.pipeRegistry(rootPid);
       if (registry) this.pendingSweeps.set(rootPid, { registry, transport: root.transport });
     }

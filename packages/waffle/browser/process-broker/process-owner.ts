@@ -182,6 +182,8 @@ export class ProcessOwnerHost {
   >();
   /** Host spawns supply their attachment here, on the page, with the original wrappers. */
   private readonly hostAttachments = new Map<number, SpawnAttachment>();
+  /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
+  private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
   private readonly lanes = new Map<number, OwnerLaneView>();
   /** What each page-held image's attachment port sent, for the ledger to alias on receipt. */
@@ -478,6 +480,11 @@ export class ProcessOwnerHost {
     void this.fenceKernel().catch(() => {});
   }
 
+  /** True if root `key` was sent (or attempted) to the owner Worker and has not retired. */
+  rootMayBeServed(key: number): boolean {
+    return this.sentRoots.has(key);
+  }
+
   /** True once no owner Worker was started or its exit has been proven. */
   get ownerStopped(): boolean {
     return this.worker === undefined;
@@ -720,6 +727,7 @@ export class ProcessOwnerHost {
   }
 
   private send(worker: Worker, message: OwnerControlMessage, transfer: Transferable[]): void {
+    if (message.type === "root") this.sentRoots.add(message.key);
     let send: Worker["postMessage"] | undefined;
     try {
       send = worker.postMessage;
@@ -733,6 +741,7 @@ export class ProcessOwnerHost {
 
   private dropUnsent(message: OwnerControlMessage, transfer: readonly Transferable[]): void {
     if (message.type === "root") {
+      this.sentRoots.delete(message.key);
       this.dropBacking(message.key);
       this.dropRootPipes(message.key);
       this.settleRelease(message.key, true);
@@ -885,6 +894,7 @@ export class ProcessOwnerHost {
         this.dropOwnerPipe(message.root, message.id);
         return;
       case "root-retired":
+        this.sentRoots.delete(message.key);
         this.dropBacking(message.key);
         this.dropRootPipes(message.key);
         this.settleRelease(message.key, true);
