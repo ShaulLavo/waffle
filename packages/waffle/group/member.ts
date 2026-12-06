@@ -22,7 +22,6 @@ import {
   reflectApply,
   scheduleTimeout,
   sharedArrayBufferByteLength,
-  typedArrayLength,
   Uint8ArrayConstructor,
   unlistenAbort,
 } from "../proc/intrinsics.js";
@@ -44,6 +43,7 @@ import {
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
 import { holdLifetimeArm } from "../core/lifetime.js";
+import { readDylinkMemoryInfo } from "../link/dylink.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
@@ -58,39 +58,6 @@ const memoryBuffer = ownPropertyDescriptor(WebAssembly.Memory.prototype, "buffer
 const { ceil, max } = Math;
 const toNumber = Number;
 const asIntN = BigInt.asIntN;
-
-/** Memory-info (subsection 1) of a `dylink.0` payload. The full validator lives in waffle/link. */
-function memoryInfo(payload: Uint8Array) {
-  let at = 0;
-  const u32 = (): number => {
-    let result = 0;
-    for (let shift = 0; shift <= 28; shift += 7) {
-      const byte = payload[at++];
-      if (byte === undefined) throw new TypeError("truncated dylink.0 section");
-      result += (byte & 127) * 2 ** shift;
-      if (byte < 128) return result;
-    }
-    throw new TypeError("invalid dylink.0 integer");
-  };
-  while (at < typedArrayLength(payload)) {
-    const kind = u32(),
-      size = u32(),
-      end = at + size;
-    if (kind === 1) {
-      const info = {
-        memorySize: u32(),
-        memoryAlignment: u32(),
-        tableSize: u32(),
-        tableAlignment: u32(),
-      };
-      if (at !== end || info.memoryAlignment > 31 || info.tableAlignment > 31)
-        throw new TypeError("invalid dylink.0 memory-info");
-      return info;
-    }
-    at = end;
-  }
-  throw new TypeError("dylink.0 lacks memory-info");
-}
 
 export interface GroupMemberHooks {
   checkActive(): void;
@@ -471,7 +438,7 @@ export function createGroupMember(
     const sections = reflectApply(customSections, WebAssembly.Module, [module, "dylink.0"]);
     if (sections.length !== 1)
       throw new TypeError("memory group image requires one dylink.0 section");
-    const info = memoryInfo(new Uint8ArrayConstructor(sections[0]!));
+    const info = readDylinkMemoryInfo(new Uint8ArrayConstructor(sections[0]!));
     if (info.memoryAlignment > 16) throw new TypeError("member data alignment exceeds a page");
     const dataPages = max(1, ceil(info.memorySize / PAGE_BYTES));
     const stackPages = ceil(request.stackBytes / PAGE_BYTES);
