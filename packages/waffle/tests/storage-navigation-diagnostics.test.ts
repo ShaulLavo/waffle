@@ -1,6 +1,7 @@
 import { expect, mock, setDefaultTimeout, test } from "bun:test";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import { forwardBrowserLog } from "../testing/browser-log.ts";
@@ -92,20 +93,30 @@ test("a single browser log line longer than the cap keeps its newest bytes", () 
 test("the browser log forwarder hands Playwright's pw:browser lines to its sink until restored", () => {
   const { debug } = createRequire(import.meta.resolve("playwright"))(
     "playwright-core/lib/utilsBundle",
-  ) as { debug: (namespace: string) => (message: string) => void };
+  ) as {
+    debug: (namespace: string) => ((message: string) => void) & { useColors: boolean };
+  };
   const lines: string[] = [];
   const restore = forwardBrowserLog((line) => lines.push(line));
   try {
-    debug("pw:browser")("[pid=7][err] FORWARDED");
+    const browser = debug("pw:browser");
+    browser("[pid=7][err] FORWARDED");
+    // Exercise both colorized (TTY / DEBUG_COLORS=1) and plain formatting on every run.
+    browser.useColors = !browser.useColors;
+    browser("[pid=7][err] FORWARDED_OTHER_COLOR_MODE");
     debug("pw:protocol")("NOT_BROWSER");
   } finally {
     restore();
   }
   debug("pw:browser")("[pid=7][err] AFTER_RESTORE");
 
-  expect(lines.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED"))).toBe(true);
-  expect(lines.some((line) => line.includes("NOT_BROWSER"))).toBe(false);
-  expect(lines.some((line) => line.includes("AFTER_RESTORE"))).toBe(false);
+  const plain = lines.map(stripVTControlCharacters);
+  expect(plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED"))).toBe(true);
+  expect(
+    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_OTHER_COLOR_MODE")),
+  ).toBe(true);
+  expect(plain.some((line) => line.includes("NOT_BROWSER"))).toBe(false);
+  expect(plain.some((line) => line.includes("AFTER_RESTORE"))).toBe(false);
 });
 
 function navigationFixture() {

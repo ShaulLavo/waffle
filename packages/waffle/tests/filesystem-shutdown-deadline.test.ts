@@ -15,10 +15,19 @@ import { shutdownDeadlinePagePath } from "./fixtures/shutdown-deadline-page.js";
 /** A deadline no other timer in these runtimes uses, so the spy below sees only its own. */
 const DEADLINE_MS = 37;
 const ownerKey = Symbol.for("waffle.runtime.owner");
+const initialLocks = globalThis.navigator?.locks;
 const restores: (() => void)[] = [];
 afterEach(() => {
   for (const restore of restores.splice(0).reverse()) restore();
+  expect(globalThis.navigator?.locks).toBe(initialLocks);
 });
+
+/** Install fake IndexedDB and Web Locks and restore globals when the test ends. */
+function useFakeBrowserStorage() {
+  const storage = installFakeBrowserStorage();
+  restores.push(() => storage.restore());
+  return storage;
+}
 
 /** Record every shutdown deadline armed and cleared while the test runs. */
 function watchDeadlines() {
@@ -196,17 +205,14 @@ test("a filesystem section open past the deadline never stops the healthy kernel
 
 /** Hold `workspace`'s lock as another tab would, until the test ends. */
 async function otherOwnerHolds(workspace: string) {
-  const storage = installFakeBrowserStorage();
+  const storage = useFakeBrowserStorage();
   const held = Promise.withResolvers<void>();
   const granted = Promise.withResolvers<void>();
   void storage.locks.request(workspaceLockName(workspace), {}, () => {
     granted.resolve();
     return held.promise;
   });
-  restores.push(
-    () => storage.restore(),
-    () => held.resolve(),
-  );
+  restores.push(() => held.resolve());
   await granted.promise;
   return { release: () => held.resolve() };
 }
@@ -323,7 +329,7 @@ test.each(["before disposal", "from a disposal hook"])(
 );
 
 test("an undecided takeover consent is declined at disposal and never spends the deadline", async () => {
-  installFakeBrowserStorage();
+  useFakeBrowserStorage();
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "consent" });
   const events: string[] = [];
