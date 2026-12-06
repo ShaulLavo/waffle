@@ -22,7 +22,7 @@ let scope: NotificationWaitScope;
 let waitSet: NotificationWaitSet;
 
 const REAL_POLL_MS = 200;
-const CONTROLLED_POLL_MS = 5000;
+const CONTROLLED_POLL_MS = 60_000;
 const REQUIRED_CONTROLLED_WAKES = 2;
 const clockPause = new Int32Array(new SharedArrayBuffer(4));
 

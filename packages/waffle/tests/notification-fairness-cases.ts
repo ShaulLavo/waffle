@@ -94,7 +94,7 @@ async function withTraffic<T>(
   const reader = pipe.retain(1, "read");
   const writer = pipe.retain(2, "write");
   const ring = createRing();
-  const progress = new Int32Array(new SharedArrayBuffer(16));
+  const progress = new Int32Array(new SharedArrayBuffer(12));
   const producer = new Worker(urls.traffic, { type: "module" });
   const notices = new Notices(producer);
   let stopped = false;
