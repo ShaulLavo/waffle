@@ -41,6 +41,7 @@ export class NetworkDesktopDriver extends PlaywrightDriver {
     for (;;) {
       signal.throwIfAborted();
       const state = await this.script(sentinelPoll, signal);
+      signal.throwIfAborted();
       if (!state || typeof state !== "object" || !("kind" in state))
         throw new Error("Missing sentinel observation");
       if (state.kind === "done" && "value" in state && typeof state.value === "string")
@@ -56,6 +57,7 @@ export class NetworkDesktopDriver extends PlaywrightDriver {
   async verifyBeforeStop(signal: AbortSignal): Promise<void> {
     if (this.before === undefined) throw new Error("Foreign root sentinel was never captured");
     const after = await this.capture(snapshot, signal);
+    signal.throwIfAborted();
     if (after !== this.before)
       throw new Error("Foreign root registration, active Worker UUID or cache keys changed");
     this.verified = after;

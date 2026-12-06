@@ -7,9 +7,13 @@ export type SentinelEngine = "chromium" | "firefox" | "webkit";
 /** Past the stop path's former 2-second sentinel bound and inside the host's verification bound. */
 const LATE_REPLY_MS = 3000;
 
+function isDoneSentinel(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && "kind" in value && value.kind === "done");
+}
+
 /**
- * Holds the first sentinel poll reply after the first navigation, which is the stop-time proof.
- * The page has already answered; only the reply waits. `sentinel-late` releases it after
+ * Holds the first completed sentinel poll reply after the first navigation, which is the stop-time
+ * proof. The page has already answered; only the reply waits. `sentinel-late` releases it after
  * `LATE_REPLY_MS`. `sentinel-held` releases it once the poll's own signal aborts.
  */
 export class SentinelGateDriver extends NetworkDesktopDriver {
@@ -32,7 +36,8 @@ export class SentinelGateDriver extends NetworkDesktopDriver {
 
   override async script(source: string, signal: AbortSignal): Promise<unknown> {
     const value = await super.script(source, signal);
-    if (!this.navigated || source !== sentinelPoll || this.held) return value;
+    if (!this.navigated || source !== sentinelPoll || this.held || !isDoneSentinel(value))
+      return value;
     this.held++;
     await this.release(signal);
     return value;
