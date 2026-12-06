@@ -1,7 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { describe, expect, spyOn, test } from "bun:test";
+import { createRuntimeTerminalCodec, hostPipeDestination } from "../browser/runtime-terminals.ts";
+import { DescriptorTable } from "../core/descriptors.ts";
+import { createNullDevice } from "../core/devices.ts";
 import {
   joinSpawnResources,
+  markInlinePlainToken,
   requestNeedsAttachment,
   splitSpawnResources,
   type CommittedResource,
@@ -236,6 +240,37 @@ describe("owner request codec", () => {
   });
 
   test("inline scalars and unaliased built-in plain tokens round-trip without an attachment", () => {
+    const descriptors = new DescriptorTable();
+    const terminal = {
+      kind: "terminal" as const,
+      read: () => 0,
+      write: () => 0,
+      readiness: () => ({ readable: true, writable: true, hangup: false }),
+    };
+    const pipeSink = hostPipeDestination(2, {
+      kind: "pipe" as const,
+      read: () => 0,
+      write: () => 0,
+      readiness: () => ({ readable: true, writable: true, hangup: false }),
+    });
+    descriptors.openAt(1, terminal, 64n, 0n);
+    descriptors.openAt(2, pipeSink, 64n, 0n);
+    descriptors.openAt(3, createNullDevice(0), 64n, 0n);
+    const codec = createRuntimeTerminalCodec({
+      descriptors,
+      fallback: {
+        export: () => {
+          throw new Error("unexpected fallback export");
+        },
+        import: () => {
+          throw new Error("unexpected fallback import");
+        },
+        discard: () => {},
+      },
+    });
+    const terminalToken = codec.export(descriptors.get(1)!, 1);
+    const pipeTerminalToken = codec.export(descriptors.get(2)!, 1);
+    const nullToken = codec.export(descriptors.get(3)!, 1);
     const tokens: unknown[] = [
       true,
       false,
@@ -244,9 +279,9 @@ describe("owner request codec", () => {
       42,
       -0,
       "tty",
-      { kind: "web-terminal", target: 1 },
-      { kind: "web-terminal", target: 2, pipe: true },
-      { kind: "null-device", fdflags: 0 },
+      terminalToken,
+      pipeTerminalToken,
+      nullToken,
     ];
     for (const token of tokens) {
       const split = splitSpawnResources([token], undefined);
@@ -264,6 +299,7 @@ describe("owner request codec", () => {
       );
       expect(joined).toEqual([token]);
     }
+    descriptors.dispose();
   });
 
   test("structured, sparse, and shared-reference plain tokens preserve clone semantics via attachment", () => {
@@ -303,13 +339,35 @@ describe("owner request codec", () => {
     expect(sharedArrived.read).toBe(sharedArrived.write);
     expect(sharedArrived.read).toEqual(cell);
 
-    const tty = { kind: "web-terminal", target: 1 };
+    const tty = markInlinePlainToken({ kind: "web-terminal", target: 1 });
     const repeated = roundTrip([tty, tty]).joined;
     expect(repeated[0]).toBe(repeated[1]);
     expect(repeated[0]).toEqual(tty);
 
+    // A nested reference to a built-in token inside an opaque token preserves identity.
+    const nested = roundTrip([tty, { ref: tty }]).joined;
+    expect((nested[1] as { ref: unknown }).ref).toBe(nested[0]);
+
     const withData = roundTrip([tty], { ref: tty });
     expect(withData.joined[0]).toBe(withData.clonedAttachment?.data?.ref);
+
+    // Custom objects with matching built-in fields (including a re-prototyped Date) stay attached.
+    const spoofedDate = new Date(123);
+    Object.setPrototypeOf(spoofedDate, Object.prototype);
+    Object.assign(spoofedDate, { kind: "null-device", fdflags: 0 });
+    const arrivedDate = roundTrip([spoofedDate]).joined[0];
+    expect(arrivedDate).toBeInstanceOf(Date);
+    expect((arrivedDate as Date).getTime()).toBe(123);
+
+    // Dispatch never invokes an opaque token's own `kind` getter before structured clone.
+    let kindReads = 0;
+    const getterToken = {
+      get kind() {
+        return ++kindReads;
+      },
+    };
+    expect(roundTrip([getterToken]).joined[0]).toEqual({ kind: 1 });
+    expect(kindReads).toBe(1);
 
     const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
       kind: "null-device",
@@ -318,6 +376,38 @@ describe("owner request codec", () => {
     const arbitrary = { kind: "terminal", fd: 1 };
     expect(roundTrip([nullProto]).joined[0]).toEqual(nullProto);
     expect(roundTrip([arbitrary]).joined[0]).toEqual(arbitrary);
+  });
+
+  test("built-in plain token classification ignores inherited descriptor get and set fields", () => {
+    const tty = markInlinePlainToken({ kind: "web-terminal", target: 1 });
+    let canaryReads = 0;
+    const proto = Object.prototype as Record<string, unknown>;
+    const originalGet = Object.getOwnPropertyDescriptor(proto, "get");
+    const originalSet = Object.getOwnPropertyDescriptor(proto, "set");
+    Object.defineProperty(proto, "get", {
+      configurable: true,
+      get() {
+        canaryReads++;
+        return undefined;
+      },
+    });
+    Object.defineProperty(proto, "set", {
+      configurable: true,
+      get() {
+        canaryReads++;
+        return undefined;
+      },
+    });
+    try {
+      const split = splitSpawnResources([tty], undefined);
+      expect(requestNeedsAttachment(split)).toBe(false);
+      expect(canaryReads).toBe(0);
+    } finally {
+      if (originalGet) Object.defineProperty(proto, "get", originalGet);
+      else delete proto.get;
+      if (originalSet) Object.defineProperty(proto, "set", originalSet);
+      else delete proto.set;
+    }
   });
 
   test("opaque cloneable descriptor tokens travel through the launch attachment", () => {

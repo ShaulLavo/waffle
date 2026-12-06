@@ -8,6 +8,9 @@ import {
   setAdd,
   setHas,
   stringIsWellFormed,
+  WeakMapConstructor,
+  weakMapHas,
+  weakMapSet,
 } from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
@@ -135,7 +138,9 @@ function wirePipe(endpoint: DescribedPipe): WirePipe {
 }
 
 function kindOf(token: unknown): unknown {
-  return typeof token === "object" && token !== null ? (token as { kind?: unknown }).kind : null;
+  if (typeof token !== "object" || token === null) return null;
+  const desc = objectGetOwnPropertyDescriptor(token, "kind");
+  return desc && objectHasOwn(desc, "value") ? desc.value : null;
 }
 
 interface SplitToken {
@@ -153,24 +158,28 @@ export function isPlainObject(value: unknown): value is object {
 }
 
 const objectPrototype = objectGetPrototypeOf({});
+const inlinePlainTokens = new WeakMapConstructor<object, true>();
+
+/** Mark a built-in scalar-only descriptor token emitted by the runtime terminal codec. */
+export function markInlinePlainToken<T extends object>(token: T): T {
+  weakMapSet(inlinePlainTokens, token, true);
+  return token;
+}
 
 function ownDataProperty(
   target: object,
   key: string,
 ): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
   const desc = objectGetOwnPropertyDescriptor(target, key);
-  if (!desc || !desc.enumerable || !desc.writable || !desc.configurable || desc.get || desc.set)
-    return { ok: false };
+  if (!desc || !objectHasOwn(desc, "value")) return { ok: false };
+  if (!desc.enumerable || !desc.writable || !desc.configurable) return { ok: false };
   return { ok: true, value: desc.value };
 }
 
 function isBuiltInPlainToken(value: unknown): boolean {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    objectGetPrototypeOf(value) !== objectPrototype
-  )
+  if (typeof value !== "object" || value === null || !weakMapHas(inlinePlainTokens, value))
     return false;
+  if (objectGetPrototypeOf(value) !== objectPrototype) return false;
   const keys = objectKeys(value);
   const kind = ownDataProperty(value, "kind");
   if (!kind.ok) return false;
@@ -188,11 +197,11 @@ function isBuiltInPlainToken(value: unknown): boolean {
   return fdflags.ok && typeof fdflags.value === "number";
 }
 
-/**
- * True only when `value` round-trips identically to structured clone without an attachment:
- * scalars (excluding lone-surrogate strings) and unaliased built-in terminal/null tokens.
- */
-function isLosslessInlineToken(value: unknown, allowInlineObject: boolean): boolean {
+function isSharedBuiltInKind(kind: unknown): boolean {
+  return kind === "filesystem" || kind === "pipe" || kind === "pty" || kind === "machine-id-file";
+}
+
+function isLosslessInlineScalar(value: unknown): boolean {
   if (
     value === undefined ||
     value === null ||
@@ -200,8 +209,27 @@ function isLosslessInlineToken(value: unknown, allowInlineObject: boolean): bool
     typeof value === "number"
   )
     return true;
-  if (typeof value === "string") return stringIsWellFormed(value);
+  return typeof value === "string" && stringIsWellFormed(value);
+}
+
+/**
+ * True only when `value` round-trips identically to structured clone without an attachment:
+ * scalars (excluding lone-surrogate strings) and unaliased built-in terminal/null tokens.
+ */
+function isLosslessInlineToken(value: unknown, allowInlineObject: boolean): boolean {
+  if (isLosslessInlineScalar(value)) return true;
   return allowInlineObject && isBuiltInPlainToken(value);
+}
+
+function hasOpaqueToken(tokens: readonly unknown[]): boolean {
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (isLosslessInlineScalar(token)) continue;
+    if (isSharedBuiltInKind(kindOf(token))) continue;
+    if (isBuiltInPlainToken(token)) continue;
+    return true;
+  }
+  return false;
 }
 
 function repeatedObjects(tokens: readonly unknown[]): ReadonlySet<object> | undefined {
@@ -294,13 +322,14 @@ export function splitSpawnResources(
   readonly attachment?: SpawnAttachment;
 } {
   const launchData = data !== undefined;
-  const repeated = launchData ? undefined : repeatedObjects(tokens);
+  const inlineObjectsAllowed = !launchData && !hasOpaqueToken(tokens);
+  const repeated = inlineObjectsAllowed ? repeatedObjects(tokens) : undefined;
   const resources: WireResource[] = [];
   const entries: (AttachmentEntry | null)[] = [];
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     const allowInlineObject =
-      !launchData &&
+      inlineObjectsAllowed &&
       (repeated === undefined ||
         typeof token !== "object" ||
         token === null ||
