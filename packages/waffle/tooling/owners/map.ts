@@ -8,32 +8,58 @@ export const ownersPath = join(packageRoot, "../../docs/architecture/owners.md")
 export const ownersRepositoryPath = "docs/architecture/owners.md";
 
 /** Production source; tests, tooling, scripts and the root build and config files are not. */
-const productionGlobs: readonly string[] = [
+export const productionGlobs: readonly string[] = [
   "{index,runtime,support,vite,workspaces}.ts",
   "{adapter,browser,core,group,interrupt,link,memory,preview,proc,programs,testing,thread,vfs}/**/*.ts",
 ];
 
 const productionPatterns = productionGlobs.map(globPattern);
 
-function walk(directory: string, files: string[]): string[] {
+const generatedRootDirs = new Set(["node_modules", "dist"]);
+
+function isSkippedDir(relPath: string, name: string): boolean {
+  if (name.startsWith(".")) return true;
+  if (generatedRootDirs.has(name)) return true;
+  return relPath === "network/target";
+}
+
+function walk(directory: string, root: string, files: string[]): string[] {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith("."))
-      continue;
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) walk(path, files);
-    else files.push(relative(packageRoot, path));
+    const relPath = relative(root, path).replaceAll("\\", "/");
+    if (entry.isDirectory()) {
+      if (isSkippedDir(relPath, entry.name)) continue;
+      walk(path, root, files);
+      continue;
+    }
+    files.push(relPath);
   }
   return files;
 }
 
-function isProduction(path: string): boolean {
+export function isProduction(path: string): boolean {
   if (!path.endsWith(".ts") || path.endsWith(".d.ts") || path.endsWith(".test.ts")) return false;
   return productionPatterns.some((pattern) => pattern.test(path));
 }
 
+export function isProductionSourceOrDeclaration(path: string): boolean {
+  if (!path.endsWith(".ts") || path.endsWith(".test.ts")) return false;
+  return productionPatterns.some((pattern) => pattern.test(path));
+}
+
+export function isTestFile(path: string): boolean {
+  if (!path.endsWith(".ts") || path.endsWith(".d.ts")) return false;
+  return path.startsWith("tests/") || path.endsWith(".test.ts");
+}
+
+/** Package-relative paths of all non-ignored files in the package directory. */
+export function packageFiles(root = packageRoot): string[] {
+  return walk(root, root, []);
+}
+
 /** Package-relative paths of every production TypeScript file. */
-export function productionFiles(): string[] {
-  return walk(packageRoot, []).filter(isProduction);
+export function productionFiles(root = packageRoot): string[] {
+  return packageFiles(root).filter(isProduction);
 }
 
 export interface OwnerRow {
