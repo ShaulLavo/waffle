@@ -1,6 +1,7 @@
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { BrowserProcessBrokerOptions } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -56,6 +57,13 @@ import {
   onlyAdoptedRootLane,
   ownerWorker,
 } from "./owner-page-helpers.js";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -87,9 +95,10 @@ async function fixture(
   run: HostCommand = async () => 0,
   reservations: RuntimeReservations = testReservations(),
   scope: "runtime" | "command" = "runtime",
+  embedderKernel = false,
 ) {
-  const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
+  const owners: Worker[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -108,9 +117,9 @@ async function fixture(
       this.onmessage?.({ data } as MessageEvent);
     }
   }
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(FakeWorker);
   cleanup.push(() => {
-    globalThis.Worker = previous;
+    restoreWorker();
   });
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
@@ -118,6 +127,7 @@ async function fixture(
     { storage: "memory", worker: () => fake as unknown as Worker },
     undefined,
     reservations,
+    embedderKernel,
   );
   await fs.ready();
   const identities = new ProcessIdentityAllocator();
@@ -138,7 +148,11 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
-    processOwnerWorker: ownerWorker(previous),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: {
       connect: (identity, headroom) => fs.connect(identity, headroom),
       connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
@@ -150,6 +164,7 @@ async function fixture(
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
+      exposeProcess: (pid) => fs.exposeProcess(pid),
       openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
       fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
       releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
@@ -164,8 +179,12 @@ async function fixture(
     });
   }
   cleanup.push(async () => {
-    await broker.dispose().catch(() => {});
-    await fs.dispose();
+    try {
+      await broker.dispose().catch(() => {});
+      await fs.dispose();
+    } finally {
+      for (const owner of owners) owner.terminate();
+    }
   });
   const plain = createWorkerProcessTransport({ identity: identities.buffer, capacity: 64 });
   // A command root owns a transfer buffer its scoped execs hand off and confirm through.
@@ -461,6 +480,13 @@ function withheldFinalization() {
   );
 }
 
+/** `pid`'s admitted transport as the broker itself sees it, without handing it out. */
+function admitted(f: Fixture, pid: number): WorkerProcessTransport | undefined {
+  return (
+    Reflect.get(f.broker, "transport") as { get(pid: number): WorkerProcessTransport | undefined }
+  ).get(pid);
+}
+
 /** Every launched image's stop and the owner Worker's drop have both settled. */
 async function ownerLanesReturned(f: Fixture): Promise<void> {
   await until(() => onlyAdoptedRootLane(f.broker, f.root.pid), "launched owner lanes returned");
@@ -499,6 +525,106 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
   }
   expect(chargedLanes(reservations)).toBe(roots);
   expect(f.diagnostics).toEqual([]);
+});
+
+test("a lane posted to a kernel served through the worker option stays the runtime's own", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const baseline = reservations.snapshot().availableBytes!;
+  let posted = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "attachSpawnedLane") posted++;
+  };
+  const image = await f.source();
+  expect(posted).toBe(1);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  await f.fs.drain();
+  await ownerLanesReturned(f);
+  // Only the runtime's own `workers.fs` makes the kernel the embedder's: this lane returns.
+  await budgetReturns(reservations, baseline);
+});
+
+// An embedder's kernel Worker keeps the lanes it is posted; one never posted stays the runtime's.
+for (const refusal of ["clone", "attach"] as const)
+  test(`with an embedder kernel, execs whose ${refusal} is refused keep only the lanes they posted`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations, "runtime", true);
+    const image = await f.source();
+    const fd = await f.openKernelFile(image.identity.pid, "/kept");
+    const descriptors = new DescriptorTable();
+    // A clone of a description the kernel does not hold is refused before any lane is attached.
+    const handle = refusal === "clone" ? fd + 1000 : fd;
+    descriptors.openAt(5, { kind: "file", handle, offset: 0, append: true }, ALL_RIGHTS, 0n);
+    let posted = 0;
+    f.hooks.onRequest = (req) => {
+      if (req.type === "attachSpawnedLane") posted++;
+    };
+    const claim = f.processTable.claimSpawned;
+    if (refusal === "attach")
+      f.processTable.claimSpawned = () => {
+        throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+      };
+    const before = chargedLanes(reservations);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { completion, admitted } = f.exec(
+          image,
+          descriptors,
+          request("cmd", [{ parent: 5, child: 1 }]),
+        );
+        await admitted;
+        await until(() => readExecCompletion(completion) !== null, "exec completion");
+        expect(readExecCompletion(completion)!.result).not.toBe(0);
+        await f.fs.drain();
+      }
+    } finally {
+      f.processTable.claimSpawned = claim;
+      f.hooks.onRequest = undefined;
+    }
+    // Refused clones post nothing: their rollbacks share one spare. Refused attaches were posted.
+    expect(posted).toBe(refusal === "clone" ? 0 : 3);
+    expect(f.spareLanes()).toHaveLength(refusal === "clone" ? 1 : 0);
+    expect(chargedLanes(reservations) - before).toBe(refusal === "clone" ? 1 : 3);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await image.exit;
+    descriptors.dispose();
+  });
+
+// A post the host refuses, here because disposal began while the clone was in flight, never
+// reaches the embedder's Worker: that lane stays the runtime's own.
+test("with an embedder kernel, a successor whose post disposal refused is never exposed", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const exposed: SharedArrayBuffer[] = [];
+  const expose = reservations.expose.bind(reservations);
+  reservations.expose = (buffer) => {
+    exposed.push(buffer);
+    expose(buffer);
+  };
+  const requests: string[] = [];
+  f.hooks.onRequest = (req) => {
+    requests.push(req.type);
+  };
+  try {
+    const staging = f.fs.stageSuccessor(image.identity, [fd]);
+    const disposing = f.fs.dispose();
+    await expect(staging).rejects.toThrow("VFS Kernel Worker is disposed");
+    await disposing;
+  } finally {
+    f.hooks.onRequest = undefined;
+  }
+  expect(requests).toContain("spawnFds");
+  expect(requests).not.toContain("attachSpawnedLane");
+  expect(exposed).toHaveLength(0);
+  expect(Reflect.get(f.fs, "postedPids")).toEqual(new Set());
+  reservations.dispose();
+  // Only the fixture's own root and the source's posted lane stay charged after the ledger ends.
+  expect(chargedLanes(reservations)).toBe(2);
 });
 
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
@@ -861,6 +987,11 @@ test("a source killed while its successor's attach is held finishes retiring onl
   expect(f.pageLanes()).toBe(0);
 });
 
+/** Observe the first pooled spare lane in its own frame so the caller never holds the buffer. */
+function weakSpare(f: Fixture): WeakRef<SharedArrayBuffer> {
+  return new WeakRef(f.spareLanes()[0]!);
+}
+
 test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
   const f = await fixture();
   const { image, descriptors } = await keptSource(f);
@@ -871,10 +1002,9 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
-  // A second refusal whose kernel exit is held until disposal has begun.
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
+  // A second refusal reuses that spare; its rollback exit is held until disposal has begun.
   const held = Promise.withResolvers<void>();
   cleanup.push(() => held.resolve());
   let successor = 0;
@@ -887,14 +1017,19 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   };
   const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await until(() => exitHeld, "held rollback exit");
+  expect(f.spareLanes()).toHaveLength(0);
   f.processTable.claimSpawned = claim;
   const disposed = f.fs.dispose();
-  expect(spares()).toHaveLength(0);
   held.resolve();
   await late.admitted;
   await disposed;
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
   f.hooks.onRequest = undefined;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
@@ -911,11 +1046,15 @@ test("disposal releases an idle spare lane", async () => {
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   f.processTable.claimSpawned = claim;
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
   await f.fs.dispose();
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();
@@ -1315,11 +1454,11 @@ for (const handedOut of [false, true])
     await ownerLanesReturned(f);
     await f.fs.drain();
     // A zombie keeps its admitted transport, lane included, which `transportFor` still serves.
-    const served = f.broker.transportFor(image.pid)?.data as { filesystem?: VfsIdentity };
+    const served = admitted(f, image.pid)?.data as { filesystem?: VfsIdentity };
     expect(served.filesystem?.sab).toBe(image.identity.sab);
     expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
-    // What the public process service does when it hands the transport out.
-    if (handedOut) f.fs.exposeProcess(served.filesystem!.pid);
+    // The broker's public accessor hands the transport out, lane included.
+    if (handedOut) f.broker.transportFor(image.pid);
     reap.resolve();
     await image.exit;
     await f.fs.drain();
@@ -1339,4 +1478,245 @@ test("a memory group member's lanes are forgotten at its stop, never refunded", 
   // Forgotten, so no later stop of the same pid can refund it either.
   f.fs.releaseLanes(identity, true);
   expect(chargedLanes(reservations)).toBe(before + 1);
+});
+
+test("a posted lane with an embedder kernel registers no kernel-retirement reaction when its ack fails or is absent", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const retirement = (Reflect.get(f.fs, "kernelRetirement") as { promise: Promise<void> }).promise;
+  let reactions = 0;
+  const then = retirement.then;
+  Reflect.set(retirement, "then", function (this: Promise<void>, ...args: unknown[]) {
+    reactions++;
+    return Reflect.apply(then, this, args);
+  });
+  try {
+    // Failed exitProcess acknowledgement while the kernel is still running.
+    const image = await f.source();
+    const host = Reflect.get(f.fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const exitProcess = host.exitProcess.bind(host);
+    host.exitProcess = (pid) =>
+      pid === image.identity.pid ? Promise.reject(new Error("ack unavailable")) : exitProcess(pid);
+    image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
+    await image.exit;
+    await ownerLanesReturned(f);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+
+    // Posted lane retired without any kernel exitProcess acknowledgement.
+    const direct = f.fs.createPrivateIdentity();
+    const connection = f.fs.connect(direct);
+    connection.port.close();
+    f.fs.releaseLanes(direct);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+  } finally {
+    Reflect.deleteProperty(retirement, "then");
+  }
+});
+
+test("a refused spawn's lane never reaches the spare pool while its transport is served, and returns once it drops", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const baseline = reservations.snapshot().availableBytes!;
+  const reserve = f.supervisor.reserveAdmittedSpawn.bind(f.supervisor);
+  // The page admitted the child's transport; its supervisor reservation then refuses once.
+  let refused: { pid: number; sab: SharedArrayBuffer } | undefined;
+  f.supervisor.reserveAdmittedSpawn = (...args) => {
+    f.supervisor.reserveAdmittedSpawn = reserve;
+    const data = admitted(f, args[2].pid!)?.data as { filesystem: VfsIdentity };
+    refused = { pid: args[2].pid!, sab: data.filesystem.sab };
+    throw new Error("reservation refused");
+  };
+  // Whenever a lane joins the pool, no admitted transport may still serve it.
+  const pooledWhileServed: SharedArrayBuffer[] = [];
+  const spareLane = Reflect.get(f.fs, "spareLane") as (identity: VfsIdentity) => void;
+  Reflect.set(f.fs, "spareLane", (identity: VfsIdentity) => {
+    const data = refused && (admitted(f, refused.pid)?.data as { filesystem?: VfsIdentity });
+    if (data?.filesystem?.sab === identity.sab) pooledWhileServed.push(identity.sab);
+    spareLane.call(f.fs, identity);
+  });
+  await f.source().catch(() => {});
+  await f.fs.drain();
+  expect(refused).toBeDefined();
+  expect(pooledWhileServed).toEqual([]);
+  // The refused transport is gone, and nothing handed it out: its lane's charge came back.
+  await until(() => admitted(f, refused!.pid) === undefined, "the refused transport drop");
+  const spares = Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  expect(spares.includes(refused!.sab)).toBe(false);
+  expect(reservations.ownsBuffer("filesystem-root", refused!.sab)).toBe(false);
+  await budgetReturns(reservations, baseline);
+});
+
+test("a lane attached after a refused spawn's transport was served stays charged", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  // The child's attach waits while the page refuses its admission and publishes the transport.
+  const held = Promise.withResolvers<void>();
+  const attach = f.fs.attachSpawned.bind(f.fs);
+  f.fs.attachSpawned = async (template, child) => {
+    await held.promise;
+    return attach(template, child);
+  };
+  const commands = Reflect.get(f.broker, "commands") as {
+    checkAdmission(transport: WorkerProcessTransport): void;
+  };
+  const check = commands.checkAdmission.bind(commands);
+  let refused: WorkerProcessTransport | undefined;
+  commands.checkAdmission = (transport) => {
+    commands.checkAdmission = check;
+    refused = transport;
+    throw new Error("admission refused");
+  };
+  const spawning = f.source().catch(() => {});
+  await until(
+    () => refused !== undefined && admitted(f, refused.pid) === refused,
+    "the refused transport's publication",
+  );
+  // The broker's public accessor hands the transport out before the attach added a lane.
+  const served = f.broker.transportFor(refused!.pid)!;
+  expect((served.data as { filesystem?: VfsIdentity } | undefined)?.filesystem).toBeUndefined();
+  held.resolve();
+  await spawning;
+  await until(() => admitted(f, refused!.pid) === undefined, "the refused transport drop");
+  await f.fs.drain();
+  // The embedder's transport now names the lane the attach added.
+  const lane = (served.data as { filesystem?: VfsIdentity }).filesystem;
+  expect(lane).toBeDefined();
+  expect(reservations.ownsBuffer("filesystem-root", lane!.sab)).toBe(true);
+});
+
+test("broker disposal tells the held lanes about every transport it drops", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const reap = Promise.withResolvers<void>();
+  const image = await f.source(reap.promise);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await until(() => !f.workers.includes(image.worker), "image stop");
+  await ownerLanesReturned(f);
+  await f.fs.drain();
+  // The zombie's transport holds its lane until a reap that never comes.
+  expect(f.broker.transportFor(image.pid)).toBeDefined();
+  const options = Reflect.get(Reflect.get(f.broker, "transport"), "options") as {
+    onTransportChanged(pid: number): void;
+  };
+  const changed: number[] = [];
+  const onTransportChanged = options.onTransportChanged;
+  options.onTransportChanged = (pid) => {
+    changed.push(pid);
+    onTransportChanged(pid);
+  };
+  await f.broker.dispose().catch(() => {});
+  expect(f.broker.transportFor(image.pid)).toBeUndefined();
+  expect(changed).toContain(image.pid);
+});
+
+/** Every error inside `error`, through nested AggregateErrors. */
+function failuresIn(error: unknown): unknown[] {
+  if (!(error instanceof AggregateError)) return [error];
+  return error.errors.flatMap((inner: unknown) => failuresIn(inner));
+}
+
+/**
+ * An adopted root and an unreaped child, both holding transports, with the worker broker's
+ * transport listener and, optionally, its pump and the supervisor's disposal made to throw.
+ */
+async function failingDisposal(options: { pump?: boolean; supervisor?: boolean } = {}) {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const reap = Promise.withResolvers<void>();
+  const image = await f.source(reap.promise);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await until(() => !f.workers.includes(image.worker), "image stop");
+  expect(admitted(f, f.root.pid)).toBeDefined();
+  expect(admitted(f, image.pid)).toBeDefined();
+  const transports = Reflect.get(f.broker, "transport") as {
+    pump(): void;
+    dropTransport(pid: number): void;
+  };
+  const listener = Reflect.get(transports, "options") as { onTransportChanged(pid: number): void };
+  const onTransportChanged = listener.onTransportChanged;
+  const listenerFailure = new Error("listener failed");
+  let thrown = false;
+  listener.onTransportChanged = (pid) => {
+    if (!thrown) {
+      thrown = true;
+      throw listenerFailure;
+    }
+    onTransportChanged(pid);
+  };
+  // As a collected child's transport is dropped by the pump disposal runs first.
+  if (options.pump) transports.pump = () => transports.dropTransport(image.pid);
+  const supervisorFailure = new Error("supervisor listener failed");
+  const supervisor = Reflect.get(f.broker, "supervisor") as { dispose(): void };
+  const disposeSupervisor = supervisor.dispose.bind(supervisor);
+  // A supervisor disposes once: a listener failing during it throws only from the first call.
+  if (options.supervisor)
+    supervisor.dispose = () => {
+      supervisor.dispose = disposeSupervisor;
+      disposeSupervisor();
+      throw supervisorFailure;
+    };
+  const first = await f.broker.dispose().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  await f.broker.dispose().catch(() => {});
+  expect(thrown).toBe(true);
+  // Disposal finished every step: both transports dropped, unsubscribed, pipes disposed.
+  expect(admitted(f, f.root.pid)).toBeUndefined();
+  expect(admitted(f, image.pid)).toBeUndefined();
+  expect(Reflect.get(transports, "stopListening")).toBeUndefined();
+  expect(Reflect.get(Reflect.get(f.broker, "pipes"), "disposed")).toBe(true);
+  return { failures: failuresIn(first), listenerFailure, supervisorFailure };
+}
+
+test("broker disposal finishes its teardown when a transport listener throws", async () => {
+  const { failures, listenerFailure } = await failingDisposal();
+  expect(failures).toEqual([listenerFailure]);
+});
+
+test("broker disposal reports both a transport listener's and the supervisor's failure", async () => {
+  const { failures, listenerFailure, supervisorFailure } = await failingDisposal({
+    supervisor: true,
+  });
+  expect(failures).toEqual([listenerFailure, supervisorFailure]);
+});
+
+test("broker disposal finishes its teardown when a transport its pump drops throws", async () => {
+  const { failures, listenerFailure } = await failingDisposal({ pump: true });
+  expect(failures).toEqual([listenerFailure]);
+});
+
+test("a lane handed out through the broker's transportFor stays charged after a refusal", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const reserve = f.supervisor.reserveAdmittedSpawn.bind(f.supervisor);
+  // A caller of the exported broker keeps the admitted child's transport; admission then refuses.
+  let kept: { pid: number; sab: SharedArrayBuffer } | undefined;
+  f.supervisor.reserveAdmittedSpawn = (...args) => {
+    f.supervisor.reserveAdmittedSpawn = reserve;
+    const data = f.broker.transportFor(args[2].pid!)?.data as { filesystem: VfsIdentity };
+    kept = { pid: args[2].pid!, sab: data.filesystem.sab };
+    throw new Error("reservation refused");
+  };
+  await f.source().catch(() => {});
+  await until(() => admitted(f, kept!.pid) === undefined, "the refused transport drop");
+  await f.fs.drain();
+  expect(reservations.ownsBuffer("filesystem-root", kept!.sab)).toBe(true);
+});
+
+test("the broker refuses a filesystem that releases lanes without recording their exposure, charging nothing", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const options = Reflect.get(f.broker, "options") as BrowserProcessBrokerOptions;
+  const filesystem = { ...options.filesystem, exposeProcess: undefined };
+  const available = reservations.snapshot().availableBytes;
+  expect(() => new BrowserProcessBroker({ ...options, filesystem })).toThrow(
+    "A filesystem that releases lanes must record their exposure",
+  );
+  // Refused before the process owner's fault cell or anything else was allocated.
+  expect(reservations.snapshot().availableBytes).toBe(available);
 });

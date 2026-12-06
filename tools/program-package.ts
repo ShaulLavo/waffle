@@ -17,6 +17,7 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
 import { stripWasmNames } from "./program-build-tools.ts";
 import { programSymbolsReference } from "./program-symbols.ts";
+import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts";
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -162,12 +163,42 @@ export function admitProgramPackage(root: string): string[] {
  * Refuse any packed symbol file outside `bound`. Every family archive runs this, including
  * one whose recipe admits no artifacts, since `files` rules pack whole directories.
  */
-export function assertPackedSymbols(archive: string, bound: ReadonlySet<string>): void {
-  const members = execFileSync("tar", ["-tf", archive], { encoding: "utf8", stdio: "pipe" })
+export function assertPackedSymbols(
+  archive: string,
+  bound: ReadonlySet<string>,
+  members: readonly string[] = packedMembers(archive),
+): void {
+  assertSymbolsBound(members, bound);
+}
+
+function packedMembers(archive: string): string[] {
+  return execFileSync("tar", ["-tf", archive], { encoding: "utf8", stdio: "pipe" })
     .split("\n")
     .filter((member) => member.startsWith("package/"))
     .map((member) => member.slice("package/".length));
-  assertSymbolsBound(members, bound);
+}
+
+/**
+ * Every WASI program links wasi-libc, so an archive that ships one must ship the pinned wasi-libc
+ * license texts verbatim in a notice file. It reads the archive, not the recipe: `files` rules
+ * pack whole directories, so an undeclared guest still ships.
+ */
+export function assertPackedWasiLibcNotice(
+  archive: string,
+  members: readonly string[] = packedMembers(archive),
+): void {
+  if (!members.some((member) => wasmFile.test(member))) return;
+  const notices = members
+    .filter((member) => noticeFile.test(member))
+    .map((member) => ({
+      path: member,
+      text: execFileSync("tar", ["-xOf", archive, `package/${member}`], {
+        encoding: "utf8",
+        stdio: "pipe",
+        maxBuffer: 256 * 1024 * 1024,
+      }),
+    }));
+  wasiLibcNoticePaths(notices, "Packed Wasm program");
 }
 
 function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<string> } {
@@ -212,7 +243,9 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
 /** Check the actual archive, including files removed by package files/ignore rules. */
 export function verifyProgramTarball(root: string, archive: string): void {
   const { files, symbols } = admitProgram(root);
-  assertPackedSymbols(archive, symbols);
+  const members = packedMembers(archive);
+  assertPackedSymbols(archive, symbols, members);
+  assertPackedWasiLibcNotice(archive, members);
   if (!files.length) return;
   const parent = resolve(root, ".build");
   mkdirSync(parent, { recursive: true });

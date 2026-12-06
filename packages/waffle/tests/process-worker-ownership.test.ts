@@ -35,9 +35,13 @@ const {
   directoryProcesses,
   directoryGroups,
   findDirectoryJob,
+  confirmDirectoryProcess,
   helpDirectoryJobs,
+  peekDirectoryJob,
+  peekDirectoryProcess,
   reserveDirectoryProcess,
   reserveDirectorySpawn,
+  settleDirectoryJobLifetimes,
 } = isolated.load<typeof import("../proc/directory.js")>("directory");
 const { ProcessIdentityAllocator } =
   isolated.load<typeof import("../proc/identity.js")>("identity");
@@ -306,7 +310,7 @@ test("worker spawn synchronously retains arbitrary bindings across lazy activati
   child.installBindings();
   expect(child.options.descriptors.get(19)!.rightsBase).toBe(127n);
   expect(child.options.descriptors.get(19)!.description.references).toBe(1);
-  child.exit(7);
+  child.exit({ kind: "exited", code: 7 });
   expect(f.root.wait(1, pid)).toBeNull();
   await f.flush();
   expect(f.root.wait(1, pid)).toEqual({ kind: "exited", code: 7, status: 7 });
@@ -460,7 +464,7 @@ test("duplicate inherited bindings share one exported lifetime and one child des
   expect(counts[0]).toBe(1);
   table.close(77);
   expect(counts[0]).toBe(0);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(counts[1]).toBe(2);
 });
@@ -760,7 +764,7 @@ test("handled and ignored signals preserve resource authority and share the disp
   expect(f.revoked).toEqual([]);
   await f.flush();
   expect(f.root.wait(1, pid)).toBeNull();
-  child.exit(23);
+  child.exit({ kind: "exited", code: 23 });
   await f.flush();
   expect(f.root.wait(1, pid)?.code).toBe(23);
 });
@@ -933,7 +937,7 @@ test("an ordinary exit with a signal-shaped code remains ordinary after a late k
   await f.flush();
   await f.supervisor.start(pid);
   const child = f.client(f.broker.get(pid)!);
-  child.exit(143);
+  child.exit({ kind: "exited", code: 143 });
   await f.flush();
   f.root.kill(pid, 9);
   await f.flush();
@@ -949,13 +953,13 @@ test("worker job wait requires confirmed descendants and retains the directly-re
   const descendantPid = leader.spawn(leaderPid, request({ job: leader.job }));
   await f.flush();
   const descendant = f.client(f.broker.get(descendantPid)!);
-  leader.exit(23);
+  leader.exit({ kind: "exited", code: 23 });
   expect(f.root.jobEmpty(1, leader.job)).toBe(false);
   expect(f.root.waitJob(1, leader.job)).toBeNull();
   await f.flush();
   expect(f.supervisor.reap(1, leaderPid)?.code).toBe(23);
   expect(f.root.jobEmpty(1, leader.job)).toBe(false);
-  descendant.exit(7);
+  descendant.exit({ kind: "exited", code: 7 });
   expect(f.root.waitJob(1, leader.job)).toBeNull();
   await f.flush();
   expect(f.root.jobEmpty(1, leader.job)).toBe(true);
@@ -977,7 +981,7 @@ test("pump skips a shared job collected after listing and before its lifetime lo
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.jobEmpty(1, child.job)).toBe(true);
   expect(f.supervisor.job(child.job)).toBeDefined();
@@ -1010,7 +1014,7 @@ test("worker process and job completion both await the host-work fence", async (
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   const state = workerProcessState(f.broker.get(pid)!);
   expect(f.root.wait(1, pid)).toBeNull();
@@ -1069,7 +1073,7 @@ test("worker job wait has retained owner ancestry and rejects siblings and unkno
   const memberPid = owner.spawn(ownerPid, request());
   await f.flush();
   const member = f.client(f.broker.get(memberPid)!);
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1079,7 +1083,7 @@ test("worker job wait has retained owner ancestry and rejects siblings and unkno
   expectErrno(() => sibling.waitJob(siblingPid, member.job), 63);
   expectErrno(() => f.root.waitJob(siblingPid, member.job), 63);
   expectErrno(() => f.root.waitJob(1, 999999), 71);
-  member.exit(0);
+  member.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, member.job)?.status).toBe(0);
   await f.flush();
@@ -1094,11 +1098,11 @@ test("queued worker reap notices retain authority after their caller is itself r
   const childPid = owner.spawn(ownerPid, request());
   await f.flush();
   const child = f.client(f.broker.get(childPid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   expect(owner.waitJob(ownerPid, child.job)?.status).toBe(8);
   const delayed = f.messages.shift()!;
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1116,8 +1120,8 @@ test("reaping one job keeps another directly reaped process collectable by its o
   await f.flush();
   const reaped = f.client(f.broker.get(reapedPid)!),
     claimed = f.client(f.broker.get(claimedPid)!);
-  reaped.exit(0);
-  claimed.exit(0);
+  reaped.exit({ kind: "exited", code: 0 });
+  claimed.exit({ kind: "exited", code: 0 });
   await f.flush();
   // The process notice is handled while the other job's guest claim is still unacknowledged.
   expect(f.root.wait(1, reapedPid)?.status).toBe(0);
@@ -1137,7 +1141,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   f.owner.hold();
   const childPid = owner.spawn(ownerPid, request({ job: -1, fds: [{ child: 19, parent: fd }] }));
   owner.options.descriptors.close(fd);
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1149,7 +1153,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   expect(f.contexts.get(childPid)!.descriptors.get(19)!.resource.kind).toBe("directory");
   expect(counts[0]).toBe(1);
   const child = f.client(f.broker.get(childPid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, child.job)?.status).toBe(0);
   await f.flush();
@@ -1161,7 +1165,7 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   // Selected outcomes alone do not seal a job: cleanup is still pending.
   f.owner.hold();
   const joined = f.root.spawn(1, request({ job: child.job }));
@@ -1173,7 +1177,7 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   await f.flush();
   const member = f.client(f.broker.get(joined)!);
   expect(f.root.jobEmpty(1, child.job)).toBe(false);
-  member.exit(0);
+  member.exit({ kind: "exited", code: 0 });
   await f.flush();
   expectErrno(() => f.root.spawn(1, request({ job: child.job })), 12);
   expect(f.root.waitJob(1, child.job)?.status).toBe(0);
@@ -1211,7 +1215,7 @@ test("failed leader imports retain host leader identity and outcome for queued j
   expect(f.root.jobEmpty(1, job)).toBe(false);
   await f.flush();
   const joined = f.client(f.broker.get(joinedPid)!);
-  joined.exit(7);
+  joined.exit({ kind: "exited", code: 7 });
   await f.flush();
   expect(f.root.waitJob(1, job)).toMatchObject({
     kind: "start-failed",
@@ -1227,7 +1231,7 @@ test("guest job claims exclude host consumers until the broker acknowledges them
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   expect(f.root.waitJob(1, child.job)?.status).toBe(8);
   expectErrno(() => f.supervisor.waitJob(1, child.job), 12);
@@ -1253,7 +1257,7 @@ test("guest claims racing after host readiness win before host metadata is consu
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   let status: number | null | undefined;
   race = () => {
@@ -1271,7 +1275,7 @@ test("host job reap tombstones worker-visible processes synchronously", async ()
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   f.supervisor.registerJobReapClaim(() => {
     // This hook runs after the broker claim but before host metadata deletion.
@@ -1330,14 +1334,14 @@ test("shared job leader, owner and foreground survive reordered successful admis
     });
     expect(f.supervisor.canWaitJob(ownerPid, job)).toBe(true);
     const member = f.client(f.broker.get(memberPid)!);
-    member.exit(19);
+    member.exit({ kind: "exited", code: 19 });
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toBeNull();
     expect(f.supervisor.job(job)?.leaderResult).toBeNull();
     f.owner.deliver();
     await f.owner.admitted(leaderPid);
     const leader = f.client(f.broker.get(leaderPid)!);
-    leader.exit(4);
+    leader.exit({ kind: "exited", code: 4 });
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toEqual({ kind: "exited", code: 4, status: 4 });
     expectErrno(() => f.root.waitJob(1, job), 12);
@@ -1927,8 +1931,7 @@ test("job lookup skips a different job collected during its captured header read
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === header &&
-      index === 0
+      array.byteOffset + index * 8 === header
     ) {
       raced = true;
       collectDirectoryJob(root.directory, state.jobSlot, state.job);
@@ -2296,8 +2299,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === offset &&
-      index === 0 &&
+      array.byteOffset + index * 8 === offset &&
       expected === 0n &&
       replacement === packedControl(4, 2)
     ) {
@@ -2438,7 +2440,7 @@ for (const completion of ["exit", "kill"] as const) {
     await f.flush();
     const grandchild = f.client(f.broker.get(grandchildPid)!);
     expect(abi.imports.wait!(leaderPid, 64)).toBe(-6);
-    leader.exit(23);
+    leader.exit({ kind: "exited", code: 23 });
     await f.flush();
     // Exactly bash-web's order: collect direct children first, then wait on their group.
     expect(abi.imports.wait!(leaderPid, 64)).toBe(0);
@@ -2450,7 +2452,7 @@ for (const completion of ["exit", "kill"] as const) {
     for (let repeat = 0; repeat < 3; repeat++) expect(abi.imports.wait_job!(job, 1, 80)).toBe(-6);
     // The orphan remains controllable even though its original parent's slot is gone.
     if (completion === "kill") f.root.kill(grandchildPid, 9);
-    else grandchild.exit(7);
+    else grandchild.exit({ kind: "exited", code: 7 });
     await f.flush();
     expect(abi.imports.wait_job!(job, 1, 80)).toBe(0);
     expect(view.getInt32(84, true)).toBe(23);
@@ -3033,4 +3035,138 @@ test("retirement publication reports SRCH while its captured job remains live", 
     Atomics.load = load;
     launch.reject(new Error("cleanup"));
   }
+});
+
+/** A new job owned by `owner`, led by one member that `owner` spawned. */
+function directoryOwnedJob(
+  owner: WorkerProcessTransport,
+  ids: InstanceType<typeof ProcessIdentityAllocator>,
+  lifetime: "caller-fatal" | "independent",
+) {
+  const job = ids.job();
+  const member = {
+    ...owner,
+    ...reserveDirectoryProcess(
+      owner,
+      ids.pid(),
+      owner.pid,
+      job,
+      owner.pid,
+      undefined,
+      true,
+      lifetime,
+    ),
+  };
+  const group = findDirectoryJob(owner.directory, job)!;
+  return { member, job, slot: group.slot, lifetime: group.lifetime, pending: group.pending };
+}
+const signalledByKill = (process: WorkerProcessTransport) =>
+  claimOutcome(workerProcessState(process).signals.outcome, { kind: "signaled", code: 9 });
+/** Runs `inject` once, right after a scan's next load of the slot marks (header word 3). */
+function afterNextMarkLoad(directory: SharedArrayBuffer, inject: () => void): void {
+  const original = Atomics.load;
+  cleanups.push(() => {
+    Atomics.load = original;
+  });
+  Atomics.load = ((view: BigInt64Array, index: number) => {
+    const value = original(view, index);
+    if (view.buffer === directory && view.byteOffset + index * 8 === 24) {
+      Atomics.load = original;
+      inject();
+    }
+    return value;
+  }) as typeof Atomics.load;
+}
+
+test("signal-0 lookups treat a non-integer process or job id as a miss", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  expect(peekDirectoryProcess(root.directory, root.pid)).toBeDefined();
+  expect(peekDirectoryProcess(root.directory, 1.5)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.NaN)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.POSITIVE_INFINITY)).toBeUndefined();
+});
+
+test("an ordinary owner exit disarms its caller-fatal job, wakes the directory and kills nobody", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const owner = directoryOwnedJob(root, ids, "independent").member;
+  const owned = directoryOwnedJob(owner, ids, "caller-fatal");
+  claimOutcome(workerProcessState(owner).signals.outcome, { kind: "exited", code: 0 });
+  const wake = new Int32Array(root.directory, 4, 1);
+  const before = Atomics.load(wake, 0);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(owned.lifetime)).toBe(2);
+  expect(Atomics.load(wake, 0)).not.toBe(before);
+  expect(readOutcome(workerProcessState(owned.member).signals.outcome)).toBeNull();
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the repeat a change forces", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const deadOwner = directoryOwnedJob(root, ids, "independent").member;
+  const closing = directoryOwnedJob(deadOwner, ids, "caller-fatal");
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  signalledByKill(deadOwner);
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  settleDirectoryJobLifetimes(root.directory);
+  expect(late!.slot).toBeGreaterThan(closing.slot);
+  expect(controlLoad(closing.lifetime)).toBe(3);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+  expect(readOutcome(workerProcessState(late!.member).signals.outcome)).toMatchObject({
+    kind: "signaled",
+  });
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the next settle", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  // The racing settle may stop at the mark it read; the publication is unordered with it.
+  settleDirectoryJobLifetimes(root.directory);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+});
+
+test("a job sealed behind the pump's group walk is finished by the next pump", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 16 });
+  const supervisor = launchlessSupervisor(transport);
+  cleanups.push(() => supervisor.dispose());
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec: fakeCodec().codec,
+  });
+  cleanups.push(() => broker.dispose());
+  broker.adoptRoot(transport);
+  await broker["ready"]();
+  const ids = new ProcessIdentityAllocator(transport.identity);
+  const sealed = directoryOwnedJob(transport, ids, "independent");
+  const later = directoryOwnedJob(transport, ids, "independent");
+  expect(sealed.slot).toBeLessThan(later.slot);
+  claimOutcome(workerProcessState(sealed.member).signals.outcome, { kind: "exited", code: 0 });
+  confirmDirectoryProcess(sealed.member);
+  // A consuming claimant publishes pending -1 just after the walk passes the sealed slot, while
+  // it visits the later job, and stops there.
+  const job = supervisor.job.bind(supervisor);
+  let claimed = false;
+  supervisor.job = ((id: number) => {
+    if (id === later.job && !claimed) {
+      claimed = true;
+      const word = new BigInt64Array(transport.directory, sealed.pending.byteOffset, 1);
+      Atomics.store(word, 0, packedControl(sealed.job, -1));
+    }
+    return job(id);
+  }) as typeof supervisor.job;
+  broker.pump();
+  expect(claimed).toBe(true);
+  broker.pump();
+  expect(directoryJobs(transport.directory)).not.toContain(sealed.slot);
 });

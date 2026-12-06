@@ -26,6 +26,7 @@ import { observationModule, awaitObservationBarrier } from "./process-observatio
 import { testReservations } from "./shared-memory-platform.js";
 import type { StagedSuccessor } from "../../browser/process-broker/contracts.js";
 import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js";
+import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
 
 type Options = {
   owned?: boolean;
@@ -87,7 +88,6 @@ function observeStop(
 
 /** Controls own real Workers; only the unavailable platform refusal is injected. */
 export async function admissionControl(capacity = 16) {
-  const NativeWorker = globalThis.Worker;
   const workers: ControlledWorker[] = [];
   const ports: MessagePort[] = [];
   const descriptors: DescriptorTable[] = [];
@@ -112,7 +112,7 @@ export async function admissionControl(capacity = 16) {
     interruptible: true,
   });
 
-  class ControlledWorker extends NativeWorker {
+  class ControlledWorker extends realGlobalWorker {
     private stopping?: Promise<void>;
     readonly entry: AdmissionActor;
     constructor(url: string | URL, options?: WorkerOptions) {
@@ -241,17 +241,35 @@ export async function admissionControl(capacity = 16) {
   });
   root.data = { filesystem: createFilesystemIdentity() };
   const parent = processClient(root);
-  const dispose = async () => {
+  let restoreWorker = () => {};
+  const releaseActors = () => {
     for (const entry of actors.values()) {
       releaseSection(entry);
       entry.adapter.resolve();
       entry.native.resolve();
       entry.handle.resolve();
     }
+  };
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    releaseActors();
+    try {
+      await Promise.all(
+        workers.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+      );
+    } finally {
+      for (const port of ports) port.close();
+      for (const fds of descriptors) fds.dispose();
+      reservations.dispose();
+    }
+  });
+  const dispose = async () => {
+    releaseActors();
     try {
       await broker.dispose();
     } finally {
       await stopWorkers();
+      disarm();
     }
   };
   async function stopWorkers() {
@@ -261,10 +279,10 @@ export async function admissionControl(capacity = 16) {
       for (const port of ports) port.close();
       for (const fds of descriptors) fds.dispose();
       reservations.dispose();
-      globalThis.Worker = NativeWorker;
+      restoreWorker();
     }
   }
-  globalThis.Worker = ControlledWorker;
+  restoreWorker = swapGlobalWorker(ControlledWorker);
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     attachOwner(broker, parent);

@@ -23,15 +23,16 @@ export async function dispatchPhase3Op(
   pid: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
-  if (req.opcode === VfsOpcode.OPENAT) {
-    await handleOpenAt(host, pid, req);
-    return true;
+  switch (req.opcode) {
+    case VfsOpcode.OPENAT:
+      await handleOpenAt(host, pid, req);
+      return true;
+    case VfsOpcode.READDIR_FD:
+      await handleReaddirFd(host, pid, req);
+      return true;
+    default:
+      return false;
   }
-  if (req.opcode === VfsOpcode.READDIR_FD) {
-    await handleReaddirFd(host, pid, req);
-    return true;
-  }
-  return false;
 }
 
 function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
@@ -82,7 +83,7 @@ async function handleOpenAtVfsDir(
   req: Phase2OpRequest,
 ): Promise<void> {
   if (dirOfd.resource.kind !== "vfs") return;
-  const options = decodeOpenAtOptions(req.flags, Number(req.arg1) || 0o644);
+  const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const rooted = (req.flags & OpenFlagBit.ROOTED) !== 0;
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = proc.fds.reserveSlot(0);

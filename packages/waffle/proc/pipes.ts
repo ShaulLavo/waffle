@@ -1064,6 +1064,16 @@ export class PipeController {
   retain(pid: number, mode: PipeMode): PipeEndpoint {
     return this.state.retain(pid, mode);
   }
+  bind(
+    reservation: PipeReservation,
+    lifetime: SharedArrayBuffer,
+    fdflags: SharedArrayBuffer,
+  ): PipeEndpoint {
+    return this.state.bind(reservation, lifetime, fdflags);
+  }
+  release(reservation: PipeReservation): void {
+    this.state.release(reservation);
+  }
   duplicate(endpoint: PipeEndpoint): PipeEndpoint {
     if (endpoint.handle().id !== this.state.id) throw new Error("endpoint belongs to another pipe");
     if (!endpoint.live) throw new Error("pipe endpoint is closed");

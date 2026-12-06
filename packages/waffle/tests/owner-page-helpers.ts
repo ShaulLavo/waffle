@@ -27,7 +27,7 @@ import {
 } from "../proc/owner/lane.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { SpawnAttachment } from "../proc/owner/attachment.js";
-import { waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsyncFor } from "../proc/intrinsics/host.js";
 import {
   ownerAttachmentPort,
   type OwnerSpawnPlan,
@@ -209,7 +209,7 @@ async function publishPlan(client: WorkerProcessClient, plan: OwnerSpawnPlan): P
       if (result < 0) throw new ProcessError(-result, "spawn refused");
       return result;
     }
-    const wait = waitAsync(client.wake, 0, sequence, 60_000);
+    const wait = atomicsWaitAsyncFor(client.wake, 0, sequence, 60_000);
     if (wait.async && (await wait.value) === "timed-out") throw new Error("owner spawn hung");
   }
 }
@@ -272,6 +272,7 @@ export class InProcessOwnerWorker {
   private held?: OwnerPageMessage[];
   /** The doorbell the page sent; a test without a page gets its own on first use. */
   private ownDoorbell?: SharedArrayBuffer;
+  private onclose?: (event: Pick<Event, "isTrusted">) => void;
 
   constructor(options: InProcessOwnerOptions = {}) {
     this.service = new ProcessOwnerService(
@@ -300,11 +301,16 @@ export class InProcessOwnerWorker {
   }
 
   terminate(): void {
+    if (this.terminated) return;
     this.terminated = true;
     this.service.stop();
+    this.onclose?.({ isTrusted: true });
   }
 
-  addEventListener(): void {}
+  addEventListener(type: string, listener: (event: Pick<Event, "isTrusted">) => void): void {
+    if (type === "close") this.onclose = listener;
+  }
+
   removeEventListener(): void {}
 
   hold(): void {

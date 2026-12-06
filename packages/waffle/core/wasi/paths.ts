@@ -13,6 +13,7 @@ import {
   permissionsFor,
   type FileHandle,
   type FileStat,
+  type ResolvedPath,
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -29,6 +30,7 @@ import {
   EEXIST,
   EFAULT,
   EINVAL,
+  EISDIR,
   ELOOP,
   ENOBUFS,
   ENOENT,
@@ -340,6 +342,7 @@ export function pathOpenCooperative(
     rightsInheriting,
     fdflags,
     out,
+    undefined,
     expected === -1n ? null : Number(expected),
   );
 }
@@ -355,6 +358,7 @@ export function pathOpen(
   rightsInheriting: bigint,
   fdflags: number,
   fdOut: number,
+  mode?: number,
   expectedAlias?: number | null,
 ): number {
   const dir = state.descriptors.get(fd);
@@ -416,6 +420,7 @@ export function pathOpen(
     fdflags,
     fdOut,
     alias,
+    mode,
   );
 }
 
@@ -480,6 +485,7 @@ function openResolvedPath(
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
+  mode?: number,
 ): number {
   if (typeof alias === "number") return alias;
   if (alias !== undefined && !("resolved" in alias)) {
@@ -506,42 +512,33 @@ function openResolvedPath(
   }
   const path = alias?.resolved ?? state.opts.fs.resolve(handle, name, follow, wasiRooted(state));
   if (typeof path === "number") return path;
-  let node = path.node;
-  let stat: FileStat | undefined;
-  if (node !== undefined) {
-    if (oflags & O_CREAT && oflags & O_EXCL) return path.trailingSlash ? ENOTDIR : EEXIST;
-    stat = state.opts.fs.stat(node);
-    if (stat.kind === "symlink") return ELOOP;
-    if (stat.kind === "socket") return 60;
-  } else {
-    if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
-    if (oflags & O_DIRECTORY) return EINVAL;
-  }
+  const node = path.node;
+  if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
+    return path.trailingSlash ? ENOTDIR : EEXIST;
+  const stat = node === undefined ? undefined : state.opts.fs.stat(node);
+  const refused = refusedOpen(path, stat, oflags);
+  if (refused !== undefined) return refused;
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-  if (node === undefined) {
-    // Create exclusively first: success proves this open made the file, and POSIX
-    // truncates only a file that already existed. On any failure (a competing creator
-    // won, or a service refused the probe), create as before, truncate included.
-    let result = state.opts.fs.create(path, "file", true, retainIntent(rightsBase, fdflags, false));
-    if (typeof result === "number") oflags &= ~O_TRUNC;
-    else if (!(oflags & O_EXCL))
-      result = state.opts.fs.create(
-        path,
-        "file",
-        false,
-        retainIntent(rightsBase, fdflags, (oflags & O_TRUNC) !== 0),
-      );
-    if (typeof result !== "number") return result.error;
-    node = result;
-    stat = state.opts.fs.stat(node);
+  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && (stat === undefined || stat.kind === "file")) {
+    return openCreatedFile(
+      state,
+      path,
+      oflags,
+      rightsBase,
+      rightsInheriting,
+      fdflags,
+      follow,
+      mode,
+      fdOut,
+    );
   }
   return wasiWriteResult(
     state,
     openInode(
       state.descriptors,
       state.opts.fs,
-      node,
+      node!,
       stat!.kind === "directory" ? "directory" : "file",
       oflags,
       fdflags,
@@ -551,4 +548,65 @@ function openResolvedPath(
     ),
     fdOut,
   );
+}
+
+/** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
+function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: number) {
+  if (stat === undefined) {
+    if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
+    return oflags & O_DIRECTORY ? EINVAL : undefined;
+  }
+  if (stat.kind === "symlink") return ELOOP;
+  if (stat.kind === "socket") return 60;
+  return undefined;
+}
+
+/** One atomic open that creates the file or opens the entry already there. */
+function openCreatedFile(
+  state: WasiState,
+  path: ResolvedPath,
+  oflags: number,
+  rightsBase: bigint,
+  rightsInheriting: bigint,
+  fdflags: number,
+  follow: boolean,
+  mode: number | undefined,
+  fdOut: number,
+): number {
+  const result = createFile(state, path, oflags, rightsBase, fdflags, follow, mode);
+  if (typeof result !== "number") return result.error;
+  const createdStat = state.opts.fs.stat(result);
+  if (createdStat.kind === "directory") {
+    state.opts.fs.release(result);
+    return EISDIR;
+  }
+  const opened = openInode(
+    state.descriptors,
+    state.opts.fs,
+    result,
+    "file",
+    oflags & ~O_TRUNC,
+    fdflags,
+    rightsBase,
+    rightsInheriting,
+    createdStat,
+    true,
+  );
+  if (opened < 0) state.opts.fs.release(result);
+  return wasiWriteResult(state, opened, fdOut);
+}
+
+function createFile(
+  state: WasiState,
+  path: ResolvedPath,
+  oflags: number,
+  rightsBase: bigint,
+  fdflags: number,
+  follow: boolean,
+  mode: number | undefined,
+): FileHandle | { error: number } {
+  const truncate = (oflags & O_TRUNC) !== 0;
+  const access = retainIntent(rightsBase, fdflags, truncate) ?? { access: "readwrite" as const };
+  const intent = { ...access, truncate, follow };
+  return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }

@@ -10,7 +10,6 @@ import {
   fileTimeNow,
   PROBE_PATH_LIMIT,
   type FileHandle,
-  type FileStat,
   type FileSystem,
   type FileTime,
   type ProbeKind,
@@ -52,12 +51,6 @@ export const FT_CHAR = 2;
 export const FT_DIR = 3;
 export const FT_FILE = 4;
 export const FT_SOCKET = 6;
-const FILETYPES: Readonly<Partial<Record<FileStat["kind"], number>>> = {
-  directory: FT_DIR,
-  symlink: 7,
-  socket: FT_SOCKET,
-};
-export const filetype = (kind: FileStat["kind"]) => FILETYPES[kind] ?? FT_FILE;
 
 // oflags / fdflags
 export const O_CREAT = 1;

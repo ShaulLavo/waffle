@@ -325,6 +325,28 @@ stop receipt. Pages then take one of two paths:
   callback as soon as the last proof retires the backing, so no `snapshot()` call is needed to
   release it. Bun has no Web Locks: there the owner issues no exit lock and keeps the old
   behavior.
+- Forged exit hints (fixed 2026-12-04). The exit-lock name is visible to every same-origin script
+  through `navigator.locks.query()`, so a guest could steal that lock and release it, and the owner
+  reused pages a live thread could still write. The grant is now only a hint. The owner also holds
+  two anchors per incarnation that the worker queues on before guest code, and the worker reports
+  its lock client id on its private port (`LifetimeAnchors`, `core/lifetime.ts`). Pages are reused
+  only once an anchor held before and after the owner's snapshot has no request of that client
+  queued on it, checked on every hint and every 2 s. A worker that starts after its incarnation
+  was closed refuses to run, so the owner no longer keeps a never-started member's exit lock, which
+  a guest could steal. Losing both anchors counts in `exitFailures` and the memory stays withheld.
+- Unidentified agents (fixed 2026-12-05). The worker ran guest code right after posting its client
+  id, and Firefox can deliver that report after the page stopped the worker, when the owner has
+  already closed the port. The owner then counted every client's queued anchor requests as the
+  agent's, so a guest that queued on both anchors and stayed kept the exit unproven. The worker
+  now waits for the owner's acknowledgement before guest code, so a member that reached guest code
+  always has its id known. One stopped before the owner read its id never ran guest code, but its
+  exit still counts every client's queued anchor requests and can stay unproven while another
+  script stays queued; its pages are withheld, never reused early. The wait ends when the startup
+  is cancelled or the owner closes the cells, and the cells are read again after the
+  acknowledgement. Tests: `a member's agent runs guest
+  code only once the owner has its client id`, `an agent stopped before the owner read its client
+  id never runs guest code`, and the `queue-anchors` browser case, which now queues before the
+  worker starts.
 - Dead handles (fixed 2026-11-17, after bun-wasm PR 900's flake). A region whose last live
   holder, pin and publication are gone loses its handle at once (`maybeFree`), as before PR 548;
   only its memory waits for the exit proof, counted in `quarantinedBytes` until `reuse` releases

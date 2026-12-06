@@ -124,10 +124,11 @@ export async function createProgramTestRoot(runtime: Runtime) {
         env: request.env,
         cwd: request.cwd,
         job: -1,
-        fds: [0, 1, 2].map((fd) => ({
-          child: fd,
-          parent: fd === 0 ? (input ?? fd) : fd === 1 ? stdoutFd : fd,
-        })),
+        fds: [
+          { child: 0, parent: input ?? 0 },
+          { child: 1, parent: stdoutFd },
+          { child: 2, parent: 2 },
+        ],
       });
       return child;
     } finally {

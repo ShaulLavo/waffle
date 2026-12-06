@@ -1,4 +1,4 @@
-import { expect, expectTypeOf, test } from "bun:test";
+import { expect, expectTypeOf, setDefaultTimeout, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/adapter/worker";
@@ -21,6 +21,9 @@ import { ProcessError as TypesError, ProcessErrno as TypesErrno } from "../proc/
 import { ProcessError as PublicError, ProcessErrno as PublicErrno } from "../proc/index.ts";
 import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
 import { isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const root = resolve(import.meta.dir, "..");
 

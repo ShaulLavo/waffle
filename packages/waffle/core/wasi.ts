@@ -49,6 +49,7 @@ import {
   type Stream,
 } from "./descriptors.js";
 import { memoryViews } from "./memory-views.js";
+import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
@@ -82,7 +83,6 @@ import {
   RIGHTS_TTY,
   SUCCESS,
   encoder,
-  filetype,
   followsFinal,
   getRandomValues,
   isSupportedClock,
@@ -131,6 +131,9 @@ export class WasiExit extends ExecutionUnwind {
   }
 }
 
+/** `runtime_fs` functions by import name. */
+export type FilesystemImports = Record<string, (...args: never[]) => number>;
+
 export class Wasi {
   /**
    * Host-ABI calls the guest makes through `sock_send` on HOST_CALL_FD (net/trampoline.ts,
@@ -138,7 +141,8 @@ export class Wasi {
    */
   hostCall: ((slot: number, args: number[]) => number) | null = null;
   readonly descriptors = new DescriptorTable();
-  private readonly state: WasiState;
+  readonly state: WasiState;
+  private readonly filesystem: Readonly<FilesystemImports>;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
@@ -246,6 +250,29 @@ export class Wasi {
     if (opts.fs.locks) {
       this.descriptors.setOnClose((closed) => releasePosixHandle(this.state, closed.resource));
     }
+    const state = this.state;
+    this.filesystem = Object.freeze({
+      path_open_cooperative: pathOpenCooperative.bind(null, state),
+      fd_reopen_alias: reopenAlias.bind(null, state),
+      path_permissions_get: pathPermissions.bind(null, state),
+      path_filestat_set_mode: pathSetMode.bind(null, state),
+      fd_filestat_set_mode: this.descriptorCall(
+        RIGHT_FD_FILESTAT_SET_MODE,
+        (resource, mode: number) => {
+          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
+          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
+        },
+      ),
+      path_realpath: pathRealpath.bind(null, state),
+      path_probe: pathProbe.bind(null, state),
+      watch_open: watchOpen.bind(null, state),
+      watch_ready: () => (state.watches?.ready() ? 1 : 0),
+      watch_read: watchRead.bind(null, state),
+      watch_next: watchNext.bind(null, state),
+      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
+      fd_flock: fdFlock.bind(null, state),
+      fd_lock: fdLock.bind(null, state),
+    });
   }
 
   private openFileAt(
@@ -338,6 +365,22 @@ export class Wasi {
     return this.hostWrite(fd, iovs, count, nwritten);
   }
 
+  /** Serve `runtime_fs` imports beyond core's, such as the libc profile (core/wasi/libc-profile.ts). */
+  extendFilesystem(entries: FilesystemImports): void {
+    this.extension = entries;
+  }
+
+  /** Whether `module` imports a `runtime_fs` name that neither core nor an extension serves. */
+  needsFilesystemExtension(module: WebAssembly.Module): boolean {
+    const extension = this.extension;
+    return WebAssembly.Module.imports(module).some(
+      (imp) =>
+        imp.module === "runtime_fs" &&
+        !Object.hasOwn(this.filesystem, imp.name) &&
+        !(extension && Object.hasOwn(extension, imp.name)),
+    );
+  }
+
   /** Link preview1, inode permission queries and explicit adapter imports, including memory. */
   imports(
     module: WebAssembly.Module,
@@ -348,29 +391,7 @@ export class Wasi {
     },
   ): WebAssembly.Imports {
     const impl: Record<string, (...args: never[]) => number | void> = this.functions();
-    const state = this.state;
-    const filesystem: Record<string, (...args: never[]) => number> = {
-      path_open_cooperative: pathOpenCooperative.bind(null, state),
-      fd_reopen_alias: reopenAlias.bind(null, state),
-      path_permissions_get: pathPermissions.bind(null, state),
-      path_filestat_set_mode: pathSetMode.bind(null, state),
-      fd_filestat_set_mode: this.descriptorCall(
-        RIGHT_FD_FILESTAT_SET_MODE,
-        (resource, mode: number) => {
-          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
-          return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
-        },
-      ),
-      path_realpath: pathRealpath.bind(null, state),
-      path_probe: pathProbe.bind(null, state),
-      watch_open: watchOpen.bind(null, state),
-      watch_ready: () => (state.watches?.ready() ? 1 : 0),
-      watch_read: watchRead.bind(null, state),
-      watch_next: watchNext.bind(null, state),
-      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
-      fd_flock: fdFlock.bind(null, state),
-      fd_lock: fdLock.bind(null, state),
-    };
+    const filesystem = this.filesystem;
     const resolveSuppliedNamespace = (moduleName: string) => {
       if (
         (moduleName === "env" || moduleName === "GOT.mem" || moduleName === "GOT.func") &&
@@ -383,10 +404,12 @@ export class Wasi {
       }
       return undefined;
     };
+    const extension = this.extension;
     const resolveImport = (imp: WebAssembly.ModuleImportDescriptor) => {
       if (imp.module === "runtime_fs" && imp.kind === "function") {
-        return Object.hasOwn(filesystem, imp.name)
-          ? this.wrap(imp.name, filesystem[imp.name]!)
+        if (Object.hasOwn(filesystem, imp.name)) return this.wrap(imp.name, filesystem[imp.name]!);
+        return extension && Object.hasOwn(extension, imp.name)
+          ? this.wrap(imp.name, extension[imp.name]!)
           : undefined;
       }
       if (imp.module === "wasi_snapshot_preview1" && imp.kind === "function") {
@@ -440,6 +463,15 @@ export class Wasi {
 
   private view(): DataView {
     return this.state.memory.view();
+  }
+
+  private statWriter?: DataViewFilestatWriter;
+  private extension?: FilesystemImports;
+
+  /** The one filestat writer, pointed at the current memory view. */
+  private filestatWriter(): DataViewFilestatWriter {
+    const view = this.view();
+    return this.statWriter?.at(view) ?? (this.statWriter = new DataViewFilestatWriter(view));
   }
 
   private bytes(): Uint8Array {
@@ -547,16 +579,64 @@ export class Wasi {
     releaseUninheritedPosixLocks(this.state, keptFds);
   }
 
-  private writeFilestat(ptr: number, node: FileStat | null, streamType = FT_CHAR): void {
-    const view = this.view();
-    view.setBigUint64(ptr, 0n, true); // dev
-    view.setBigUint64(ptr + 8, BigInt(node?.ino ?? 0), true);
-    view.setUint8(ptr + 16, node ? filetype(node.kind) : streamType);
-    view.setBigUint64(ptr + 24, BigInt(node?.nlink ?? 1), true); // nlink
-    view.setBigUint64(ptr + 32, BigInt(node?.size ?? 0), true);
-    view.setBigUint64(ptr + 40, node?.atime ?? 0n, true);
-    view.setBigUint64(ptr + 48, node?.mtime ?? 0n, true);
-    view.setBigUint64(ptr + 56, node?.ctime ?? 0n, true);
+  /** Write `record` for a descriptor (docs/host-abi.md). */
+  fdFilestat(resource: Resource, ptr: number, record: FilestatRecord): number {
+    ptr >>>= 0;
+    if (ptr + record.bytes > this.bytes().length) return EFAULT;
+    const encode = record.encode;
+    if (resource.kind === "device" && resource.virtualFile) {
+      encode(this.filestatWriter(), ptr, this.virtualMachineIdStat(), FT_CHAR);
+      return SUCCESS;
+    }
+    let streamType = FT_CHAR;
+    if (resource.kind === "pipe") streamType = 0;
+    else if (resource.kind === "socket") streamType = FT_SOCKET;
+    const node =
+      resource.kind === "file" || resource.kind === "directory"
+        ? this.opts.fs.stat(resource.handle)
+        : null;
+    encode(this.filestatWriter(), ptr, node, streamType);
+    return SUCCESS;
+  }
+
+  /** Write `record` for a path beneath a directory descriptor. */
+  pathFilestat(
+    fd: number,
+    flags: number,
+    ptr: number,
+    len: number,
+    buf: number,
+    record: FilestatRecord,
+  ): number {
+    const entry = this.descriptors.get(fd);
+    if (!entry) return EBADF;
+    if (entry.resource.kind !== "directory") return ENOTDIR;
+    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+    buf >>>= 0;
+    if (buf + record.bytes > this.bytes().length) return EFAULT;
+    const encode = record.encode;
+    const name = wasiReadPathname(this.state, ptr, len);
+    const follow = followsFinal(lookupFlags(flags), name);
+    const path = this.opts.fs.resolve(entry.resource.handle, name, follow, wasiRooted(this.state));
+    if (typeof path === "number" || path.node === undefined) {
+      if (typeof path === "number" && path !== ENOENT) return path;
+      const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
+      if (typeof virtual === "number") return virtual;
+      if (virtual !== "machine-id") return ENOENT;
+      encode(this.filestatWriter(), buf, this.virtualMachineIdStat(), FT_CHAR);
+      return SUCCESS;
+    }
+    encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR);
+    return SUCCESS;
+  }
+
+  /** Create a directory asking `mode`, or Preview 1's default without one. */
+  createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
+    const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
+    if (typeof path === "number") return path;
+    if (path.node !== undefined) return EEXIST;
+    const result = this.opts.fs.create(path, "directory", false, undefined, mode);
+    return typeof result === "number" ? SUCCESS : result.error;
   }
 
   private setTimes(handle: FileHandle, atim: bigint, mtim: bigint, flags: number): number {
@@ -611,7 +691,7 @@ export class Wasi {
     });
   }
 
-  private descriptorCall<Args extends unknown[]>(
+  descriptorCall<Args extends unknown[]>(
     right: bigint,
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
@@ -745,23 +825,9 @@ export class Wasi {
         entry.rightsInheriting = inheriting;
         return SUCCESS;
       },
-      fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) => {
-        if (resource.kind === "device" && resource.virtualFile) {
-          this.writeFilestat(ptr, this.virtualMachineIdStat());
-          return SUCCESS;
-        }
-        let streamType = FT_CHAR;
-        if (resource.kind === "pipe") streamType = 0;
-        else if (resource.kind === "socket") streamType = FT_SOCKET;
-        this.writeFilestat(
-          ptr,
-          resource.kind === "file" || resource.kind === "directory"
-            ? this.opts.fs.stat(resource.handle)
-            : null,
-          streamType,
-        );
-        return SUCCESS;
-      }),
+      fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
+        this.fdFilestat(resource, ptr, PREVIEW1_FILESTAT),
+      ),
       fd_filestat_set_size: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_SIZE,
         (resource, size: bigint) => {
@@ -937,39 +1003,10 @@ export class Wasi {
         },
       ),
 
-      path_create_directory: (fd: number, ptr: number, len: number) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
-        if (typeof path === "number") return path;
-        if (path.node !== undefined) return EEXIST;
-        const result = this.opts.fs.create(path, "directory");
-        return typeof result === "number" ? SUCCESS : result.error;
-      },
-      path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) => {
-        const entry = this.descriptors.get(fd);
-        if (!entry) return EBADF;
-        if (entry.resource.kind !== "directory") return ENOTDIR;
-        if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-        buf >>>= 0;
-        if (buf + 64 > this.bytes().length) return EFAULT;
-        const name = wasiReadPathname(this.state, ptr, len);
-        const follow = followsFinal(lookupFlags(flags), name);
-        const path = this.opts.fs.resolve(
-          entry.resource.handle,
-          name,
-          follow,
-          wasiRooted(this.state),
-        );
-        if (typeof path === "number" || path.node === undefined) {
-          if (typeof path === "number" && path !== ENOENT) return path;
-          const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
-          if (typeof virtual === "number") return virtual;
-          if (virtual !== "machine-id") return ENOENT;
-          this.writeFilestat(buf, this.virtualMachineIdStat());
-          return SUCCESS;
-        }
-        this.writeFilestat(buf, this.opts.fs.stat(path.node));
-        return SUCCESS;
-      },
+      path_create_directory: (fd: number, ptr: number, len: number) =>
+        this.createDirectory(fd, ptr, len),
+      path_filestat_get: (fd: number, flags: number, ptr: number, len: number, buf: number) =>
+        this.pathFilestat(fd, flags, ptr, len, buf, PREVIEW1_FILESTAT),
       path_filestat_set_times: (
         fd: number,
         flags: number,

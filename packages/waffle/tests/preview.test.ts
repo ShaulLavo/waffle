@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { PreviewRouter, type PreviewServer } from "../browser/preview";
+import { isBodylessPreviewResponse, isPreviewFramingHeader } from "../browser/preview-protocol";
 import {
   activated,
   createPreviewServiceWorker,
@@ -340,6 +341,55 @@ test("server errors before and after response headers settle the response or str
   await expect(streamed!.text()).rejects.toThrow("interrupted");
 });
 
+test("isPreviewFramingHeader matches framing headers case-insensitively and passes others through", () => {
+  for (const name of [
+    "connection",
+    "Connection",
+    "CONNECTION",
+    "keep-alive",
+    "Keep-Alive",
+    "transfer-encoding",
+    "Transfer-Encoding",
+    "content-length",
+    "Content-Length",
+  ])
+    expect(isPreviewFramingHeader(name)).toBe(true);
+  for (const name of [
+    "content-type",
+    "set-cookie",
+    "x-custom",
+    "upgrade",
+    "host",
+    "cache-control",
+    "",
+  ])
+    expect(isPreviewFramingHeader(name)).toBe(false);
+});
+
+test("isBodylessPreviewResponse matches HEAD and null-body statuses", () => {
+  for (const [method, status] of [
+    ["HEAD", 200],
+    ["HEAD", 404],
+    ["HEAD", 500],
+    ["GET", 101],
+    ["GET", 103],
+    ["GET", 204],
+    ["GET", 205],
+    ["GET", 304],
+    ["POST", 204],
+  ] as const)
+    expect(isBodylessPreviewResponse(method, status)).toBe(true);
+  for (const [method, status] of [
+    ["GET", 200],
+    ["GET", 201],
+    ["GET", 404],
+    ["GET", 500],
+    ["POST", 200],
+    ["head", 200],
+  ] as const)
+    expect(isBodylessPreviewResponse(method, status)).toBe(false);
+});
+
 test("unusable status and mixed-case framing headers do not escape the response bridge", async () => {
   const invalid = scriptedWorker((_ask, reply) => {
     reply.postMessage({ type: "head", status: 999, statusText: "Invalid", headers: [] });
@@ -358,13 +408,15 @@ test("unusable status and mixed-case framing headers do not escape the response 
         ["Content-Length", "123"],
         ["Transfer-Encoding", "chunked"],
         ["Connection", "close"],
+        ["Keep-Alive", "timeout=5"],
+        ["X-Custom", "kept"],
       ],
     });
     reply.postMessage({ type: "end" });
     reply.close();
   });
   const decoded = await framed.fetch(new Request(`${scope}8123/`), "");
-  expect(Array.from(decoded!.headers)).toEqual([]);
+  expect(Array.from(decoded!.headers)).toEqual([["x-custom", "kept"]]);
   expect(await decoded?.text()).toBe("");
 });
 

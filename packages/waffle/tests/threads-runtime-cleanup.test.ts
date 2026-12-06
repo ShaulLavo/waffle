@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import { cleanupThreadRuntime } from "./threads-runtime-cleanup.js";
 
+useGlobalWorkerRestore();
+
 test("teardown restores the Worker and releases its observer after cleanup failures", async () => {
-  const NativeWorker = globalThis.Worker;
   let retained: WebAssembly.Memory | undefined = new WebAssembly.Memory({ initial: 1 });
   const events: string[] = [];
-  globalThis.Worker = class extends NativeWorker {};
+  const restoreWorker = swapGlobalWorker(class extends realGlobalWorker {});
   try {
     await expect(
       cleanupThreadRuntime({
@@ -37,7 +43,7 @@ test("teardown restores the Worker and releases its observer after cleanup failu
         ],
         restore: () => {
           retained = undefined;
-          globalThis.Worker = NativeWorker;
+          restoreWorker();
           events.push("restore");
         },
       }),
@@ -51,8 +57,8 @@ test("teardown restores the Worker and releases its observer after cleanup failu
       "restore",
     ]);
     expect(retained).toBeUndefined();
-    expect(globalThis.Worker).toBe(NativeWorker);
+    expect(globalThis.Worker).toBe(realGlobalWorker);
   } finally {
-    globalThis.Worker = NativeWorker;
+    restoreWorker();
   }
 });

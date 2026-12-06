@@ -57,7 +57,7 @@ export class SpawnHost {
   }
 
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
-  private attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): void {
+  private async attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): Promise<void> {
     const { supervisor, processTable, dispatcher } = this.kernel;
     // A lane id already attached belongs to another request: refuse it and leave it untouched.
     if (supervisor.hasLane(req.laneId)) {
@@ -67,7 +67,10 @@ export class SpawnHost {
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
-      dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: proc.caller });
+      await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
+        caller: proc.caller,
+        generation: req.generation,
+      });
       proc.pendingPort = undefined;
     } catch (err) {
       supervisor.releaseLane(req.laneId);
@@ -79,8 +82,7 @@ export class SpawnHost {
   /** The lane id is the tag of every record the lane clones. */
   private attachAuthority(laneId: number, sab: SharedArrayBuffer): void {
     const { supervisor, dispatcher } = this.kernel;
-    if (supervisor.hasLane(laneId)) throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
-    const admitted = supervisor.registerExternalLane(laneId, sab);
+    const admitted = supervisor.registerAuthorityLane(laneId, sab);
     try {
       dispatcher.attachAuthorityLane(admitted.view, (request) => this.handle(request, laneId));
     } catch (err) {

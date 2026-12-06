@@ -7,11 +7,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
 import { collectPackageSpdxClosure } from "./program-license-closure.ts";
+import { wasiLibcNotices } from "./program-notices.ts";
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
@@ -46,6 +49,51 @@ function sha256(bytes: Uint8Array | string): string {
 
 function git(root: string, args: string[]): string {
   return execFileSync("git", ["-C", root].concat(args), { encoding: "utf8" }).trim();
+}
+
+/**
+ * Build Git's shipped files in an extracted source archive, with the checkout's esbuild as the
+ * compiler, since the archive holds sources and not the compiler.
+ */
+function rebuildGitFromArchive(
+  gitDir: string,
+  root: string,
+  artifacts: readonly { readonly path: string }[],
+): Record<string, Buffer> {
+  const pkg = resolve(root, "repo/packages/git");
+  symlinkSync(
+    realpathSync(resolve(gitDir, "node_modules/esbuild")),
+    resolve(pkg, "node_modules/esbuild"),
+  );
+  execFileSync("node", ["scripts/build-git.ts"], { cwd: pkg, timeout: 120_000 });
+  execFileSync("node", ["scripts/git-notices.ts"], { cwd: pkg, timeout: 120_000 });
+  return Object.fromEntries(artifacts.map(({ path }) => [path, readFileSync(resolve(pkg, path))]));
+}
+
+/** Re-seal a source archive after a test edits its entries and manifest, as a forger would. */
+function resealSourceArchive(
+  entries: Map<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  receipt: CorrespondingSourceReceipt,
+): { readonly outer: Buffer; readonly receipt: CorrespondingSourceReceipt } {
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  entries.set("source-manifest.json", manifestBytes);
+  const outer = createDeterministicTarGz(
+    Array.from(entries, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+  );
+  const sha = sha256(outer);
+  const filename = sourceArchiveFilename(manifest.packageName, sha);
+  return {
+    outer,
+    receipt: {
+      ...receipt,
+      filename,
+      url: `${receipt.url.slice(0, receipt.url.lastIndexOf("/") + 1)}${filename}`,
+      bytes: outer.length,
+      sha256: sha,
+      manifestSha256: sha256(manifestBytes),
+    },
+  };
 }
 
 describe("content-addressed corresponding source archive", () => {
@@ -286,7 +334,7 @@ describe("content-addressed corresponding source archive", () => {
     ).toThrow(/corresponding source has no build inputs/);
   });
 
-  test("real git corresponding-source archive packs all 56 npm dependency archives and rejects spoofed nested tarballs", () => {
+  test("real git corresponding-source archive packs the 40 bundled npm packages, rebuilds the shipped bundles from them and rejects spoofed nested tarballs", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-source-packed");
     mkdirSync(packed, { recursive: true });
@@ -303,8 +351,16 @@ describe("content-addressed corresponding source archive", () => {
       manifest,
       artifacts: [],
       inBaseClosure: false,
-      allowCopyleftFamilies: new Set(),
+      allowCopyleftFamilies: new Set(["git"]),
     });
+    const declared: string[] = JSON.parse(
+      readFileSync(resolve(gitDir, "package-artifacts.json"), "utf8"),
+    ).files;
+    const artifacts = declared.toSorted().map((path) => {
+      const bytes = readFileSync(resolve(gitDir, path));
+      return { path, bytes: bytes.length, sha256: sha256(bytes) };
+    });
+    expect(artifacts.length).toBe(4);
     const outDir = resolve(scratch, "git-source-out");
     const receipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -315,7 +371,7 @@ describe("content-addressed corresponding source archive", () => {
       packedRoot: packed,
       manifest,
       spdx,
-      artifacts: [],
+      artifacts,
       destinationDir: outDir,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
     });
@@ -324,7 +380,7 @@ describe("content-addressed corresponding source archive", () => {
       archivePath,
       "@waffle-os/git",
       receipt,
-      [],
+      artifacts,
       spdx,
       {
         repoRoot: repository,
@@ -332,7 +388,35 @@ describe("content-addressed corresponding source archive", () => {
       },
     );
     const npmArchives = verified.dependencyArchives.filter((item) => item.ecosystem === "npm");
-    expect(npmArchives.length).toBe(56);
+    expect(npmArchives.length).toBe(40);
+
+    // Of a bundled package, the archive holds only what the build reads, its manifests among
+    // them: not isomorphic-git's UMD bundle or source maps, whose code includes clean-git-ref
+    // and crc-32.
+    const outer = readDeterministicTarGz(readFileSync(archivePath));
+    const isomorphicGit = npmArchives.find((item) => item.name === "isomorphic-git")!;
+    expect(
+      Array.from(readDeterministicTarGz(outer.get(isomorphicGit.path)!).keys()).sort(),
+    ).toEqual(
+      [
+        "LICENSE.md",
+        "http/node/package.json",
+        "http/web/package.json",
+        "index.cjs",
+        "index.js",
+        "managers/index.cjs",
+        "managers/index.js",
+        "models/index.cjs",
+        "models/index.js",
+        "package.json",
+      ].map((file) => `isomorphic-git-1.44.5/${file}`),
+    );
+
+    // The archive holds upstream isomorphic-git, not the patched copy the bundles were built
+    // from, and its build scripts rebuild all four shipped files from it, outside this checkout.
+    reconstructFromSourceArchive(archivePath, "@waffle-os/git", receipt, artifacts, (root) =>
+      rebuildGitFromArchive(gitDir, root, artifacts),
+    );
 
     // Negative gate: replacing a nested npm .tar.gz with spoofed package.json and recomputing all outer hashes fails closed.
     const entries = readDeterministicTarGz(readFileSync(archivePath));
@@ -371,8 +455,118 @@ describe("content-addressed corresponding source archive", () => {
       manifestSha256: sha256(forgedManifestBytes),
     };
     expect(() =>
-      verifyCorrespondingSourceBytes(forgedOuter, "@waffle-os/git", forgedReceipt, [], spdx),
+      verifyCorrespondingSourceBytes(forgedOuter, "@waffle-os/git", forgedReceipt, artifacts, spdx),
     ).toThrow(/nested npm name mismatch/);
+
+    // The archived isomorphic-git entry files still carry ZenFS's LGPL-3.0-or-later path.join,
+    // so the archive carries LGPL-3.0's and GPL-3.0's texts, and refuses to verify without them.
+    expect(
+      (verified.sourceLicenseTexts ?? []).map(({ path, sha256, spdx: ids }) => [path, sha256, ids]),
+    ).toEqual([
+      [
+        "licenses/source/LGPL-3.0.txt",
+        "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+        ["LGPL-3.0-only", "LGPL-3.0-or-later"],
+      ],
+      [
+        "licenses/source/GPL-3.0.txt",
+        "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        ["GPL-3.0-only", "GPL-3.0-or-later"],
+      ],
+    ]);
+    // Readback binds the texts to the pins in the archived source-licenses.json, with or without
+    // a checkout: dropping GPL-3.0 alone, or replacing it with other bytes, fails even when the
+    // manifest and every outer hash are rewritten to match.
+    const checkout = { repoRoot: repository, sourceDirectory: "packages/git" };
+    const gplPath = "licenses/source/GPL-3.0.txt";
+    const withoutGpl = readDeterministicTarGz(readFileSync(archivePath));
+    withoutGpl.delete(gplPath);
+    const dropped = resealSourceArchive(withoutGpl, {
+      ...verified,
+      sourceLicenseTexts: verified.sourceLicenseTexts!.filter((text) => text.path !== gplPath),
+    }, receipt);
+    const alteredGpl = Buffer.concat([outer.get(gplPath)!, Buffer.from("\n")]);
+    const altered = resealSourceArchive(
+      readDeterministicTarGz(readFileSync(archivePath)).set(gplPath, alteredGpl),
+      {
+        ...verified,
+        sourceLicenseTexts: verified.sourceLicenseTexts!.map((text) =>
+          text.path === gplPath
+            ? { ...text, bytes: alteredGpl.length, sha256: sha256(alteredGpl) }
+            : text,
+        ),
+      },
+      receipt,
+    );
+    for (const forged of [dropped, altered]) {
+      for (const context of [undefined, checkout]) {
+        expect(() =>
+          verifyCorrespondingSourceBytes(
+            forged.outer,
+            "@waffle-os/git",
+            forged.receipt,
+            artifacts,
+            spdx,
+            context,
+          ),
+        ).toThrow(/manifest\.sourceLicenseTexts differs from source-licenses\.json/);
+      }
+    }
+
+    // Every licence marker in a comment of an archived npm script needs a licence the closure or
+    // a source licence text covers; a marker in a string, or a free-form @license notice, is not
+    // one. Each case adds one file to the archived isomorphic-git.
+    const withScripts = (files: Record<string, string>) => {
+      const nested = readDeterministicTarGz(outer.get(isomorphicGit.path)!);
+      for (const [file, text] of Object.entries(files))
+        nested.set(`isomorphic-git-1.44.5/${file}`, Buffer.from(text));
+      const repacked = createDeterministicTarGz(
+        Array.from(nested, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+      );
+      const forged = resealSourceArchive(
+        readDeterministicTarGz(readFileSync(archivePath)).set(isomorphicGit.path, repacked),
+        {
+          ...verified,
+          dependencyArchives: verified.dependencyArchives.map((item) =>
+            item.path === isomorphicGit.path
+              ? { ...item, bytes: repacked.length, sha256: sha256(repacked) }
+              : item,
+          ),
+        },
+        receipt,
+      );
+      return () =>
+        verifyCorrespondingSourceBytes(forged.outer, "@waffle-os/git", forged.receipt, artifacts, spdx);
+    };
+    const apache = "SPDX-License-Identifier: Apache-2.0";
+    const marked = {
+      "extra/spaced.cjs": `/* ${apache} */\nmodule.exports = 1;\n`,
+      "extra/spaced.mjs": `// ${apache}\nexport default 1;\n`,
+      "extra/typed.ts": `// ${apache}\nexport const one: number = 1;\n`,
+      "extra/compact.min.js": "/*!SPDX-License-Identifier:Apache-2.0*/var a=1;",
+      "extra/tagged.js": "/** @license Apache-2.0 */\nexport default 1;\n",
+      "extra/division.js": "obj.while()/2/*!SPDX-License-Identifier:Apache-2.0*/;\n",
+    };
+    for (const [file, text] of Object.entries(marked)) {
+      expect(withScripts({ [file]: text })).toThrow(
+        new RegExp(`${file.replaceAll(".", "\\.")} carries code marked Apache-2\\.0, and the archive has no licence text for it`),
+      );
+    }
+    expect(withScripts({ "extra/beerware.js": "/*! @license Beerware */\nexport default 1;\n" })).toThrow(
+      /extra\/beerware\.js carries code marked Beerware: no permitted SPDX branch/,
+    );
+    expect(withScripts({ "extra/broken.js": "export const = ;\n" })).toThrow(
+      /extra\/broken\.js does not parse, so its licence comments cannot be read/,
+    );
+    expect(
+      withScripts({
+        "extra/string.js": `export const marker = "${apache}";\n`,
+        "extra/notice.js": "/*! @license React v17.0.2 */\nexport default 1;\n",
+        "extra/versioned-notice.js": "/*! @license React-17.0.2 */\nexport default 1;\n",
+        "extra/regex.js": `if(x){}/[/*] ${apache}*/.test(x);\n`,
+        "extra/text.jsx": `export const p = <p>// ${apache}</p>;\n`,
+      })(),
+    ).toMatchObject({ packageName: "@waffle-os/git" });
   }, 60_000);
 
   test("real sed corresponding-source archive retains locales and vendored Cargo crates and rejects spoofed nested crates", () => {
@@ -390,7 +584,10 @@ describe("content-addressed corresponding source archive", () => {
         ? readFileSync(sedWasmPath)
         : Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/sed.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# sed notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# sed notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -557,7 +754,10 @@ describe("content-addressed corresponding source archive", () => {
     }
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/echo.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# coreutils notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# coreutils notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/echo.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -628,7 +828,31 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
       true,
     );
-    expect(manifest.toolchain.wasiSdk?.commandCwdPatchSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-wiring.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/command-cwd-startup.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/process-descriptors.patch")).toBe(
+      true,
+    );
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-descriptors.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-modes.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-modes.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-wiring.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),
     ).toBe(true);
@@ -669,7 +893,7 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(/missing Cargo workspace member packages\/findutils\/Cargo\.toml/);
 
-    // Negative gate: tampering manifest.toolchain.wasiSdk.commandCwdPatchSha256 fails closed even with recomputed hashes.
+    // Negative gate: tampering a patch's manifest.toolchain.wasiSdk.patchSha256 fails closed even with recomputed hashes.
     const tamperedSdkEntries = readDeterministicTarGz(readFileSync(archivePath));
     const tamperedSdkManifest: CorrespondingSourceManifest = {
       ...manifest,
@@ -677,7 +901,10 @@ describe("content-addressed corresponding source archive", () => {
         ...manifest.toolchain,
         wasiSdk: {
           ...manifest.toolchain.wasiSdk!,
-          commandCwdPatchSha256: "0".repeat(64),
+          patchSha256: {
+            ...manifest.toolchain.wasiSdk!.patchSha256,
+            "patches/wasi-libc/command-cwd-startup.patch": "0".repeat(64),
+          },
         },
       },
     };
@@ -703,7 +930,9 @@ describe("content-addressed corresponding source archive", () => {
         artifacts,
         spdx,
       ),
-    ).toThrow(/wasiSdk\.commandCwdPatchSha256 differs from archived command-cwd-startup\.patch/);
+    ).toThrow(
+      /wasiSdk\.patchSha256 differs from archived patches\/wasi-libc\/command-cwd-startup\.patch/,
+    );
 
     // Prove offline root-workspace Cargo metadata succeeds with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "coreutils-empty-cargo");
@@ -749,6 +978,7 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(diffDir, "LICENSE.gnu"), resolve(packed, "LICENSE.gnu"));
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/diff.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [
       { path: "dist/diff.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
     ];
@@ -888,7 +1118,10 @@ describe("content-addressed corresponding source archive", () => {
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/sha256sum.wasm"), wasmBytes);
     writeFileSync(resolve(packed, "dist/sum.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), "# coreutils notices\nMIT\n");
+    writeFileSync(
+      resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"),
+      `# coreutils notices\nMIT\n${wasiLibcNotices()}`,
+    );
     const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
     const artifacts = [
       { path: "dist/sha256sum.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -1197,7 +1430,7 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(rgDir, "LICENSE.integration"), resolve(packed, "LICENSE.integration"));
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/rg.wasm"), wasmBytes);
-    writeFileSync(resolve(packed, "dist/rg.NOTICES.txt"), "# ripgrep notices\nMIT\n");
+    writeFileSync(resolve(packed, "dist/rg.NOTICES.txt"), `# ripgrep notices\nMIT\n${wasiLibcNotices()}`);
     const noticeBytes = readFileSync(resolve(packed, "dist/rg.NOTICES.txt"));
     const artifacts = [
       { path: "dist/rg.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
@@ -1526,4 +1759,400 @@ describe("content-addressed corresponding source archive", () => {
       sha256("// historical optimize v1\n"),
     );
   });
+
+  test("corresponding source verification rejects bogus Cargo/repo/tools license refs and duplicate components", () => {
+    const rewriteSpdxArchive = (
+      packageName: string,
+      archivePath: string,
+      receipt: CorrespondingSourceReceipt,
+      mutateSpdx: (spdx: CorrespondingSourceManifest["spdx"]) => CorrespondingSourceManifest["spdx"],
+    ) => {
+      const { files, symlinks } = readDeterministicTarGzEntries(
+        readFileSync(archivePath),
+        "tamper-fixture",
+      );
+      const rawManifest = files.get("source-manifest.json")!;
+      const manifest = JSON.parse(rawManifest.toString("utf8")) as CorrespondingSourceManifest;
+      const nextSpdx = mutateSpdx(manifest.spdx);
+      const nextManifestBytes = Buffer.from(
+        `${JSON.stringify({ ...manifest, spdx: nextSpdx }, null, 2)}\n`,
+        "utf8",
+      );
+      const fileEntries: TarEntry[] = Array.from(files, ([path, bytes]) => ({
+        path,
+        bytes: path === "source-manifest.json" ? nextManifestBytes : bytes,
+        mode: 0o644,
+      }));
+      const symlinkEntries: TarEntry[] = Array.from(symlinks, ([path, linkname]) => ({
+        path,
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        linkname,
+      }));
+      const rebuilt = createDeterministicTarGz(fileEntries.concat(symlinkEntries));
+      const nextSha = sha256(rebuilt);
+      const nextFilename = sourceArchiveFilename(packageName, nextSha);
+      const nextReceipt: CorrespondingSourceReceipt = {
+        ...receipt,
+        filename: nextFilename,
+        url: receipt.url.replace(receipt.filename, nextFilename),
+        bytes: rebuilt.length,
+        sha256: nextSha,
+        manifestSha256: sha256(nextManifestBytes),
+      };
+      return { rebuilt, nextReceipt, nextSpdx };
+    };
+
+    // 1. Cargo dependency license refs (cargo/..., packages/..., tools/licenses/...) and duplicates.
+    const sedDir = resolve(repository, "packages/sed");
+    const sedPacked = resolve(scratch, "sed-ref-check-packed");
+    mkdirSync(resolve(sedPacked, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(sedPacked, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(sedPacked, "dist/sed.wasm"), wasmBytes);
+    writeFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const noticeBytes = readFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"));
+    const sedArtifacts = [
+      { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const commit = git(repository, ["rev-parse", "HEAD"]);
+    const sedTree = git(repository, ["rev-parse", "HEAD:packages/sed"]);
+    const sedManifest = JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8"));
+    const sedSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      artifacts: sedArtifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const sedOutDir = resolve(scratch, "sed-ref-check-out");
+    const sedReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      sourceDirectory: "packages/sed",
+      sourceCommit: commit,
+      sourceTree: sedTree,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      spdx: sedSpdx,
+      artifacts: sedArtifacts,
+      destinationDir: sedOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const sedArchive = resolve(sedOutDir, sedReceipt.filename);
+    const externalCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith(`cargo/${item.name}-${item.version}/`)),
+    )!;
+    const localCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("packages/")),
+    )!;
+    const pinnedCrate = sedSpdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("tools/licenses/")),
+    )!;
+    const verifyTamperedSed = (
+      mutateSpdx: (spdx: CorrespondingSourceManifest["spdx"]) => CorrespondingSourceManifest["spdx"],
+    ) => {
+      const { rebuilt, nextReceipt, nextSpdx } = rewriteSpdxArchive(
+        "@waffle-os/sed",
+        sedArchive,
+        sedReceipt,
+        mutateSpdx,
+      );
+      return verifyCorrespondingSourceBytes(rebuilt, "@waffle-os/sed", nextReceipt, sedArtifacts, nextSpdx);
+    };
+
+    const replaceRefs = (
+      spdx: CorrespondingSourceManifest["spdx"],
+      targetName: string,
+      licenseTexts: { path: string; sha256: string }[],
+    ) => ({
+      ...spdx,
+      components: spdx.components.map((item) =>
+        item.role === "cargo-dependency" && item.name === targetName
+          ? { ...item, licenseTexts }
+          : item,
+      ),
+    });
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, externalCrate.name, [
+          { path: `cargo/${externalCrate.name}-${externalCrate.version}/MISSING.txt`, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, externalCrate.name, [
+          { path: externalCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: `cargo/${localCrate.name}-${localCrate.version}/MISSING.txt`, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text cargo\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: "packages/sed/MISSING.txt", sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text packages\/sed\/MISSING\.txt/);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, localCrate.name, [
+          { path: localCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: packages\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, pinnedCrate.name, [
+          { path: "tools/licenses/MISSING.txt", sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source missing .* license text tools\/licenses\/MISSING\.txt/);
+
+    expect(() =>
+      verifyTamperedSed((spdx) =>
+        replaceRefs(spdx, pinnedCrate.name, [
+          { path: pinnedCrate.licenseTexts[0]!.path, sha256: "0".repeat(64) },
+        ]),
+      ),
+    ).toThrow(/corresponding source .* license hash differs: tools\/licenses\//);
+
+    expect(() =>
+      verifyTamperedSed((spdx) => ({
+        ...spdx,
+        components: [
+          {
+            ...externalCrate,
+            licenseTexts: [
+              {
+                path: `cargo/${externalCrate.name}-${externalCrate.version}/BOGUS.txt`,
+                sha256: "0".repeat(64),
+              },
+            ],
+          },
+        ].concat(spdx.components),
+      })),
+    ).toThrow(/duplicate SPDX component cargo-dependency:/);
+
+    // 2. Duplicate npm-dependency component cannot hide an earlier bad license ref.
+    const gitDir = resolve(repository, "packages/git");
+    const gitPacked = resolve(scratch, "git-dup-check-packed");
+    mkdirSync(gitPacked, { recursive: true });
+    cpSync(resolve(gitDir, "LICENSE"), resolve(gitPacked, "LICENSE"));
+    const gitTree = git(repository, ["rev-parse", "HEAD:packages/git"]);
+    const gitManifest = JSON.parse(readFileSync(resolve(gitDir, "package.json"), "utf8"));
+    const gitSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      packageDirectory: "git",
+      sourceRoot: gitDir,
+      packedRoot: gitPacked,
+      manifest: gitManifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(["git"]),
+    });
+    const gitOutDir = resolve(scratch, "git-dup-check-out");
+    const gitReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/git",
+      sourceDirectory: "packages/git",
+      sourceCommit: commit,
+      sourceTree: gitTree,
+      packedRoot: gitPacked,
+      manifest: gitManifest,
+      spdx: gitSpdx,
+      artifacts: [],
+      destinationDir: gitOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const gitArchive = resolve(gitOutDir, gitReceipt.filename);
+    const npmDep = gitSpdx.components.find((item) => item.role === "npm-dependency")!;
+    const { rebuilt, nextReceipt, nextSpdx } = rewriteSpdxArchive(
+      "@waffle-os/git",
+      gitArchive,
+      gitReceipt,
+      (spdx) => ({
+      ...spdx,
+      components: [
+        {
+          ...npmDep,
+          licenseTexts: [
+            { path: `npm/${npmDep.name}-${npmDep.version}/MISSING.txt`, sha256: "0".repeat(64) },
+          ],
+        },
+      ].concat(spdx.components),
+    }));
+    expect(() =>
+      verifyCorrespondingSourceBytes(rebuilt, "@waffle-os/git", nextReceipt, [], nextSpdx),
+    ).toThrow(/duplicate SPDX component npm-dependency:/);
+  }, 60_000);
+
+  test("prepared-source license verification resolves internal directory symlinks and checks hashes", () => {
+    const sedDir = resolve(repository, "packages/sed");
+    const sedPacked = resolve(scratch, "sed-dir-symlink-packed");
+    mkdirSync(resolve(sedPacked, "dist"), { recursive: true });
+    cpSync(resolve(sedDir, "LICENSE"), resolve(sedPacked, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(sedPacked, "dist/sed.wasm"), wasmBytes);
+    writeFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const noticeBytes = readFileSync(resolve(sedPacked, "dist/THIRD_PARTY_NOTICES.txt"));
+    const sedArtifacts = [
+      { path: "dist/sed.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const commit = git(repository, ["rev-parse", "HEAD"]);
+    const sedTree = git(repository, ["rev-parse", "HEAD:packages/sed"]);
+    const sedManifest = JSON.parse(readFileSync(resolve(sedDir, "package.json"), "utf8"));
+    const sedSpdx = collectPackageSpdxClosure({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      packageDirectory: "sed",
+      sourceRoot: sedDir,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      artifacts: sedArtifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const sedOutDir = resolve(scratch, "sed-dir-symlink-out");
+    const sedReceipt = buildCorrespondingSourceArchive({
+      repoRoot: repository,
+      packageName: "@waffle-os/sed",
+      sourceDirectory: "packages/sed",
+      sourceCommit: commit,
+      sourceTree: sedTree,
+      packedRoot: sedPacked,
+      manifest: sedManifest,
+      spdx: sedSpdx,
+      artifacts: sedArtifacts,
+      destinationDir: sedOutDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const sedArchive = resolve(sedOutDir, sedReceipt.filename);
+    const { files, symlinks } = readDeterministicTarGzEntries(
+      readFileSync(sedArchive),
+      "prepared-dir-symlink",
+    );
+    const manifest = JSON.parse(
+      files.get("source-manifest.json")!.toString("utf8"),
+    ) as CorrespondingSourceManifest;
+    const localCrate = manifest.spdx.components.find(
+      (item) =>
+        item.role === "cargo-dependency" &&
+        item.licenseTexts.some((text) => text.path.startsWith("packages/")),
+    )!;
+    const licenseBody = Buffer.from("Prepared crate MIT license text\n", "utf8");
+    const licenseSha = sha256(licenseBody);
+    const preparedTar = createDeterministicTarGz([
+      { path: "..vendor/real-docs/LICENSE", bytes: licenseBody, mode: 0o644 },
+      {
+        path: "..vendor/docs-link",
+        bytes: Buffer.alloc(0),
+        mode: 0o777,
+        linkname: "real-docs",
+      },
+    ]);
+    const preparedPath = "prepared/packages/sed/..vendor.tar.gz";
+    const refPath = "packages/sed/..vendor/docs-link/LICENSE";
+
+    const buildWithRefSha = (refSha: string) => {
+      const nextSpdx: CorrespondingSourceManifest["spdx"] = {
+        ...manifest.spdx,
+        components: manifest.spdx.components.map((item) =>
+          item.role === "cargo-dependency" && item.name === localCrate.name
+            ? { ...item, licenseTexts: [{ path: refPath, sha256: refSha }] }
+            : item,
+        ),
+      };
+      const nextManifest: CorrespondingSourceManifest = {
+        ...manifest,
+        spdx: nextSpdx,
+        preparedArchives: (manifest.preparedArchives ?? []).concat([
+          { path: preparedPath, bytes: preparedTar.length, sha256: sha256(preparedTar) },
+        ]),
+      };
+      const nextManifestBytes = Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, "utf8");
+      const entries: TarEntry[] = Array.from(files, ([path, bytes]) => ({
+        path,
+        bytes: path === "source-manifest.json" ? nextManifestBytes : bytes,
+        mode: 0o644,
+      }))
+        .concat([{ path: preparedPath, bytes: preparedTar, mode: 0o644 }])
+        .concat(
+          Array.from(symlinks, ([path, linkname]) => ({
+            path,
+            bytes: Buffer.alloc(0),
+            mode: 0o777,
+            linkname,
+          })),
+        );
+      const rebuilt = createDeterministicTarGz(entries);
+      const nextSha = sha256(rebuilt);
+      const nextFilename = sourceArchiveFilename("@waffle-os/sed", nextSha);
+      const nextReceipt: CorrespondingSourceReceipt = {
+        ...sedReceipt,
+        filename: nextFilename,
+        url: sedReceipt.url.replace(sedReceipt.filename, nextFilename),
+        bytes: rebuilt.length,
+        sha256: nextSha,
+        manifestSha256: sha256(nextManifestBytes),
+      };
+      return { rebuilt, nextReceipt, nextSpdx };
+    };
+
+    const valid = buildWithRefSha(licenseSha);
+    verifyCorrespondingSourceBytes(
+      valid.rebuilt,
+      "@waffle-os/sed",
+      valid.nextReceipt,
+      sedArtifacts,
+      valid.nextSpdx,
+    );
+
+    const mismatched = buildWithRefSha("0".repeat(64));
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        mismatched.rebuilt,
+        "@waffle-os/sed",
+        mismatched.nextReceipt,
+        sedArtifacts,
+        mismatched.nextSpdx,
+      ),
+    ).toThrow(
+      /corresponding source .* license hash differs: packages\/sed\/\.\.vendor\/docs-link\/LICENSE/,
+    );
+  }, 60_000);
 });

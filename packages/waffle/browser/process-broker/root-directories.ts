@@ -1,16 +1,11 @@
 import { filesystemIdentity } from "./descriptor-transport.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
-import { isNativeInt32Array } from "../../memory/wait-async.js";
+import { isInt32Array } from "../../proc/intrinsics/host.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
 import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
-import {
-  directoryGroups,
-  directoryProcesses,
-  findDirectoryProcess,
-  isCollectedProcess,
-} from "../../proc/directory.js";
+import { directoryGroups, directoryProcesses, isCollectedProcess } from "../../proc/directory.js";
 import {
   admitProcessObservation,
   type ProcessObservationTransfer,
@@ -131,13 +126,6 @@ export class RootDirectories {
 
   hasRoot(pid: number): boolean {
     return this.#roots.has(pid) || this.#reservedRoots.has(pid);
-  }
-
-  /** A root, or a process with a published row in root `rootPid`'s directory. */
-  knows(rootPid: number, pid: number): boolean {
-    if (this.hasRoot(pid)) return true;
-    const root = this.#roots.get(rootPid);
-    return root !== undefined && findDirectoryProcess(root, pid) !== undefined;
   }
 
   hasAllocation(pid: number): boolean {
@@ -482,6 +470,6 @@ export class RootDirectories {
 
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value;
-  if (isNativeInt32Array(value)) return value;
+  if (isInt32Array(value)) return value;
   return new Int32Array(value ?? allocateSharedControl(4));
 }

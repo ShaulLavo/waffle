@@ -66,6 +66,10 @@ export class RemoteObjectTable {
   private readonly objects = new Map<number, object>();
   /** Watch iterators: a `next` on one parks until a change, so it is never a drained request. */
   private readonly watches = new Set<number>();
+  /** Watches ended under the page: its next `next` or `return` hears `done`, not a lost handle. */
+  private readonly endedWatches = new Set<number>();
+  /** Disposal ended every watch: one opened later ends at once. */
+  private watchesEnded = false;
   private nextHandle = 1;
 
   encode(value: unknown): RemoteValue {
@@ -93,6 +97,7 @@ export class RemoteObjectTable {
   release(handle: number): void {
     this.objects.delete(handle);
     this.watches.delete(handle);
+    this.endedWatches.delete(handle);
   }
 
   /** Drop the capabilities created for a reply the page never received. */
@@ -109,13 +114,20 @@ export class RemoteObjectTable {
     return req.type === "objectCall" && req.method === "next" && this.watches.has(req.handle);
   }
 
-  /** End every watch iterator, settling each parked `next` with `done`. */
+  /** End every watch iterator for good: one opened later ends at once too. */
+  async endWatches(): Promise<void> {
+    this.watchesEnded = true;
+    await this.closeWatches();
+  }
+
+  /** End every watch iterator, settling each parked `next`, and any later one, with `done`. */
   async closeWatches(): Promise<void> {
     const handles = Array.from(this.watches);
     this.watches.clear();
     for (const handle of handles) {
       const value = this.objects.get(handle);
       this.objects.delete(handle);
+      this.endedWatches.add(handle);
       if (value) await closeRemote(value).catch(() => {});
     }
   }
@@ -123,6 +135,10 @@ export class RemoteObjectTable {
   async call(handle: number, method: string, args: readonly unknown[]): Promise<RemoteValue> {
     if (!REMOTE_METHODS.has(method)) {
       throw new VfsErrnoError(Errno.ENOTSUP, `Kernel object has no public method ${method}`);
+    }
+    // An ended watch finishes as an exhausted iterator does, consuming its handle.
+    if (this.endedWatches.delete(handle) && (method === "next" || method === "return")) {
+      return { kind: "value", value: { done: true, value: undefined } };
     }
     const target = this.get(handle) as Record<string, unknown>;
     const fn = target[method];
@@ -144,8 +160,18 @@ export class RemoteObjectTable {
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);
-    if (method === "watch" && encoded.kind === "remote") this.watches.add(encoded.ref.handle);
+    if (method === "watch" && encoded.kind === "remote") {
+      if (this.watchesEnded) return this.endedWatch(encoded.ref.handle, result as object);
+      this.watches.add(encoded.ref.handle);
+    }
     return encoded;
+  }
+
+  /** A watch opened once watches ended is closed and answered as no watch: the page's iterator ends. */
+  private async endedWatch(handle: number, watch: object): Promise<RemoteValue> {
+    this.release(handle);
+    await closeRemote(watch).catch(() => {});
+    return { kind: "value", value: undefined };
   }
 
   private resolveArg(arg: unknown): unknown {
@@ -158,6 +184,7 @@ export class RemoteObjectTable {
     const remaining = Array.from(this.objects.values());
     this.objects.clear();
     this.watches.clear();
+    this.endedWatches.clear();
     for (const value of remaining) await closeRemote(value).catch(() => {});
   }
 }

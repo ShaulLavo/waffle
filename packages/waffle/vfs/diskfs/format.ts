@@ -9,7 +9,7 @@ export const SUPERBLOCK_HEADER_LENGTH = 96;
 export const EXTENT_SIZE = 8 * 1024 * 1024; // 8 MiB
 export const BLOCKS_PER_EXTENT = EXTENT_SIZE / BLOCK_SIZE; // 2048
 export const NULL_PBN = 0xffff_ffff_ffff_ffffn;
-const MAX_EXTENT_ID = 0xffff_ffff;
+export const MAX_EXTENT_ID = 0xffff_ffff;
 const MAX_COMMIT_SEQUENCE = 0xffff_ffff_ffff_fffen;
 /** One past the last version 1 PBN: 43 address bits. */
 const MAX_HIGH_WATER_MARK = 1n << 43n;

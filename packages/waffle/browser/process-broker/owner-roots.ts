@@ -1,4 +1,5 @@
 import { bytes } from "../../memory/reservations.js";
+import { findDirectoryProcess } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
 import type {
   PipeEndpointHandle,
@@ -15,7 +16,7 @@ import {
 } from "../../proc/worker-client.js";
 import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { BrowserProcessBrokerOptions } from "./contracts.js";
+import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
@@ -41,10 +42,12 @@ export interface OwnerRootsHost {
   releasePipe(reservation: PipeReservation): void;
   /** The page's pipe registry of the served root `rootPid`. */
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
-  /** Whether the page knows `pid` under `rootPid`: as a root, or by its published row. */
-  knownPid(rootPid: number, pid: number): boolean;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
+  /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
+  rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** See `SpawnReceiptsHost.handedOut`. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -65,9 +68,20 @@ export class OwnerRoots {
   /** Adopted roots the process owner serves, by root pid. */
   private readonly roots = new Map<
     number,
-    { readonly key: number; readonly template: FilesystemIdentity }
+    {
+      readonly key: number;
+      readonly template: FilesystemIdentity;
+      readonly transport: WorkerProcessTransport;
+    }
   >();
   private readonly templates = new Map<number, FilesystemIdentity>();
+  /** Roots awaiting an enrollment sweep after the owner stops and its authority lane fences. */
+  private readonly pendingSweeps = new Map<
+    number,
+    { readonly registry: PipePublicationRegistry; readonly transport: WorkerProcessTransport }
+  >();
+  private readonly sweptRoots = new Set<number>();
+  private fenceReported = false;
   /** Runtime-root and command-root images, registered once per root. */
   /**
    * Request areas charged when a root was admitted, by root pid, until its image is registered
@@ -96,6 +110,8 @@ export class OwnerRoots {
       join: (payload) => this.join(payload),
       bindPipe: (reservation, fdflags) => broker.bindPipe(reservation, fdflags),
       releasePipe: (reservation) => broker.releasePipe(reservation),
+      rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
+      handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -120,15 +136,18 @@ export class OwnerRoots {
           maximum: bytes(maximum),
         }),
       release: (buffer) => options.reservations.release("control", buffer),
+      // A private command tree's aliases are covered by the proof that every image unmapped.
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
+      kernelStopped: () => this.sweepPending(),
+      ownerStopped: () => this.sweepPending(),
       launch: (payload) => this.receipts.receive(payload),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
       report: (error) => broker.report(error),
-      fault: (error, fence) => this.enterFault(error, fence),
+      fault: (error) => this.enterFault(error),
     });
   }
 
@@ -158,8 +177,37 @@ export class OwnerRoots {
    * A launch payload's attachment, from its image's join. Rejects when the page refuses the
    * payload as a start failure.
    */
-  private join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
-    return this.host.joins.payload(payload.sourceImage, payload.id, payload.attachment);
+  private async join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
+    const attachment = await this.host.joins.payload(
+      payload.sourceImage,
+      payload.id,
+      payload.attachment,
+    );
+    this.host.retainAttachmentBacking(payload.transport, attachment);
+    return attachment;
+  }
+
+  retryStop(): void {
+    this.host.retryStop();
+    this.sweepPending();
+  }
+
+  /**
+   * §4.6: fence the owner's authority lane and, once the owner is proven stopped, revoke and
+   * collect any unpublished turn-P enrollments. Retains registry references across a failed
+   * stop so a later successful retry still sweeps them.
+   */
+  async fenceAndSweep(): Promise<void> {
+    this.capturePendingSweeps();
+    try {
+      await this.host.fenceAuthorityLane();
+    } catch (fenceError) {
+      if (!this.fenceReported) {
+        this.fenceReported = true;
+        this.broker.report(fenceError);
+      }
+    }
+    this.sweepPending();
   }
 
   dispose(teardown: () => Promise<void>): Promise<void> {
@@ -173,8 +221,9 @@ export class OwnerRoots {
     const earlierFailure = this.host.stopFailure;
     const pending = teardown();
     // Suspension may already have retried an owner that faulted before disposal.
-    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
-    void pending.then(() => {
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop();
+    void pending.then(async () => {
+      await this.fenceAndSweep();
       this.releaseAll();
       const failure = this.host.stopFailure;
       if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
@@ -216,7 +265,7 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
-    this.roots.set(transport.pid, { key, template });
+    this.roots.set(transport.pid, { key, template, transport });
     this.templates.set(key, template);
   }
 
@@ -321,27 +370,47 @@ export class OwnerRoots {
   }
 
   /**
-   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
-   * admission, fence its kernel lane, settle every receipt, then tear the process layer down
-   * as runtime disposal does, so every running process retires and releases its filesystem
-   * identity, report the fault, and forget every root the dead owner served.
-   */
-  /**
    * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; only turn C
-   * publishes its directory row. A fault between them leaves a pid no row, root or receipt
-   * names, which the suspension walk never visits: revoke it, releasing its ring holds, and
-   * collect its enrollment.
+   * publishes its directory row. A fault or disposal between them leaves a pid no row, root or
+   * receipt names, which the suspension walk never visits: revoke it, releasing its ring holds,
+   * and collect its enrollment once both the owner stop and authority-lane fence are proven.
    */
-  private sweepEnrollments(): void {
-    for (const rootPid of this.roots.keys()) {
+  private capturePendingSweeps(): void {
+    for (const [rootPid, root] of this.roots) {
+      if (
+        this.sweptRoots.has(rootPid) ||
+        this.pendingSweeps.has(rootPid) ||
+        !this.host.rootMayBeServed(root.key)
+      )
+        continue;
       const registry = this.broker.pipeRegistry(rootPid);
-      if (!registry) continue;
-      for (const pid of registry.enrolledPids()) this.sweepEnrollment(registry, rootPid, pid);
+      if (registry) this.pendingSweeps.set(rootPid, { registry, transport: root.transport });
     }
   }
 
-  private sweepEnrollment(registry: PipePublicationRegistry, rootPid: number, pid: number): void {
-    if (this.receipts.knows(pid) || this.broker.knownPid(rootPid, pid)) return;
+  private sweepPending(): void {
+    // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
+    if (!this.host.kernelFenced || !this.host.ownerStopped) return;
+    for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
+      this.pendingSweeps.delete(rootPid);
+      this.sweptRoots.add(rootPid);
+      for (const pid of registry.enrolledPids())
+        this.sweepEnrollment(registry, rootPid, transport, pid);
+    }
+  }
+
+  private sweepEnrollment(
+    registry: PipePublicationRegistry,
+    rootPid: number,
+    transport: WorkerProcessTransport,
+    pid: number,
+  ): void {
+    if (
+      pid === rootPid ||
+      this.receipts.knows(pid) ||
+      findDirectoryProcess(transport, pid) !== undefined
+    )
+      return;
     try {
       registry.revoke(pid);
       registry.collectProcess(pid);
@@ -350,16 +419,16 @@ export class OwnerRoots {
     }
   }
 
-  private enterFault(error: unknown, fence: Promise<void>): void {
+  /**
+   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
+   * admission, fence its kernel lane, settle every receipt, then tear the process layer down
+   * as runtime disposal does, so every running process retires and releases its filesystem
+   * identity, report the fault, and forget every root the dead owner served.
+   */
+  private enterFault(error: unknown): void {
     this.failure = error;
     void (async () => {
-      try {
-        await fence;
-      } catch (fenceError) {
-        this.broker.report(fenceError);
-      }
-      // A stopped owner enrolls nothing more; one whose stop failed may still be running.
-      if (!this.host.stopFailure) this.sweepEnrollments();
+      await this.fenceAndSweep();
       await this.receipts.fence();
       const teardown = this.broker.dispose();
       this.broker.report(error);

@@ -11,7 +11,7 @@ import {
 import { controlLoad } from "../proc/control.js";
 import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
-import { waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
 import { checkedSignal, type ProcessExit, type ProcessSignal } from "../proc/types.js";
@@ -384,7 +384,7 @@ class Command {
         if (!leader || exit) return exit;
         throw new Error("Command leader retired without an outcome");
       }
-      await waitAsync(wake, 0, expected).value;
+      await atomicsWaitAsync(wake, 0, expected).value;
     }
   }
 }

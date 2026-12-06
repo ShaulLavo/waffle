@@ -12,6 +12,7 @@ import {
 import { decodeTwoPaths, encodePathStat } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import {
+  FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   RenameFlagBit,
@@ -447,9 +448,13 @@ async function handleTruncateAt(
   pid: number,
   req: Phase2OpRequest,
 ): Promise<void> {
+  if ((req.flags & ~(FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED)) !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid truncate_at flags");
+  }
   const dirFd = Number(req.arg0);
   const size = req.arg1;
-  const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
+  const rooted = (req.flags & FtruncateFlagBit.ROOTED) !== 0;
+  const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
   const file = await withDirFd(host, pid, dirFd, (cwd) =>
     host.engine
       .wasiOpsHost()
@@ -460,7 +465,7 @@ async function handleTruncateAt(
       ),
   );
   try {
-    await file.truncate(size);
+    await file.truncate(size, growOnly ? { growOnly: true } : undefined);
   } finally {
     await file.close();
   }

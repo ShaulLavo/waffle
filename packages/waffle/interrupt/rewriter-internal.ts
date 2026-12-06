@@ -1,5 +1,7 @@
+import { decodeWasmLimits } from "../memory/limits.ts";
+
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 11;
+export const INTERRUPT_REWRITER_REVISION = 14;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -16,6 +18,10 @@ export const INTERRUPT_REWRITER_REVISION = 11;
  * turned from an object/shared library into an executable module.
  */
 export type InterruptRewriteProfile = "ordinary" | "supervised-thread";
+type InterruptCheckpointPolicy = "countdown" | "entry";
+
+export const INTERRUPT_INTERVAL = 4096;
+export const INTERRUPT_POLICY = "countdown" as const satisfies InterruptCheckpointPolicy;
 
 export interface InterruptRewriteOptions {
   /** Only supervised threads replace native Wasm waits with tracked host waits. */
@@ -23,7 +29,7 @@ export interface InterruptRewriteOptions {
   /** Positive i32 countdown; production uses 4096. */
   interval?: number;
   /** Benchmark baseline: always check at entries, countdown at loop headers. */
-  policy?: "countdown" | "entry";
+  policy?: InterruptCheckpointPolicy;
 }
 
 const encoder = new TextEncoder();
@@ -51,10 +57,13 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["spawn_error", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["job_of", { params: [0x7f], results: [0x7f] }],
   ["pipe", { params: [0x7f], results: [0x7f] }],
+  ["pipe2", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["pty_open", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["pty_resize", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["pty_size", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["dup", { params: [0x7f], results: [0x7f] }],
+  ["fd_dup", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  ["fd_cloexec", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["fd_kind", { params: [0x7f], results: [0x7f] }],
   ["inherited_fd", { params: [0x7f], results: [0x7f] }],
   ["fd_reopen", { params: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f], results: [0x7f] }],
@@ -70,6 +79,8 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["interrupted", { params: [], results: [0x7f] }],
   ["signal", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["default_signal", { params: [0x7f], results: [0x7f] }],
+  ["signal_mask", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  ["signal_pending", { params: [0x7f], results: [0x7f] }],
 ]);
 
 function fail(reason: string): never {
@@ -312,13 +323,14 @@ function blockType(reader: Reader): void {
   fail("unsupported block type (GC or typed reference)");
 }
 function limits(reader: Reader, memory: boolean): number {
-  const flags = reader.u32();
   // Threads are supported only for memories. No memory64, table64, custom
   // pages, shared-everything tables, or future limits flags.
-  if (flags > (memory ? 3 : 1)) fail("unsupported memory64/table64/shared-table limits");
-  reader.u32();
-  if (flags & 1) reader.u32();
-  return flags;
+  return decodeWasmLimits(
+    () => reader.u32(),
+    (flags) => {
+      if (flags > (memory ? 3 : 1)) fail("unsupported memory64/table64/shared-table limits");
+    },
+  ).flags;
 }
 function memoryIndex(reader: Reader): void {
   if (reader.u32() !== 0) fail("multi-memory is unsupported");
@@ -684,8 +696,8 @@ function rewriteSettings(options: InterruptRewriteOptions) {
   if (profile !== "ordinary" && profile !== "supervised-thread") fail("unknown rewrite profile");
   const supervised = profile === "supervised-thread";
   const addedImports = supervised ? 3 : 1;
-  const interval = options.interval ?? 4096;
-  const policy = options.policy ?? "countdown";
+  const interval = options.interval ?? INTERRUPT_INTERVAL;
+  const policy = options.policy ?? INTERRUPT_POLICY;
   if (!Number.isInteger(interval) || interval < 1 || interval > 0x7fffffff)
     fail("interval must be a positive i32");
   if (policy !== "countdown" && policy !== "entry") fail("unknown checkpoint policy");

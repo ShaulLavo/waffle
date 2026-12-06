@@ -1,13 +1,12 @@
-import { allocateSharedControl as allocateInRealm } from "./allocator.ts";
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import {
   BigInt64ArrayConstructor,
   atomicsLoad,
   atomicsCompareExchange,
   atomicsAdd,
+  BigIntConstructor,
 } from "../proc/intrinsics/core.ts";
 import {
-  BigIntConstructor,
   SharedArrayBufferConstructor,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.ts";
@@ -66,13 +65,7 @@ export function consumedControlBytes(grant: SharedControlGrant): number {
     : 0;
 }
 
-export { installSharedControlAllocator } from "./allocator.ts";
-function allocateStandalone(length: number): SharedArrayBuffer {
-  return new SharedArrayBufferConstructor(length);
-}
-export function allocateSharedControl(length: number): SharedArrayBuffer {
-  return allocateInRealm(length, allocateStandalone);
-}
+export { allocateSharedControl, installSharedControlAllocator } from "./allocator.ts";
 
 const HostMemory = WebAssembly.Memory;
 /** The real two-page host-program WASI scratch memory shares the bounded control quota. */

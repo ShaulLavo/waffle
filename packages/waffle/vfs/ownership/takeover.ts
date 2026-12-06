@@ -18,11 +18,25 @@ export class TakeoverDeclinedError extends VfsErrnoError {
   }
 }
 
-/** `options.releaseTimeoutMs`, defaulted and checked: a negative or non-finite one fails EINVAL. */
+/** The longest delay a timer honors: browsers, Bun and Node fire a longer one at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/**
+ * A millisecond option, `fallback` only when left out. Anything but a number from 0 to
+ * `MAX_TIMEOUT_MS`, `null` included, fails EINVAL rather than meaning a different wait.
+ */
+export function timeoutOption(name: string, value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value === "number" && value >= 0 && value <= MAX_TIMEOUT_MS) return value;
+  throw new VfsErrnoError(
+    Errno.EINVAL,
+    `${name} must be a number of milliseconds from 0 to ${MAX_TIMEOUT_MS}`,
+  );
+}
+
+/** `options.releaseTimeoutMs`, defaulted and checked as `timeoutOption` does. */
 export function releaseTimeout(options: WorkspaceReleaseOptions | undefined): number {
-  const timeoutMs = options?.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
-  if (Number.isFinite(timeoutMs) && timeoutMs >= 0) return timeoutMs;
-  throw new VfsErrnoError(Errno.EINVAL, "releaseTimeoutMs must be a non-negative finite number");
+  return timeoutOption("releaseTimeoutMs", options?.releaseTimeoutMs, DEFAULT_RELEASE_TIMEOUT_MS);
 }
 
 /** The answer a release handler gave, or `"decline"` when it threw or ran out of time. */
@@ -43,26 +57,33 @@ async function answerOf(
 /**
  * Ask `handler` whether `workspace` may go, within `timeoutMs`. Resolves once it answers
  * `"release"` before the deadline; any other outcome fails with a `"declined"`
- * `TakeoverDeclinedError`. The handler's signal aborts at the deadline, or when a late answer
- * arrives before the timer could run.
+ * `TakeoverDeclinedError`. The handler's signal aborts at the deadline, when `ended` aborts (the
+ * asker stopped waiting), or when a late answer arrives before the timer could run.
  */
 export async function consentToRelease(
   handler: WorkspaceReleaseHandler,
   workspace: VolumeId,
   timeoutMs: number,
+  ended?: AbortSignal,
 ): Promise<void> {
+  const declined = () =>
+    new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
+  if (ended?.aborted) throw declined();
   const expiresAt = Date.now() + timeoutMs;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  const end = () => deadline.abort();
+  ended?.addEventListener("abort", end, { once: true });
   let answer: "release" | "decline";
   try {
     answer = await answerOf(handler, workspace, deadline.signal);
   } finally {
     clearTimeout(timer);
+    ended?.removeEventListener("abort", end);
   }
-  if (answer === "release" && Date.now() < expiresAt) return;
+  if (answer === "release" && !deadline.signal.aborted && Date.now() < expiresAt) return;
   if (Date.now() >= expiresAt) deadline.abort();
-  throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
+  throw declined();
 }
 
 export type CoordinationMessage =

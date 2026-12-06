@@ -90,6 +90,11 @@ for (const entry of ["core/index.ts", "proc/index.ts"]) {
   });
 }
 
+const allowedLinkLeaves: Readonly<Record<string, string[]>> = {
+  "index.ts": ["link/issuance.ts"],
+  "browser/worker.ts": ["link/dylink.ts"],
+};
+
 for (const entry of ["index.ts", "core/index.ts", "proc/index.ts", "browser/worker.ts"]) {
   test(`${entry} excludes the linker implementation`, async () => {
     const root = resolve(import.meta.dir, "..");
@@ -105,9 +110,47 @@ for (const entry of ["index.ts", "core/index.ts", "proc/index.ts", "browser/work
       Object.keys(build.metafile.inputs)
         .filter((path) => /(?:^|\/)link\//.test(path))
         .map((path) => relative(root, resolve(path))),
-    ).toEqual(entry === "index.ts" ? ["link/issuance.ts"] : []);
+    ).toEqual(allowedLinkLeaves[entry] ?? []);
   });
 }
+
+function staticEntryInputs(
+  metafile: NonNullable<Awaited<ReturnType<typeof Bun.build>>["metafile"]>,
+  root: string,
+): Set<string> {
+  const entryKey = Object.entries(metafile.outputs).find(([, output]) => output.entryPoint)?.[0];
+  expect(entryKey).toBeDefined();
+  const visited = new Set<string>();
+  const queue = [entryKey!];
+  const staticInputs = new Set<string>();
+  while (queue.length > 0) {
+    const key = queue.pop()!;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const output = metafile.outputs[key];
+    if (!output) continue;
+    for (const path of Object.keys(output.inputs)) staticInputs.add(relative(root, resolve(path)));
+    for (const imported of output.imports) {
+      if (imported.kind !== "dynamic-import") queue.push(imported.path);
+    }
+  }
+  return staticInputs;
+}
+
+test("browser/worker.ts keeps link/dylink.ts behind the lazy group/member.ts import", async () => {
+  const root = resolve(import.meta.dir, "..");
+  const build = await Bun.build({
+    entrypoints: [resolve(root, "browser/worker.ts")],
+    target: "browser",
+    format: "esm",
+    splitting: true,
+    metafile: true,
+  });
+  expect(build.success).toBe(true);
+  if (!build.metafile) throw new Error("missing worker build metadata");
+  const staticInputs = staticEntryInputs(build.metafile, root);
+  expect(Array.from(staticInputs).filter((path) => /(?:^|\/)link\//.test(path))).toEqual([]);
+});
 
 test("the process broker imports only the tiny page issuance leaf", async () => {
   const root = resolve(import.meta.dir, "..");
@@ -125,23 +168,6 @@ test("the process broker imports only the tiny page issuance leaf", async () => 
       .filter((path) => /(?:^|\/)link\//.test(path))
       .map((path) => relative(root, resolve(path))),
   ).toEqual(["link/issuance.ts"]);
-  const entryKey = Object.entries(build.metafile.outputs).find(
-    ([, output]) => output.entryPoint,
-  )?.[0];
-  expect(entryKey).toBeDefined();
-  const visited = new Set<string>();
-  const queue = [entryKey!];
-  const staticInputs = new Set<string>();
-  while (queue.length > 0) {
-    const key = queue.pop()!;
-    if (visited.has(key)) continue;
-    visited.add(key);
-    const output = build.metafile.outputs[key];
-    if (!output) continue;
-    for (const path of Object.keys(output.inputs)) staticInputs.add(relative(root, resolve(path)));
-    for (const imported of output.imports) {
-      if (imported.kind !== "dynamic-import") queue.push(imported.path);
-    }
-  }
+  const staticInputs = staticEntryInputs(build.metafile, root);
   expect(Array.from(staticInputs)).not.toContain("proc/supervisor.ts");
 });

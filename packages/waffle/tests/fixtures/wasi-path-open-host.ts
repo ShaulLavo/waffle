@@ -41,9 +41,9 @@ export function countingFs(inner: FileSystem): {
     counts.resolve++;
     return inner.resolve(directory, path, followFinal, rooted);
   };
-  fs.create = (path, kind, exclusive) => {
+  fs.create = (...args) => {
     counts.create++;
-    return inner.create(path, kind, exclusive);
+    return inner.create(...args);
   };
   return {
     fs,

@@ -86,6 +86,8 @@ export class ProcessRetirement {
     (pid: number, result: ProcessExit) => void | Promise<void>
   >();
   private readonly startListeners = new Map<number, Set<() => void>>();
+  /** Per-process cleanup fences registered before exit publication (e.g. failed admission rollback). */
+  private readonly processQuiescence = new Map<number, Promise<void>>();
 
   constructor(
     private readonly table: ProcessTable,
@@ -189,6 +191,12 @@ export class ProcessRetirement {
   }
   registerStartWake(pid: number, wake: Int32Array): () => void {
     return addWakeListener(this.startListeners, pid, wake);
+  }
+  registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
+    const existing = this.processQuiescence.get(pid);
+    const combined = existing ? Promise.all([existing, dependency]).then(() => {}) : dependency;
+    void combined.catch(() => {});
+    this.processQuiescence.set(pid, combined);
   }
   cancelStartupDrains(): void {
     for (const cancel of Array.from(this.startupDrains.values())) cancel();
@@ -350,11 +358,7 @@ export class ProcessRetirement {
     // independently of the physical worker's potentially delayed termination.
     let quiescence: void | Promise<void> = undefined;
     try {
-      quiescence = this.options.quiesce?.(pid);
-      if (owned)
-        quiescence = Promise.all([quiescence, owned]).then(() =>
-          this.closeOwnedJobs(record, winner),
-        );
+      quiescence = this.quiescenceFence(record, winner, owned);
     } catch (error) {
       fenceFailed = true;
       this.failRetirementFence(record, error);
@@ -414,6 +418,22 @@ export class ProcessRetirement {
         void quiescence.then(safe, (error) => this.failRetirementFence(record, error));
       else safe();
     }
+  }
+  private quiescenceFence(
+    record: ProcessRecord,
+    winner: ProcessExit,
+    owned: Promise<void> | undefined,
+  ): void | Promise<void> {
+    const processQuiesce = this.processQuiescence.get(record.pid);
+    this.processQuiescence.delete(record.pid);
+    const pending: Promise<void>[] = [];
+    const hostQuiesce = this.options.quiesce?.(record.pid);
+    if (hostQuiesce) pending.push(hostQuiesce);
+    if (processQuiesce) pending.push(processQuiesce);
+    if (owned) pending.push(owned);
+    if (pending.length === 0) return undefined;
+    const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
+    return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
     record.retirement = { kind: "failed", error };

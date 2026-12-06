@@ -1,22 +1,33 @@
 import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES } from "../proc/owner/lane.js";
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
-import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
+import type { ProcessFilesystem, SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
-import { directoryAdmissionVersion, idleDirectoryAdmission } from "../proc/directory.js";
+import { controlLoad } from "../proc/control.js";
+import {
+  directoryAdmissionVersion,
+  findDirectoryProcess,
+  idleDirectoryAdmission,
+} from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
+import {
+  PipeController,
+  PipePublicationRegistry,
+  pipeSharedHandle,
+  type PipeSharedHandle,
+} from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import type { ProcessContext } from "../proc/types.js";
+import type { ChildExitEvent, ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
@@ -26,9 +37,9 @@ import {
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import {
+  AuthorityOpcode,
   LANE_TOTAL_BYTES,
   LaneState,
-  VfsOpcode,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
   WORD_STATE,
@@ -47,6 +58,8 @@ import {
   publishRaw,
 } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
+import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
+import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 
 /** A command image's host spawn: the page publishes on the image's own lane. */
 function hostClientSpawn(client: WorkerProcessClient, channel: WorkerProcessOwner) {
@@ -106,6 +119,13 @@ interface FixtureOptions {
   readonly stop?: () => void;
   /** Page receipt runs this before it mints the child's identity. */
   readonly attach?: (child: SpawnedFilesystem) => void | Promise<void>;
+  /** Page receipt runs this when rolling back an attached child. */
+  readonly rollback?: (child: SpawnedFilesystem) => void | Promise<void>;
+  /** Override the authority-lane methods on the test filesystem. */
+  readonly authorityLane?: Pick<
+    ProcessFilesystem,
+    "openSpawnLane" | "fenceSpawnLane" | "releaseSpawnLane"
+  >;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -121,7 +141,7 @@ async function fixture(options: FixtureOptions = {}) {
       const ctrl = new Int32Array(kernel.lane);
       return (
         Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY &&
-        Atomics.load(ctrl, WORD_OPCODE) === VfsOpcode.SPAWN_FDS
+        Atomics.load(ctrl, WORD_OPCODE) === AuthorityOpcode.SPAWN_FDS
       );
     },
     /** Loses the VFS kernel Worker: the page clears the lane's epoch and wakes it. */
@@ -172,10 +192,16 @@ async function fixture(options: FixtureOptions = {}) {
         },
         async fenceSpawnLane(laneId: number) {
           kernel.fenced.push(laneId);
+          return true;
         },
         releaseSpawnLane() {},
+        ...options.authorityLane,
       },
-      { exited, ...(options.attach ? { attach: options.attach } : {}) },
+      {
+        exited,
+        ...(options.attach ? { attach: options.attach } : {}),
+        ...(options.rollback ? { rollback: options.rollback } : {}),
+      },
     ),
     onError(error) {
       diagnostics.push(error);
@@ -270,24 +296,30 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
   }
 });
 
-test("a fault between turns P and C revokes and collects the child P enrolled", async () => {
+/** Park one host spawn between turn P (enrolled) and turn C (unpublished). */
+async function parkBetweenPAndC(options: Omit<FixtureOptions, "barrier"> = {}) {
   const park = parkAt("prepared");
-  const f = await fixture({ barrier: park.barrier });
+  const f = await fixture({ ...options, barrier: park.barrier });
+  const registry = (
+    Reflect.get(f.broker, "rootDirectories") as {
+      registryFor(pid: number): PipePublicationRegistry | undefined;
+    }
+  ).registryFor(f.root.pid)!;
+  const before = registry.enrolledPids();
+  const spawn = f.spawn();
+  void spawn.catch(() => {});
+  await until(() => park.reached.includes("prepared"), "the prepare turn");
+  // P enrolled the child; C never published its row, and no receipt names it.
+  const enrolled = registry.enrolledPids().filter((pid) => !before.includes(pid));
+  expect(enrolled).toHaveLength(1);
+  const child = enrolled[0]!;
+  expect(registry.isRevoked(child)).toBe(false);
+  return { f, registry, spawn, child };
+}
+
+test("a fault between turns P and C revokes and collects the child P enrolled", async () => {
+  const { f, registry, spawn, child } = await parkBetweenPAndC();
   try {
-    const registry = (
-      Reflect.get(f.broker, "rootDirectories") as {
-        registryFor(pid: number): PipePublicationRegistry | undefined;
-      }
-    ).registryFor(f.root.pid)!;
-    const before = registry.enrolledPids();
-    const spawn = f.spawn();
-    void spawn.catch(() => {});
-    await until(() => park.reached.includes("prepared"), "the prepare turn");
-    // P enrolled the child; C never published its row, and no receipt names it.
-    const enrolled = registry.enrolledPids().filter((pid) => !before.includes(pid));
-    expect(enrolled).toHaveLength(1);
-    const child = enrolled[0]!;
-    expect(registry.isRevoked(child)).toBe(false);
     f.worker().fail("terminated between P and C");
     await expectTornDown(f, spawn);
     await until(() => !registry.enrolledPids().includes(child), "the enrollment sweep");
@@ -296,6 +328,46 @@ test("a fault between turns P and C revokes and collects the child P enrolled", 
     await f.close();
   }
 });
+
+test("direct disposal between turns P and C revokes and collects the child P enrolled", async () => {
+  const { f, registry, child } = await parkBetweenPAndC();
+  try {
+    await settles(f.broker.dispose(), "direct disposal");
+    expect(registry.enrolledPids()).not.toContain(child);
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a fault whose first stop fails sweeps turn-P enrollments once a retried stop succeeds", async () => {
+  const { f, registry, spawn, child } = await parkBetweenPAndC();
+  const failure = new Error("process owner terminate failed");
+  try {
+    const worker = f.worker();
+    const terminate = worker.terminate.bind(worker);
+    const stop = spyOn(worker, "terminate").mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      worker.fail("terminated between P and C");
+      await expectTornDown(f, spawn);
+      await f.broker.processFaultSettled();
+      // The owner's stop failed: the enrollment must not be swept while it may still run.
+      expect(registry.enrolledPids()).toContain(child);
+      expect(registry.isRevoked(child)).toBe(false);
+      stop.mockImplementation(terminate);
+      await settles(f.broker.dispose(), "retried disposal");
+      expect(registry.enrolledPids()).not.toContain(child);
+      expect(registry.isRevoked(child)).toBe(true);
+    } finally {
+      stop.mockRestore();
+      worker.terminate();
+    }
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 test("a failed owner stop still rejects pending spawns and fences kernel admission", async () => {
   const park = parkAt("prepared");
@@ -416,34 +488,51 @@ test("a fault while a receipt waits between attach and registration rolls the at
 });
 
 test("R1 #2: a receipt that attached before the fault refuses when its admission turn comes", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => (release = resolve));
+  const attachGate = Promise.withResolvers<void>();
+  const queueGate = Promise.withResolvers<void>();
   const attaching: number[] = [];
   const attached: number[] = [];
   const f = await fixture({
     attach: async (child) => {
       attaching.push(child.pid);
-      // The first child's attach holds the shared admission queue; the second's finishes.
-      if (attaching.length === 1) await gate;
+      // The first child's attach is held, outside the shared admission queue.
+      if (attaching.length === 1) await attachGate.promise;
       attached.push(child.pid);
     },
   });
+  // Another child's first turn holds the queue on the supervisor's activation.
+  const admission: { ready(): Promise<unknown> } = Reflect.get(f.broker, "transport");
+  const ready = admission.ready.bind(admission);
+  let holding = false;
+  let held = 0;
+  const activation = spyOn(admission, "ready").mockImplementation(async () => {
+    if (holding) {
+      held++;
+      await queueGate.promise;
+    }
+    return ready();
+  });
   try {
-    await f.spawn();
+    const first = await f.spawn();
+    const payload = f.worker().payloads.get(first)!;
     await until(() => attaching.length === 1, "the first attach");
-    const second = await f.spawn();
-    const payload = f.worker().payloads.get(second)!;
-    await until(() => attached.includes(payload.vfsPid), "the second attach");
+    holding = true;
+    await f.spawn();
+    await until(() => held === 1, "the second child's turn holding the queue");
+    attachGate.resolve();
+    await until(() => attached.includes(payload.vfsPid), "the first attach");
     f.worker().fail();
-    release();
+    queueGate.resolve();
     const receipts = (Reflect.get(f.broker, "owners") as OwnerRoots).receipts;
     await until(() => receipts.size === 0, "both receipts");
     await until(() => f.diagnostics.length > 0, "the embedder's fault report");
-    // The page saw the fault before the second child's turn: it rolls back, never launches.
+    // The page saw the fault before the first child's registration turn: it rolls back.
     expect(f.launched).toEqual([]);
     expect(f.exited).toContain(payload.vfsPid);
   } finally {
-    release();
+    attachGate.resolve();
+    queueGate.resolve();
+    activation.mockRestore();
     await f.close();
   }
 });
@@ -454,7 +543,7 @@ test("R1 #3: losing the VFS kernel while the owner waits on SPAWN_FDS refuses th
     const spawn = f.spawn(vfsRequest).catch((error: unknown) => error);
     await until(() => f.kernel.cloning(), "SPAWN_FDS");
     f.kernel.lose();
-    // Sol R5: the kernel may have taken the clone, so its rollback keeps the stamp unit until
+    // The kernel may have taken the clone, so its rollback keeps the stamp unit until
     // the kernel stop proves the record gone.
     await until(() => f.kernel.held === 1, "the rollback's exit waiting for the stop");
     expect(idleDirectoryAdmission(f.root.directory)).toBeUndefined();
@@ -535,27 +624,38 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
 });
 
-test("a released root is proven dropped only by the owner's report, never by its fault", async () => {
+function registeredRootHost(worker: () => Worker) {
+  const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const key = host.registerRoot(root, filesystem);
+  return { host, root, filesystem, key };
+}
+
+test("a released root needs the owner's acknowledgement or a proven stop", async () => {
   for (const owner of ["unstarted", "started", "faulted"] as const) {
     const park = parkAt("prepared");
-    const worker = new InProcessOwnerWorker({ barrier: park.barrier });
-    let started = false;
-    const host = new ProcessOwnerHost({
-      ...pipeFreeOwnerHost,
-      worker: () => {
-        started = true;
-        return worker as unknown as Worker;
+    const resume = Promise.withResolvers<void>();
+    const worker = new InProcessOwnerWorker({
+      barrier(step) {
+        park.reached.push(step);
+        if (step === "prepared") return resume.promise;
       },
-      allocate: (length) => new SharedArrayBuffer(length),
-      allocateGrowable: (initial, maximum) =>
-        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
-      launch() {},
-      fault() {},
     });
-    const root = createWorkerProcessTransport({ capacity: 4 });
-    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
-    const filesystem = createTestVfsIdentity();
-    const key = host.registerRoot(root, filesystem);
+    let started = false;
+    const { host, root, filesystem, key } = registeredRootHost(() => {
+      started = true;
+      return worker as unknown as Worker;
+    });
     try {
       if (owner === "unstarted") {
         // An owner that never ran never saw the root, and a later start must not hand it over.
@@ -576,6 +676,7 @@ test("a released root is proven dropped only by the owner's report, never by its
         continue;
       }
       // A host spawn the owner accepted still writes the root's directory.
+      const lateKey = host.registerRoot(root, filesystem);
       const image = host.registerImage(key, root, filesystem, "command");
       const client = new WorkerProcessClient({
         transport: root,
@@ -587,9 +688,27 @@ test("a released root is proven dropped only by the owner's report, never by its
       await until(() => park.reached.includes("prepared"), "the prepare turn");
       host.retireImage(image.key);
       const released = host.releaseRoot(key);
+      const stop = worker.terminate.bind(worker);
+      worker.terminate = () => {
+        worker.terminate = stop;
+        throw new Error("owner stop refused");
+      };
       worker.fail();
-      expect(await settles(released, "the root release")).toBe(false);
+      const late = host.releaseRoot(lateKey);
+      const dropped: boolean[] = [];
+      void released.then((result) => dropped.push(result));
+      void late.then((result) => dropped.push(result));
+      await Promise.resolve();
+      expect(dropped).toEqual([]);
+      expect(worker.terminated).toBe(false);
+      resume.resolve();
+      expect(await settles(released, "the running owner's acknowledgement")).toBe(true);
+      expect(dropped).toEqual([true]);
+      host.retryStop();
+      expect(await settles(late, "the later root release")).toBe(true);
+      expect(worker.terminated).toBe(true);
     } finally {
+      resume.resolve();
       host.dispose();
     }
   }
@@ -675,6 +794,7 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
       release() {},
       async fence(laneId) {
         fenced.push(laneId);
+        return true;
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
@@ -721,6 +841,7 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
       release() {},
       async fence() {
         fences++;
+        return true;
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
@@ -760,7 +881,9 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
         sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
         ownerEpoch: epoch as number,
       }),
-      async fence() {},
+      async fence() {
+        return true;
+      },
       release: (laneId) => void released.push(laneId),
     },
     allocate: (length) => new SharedArrayBuffer(length),
@@ -774,8 +897,81 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
   const filesystem = createTestVfsIdentity();
   const key = host.registerRoot(root, filesystem);
   const register = () => host.registerImage(key, root, filesystem);
-  return { worker, nativeStop, stop, released, host, register };
+  return { worker, nativeStop, stop, released, host, register, key };
 }
+
+/** Whether the page still holds pipe `id`'s buffers for the owner's directory. */
+function holdsOwnerPipe(host: ProcessOwnerHost, id: string): boolean {
+  const holds: Map<number, Map<string, unknown>> = Reflect.get(host, "ownerPipes");
+  return Array.from(holds.values()).some((pipes) => pipes.has(id));
+}
+
+const registeredPipe = (id: string) =>
+  ({ id, buffer: new SharedArrayBuffer(64) }) as unknown as PipeSharedHandle;
+
+test("a registered pipe stays held for the owner through a failed stop, until one succeeds", async () => {
+  const { nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
+  try {
+    register();
+    host.pipeRegistered(key, registeredPipe("held"));
+    expect(holdsOwnerPipe(host, "held")).toBe(true);
+    host.dispose();
+    expect(stop).toHaveBeenCalledTimes(1);
+    // The owner may still map the pipe.
+    expect(holdsOwnerPipe(host, "held")).toBe(true);
+    stop.mockRestore();
+    host.retryStop();
+    await until(() => !holdsOwnerPipe(host, "held"), "owner exit");
+  } finally {
+    stop.mockRestore();
+    nativeStop();
+  }
+});
+
+test("an uncertain pipe registration send retains its hold across a failed stop until proven stop", async () => {
+  const { worker, nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
+  try {
+    register();
+    const send = worker.postMessage.bind(worker);
+    worker.postMessage = (message: OwnerControlMessage, ...args: unknown[]) => {
+      Reflect.apply(send, undefined, Array.of<unknown>(message).concat(args));
+      if (message.type === "pipe-register") throw new Error("delivery not confirmed");
+    };
+    host.pipeRegistered(key, registeredPipe("uncertain"));
+    expect(host.failed).toMatchObject({ name: "ProcessOwnerFault" });
+    expect(stop).toHaveBeenCalledTimes(1);
+    // The owner may have received the pipe registration and its stop failed: keep the hold.
+    expect(holdsOwnerPipe(host, "uncertain")).toBe(true);
+    stop.mockRestore();
+    host.retryStop();
+    await until(() => !holdsOwnerPipe(host, "uncertain"), "owner exit");
+  } finally {
+    stop.mockRestore();
+    nativeStop();
+  }
+});
+
+test("releasing a root before owner startup drops its queued pipe messages and holds", async () => {
+  let started = false;
+  const { host, key } = registeredRootHost(() => {
+    started = true;
+    return new InProcessOwnerWorker() as unknown as Worker;
+  });
+  try {
+    host.pipeRegistered(key, registeredPipe("pre-start-live"));
+    host.pipeRegistered(key, registeredPipe("pre-start-retired"));
+    host.pipeRetired(key, "pre-start-retired");
+    expect(holdsOwnerPipe(host, "pre-start-live")).toBe(true);
+    expect(await settles(host.releaseRoot(key), "pre-start root release")).toBe(true);
+    expect(started).toBe(false);
+    expect(holdsOwnerPipe(host, "pre-start-live")).toBe(false);
+    expect(holdsOwnerPipe(host, "pre-start-retired")).toBe(false);
+    const queued = Reflect.get(host, "queued") as { message: { type: string } }[];
+    expect(queued).toEqual([]);
+  } finally {
+    host.dispose();
+  }
+});
 
 test("an authority lane the owner never received is released though its stop fails", () => {
   // The native send refuses to clone the lane message, so the owner never mapped the lane.
@@ -814,6 +1010,24 @@ test("a kernel-released that races a failed stop still releases the authority la
   }
 });
 
+test("a retired pipe's hold ends once the owner reports it dropped the pipe", async () => {
+  const worker = new InProcessOwnerWorker();
+  const { host, key, root, filesystem } = chargedOwner(() => worker as unknown as Worker);
+  const pipes = [new PipeController({ relay: "manual" }), new PipeController({ relay: "manual" })];
+  const [retired, live] = pipes.map((pipe) => pipe.retain(root.pid, "read"));
+  try {
+    host.registerImage(key, root, filesystem);
+    host.pipeRegistered(key, pipeSharedHandle(retired!.handle()));
+    host.pipeRegistered(key, pipeSharedHandle(live!.handle()));
+    host.pipeRetired(key, retired!.handle().id);
+    await until(() => !holdsOwnerPipe(host, retired!.handle().id), "the owner's pipe-retired");
+    expect(holdsOwnerPipe(host, live!.handle().id)).toBe(true);
+  } finally {
+    host.dispose();
+    for (const end of [retired, live]) end!.close();
+    for (const pipe of pipes) pipe.dispose();
+  }
+});
 function chargedOwner(worker: () => Worker, reservations = testReservations()) {
   const host = new ProcessOwnerHost({
     ...pipeFreeOwnerHost,
@@ -952,7 +1166,8 @@ for (const phase of ["direct", "startup"] as const) {
         }
         stop.mockImplementation(nativeStop);
         host.dispose();
-        if (delivery === "uncertain") expect(reservations.snapshot().reservedBytes).toBe(before);
+        if (delivery === "uncertain")
+          await until(() => reservations.snapshot().reservedBytes === before, "owner exit refund");
       } finally {
         stop.mockRestore();
         nativeStop();
@@ -1051,7 +1266,7 @@ for (const end of ["disposal", "fault"] as const) {
       expect(reservations.snapshot().reservedBytes).toBe(charged);
       stop.mockImplementation(realStop);
       host.dispose();
-      expect(lanes.size).toBe(0);
+      await until(() => lanes.size === 0, "owner exit");
       expect(reservations.snapshot().reservedBytes).toBe(charged - laneBytes);
     } finally {
       stop.mockRestore();
@@ -1059,3 +1274,196 @@ for (const end of ["disposal", "fault"] as const) {
     }
   }, 30_000);
 }
+
+/** Fail one post-reservation browser admission hook while parking its filesystem rollback. */
+async function parkFailedBrowserAdmission() {
+  const undo = Promise.withResolvers<void>();
+  const f = await fixture({ rollback: () => undo.promise });
+  const hook = spyOn(
+    f.broker as unknown as { acquireProcess(): void },
+    "acquireProcess",
+  ).mockImplementationOnce(() => {
+    throw new Error("post-reservation admission hook failed");
+  });
+  try {
+    const child = await f.spawn();
+    await until(() => f.exited.length === 1, "the staged rollback to start");
+    const row = findDirectoryProcess(f.root, child);
+    expect(row).toBeDefined();
+    return { f, undo, child, row: row! };
+  } finally {
+    hook.mockRestore();
+  }
+}
+
+test("disposing the browser broker during a parked failed-admission rollback still confirms and retires the child", async () => {
+  const { f, undo, child, row } = await parkFailedBrowserAdmission();
+  try {
+    const disposing = f.broker.dispose();
+    for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+    expect(findDirectoryProcess(f.root, child)).toBeDefined();
+    expect(controlLoad(row.confirmed)).toBe(0);
+    undo.resolve();
+    await settles(disposing, "browser disposal");
+    expect(f.launched).toEqual([]);
+    expect(f.exited).toHaveLength(1);
+    expect(findDirectoryProcess(f.root, child)).toBeUndefined();
+  } finally {
+    undo.resolve();
+    await f.close();
+  }
+});
+
+test("a failed rollback during browser broker disposal leaves the child unconfirmed", async () => {
+  const { f, undo, child, row } = await parkFailedBrowserAdmission();
+  const failure = new Error("staged filesystem rollback failed");
+  try {
+    const disposing = f.broker.dispose();
+    undo.reject(failure);
+    await expect(settles(disposing, "browser disposal")).rejects.toMatchObject({ cause: failure });
+    expect(f.launched).toEqual([]);
+    expect(findDirectoryProcess(f.root, child)).toBeDefined();
+    expect(controlLoad(row.confirmed)).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("direct kill during a parked failed-admission rollback defers waitForExit and exit observers until rollback finishes", async () => {
+  const { f, undo, child, row } = await parkFailedBrowserAdmission();
+  try {
+    const supervisor = await f.broker.ready();
+    let waited: ChildExitEvent["result"] | undefined;
+    const exitWait = supervisor.waitForExit(f.root.pid, child).then((result) => {
+      waited = result;
+      return result;
+    });
+    const observed: ChildExitEvent[] = [];
+    const stopObserving = supervisor.onChildExit((event) => {
+      if (event.pid === child) observed.push(event);
+    });
+    try {
+      await f.broker.kill(child, 9);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(waited).toBeUndefined();
+      expect(observed).toEqual([]);
+      expect(controlLoad(row.confirmed)).toBe(0);
+      undo.resolve();
+      const result = await settles(exitWait, "host exit wait");
+      expect(result).toMatchObject({ kind: "signaled", code: 9 });
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.result).toMatchObject({ kind: "signaled", code: 9 });
+      expect(controlLoad(row.confirmed)).toBe(1);
+      expect(f.launched).toEqual([]);
+    } finally {
+      stopObserving();
+    }
+  } finally {
+    undo.resolve();
+    await f.close();
+  }
+});
+
+test("a rejected authority fence keeps turn-P enrollments until the kernel proves stopped", async () => {
+  const fenceError = new Error("authority lane fence rejected");
+  const { f, registry, child } = await parkBetweenPAndC({
+    authorityLane: {
+      async fenceSpawnLane() {
+        throw fenceError;
+      },
+    },
+  });
+  try {
+    await settles(f.broker.dispose(), "disposal with rejected fence");
+    expect(f.diagnostics).toContain(fenceError);
+    expect(registry.enrolledPids()).toContain(child);
+    expect(registry.isRevoked(child)).toBe(false);
+    // Retrying owner stop without fence proof still does not sweep.
+    f.broker.suspend();
+    expect(registry.enrolledPids()).toContain(child);
+    expect(registry.isRevoked(child)).toBe(false);
+    // Once the kernel proves stopped, the retained enrollment is swept.
+    f.kernel.stop();
+    expect(registry.enrolledPids()).not.toContain(child);
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a held successful authority fence keeps turn-P enrollments until acknowledged", async () => {
+  const gate = Promise.withResolvers<void>();
+  let fenceStarted = false;
+  const { f, registry, child } = await parkBetweenPAndC({
+    authorityLane: {
+      async fenceSpawnLane() {
+        fenceStarted = true;
+        await gate.promise;
+        return true;
+      },
+    },
+  });
+  try {
+    const disposing = f.broker.dispose();
+    await until(() => fenceStarted, "authority fence start");
+    expect(f.worker().terminated).toBe(true);
+    expect(registry.enrolledPids()).toContain(child);
+    expect(registry.isRevoked(child)).toBe(false);
+    gate.resolve();
+    await settles(disposing, "disposal after acknowledged fence");
+    expect(registry.enrolledPids()).not.toContain(child);
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    gate.resolve();
+    await f.close();
+  }
+});
+
+test("an unacknowledged production SharedFilesystem fence keeps turn-P enrollments until the kernel Worker stops", async () => {
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as KernelWorkerFake & {
+    onerror: ((event: ErrorEvent) => void) | null;
+    postMessage(message: KernelWorkerRequest): void;
+    terminate(): void;
+  };
+  const heldFences: KernelWorkerRequest[] = [];
+  const post = fake.postMessage.bind(fake);
+  fake.postMessage = (message: KernelWorkerRequest) => {
+    if (message.type === "fenceSpawnLane") heldFences.push(message);
+    else post(message);
+  };
+  let terminateAttempts = 0;
+  const realTerminate = fake.terminate.bind(fake);
+  fake.terminate = () => {
+    if (terminateAttempts++ === 0) throw new Error("kernel terminate failed");
+    realTerminate();
+  };
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    worker: () => fake as unknown as Worker,
+  });
+  await fs.ready();
+  const { f, registry, child } = await parkBetweenPAndC({
+    authorityLane: {
+      openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
+      fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
+    },
+  });
+  try {
+    const disposing = f.broker.dispose();
+    await until(() => heldFences.length === 1, "the production fence RPC");
+    // The kernel is lost while its first terminate fails, leaving the fence unacknowledged.
+    fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+    await settles(disposing, "disposal after unacknowledged production fence");
+    expect(registry.enrolledPids()).toContain(child);
+    expect(registry.isRevoked(child)).toBe(false);
+    // Once filesystem disposal actually terminates the kernel Worker, the enrollment is swept.
+    await fs.dispose().catch(() => {});
+    expect(registry.enrolledPids()).not.toContain(child);
+    expect(registry.isRevoked(child)).toBe(true);
+  } finally {
+    await f.close();
+    await fs.dispose().catch(() => {});
+  }
+});

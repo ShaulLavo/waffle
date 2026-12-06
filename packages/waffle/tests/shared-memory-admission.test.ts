@@ -8,6 +8,7 @@ import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { expect, test } from "bun:test";
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import {
   createRuntime,
   bytes,
@@ -16,8 +17,9 @@ import {
   SharedMemoryAdmissionError,
 } from "../index.js";
 
+useGlobalWorkerRestore();
+
 test("runtime rejects a forged platform before filesystem/worker construction", () => {
-  const previous = globalThis.Worker;
   let workers = 0;
   class ObservedWorker {
     constructor() {
@@ -25,7 +27,7 @@ test("runtime rejects a forged platform before filesystem/worker construction", 
       throw new Error("unexpected worker");
     }
   }
-  globalThis.Worker = ObservedWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(ObservedWorker);
   try {
     // Deliberate external-boundary misuse, never an old-shape compatibility overload.
     expect(() =>
@@ -35,7 +37,7 @@ test("runtime rejects a forged platform before filesystem/worker construction", 
     ).toThrow(TypeError);
     expect(workers).toBe(0);
   } finally {
-    globalThis.Worker = previous;
+    restoreWorker();
   }
 });
 

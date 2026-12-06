@@ -1,15 +1,34 @@
 import { dirname, isAbsolute } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { SafariDriver } from "./safari-driver.js";
+import { SafariDriver, type SafariHost } from "./safari-driver.js";
 import { runPageSuite, writeResult, type RunOptions, type SuiteAdapter } from "./suite-host.js";
 export type NativeOptions = Pick<
   RunOptions,
   "filter" | "startedAt" | "port" | "signal" | "scratchRoot"
 >;
-export async function nativeMain<R>(
+/** The process facts the native entry reads. Tests pass stand-ins through `nativeEntry`. */
+export type NativeHost = {
+  readonly platform: NodeJS.Platform;
+  readonly udid: string | undefined;
+  /** Stand-ins for the driver's launcher, deadlines and clock. */
+  readonly safari?: Partial<SafariHost>;
+};
+export function nativeMain<R>(
   adapter: SuiteAdapter<R>,
   args: string[],
   options: NativeOptions = {},
+): Promise<number> {
+  return nativeEntry(adapter, args, options, {
+    platform: process.platform,
+    udid: process.env.IOS_UDID,
+  });
+}
+/** `nativeMain` with explicit process facts. Internal: the package entry exports only `nativeMain`. */
+export async function nativeEntry<R>(
+  adapter: SuiteAdapter<R>,
+  args: string[],
+  options: NativeOptions,
+  host: NativeHost,
 ): Promise<number> {
   const resultPath = args[args.indexOf("--result") + 1];
   if (args.length !== 2 || args[0] !== "--result" || !resultPath || !isAbsolute(resultPath)) {
@@ -17,7 +36,7 @@ export async function nativeMain<R>(
     return 3;
   }
   try {
-    return await runNative(adapter, resultPath, options);
+    return await runNative(adapter, resultPath, options, host);
   } catch (error) {
     console.error(`${adapter.suite} host failure: ${String(error)}`);
     return 2;
@@ -27,10 +46,11 @@ async function runNative<R>(
   adapter: SuiteAdapter<R>,
   resultPath: string,
   options: NativeOptions,
+  host: NativeHost,
 ): Promise<number> {
-  const udid = process.env.IOS_UDID;
+  const { udid } = host;
   if (
-    process.platform !== "darwin" ||
+    host.platform !== "darwin" ||
     !udid ||
     !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(udid)
   ) {
@@ -45,13 +65,10 @@ async function runNative<R>(
   const result = await runPageSuite(
     adapter,
     (scratch, observeFailure) =>
-      new SafariDriver(
-        udid,
-        scratch,
-        observeFailure,
-        process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT,
-        `${resultPath}.safaridriver.log`,
-      ),
+      new SafariDriver(udid, scratch, observeFailure, {
+        ...host.safari,
+        driverLogPath: `${resultPath}.safaridriver.log`,
+      }),
     {
       resultPath,
       ...options,

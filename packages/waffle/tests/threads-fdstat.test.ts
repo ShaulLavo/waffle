@@ -11,7 +11,7 @@ const fdstatImport = { name: "fd_fdstat_get", params: [0x7f, 0x7f] };
 const query = (fd: number, out: number, index = 0) => i32(fd).concat(i32(out), call(index));
 type Fixture = Awaited<ReturnType<typeof guestFixture>>;
 
-async function run(fixture: Fixture, body: number[], poison = false) {
+async function run(fixture: Fixture, body: number[], poison: "none" | "ready" = "none") {
   const module = await compileThreadGuest(guestModule({ imports: [fdstatImport], initial: body }));
   const guest = fixture.launch(module, { kind: "initial" }, [], {}, poison);
   await guest.ready;
@@ -221,7 +221,7 @@ test("a real pipe's repeated fdstat is non-consuming and subsequent read keeps i
   try {
     expect(fixture.writer.tryWrite([new Uint8Array([65, 66])])).toBe(2);
     const fd = fixture.descriptors.open(fixture.reader, rightsBase, rightsInheriting);
-    await run(fixture, store(32, query(fd, 256)).concat(store(36, query(fd, 280))), true);
+    await run(fixture, store(32, query(fd, 256)).concat(store(36, query(fd, 280))), "ready");
     expect(record(fixture.memory, 256)).toEqual({
       filetype: 0,
       flags: 0,

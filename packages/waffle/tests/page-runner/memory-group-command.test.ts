@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +8,15 @@ import { checkedMemoryGroupControl } from "./memory-group-controls-runner.js";
 import { FakeDriver, type FakeCommand } from "./fake-driver.js";
 import { runPageSuite } from "../../testing/page-runner/suite-host.js";
 import { retireCommandGroup } from "../../scripts/owned-command.js";
+import { CHILD_LIMIT_MS, testCap } from "../subprocess-caps.ts";
+
+/**
+ * A hang cap, not a speed check: the fake compiler is a shell process a loaded host can take
+ * seconds to start, so the guard only catches one that never starts. Every test runs at most one
+ * child at a time, and the compiler's start guard is the longest child limit.
+ */
+const compilerStartCapMs = 30_000;
+setDefaultTimeout(testCap(1, compilerStartCapMs));
 
 const disposal = "memory group members | guard: A live page runtime already owns this page";
 const ids = memoryGroupAdapter.inventory().map((entry) => entry.id);
@@ -113,6 +122,7 @@ async function invoke(resultPath: string, root: string): Promise<number> {
         PROCESS_SCRATCH_ROOT: "",
         STORAGE_SCRATCH_ROOT: root,
       },
+      timeout: CHILD_LIMIT_MS,
       stdout: "ignore",
       stderr: "ignore",
     },
@@ -125,24 +135,29 @@ async function invoke(resultPath: string, root: string): Promise<number> {
   }
 }
 
-test("ios-safari branches before original fixture and desktop allocation", async () => {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cli-"));
+// Runs the browser runner twice, one after the other.
+test(
+  "ios-safari branches before original fixture and desktop allocation",
+  async () => {
+    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cli-"));
 
-  try {
-    const resultPath = join(root, "result.json");
-    expect(await invoke(resultPath, root)).toBe(3);
-    expect(await Bun.file(resultPath).json()).toEqual({
-      suite: "memory-group",
-      exit: 3,
-      precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
-    });
-    expect(await readdir(root)).toEqual(["result.json"]);
-    expect(await invoke(join(resultPath, "cannot-create.json"), root)).toBe(2);
-    expect(await readdir(root)).toEqual(["result.json"]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+    try {
+      const resultPath = join(root, "result.json");
+      expect(await invoke(resultPath, root)).toBe(3);
+      expect(await Bun.file(resultPath).json()).toEqual({
+        suite: "memory-group",
+        exit: 3,
+        precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
+      });
+      expect(await readdir(root)).toEqual(["result.json"]);
+      expect(await invoke(join(resultPath, "cannot-create.json"), root)).toBe(2);
+      expect(await readdir(root)).toEqual(["result.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  testCap(2),
+);
 
 test("browser control checker rejects a disposal-only fake result as full coverage", async () => {
   const result = await host({ result: { disposal } });
@@ -162,7 +177,8 @@ async function retireTestProducer(parentFile: string): Promise<void> {
   if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) await retireCommandGroup(pid);
 }
 
-test("automatic fixture cancellation remains live and joins its producer before scratch removal", async () => {
+/** Cancels the fixture's compile once the fake compiler starts, `startDelay` seconds in. */
+async function cancelFixtureCompile(startDelay: number): Promise<void> {
   const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cancel-"));
   const sdk = join(root, "sdk");
   const parentFile = join(root, "compiler-parent");
@@ -180,6 +196,7 @@ test("automatic fixture cancellation remains live and joins its producer before 
     await writeFile(
       compiler,
       `#!/bin/sh
+sleep ${startDelay}
 printf '%s' "$PPID" > ${JSON.stringify(parentFile)}
 sleep 3
 printf finished > ${JSON.stringify(finishedFile)}
@@ -195,7 +212,10 @@ exit 1
       controller.abort(new Error("cancel fixture producer"));
       clearInterval(timer);
     }, 5);
-    guard = setTimeout(() => controller.abort(new Error("compiler did not start")), 2000);
+    guard = setTimeout(
+      () => controller.abort(new Error("compiler did not start")),
+      compilerStartCapMs,
+    );
     const result = await runPageSuite(
       memoryGroupAdapter,
       () => {
@@ -224,4 +244,16 @@ exit 1
     await retireTestProducer(parentFile);
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+// Serial: the fixture build reads WASI_SDK_PATH from this process's environment, so two
+// cancellations at once would each point the other's build at its own fake compiler.
+test.serial(
+  "automatic fixture cancellation remains live and joins its producer before scratch removal",
+  () => cancelFixtureCompile(0),
+);
+
+// A loaded host can take seconds to start the compiler; cancellation must still reach it live.
+test.serial("automatic fixture cancellation reaches a compiler that starts late", () =>
+  cancelFixtureCompile(2.5),
+);

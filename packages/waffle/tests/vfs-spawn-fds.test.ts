@@ -13,8 +13,10 @@ import {
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import {
+  AuthorityOpcode,
   LaneState,
   LANE_TOTAL_BYTES,
+  MAX_ADMITTED_LANES,
   MAX_SPAWN_FDS,
   VfsOpcode,
   WORD_OWNER_EPOCH,
@@ -408,10 +410,10 @@ test("a guest lane is refused both authority requests and changes nothing", asyn
   const attached = await k.call({ type: "attachLane", ...guest, pid: PARENT, caller: CALLER });
   expect(attached.ok).toBe(true);
   const client = new LaneKernel(guest.sab, 1);
-  expect(await rawRequest(client, VfsOpcode.SPAWN_FDS, [fd])).toMatchObject({
+  expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS, [fd])).toMatchObject({
     errno: Errno.EBADF,
   });
-  expect(await rawRequest(client, VfsOpcode.EXIT_PROCESS)).toMatchObject({
+  expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
     errno: Errno.EBADF,
   });
   expect(k.table.getProcess(CHILD)).toBeUndefined();
@@ -423,7 +425,7 @@ test("an authority lane refuses more than 1,024 descriptions before it changes a
   const fd = await k.open("/f");
   const lane = await authorityLane(k);
   const fds = Array.from({ length: MAX_SPAWN_FDS + 1 }, () => fd);
-  expect(await rawRequest(lane.owner, VfsOpcode.SPAWN_FDS, fds)).toMatchObject({
+  expect(await rawRequest(lane.owner, AuthorityOpcode.SPAWN_FDS, fds)).toMatchObject({
     errno: Errno.E2BIG,
   });
   expect(k.table.getProcess(CHILD)).toBeUndefined();
@@ -584,4 +586,56 @@ test("a refused duplicate attach leaves the accepted lane and child untouched", 
   // The accepted lane is still the child's: its exit releases it.
   await k.call({ type: "exitProcess", pid: CHILD });
   expect(laneReleased(first.sab)).toBe(true);
+});
+
+test("authority opcodes are numerically disjoint from guest VFS opcodes", async () => {
+  const guestValues = new Set<number>(Object.values(VfsOpcode));
+  for (const [name, value] of Object.entries(AuthorityOpcode)) {
+    expect(
+      guestValues.has(value),
+      `AuthorityOpcode.${name} (${value}) collides with VfsOpcode`,
+    ).toBe(false);
+  }
+  const k = await kernel();
+  const guest = lane(61);
+  Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1);
+  expect((await k.call({ type: "attachLane", ...guest, pid: PARENT, caller: CALLER })).ok).toBe(
+    true,
+  );
+  const client = new LaneKernel(guest.sab, 1);
+  // Guest UMASK (70) must reach the guest path handler instead of an authority refusal.
+  expect(await rawRequest(client, VfsOpcode.UMASK)).toMatchObject({ errno: 0 });
+  expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS)).toMatchObject({
+    errno: Errno.EBADF,
+  });
+  expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
+    errno: Errno.EBADF,
+  });
+});
+
+test("an authority lane admits and clones fds even when all guest lane slots are full", async () => {
+  const k = await kernel();
+  const fd = await k.open("/full-table");
+  const guestIds: number[] = [];
+  for (let i = 0; i < MAX_ADMITTED_LANES; i++) {
+    const id = 500 + i;
+    const g = lane(id);
+    Atomics.store(new Int32Array(g.sab), WORD_OWNER_EPOCH, 1);
+    expect((await k.call({ type: "attachLane", ...g, pid: PARENT, caller: CALLER })).ok).toBe(true);
+    guestIds.push(id);
+  }
+  // One more guest lane hits the guest cap.
+  const overflow = lane(600);
+  expect(
+    errno(await k.call({ type: "attachLane", ...overflow, pid: PARENT, caller: CALLER })),
+  ).toBe(Errno.ENOMEM);
+  // Authority admission does not compete with guest slots and clones fds both while full and after freeing.
+  const auth = await authorityLane(k);
+  expect(await auth.owner.spawnFds(PARENT, CHILD, [fd])).toEqual([fd]);
+  await auth.owner.exitProcess(CHILD);
+  for (const id of guestIds) {
+    expect((await k.call({ type: "detachLane", laneId: id })).ok).toBe(true);
+  }
+  expect(await auth.owner.spawnFds(PARENT, CHILD + 1, [fd])).toEqual([fd]);
+  await auth.owner.exitProcess(CHILD + 1);
 });

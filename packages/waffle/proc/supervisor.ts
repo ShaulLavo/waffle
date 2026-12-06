@@ -8,7 +8,7 @@ import {
   probeDirectoryProcess,
 } from "./directory.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { isNativeInt32Array, isSharedBuffer } from "../memory/wait-async.js";
+import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
   ExecutableFormatError,
   spawnError,
@@ -22,6 +22,8 @@ import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
+  initializeSpawnSignals,
+  signalMask,
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
@@ -117,10 +119,10 @@ export interface RootProcessOptions extends SpawnReservation {
 }
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
-    source instanceof TaggedCells || isNativeInt32Array(source)
+    source instanceof TaggedCells || isInt32Array(source)
       ? source
       : new Int32Array(source ?? allocateSharedControl(4));
-  if (!isSharedBuffer(word.buffer) || word.length !== 1)
+  if (!isSharedArrayBuffer(word.buffer) || word.length !== 1)
     throw new TypeError("signal word must be one shared int32");
   return word;
 }
@@ -278,7 +280,7 @@ export class ProcessSupervisor {
     const image = record.image;
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1))
+    if (wake && (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1))
       throw new TypeError("access wake must be one shared int32");
     let owner = this.accesses.get(image);
     if (!owner) {
@@ -552,13 +554,13 @@ export class ProcessSupervisor {
     return this.jobIsEmpty(job);
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("job wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerJobWake(jobId, wake);
   }
   registerJobCleanupWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("cleanup wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerCleanupWake(jobId, wake);
@@ -693,6 +695,10 @@ export class ProcessSupervisor {
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
+    // An admitted child's cells were initialized and published by its directory owner, and
+    // may already hold a delivery: adoption takes them unchanged.
+    if (!admitted)
+      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -1249,6 +1255,7 @@ export class ProcessSupervisor {
       module: executable.module,
       adapter: executable.adapter,
       ...(executable.execution ? { execution: executable.execution } : {}),
+      ...(executable.interpreter ? { interpreter: executable.interpreter } : {}),
       interruptible: executable.interruptible,
     });
   }
@@ -1283,7 +1290,7 @@ export class ProcessSupervisor {
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("startup wake must be one shared int32");
     this.child(parentPid, pid);
     return this.retirement.registerStartWake(pid, wake);
@@ -1326,7 +1333,7 @@ export class ProcessSupervisor {
   private recordSignal(record: ProcessRecord, signal: number): void {
     if (record.result) return;
     const delivery = requestSignal(record, signal);
-    if (delivery.action !== "ignore" && delivery.action !== "settled") {
+    if (delivery.action === "default" || delivery.action === "handled") {
       record.signal = controlLoad(record.requestedSignal, 0);
     }
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
@@ -1465,6 +1472,10 @@ export class ProcessSupervisor {
   }
   onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
     return this.retirement.onProcessQuiescent(listener);
+  }
+  /** Require `dependency` to fulfill before `pid`'s exit publishes to any observer. */
+  registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
+    this.retirement.registerProcessQuiescence(pid, dependency);
   }
   registerRevocation(pid: number, hook: () => void): () => void {
     const record = this.table.get(pid);

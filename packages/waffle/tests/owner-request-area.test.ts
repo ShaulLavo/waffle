@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { OwnerDoorbell, type DoorbellStep } from "../proc/owner/doorbell.ts";
 import { WakeTick } from "../proc/owner/wake.ts";
@@ -322,7 +323,7 @@ describe("owner doorbell", () => {
   });
 
   test("an armed doorbell takes one interval's ticks while idle and no timer per wake", () => {
-    const fixture = new URL("./fixtures/doorbell-timers.ts", import.meta.url).pathname;
+    const fixture = fileURLToPath(new URL("./fixtures/doorbell-timers.ts", import.meta.url));
     const run = Bun.spawnSync(["bun", fixture], {
       stdout: "pipe",
       stderr: "pipe",

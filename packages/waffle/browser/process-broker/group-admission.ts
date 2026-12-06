@@ -3,7 +3,7 @@ import {
   directoryAdmissionVersion,
   isCollectedProcess,
 } from "../../proc/directory.js";
-import { waitAsync } from "../../memory/wait-async.js";
+import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 
 /** Owns a single change watch per directory while group admission cannot close. */
@@ -46,7 +46,7 @@ export class GroupAdmission {
   private deferGroupAdmission(directory: SharedArrayBuffer, wake: Int32Array, seen: number): void {
     if (this.#watches.has(directory)) return;
     this.#watches.set(directory, wake);
-    const waiting = waitAsync(wake, 0, seen);
+    const waiting = atomicsWaitAsync(wake, 0, seen);
     void Promise.resolve(waiting.value)
       .then(() => {
         if (this.#watches.get(directory) !== wake) return;

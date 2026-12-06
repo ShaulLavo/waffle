@@ -1,0 +1,28 @@
+[Unit]
+Description=Waffle relay
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# A dedicated account that owns the config and its protected secret files.
+User=waffle-relay
+Group=waffle-relay
+ExecStart=/usr/local/bin/waffle-relay serve --config /etc/waffle-relay/relay.json
+Environment=PATH=/usr/bin:/bin
+Restart=on-failure
+RestartSec=2
+# 5 s graceful drain + 5 s cancellation + 5 s QUIC idle + 2 s log drain + 8 s headroom.
+TimeoutStopSec=25
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

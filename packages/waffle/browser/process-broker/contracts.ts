@@ -35,8 +35,11 @@ export interface StagedSuccessor {
   readonly kernelFds: readonly number[];
   /** Exec committed: the successor's record becomes visible. */
   publish(): void;
-  /** Exec failed before its commit: exit the staged record and drop its lane. */
-  rollback(): Promise<void>;
+  /**
+   * Exec or spawn failed before its commit: exit the staged record and drop its lane. A lane no
+   * Worker claimed joins the spare pool unless `spare` is false.
+   */
+  rollback(spare?: boolean): Promise<void>;
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
@@ -70,13 +73,22 @@ export interface ProcessFilesystem {
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
   /**
+   * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
+   * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.
+   */
+  exposeProcess?(pid: number): void;
+  /**
    * Open the process owner's authority lane, admitted asynchronously. `stopped` runs once the
    * kernel Worker is stopped, or at once if it already is, or when admission is refused: from
    * then on no record the lane cloned can still be live.
    */
   openSpawnLane?(stopped: () => void): SpawnLane;
-  /** Seal the authority lane, join its in-flight request and reap what it left pending. */
-  fenceSpawnLane?(laneId: number): Promise<void>;
+  /**
+   * Seal the authority lane, join its in-flight request and reap what it left pending.
+   * Resolves `true` only once the kernel affirmatively acknowledged the fence, refused the lane,
+   * or stopped; resolves `false` when the fence went unproven.
+   */
+  fenceSpawnLane?(laneId: number): Promise<boolean>;
   /** The process owner can no longer map the authority lane. */
   releaseSpawnLane?(laneId: number): void;
   connect(
@@ -87,7 +99,7 @@ export interface ProcessFilesystem {
   connectSibling?(identity: FilesystemIdentity, headroom?: Headroom | null): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
-  reap(identity: FilesystemIdentity): void;
+  reap(identity: FilesystemIdentity): void | Promise<void>;
   quiesce(identity: FilesystemIdentity): Promise<void>;
   /**
    * Every Worker that held the process's lanes has physically stopped. Called once per process,

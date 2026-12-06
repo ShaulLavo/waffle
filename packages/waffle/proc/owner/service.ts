@@ -1,3 +1,8 @@
+import {
+  reportWorkerLifetime,
+  type HoldWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
 import { wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
@@ -30,6 +35,7 @@ const OWNER_RECHECK_MS = 250;
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
+  | HoldWorkerLifetime
   /** The owner's doorbell: every image bumps it after publishing on its lane. Sent first. */
   | { readonly type: "doorbell"; readonly doorbell: SharedArrayBuffer }
   /** The owner's authority lane on the VFS kernel, and the kernel epoch it serves. */
@@ -82,6 +88,7 @@ export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
 
 /** Owner to page. */
 export type OwnerPageMessage =
+  | WorkerLifetimeReply
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   /** The image's request `id` was claimed and refused: it commits no launch payload. */
   | { readonly type: "refused"; readonly key: number; readonly id: number }
@@ -95,6 +102,8 @@ export type OwnerPageMessage =
    * can still touch the root's buffers.
    */
   | { readonly type: "root-retired"; readonly key: number }
+  /** The owner dropped its view of a retired pipe; the page's hold on its buffers may end. */
+  | { readonly type: "pipe-retired"; readonly root: number; readonly id: string }
   | { readonly type: "fault"; readonly message: string }
   /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
   | { readonly type: "kernel-released" };
@@ -149,6 +158,9 @@ export class ProcessOwnerService {
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
+      case "holdLifetime":
+        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply));
+        return;
       case "doorbell":
         this.doorbell ??= new OwnerDoorbell(
           message.doorbell,
@@ -189,10 +201,15 @@ export class ProcessOwnerService {
         this.roots.get(message.root)?.pipeDirectory.register(message.pipe);
         this.fence.changed();
         return;
-      case "pipe-retire":
-        this.roots.get(message.root)?.pipeDirectory.retire(message.id);
-        this.fence.changed();
+      case "pipe-retire": {
+        const directory = this.roots.get(message.root)?.pipeDirectory;
+        directory?.retire(message.id);
+        if (directory) this.fence.retired(directory, message.id);
+        else this.fence.changed();
+        if (!this.faulted)
+          this.page.postMessage({ type: "pipe-retired", root: message.root, id: message.id });
         return;
+      }
       case "pipe-notice":
         this.noticeReceived(message.image, message.seq);
     }
@@ -380,7 +397,6 @@ function reportError(error: unknown): void {
     throw error;
   });
 }
-
 /** Whether a request as sent needs an attachment. A malformed body is refused later, by P. */
 function needsAttachment(request: unknown): boolean {
   const body = request as { resources?: unknown; launchData?: unknown } | null;

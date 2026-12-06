@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { launchWith, scratchRoot, type Launcher } from "../launcher.ts";
-import { imageLauncher, type DockerCommand } from "../launchers/native.ts";
+import { imageLauncher, nativeLauncher, type DockerCommand } from "../launchers/native.ts";
 
 const config = {} as Parameters<Launcher["plan"]>[0];
 
@@ -138,4 +138,25 @@ test("a stop whose signal delivery throws still kills the process and runs clean
   expect(server.measurementPid()).toBe(server.pid);
   expect(cleaned).toEqual(["cleanup"]);
   expect((await server.exited).signal).toBe("SIGKILL");
+});
+
+test("the native launcher refuses a binary and an image set together", () => {
+  const saved = {
+    bin: process.env.WAFFLE_RELAY_SERVER_BIN,
+    image: process.env.WAFFLE_RELAY_SERVER_IMAGE,
+  };
+  process.env.WAFFLE_RELAY_SERVER_BIN = "/unused/relay";
+  process.env.WAFFLE_RELAY_SERVER_IMAGE = "ghcr.io/example/relay@sha256:00";
+  try {
+    expect(() => nativeLauncher()).toThrow(
+      "Set only one of WAFFLE_RELAY_SERVER_BIN or WAFFLE_RELAY_SERVER_IMAGE; both are set",
+    );
+  } finally {
+    for (const [key, value] of [
+      ["WAFFLE_RELAY_SERVER_BIN", saved.bin],
+      ["WAFFLE_RELAY_SERVER_IMAGE", saved.image],
+    ] as const)
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  }
 });

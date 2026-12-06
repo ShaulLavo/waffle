@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { RunningMemberOptions } from "./running-member-reuse-browser.js";
+import type { Attack, RunningMemberOptions } from "./running-member-reuse-browser.js";
 
 // Plan group-futex-retirement, gap 1: a member terminated while running guest code must not
 // write into pages the owner already handed to a live sibling, and a member terminated while
@@ -23,6 +23,8 @@ interface Report {
   readonly proven?: number;
   readonly reusedAfterProof?: number;
   readonly reusedAtOnce?: number;
+  readonly missedAttacks?: number;
+  readonly unprovable?: number;
 }
 type Entry = "runningMemberReuse" | "parkedMemberReuse";
 
@@ -43,7 +45,27 @@ function failures(name: string, report: Report, expected: number, proofRequired:
     found.push(`${proven - (report.reusedAfterProof ?? 0)} proven chunks not reused`);
   if (report.reusedAtOnce !== undefined && report.reusedAtOnce !== report.runs)
     found.push(`${report.runs - report.reusedAtOnce} parked chunks not reused at once`);
+  if (report.missedAttacks) found.push(`${report.missedAttacks} attacks found no lock to take`);
   return found.map((failure) => `${name}: ${failure}`);
+}
+
+/**
+ * A guest stealing both anchors makes every exit unprovable: nothing is ever reused or proven.
+ * Every other attack must change nothing a correct run shows.
+ */
+function attackFailures(
+  name: string,
+  attack: Attack,
+  report: Report,
+  expected: number,
+  proofRequired: boolean,
+) {
+  if (attack !== "steal-anchors") return failures(name, report, expected, proofRequired);
+  const found = failures(name, report, expected, false);
+  if (report.proven) found.push(`${name}: ${report.proven} exits proven without an anchor`);
+  if (report.unprovable !== expected)
+    found.push(`${name}: ${expected - (report.unprovable ?? 0)} exits not counted unprovable`);
+  return found;
 }
 
 async function call(page: Page, entry: Entry, options: RunningMemberOptions): Promise<Report> {
@@ -97,15 +119,37 @@ async function stoppingCases(page: Page, pages: number): Promise<string[]> {
   );
 }
 
-async function busyCase(page: Page, pages: number): Promise<string[]> {
-  const webkit = engineOf(page) === "webkit";
+function busyOptionsFor(page: Page, pages: number): RunningMemberOptions {
   const options = optionsFor(pages);
-  const busyOptions = webkit ? { ...options, repetitions: 2, proofCapMs: 1_000 } : options;
-  const busy = await inFreshBrowser(page, (fresh) =>
-    call(fresh, "runningMemberReuse", busyOptions),
-  );
-  return failures(`busy ${pages}`, busy, busyOptions.repetitions, !webkit);
+  if (engineOf(page) !== "webkit") return options;
+  return { ...options, repetitions: 2, proofCapMs: 1_000 };
 }
+
+async function busyCase(page: Page, pages: number): Promise<string[]> {
+  const options = busyOptionsFor(page, pages);
+  const busy = await inFreshBrowser(page, (fresh) => call(fresh, "runningMemberReuse", options));
+  return failures(`busy ${pages}`, busy, options.repetitions, engineOf(page) !== "webkit");
+}
+
+/**
+ * A same-origin guest takes the busy member's lock names while it runs. The member never polls,
+ * so its thread outlives terminate() for about 2 s on Chromium and forever on WebKit: a hint the
+ * owner trusted would hand its chunk to the keeper while it still writes there.
+ */
+async function attackCase(page: Page, attack: Attack): Promise<string[]> {
+  const options = { ...busyOptionsFor(page, 1), attack };
+  const report = await inFreshBrowser(page, (fresh) => call(fresh, "runningMemberReuse", options));
+  const proofRequired = engineOf(page) !== "webkit";
+  return attackFailures(`${attack} 1`, attack, report, options.repetitions, proofRequired);
+}
+
+const attacks: readonly Attack[] = [
+  "steal-exit",
+  "hold-exit",
+  "queue-anchors",
+  "steal-one-anchor",
+  "steal-anchors",
+];
 
 await runIsolatedPages({
   label: "running-member-reuse-browser",
@@ -115,6 +159,7 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "running-member-reuse-browser.ts",
     "/worker.js": "fixtures/running-member-worker.ts",
+    "/attacker.js": "fixtures/lock-attacker-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
@@ -122,6 +167,7 @@ await runIsolatedPages({
     let found: string[] = [];
     for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
     for (const pages of pageSizes) found = found.concat(await busyCase(page, pages));
+    for (const attack of attacks) found = found.concat(await attackCase(page, attack));
     if (found.length) throw new Error(found.join("; "));
     return pageSizes.map((pages) => ({ pages, repetitions }));
   },

@@ -20,6 +20,8 @@ import type { Collector, DocumentState, PeerTransition } from "./collector.js";
 type ScriptMode = "host" | "body" | "peer-admission";
 class ExpressionFailure extends Error {}
 class ObservationFailure extends Error {}
+/** A missed deadline this host already recorded against its own document or the run. */
+class RecordedDeadline extends ObservationFailure {}
 function scriptPhases(mode: ScriptMode): string[] {
   if (mode === "body") return ["driving"];
   if (mode === "peer-admission") return ["admitting", "driving"];
@@ -67,6 +69,10 @@ export class HostDrive {
   private delivered = false;
   private closed = false;
   private livenessProbe: Promise<void> | undefined;
+  /** The case body is running, so a document deadline is this case's verdict. */
+  private monitoring = false;
+  /** Document deadline already recorded during the body, preserved through drain. */
+  private recordedDeadline: RecordedDeadline | undefined;
   private readonly peerSignals = new Map<DocumentState, AbortController>();
   private readonly closes = new Map<DocumentState, Promise<void>>();
   private bodyFailure: { message: string; stack: string | null; details: unknown } | null = null;
@@ -82,6 +88,7 @@ export class HostDrive {
     private readonly configurePeer?: (state: DocumentState, lookupToken: string) => void,
     private readonly assets?: AssetOwner,
     private readonly observation?: DriverObservation,
+    private readonly expireRun?: () => void,
   ) {
     this.body.signal.addEventListener("abort", () => this.beginTeardown(), { once: true });
     void observation?.failure.then((error) => this.fault(new ObservationFailure(error.message)));
@@ -102,13 +109,15 @@ export class HostDrive {
       handle: (signal) => queue(() => driver.handle(signal), signal),
       handles: (signal) => queue(() => driver.handles(signal), signal),
       url: (signal) => queue(() => driver.url(signal), signal),
-      script: (source, signal) =>
+      script: (source, signal, until) =>
         this.execute(
           source,
           "host",
           signal,
           undefined,
           this.signal.aborted && signal !== this.signal,
+          this.state,
+          until,
         ),
       stop: () => driver.stop(),
       get uncertain() {
@@ -158,15 +167,41 @@ export class HostDrive {
       this.collector.diagnostics.queueCurrent = null;
     }
   }
+  /**
+   * Returns the first missed deadline. A run timeout delegates to the suite's single run-deadline
+   * owner. While the body runs, the first sighting of a document deadline records it once against
+   * the overdue document and aborts the body with a `RecordedDeadline`, whether the monitor or a
+   * command check sees it first.
+   */
+  private overdue(): string | null {
+    const overdue = this.collector.overdue(this.budgets, this.started);
+    if (!overdue) return null;
+    if (overdue.state === undefined) {
+      this.expireRun?.();
+      return overdue.category;
+    }
+    if (!this.monitoring || this.recordedDeadline) return overdue.category;
+    const { category, state } = overdue;
+    const recorded = new RecordedDeadline(category);
+    this.recordedDeadline = recorded;
+    this.collector.fail(category, "Host case infrastructure deadline", state);
+    this.body.abort(recorded);
+    this.livenessProbe = this.probe(state).then((result) => {
+      if (result !== "responsive") this.collector.fail(result, category, state);
+    });
+    return category;
+  }
   private infrastructure(recovery = false): void {
     if (this.closed) throw new Error("Host command owner stopped");
     if (!recovery) this.signal.throwIfAborted();
-    if (!recovery) {
-      const overdue = this.collector.deadline(this.budgets, this.started);
-      if (overdue) throw new ObservationFailure(overdue);
-      if (this.collector.failures.length) throw new ObservationFailure("Sticky host failure");
-    }
     if (this.driver.uncertain || this.uncertain) throw new Error("Uncertain host dispatch");
+    if (!recovery) {
+      const overdue = this.overdue();
+      this.signal.throwIfAborted();
+      if (overdue) throw this.recordedDeadline ?? new ObservationFailure(overdue);
+      if (this.collector.failures.length)
+        throw this.recordedDeadline ?? new ObservationFailure("Sticky host failure");
+    }
     if (this.collector.active !== this.state || this.state.cutoff !== null)
       throw new Error("Host document observation closed");
   }
@@ -212,24 +247,18 @@ try {
     beforeDispatch?: () => void,
     recovery = false,
     state = this.state,
-    until = mode !== "host"
-      ? this.operationDeadline()
-      : Math.min(
-          performance.now() + (this.budgets.operation ?? 15_000),
-          recovery ? Infinity : this.started + this.budgets.run,
-        ),
+    until: number | undefined = mode !== "host" ? this.operationDeadline() : undefined,
     transitioning = false,
     purpose: Purpose = transitioning || mode === "peer-admission"
       ? "peer-transition"
       : "other-command",
   ): Promise<unknown> {
     const user = mode !== "host";
-    const signals = [
-      signal,
-      AbortSignal.timeout(Math.max(1, Math.ceil(until - performance.now()))),
-    ];
+    const signals = [signal];
+    if (until !== undefined)
+      signals.push(AbortSignal.timeout(Math.max(1, Math.ceil(until - performance.now()))));
     if (user) signals.push(this.body.signal);
-    const operationSignal = AbortSignal.any(signals);
+    const operationSignal = signals.length === 1 ? signal : AbortSignal.any(signals);
     const queued = this.enqueue(
       async () => {
         if (user) this.checkBody();
@@ -238,6 +267,7 @@ try {
             source,
             mode,
             operationSignal,
+            until,
             () => {
               this.infrastructure(recovery);
               this.checkTarget(state, until, transitioning);
@@ -263,6 +293,7 @@ try {
     source: string,
     mode: ScriptMode,
     signal: AbortSignal,
+    until: number | undefined,
     check: () => void,
     beforeDispatch?: () => void,
     recovery = false,
@@ -281,7 +312,7 @@ try {
     if (this.queueEntry !== undefined)
       this.collector.diagnostics.queue.mark(this.queueEntry, "script-dispatch");
     const value = await request(() =>
-      this.driver.script(this.guard(source, mode, recovery, state), signal),
+      this.driver.script(this.guard(source, mode, recovery, state), signal, until),
     );
     if (!record(value)) throw new Error("Malformed bound command answer");
     if (value.kind === "binding-error") throw new Error("Host document binding changed");
@@ -357,9 +388,9 @@ try {
       }
       busy = true;
       const result = this.consumers.invoke(async () => {
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         const value = await this.checkedRequest(check, signal, send);
-        await this.boundCommand("", "body", signal, check);
+        await this.boundCommand("", "body", signal, until, check);
         return value;
       });
       active = result;
@@ -410,8 +441,13 @@ try {
       this.bodyLimit(),
     );
   }
-  private checkTarget(state: DocumentState, until: number, transitioning = false): void {
-    if (performance.now() >= until) throw new ExpressionFailure("Host operation timed out");
+  private checkTarget(
+    state: DocumentState,
+    until: number | undefined,
+    transitioning = false,
+  ): void {
+    if (until !== undefined && performance.now() >= until)
+      throw new ExpressionFailure("Host operation timed out");
     if (
       !this.collector.owns(state) ||
       state.cutoff !== null ||
@@ -421,11 +457,12 @@ try {
   }
   private fault(error: unknown, state = this.state): void {
     this.collector.diagnostics.freeze("host-command-failure");
-    if (!this.uncertain && !this.closed && this.state.cutoff === null)
+    const runAborted =
+      this.signal.aborted && error === this.signal.reason && !this.driver.uncertain;
+    const recorded = error instanceof RecordedDeadline || runAborted;
+    if (!recorded && !this.uncertain && !this.closed && this.state.cutoff === null)
       this.collector.fail("host-command", String(error), state);
-    this.uncertain ||=
-      !(error instanceof ObservationFailure) &&
-      !(this.signal.aborted && error === this.signal.reason && !this.driver.uncertain);
+    this.uncertain ||= !(error instanceof ObservationFailure) && !runAborted;
     this.body.abort(error);
   }
   async admit(): Promise<void> {
@@ -433,6 +470,14 @@ try {
       const accepted = await this.execute(
         "if (h.phase === 'admitting') return false; if (h.phase !== 'ready') throw new Error('Host receiver admission repeated'); h.phase = 'driving'; return true;",
         "host",
+        this.signal,
+        undefined,
+        false,
+        this.state,
+        Math.min(
+          performance.now() + (this.budgets.operation ?? 15_000),
+          this.started + this.budgets.run,
+        ),
       );
       if (accepted === true) {
         this.infrastructure();
@@ -637,18 +682,11 @@ try {
     const priorFailures = this.collector.failures.length;
     const stop = () => this.body.abort(this.signal.reason);
     this.signal.addEventListener("abort", stop, { once: true });
+    this.monitoring = true;
     const monitor = setInterval(() => {
-      const overdue = this.collector.deadline(this.budgets, this.started);
-      if (overdue && !this.livenessProbe) {
-        const state = this.collector.overdueDocument(this.budgets) ?? this.state;
-        this.collector.fail(overdue, "Host case infrastructure deadline", state);
-        this.body.abort(new Error(overdue));
-        this.livenessProbe = this.probe(state).then((category) => {
-          if (category !== "responsive") this.collector.fail(category, overdue, state);
-        });
-      }
+      const overdue = this.overdue();
       if (overdue || this.collector.failures.length > priorFailures)
-        this.body.abort(new Error(overdue ?? "Sticky host failure"));
+        this.body.abort(this.recordedDeadline ?? new Error(overdue ?? "Sticky host failure"));
       if (performance.now() >= this.deadline)
         this.body.abort(new Error("Host setup/body timed out"));
     }, 25);
@@ -733,6 +771,7 @@ try {
       verdict = { status: "fail", error: formatHostError(message) };
     } finally {
       clearInterval(monitor);
+      this.monitoring = false;
       this.signal.removeEventListener("abort", stop);
       this.revoke();
     }
@@ -963,6 +1002,7 @@ return t && t.id === ${JSON.stringify(transition.id)} && t.acknowledgedThrough =
               transition.source,
             ),
             signal,
+            until,
           );
           this.infrastructure(cleanup);
           if (!cleanup) this.checkBody();
