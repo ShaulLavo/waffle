@@ -691,6 +691,20 @@ export const waffleLibcProfileImports: ReadonlySet<string> = new Set([
   "path_filestat_set_mode",
 ]);
 
+const retiredRuntimeFsImports: ReadonlySet<string> = new Set([
+  "fd_filestat_get_ext",
+  "path_filestat_get_ext",
+]);
+
+export function assertNoRetiredRuntimeFsImports(path: string, module: WebAssembly.Module) {
+  for (const entry of WebAssembly.Module.imports(module)) {
+    assert.ok(
+      entry.module !== "runtime_fs" || !retiredRuntimeFsImports.has(entry.name),
+      `${path}: guest imports retired runtime_fs.${entry.name}; rebuild against the 88-byte length-checked filestat ABI`,
+    );
+  }
+}
+
 function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
@@ -785,6 +799,7 @@ export interface StandaloneWasiVerification {
 export function verifyStandaloneWasiModule(path: string, options: StandaloneWasiVerification = {}) {
   const bytes = readFileSync(path);
   const module = new WebAssembly.Module(bytes);
+  assertNoRetiredRuntimeFsImports(path, module);
   const cwdImportIndex = findRuntimeProcCwdImport(module);
   const names = functionNames(module);
   assert.ok(
@@ -812,6 +827,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const sdk = options.sdk ?? process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
   const bytes = readFileSync(path);
   const module = new WebAssembly.Module(bytes);
+  assertNoRetiredRuntimeFsImports(path, module);
   const imports = WebAssembly.Module.imports(module);
   // Guests own their only memory. The defined-memory section below cannot
   // account for additional host-provided memories, even when it is capped.

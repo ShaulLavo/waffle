@@ -1616,7 +1616,7 @@ returns `EINVAL` without writing any destination byte.
 | 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
 | 72     | uid      | The inode's owner                                                                        |
 | 76     | gid      | The inode's group                                                                        |
-| 80     | blocks   | Allocated 512-byte blocks (`ceil(size / 4096) * 8` for non-empty regular files, else 0)  |
+| 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
@@ -1626,6 +1626,7 @@ of `fd_filestat_get` and `path_filestat_get`.
 `path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
 pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with
 `RIGHT_PATH_FILESTAT_GET`; `amode` outside `0..7` or `lookupflags` outside `0..1` returns `EINVAL`.
+When the underlying filesystem does not implement `access`, `path_access` returns `ENOSYS`.
 Inside VFS, `F_OK` verifies existence and ancestor search permissions, and `R_OK`/`W_OK`/`X_OK`
 check the target inode's mode bits and resolved mount flags (`W_OK` on a read-only mount returns
 `EROFS`). Only when VFS returns `ENOENT` does the adapter check virtual `/etc/machine-id`

@@ -127,6 +127,9 @@ function pathAccess(
 export function installLibcProfile(wasi: Wasi): void {
   const state = wasi.state;
   const fs = state.opts.fs;
+  const fdFilestatExt = wasi.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
+    wasi.fdFilestat(resource, ptr, EXTENDED_FILESTAT),
+  );
   wasi.extendFilesystem({
     path_filestat_ext: (
       fd: number,
@@ -139,13 +142,10 @@ export function installLibcProfile(wasi: Wasi): void {
       if (bufLen >>> 0 !== EXTENDED_FILESTAT.bytes) return EINVAL;
       return wasi.pathFilestat(fd, flags, ptr, len, buf, EXTENDED_FILESTAT);
     },
-    fd_filestat_ext: wasi.descriptorCall(
-      RIGHT_FD_FILESTAT_GET,
-      (resource, ptr: number, bufLen: number) => {
-        if (bufLen >>> 0 !== EXTENDED_FILESTAT.bytes) return EINVAL;
-        return wasi.fdFilestat(resource, ptr, EXTENDED_FILESTAT);
-      },
-    ),
+    fd_filestat_ext: (fd: number, ptr: number, bufLen: number) => {
+      if (bufLen >>> 0 !== EXTENDED_FILESTAT.bytes) return EINVAL;
+      return fdFilestatExt(fd, ptr);
+    },
     path_access: pathAccess.bind(null, state),
     path_open_mode: (
       fd: number,

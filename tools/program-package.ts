@@ -15,7 +15,7 @@ import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
-import { stripWasmNames } from "./program-build-tools.ts";
+import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts";
 import { programSymbolsReference } from "./program-symbols.ts";
 import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts";
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts";
@@ -211,6 +211,7 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
     const bytes = requiredFile(root, name);
     if (!name.endsWith(".wasm")) continue;
     assert.ok(stripWasmNames(bytes) === bytes, `Program still contains a name section: ${name}`);
+    assertNoRetiredRuntimeFsImports(name, new WebAssembly.Module(bytes));
     const sidecar = name.replace(/\.wasm$/, "-program.json");
     assert.ok(files.includes(sidecar), `Missing declared program derivation: ${sidecar}`);
     const producer =

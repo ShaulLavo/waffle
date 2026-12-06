@@ -161,13 +161,15 @@ test("fd_filestat_ext and path_filestat_ext write 88 bytes and reject buf_len !=
   const sentinel = new Uint8Array(128).fill(0xa5);
 
   for (const badLen of [0, 64, 80, 87, 89, 96, -1]) {
-    harness.mem().set(sentinel, STAT);
-    expect(harness.fdExt(3, badLen).errno).toBe(EINVAL);
-    expect(Array.from(harness.mem().subarray(STAT, STAT + 128))).toEqual(Array.from(sentinel));
+    for (const fd of [3, 999]) {
+      harness.mem().set(sentinel, STAT);
+      expect(harness.fdExt(fd, badLen).errno).toBe(EINVAL);
+      expect(Array.from(harness.mem().subarray(STAT, STAT + 128))).toEqual(Array.from(sentinel));
 
-    harness.mem().set(sentinel, STAT);
-    expect(harness.pathExt("sample", FOLLOW, 3, badLen).errno).toBe(EINVAL);
-    expect(Array.from(harness.mem().subarray(STAT, STAT + 128))).toEqual(Array.from(sentinel));
+      harness.mem().set(sentinel, STAT);
+      expect(harness.pathExt("sample", FOLLOW, fd, badLen).errno).toBe(EINVAL);
+      expect(Array.from(harness.mem().subarray(STAT, STAT + 128))).toEqual(Array.from(sentinel));
+    }
   }
 
   harness.mem().set(sentinel, STAT);

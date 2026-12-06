@@ -544,3 +544,28 @@ test("optional leaf staging leaves compression to the shared final-output helper
     assert.equal(Array.from(source.matchAll(/stageProgram\(guest, destination(?:,|\))/g)).length, 1);
   }
 });
+
+for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as const) {
+  test(`admitProgramPackage rejects staged Wasm importing retired runtime_fs.${retiredName}`, (context) => {
+    const parent = resolve(import.meta.dirname, "../.build");
+    mkdirSync(parent, { recursive: true });
+    const root = mkdtempSync(resolve(parent, "retired-import-admit-"));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(resolve(root, "dist"));
+    const encodeStr = (value: string) => [value.length].concat(Array.from(Buffer.from(value)));
+    const importBody = [1].concat(encodeStr("runtime_fs"), encodeStr(retiredName), [0, 0]);
+    const wasm = new Uint8Array(
+      [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, importBody.length].concat(importBody),
+    );
+    assert.ok(WebAssembly.validate(wasm));
+    writeFileSync(resolve(root, "dist/stale.wasm"), wasm);
+    writeFileSync(
+      resolve(root, "package-artifacts.json"),
+      JSON.stringify({ files: ["dist/stale.wasm", "dist/stale-program.json"] }),
+    );
+    assert.throws(
+      () => admitProgramPackage(root),
+      new RegExp(`retired runtime_fs\\.${retiredName}`),
+    );
+  });
+}

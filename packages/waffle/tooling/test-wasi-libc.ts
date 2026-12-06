@@ -459,6 +459,11 @@ async function runProcessFixtures(): Promise<void> {
     );
     for (const name of ["kill-only.wasm", "kill-only-reordered.wasm", "kill-only-cwd.wasm"]) {
       const source = new Uint8Array(readFileSync(join(fixtures, name)));
+      const imported = WebAssembly.Module.imports(new WebAssembly.Module(source));
+      assert.ok(
+        imported.some((entry) => entry.module === "runtime_proc" && entry.name === "signal_mask"),
+        `${name}: kill-only guest must retain runtime_proc.signal_mask through the strong dispatcher reference`,
+      );
       const path = `/bin/${name}`;
       runtime.registerProgram(path, { adapter: "kill-only", source });
       await runtime.filesystem.writeFile(path, source);
