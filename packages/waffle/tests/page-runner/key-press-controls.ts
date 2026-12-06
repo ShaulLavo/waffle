@@ -16,12 +16,13 @@ export class OriginalKeyDriver extends PlaywrightDriver {
   constructor(
     engine: "chromium" | "firefox",
     scratch: string,
-    private readonly reference: KeyEffect[],
+    private readonly reference?: KeyEffect[],
   ) {
     super(engine, scratch);
   }
   override async start(signal: AbortSignal): Promise<void> {
     await super.start(signal);
+    if (!this.reference) return;
     await this.navigate("data:text/html,<title>Original keyboard control</title>", signal);
     await this.script(`window.__keyControl=(${installKeyControl.toString()})();`, signal);
     for (const item of keyControls) {

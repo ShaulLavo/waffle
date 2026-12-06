@@ -38,7 +38,7 @@ class HeldGuardDriver extends OriginalKeyDriver {
   constructor(
     engine: "chromium" | "firefox",
     scratch: string,
-    reference: KeyEffect[],
+    reference: KeyEffect[] | undefined,
     private readonly mode: HeldGuardMode,
   ) {
     super(engine, scratch, reference);
@@ -170,8 +170,8 @@ export async function keyPressHeldGuardControl(
   root: string,
 ): Promise<void> {
   let driver: HeldGuardDriver | undefined;
-  const reference: KeyEffect[] = [];
-  const adapter = mode === "release" ? keyPressAdapter(reference) : cancelAdapter();
+  const reference = mode === "release" ? ([] as KeyEffect[]) : undefined;
+  const adapter = reference ? keyPressAdapter(reference) : cancelAdapter();
   const result = await runPageSuite(
     adapter,
     (scratch) => (driver = new HeldGuardDriver(engine, scratch, reference, mode)),
