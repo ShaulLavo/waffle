@@ -1,5 +1,6 @@
 import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js";
 import { ProcessSupervisor } from "../../proc/supervisor.js";
+import { startApp } from "./app-launch.js";
 import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 export const runtimeStopControlPath = import.meta.filename;
@@ -57,27 +58,11 @@ function hostFactory(
 async function launchAdapter(runtime: Runtime, stop: () => Promise<void>, late: boolean) {
   const admitted = Promise.withResolvers<void>();
   const launchGate = Promise.withResolvers<void>();
-  runtime.registerAdapter("test", async () => {
+  const { starting } = await startApp(runtime, async () => {
     admitted.resolve();
     if (late) await launchGate.promise;
     return { terminate: stop };
   });
-  runtime.registerProgram("/app", {
-    adapter: "test",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    cooperative: true,
-  });
-  const supervisor = await (await runtime.processes()).ready();
-  const root = supervisor.createRoot();
-  const child = supervisor.reserveSpawn(root, {
-    executable: "/app",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  });
-  const starting = supervisor.start(child);
   await admitted.promise;
   if (!late) await starting;
   return { starting, release: () => launchGate.resolve() };

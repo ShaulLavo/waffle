@@ -1,6 +1,6 @@
 import type { ProcessObservationTransfer } from "./observation.js";
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
-export { ProcessError, ProcessErrno } from "../core/control/errors.ts";
+export { ExitCompletionError, ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import { objectFreeze, objectHasOwn } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 import type { ControlCells } from "./control.js";
@@ -212,6 +212,8 @@ export interface ProcessLifecycle {
 }
 export interface ProcessContext extends ProcessLifecycle {
   readonly execution?: import("./registry.js").AdapterExecution;
+  /** For a registered script: the interpreter admission selected, launched by built-in dispatch. */
+  readonly interpreter?: import("./registry.js").AdmittedInterpreter;
   readonly module: WebAssembly.Module;
   readonly adapter: string;
   readonly interruptible: boolean;

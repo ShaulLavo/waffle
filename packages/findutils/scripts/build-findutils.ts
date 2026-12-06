@@ -7,7 +7,6 @@ import {
   verifyWasiGuest,
   wasiBuildEnvironment,
   wasiTarget,
-  type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import {
@@ -31,16 +30,10 @@ export type Execute = (
   args: readonly string[],
   options: { cwd: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
 ) => unknown;
-export type BuildEnvironment = (
-  recipe: WasiBuildRecipe,
-  target: string,
-  options?: WasiBuildOptions,
-) => NodeJS.ProcessEnv;
-
 export interface FindutilsBuildOptions {
   readonly programs?: readonly (typeof programNames)[number][];
+  readonly recipe?: WasiBuildRecipe;
   readonly execute?: Execute;
-  readonly environment?: BuildEnvironment;
   readonly verifier?: typeof verifyWasiGuest;
   readonly locales?: typeof prepareProgramLocales;
 }
@@ -48,14 +41,14 @@ export interface FindutilsBuildOptions {
 export function buildFindutils(options: FindutilsBuildOptions = {}) {
   verifyXargsSource(packageRoot);
   const programs = options.programs ?? programNames;
+  const recipe = options.recipe ?? familyRecipe;
   const execute = options.execute ?? execFileSync;
-  const environment = options.environment ?? wasiBuildEnvironment;
   const verifier = options.verifier ?? verifyWasiGuest;
   for (const name of programs) {
     const env = (options.locales ?? prepareProgramLocales)({
       root: workspaceRoot,
       program: name,
-      env: environment(familyRecipe, targetDirectory, { commandCwd: true }),
+      env: wasiBuildEnvironment(recipe, targetDirectory, { commandCwd: true }),
     });
     const buildArgs = [
       "build",

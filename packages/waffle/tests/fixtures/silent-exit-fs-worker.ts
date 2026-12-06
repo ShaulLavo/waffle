@@ -42,12 +42,12 @@ scope.onmessage = (event: MessageEvent) => {
   }
   if (trigger === "startup") {
     // `init` never runs; the Worker closes once the exit-lock answer is out.
-    if (request.type !== "holdExitLock") return;
+    if (request.type !== "holdLifetime") return;
     serve(event);
     const posted = scope.postMessage;
     scope.postMessage = (message, transfer) => {
       posted(message, transfer);
-      if ((message as { readonly type?: string }).type === "exit-lock") scope.close();
+      if ((message as { readonly type?: string }).type === "worker-lifetime") scope.close();
     };
     return;
   }

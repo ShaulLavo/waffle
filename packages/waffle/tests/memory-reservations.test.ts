@@ -7,6 +7,11 @@ import {
 import { expect, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+import {
   SharedMemoryLedger,
   SharedMemoryAdmissionError,
   bytes,
@@ -28,6 +33,8 @@ import { startFailure } from "../proc/start-failure.js";
 import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
+
+useGlobalWorkerRestore();
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
 /** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
 function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
@@ -657,14 +664,15 @@ test("a late finalization receipt cannot erase failed-stop debt", () => {
 });
 
 test("F3 native counted refusal refunds and lowers the cap without constructing a probe Worker", () => {
-  const NativeWorker = globalThis.Worker;
   let probes = 0;
-  globalThis.Worker = new Proxy(NativeWorker, {
-    construct() {
-      probes++;
-      throw new Error("probe forbidden");
-    },
-  });
+  const restoreWorker = swapGlobalWorker(
+    new Proxy(realGlobalWorker, {
+      construct() {
+        probes++;
+        throw new Error("probe forbidden");
+      },
+    }),
+  );
   try {
     const platform = bounded(PAGE_BYTES * 4);
     const runtime = new SharedMemoryLedger(platform, {
@@ -697,7 +705,7 @@ test("F3 native counted refusal refunds and lowers the cap without constructing 
     running.stopped();
     expect(probes).toBe(0);
   } finally {
-    globalThis.Worker = NativeWorker;
+    restoreWorker();
   }
 });
 
@@ -835,12 +843,13 @@ test("F6 reservation measurement-pending API is removed without deleting lifecyc
 });
 
 test("trusted declarations are chosen without probing and remain explicitly declared", () => {
-  const NativeWorker = globalThis.Worker;
-  globalThis.Worker = new Proxy(NativeWorker, {
-    construct() {
-      throw new Error("declaration must not probe");
-    },
-  });
+  const restoreWorker = swapGlobalWorker(
+    new Proxy(realGlobalWorker, {
+      construct() {
+        throw new Error("declaration must not probe");
+      },
+    }),
+  );
   try {
     const platform = bounded();
     const runtime = new SharedMemoryLedger(platform).openRuntime(platform);
@@ -850,7 +859,7 @@ test("trusted declarations are chosen without probing and remain explicitly decl
     expect(runtime.snapshot().contradictions).toEqual([]);
     runtime.dispose();
   } finally {
-    globalThis.Worker = NativeWorker;
+    restoreWorker();
   }
 });
 
@@ -966,5 +975,78 @@ test("release returns a live buffer's charge once, and never an exposed buffer's
   collect(kept);
   expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
   collect(handed);
+  expect(runtime.snapshot().reservedBytes).toBe(0);
+});
+test("a disposed runtime can return its private buffer once it has the proof", () => {
+  const platform = bounded(PAGE_BYTES * 4);
+  const { ledger, collect } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const shape = { kind: "fixed-buffer", length: bytes(PAGE_BYTES) } as const;
+  const kept = runtime.buffer("control", shape);
+  const handed = runtime.buffer("control", shape);
+  runtime.expose(handed);
+  runtime.dispose();
+  const next = ledger.openRuntime(platform);
+
+  next.release("control", kept);
+  runtime.release("pipe-registry", kept);
+  runtime.release("control", handed);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  // The proof itself returns the charge, before any finalization receipt.
+  runtime.release("control", kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  runtime.release("control", kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  collect(kept);
+  expect(next.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  collect(handed);
+  expect(next.snapshot().reservedBytes).toBe(0);
+});
+
+test("charge handles return a collected buffer's charge with finalization withheld and respect exposure", async () => {
+  const platform = bounded(PAGE_BYTES * 6);
+  const receiptIds: number[] = [];
+  let deliver: (id: number) => void = () => {};
+  const ledger = new SharedMemoryLedger(platform, allocations, (receive) => {
+    deliver = receive;
+    return { register: (_target, id) => void receiptIds.push(id) };
+  });
+  const runtime = ledger.openRuntime(platform);
+  const allocate = () => {
+    const sab = runtime.buffer("filesystem-root", {
+      kind: "fixed-buffer",
+      length: bytes(PAGE_BYTES),
+    });
+    return {
+      ref: new WeakRef(sab),
+      charge: runtime.charge("filesystem-root", sab)!,
+    };
+  };
+  const released = allocate();
+  const exposed = allocate();
+  const alreadyCollected = allocate();
+  exposed.charge.expose();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES * 3);
+  // The handle does not keep the buffer alive, so GC can collect it before explicit release.
+  expect(
+    await collectGarbage(
+      () =>
+        released.ref.deref() === undefined &&
+        exposed.ref.deref() === undefined &&
+        alreadyCollected.ref.deref() === undefined,
+    ),
+  ).toBe(true);
+  // Deliver the finalization receipt before explicit release for the third buffer.
+  deliver(receiptIds[2]!);
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  // Explicit release still refunds the unexposed buffer even after GC collected it.
+  released.charge.release();
+  exposed.charge.release();
+  alreadyCollected.charge.release();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  // Repeated release is a no-op; only its own receipt returns the exposed buffer.
+  released.charge.release();
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  deliver(receiptIds[1]!);
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });

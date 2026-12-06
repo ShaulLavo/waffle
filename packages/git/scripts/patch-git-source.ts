@@ -162,7 +162,7 @@ const completeMerge = `        trees: [TREE({ ref: ourOid }), TREE({ ref: result
           const content = await entry.content();
           await fs.write(path, content, { mode });
           if (conflict) return true
-          index.insert({ filepath, oid: await entry.oid(), stats: await fs.lstat(path) });
+          index.insert({ filepath, oid: await entry.oid(), stats: await fs.lstat(path), replace: true });
           return true
         },`;
 
@@ -726,6 +726,247 @@ function parseBuffer(buffer) {
       .filter(path => join(dir, path) !== join(gitdir))`,
   },
   {
+    // The work-tree walker entered every directory, a repository of its own included, so its
+    // files read as the outer repository's: `status` listed them, `add` staged them as regular
+    // files, and `stash push -u` saved them into the outer stash and deleted them. Native
+    // `treat_directory` (dir.c) enters a directory the index has entries under; any other
+    // directory holding a repository is one untracked entry that the untracked walk never
+    // enters. Only the commands that list untracked entries ask `statusMatrix` for that; it
+    // still walks what HEAD has inside, and every other walk looks inside as before, so an
+    // incoming path there is checked against what the work tree holds.
+    pristine: `function WORKDIR({ refresh = true } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh })`,
+    patched: `function WORKDIR({ refresh = true, nested = false } = {}) {
+  const o = Object.create(null);
+  Object.defineProperty(o, GitWalkSymbol, {
+    value: function ({ fs, dir, gitdir, cache }) {
+      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
+  },
+  {
+    pristine: `class GitWalkerFs {
+`,
+    patched: `// Waffle: add the directories of \`path\` up to \`end\` and above it, stopping at one
+// already there, whose own leading directories then are too.
+function addDirectories(directories, path, end) {
+  for (; end > 0 && !directories.has(path.slice(0, end)); end = path.lastIndexOf('/', end - 1)) {
+    directories.add(path.slice(0, end));
+  }
+}
+
+class GitWalkerFs {
+`,
+  },
+  {
+    pristine: `  constructor({ fs, dir, gitdir, cache, refresh = true }) {
+    this.fs = fs;`,
+    patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
+    // Waffle: list a repository inside the work tree as one entry; see readdir. The set holds
+    // the directories inside such repositories that the walk entered, once there are any.
+    this.nested = nested ? new Set() : undefined;
+    this._enclosed = false;
+    // The command's hooks, and core.ignoreCase once the root is read; see _treatDirectory.
+    this._hooks = nested ? fs._original_unwrapped_fs?.waffleCommand : undefined;
+    this._folds = false;
+    this.fs = fs;`,
+  },
+  {
+    // The marks readdir sets, declared with the others so every entry keeps one shape.
+    pristine: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;`,
+    patched: `    this.ConstructEntry = class WorkdirEntry {
+      constructor(fullpath) {
+        this._fullpath = fullpath;
+        // Waffle: set by GitWalkerFs#readdir.
+        this._inside = false;
+        this._nested = false;
+        this._walker = walker;`,
+  },
+  {
+    pristine: `  async readdir(entry) {
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+`,
+    patched: `  // Waffle: the index's gitlinks and the directories it has entries under, a gitlink's
+  // included, read once per walk. With core.ignoreCase, names compare with ASCII letters
+  // folded, as native's index lookups fold them (\`fspathcmp\`), and no other letter. Only a
+  // directory that lists .git, or any directory with core.ignoreCase, needs them.
+  _index(fold) {
+    this._indexed ??= this._readIndex(fold);
+    return this._indexed
+  }
+
+  _readIndex(fold) {
+    const { fs, gitdir, cache } = this;
+    const key = fold ? path => path.replace(/[A-Z]+/g, upper => upper.toLowerCase()) : path => path;
+    return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      const gitlinks = new Set();
+      const directories = new Set();
+      for (const [name, entry] of index.entriesMap) {
+        const path = key(name);
+        const gitlink = entry.mode === 0o160000;
+        if (gitlink) gitlinks.add(path);
+        addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
+      }
+      return { gitlinks, directories, key }
+    })
+  }
+
+  // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
+  _listsGit(names, fold) {
+    if (names.includes('.git')) return true
+    return fold && names.some(name => /^\.[gG][iI][tT]$/.test(name))
+  }
+
+  // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
+  async _nestedEntry(entry) {
+    const filepath = entry._fullpath;
+    const { directories, key } = await this._index(this._folds);
+    if (directories.has(key(filepath))) return
+    if (!(await this._hooks.nestedRepository(join(this.dir, filepath)))) return
+    entry._nested = true;
+    this._enclose(filepath);
+  }
+
+  // Waffle: a directory whose entries statusMatrix lists only where HEAD has them.
+  _enclose(filepath) {
+    if (!this.nested) return
+    this.nested.add(filepath);
+    this._enclosed = true;
+  }
+
+  // Waffle: native treat_directory. A directory the index has a gitlink for is that one entry,
+  // whose files are listed only where HEAD has them: statusMatrix marks it from the staged
+  // entry, and with core.ignoreCase a spelling the index does not have is found here. One the
+  // index has nothing under that holds a repository of its own (the nestedRepository hook) is
+  // one untracked entry. Native stats \`.git\`, which a case-insensitive filesystem finds under
+  // any case. This and the methods it calls stay out of readdir, which every entry runs, so
+  // the JIT compiles less for each walk.
+  async _treatDirectory(entry, names) {
+    const filepath = entry._fullpath;
+    // The root reads core.ignoreCase, so a bad value fails the walk as native's config read
+    // fails the command, whatever the work tree holds. Not the constructor: the other walkers'
+    // reads have started by then, and a throw there would leave them unawaited.
+    if (filepath === '.') {
+      this._folds = !!this._hooks?.ignoreCase;
+      return
+    }
+    if (entry._inside) return this._enclose(filepath)
+    if (!this._hooks) return
+    if (this._folds) {
+      const { gitlinks, key } = await this._index(true);
+      if (gitlinks.has(key(filepath))) return this._enclose(filepath)
+    }
+    if (this._listsGit(names, this._folds)) await this._nestedEntry(entry);
+  }
+
+  // Waffle: an entry inside a repository the work tree holds or under a gitlink, which
+  // statusMatrix lists only where HEAD has it.
+  _markInside(entry) {
+    const filepath = entry._fullpath;
+    const slash = filepath.lastIndexOf('/');
+    if (slash > 0 && this.nested.has(filepath.slice(0, slash))) entry._inside = true;
+  }
+
+  // Waffle: statusMatrix's row for a repository inside the work tree, and whether it stands
+  // alone: none where the index has a gitlink, or where ignore rules hide it as they hide an
+  // untracked directory, whatever HEAD has under it. Beside a file HEAD or the index has at its
+  // path, that file keeps its own row. Kept out of statusMatrix's map, which every entry runs.
+  async _nestedRow(filepath, head, stage, ignored) {
+    if (stage && (await stage.type()) === 'commit') return undefined
+    const { fs, dir, gitdir } = this;
+    const path = \`\${filepath}/\`;
+    if (!ignored && (await GitIgnoreManager.isIgnored({ fs, dir, gitdir, filepath: path }))) {
+      return undefined
+    }
+    return { row: [path, 0, 2, 0], alone: !stage && (!head || (await head.type()) !== 'blob') }
+  }
+
+  async readdir(entry) {
+    // Waffle: see _markInside.
+    if (this._enclosed) this._markInside(entry);
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+`,
+  },
+  {
+    // Only a directory that lists `.git` can hold a repository, so no other pays for the check.
+    // It follows the metadata hunk above, which keeps these two lines.
+    pristine: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+`,
+    patched: `    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: see _treatDirectory, which only these directories need.
+    const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
+    if (this.nested && treat) await this._treatDirectory(entry, names);
+`,
+  },
+  {
+    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
+      map: async function (filepath, [head, workdir, stage]) {`,
+    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
+      // Waffle: map may give two rows, a tracked path's and the repository's now at it, as an
+      // array of rows rather than one row, which starts with its path.
+      reduce: async (parent, children) => {
+        const rows = flat(children);
+        if (parent === undefined) return rows
+        if (typeof parent[0] === 'string') rows.unshift(parent);
+        else rows.unshift(...parent);
+        return rows
+      },
+      map: async function (filepath, [head, workdir, stage]) {
+        // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
+        if (!head && !stage && workdir?._inside) return null`,
+    core: true,
+  },
+  {
+    // An untracked repository is a row named with its '/', as native lists it, so `status`
+    // prints `?? sub/`, `add` stages a gitlink and `stash push -u` leaves it. It stands beside
+    // what HEAD or the index still has at its path: a tree's files, a gitlink, or a file it
+    // replaced, which keeps its own row.
+    pristine: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    patched: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        // Waffle: a repository inside the work tree; see GitWalkerFs#_nestedRow.
+        const walker = workdir?._nested && workdir._walker;
+        const nested = walker && (await walker._nestedRow(filepath, head, stage, shouldIgnore));
+        if (nested && nested.alone) return nested.row
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    core: true,
+  },
+  {
+    // A gitlink's directory is a submodule's work tree. With \`nested\`, as native's untracked
+    // walk never enters one, the walk lists only what HEAD has under it, as under a repository
+    // the index has nothing under. Its own row and HEAD's rows are as before.
+    pristine: `        const isBlob = [headType, workdirType, stageType].includes('blob');`,
+    patched: `        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
+        if (stageType === 'commit' && workdir) workdir._walker._enclose(filepath);
+        const isBlob = [headType, workdirType, stageType].includes('blob');`,
+    core: true,
+  },
+  {
+    pristine: `        result.shift(); // remove leading undefined entry
+        return [filepath, ...result]`,
+    patched: `        result.shift(); // remove leading undefined entry
+        // Waffle: a file HEAD or the index has where a repository now is keeps its own row.
+        if (nested) return [[filepath, ...result], nested.row]
+        return [filepath, ...result]`,
+    core: true,
+  },
+  {
     // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
     // was inline, so nothing could check an index or work-tree path against it, and Waffle
     // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own
@@ -841,6 +1082,41 @@ exports.packIndexObjects = packIndexObjects;`,
               filepath,
             });`,
     core: true,
+  },
+  {
+    // The ignore rules see an untracked repository as the directory it is, so `sub/` or an
+    // ignored directory above it hides it, as native's excluded `path_untracked` is. It applies
+    // after the gitdir hunk above, which rewrites the lines before its `filepath`.
+    pristine: `              filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
+    patched: `              filepath: workdir._nested ? \`\${filepath}/\` : filepath,
+            });
+            if (isIgnored) {
+              return null
+            }`,
+    core: true,
+  },
+  {
+    // node-ignore matches without case by default, so an exclude `N` ignored an untracked `n`
+    // whatever `core.ignoreCase` said. Native matches exclude patterns without case only with
+    // `core.ignoreCase` (dir.c, `WM_CASEFOLD` when `ignore_case`).
+    pristine: `    let ignoredStatus = false;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore();`,
+    patched: `    let ignoredStatus = false;
+    // Waffle: patterns match without case only with core.ignoreCase, as in native Git. The
+    // command parses it as native does, when first asked.
+    const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+    const ignorecase = waffleCommand
+      ? waffleCommand.ignoreCase
+      : (await (await GitConfigManager.get({ fs, gitdir })).get('core.ignorecase')) === true;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore({ ignorecase });`,
   },
   {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
@@ -959,6 +1235,65 @@ const sectionNameMatch = (line, name) => {
     if (line[i] !== name[j++]) break
   }
   return line[i] === ']' && j === name.length
+};
+
+// Waffle: what native's config parser reads a parsed line as, for emptiedSection: blank space,
+// a comment, a variable, or a header of the section \`sectionPath\` names (keys) or of another,
+// either alone or followed by a variable. A header followed by a comment or by more headers
+// counts as a comment, which keeps the section.
+const configEvent = (config, sectionPath) => {
+  if (!config.isSection && config.name != null) return 'entry'
+  const keys = getPath(config.section, config.subsection, null) === sectionPath;
+  const header = keys ? 'keys' : 'other';
+  const headerEntry = keys ? 'keysEntry' : 'otherEntry';
+  // A line set wrote holds one header, alone or with one variable.
+  if (config.modified) return config.name == null ? header : headerEntry
+  const text = config.line.replace(/^\\uFEFF/, '').replace(/^[\\t\\n\\r ]+|[\\t\\n\\r ]+$/g, '');
+  if (!config.isSection) return text === '' ? 'space' : 'comment'
+  const rest = text.slice((SECTION_LINE_REGEX.exec(text)?.[0] ?? '').length);
+  if (rest === '') return header
+  if (config.name == null || rest.startsWith('[')) return 'comment'
+  return headerEntry
+};
+
+// Waffle: whether a parsed line is a header or a variable of the section \`sectionPath\` names.
+// A line's path is its section's, and a variable's adds its name, so most lines fail the prefix
+// test without building a string.
+const inSection = (config, sectionPath) => {
+  const path = config.path;
+  if (typeof path !== 'string' || !path.startsWith(sectionPath)) return false
+  if (path.length === sectionPath.length) return config.isSection === true
+  return config.name != null && path === \`\${sectionPath}.\${config.name.toLowerCase()}\`
+};
+
+// Waffle: native maybe_remove_section (config.c). When the variable at \`index\` is its
+// section's only one and no comment is in or next to the section, unsetting it removes the
+// section: the entries [begin, end), from just after the variable or other section before it,
+// through the blank lines before the next other section or the end. Otherwise null.
+const emptiedSection = (entries, index, sectionPath) => {
+  let seen = entries[index].isSection;
+  if (seen && configEvent(entries[index], sectionPath) !== 'keysEntry') return null
+  let begin = 0;
+  for (let j = index - 1; j >= 0; j--) {
+    const event = configEvent(entries[j], sectionPath);
+    if (event === 'comment') return null
+    if (event === 'space') continue
+    if (event === 'keys') {
+      seen = true;
+      continue
+    }
+    // A variable above this one in its section keeps the section.
+    if (event !== 'other' && !seen) return null
+    begin = j + 1;
+    break
+  }
+  let end = index + 1;
+  for (; end < entries.length; end++) {
+    const event = configEvent(entries[end], sectionPath);
+    if (event === 'other' || event === 'otherEntry') break
+    if (event !== 'space' && event !== 'keys') return null
+  }
+  return [begin, end]
 };
 
 const ESCAPED_CHARS = new Map([`,
@@ -1085,6 +1420,8 @@ const ESCAPED_CHARS = new Map([`,
           const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
           const logical = logicalLine(lines, index, unmarked);
           joined = logical.count - 1;
+          // Waffle: a value the file ends inside, which the next line written after it joins.
+          if (index + logical.count > lines.length) open = true;
           line = lines.slice(index, index + logical.count).join('\\n');
           const trimmedLine = logical.text;`,
   },
@@ -1094,6 +1431,7 @@ const ESCAPED_CHARS = new Map([`,
     patched: `    let subsection = null;
     // Waffle: how many lines after this one a continued value still holds.
     let joined = 0;
+    let open = false;
     this.parsedConfig = text`,
   },
   {
@@ -1102,6 +1440,51 @@ const ESCAPED_CHARS = new Map([`,
     patched: `        })
           .filter(Boolean)
       : [];`,
+  },
+  {
+    // The config parser split the file's final newline into an empty last line that belonged to
+    // the last section. Deleting that section dropped the newline, and a new section went after
+    // the empty line, so the file gained a blank line and lost its final newline. Native Git
+    // ends every line it writes with LF and removes a section through its last line.
+    // It follows the continuation hunk, whose patched line it changes.
+    pristine: `    this.parsedConfig = text
+      ? text.split('\\n').map((line, index, lines) => {`,
+    patched: `    // Waffle: the final newline ends the last line; it is not an empty line of its own.
+    this.parsedConfig = text
+      ? text.replace(/\\n$/, '').split('\\n').map((line, index, lines) => {`,
+  },
+  {
+    // Anchored on the end of toString alone, so it applies whatever the hunks above write for a
+    // section header. A last line the file did not end with LF keeps its bytes while it stays
+    // the last line and unchanged, as native rewrites only the lines it changes.
+    pristine: `      })
+      .join('\\n')
+  }`,
+    patched: `      })
+      // Waffle: end every line with LF, as native Git writes it, except an unchanged last line
+      // that had none.
+      .map((line, index, lines) => {
+        const entry = this.parsedConfig[index];
+        const kept = index === lines.length - 1 && entry.unterminated && !entry.modified;
+        return kept ? line : line + '\\n'
+      })
+      .join('')
+  }`,
+  },
+  {
+    pristine: `      : [];
+  }
+
+  static from(text) {`,
+    patched: `      : [];
+    // Waffle: a last line the file did not end with LF; see toString.
+    const last = this.parsedConfig[this.parsedConfig.length - 1];
+    if (last && !text.endsWith('\\n')) last.unterminated = true;
+    // Waffle: the last entry, while its value runs to the end of the file; see set.
+    this._open = open ? last : undefined;
+  }
+
+  static from(text) {`,
   },
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
@@ -1187,7 +1570,9 @@ const extractSectionLine = line => {
       removing = sectionNameMatch(start, name);
       return !removing
     });
-    this.parsedConfig = new GitConfig(kept.join('')).parsedConfig;
+    const written = new GitConfig(kept.join(''));
+    this.parsedConfig = written.parsedConfig;
+    this._open = written._open;
   }`,
   },
   {
@@ -1197,9 +1582,16 @@ const extractSectionLine = line => {
         this.parsedConfig.splice(configIndex, 1);
       }`,
     patched: `      if (configIndex !== -1) {
+        // Waffle: a section left empty goes, as in native Git; see emptiedSection.
+        const emptied = emptiedSection(this.parsedConfig, configIndex, sectionPath);
         // Waffle: a header line keeps its header when its variable goes.
         const config = this.parsedConfig[configIndex];
-        if (config.isSection) {
+        if (emptied) {
+          // Waffle: native keeps the byte order mark that starts the file, and its line.
+          const bom = emptied[0] === 0 && this.parsedConfig[0].line?.startsWith('\uFEFF');
+          const kept = bom ? [{ line: '\uFEFF' }] : [];
+          this.parsedConfig.splice(emptied[0], emptied[1] - emptied[0], ...kept);
+        } else if (config.isSection) {
           this.parsedConfig[configIndex] = Object.assign({}, config, {
             name: null,
             value: null,
@@ -1212,15 +1604,21 @@ const extractSectionLine = line => {
       }`,
   },
   {
+    // Upstream found the section's first header and put a new variable right below it, so
+    // `checkout` wrote `merge` before `remote` to keep native's order. Native
+    // `git_config_set_multivar_in_file` puts it after the last header or variable of the
+    // section's last occurrence, above the comments and blank lines that follow, so the one scan
+    // looks for that line from the end: a header line, whether or not it also holds a variable,
+    // or a variable. Writing in native's order also loses what native loses: after a final
+    // `name = End\\`, the first new header continues that value.
     pristine: `        const sectionIndex = this.parsedConfig.findIndex(
           config => config.path === sectionPath
         );`,
-    patched: `        // Waffle: a header line, whether or not it also holds a variable.
-        const sectionIndex = this.parsedConfig.findIndex(
-          config =>
-            config.isSection &&
-            getPath(config.section, config.subsection, null) === sectionPath
-        );`,
+    patched: `        // Waffle: the section's last line, where native Git adds a variable.
+        let sectionIndex = this.parsedConfig.length - 1;
+        while (sectionIndex >= 0 && !inSection(this.parsedConfig[sectionIndex], sectionPath)) {
+          sectionIndex--;
+        }`,
   },
   {
     pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
@@ -1243,6 +1641,82 @@ const extractSectionLine = line => {
         if (name != null && value != null) {
           return \`\\t\${name} = \${serializeValue(value)}\`
         }`,
+  },
+  {
+    // Library callers queue several changes on one parsed config and save once, as `addRemote`
+    // (url, then fetch) and `checkout` with a remote (remote, then merge) do. Native writes each
+    // key in a pass of its own that reads the file as the last pass left it. After a final
+    // `name = End\\`, the first new header continues that value, so native's second pass finds
+    // no section and adds a header of its own, which keeps the second key. A change after one
+    // that wrote below such a value reads the config as written so far, so a batch gives
+    // native's bytes. Any other parsed state is what a read would give back, so it is kept.
+    pristine: `  async set(path, value, append = false) {
+`,
+    patched: `  async set(path, value, append = false) {
+    // Waffle: read the config as the changes before this one wrote it, which differs only once
+    // a line follows a value the file ended inside.
+    if (this._open && this.parsedConfig[this.parsedConfig.length - 1] !== this._open) {
+      const written = new GitConfig(this.toString());
+      this.parsedConfig = written.parsedConfig;
+      this._open = written._open;
+    }
+`,
+  },
+  {
+    // Native \`install_branch_config\` sets \`remote\`, removes \`merge\` and adds the new one,
+    // so an old \`merge\` goes and the new one follows \`remote\`. A single-value set or unset
+    // leaves a variable with several values as it is (native warns), and the new \`merge\` is
+    // added below the section's last line either way.
+    pristine: `      await config.set(\`branch.\${ref}.remote\`, remote);
+      await config.set(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    patched: `      // Waffle: as native install_branch_config writes it; see above.
+      const single = async path => (await config.getall(path)).length < 2;
+      if (await single(\`branch.\${ref}.remote\`)) {
+        await config.set(\`branch.\${ref}.remote\`, remote);
+      }
+      if (await single(\`branch.\${ref}.merge\`)) {
+        await config.set(\`branch.\${ref}.merge\`, undefined);
+      }
+      await config.append(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    core: true,
+  },
+  {
+    // Upstream \`append\` put the new value right below the variable's last value. Native
+    // \`git config --add\` (\`CONFIG_REGEX_NONE\`) matches no existing value, so it writes the
+    // value where a new variable goes, below the last line of the section's last occurrence.
+    pristine: `      if (configIndex !== -1) {
+        const config = this.parsedConfig[configIndex];
+        // Name should be overwritten in case the casing changed
+        const modifiedConfig = Object.assign({}, config, {
+          name,
+          value,
+          modified: true,
+        });
+        if (append) {
+          this.parsedConfig.splice(configIndex + 1, 0, modifiedConfig);
+        } else {
+          this.parsedConfig[configIndex] = modifiedConfig;
+        }
+      } else {`,
+    patched: `      // Waffle: an appended value goes where a new variable goes, as native --add writes it.
+      if (configIndex !== -1 && !append) {
+        const config = this.parsedConfig[configIndex];
+        // Name should be overwritten in case the casing changed
+        this.parsedConfig[configIndex] = Object.assign({}, config, {
+          name,
+          value,
+          modified: true,
+        });
+      } else {`,
+  },
+  {
+    // A header that \`set\` added took \`isSection\` from the variable's path, which is false, so
+    // the next change in the same batch did not find that section and added another header.
+    pristine: `            const newSection = {
+              isSection,`,
+    patched: `            // Waffle: the header of a section this change adds.
+            const newSection = {
+              isSection: true,`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
@@ -1396,6 +1870,455 @@ const racyHunks: SourceHunk[] = [
   },
 ];
 /**
+ * Native `add_index_entry` (read-cache.c) refuses an index where one path is both a file and a
+ * directory. With `ADD_CACHE_OK_TO_REPLACE`, which `add`, `reset -- <path>` and `unpack_trees`
+ * (checkout, merge, stash apply) pass, `check_file_directory_conflict` removes the same-stage
+ * entries the new one conflicts with instead. Upstream inserted beside them, so `add d/x`, after
+ * the tracked file `d` became a directory, kept both. `insert` takes the flag as `replace`, and
+ * only the callers whose native counterpart passes it set it (`add` stages through `stagePaths`
+ * in `src/git-index.ts`, which sets it too); upstream's `updateIndex`, like
+ * native `update-index --add` without `--replace`, refuses. Upstream's library `stash` apply
+ * refuses too, before it changes the work tree (see `stashApplyHunks`): native records such a
+ * path as a conflict, which upstream's apply cannot.
+ */
+const replacingCallers: SourceHunk[] = (
+  [
+    // `merge --abort`: native reset --merge, through unpack_trees.
+    [
+      `            index.insert({
+              filepath: entry.path,
+              oid: entry.oid,
+              stage: 0,
+            });`,
+      "stage: 0,",
+      "stage: 0,\n              replace: true,",
+    ],
+    // Checkout: unpack_trees, in the walk and in its update helper.
+    [
+      `                index.insert({
+                  filepath: fullpath,
+                  stats,
+                  oid,
+                });`,
+      "oid,",
+      "oid,\n                  replace: true,",
+    ],
+    [
+      `    index.insert({
+      filepath: fullpath,
+      stats,
+      oid,
+    });`,
+      "oid,",
+      "oid,\n      replace: true,",
+    ],
+    // A merge's clean entries: unpack_trees.
+    [`index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });`, "stage: 0 }", "stage: 0, replace: true }"],
+    // `reset -- <path>`: native update_index_from_diff.
+    [
+      `        if (oid) {
+          index.insert({ filepath, stats, oid });`,
+      "stats, oid });",
+      "stats, oid, replace: true });",
+    ],
+  ] as const
+).map(([pristine, from, to, core = true]: readonly [string, string, string, boolean?]) => ({
+  pristine,
+  patched: pristine.replace(from, to),
+  core,
+}));
+
+/**
+ * Upstream's library `stash` apply walks each pair of stash commits and, pass by pass, writes the
+ * work tree and then stages, each pass under its own lock. Native `stash apply` takes
+ * `index.lock` before it reads any tree, holds it to its one index write, and refuses an index
+ * update it cannot make before it changes any file. The apply now does the same: it takes the
+ * lock exclusively first, so a lock another Git command holds is reported before anything else.
+ * It then works out every pass from the stash trees and applies every queued index change,
+ * deletions and conflicts between the changes included, to the index in memory, and checks every
+ * pass's work-tree obstructions. Only when all of them hold does it write the work tree, pass by
+ * pass, and then the index once. A refusal leaves the work tree and index as they were, and no
+ * other command can stage between the passes. Native Git 2.56 records a stashed file `d` over a
+ * staged `d/x` as a conflict at stage 3 and exits 1, which upstream's apply cannot. The CLI's own
+ * `stash apply` does not use this path. Cherry-pick's one pass takes the same lock before it
+ * moves the branch. The managers entry bundles the helpers too.
+ */
+const stashApplyHunks: SourceHunk[] = [
+  {
+    pristine: `async function applyTreeChanges({
+  fs,
+  dir,
+  gitdir,
+  stashCommit,
+  parentCommit,
+  wasStaged,
+}) {
+  const dirRemoved = [];
+  const stageUpdated = [];`,
+    patched: `// Waffle: take index.lock exclusively before any tree is read, and hold it through the index
+// write, as native stash apply does. The caller's cache, when given, carries the held lock to
+// every index write under it.
+async function withApplyLock(fs, gitdir, body, cache = {}) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const indexLock = join(gitdir, 'index.lock');
+  try {
+    await promises.writeFile(indexLock, new Uint8Array(), { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error
+    throw new Error(\`Unable to create '\${indexLock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
+  }
+  const held = { held: true };
+  cache.indexLock = held;
+  try {
+    return await body(cache)
+  } finally {
+    held.held = false;
+    await promises.unlink(indexLock).catch(() => {});
+  }
+}
+
+// Waffle: every pass's index changes go into the index in memory and every pass's work-tree
+// obstructions are checked first, so a refusal throws before any file is written and nothing
+// is published; then each pass writes the work tree, and the index is written once.
+async function applyPasses({ fs, dir, gitdir, cache, passes }) {
+  await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+    for (const { stageUpdated } of passes) {
+      stageUpdated.forEach(({ filepath, stats, oid }) => {
+        index.insert({ filepath, stats, oid });
+      });
+    }
+    await checkWorkdirOps({ fs, dir, passes });
+    for (const { ops, dirRemoved } of passes) {
+      await writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved });
+    }
+  });
+}
+
+// Waffle: what each op leaves at its path.
+const OP_RESULTS = { mkdir: 'dir', write: 'file', rm: 'absent', rmdir: 'absent' };
+
+// Waffle: the work-tree obstructions native's unpack_trees finds before it writes anything
+// (verify_uptodate, verify_absent), for every pass at once: a file written or removed where a
+// directory is, a directory made where a file is, and a path below anything but a directory.
+// Each op is checked against the work tree as the ops before it, in every pass, leave it.
+async function checkWorkdirOps({ fs, dir, passes }) {
+  const planned = new Map();
+  const kind = async filepath => {
+    if (planned.has(filepath)) return planned.get(filepath)
+    const stats = await fs.lstat(join(dir, filepath));
+    if (!stats) return 'absent'
+    if (stats.isDirectory()) return 'dir'
+    return stats.isSymbolicLink() ? 'link' : 'file'
+  };
+  for (const { ops } of passes) {
+    for (const { method, filepath } of ops) {
+      await checkWorkdirOp(method, filepath, kind);
+      planned.set(filepath, OP_RESULTS[method]);
+    }
+  }
+}
+
+async function checkWorkdirOp(method, filepath, kind) {
+  const parts = filepath.split('/');
+  for (let end = 1; end < parts.length; end++) {
+    const found = await kind(parts.slice(0, end).join('/'));
+    if (found !== 'dir' && found !== 'absent') throw workdirObstruction(filepath)
+  }
+  const found = await kind(filepath);
+  const wantsFile = method === 'write' || method === 'rm';
+  if (wantsFile && found === 'dir') throw workdirObstruction(filepath)
+  if (!wantsFile && (found === 'file' || found === 'link')) throw workdirObstruction(filepath)
+}
+
+function workdirObstruction(filepath) {
+  const message = 'Your local changes to the following files would be overwritten by merge:';
+  return new Error(\`\${message}\\n\\t\${filepath}\`)
+}
+
+// Waffle: what one pass changes, worked out from the two trees before anything is written.
+async function analyzeTreeChanges({
+  fs,
+  dir,
+  gitdir,
+  stashCommit,
+  parentCommit,
+  wasStaged,
+}) {
+  const dirRemoved = [];
+  const stageUpdated = [];`,
+  },
+  {
+    pristine: `  // apply the changes to work dir
+  await acquireLock(gitdir, async () => {
+    for (const op of ops) {`,
+    patched: `  return { ops, dirRemoved, stageUpdated }
+}
+
+// Waffle: upstream's work-tree writes for one pass, unchanged.
+async function writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved }) {
+  // apply the changes to work dir
+  await acquireLock(gitdir, async () => {
+    for (const op of ops) {`,
+  },
+  {
+    pristine: `  });
+
+  // update the stage
+  await GitIndexManager.acquire({ fs, gitdir, cache: {} }, async index => {
+    stageUpdated.forEach(({ filepath, stats, oid }) => {
+      index.insert({ filepath, stats, oid });
+    });
+  });
+}`,
+    patched: `  });
+}`,
+  },
+  {
+    pristine: `  // compare the stash commit tree with its parent commit
+  for (let i = 0; i < stashParents.length - 1; i++) {
+    const applyingCommit = await _readCommit({
+      fs,
+      cache: {},
+      gitdir,
+      oid: stashParents[i + 1],
+    });
+    const wasStaged = applyingCommit.commit.message.startsWith('stash-Index');
+
+    await applyTreeChanges({
+      fs,
+      dir,
+      gitdir,
+      stashCommit: stashParents[i + 1],
+      parentCommit: stashParents[i],
+      wasStaged,
+    });
+  }
+}`,
+    patched: `  // Waffle: one lock over every pass, taken before any tree is read; see stashApplyHunks.
+  await withApplyLock(fs, gitdir, async cache => {
+    const passes = [];
+    // compare the stash commit tree with its parent commit
+    for (let i = 0; i < stashParents.length - 1; i++) {
+      const applyingCommit = await _readCommit({
+        fs,
+        cache: {},
+        gitdir,
+        oid: stashParents[i + 1],
+      });
+      const wasStaged = applyingCommit.commit.message.startsWith('stash-Index');
+
+      passes.push(
+        await analyzeTreeChanges({
+          fs,
+          dir,
+          gitdir,
+          stashCommit: stashParents[i + 1],
+          parentCommit: stashParents[i],
+          wasStaged,
+        })
+      );
+    }
+    await applyPasses({ fs, dir, gitdir, cache, passes });
+  });
+}`,
+    // Only the core entry has the stash command.
+    core: true,
+  },
+  {
+    // Every path the walk visits is in the stash's trees, so it is tracked there, and native
+    // applies it whatever the ignore rules say. Upstream skipped a path the work tree's ignore
+    // rules matched; with every pass worked out first, a pass that changes \`.gitignore\` no
+    // longer changes what the next one applies.
+    pristine: `      if (
+        filepath === '.' ||
+        (await GitIgnoreManager.isIgnored({ fs, dir, gitdir, filepath }))
+      ) {
+        return
+      }
+      const type = stash ? await stash.type() : await parent.type();`,
+    patched: `      // Waffle: tracked in the stash, so applied whatever the ignore rules say.
+      if (filepath === '.') {
+        return
+      }
+      const type = stash ? await stash.type() : await parent.type();`,
+  },
+  {
+    // Cherry-pick moved the branch and only then took the index lock to apply the new commit,
+    // so a lock another command held left HEAD ahead of the index and work tree. Native takes
+    // the lock before it merges. The pick now holds it from the local-changes check to its
+    // index write whenever it will move the branch.
+    pristine: `  // The working tree is rewritten after a successful cherry-pick, and also when
+  // conflicts are written out. Like \`git cherry-pick\`, refuse to start if that
+  // would overwrite local changes to the files the picked commit touches.
+  // Writing out conflicts rewrites every tracked file, so in that mode any local
+  // change to a tracked file is in the way.
+  if (dir && ((!dryRun && !noUpdateBranch) || !abortOnConflict)) {
+    const filepaths = await findLocalChanges({
+      fs,
+      cache,
+      dir,
+      gitdir,
+      headTree: currentCommit.tree,
+      baseTree: cherryParent.tree,
+      theirTree: cherryCommit.tree,
+      allTracked: !abortOnConflict,
+    });
+    if (filepaths.length > 0) {
+      throw new CherryPickLocalChangesError(filepaths)
+    }
+  }
+
+  // Three-way merge
+  // - ourOid: current HEAD tree
+  // - baseOid: parent of commit being cherry-picked
+  // - theirOid: the commit being cherry-picked
+  const mergedTreeOid = await GitIndexManager.acquire(
+    { fs, gitdir, cache, allowUnmerged: false },
+    async index => {
+      return mergeTree({
+        fs,
+        cache,
+        dir,
+        gitdir,
+        index,
+        ourOid: currentCommit.tree,
+        baseOid: cherryParent.tree,
+        theirOid: cherryCommit.tree,
+        ourName: 'HEAD',
+        baseName: \`parent of \${cherryOid.slice(0, 7)}\`,
+        theirName: cherryOid.slice(0, 7),
+        dryRun,
+        abortOnConflict,
+        mergeDriver,
+      })
+    }
+  );
+
+  if (mergedTreeOid instanceof MergeConflictError) {
+    throw mergedTreeOid
+  }
+
+  // Create new commit with single parent
+  const newOid = await _commit({
+    fs,
+    cache,
+    gitdir,
+    message: cherryCommit.message,
+    tree: mergedTreeOid,
+    parent: [currentOid], // Single parent: current HEAD
+    author: cherryCommit.author, // Preserve original author
+    committer, // New committer
+    dryRun,
+    noUpdateBranch,
+  });
+
+  // If we actually updated the branch (not a dryRun and branch pointer updated),
+  // make the working tree and index match the newly created commit so there are
+  // no staged/unstaged changes left after a successful cherry-pick.
+  // Skip it when \`noUpdateBranch\` is true.
+  if (dir && !dryRun && !noUpdateBranch) {
+    await applyTreeChanges({
+      fs,
+      dir,
+      gitdir,
+      stashCommit: newOid,
+      parentCommit: currentOid,
+      wasStaged: true,
+    });
+  }
+
+  return newOid
+}`,
+    patched: `  // Waffle: hold index.lock from the local-changes check to the index write whenever the
+  // branch will move, as native cherry-pick holds it before it merges.
+  const publish = dir && !dryRun && !noUpdateBranch;
+  const pick = async () => {
+    // The working tree is rewritten after a successful cherry-pick, and also when
+    // conflicts are written out. Like \`git cherry-pick\`, refuse to start if that
+    // would overwrite local changes to the files the picked commit touches.
+    // Writing out conflicts rewrites every tracked file, so in that mode any local
+    // change to a tracked file is in the way.
+    if (dir && ((!dryRun && !noUpdateBranch) || !abortOnConflict)) {
+      const filepaths = await findLocalChanges({
+        fs,
+        cache,
+        dir,
+        gitdir,
+        headTree: currentCommit.tree,
+        baseTree: cherryParent.tree,
+        theirTree: cherryCommit.tree,
+        allTracked: !abortOnConflict,
+      });
+      if (filepaths.length > 0) {
+        throw new CherryPickLocalChangesError(filepaths)
+      }
+    }
+
+    // Three-way merge
+    // - ourOid: current HEAD tree
+    // - baseOid: parent of commit being cherry-picked
+    // - theirOid: the commit being cherry-picked
+    const mergedTreeOid = await GitIndexManager.acquire(
+      { fs, gitdir, cache, allowUnmerged: false },
+      async index => {
+        return mergeTree({
+          fs,
+          cache,
+          dir,
+          gitdir,
+          index,
+          ourOid: currentCommit.tree,
+          baseOid: cherryParent.tree,
+          theirOid: cherryCommit.tree,
+          ourName: 'HEAD',
+          baseName: \`parent of \${cherryOid.slice(0, 7)}\`,
+          theirName: cherryOid.slice(0, 7),
+          dryRun,
+          abortOnConflict,
+          mergeDriver,
+        })
+      }
+    );
+
+    if (mergedTreeOid instanceof MergeConflictError) {
+      throw mergedTreeOid
+    }
+
+    // Create new commit with single parent
+    const newOid = await _commit({
+      fs,
+      cache,
+      gitdir,
+      message: cherryCommit.message,
+      tree: mergedTreeOid,
+      parent: [currentOid], // Single parent: current HEAD
+      author: cherryCommit.author, // Preserve original author
+      committer, // New committer
+      dryRun,
+      noUpdateBranch,
+    });
+
+    // Waffle: the new commit's changes, applied under the lock this pick holds.
+    if (publish) {
+      const pass = await analyzeTreeChanges({
+        fs,
+        dir,
+        gitdir,
+        stashCommit: newOid,
+        parentCommit: currentOid,
+        wasStaged: true,
+      });
+      await applyPasses({ fs, dir, gitdir, cache, passes: [pass] });
+    }
+    return newOid
+  };
+  return publish ? withApplyLock(fs, gitdir, pick, cache) : pick()
+}`,
+    core: true,
+  },
+];
+
+/**
  * Native history walks treat a commit listed in `.git/shallow` as having no parents
  * (`register_shallow` grafts it, `shallow.c`), and skip a pack whose index cannot be read
  * (`open_pack_index` in `packfile.c`). Upstream's `isDescendent` compared a shallow commit's
@@ -1539,6 +2462,84 @@ const mergeStateHunks: SourceHunk[] = [
   },
 ];
 
+const fileDirectoryHunks: SourceHunk[] = [
+  {
+    pristine: `  insert({ filepath, stats, oid, stage = 0 }) {`,
+    patched: `  insert({ filepath, stats, oid, stage = 0, replace = false }) {`,
+  },
+  {
+    pristine: `    this._addEntry(entry);
+
+    this._dirty = true;
+  }
+`,
+    patched: `    // Waffle: native check_file_directory_conflict; see _fileDirectoryConflicts.
+    if (stage === 0) this._replaceConflicts(filepath, replace);
+    this._addEntry(entry);
+    if (this._directories) this._addDirectories(filepath);
+
+    this._dirty = true;
+  }
+
+  // Waffle: native add_index_entry_with_check. Without ADD_CACHE_OK_TO_REPLACE a conflict fails
+  // the insert before anything changes; with it, each conflicting stage-0 entry goes.
+  _replaceConflicts(filepath, replace) {
+    const conflicts = this._fileDirectoryConflicts(filepath);
+    if (conflicts.length > 0 && !replace) {
+      throw new Error(\`'\${filepath}' appears as both a file and as a directory\`)
+    }
+    for (const path of conflicts) this._removeStageZero(path);
+  }
+
+  // Waffle: native has_dir_name and has_file_name. A stage-0 entry conflicts with the stage-0
+  // entry at each of its parent directories, and every stage-0 entry below it. Native compares
+  // only the same stage, so another stage of those paths is no conflict.
+  _fileDirectoryConflicts(filepath) {
+    const conflicts = [];
+    for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
+      const parent = filepath.slice(0, end);
+      if (this._entries.get(parent)?.flags.stage === 0) conflicts.push(parent);
+    }
+    // A stage-0 file here means nothing below it can be at stage 0.
+    if (this._entries.get(filepath)?.flags.stage === 0) return conflicts
+    if (!this._directories) {
+      this._directories = new Set();
+      for (const path of this._entries.keys()) this._addDirectories(path);
+    }
+    if (!this._directories.has(filepath)) return conflicts
+    const below = filepath + '/';
+    for (const [path, entry] of this._entries) {
+      if (path.startsWith(below) && entry.flags.stage === 0) conflicts.push(path);
+    }
+    return conflicts
+  }
+
+  // Waffle: native remove_index_entry_at, which removes one stage. The path's other stages stay,
+  // held by the lowest of them as fromBuffer leaves an unmerged path, and it stays unmerged.
+  _removeStageZero(path) {
+    const stages = this._entries.get(path).stages;
+    stages[0] = undefined;
+    const lowest = stages.find(Boolean);
+    if (!lowest) {
+      this._entries.delete(path);
+      return
+    }
+    lowest.stages = stages;
+    this._entries.set(path, lowest);
+  }
+
+  // Waffle: every directory that has held an entry since _fileDirectoryConflicts first ran.
+  // Deletes leave names behind, so a name only means the entries must be scanned, which keeps
+  // inserts that conflict with nothing from scanning the whole index.
+  _addDirectories(filepath) {
+    for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
+      this._directories.add(filepath.slice(0, end));
+    }
+  }
+`,
+  },
+];
+
 /**
  * What `stash push` and every checkout need to leave the work tree as native Git does, and the
  * index entries Waffle refuses instead of misreading.
@@ -1552,11 +2553,41 @@ const checkoutParityHunks: SourceHunk[] = [
   }`,
     patched: `  async writelink(filename, buffer) {
     // Waffle: replace what is there, as native checkout unlinks before it writes, and keep the
-    // target's bytes: a POSIX target need not be UTF-8.
+    // target's bytes: a POSIX target need not be UTF-8. With core.symlinks false the link is
+    // written as a regular file holding its target, as native's checkout writes it.
     await this.rm(filename);
+    if (this._original_unwrapped_fs?.waffleCommand?.symlinks === false) return this.write(filename, buffer)
     return this._symlink(buffer, filename)
   }`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
+  },
+  {
+    // With core.symlinks false, \`writelink\` writes a link as a regular file, whose stats would
+    // stage it as one. Native stages the tree's link mode, as ce_mode_from_stat keeps it.
+    pristine: `                // Submodules are present in the git index but use a unique mode different from trees
+                if (method === 'mkdir-index') {`,
+    patched: `                // Waffle: a link stays a link in the index, also when written as a file.
+                if (mode === 0o120000) {
+                  stats.mode = 0o120000;
+                }
+                // Submodules are present in the git index but use a unique mode different from trees
+                if (method === 'mkdir-index') {`,
+    core: true,
+  },
+  {
+    pristine: `  const stats = await fs.lstat(filepath);
+  if (mode === 0o100755) {
+    stats.mode = 0o755;
+  }`,
+    patched: `  const stats = await fs.lstat(filepath);
+  if (mode === 0o100755) {
+    stats.mode = 0o755;
+  }
+  // Waffle: a link stays a link in the index, also when written as a file.
+  if (mode === 0o120000) {
+    stats.mode = 0o120000;
+  }`,
+    core: true,
   },
   {
     // Upstream converted CRLF only for core.autocrlf 'true', decoding the bytes as UTF-8 (which
@@ -1578,7 +2609,7 @@ const checkoutParityHunks: SourceHunk[] = [
     const waffleCommand = this._original_unwrapped_fs.waffleCommand;
     if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
       buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
-    only: ["index.js", "index.cjs", "models/index.js"],
+    only: ["index.js", "index.cjs", "models/index.js", "models/index.cjs"],
   },
   {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
@@ -1721,6 +2752,21 @@ const checkoutParityHunks: SourceHunk[] = [
           // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
           // \`add\` re-reads it, whatever its content hashes to.
           if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
+          // Waffle: \`modeChanges\` lists a file whose mode differs from its index entry as
+          // modified, as native ie_match_stat does, from the stats the walk already read: a change
+          // of file type always, the executable bit only with core.fileMode. With core.symlinks
+          // false a regular file where the index has a link is that link (ce_mode_from_stat).
+          if (modeChanges && stageType === 'blob') {
+            const workdirMode = await workdir.mode();
+            const stageMode = await stage.mode();
+            const executableOnly = (workdirMode ^ stageMode) === 0o111;
+            const hooks = fs._original_unwrapped_fs?.waffleCommand;
+            const fileMode = hooks?.fileMode !== false;
+            const linkAsFile =
+              hooks?.symlinks === false && stageMode === 0o120000 && (workdirMode & 0o170000) === 0o100000;
+            if (workdirMode !== stageMode && !linkAsFile && (fileMode || !executableOnly))
+              workdirOid = 'waffle-mode-changed';
+          }
         }`,
     core: true,
   },
@@ -1735,6 +2781,10 @@ const checkoutParityHunks: SourceHunk[] = [
   refresh = true,
   sizeChanges = true,
   statChanges = false,
+  modeChanges = false,
+  // Waffle: list a repository inside the work tree as one untracked entry, \`sub/\`, as
+  // native lists untracked entries; see GitWalkerFs#readdir.
+  nested = false,
 }) {`,
     core: true,
   },
@@ -1908,6 +2958,9 @@ const hunks = rawPathHunks.concat(
   racyHunks,
   mergeStateHunks,
   checkoutParityHunks,
+  fileDirectoryHunks,
+  replacingCallers,
+  stashApplyHunks,
   historyHunks,
   looseObjectHunks,
   commitBytesHunks,
@@ -1926,6 +2979,7 @@ const sources = [
   ["managers/index.js", "780a4b5ea20e2df44e5dfe5aafc694ecba01b71eb62c73275daaba22465b20fb"],
   ["managers/index.cjs", "2a282925897c59d23742b31f743735f877d00c6991348c265a9fc0c8c6c9229f"],
   ["models/index.js", "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 const mergeLabel = "ourName: abbreviateRef(ours),";
 const headLabel = 'ourName: "HEAD",';
@@ -1933,11 +2987,10 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
- * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+/** The unpatched upstream manifest (module type, `sideEffects`, dependencies), with its SHA-256
+ * digest. */
 const unchanged = [
   ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
-  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
 ];
 
 /**
@@ -2076,19 +3129,23 @@ function lookup(name: string, from: string) {
 }
 
 /**
- * Where the copy's entries find their dependencies, resolved as Node resolves them for the
- * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
- * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * Where the copy's entries find the dependencies they import, resolved as Node resolves them for
+ * the installed entries: from each entry's real directory, nested `node_modules` first. The
+ * copy's `node_modules` holds the package root's; an entry directory that resolves a dependency
  * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
- * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
- * `root`, whose package declares it.
+ * own link at `<directory>/node_modules/<name>`. Dependencies only other upstream entries use,
+ * such as the CLI's and the HTTP client's, and the replaced ones get no link and need not be
+ * installed. `buffer`, which the patch imports, comes from `root`, whose package declares it.
  */
 function dependencyLinks(
   installed: string,
   root: string,
-  dependencies: readonly string[],
+  manifestDependencies: readonly string[],
   files: Files,
 ): Links {
+  const dependencies = manifestDependencies.filter((name) =>
+    files.some(([, content]) => imports(content.toString("utf8"), name)),
+  );
   const top = new Map(
     dependencies.map((name) => {
       const target = lookup(name, installed);
@@ -2112,6 +3169,12 @@ function dependencyLinks(
     });
   const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
   return links.concat([["node_modules/buffer", buffer]], nested);
+}
+
+/** Whether upstream `text` imports package `name` or a file in it. Its builds quote specifiers
+ * with single quotes. */
+function imports(text: string, name: string) {
+  return text.includes(`'${name}'`) || text.includes(`'${name}/`);
 }
 
 /**
@@ -2179,18 +3242,73 @@ function digest(files: Files, links: Links) {
   return hash.digest("hex").slice(0, 16);
 }
 
+/** Apply one hunk, which an earlier hunk must not have rewritten, so none silently misses. */
+function applyHunk(text: string, file: string, hunk: SourceHunk) {
+  assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
+  return text.replace(hunk.pristine, () => hunk.patched);
+}
+
+/**
+ * isomorphic-git's `clean-git-ref` and `crc-32` are Apache-2.0, which cannot be combined with
+ * GPL-2.0-only, so the copy imports these modules of this package in their place, and neither
+ * the copy nor the bundles built from it load the upstream packages.
+ */
+const replacedDependencies = [
+  ["clean-git-ref", "src/git-ref-clean.ts"],
+  ["crc-32", "src/git-crc32.ts"],
+] as const;
+
+/**
+ * Every entry file copies `path.join` from ZenFS (LGPL-3.0-or-later), which cannot be combined
+ * with GPL-2.0-only either. The copy imports `join` from `src/git-path.ts` in its place. These
+ * mark the copied block, whose SHA-256 is checked before it is replaced.
+ */
+const copiedJoinStart = "/*!\n * This code for `path.join` is directly copied from @zenfs/core/path";
+const copiedJoinEnd = "  return normalize(joined)\n}\n";
+const copiedJoinSha256 = "23296fd8474364e03937c0c29bcf2921747ecee97d48482d631acae4245bd826";
+
+/** The path from `file` in the copy to the package root. The copy's entries sit at
+ * `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
+function packageRoot(file: string) {
+  return "../".repeat(file.split("/").length + 4);
+}
+
+/** Point `file`'s imports of the replaced dependencies at this package's modules. */
+function replaceDependencies(text: string, file: string) {
+  return replacedDependencies.reduce((patched, [name, module]) => {
+    const specifier = `'${name}'`;
+    assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier);
+    return patched.replace(specifier, `'${packageRoot(file)}${module}'`);
+  }, text);
+}
+
+/** Replace `file`'s copy of ZenFS's `join` with an import of `src/git-path.ts`. */
+function replaceCopiedJoin(text: string, file: string) {
+  assert.equal(text.split(copiedJoinStart).length, 2, `${file}: copied path.join`);
+  const start = text.indexOf(copiedJoinStart);
+  const end = text.indexOf(copiedJoinEnd, start) + copiedJoinEnd.length;
+  assert.ok(end > start + copiedJoinEnd.length, `${file}: end of copied path.join`);
+  assert.equal(sha256(text.slice(start, end)), copiedJoinSha256, `${file}: copied path.join`);
+  const module = `${packageRoot(file)}src/git-path.ts`;
+  const binding = file.endsWith(".cjs")
+    ? `var join = require('${module}').join;\n`
+    : `import { join } from '${module}';\n`;
+  return text.slice(0, start) + binding + text.slice(end);
+}
+
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(root: string, file: string, pristine: string, expected: string) {
   verified(root, file, Buffer.from(pristine), expected);
   assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
   if (file === "index.js" || file === "index.cjs")
     assert.equal(pristine.split(incompleteMerge).length, 2);
-  for (const hunk of hunks)
-    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .reduce(
+        (text, hunk) => applyHunk(text, file, hunk),
+        replaceCopiedJoin(replaceDependencies(pristine, file), file),
+      )
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)

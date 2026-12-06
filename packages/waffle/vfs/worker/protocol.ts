@@ -1,3 +1,4 @@
+import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
 import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
@@ -125,6 +126,7 @@ export type KernelWorkerRequest =
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort: MessagePort;
       readonly caller?: CallerContext;
+      readonly generation?: number;
     }
   | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
@@ -147,6 +149,7 @@ export type KernelWorkerRequest =
       readonly mode: "adopt" | "create";
       readonly parentPid: number;
       readonly parentCaller: CallerContext;
+      readonly generation?: number;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
@@ -291,8 +294,11 @@ export type KernelWorkerRequest =
       readonly terminals: readonly { readonly id: string }[];
       readonly surfaces: readonly { readonly id: string }[];
     }
-  /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
-  | { readonly id: number; readonly type: "cancelLockWaits" }
+  /**
+   * Never joined: ends every wait that only another owner or a change could end, workspace lock
+   * waits and parked watch reads, then answers. Disposal sends it first.
+   */
+  | { readonly id: number; readonly type: "endParkedWaits" }
   | { readonly id: number; readonly type: "dispose" };
 
 /**
@@ -349,6 +355,7 @@ interface HostReleaseRequestNotification {
 
 /** Unsolicited kernel-to-page messages. */
 export type KernelWorkerNotification =
+  | WorkerLifetimeReply
   | HostWatchNotification
   | HostOwnerLostNotification
   | HostExitLockNotification

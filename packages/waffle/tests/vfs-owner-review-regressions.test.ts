@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
   connectRuntimeView,
@@ -18,7 +18,7 @@ import {
   type CoordinationMessage,
 } from "../vfs/ownership/takeover.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
-import { DurableWriteError } from "../vfs/runtime-bridge.js";
+import { DurableWriteError, isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
@@ -37,15 +37,21 @@ import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
+import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
+import { collectGarbage } from "./collect-garbage.ts";
 import { InProcessOwnerWorker } from "./owner-page-helpers.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
+  hookKernelRequests,
   kernelWorkerClass,
   useKernelWorkerLocation,
   type KernelWorkerFake,
   type KernelWorkerFakeOptions,
 } from "./fixtures/runtime-kernel-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const cleanup: (() => unknown)[] = [];
@@ -88,6 +94,15 @@ type FakeWorker = KernelWorkerFake & {
   terminate(): void;
 };
 
+/** The test played the owner of every lane it opened: it lets go of them, then disposes. */
+function disposeAsOwner(fs: SharedFilesystem): Promise<void> {
+  for (const laneId of Array.from(authorityLaneIds(fs))) fs.releaseSpawnLane(laneId);
+  return fs.dispose();
+}
+
+const authorityLaneIds = (fs: SharedFilesystem) =>
+  (Reflect.get(fs, "authorityLanes") as Map<number, unknown>).keys();
+
 function inRealm(options: SharedFilesystemOptions = {}) {
   const Kernel = kernelWorkerClass();
   const fake = new Kernel() as FakeWorker;
@@ -96,7 +111,7 @@ function inRealm(options: SharedFilesystemOptions = {}) {
     ...options,
     worker: () => fake as unknown as Worker,
   });
-  cleanup.push(() => fs.dispose());
+  cleanup.push(() => disposeAsOwner(fs));
   return { fs, fake, engine: Reflect.get(fake.kernel, "engine") as VfsEngine };
 }
 
@@ -313,7 +328,7 @@ function stopRecordingRealm(events: string[]) {
   const Kernel = kernelWorkerClass({ onStop: () => events.push("kernel stopped") });
   const fake = new Kernel() as FakeWorker;
   const fs = new SharedFilesystem({ storage: "memory", worker: () => fake as unknown as Worker });
-  cleanup.push(() => fs.dispose());
+  cleanup.push(() => disposeAsOwner(fs));
   return { fs, fake };
 }
 
@@ -322,7 +337,7 @@ function laneWords(lane: { readonly sab: SharedArrayBuffer }) {
   return { epoch: Atomics.load(ctrl, WORD_OWNER_EPOCH), state: Atomics.load(ctrl, WORD_STATE) };
 }
 
-test("R1 #3: a kernel Worker crash wakes the owner's lane, then reports the stop once", async () => {
+test("a kernel Worker crash wakes the owner's lane, then reports the stop once", async () => {
   const events: string[] = [];
   const { fs, fake } = stopRecordingRealm(events);
   await fs.ready();
@@ -344,6 +359,10 @@ test("a lane opened after the kernel stopped is lost and told of the stop at onc
   const lane = fs.openSpawnLane(() => events.push("owner told"));
   expect(events).toEqual(["kernel stopped", "owner told"]);
   expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+  // A stopped kernel holds nothing under the lane: the owner's release alone retires it.
+  expect(await authorityLane(fs).admission).toBe("refused");
+  fs.releaseSpawnLane(lane.laneId);
+  expect(authorityLaneCount(fs)).toBe(0);
 });
 
 test("a kernel lost while it admits the owner's lane still wakes it and reports the stop", async () => {
@@ -450,8 +469,11 @@ for (const when of ["outstanding", "after"] as const)
     expect(told).toBe(1);
   });
 
-/** A ready filesystem charging its lanes to its own ledger; `charges` counts the lanes held. */
-async function ledgerRealm() {
+/**
+ * A ready filesystem charging its lanes to its own ledger; `charges` counts the lanes held, guest
+ * lanes and the owner's authority lane (owner control memory) alike.
+ */
+async function ledgerRealm(embedderKernel = false) {
   const reservations = testReservations();
   const Kernel = kernelWorkerClass();
   const fake = new Kernel() as FakeWorker;
@@ -459,21 +481,32 @@ async function ledgerRealm() {
     { storage: "memory", worker: () => fake as unknown as Worker },
     undefined,
     reservations,
+    embedderKernel,
   );
-  cleanup.push(() => fs.dispose());
+  cleanup.push(() => disposeAsOwner(fs));
   await fs.ready();
   const charges = () =>
-    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+    reservations
+      .snapshot()
+      .holders.filter((holder) => holder.label === "filesystem-root" || holder.label === "control")
+      .length;
   return { fs, fake, charges };
 }
 
 /** A process-owner Worker that keeps nothing it is sent, so a fenced lane can be collected. */
 function forgetfulOwnerWorker() {
+  let onclose: ((event: Pick<Event, "isTrusted">) => void) | undefined;
   const worker = {
     onmessage: null as ((event: MessageEvent) => void) | null,
     onerror: null as ((event: ErrorEvent) => void) | null,
     postMessage() {},
-    terminate() {},
+    // Bun proves a Worker's exit by its trusted close event.
+    addEventListener(type: string, listener: (event: Pick<Event, "isTrusted">) => void) {
+      if (type === "close") onclose = listener;
+    },
+    terminate() {
+      onclose?.({ isTrusted: true });
+    },
   };
   return worker;
 }
@@ -774,23 +807,33 @@ for (const first of ["dispose", "fault"] as const)
     expect(identity.laneId).toBeGreaterThan(0);
   });
 
-test("a process owner whose stop throws keeps the filesystem's lanes from the runtime's refund", async () => {
-  const { fs } = await ledgerRealm();
+test("a process owner whose stop throws keeps its lane charged past disposal until its exit is proven", async () => {
+  const { fs, charges } = await ledgerRealm();
   const { worker, owner } = recordedOwner({
     open: (stopped) => fs.openSpawnLane(stopped),
     fence: (laneId) => fs.fenceSpawnLane(laneId),
     release: (laneId) => fs.releaseSpawnLane(laneId),
   });
+  cleanup.push(() => owner.dispose());
   const identity = startOwner(fs, owner);
+  const before = charges() - 1;
   expect(await authorityLane(fs).admission).toBe("admitted");
+  const terminate = worker.terminate.bind(worker);
   worker.terminate = () => {
     throw new Error("terminate failed");
   };
   // The failure is kept for the broker's retry, and the stop stays unproven meanwhile.
   owner.dispose();
   await fs.dispose();
-  // Both filesystem Workers stopped, but the owner may still map its lane.
-  expect(fs.stopped).toBe(false);
+  // The kernel's exit is proven, but the owner may still map its lane: it stays, with its charge.
+  expect(fs.stopped).toBe(true);
+  authorityLane(fs);
+  expect(charges()).toBe(before + 1);
+  // A retried stop whose exit is proven ends the owner's half, after the filesystem's disposal.
+  worker.terminate = terminate;
+  owner.retryStop();
+  await until(() => authorityLaneCount(fs) === 0, "the lane's retirement");
+  expect(charges()).toBe(before);
   expect(identity.laneId).toBeGreaterThan(0);
 });
 
@@ -895,6 +938,339 @@ test("P1 #5: thread churn retains no sibling lanes or kernel lane registrations"
   expect(laneCount(fake)).toBe(1);
   await fs.quiesce(identity);
   expect(laneCount(fake)).toBe(0);
+});
+
+async function boundedFilesystemFixture() {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(64 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const ledger = new SharedMemoryLedger(platform);
+  const reservations = ledger.openRuntime(platform);
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: () => fake as unknown as Worker },
+    undefined,
+    reservations,
+  );
+  cleanup.push(async () => {
+    await fs.dispose();
+    reservations.dispose();
+  });
+  await fs.ready();
+  const rootLanes = () =>
+    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+  return { platform, reservations, Kernel, fake, fs, rootLanes };
+}
+
+test("detached sibling lanes unpin after kernel detach so thread churn returns receipts while the pid lives", async () => {
+  const { platform, Kernel, fs, rootLanes } = await boundedFilesystemFixture();
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, unknown> }
+  >;
+
+  const churnOnce = (identity: ReturnType<SharedFilesystem["createPrivateIdentity"]>) => {
+    const thread = fs.connectSibling(identity);
+    const ref = new WeakRef(thread.sab);
+    thread.port.close();
+    fs.detachSibling({ ...thread });
+    return ref;
+  };
+
+  // Private PID: detached siblings unpin once the kernel detach settles and return receipts under GC.
+  const privateId = fs.createPrivateIdentity();
+  const privatePrimary = fs.connect(privateId);
+  cleanup.push(() => privatePrimary.port.close());
+  const privateBaseline = rootLanes();
+  const privateRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) privateRefs.push(churnOnce(privateId));
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () =>
+        privateRefs.every((ref) => ref.deref() === undefined) && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+  // A subsequent thread prunes already-collected detached entries from the live PID's map.
+  const pruneRef = churnOnce(privateId);
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pruneRef.deref() === undefined && rootLanes() === privateBaseline),
+  ).toBe(true);
+  const afterPruneRef = churnOnce(privateId);
+  expect(chargedLanes.get(privateId.pid)?.lanes.size).toBe(2);
+  await fs.drain();
+  expect(
+    await collectGarbage(
+      () => afterPruneRef.deref() === undefined && rootLanes() === privateBaseline,
+    ),
+  ).toBe(true);
+
+  // Exposed PID: detached siblings drop from chargedLanes immediately on detach and collect while PID lives.
+  const exposedId = fs.createPrivateIdentity();
+  const exposedPrimary = fs.connect(exposedId);
+  cleanup.push(() => exposedPrimary.port.close());
+  fs.exposeProcess(exposedId.pid);
+  const exposedBaseline = rootLanes();
+  const exposedRefs: WeakRef<SharedArrayBuffer>[] = [];
+  for (let i = 0; i < 16; i++) exposedRefs.push(churnOnce(exposedId));
+  await fs.drain();
+  expect(chargedLanes.get(exposedId.pid)?.lanes.size).toBe(1);
+  expect(
+    await collectGarbage(
+      () =>
+        exposedRefs.every((ref) => ref.deref() === undefined) && rootLanes() === exposedBaseline,
+    ),
+  ).toBe(true);
+
+  // Detach in flight: a sibling stays pinned until the kernel confirms detach, then collects.
+  const detachGate = Promise.withResolvers<void>();
+  const detachGuestLane = fs.host.detachGuestLane.bind(fs.host);
+  let gatedLaneId: number | undefined;
+  fs.host.detachGuestLane = (laneId) => {
+    const pending = detachGuestLane(laneId);
+    if (gatedLaneId === undefined) {
+      gatedLaneId = laneId;
+      return detachGate.promise.then(() => pending);
+    }
+    return pending;
+  };
+  const pendingRef = churnOnce(privateId);
+  await collectGarbage();
+  expect(pendingRef.deref()).toBeDefined();
+  expect(rootLanes()).toBe(exposedBaseline + 1);
+  detachGate.resolve();
+  await fs.drain();
+  expect(
+    await collectGarbage(() => pendingRef.deref() === undefined && rootLanes() === exposedBaseline),
+  ).toBe(true);
+
+  // Withheld finalization: detached private siblings still refund on PID release after detach.
+  const withheldLedger = new SharedMemoryLedger(platform, undefined, () => ({ register() {} }));
+  const withheldReservations = withheldLedger.openRuntime(platform);
+  const withheldFake = new Kernel() as FakeWorker;
+  const withheldFs = new SharedFilesystem(
+    { storage: "memory", worker: () => withheldFake as unknown as Worker },
+    undefined,
+    withheldReservations,
+  );
+  cleanup.push(async () => {
+    await withheldFs.dispose();
+    withheldReservations.dispose();
+  });
+  await withheldFs.ready();
+  const withheldLanes = () =>
+    withheldReservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
+      .length;
+  const withheldBase = withheldLanes();
+  const withheldId = withheldFs.createPrivateIdentity();
+  const withheldPrimary = withheldFs.connect(withheldId);
+  const withheldSibling = withheldFs.connectSibling(withheldId);
+  withheldSibling.port.close();
+  withheldFs.detachSibling({ ...withheldSibling });
+  await withheldFs.drain();
+  // Still charged before PID release because finalization is withheld and the process is live.
+  expect(withheldLanes()).toBe(withheldBase + 2);
+  withheldPrimary.port.close();
+  await withheldFs.reapProcess(withheldId);
+  withheldFs.releaseLanes(withheldId, true);
+  expect(withheldLanes()).toBe(withheldBase);
+});
+
+test("a refused ordinary or sibling lane attach rolls back kernel registration before unpinning", async () => {
+  const { fake, fs, rootLanes } = await boundedFilesystemFixture();
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
+  >;
+  const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
+
+  // Intercept attachGuestLane so we can gate kernel execution and observe reply delivery before page catch.
+  const hooks = hookKernelRequests(fake.kernel);
+  let gate: PromiseWithResolvers<void> | undefined;
+  hooks.onRequest = (req) => {
+    if (req.type !== "attachLane" || !gate) return;
+    const held = gate.promise;
+    gate = undefined;
+    return held;
+  };
+  let onReplyRejection: ((error: unknown) => void) | undefined;
+  let lastAttach: Promise<void> | undefined;
+  const attachGuestLane = fs.host.attachGuestLane.bind(fs.host);
+  fs.host.attachGuestLane = (...args) => {
+    const pending = attachGuestLane(...args).then(
+      () => {},
+      (error: unknown) => {
+        const inspect = onReplyRejection;
+        onReplyRejection = undefined;
+        inspect?.(error);
+        throw error;
+      },
+    );
+    lastAttach = pending;
+    return pending;
+  };
+
+  // Case 1: connectSibling() races with kernel exitProcess (processTable.ensureProcess throws EBADF after registerExternalLane).
+  const retiredParent = fs.createPrivateIdentity();
+  const retiredConn = fs.connect(retiredParent);
+  cleanup.push(() => retiredConn.port.close());
+  await lastAttach;
+  const baseline = rootLanes();
+
+  const siblingGate = Promise.withResolvers<void>();
+  gate = siblingGate;
+  let siblingLaneId = -1;
+  const siblingRef = (() => {
+    const conn = fs.connectSibling(retiredParent);
+    siblingLaneId = conn.laneId;
+    conn.port.close();
+    return new WeakRef(conn.sab);
+  })();
+  // Process exits in the kernel while the sibling attachLane request is still in flight.
+  await fake.request({ type: "exitProcess", pid: retiredParent.pid });
+  // Real accounting pin holds the sibling lane before the refusal arrives.
+  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBe(
+    siblingRef.deref(),
+  );
+  expect(siblingRef.deref()).toBeDefined();
+
+  let siblingReplyObserved = false;
+  let siblingMappedAtReply: boolean | undefined;
+  let siblingPinnedAtReply = false;
+  let siblingErr: unknown;
+  onReplyRejection = (err) => {
+    siblingReplyObserved = true;
+    siblingErr = err;
+    // At reply delivery, the kernel has already rolled back supervisor registration while the page still holds its pin.
+    siblingMappedAtReply = supervisor.hasLane(siblingLaneId);
+    siblingPinnedAtReply =
+      chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned === siblingRef.deref();
+  };
+  siblingGate.resolve();
+  await lastAttach?.catch(() => {});
+  expect(siblingReplyObserved).toBe(true);
+  expect(siblingErr).toBeInstanceOf(VfsErrnoError);
+  expect((siblingErr as VfsErrnoError).errno).toBe(Errno.EBADF);
+  expect(siblingMappedAtReply).toBe(false);
+  expect(siblingPinnedAtReply).toBe(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBeUndefined();
+  expect(
+    await collectGarbage(() => siblingRef.deref() === undefined && rootLanes() === baseline),
+  ).toBe(true);
+
+  // Case 2: connect() whose attachLane fails in dispatcher.attachLane also rolls back supervisor registration and unpins.
+  const directBaseline = rootLanes();
+  const directGate = Promise.withResolvers<void>();
+  gate = directGate;
+  let directLaneId = -1;
+  let directPid = -1;
+  const directRef = (() => {
+    const identity = fs.createPrivateIdentity();
+    directLaneId = identity.laneId;
+    directPid = identity.pid;
+    const conn = fs.connect(identity);
+    conn.port.close();
+    return new WeakRef(identity.sab);
+  })();
+  // Force dispatcher.attachLaneSettled to throw ESRCH after registerExternalLane has registered directLaneId.
+  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+  const origAttach = dispatcher.attachLaneSettled.bind(dispatcher);
+  dispatcher.attachLaneSettled = (...args) => {
+    dispatcher.attachLaneSettled = origAttach;
+    if (args[0].laneId === directLaneId) throw new VfsErrnoError(Errno.ESRCH, "retired process");
+    return origAttach(...args);
+  };
+  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBe(directRef.deref());
+  expect(directRef.deref()).toBeDefined();
+
+  let directReplyObserved = false;
+  let directMappedAtReply: boolean | undefined;
+  let directPinnedAtReply = false;
+  let directErr: unknown;
+  onReplyRejection = (err) => {
+    directReplyObserved = true;
+    directErr = err;
+    directMappedAtReply = supervisor.hasLane(directLaneId);
+    directPinnedAtReply =
+      chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned === directRef.deref();
+  };
+  directGate.resolve();
+  await lastAttach?.catch(() => {});
+  expect(directReplyObserved).toBe(true);
+  expect(directErr).toBeInstanceOf(VfsErrnoError);
+  expect((directErr as VfsErrnoError).errno).toBe(Errno.ESRCH);
+  expect(directMappedAtReply).toBe(false);
+  expect(directPinnedAtReply).toBe(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(lanesMap.has(directLaneId)).toBe(false);
+  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
+  expect(
+    await collectGarbage(() => directRef.deref() === undefined && rootLanes() === directBaseline),
+  ).toBe(true);
+});
+
+test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {
+  const { fake, fs } = await boundedFilesystemFixture();
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
+    number,
+    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
+  >;
+  const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
+
+  const identity = fs.createPrivateIdentity();
+  const firstReject = Promise.withResolvers<void>();
+  const attachGuestLane = fs.host.attachGuestLane.bind(fs.host);
+  let calls = 0;
+  let secondAttach: Promise<void> | undefined;
+  fs.host.attachGuestLane = (...args) => {
+    calls++;
+    if (calls === 1) {
+      args[3].close();
+      return firstReject.promise;
+    }
+    secondAttach = attachGuestLane(...args);
+    return secondAttach;
+  };
+
+  // First connect's attach RPC is still pending when a second connect replaces it.
+  const first = fs.connect(identity);
+  first.port.close();
+  const replacement = fs.connect(identity);
+  cleanup.push(() => replacement.port.close());
+  await secondAttach;
+
+  // Now the superseded first attach fails: its catch must leave the newer attachment intact.
+  firstReject.reject(new VfsErrnoError(Errno.EIO, "superseded attach"));
+  await Promise.resolve();
+  await Promise.resolve();
+  await fs.drain();
+
+  const ctrl = new Int32Array(identity.sab, 0, 64);
+  expect(supervisor.hasLane(identity.laneId)).toBe(true);
+  expect(lanesMap.get(identity.laneId)).toBe(identity);
+  expect(chargedLanes.get(identity.pid)?.lanes.get(identity.laneId)?.pinned).toBe(identity.sab);
+  expect(isVfsIdentityRevoked(identity)).toBe(false);
+  expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+
+  const guest = new VfsGuestClient({
+    laneId: replacement.laneId,
+    sab: replacement.sab,
+    doorbellPort: replacement.port,
+    ownerEpoch: replacement.ownerEpoch,
+    caller: replacement.caller,
+    attachGeneration: replacement.attachGeneration,
+  });
+  await guest.mkdir("/after-reconnect");
+  expect(await fs.stat("/after-reconnect")).toMatchObject({ kind: "dir" });
 });
 
 async function socketFixture() {
@@ -2401,6 +2777,45 @@ test("R5 P1 #1: every joined takeover receipt is posted before the page hears of
   );
 });
 
+test("a cooperative takeover lets the main thread answer before the page hears of the loss", async () => {
+  // The page stops the kernel Worker on `owner-lost`: WebKit must first finish delivering the
+  // closing disks' IndexedDB replies (vfs/worker/main-thread-grace.ts).
+  const storage = withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "graced" });
+  const { fs } = await workspaceFilesystem(
+    [{ at: "/", type: "diskfs", workspace: workspace.id }],
+    {},
+    { onStop: () => timeline.push("worker stopped") },
+  );
+  fs.onOwnershipLost = () => timeline.push("owner lost");
+  const answer = gate();
+  cleanup.push(() => answer.open());
+  const query = storage.locks.query.bind(storage.locks);
+  storage.locks.query = async () => {
+    timeline.push("grace query");
+    await answer.promise;
+    timeline.push("grace answered");
+    return query();
+  };
+  const takeover = workspaces.requestTakeover(workspace.id);
+  await until(() => timeline.includes("grace query"), "the loss grace query");
+  expect(fs.ownershipLost).toBe(false);
+  answer.open();
+  expect(await takeover).toMatchObject({ status: "released" });
+  await until(() => fs.ownershipLost, "the owner loss");
+  expect(timeline.filter((entry) => entry !== "posted takeover-ack")).toEqual([
+    "posted takeover-request",
+    "posted takeover-released",
+    "grace query",
+    "grace answered",
+    "worker stopped",
+    "owner lost",
+  ]);
+});
+
 test("R5 P1 #2: a requester waits for its receipt while the owner's other disk still closes", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
@@ -3454,3 +3869,172 @@ test("a lane admission still in flight settles when the page stops the kernel it
   fs.releaseSpawnLane(lane.laneId);
   expect(authorityLaneCount(fs)).toBe(0);
 });
+
+/** An owner Worker whose terminate returns at once, while its exit is proven only by `exit()`. */
+function slowExitOwnerWorker() {
+  const worker = new InProcessOwnerWorker();
+  let onclose: ((event: Pick<Event, "isTrusted">) => void) | undefined;
+  worker.addEventListener = (type: string, listener: (event: Pick<Event, "isTrusted">) => void) => {
+    if (type === "close") onclose = listener;
+  };
+  const terminate = worker.terminate.bind(worker);
+  let stopRequested = false;
+  worker.terminate = () => {
+    stopRequested = true;
+  };
+  const exit = () => {
+    expect(stopRequested).toBe(true);
+    worker.terminate = terminate;
+    terminate();
+    onclose?.({ isTrusted: true });
+  };
+  return { worker, exit };
+}
+
+test("a returned owner terminate releases no authority lane until the owner's exit is proven", async () => {
+  const { fs, fake, charges } = await ledgerRealm();
+  const { worker, exit } = slowExitOwnerWorker();
+  const owner = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    kernel: {
+      open: (stopped) => fs.openSpawnLane(stopped),
+      fence: (laneId) => fs.fenceSpawnLane(laneId),
+      release: (laneId) => fs.releaseSpawnLane(laneId),
+    },
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {},
+  });
+  cleanup.push(() => owner.dispose());
+  const identity = startOwner(fs, owner);
+  const before = charges() - 1;
+  expect(await authorityLane(fs).admission).toBe("admitted");
+  owner.dispose();
+  // The kernel's half is done once it acknowledged the fence and forgot the lane.
+  await until(() => laneCount(fake) === 0, "the kernel's fence");
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  // Chromium can keep running an owner turn after terminate returns: the lane stays charged.
+  expect(owner.stopFailure).toBeUndefined();
+  expect(authorityLaneCount(fs)).toBe(1);
+  expect(charges()).toBe(before + 1);
+  exit();
+  await until(() => authorityLaneCount(fs) === 0, "the lane's retirement");
+  expect(charges()).toBe(before);
+  expect(identity.laneId).toBeGreaterThan(0);
+});
+
+test("the kernel's half of an authority lane waits for its exit proof, not its terminate", async () => {
+  const events: string[] = [];
+  const { fs } = stopRecordingRealm(events);
+  await fs.ready();
+  const lane = fs.openSpawnLane(() => events.push("owner told"));
+  expect(await authorityLane(fs).admission).toBe("admitted");
+  fs.releaseSpawnLane(lane.laneId);
+  // The kernel's terminate returns, but its exit proof is still due.
+  const host = Reflect.get(fs, "host") as { stopOwnedWorker(): void | Promise<void> };
+  const stop = host.stopOwnedWorker.bind(host);
+  const proof = Promise.withResolvers<void>();
+  host.stopOwnedWorker = () => {
+    stop();
+    return proof.promise;
+  };
+  let retired = false;
+  void fs.retire().then(() => (retired = true));
+  await until(() => events.includes("kernel stopped"), "the kernel's terminate");
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  expect(events).toEqual(["kernel stopped"]);
+  expect(authorityLaneCount(fs)).toBe(1);
+  expect(fs.stopped).toBe(false);
+  expect(retired).toBe(false);
+  proof.resolve();
+  await until(() => retired, "the filesystem's retirement");
+  expect(events).toEqual(["kernel stopped", "owner told"]);
+  expect(authorityLaneCount(fs)).toBe(0);
+  expect(fs.stopped).toBe(true);
+});
+
+test("a kernel stop the page asked for keeps the kernel's lifetime watch for its exit proof", async () => {
+  const { fs } = inRealm();
+  await fs.ready();
+  const host = Reflect.get(fs, "host") as object;
+  let released = false;
+  // Bun has no Web Locks, so it never arms one: stand in for the browser's lifetime watch.
+  const watch = {
+    anchors: { release: () => (released = true) },
+    ready: Promise.withResolvers<void>(),
+    exited: Promise.withResolvers<void>(),
+  };
+  void watch.ready.promise.catch(() => {});
+  Reflect.set(host, "lifetimeWatch", watch);
+  try {
+    (Reflect.get(host, "stopped") as (error: Error) => void).call(host, new Error("stopped"));
+    expect(released).toBe(false);
+    expect(Reflect.get(host, "lifetimeWatch")).toBe(watch);
+  } finally {
+    Reflect.set(host, "lifetimeWatch", undefined);
+  }
+});
+
+for (const handOut of ["before", "after"] as const)
+  test(`an authority lane handed out ${handOut} it opens keeps its charge after both sides let go`, async () => {
+    const { fs, charges } = await ledgerRealm();
+    // An embedder's kernel or owner Worker received the lane: only its receipt proves it gone.
+    if (handOut === "before") fs.handOutLanes();
+    const before = charges();
+    const lane = fs.openSpawnLane(() => {});
+    if (handOut === "after") fs.handOutLanes();
+    expect(await authorityLane(fs).admission).toBe("admitted");
+    await fs.fenceSpawnLane(lane.laneId);
+    fs.releaseSpawnLane(lane.laneId);
+    expect(authorityLaneCount(fs)).toBe(0);
+    expect(charges()).toBe(before + 1);
+  });
+
+test("an authority lane posted to an embedder kernel Worker keeps its charge after both sides let go", async () => {
+  const { fs, charges } = await ledgerRealm(true);
+  const before = charges();
+  const lane = fs.openSpawnLane(() => {});
+  expect(await authorityLane(fs).admission).toBe("admitted");
+  await fs.fenceSpawnLane(lane.laneId);
+  fs.releaseSpawnLane(lane.laneId);
+  expect(authorityLaneCount(fs)).toBe(0);
+  expect(charges()).toBe(before + 1);
+});
+
+for (const request of ["admission", "fence"] as const)
+  test(`a terminated kernel whose exit is unproven is never sent an authority lane ${request}`, async () => {
+    const { fs, fake } = inRealm();
+    await fs.ready();
+    const early = request === "fence" ? fs.openSpawnLane(() => {}) : undefined;
+    if (early) expect(await authorityLane(fs).admission).toBe("admitted");
+    // The kernel's terminate returns, but its exit proof is still due.
+    const host = Reflect.get(fs, "host") as { stopOwnedWorker(): void | Promise<void> };
+    const stop = host.stopOwnedWorker.bind(host);
+    const proof = Promise.withResolvers<void>();
+    host.stopOwnedWorker = () => {
+      stop();
+      return proof.promise;
+    };
+    // A stop outside disposal, as a refused startup's: the facade is not sealed.
+    let retired = false;
+    void (Reflect.get(fs, "stopWorkers") as () => Promise<void>)
+      .call(fs)
+      .then(() => (retired = true));
+    expect(Reflect.get(fs, "kernelExit")).toBeDefined();
+    const posted: string[] = [];
+    const post = fake.postMessage.bind(fake);
+    fake.postMessage = (message: KernelWorkerRequest) => {
+      posted.push(message.type);
+      post(message);
+    };
+    const lane = early ?? fs.openSpawnLane(() => {});
+    if (!early) expect(await authorityLane(fs).admission).toBe("refused");
+    if (early) expect(await settlesWithin(fs.fenceSpawnLane(lane.laneId))).toBe(true);
+    expect(posted).toEqual([]);
+    fs.releaseSpawnLane(lane.laneId);
+    // A lane the kernel never received retires with its owner; one it holds waits for the proof.
+    expect(authorityLaneCount(fs)).toBe(early ? 1 : 0);
+    proof.resolve();
+    await until(() => retired, "the filesystem's retirement");
+    expect(authorityLaneCount(fs)).toBe(0);
+  });

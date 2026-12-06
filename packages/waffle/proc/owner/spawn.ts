@@ -34,7 +34,7 @@ import {
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
 import { retainChildToken } from "../worker-pipes.js";
 import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
-import { KernelLaneLost } from "./kernel-lane.js";
+import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
 import type { ForwardedSpawnBacking } from "./backing.js";
 
@@ -101,14 +101,9 @@ export interface OwnerLaunchPayload {
   readonly stamp: DirectoryStampUnit;
 }
 
-export interface OwnerKernel {
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]>;
-  exitProcess(pid: number): Promise<void>;
-}
-
 export interface OwnerSpawnHost {
   /** The owner's kernel lane; a runtime without a VFS kernel spawns without kernel fds. */
-  readonly kernel?: OwnerKernel;
+  readonly kernel?: LaneKernel;
   /** Posts the payload to the page. A throw is a process-owner fault. */
   launch(payload: OwnerLaunchPayload): void;
   report(error: unknown): void;
@@ -200,7 +195,7 @@ export async function serveSpawn(
 function cloneKernelFds(
   image: OwnerImage,
   prepared: Prepared,
-  kernel: OwnerKernel | undefined,
+  kernel: LaneKernel | undefined,
 ): Promise<number[]> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   return kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);

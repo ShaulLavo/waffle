@@ -4,7 +4,7 @@ import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { BrowserProcessBrokerOptions } from "./contracts.js";
+import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
@@ -17,6 +17,10 @@ export interface OwnerRootsHost {
   registered(pid: number): boolean;
   executableName(parentPid: number, executable: string): string;
   discard(token: unknown): void;
+  /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
+  rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** See `SpawnReceiptsHost.handedOut`. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -61,6 +65,8 @@ export class OwnerRoots {
       remembers: (parentPid) => this.roots.has(parentPid),
       registered: (pid) => broker.registered(pid),
       discard: (token) => broker.discard(token),
+      rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
+      handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -79,6 +85,7 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      // A private command tree's aliases are covered by the proof that every image unmapped.
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),

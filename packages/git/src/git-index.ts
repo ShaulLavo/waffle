@@ -2,6 +2,7 @@ import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, output, type GitContext } from "./git-context";
+import { nestedHead } from "./git-nested";
 import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
@@ -14,6 +15,18 @@ export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" |
     },
   );
   return result;
+}
+
+/** The index's gitlinks: the directories that are submodules' work trees. */
+export async function indexGitlinks(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
+  const gitlinks = new Set<string>();
+  await GitIndexManager.acquire(
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
+    (index) => {
+      for (const entry of index.entriesFlat) if (entry.mode === 0o160000) gitlinks.add(entry.path);
+    },
+  );
+  return gitlinks;
 }
 
 /**
@@ -169,32 +182,63 @@ const STAGE_BYTES = 4 << 20;
 export async function stagePaths(
   context: GitContext,
   { tracked, created, removed }: StagedPaths,
-  /** Runs once the tracked files are stored, before any new file is read. */
-  beforeCreated: () => Promise<void>,
+  /**
+   * Runs once the tracked files are stored, before any new file is read, and gives the gitlinks
+   * of the new paths that are embedded repositories (`sub/`).
+   */
+  beforeCreated: () => Promise<readonly StoredBlob[]>,
 ) {
-  if (!tracked.length && !created.length && !removed.length) return beforeCreated();
+  if (!tracked.length && !created.length && !removed.length) {
+    await beforeCreated();
+    return;
+  }
   const files = new FileSystem(context.fs);
   const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
+  const createdFiles = created.filter((path) => !path.endsWith("/"));
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
       const stored = await storeBlobs(context, files, tracked, autocrlf);
-      await beforeCreated();
-      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
-        index.insert(blob);
+      const gitlinks = await beforeCreated();
+      const blobs = await storeBlobs(context, files, createdFiles, autocrlf);
+      // A file a repository replaced is removed, and its gitlink then takes the same name.
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
+      for (const blob of stored.concat(blobs, gitlinks)) {
+        // Native `add_to_index` passes `ADD_CACHE_OK_TO_REPLACE`: the entry replaces the
+        // same-stage entries it conflicts with as a file or a directory. Upstream's declared
+        // `insert` type predates the patched `replace` option.
+        const entry = { ...blob, replace: true };
+        index.insert(entry);
+      }
     },
   );
 }
 
-/** What `add` stages: changed tracked files, then new ones, and the paths it removes. */
+/**
+ * What `add` stages: changed tracked files, then new ones, and the paths it removes. A new path
+ * ending in `/` is an embedded repository, which `beforeCreated` stages as a gitlink.
+ */
 interface StagedPaths {
   readonly tracked: readonly string[];
   readonly created: readonly string[];
   readonly removed: readonly string[];
 }
 
-interface StoredBlob {
+/**
+ * Native `index_path` for an embedded repository (object-file.c): the gitlink entry for `path`,
+ * without its trailing `/`, naming the commit its HEAD resolves to (`nestedHead`), with the
+ * directory's own stats, as native `fill_stat_cache_info` records them. None without a commit.
+ */
+export async function gitlink(context: GitContext, path: string): Promise<StoredBlob | undefined> {
+  const dir = `${context.dir}/${path}`;
+  const oid = await nestedHead(context.fs, dir);
+  if (oid === undefined) return undefined;
+  const stats = await new FileSystem(context.fs).lstat(dir);
+  const entry: GitStat = Object.assign(Object.create(stats) as GitStat, { mode: 0o160000 });
+  return { filepath: path, stats: entry, oid };
+}
+
+export interface StoredBlob {
   readonly filepath: string;
   readonly stats: GitStat;
   readonly oid: string;

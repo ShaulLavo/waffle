@@ -1,8 +1,8 @@
 import {
+  AuthorityOpcode,
   DoorbellState,
   ERRNO_OWNER_LOST,
   LaneState,
-  VfsOpcode,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
   WORD_ARG1_HI,
@@ -32,7 +32,6 @@ import {
   PromiseConstructor,
 } from "../intrinsics.js";
 import { ProcessError } from "../types.js";
-import type { OwnerKernel } from "./spawn.js";
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250;
@@ -69,7 +68,7 @@ type Reply =
  * kernel Worker and every record it owned are gone. `stopped` also drops the lane's view and
  * resolves once no call still holds one, so the page can then let the lane and its charge go.
  */
-export class LaneKernel implements OwnerKernel {
+export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined;
   private tail: Promise<void> = PromiseConstructor.resolve();
@@ -92,7 +91,7 @@ export class LaneKernel implements OwnerKernel {
 
   spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
     return this.turn(async () => {
-      const reply = await this.call(VfsOpcode.SPAWN_FDS, parentPid, childPid, fds);
+      const reply = await this.call(AuthorityOpcode.SPAWN_FDS, parentPid, childPid, fds);
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
       return reply.fds;
@@ -101,7 +100,7 @@ export class LaneKernel implements OwnerKernel {
 
   /** Resolves once the record is gone: on the kernel's reply, or after loss only on `stopped`. */
   async exitProcess(pid: number): Promise<void> {
-    const reply = await this.turn(() => this.call(VfsOpcode.EXIT_PROCESS, pid, 0, []));
+    const reply = await this.turn(() => this.call(AuthorityOpcode.EXIT_PROCESS, pid, 0, []));
     if (reply.kind !== "lost") {
       if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed");
       return;
@@ -168,7 +167,7 @@ export class LaneKernel implements OwnerKernel {
       ) === DoorbellState.IDLE
     )
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
-    return this.reply(ctrl, inc, opcode === VfsOpcode.SPAWN_FDS);
+    return this.reply(ctrl, inc, opcode === AuthorityOpcode.SPAWN_FDS);
   }
 
   /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */

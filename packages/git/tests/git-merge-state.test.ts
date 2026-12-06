@@ -1114,13 +1114,211 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
   nativeIn(dir)("merge", "-q", "--no-ff", "--no-commit", "ahead"),
 );
 
+/** A stash of only an untracked file `q` (`stash -u`): its work tree is its base. */
+function stashOfUntrackedOnly(dir: string) {
+  const git = diverged(dir);
+  writeFileSync(join(dir, "q"), "q untracked\n");
+  git("stash", "-q", "-u");
+}
+
+/**
+ * HEAD a commit whose tree holds an empty subtree `e` beside `f`, then a stash of a staged edit to
+ * `f` that the work tree reverted. The stash's work-tree tree has no `e`, so its ID differs from
+ * its base's though no path does.
+ */
+function stashBesideEmptySubtree(dir: string) {
+  const git = diverged(dir);
+  const empty = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: "", encoding: "utf8" }).trim();
+  const blob = git("hash-object", "-w", "f").trim();
+  const listing = `100644 blob ${blob}\tf\n040000 tree ${empty}\te\n`;
+  const tree = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: listing, encoding: "utf8" }).trim();
+  git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "HEAD", "-m", "empty subtree").trim());
+  git("read-tree", "HEAD");
+  const committed = readFileSync(join(dir, "f"));
+  writeFileSync(join(dir, "f"), "f staged\n");
+  git("add", "f");
+  writeFileSync(join(dir, "f"), committed);
+  git("stash", "-q");
+}
+
+/** A stash of a staged edit to `f` that the work tree reverted: only its index differs from
+ * its base. */
+function stashOfIndexOnly(dir: string) {
+  const git = diverged(dir);
+  const committed = readFileSync(join(dir, "f"));
+  writeFileSync(join(dir, "f"), "f staged\n");
+  git("add", "f");
+  writeFileSync(join(dir, "f"), committed);
+  git("stash", "-q");
+}
+
+/**
+ * `stashWithStaged` stashed with untracked `d-early`, `d/x` and `z` too (`stash -u`). Native
+ * restores them in the index's byte order: `d-early` before `d/x`, since `-` sorts before `/`.
+ */
+function stashWithUntrackedDirectory(dir: string) {
+  const git = stashWithStaged(dir);
+  git("stash", "pop", "-q", "--index");
+  mkdirSync(join(dir, "d"));
+  writeFileSync(join(dir, "d/x"), "x untracked\n");
+  writeFileSync(join(dir, "d-early"), "early untracked\n");
+  writeFileSync(join(dir, "z"), "z untracked\n");
+  git("stash", "-q", "-u");
+}
+
+/**
+ * A stash with untracked `d/sub/x` and `z`, then an empty directory `d` with `mode`: 0555 may not
+ * be written and 0444 may not be searched either, so the restore cannot create `d/sub`.
+ */
+function untrackedBelowDirectory(mode: number) {
+  return then(stashWithStaged, (dir) => {
+    const git = nativeIn(dir);
+    git("stash", "pop", "-q", "--index");
+    mkdirSync(join(dir, "d/sub"), { recursive: true });
+    writeFileSync(join(dir, "d/sub/x"), "x untracked\n");
+    writeFileSync(join(dir, "z"), "z untracked\n");
+    git("stash", "-q", "-u");
+    mkdirSync(join(dir, "d"));
+    chmodSync(join(dir, "d"), mode);
+  });
+}
+
+/** `stashWithUntrackedDirectory`, then a link to the directory `other`, or a file, where the
+ * directory `d` was. */
+function untrackedDirectoryReplaced(link: boolean) {
+  return then(stashWithUntrackedDirectory, (dir) => {
+    if (!link) return writeFileSync(join(dir, "d"), "d local\n");
+    mkdirSync(join(dir, "other"));
+    symlinkSync("other", join(dir, "d"));
+  });
+}
+
+/** `stashWithUntrackedDirectory`, then something where its untracked `z` goes: a file, a link
+ * to nothing, or an empty directory. */
+function untrackedPathTaken(kind: "file" | "dangling link" | "directory") {
+  return then(stashWithUntrackedDirectory, (dir) => {
+    if (kind === "file") writeFileSync(join(dir, "z"), "z local\n");
+    if (kind === "dangling link") symlinkSync("nowhere", join(dir, "z"));
+    if (kind === "directory") mkdirSync(join(dir, "z"));
+  });
+}
+
+/**
+ * `setup`, then a directory at `n`, which the stash adds: empty, holding only empty directories,
+ * holding only an ignored file, holding an untracked file, being a repository with no commits,
+ * or holding one below it.
+ */
+function newPathDirectory(
+  holding: "nothing" | "directories" | "ignored" | "file" | "repository" | "nested repository",
+  setup: (dir: string) => unknown = stashWithStaged,
+) {
+  return then(setup, (dir) => {
+    mkdirSync(join(dir, holding === "directories" ? "n/x/y" : "n"), { recursive: true });
+    if (holding === "file") writeFileSync(join(dir, "n/inside"), "inside\n");
+    if (holding === "repository") nativeIn(join(dir, "n"))("init", "-q");
+    if (holding === "nested repository") nativeIn(dir)("init", "-q", "n/sub");
+    if (holding !== "ignored") return;
+    writeFileSync(join(dir, "n/ignored"), "ignored\n");
+    writeFileSync(join(dir, ".git/info/exclude"), "ignored\n");
+  });
+}
+
+/** `stashWithStaged`, then a file `n/keep` staged where the stash adds `n`, and edited. */
+const stagedInsideNewPath = then(stashWithStaged, (dir) => {
+  mkdirSync(join(dir, "n"));
+  writeFileSync(join(dir, "n/keep"), "keep staged\n");
+  nativeIn(dir)("add", "n/keep");
+  writeFileSync(join(dir, "n/keep"), "keep edited\n");
+});
+
+/** A stash of a staged new `n/x` and an unstaged edit to `f`, then a file `n` staged. */
+function stagedFileOverStashedDirectory(dir: string) {
+  const git = diverged(dir);
+  mkdirSync(join(dir, "n"));
+  writeFileSync(join(dir, "n/x"), "x stashed\n");
+  git("add", "n/x");
+  writeFileSync(join(dir, "f"), "f stashed\n");
+  git("stash", "-q");
+  writeFileSync(join(dir, "n"), "n staged\n");
+  git("add", "n");
+}
+
+/** `stashWithStaged` stashed with an untracked executable `q` and link `l` too (`stash -u`). */
+function stashWithUntrackedTypes(dir: string) {
+  const git = stashWithStaged(dir);
+  git("stash", "pop", "-q", "--index");
+  writeFileSync(join(dir, "q"), "q untracked\n");
+  chmodSync(join(dir, "q"), 0o755);
+  symlinkSync("target", join(dir, "l"));
+  git("stash", "-q", "-u");
+}
+
+/**
+ * A stash of a staged new `n/x` and an edit to `f`, then a link `n` to a directory `target`
+ * holding `x/keep`: untracked, or ignored when `ignored` is set.
+ */
+function linkedStashDirectory(ignored: boolean) {
+  return (dir: string) => {
+    const git = diverged(dir);
+    mkdirSync(join(dir, "n"));
+    writeFileSync(join(dir, "n/x"), "x stashed\n");
+    git("add", "n/x");
+    writeFileSync(join(dir, "f"), "f stashed\n");
+    git("stash", "-q");
+    mkdirSync(join(dir, "target/x"), { recursive: true });
+    writeFileSync(join(dir, "target/x/keep"), "keep\n");
+    symlinkSync("target", join(dir, "n"));
+    if (ignored) writeFileSync(join(dir, ".git/info/exclude"), "n\n");
+  };
+}
+
+/** `stashWithStaged`, then a gitlink staged at `n/sub`, whose directory holds an ignored file. */
+const gitlinkInsideNewPath = then(stashWithStaged, (dir) => {
+  const git = nativeIn(dir);
+  mkdirSync(join(dir, "n/sub"), { recursive: true });
+  writeFileSync(join(dir, "n/sub/unique"), "unique\n");
+  writeFileSync(join(dir, ".git/info/exclude"), "unique\n");
+  git("update-index", "--add", "--cacheinfo", `160000,${git("rev-parse", "HEAD").trim()},n/sub`);
+});
+
+/**
+ * A stash that adds a gitlink `n`, stored by hand since native `stash push` saves none, then at
+ * `n` a tree of empty directories, or a directory holding a file, ignored or untracked.
+ */
+function stashedGitlink(holding: "directories" | "ignored" | "file") {
+  return (dir: string) => {
+    const git = diverged(dir);
+    const head = git("rev-parse", "HEAD").trim();
+    git("update-index", "--add", "--cacheinfo", `160000,${head},n`);
+    const tree = git("write-tree").trim();
+    const index = git("commit-tree", tree, "-p", head, "-m", "index on ahead").trim();
+    const work = git("commit-tree", tree, "-p", head, "-p", index, "-m", "WIP on ahead").trim();
+    git("stash", "store", "-m", "WIP on ahead", work);
+    git("reset", "-q", "--hard");
+    mkdirSync(join(dir, holding === "directories" ? "n/a/b" : "n"), { recursive: true });
+    if (holding === "directories") return;
+    writeFileSync(join(dir, "n/kept"), "kept\n");
+    if (holding === "ignored") writeFileSync(join(dir, ".git/info/exclude"), "kept\n");
+  };
+}
+
+/** A stash that adds a tracked link `l`, then `core.symlinks` turned off. */
+function stashedLinkWithoutSymlinks(dir: string) {
+  const git = diverged(dir);
+  symlinkSync("target", join(dir, "l"));
+  git("add", "l");
+  git("stash", "-q");
+  git("config", "core.symlinks", "false");
+}
+
 /**
  * `stash apply` and `pop` that fail, or leave the stash's work tree without its index, compared
  * with native Git. Native refuses local work the merge would overwrite with exit 128, restores
  * the untracked files and keeps a popped entry. A merge that cannot update `AUTO_MERGE` (another
  * command's lock, a directory in its place) leaves the merged work tree with the index rolled
  * back. `--index` first resets the index to HEAD, which ends a merge in progress. Native prints
- * `git status` on stdout, which Waffle does not, so stdout is compared only for `pop`'s last line.
+ * `git status` on stdout, which Waffle does not, so stdout is compared only for its first line,
+ * "Already up to date." when the stash's work tree is its base, and `pop`'s last line.
  */
 const applies: [string, (dir: string) => unknown, string[]][] = [
   ["AUTO_MERGE locked", locked("AUTO_MERGE", stashWithStaged), ["stash", "pop"]],
@@ -1146,6 +1344,61 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["staged work beside the stash", stagedBesideStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
+  ["an empty directory where the stash adds a file", newPathDirectory("nothing"), ["stash", "pop", "--index"]],
+  ["an empty directory where the stash adds a file", newPathDirectory("nothing"), ["stash", "pop"]],
+  ["a tree of empty directories where the stash adds a file", newPathDirectory("directories"), ["stash", "pop"]],
+  [
+    "a tree of empty directories where the stash adds a file",
+    newPathDirectory("directories"),
+    ["stash", "pop", "--index"],
+  ],
+  ["a directory of untracked files where the stash adds a file", newPathDirectory("file"), ["stash", "pop"]],
+  [
+    "a directory of untracked files where a stash with untracked files adds a file",
+    newPathDirectory("file", stashWithUntracked),
+    ["stash", "pop", "--index"],
+  ],
+  ["a repository with no commits where the stash adds a file", newPathDirectory("repository"), ["stash", "pop"]],
+  ["a repository below where the stash adds a file", newPathDirectory("nested repository"), ["stash", "pop"]],
+  ["a staged and edited file inside where the stash adds one", stagedInsideNewPath, ["stash", "pop", "--index"]],
+  ["a staged file where the stash adds a directory", stagedFileOverStashedDirectory, ["stash", "pop", "--index"]],
+  ["a stash of an untracked executable and link", stashWithUntrackedTypes, ["stash", "pop"]],
+  [
+    "a directory of untracked files where a stash of an untracked executable and link adds a file",
+    newPathDirectory("file", stashWithUntrackedTypes),
+    ["stash", "pop"],
+  ],
+  ["an untracked link where the stash adds a directory", linkedStashDirectory(false), ["stash", "pop"]],
+  ["a gitlink staged inside where the stash adds a file", gitlinkInsideNewPath, ["stash", "pop", "--index"]],
+  ["a tree of empty directories where the stash adds a gitlink", stashedGitlink("directories"), ["stash", "pop"]],
+  ["a stash adding a tracked link, with core.symlinks false", stashedLinkWithoutSymlinks, ["stash", "pop"]],
+  [
+    "a stash of an untracked executable and link, with core.symlinks false",
+    then(stashWithUntrackedTypes, (dir) => nativeIn(dir)("config", "core.symlinks", "false")),
+    ["stash", "pop"],
+  ],
+  [
+    "a directory of untracked files and a local change",
+    then(newPathDirectory("file"), (dir) => writeFileSync(join(dir, "u"), "u local\n")),
+    ["stash", "apply", "--index"],
+  ],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop"]],
+  ["a directory that may not be written above untracked files", untrackedBelowDirectory(0o555), ["stash", "pop"]],
+  ["a directory that may not be searched above untracked files", untrackedBelowDirectory(0o444), ["stash", "pop"]],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop", "--index"]],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "apply"]],
+  ["a file where a directory of untracked files was", untrackedDirectoryReplaced(false), ["stash", "pop"]],
+  ["a file where an untracked file was", untrackedPathTaken("file"), ["stash", "pop"]],
+  ["a dangling link where an untracked file was", untrackedPathTaken("dangling link"), ["stash", "pop"]],
+  ["an empty directory where an untracked file was", untrackedPathTaken("directory"), ["stash", "apply"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "pop"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "pop", "--index"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "apply"]],
+  ["a stash of untracked files only and AUTO_MERGE locked", locked("AUTO_MERGE", stashOfUntrackedOnly), ["stash", "pop"]],
+  ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop", "--index"]],
+  ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree", stashBesideEmptySubtree, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree and AUTO_MERGE locked", locked("AUTO_MERGE", stashBesideEmptySubtree), ["stash", "pop"]],
 ];
 
 for (const [name, setup, argv] of applies)
@@ -1158,8 +1411,302 @@ for (const [name, setup, argv] of applies)
       assert.equal(actual.stderr.replaceAll(ours, "<repo>"), expected.stderr.replaceAll(theirs, "<repo>"));
       const kept = "The stash entry is kept in case you need it again.\n";
       assert.equal(actual.stdout.endsWith(kept), expected.stdout.endsWith(kept));
+      const upToDate = "Already up to date.\n";
+      assert.equal(actual.stdout.startsWith(upToDate), expected.stdout.startsWith(upToDate));
       assert.deepEqual(state(ours), state(theirs));
     }));
+
+/**
+ * Native's merge refuses to replace the directory the command runs in, even an empty one, with
+ * exit 128, and keeps the stash.
+ */
+test("git stash pop run in a directory where the stash adds a file leaves what native Git leaves", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, newPathDirectory("directories"));
+    const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["stash", "pop"],
+      cwd: join(ours, "n"),
+      env: environment,
+    });
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: join(theirs, "n"), env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+  }));
+
+/**
+ * Native's merge records a file/directory conflict for a file the index holds inside a directory
+ * where the stash writes a file, or the reverse: it writes the stash's file beside it as
+ * `<path>~Stashed changes`, exits 1 and keeps the stash. Waffle's apply does no conflicted
+ * merge, so it refuses before writing anything, with the same exit status, and keeps the index,
+ * the work tree, the staged and edited file and the stash.
+ */
+for (const [name, setup] of [
+  ["a staged and edited file inside where the stash adds one", stagedInsideNewPath],
+  ["a staged file where the stash adds a directory", stagedFileOverStashedDirectory],
+  ["a gitlink staged inside where the stash adds a file", gitlinkInsideNewPath],
+] as const)
+  test(`git stash pop over ${name} keeps everything, exiting as native Git does`, () =>
+    inScratch(async (scratch) => {
+      const { ours, theirs } = copies(scratch, setup);
+      const before = state(ours);
+      const actual = await waffleIn(ours)("stash", "pop");
+      const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+      assert.equal(actual.status, expected.status, actual.stderr);
+      assert.match(actual.stderr, /local changes would be overwritten/u);
+      assert.equal(state(ours).stashes, state(theirs).stashes);
+      assert.deepEqual(state(ours), before);
+    }));
+
+/**
+ * Native's merge removes what is in the way of a path it writes, an ignored file or link
+ * included, and keeps the directory where it writes a gitlink. Waffle removes only an ignored
+ * file or link at the path itself, or a tree of empty directories, so it refuses these with exit
+ * 128 before it changes anything: no `--index` reset, no `ORIG_HEAD`, no untracked file restored.
+ * The work tree, index, refs and stash list stay byte for byte as they were.
+ */
+const refusals: [string, (dir: string) => unknown, string[], string][] = [
+  ["a directory of ignored files where the stash adds a file", newPathDirectory("ignored"), ["stash", "pop"], "n"],
+  [
+    "a directory of ignored files where a stash with untracked files adds a file",
+    newPathDirectory("ignored", stashWithUntracked),
+    ["stash", "pop", "--index"],
+    "n",
+  ],
+  [
+    "a directory of ignored files and a staged edit, where a stash with untracked files adds a file",
+    then(newPathDirectory("ignored", stashWithUntracked), (dir) => {
+      writeFileSync(join(dir, "f"), "f staged only\n");
+      nativeIn(dir)("add", "f");
+      writeFileSync(join(dir, "f"), "f in the work tree\n");
+    }),
+    ["stash", "pop", "--index"],
+    "n",
+  ],
+  ["an ignored link where the stash adds a directory", linkedStashDirectory(true), ["stash", "pop"], "n"],
+  ["an ignored file where the stash adds a gitlink", stashedGitlink("ignored"), ["stash", "pop"], "n"],
+  ["an untracked file where the stash adds a gitlink", stashedGitlink("file"), ["stash", "pop"], "n"],
+];
+
+for (const [name, setup, argv, path] of refusals)
+  test(`git ${argv.join(" ")} over ${name} refuses and keeps every file`, () =>
+    inScratch(async (scratch) => {
+      const { ours } = copies(scratch, (dir) => void setup(dir));
+      const before = state(ours);
+      const actual = await waffleIn(ours)(...argv);
+      assert.equal(actual.status, 128, actual.stderr);
+      assert.equal(actual.stderr, refusal(path));
+      assert.deepEqual(state(ours), before);
+    }));
+
+function refusal(path: string) {
+  return `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n\t${path}\n\nAborting\n`;
+}
+
+/**
+ * With `core.symlinks` false, a tracked link checked out as a regular file holding its target is
+ * that link to native's status (`ce_mode_from_stat`), so a push finds nothing to save. Native
+ * prints `No local changes to save` on stdout, which Waffle does not, so stdout is not compared.
+ */
+test("git stash push with a tracked link checked out as a file and core.symlinks false saves nothing", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      symlinkSync("target", join(dir, "l"));
+      git("add", "l");
+      git("commit", "-q", "-m", "link");
+      git("config", "core.symlinks", "false");
+      rmSync(join(dir, "l"));
+      writeFileSync(join(dir, "l"), "target");
+    });
+    const actual = await waffleIn(ours)("stash", "push");
+    const expected = spawnSync("git", ["stash", "push"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+    assert.equal(lstatSync(join(ours, "l")).isFile(), true);
+  }));
+
+/** Below the directory where the stash writes a file, the command refuses as above. */
+test("git stash pop run below a directory where the stash adds a file refuses and keeps it", () =>
+  inScratch(async (scratch) => {
+    const { ours } = copies(scratch, newPathDirectory("directories"));
+    const before = state(ours);
+    const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["stash", "pop"],
+      cwd: join(ours, "n/x"),
+      env: environment,
+    });
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.equal(actual.stderr, refusal("n"));
+    assert.ok(lstatSync(join(ours, "n/x/y")).isDirectory());
+    assert.deepEqual(state(ours), before);
+  }));
+
+/**
+ * A stash of only an untracked `d/x`, then `d` a link to the directory `other`: native's
+ * `checkout-index` will not write through the link, so `pop --index` fails with exit 128 and
+ * keeps the entry. The stash's work tree is its base, so neither records `AUTO_MERGE`.
+ */
+test("git stash pop --index of untracked files behind a link writes nothing through it", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      mkdirSync(join(dir, "d"));
+      writeFileSync(join(dir, "d/x"), "x untracked\n");
+      git("stash", "-q", "-u");
+      mkdirSync(join(dir, "other"));
+      symlinkSync("other", join(dir, "d"));
+    });
+    const argv = ["stash", "pop", "--index"];
+    const actual = await waffleIn(ours)(...argv);
+    const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+    assert.deepEqual(readdirSync(join(ours, "other")), []);
+  }));
+
+/** `nodeGitFilesystem` whose `lstat` of `failing` fails with EIO, counting its `lstat` calls. */
+function faultyLstat(failing?: string) {
+  const counted = { calls: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.lstat = (path) => {
+    counted.calls++;
+    if (path === failing) return Promise.reject(Object.assign(new Error(`EIO: ${path}`), { code: "EIO" }));
+    return nodeGitFilesystem.promises.lstat(path);
+  };
+  return { counted, filesystem: { ...nodeGitFilesystem, promises } };
+}
+
+/**
+ * An error other than a missing file, reading a leading directory of an untracked file, does
+ * not mean the directory is missing: the pop stops, writes no untracked file and keeps the stash.
+ */
+test("git stash pop stops on an I/O error reading an untracked file's directory", () =>
+  inScratch(async (scratch) => {
+    const dir = join(scratch, "repo");
+    mkdirSync(dir);
+    stashWithUntrackedDirectory(dir);
+    const { filesystem } = faultyLstat(join(dir, "d"));
+    const actual = await waffleIn(dir, filesystem)("stash", "pop");
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.match(actual.stderr, /unable to stat 'd': Input\/output error/u);
+    assert.equal(existsSync(join(dir, "d")), false);
+    assert.notEqual(state(dir).stash, "");
+  }));
+
+/**
+ * An I/O error partway through the restore comes after the messages collected before it, in
+ * native's order: the merge's refusal of a local change to `u`, then `d-early already exists`.
+ * Native cannot be made to see EIO, so its output up to there is compared, and the rest is
+ * Waffle's error and native's closing line.
+ */
+test("git stash pop prints the refusals before an I/O error in the untracked restore", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      stashWithUntrackedDirectory(dir);
+      writeFileSync(join(dir, "u"), "u local\n");
+      writeFileSync(join(dir, "d-early"), "early local\n");
+    });
+    const { filesystem } = faultyLstat(join(ours, "d"));
+    const actual = await waffleIn(ours, filesystem)("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    const collected = expected.stderr.slice(0, expected.stderr.indexOf("d-early already exists, no checkout\n"));
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.equal(
+      actual.stderr,
+      `${collected}d-early already exists, no checkout\nerror: unable to stat 'd': Input/output error\nerror: could not restore untracked files from stash\n`,
+    );
+    assert.match(collected, /^error: Your local changes to the following files would be overwritten by merge:\n\tu\n/u);
+    assert.equal(existsSync(join(ours, "d")), false);
+    assert.equal(readFileSync(join(ours, "d-early"), "utf8"), "early local\n");
+    assert.notEqual(state(ours).stash, "");
+  }));
+
+/**
+ * A backend may report ENOENT for a directory created just after its parent, until the parent is
+ * visible. The restore's `mkdir` retries that, as every other directory write does, so the pop
+ * restores everything as native Git does.
+ */
+test("git stash pop restores untracked files through a transient ENOENT from mkdir", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, untrackedBelowDirectory(0o755));
+    const flaky = join(ours, "d/sub");
+    let calls = 0;
+    const promises = { ...nodeGitFilesystem.promises };
+    promises.mkdir = (path) => {
+      if (path !== flaky || calls++ > 0) return nodeGitFilesystem.promises.mkdir(path);
+      return Promise.reject(Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" }));
+    };
+    const actual = await waffleIn(ours, { ...nodeGitFilesystem, promises })("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(calls, 2);
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+  }));
+
+/**
+ * The restore creates each untracked file exclusively, as native's `checkout-index` does, so a
+ * local file its check could not see (an `lstat` EACCES here, injected into the restore's own
+ * lookup alone) is never overwritten: the write fails with `File exists`, the pop exits 128, and
+ * the file and the stash stay. Native cannot be made to see the fault, so this is not compared.
+ */
+test("git stash pop never overwrites an untracked file its check could not see", () =>
+  inScratch(async (scratch) => {
+    const dir = join(scratch, "repo");
+    mkdirSync(dir);
+    untrackedBelowDirectory(0o755)(dir);
+    mkdirSync(join(dir, "d/sub"));
+    writeFileSync(join(dir, "d/sub/x"), "x local\n");
+    const hidden = join(dir, "d/sub/x");
+    const promises = { ...nodeGitFilesystem.promises };
+    promises.lstat = (path) => {
+      if (path !== hidden || !new Error().stack?.includes("worktreeEntry"))
+        return nodeGitFilesystem.promises.lstat(path);
+      return Promise.reject(Object.assign(new Error(`EACCES: ${path}`), { code: "EACCES" }));
+    };
+    const actual = await waffleIn(dir, { ...nodeGitFilesystem, promises })("stash", "pop");
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.ok(
+      actual.stderr.endsWith(
+        "error: unable to create file d/sub/x: File exists\nerror: could not restore untracked files from stash\n",
+      ),
+      actual.stderr,
+    );
+    assert.equal(readFileSync(hidden, "utf8"), "x local\n");
+    assert.notEqual(state(dir).stash, "");
+  }));
+
+/**
+ * The restore checks each leading directory once, however deep the untracked files sit and
+ * however many share it: one untracked file at each of 32 nested levels below a tracked file.
+ * The `lstat` calls stay linear in the number of files and directories: 168 here, where checking
+ * every leading directory of every file took 1,192.
+ */
+test("git stash pop of deeply nested untracked files checks each directory once", () =>
+  inScratch(async (scratch) => {
+    const depth = 32;
+    const levels = Array.from({ length: depth }, (_, level) => Array(level + 1).fill("a").join("/"));
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      mkdirSync(join(dir, levels.at(-1)!), { recursive: true });
+      writeFileSync(join(dir, levels.at(-1)!, "t"), "tracked\n");
+      git("add", "a");
+      git("commit", "-q", "-m", "deep");
+      for (const level of levels) writeFileSync(join(dir, level, "u"), `${level}\n`);
+      writeFileSync(join(dir, "f"), "f stashed\n");
+      git("stash", "-q", "-u");
+    });
+    const { counted, filesystem } = faultyLstat();
+    const actual = await waffleIn(ours, filesystem)("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+    // The work tree has fewer than 100 entries; each untracked file and directory costs a few.
+    assert.ok(counted.calls <= 4 * (2 * depth + 10), `${counted.calls} lstat calls`);
+  }));
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
 

@@ -1,15 +1,12 @@
 {
   "name": "@waffle-os/relay",
-  "version": "0.0.174",
-  "description": "Optional authenticated HTTP and TCP relay for Waffle runtimes.",
+  "version": "0.0.175",
+  "description": "Authenticated outbound TCP client for the Waffle relay.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
     "directory": "packages/waffle-relay"
-  },
-  "bin": {
-    "waffle-relay": "./dist/cli.js"
   },
   "files": [
     "dist",
@@ -24,35 +21,22 @@
   "exports": {
     ".": {
       "types": "./src/index.ts",
-      "node": "./dist/index.js",
       "bun": "./src/index.ts",
+      "node": "./dist/index.js",
       "browser": "./src/index.ts",
       "default": "./src/index.ts"
     },
     "./node": {
       "types": "./src/node.ts",
-      "node": "./dist/node.js",
       "bun": "./src/node.ts",
+      "node": "./dist/node.js",
       "default": "./src/node.ts"
-    },
-    "./worker": {
-      "types": "./src/worker.ts",
-      "node": "./dist/worker.js",
-      "bun": "./src/worker.ts",
-      "browser": "./src/worker.ts",
-      "default": "./src/worker.ts"
     },
     "./token": {
       "types": "./src/token.ts",
-      "node": "./dist/token.js",
       "bun": "./src/token.ts",
+      "node": "./dist/token.js",
       "default": "./src/token.ts"
-    },
-    "./node-webtransport": {
-      "types": "./src/node-webtransport.ts",
-      "node": "./dist/node-webtransport.js",
-      "bun": "./src/node-webtransport.ts",
-      "default": "./src/node-webtransport.ts"
     }
   },
   "publishConfig": {
@@ -68,39 +52,24 @@
     "test:conformance:webtransport": "bun conformance/run.ts -- bun test --timeout 300000 conformance/browser",
     "test:conformance:lab": "bun conformance/lab/run.ts",
     "bench": "bun conformance/run.ts -- bun conformance/bench/run.ts",
-    "test:native": "node tests/native-fixture.ts && bun tests/native-fixture.ts && node tests/webtransport-failure-fixture.ts && bun tests/webtransport-failure-fixture.ts",
     "prepack": "bun run build",
     "pack:check": "bun scripts/pack-check.ts",
     "size": "bun scripts/size.ts",
     "server:build": "bun scripts/build-server.ts",
-    "test:worker": "bun scripts/test-worker.ts",
     "test:install": "bun scripts/install-check.ts"
   },
   "dependencies": {
     "ws": "8.22.1"
   },
   "devDependencies": {
-    "@fails-components/webtransport": "1.6.11",
-    "@fails-components/webtransport-transport-http3-quiche": "1.6.11",
     "@types/bun": "^1.4.3",
     "@types/node": "26.6.3",
     "@types/ws": "8.18.2",
     "@waffle-os/runtime": "workspace:*",
-    "miniflare": "5.20261006.1-alpha",
     "typescript": "7.0.2"
   },
   "peerDependencies": {
-    "@fails-components/webtransport": "1.6.11",
-    "@fails-components/webtransport-transport-http3-quiche": "1.6.11",
     "@waffle-os/runtime": "*"
-  },
-  "peerDependenciesMeta": {
-    "@fails-components/webtransport": {
-      "optional": true
-    },
-    "@fails-components/webtransport-transport-http3-quiche": {
-      "optional": true
-    }
   },
   "engines": {
     "node": ">=22.18"

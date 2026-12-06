@@ -1,7 +1,10 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, setDefaultTimeout, test } from "bun:test";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
+import { forwardBrowserLog } from "../testing/browser-log.ts";
 import { browserNavigationTimeoutMs } from "../testing/browser-timeouts.ts";
 import {
   NavigationDiagnostics,
@@ -10,6 +13,9 @@ import {
   storageNavigationResponse,
   type NavigationServerEvent,
 } from "../testing/storage-navigation-diagnostics.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("navigation capture stays bounded and labels construction without claiming delivery", () => {
   const diagnostics = new NavigationDiagnostics();
@@ -26,6 +32,93 @@ test("navigation capture stays bounded and labels construction without claiming 
   expect(report).toContain(
     "response-constructed is local only; wire delivery and native cancellation reason remain unknown",
   );
+});
+
+test("a case keeps the newest browser log bytes and reports them after its events", () => {
+  const diagnostics = new NavigationDiagnostics();
+  expect(diagnostics.report("webkit indexeddb: quiet case")).not.toContain("Browser log");
+  diagnostics.record("case start");
+  diagnostics.browserLog("pw:browser [pid=7][err] \x1b[33mFIRST\x1b[0m");
+  const payload = "x".repeat(1024);
+  for (let index = 0; index < 70; index++)
+    diagnostics.browserLog(`pw:browser [pid=7][err] ${payload}`);
+  diagnostics.browserLog("pw:browser [pid=7][err] WebProcess CRASHED");
+  diagnostics.browserLog("pw:browser [pid=7] <process did exit: exitCode=null, signal=SIGKILL>");
+
+  const report = diagnostics.report("webkit indexeddb: labelled case");
+
+  expect(report).not.toContain("FIRST");
+  expect(report).toMatch(/\n\d+ earlier browser log line\(s\) dropped\n/);
+  expect(report).toContain("[pid=7][err] WebProcess CRASHED");
+  expect(report).toContain("<process did exit: exitCode=null, signal=SIGKILL>");
+  expect(report).not.toContain("\x1b[");
+  expect(report.indexOf("case start")).toBeLessThan(report.indexOf("Browser log (pw:browser)"));
+  const kept = report.slice(report.indexOf("Browser log (pw:browser)"));
+  expect(Buffer.byteLength(kept)).toBeLessThan(66 * 1024);
+});
+
+/** The browser log lines a report keeps, with the newline that joins each. */
+function keptBrowserBytes(report: string): number {
+  const lines = report.slice(report.indexOf("Browser log (pw:browser)")).split("\n").slice(1);
+  return lines
+    .filter((line) => !/^\d+ earlier browser log line\(s\) dropped$/.test(line))
+    .reduce((total, line) => total + Buffer.byteLength(line) + 1, 0);
+}
+
+test("the browser log keeps at most its cap of stored bytes, however many lines arrive", () => {
+  const diagnostics = new NavigationDiagnostics();
+  const payload = "y".repeat(1000);
+  for (let index = 0; index < 500; index++)
+    diagnostics.browserLog(`pw:browser [pid=7][err] ${index} ${payload}`);
+  const kept = keptBrowserBytes(diagnostics.report("webkit indexeddb: chatty case"));
+  expect(kept).toBeLessThanOrEqual(64 * 1024);
+  // Eviction counts what it stored: it never frees more than it removes.
+  expect(kept).toBeGreaterThan(62 * 1024);
+});
+
+test("a single browser log line longer than the cap keeps its newest bytes", () => {
+  const diagnostics = new NavigationDiagnostics();
+  diagnostics.browserLog("pw:browser [pid=7][err] EARLIER");
+  // Multi-byte characters, so the cut must land on a character boundary.
+  diagnostics.browserLog(`pw:browser [pid=7][err] HEAD ${"é€".repeat(30_000)} TAIL`);
+  const report = diagnostics.report("webkit indexeddb: huge line");
+  expect(report).not.toContain("EARLIER");
+  expect(report).not.toContain("HEAD");
+  expect(report).toContain(" TAIL");
+  expect(report).toContain("[cut] ");
+  expect(report).not.toContain("\uFFFD");
+  expect(keptBrowserBytes(report)).toBeLessThanOrEqual(64 * 1024);
+});
+
+test("the browser log forwarder hands Playwright's pw:browser lines to its sink until restored", () => {
+  const { debug } = createRequire(import.meta.resolve("playwright"))(
+    "playwright-core/lib/utilsBundle",
+  ) as {
+    debug: (namespace: string) => ((message: string) => void) & { useColors: boolean };
+  };
+  const lines: string[] = [];
+  const restore = forwardBrowserLog((line) => lines.push(line));
+  try {
+    const browser = debug("pw:browser");
+    browser("[pid=7][err] FORWARDED_COLOR_DEFAULT");
+    // Exercise both colorized (TTY / DEBUG_COLORS=1) and plain formatting on every run.
+    browser.useColors = !browser.useColors;
+    browser("[pid=7][err] FORWARDED_COLOR_TOGGLED");
+    debug("pw:protocol")("NOT_BROWSER");
+  } finally {
+    restore();
+  }
+  debug("pw:browser")("[pid=7][err] AFTER_RESTORE");
+
+  const plain = lines.map(stripVTControlCharacters);
+  expect(
+    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_COLOR_DEFAULT")),
+  ).toBe(true);
+  expect(
+    plain.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED_COLOR_TOGGLED")),
+  ).toBe(true);
+  expect(plain.some((line) => line.includes("NOT_BROWSER"))).toBe(false);
+  expect(plain.some((line) => line.includes("AFTER_RESTORE"))).toBe(false);
 });
 
 function navigationFixture() {
@@ -220,7 +313,7 @@ test("a page that crashes under the case reports it before the listeners are rem
   expect(removedBeforeReport).toBe(0);
   const diagnostic = report.mock.calls[0]?.[0] ?? "";
   expect(diagnostic).toContain("case start");
-  expect(diagnostic).toContain("page crash");
+  expect(diagnostic).toMatch(/page crash \(host free memory \d+ of \d+ MiB\)/);
   expect(diagnostic.indexOf("case start")).toBeLessThan(diagnostic.indexOf("page crash"));
   expectListenersRemoved(fixture);
 });
@@ -460,7 +553,7 @@ test("throwing error observers leave real route errors to Bun", () => {
       await lifecycle.close();
     }`;
 
-  const result = Bun.spawnSync([process.execPath, "--eval", script], { timeout: 5000 });
+  const result = Bun.spawnSync([process.execPath, "--eval", script], { timeout: CHILD_LIMIT_MS });
 
   expect(result.stdout.toString()).toBe('{"status":500}\n');
   expect(result.stderr.toString()).toContain("real route failure");

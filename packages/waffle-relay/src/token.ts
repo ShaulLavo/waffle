@@ -8,7 +8,7 @@ export interface RelayTokenClaims {
 }
 const encoder = new TextEncoder();
 const prefix = "waffle-relay-tcp-v1.";
-export function tokenKey(secret: Uint8Array | string): Promise<CryptoKey> {
+function tokenKey(secret: Uint8Array | string): Promise<CryptoKey> {
   const bytes = typeof secret === "string" ? encoder.encode(secret) : secret;
   if (bytes.length < 32) throw new TypeError("TCP token secret must contain at least 32 bytes");
   return crypto.subtle.importKey(
@@ -16,7 +16,7 @@ export function tokenKey(secret: Uint8Array | string): Promise<CryptoKey> {
     new Uint8Array(bytes),
     { name: "HMAC", hash: "SHA-256" },
     false,
-    ["sign", "verify"],
+    ["sign"],
   );
 }
 function claimsFrom(value: unknown, now: number): RelayTokenClaims {
@@ -59,48 +59,8 @@ export async function mintRelayToken(
   );
   return `v1.${payload}.${base64url(new Uint8Array(signature))}`;
 }
-/** The verifier's limit on a token's length, in UTF-16 code units. */
-export const MAX_TOKEN_LENGTH = 8192;
-
-export async function verifyRelayToken(
-  key: CryptoKey,
-  token: string,
-  now = Math.floor(Date.now() / 1000),
-): Promise<RelayTokenClaims> {
-  try {
-    if (token.length > MAX_TOKEN_LENGTH) throw new TcpFailure("relay-auth");
-    const parts = token.split(".");
-    const payload = parts[1],
-      signature = parts[2];
-    if (parts.length !== 3 || parts[0] !== "v1" || !payload || !signature)
-      throw new TcpFailure("relay-auth");
-    if (
-      !(await crypto.subtle.verify(
-        "HMAC",
-        key,
-        decode64(signature),
-        encoder.encode(prefix + payload),
-      ))
-    )
-      throw new TcpFailure("relay-auth");
-    return claimsFrom(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decode64(payload))),
-      now,
-    );
-  } catch {
-    throw new TcpFailure("relay-auth");
-  }
-}
-export function base64url(bytes: Uint8Array): string {
+function base64url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-function decode64(value: string): Uint8Array<ArrayBuffer> {
-  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new TcpFailure("relay-auth");
-  const result = Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) =>
-    char.charCodeAt(0),
-  );
-  if (base64url(result) !== value) throw new TcpFailure("relay-auth");
-  return result;
 }

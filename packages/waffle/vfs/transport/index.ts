@@ -12,9 +12,12 @@ export {
   PtyIoctlCmd,
   VfsOpcode,
   VfsOwnerLostError,
+  WORD_ATTACH_GENERATION,
+  WORD_DOORBELL_STATE,
   WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_REQUEST_INCARNATION,
   WORD_STATE,
 } from "./lane-layout.js";
 export { LaneSupervisor } from "./supervisor.js";

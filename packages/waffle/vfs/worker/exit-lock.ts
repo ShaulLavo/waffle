@@ -1,4 +1,9 @@
 import {
+  holdWorkerExitLock,
+  reportWorkerLifetime,
+  type HoldWorkerLifetime,
+} from "../../core/worker-exit-lock.js";
+import {
   KERNEL_EXITED,
   type KernelExitLockMessage,
   type KernelWorkerNotification,
@@ -6,6 +11,10 @@ import {
 } from "./protocol.js";
 
 /**
+ * `holdLifetime`, from a facade that owns the Worker, is answered at once: the page sends `init`
+ * only after it identified the Worker on its lifetime anchors (core/lifetime.ts), whose check,
+ * not the exit lock's grant, proves the exit. The rest serves caller-owned clients.
+ *
  * Page-port admission for the kernel Worker's exit lock. The Worker holds the page-chosen lock
  * for its whole life, so the page's request for it is granted once the Worker's thread ends,
  * however it ended. Nothing else is admitted, not even `init`, until the lock is held, so an exit
@@ -31,35 +40,27 @@ export function admitAfterExitLock(
 
   const hold = (name: string) => {
     waiting = [];
-    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
-    if (!locks) {
-      send({ type: "exit-lock", name, held: false });
-      admit();
-      return;
-    }
-    const released = Promise.withResolvers<void>();
-    releases.set(name, released.resolve);
-    let held = false;
-    locks
-      .request(name, () => {
-        held = true;
-        send({ type: "exit-lock", name, held: true });
+    const release = holdWorkerExitLock(
+      name,
+      (held) => {
+        if (!held) releases.delete(name);
+        send({ type: "exit-lock", name, held });
         admit();
-        return released.promise;
-      })
-      .catch(() => {
+      },
+      () => {
         releases.delete(name);
-        if (held) {
-          send({ type: "owner-lost", message: KERNEL_EXITED, exitLock: name });
-          return;
-        }
-        send({ type: "exit-lock", name, held: false });
-        admit();
-      });
+        send({ type: "owner-lost", message: KERNEL_EXITED, exitLock: name });
+      },
+    );
+    if (release) releases.set(name, release);
   };
 
   return (event: MessageEvent) => {
-    const message = event.data as KernelWorkerRequest | KernelExitLockMessage;
+    const message = event.data as KernelWorkerRequest | KernelExitLockMessage | HoldWorkerLifetime;
+    if (message.type === "holdLifetime") {
+      reportWorkerLifetime(message, send);
+      return;
+    }
     if (message.type === "holdExitLock") {
       hold(message.name);
       return;

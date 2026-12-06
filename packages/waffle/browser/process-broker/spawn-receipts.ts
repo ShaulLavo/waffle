@@ -29,6 +29,10 @@ export interface SpawnReceiptsHost {
   registered(pid: number): boolean;
   /** Release the child-side pipe and PTY references a dropped payload carries. */
   discard(token: unknown): void;
+  /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
+  rollback(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** True once `transportFor` handed `transport` out of the page. */
+  handedOut(transport: WorkerProcessTransport): boolean;
   report(error: unknown): void;
 }
 
@@ -57,7 +61,14 @@ export class SpawnReceipts {
   private readonly settledPids = new Map<number, number>();
   private readonly waiters = new Map<number, Waiter[]>();
 
-  constructor(private readonly host: SpawnReceiptsHost) {}
+  /**
+   * The broker builds this before anything allocates. A lane attached to a transport already
+   * handed out is exposed, never refunded, so a filesystem that refunds lanes must expose them.
+   */
+  constructor(private readonly host: SpawnReceiptsHost) {
+    if (host.filesystem.releaseLanes && !host.filesystem.exposeProcess)
+      throw new TypeError("A filesystem that releases lanes must record their exposure");
+  }
 
   get size(): number {
     return this.received.size;
@@ -140,6 +151,11 @@ export class SpawnReceipts {
           ...(payload.transport.data as object | undefined),
           filesystem: filesystem.identity,
         };
+        // A refusal may have published the transport before its attach settled, and
+        // `transportFor` may already have handed it out without this lane. A transport only
+        // published, never handed out, keeps its lane private: it returns once the transport goes.
+        if (this.host.handedOut(payload.transport))
+          this.host.filesystem.exposeProcess?.(filesystem.identity.pid);
       },
       (error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;
@@ -153,7 +169,7 @@ export class SpawnReceipts {
     let undo: Promise<void> | undefined;
     const rollback = () =>
       (undo ??= attached.then(
-        () => (registered ? undefined : staged!.rollback()),
+        () => (registered ? undefined : this.host.rollback(payload.transport.pid, staged!)),
         () => {
           if (failedUndo) throw failedUndo.error;
         },

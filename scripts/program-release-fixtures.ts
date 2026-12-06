@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { stageProgram } from "../tools/program-build-tools.ts";
+import { noticeFile, wasiLibcNotices } from "../tools/program-notices.ts";
 import { transformationProvenance } from "../tools/program-derivation.ts";
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts";
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts";
@@ -109,6 +110,13 @@ export function preparedFixture(
   return root;
 }
 
+/** Every staged guest links wasi-libc, so a family's notice carries its licence texts. */
+function standInNotice(file: string) {
+  const notice = `stand-in notice for ${file}\n`;
+  if (!noticeFile.test(file)) return notice;
+  return notice + wasiLibcNotices();
+}
+
 function writeArtifacts(packageRoot: string) {
   const recipe = JSON.parse(readFileSync(resolve(packageRoot, "package-artifacts.json"), "utf8"));
   const files = recipe.files as string[];
@@ -118,7 +126,7 @@ function writeArtifacts(packageRoot: string) {
     // Staging writes derivations, compressed companions and declared symbol sidecars beside their guests.
     if (/-(?:program\.json|symbols\.json|symbols\.ts)$|\.wasm\.(?:gz|br)$/.test(file)) continue;
     if (!file.endsWith(".wasm")) {
-      writeFileSync(path, `stand-in notice for ${file}\n`);
+      writeFileSync(path, standInNotice(file));
       continue;
     }
     const input = resolve(packageRoot, ".build/fixture-input.wasm");

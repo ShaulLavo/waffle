@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { startOwned } from "../packages/waffle/scripts/owned-command.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -265,7 +266,114 @@ function npmClosureFixture(cwd: string) {
   return { directory, archive, receipt, receiptBytes, digest };
 }
 
-test("program release publishes source assets first and resumes safely across release pages", () => {
+function traceTail(cwd: string): string {
+  const trace = join(cwd, "release-trace.log");
+  try {
+    return (
+      readFileSync(trace, "utf8").trimEnd().split("\n").slice(-80).join("\n") ||
+      "(trace unavailable)"
+    );
+  } catch {
+    return "(trace unavailable)";
+  }
+}
+
+function processSnapshot(rootPid: number): string {
+  let ps;
+  try {
+    ps = Bun.spawnSync(["ps", "-ww", "-eo", "pid,ppid,pgid,stat,etime,command"], {
+      timeout: 250,
+      killSignal: "SIGKILL",
+    });
+  } catch (error) {
+    return `process snapshot failed: ${error}`;
+  }
+  if (!ps.success) return `process snapshot failed (ps: ${ps.signalCode ?? ps.exitCode})`;
+  const [header, ...rows] = ps.stdout.toString().trimEnd().split("\n");
+  const processes = rows.map((line) => {
+    const [pid, ppid] = line.trim().split(/\s+/, 2);
+    return { pid: Number(pid), ppid: Number(ppid), line };
+  });
+  const children = new Map<number, number[]>();
+  for (const { pid, ppid } of processes) {
+    const siblings = children.get(ppid);
+    if (siblings) siblings.push(pid);
+    else children.set(ppid, [pid]);
+  }
+  const pids = new Set([rootPid]);
+  for (const pid of pids) {
+    for (const child of children.get(pid) ?? []) pids.add(child);
+  }
+  const owned = processes.filter(({ pid }) => pids.has(pid));
+  if (!owned.length) return "(release shell and descendants absent from process snapshot)";
+  return [header].concat(owned.map(({ line }) => line)).join("\n");
+}
+
+class ReleaseShellTimeoutError extends Error {}
+
+async function releaseShell(
+  command: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number },
+) {
+  const { BASH_ENV: _bashEnv, ...env } = options.env;
+  const prefix = `exec 9>>"$RELEASE_TRACE"
+BASH_XTRACEFD=9
+PS4='+ \${EPOCHREALTIME} \${BASH_SOURCE}:\${LINENO}: '
+set -x
+`;
+  let state = "(process state unavailable)";
+  const script = join(options.cwd, "release-step.sh");
+  const trace = join(options.cwd, "release-trace.log");
+  writeFileSync(trace, "");
+  writeFileSync(script, prefix + command[2]);
+  const child = startOwned(["bash", script], {
+    cwd: options.cwd,
+    env: { ...env, RELEASE_TRACE: trace, TMPDIR: options.cwd },
+    output: "pipe",
+    timeoutMs: options.timeoutMs ?? 20_000,
+    onDeadline: () => {
+      state = processSnapshot(child.pid);
+    },
+  });
+  const result = await child.result;
+  if (result.timedOut)
+    throw new ReleaseShellTimeoutError(
+      `Release shell timed out.\nProcess state:\n${state}\nTrace tail:\n${traceTail(options.cwd)}\nStderr:\n${result.stderr}`,
+    );
+  return result;
+}
+
+test("release shell reports startup stalls and retires descendants", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "waffle-release-stall-"));
+  try {
+    const pidFile = join(cwd, "child.pid");
+    let failure = "";
+    try {
+      await releaseShell(
+        ["bash", "-c", `sleep 300 & printf '%s %s\\n' "$$" "$!" > "${pidFile}"; wait`],
+        {
+          cwd,
+          env: { ...process.env, BASH_ENV: "/nonexistent" },
+          timeoutMs: 500,
+        },
+      );
+    } catch (error) {
+      failure = String(error);
+    }
+    const [shellPid, pid] = readFileSync(pidFile, "utf8").trim().split(" ").map(Number);
+    if (!shellPid || !pid) throw new Error("Missing release fixture PIDs");
+    expect(() => process.kill(pid, 0)).toThrow();
+    const [state, trace] = failure.split("\nProcess state:\n")[1]?.split("\nTrace tail:\n") ?? [];
+    expect(state ?? "").toMatch(new RegExp(`^\\s*${pid}\\s+${shellPid}\\s+.* sleep 300$`, "m"));
+    expect(trace?.split("\nStderr:\n")[0] ?? "").toMatch(
+      /^\++ \d+\.\d+ .*\/release-step\.sh:\d+: sleep 300$/m,
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("program release publishes source assets first and resumes safely across release pages", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-first-release-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
@@ -315,7 +423,7 @@ gh() {
   fi
   return 1
 }`;
-    const result = Bun.spawnSync(
+    const result = await releaseShell(
       [
         "bash",
         "-c",
@@ -333,7 +441,7 @@ gh() {
         },
       },
     );
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.exitCode, result.stderr).toBe(0);
     expect(readFileSync(join(cwd, ".build/program-release/existing-receipt.json"), "utf8")).toBe(
       npm.receiptBytes,
     );
@@ -344,7 +452,7 @@ gh() {
       `cat "${join(assetsDir, sourceFile)}"`,
       `printf 'tampered-bytes\\n'`,
     );
-    const tampered = Bun.spawnSync(
+    const tampered = await releaseShell(
       [
         "bash",
         "-c",
@@ -363,13 +471,16 @@ gh() {
       },
     );
     expect(tampered.exitCode).not.toBe(0);
-    expect(tampered.stderr.toString()).toContain("Existing uploaded source asset differs");
+    expect(tampered.stderr).toContain("Existing uploaded source asset differs");
+  } catch (error) {
+    if (error instanceof ReleaseShellTimeoutError) throw error;
+    throw new Error(`Release test failed.\nTrace tail:\n${traceTail(cwd)}`, { cause: error });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
-test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", () => {
+test("source-first release handles starter cleanup, publishes draft, and keeps source assets beside npm receipt", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-source-resume-"));
   try {
     const assetsDir = join(cwd, ".build/program-release/assets");
@@ -415,7 +526,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       assets: [starterSource, starterReceipt],
     };
 
-    const resume = Bun.spawnSync(
+    const resume = await releaseShell(
       [
         "bash",
         "-c",
@@ -428,8 +539,8 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       ],
       { cwd, env: { ...env, RELEASES: JSON.stringify([[releaseObj]]) } },
     );
-    expect(resume.exitCode, resume.stderr.toString()).toBe(0);
-    const calls = resume.stderr.toString().split("\n").filter(Boolean);
+    expect(resume.exitCode, resume.stderr).toBe(0);
+    const calls = resume.stderr.split("\n").filter(Boolean);
     expect(calls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/120");
     expect(calls).toContain(
       `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
@@ -444,7 +555,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     })
       .trim()
       .split(/\s+/)[0]!;
-    const attach = Bun.spawnSync(
+    const attach = await releaseShell(
       [
         "bash",
         "-c",
@@ -476,18 +587,21 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
         },
       },
     );
-    expect(attach.exitCode, attach.stderr.toString()).toBe(0);
-    const attachCalls = attach.stderr.toString().split("\n").filter(Boolean);
+    expect(attach.exitCode, attach.stderr).toBe(0);
+    const attachCalls = attach.stderr.split("\n").filter(Boolean);
     expect(attachCalls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125");
     expect(attachCalls).not.toContain(
       "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
     );
     for (const file of [npm.archive, npm.receipt, "SHA256SUMS"])
       expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${npm.directory}/${file}`);
+  } catch (error) {
+    if (error instanceof ReleaseShellTimeoutError) throw error;
+    throw new Error(`Release test failed.\nTrace tail:\n${traceTail(cwd)}`, { cause: error });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("program release rejects a source tag with a different publisher or release gate before publishing", () => {
   const cwd = mkdtempSync(join(tmpdir(), "waffle-publisher-version-"));
@@ -577,7 +691,7 @@ function verifyJob(path: string, job: Record<string, unknown>) {
   if (cache >= 0) {
     const saved = list.at(-1);
     expect(saved?.uses).toBe("./.github/actions/save-release-downloads");
-    expect(saved?.if).toBe("always() && env.CI_RELEASE_CACHE_INITIAL != ''");
+    expect(saved?.if).toBe("success() && env.CI_RELEASE_CACHE_INITIAL != ''");
   }
   for (const index of consumers) {
     expect(cache, `${path}: cache before ${list[index]?.uses}`).toBeGreaterThanOrEqual(0);
@@ -627,7 +741,6 @@ test("release cache saves an asset inventory only when new complete assets arriv
 test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
     "packages/waffle-relay/scripts/stage-server.ts",
-    "packages/waffle-relay/scripts/install-check.ts",
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
@@ -638,12 +751,6 @@ test("indirect native and package downloads enter the shared transport", () => {
       /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
     );
   }
-  const native = readFileSync(
-    join(root, "packages/waffle-relay/scripts/prepare-native.ts"),
-    "utf8",
-  );
-  expect(native).toContain('if (process.env.GITHUB_ACTIONS === "true") await seedNativePrebuild()');
-  expect(native).toContain('resolve("prebuild-install/bin.js")');
   for (const path of ["bun.lock", "site/bun.lock"]) {
     const lock = readFileSync(join(root, path), "utf8");
     expect(lock, path).not.toMatch(/https:\/\/github\.com\/[^"\s]+\/releases\/download\//);

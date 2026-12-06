@@ -12,7 +12,6 @@ import {
   directoryProcesses,
   directoryGroups,
   findDirectoryJob,
-  helpDirectoryJobs,
   isCollectedProcess,
   settleDirectoryJobLifetimes,
 } from "./directory.js";
@@ -71,6 +70,24 @@ function observeSharedOutcome(
   }
   const signal = controlLoad(signals.requestedSignal, 0);
   if (signal) supervisor.observeSignal(pid, signal);
+}
+
+/** Run every teardown step whatever the others throw, and return what they threw, in order. */
+export function attemptEach(steps: readonly (() => unknown)[]): unknown[] {
+  const failures: unknown[] = [];
+  for (const step of steps)
+    try {
+      step();
+    } catch (error) {
+      failures.push(error);
+    }
+  return failures;
+}
+
+/** Throw a single failure as it is, and several as one AggregateError. */
+export function throwFailures(failures: readonly unknown[], message: string): void {
+  if (failures.length > 1) throw new AggregateError(failures, message);
+  if (failures.length) throw failures[0];
 }
 
 export interface WorkerProcessBrokerOptions {
@@ -772,12 +789,12 @@ export class WorkerProcessBroker {
     if (!supervisor) return;
     for (const root of this.directories.values()) {
       settleDirectoryJobLifetimes(root.directory);
+      // The group walk also finishes every job already sealed when it passes, claimant or not.
       for (const group of directoryGroups(root.directory)) {
         const local = supervisor.job(group.id);
         const lifetime = local ? loadUnlessCollected(group.lifetime) : undefined;
         if (local && lifetime !== undefined) local.lifetimeState = sharedLifetimeState(lifetime);
       }
-      helpDirectoryJobs(root.directory);
     }
     for (const job of Array.from(supervisor.table.jobValues()))
       supervisor.reconcileCollectedJob(job.id);
@@ -1039,7 +1056,8 @@ export class WorkerProcessBroker {
         if (!(error instanceof ProcessError)) throw error;
       }
     }
-    this.pump();
+    // A listener that throws while the pump drops a transport still leaves the rest of disposal.
+    const failures = attemptEach([() => this.pump()]);
     for (const [pid, transport] of this.transports) {
       if (transport.resources.length === 0) {
         wakeWorkerProcess(transport);
@@ -1057,11 +1075,16 @@ export class WorkerProcessBroker {
     }
     this.rejectedCleanup.clear();
     this.execOwners.clear();
-    this.transports.clear();
+    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it. A
+    // listener that throws still leaves every transport dropped and the broker unsubscribed.
+    const dropped = attemptEach(
+      Array.from(this.transports.keys(), (pid) => () => this.dropTransport(pid)),
+    );
     this.directories.clear();
     this.failedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
+    throwFailures(failures.concat(dropped), "Process transport listeners failed during disposal");
   }
   private trace(
     transport: WorkerProcessTransport,

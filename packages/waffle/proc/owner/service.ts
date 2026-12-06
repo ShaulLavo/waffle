@@ -1,3 +1,8 @@
+import {
+  reportWorkerLifetime,
+  type HoldWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
 import { wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
@@ -16,6 +21,7 @@ import {
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
+  | HoldWorkerLifetime
   /** The owner's authority lane on the VFS kernel, and the kernel epoch it serves. */
   | { readonly type: "kernel"; readonly lane: SharedArrayBuffer; readonly epoch: number }
   /** The kernel Worker is stopped: no record the lane cloned is live any more. */
@@ -56,6 +62,7 @@ export type OwnerControlMessage =
 
 /** Owner to page. */
 export type OwnerPageMessage =
+  | WorkerLifetimeReply
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
   | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
@@ -108,6 +115,9 @@ export class ProcessOwnerService {
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
+      case "holdLifetime":
+        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply));
+        return;
       case "kernel":
         this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier);
         if (this.kernelStopped) this.releaseKernel(this.kernel);

@@ -93,7 +93,9 @@ async function kernelFixture(tmpfsBytes = 64 * 1024 * 1024) {
   /** An async lane on this thread for a process `pid`. */
   const lane = (pid: number): VfsGuestClient => {
     const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
-    const admitted = supervisor.admitLane();
+    // One allocator names every lane, so a guest connection never reuses a lane id.
+    const identity = allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
+    const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);
     const channel = new MessageChannel();
     dispatcher.attachLane(admitted.view, channel.port1, { caller });
     const client = new VfsGuestClient({

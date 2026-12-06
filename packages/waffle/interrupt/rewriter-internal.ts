@@ -1,5 +1,5 @@
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 11;
+export const INTERRUPT_REWRITER_REVISION = 13;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -51,10 +51,13 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["spawn_error", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["job_of", { params: [0x7f], results: [0x7f] }],
   ["pipe", { params: [0x7f], results: [0x7f] }],
+  ["pipe2", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["pty_open", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["pty_resize", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["pty_size", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["dup", { params: [0x7f], results: [0x7f] }],
+  ["fd_dup", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  ["fd_cloexec", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["fd_kind", { params: [0x7f], results: [0x7f] }],
   ["inherited_fd", { params: [0x7f], results: [0x7f] }],
   ["fd_reopen", { params: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f], results: [0x7f] }],
@@ -70,6 +73,8 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["interrupted", { params: [], results: [0x7f] }],
   ["signal", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["default_signal", { params: [0x7f], results: [0x7f] }],
+  ["signal_mask", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  ["signal_pending", { params: [0x7f], results: [0x7f] }],
 ]);
 
 function fail(reason: string): never {

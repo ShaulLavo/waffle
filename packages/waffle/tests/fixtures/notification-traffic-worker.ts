@@ -7,7 +7,7 @@ export interface TrafficRequest {
   filesystem: VfsConnection;
   pipe: { reader: PipeEndpointHandle; writer: PipeEndpointHandle };
   ring: SharedArrayBuffer;
-  /** Stop, completed rounds, start gate, completed write operations. */
+  /** Stop, completed rounds, start gate. */
   progress: Int32Array;
   mode: "queued" | "empty" | "filesystem";
 }
@@ -35,7 +35,6 @@ async function traffic(request: TrafficRequest): Promise<void> {
       const count = request.mode === "queued" ? 64 : 1;
       for (let index = 0; index < count; index++) {
         if (fs.write(node, [byte], 0) !== 1) throw new Error("filesystem write failed");
-        Atomics.add(request.progress, 3, 1);
         if (request.mode === "filesystem") continue;
         transfer();
         pending.push(network.write(1, Kind.Data, byte));

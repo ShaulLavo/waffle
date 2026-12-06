@@ -6,6 +6,15 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 
 `SharedFilesystem` owns the VFS kernel worker, its storage, the identity allocator and the filesystem's lifetime. A process receives a VFS identity, which carries its own shared-memory lane, and descriptor bindings; it never receives the page's filesystem owner or its disposal method. `Runtime.dispose()` fences admitted filesystem work, stops consumers only after quiescence, closes owned services last, and releases the duplicate-bundle ownership guard.
 
+## Import index
+
+Every Waffle import a guest can call, by module. The sections below specify them;
+`bun run check:owners` fails when this index and the host's import tables differ.
+
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
+
 ## Host filesystem writes
 
 `SharedFilesystem.writeFile` accepts a write mode or options with `mode`, `exclusive`, and `durable`. Exclusive creation fails if the target exists. `remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and requests a sync. Page operations use the VFS worker host client.
@@ -144,6 +153,45 @@ interactive PTYs to spawned child processes.
   Writes a consistent 12-byte snapshot `[cols: u32 LE, rows: u32 LE, seq: u32 LE]` at `out_ptr`
   from either `master_fd` or `slave_fd`. Returns `0`, `-EFAULT` (`-21`), `-EBADF` (`-8`), or
   `-ENOTTY` (`-59`).
+
+## Descriptor flags and duplication
+
+Each binding in a process's descriptor table carries a close-on-exec flag. It belongs to the
+binding, not to the shared open description, so duplicates and other processes keep their own.
+
+```text
+runtime_proc.pipe2(out_ptr: i32, flags: u32) -> i32
+runtime_proc.fd_dup(fd: u32, target: u32, flags: u32) -> i32
+runtime_proc.fd_cloexec(fd: u32, mode: i32) -> i32
+```
+
+Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`, and
+`runtime_proc.dup(fd)` creates a binding without the flag. `pipe2` sets the flag on both ends
+before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
+
+`fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
+descriptor at or above `target`, as `F_DUPFD` does. A `target` above `0x7fffffff` returns
+`-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
+(`-33`). With EXACT it binds exactly `target`, as `dup3` does. The new binding is in place at
+`target` before the replaced binding's close cleanup and release run; both always run, and a
+failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+`-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
+binding has the flag only when bit 0 is set. It shares the source's description and rights,
+but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
+`-EINVAL`.
+
+`fd_cloexec` mode `0` clears the flag, `1` sets it, and `2` returns it as `0` or `1`. Other
+modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three calls waits.
+
+`spawn` and `exec` drop every `{ parent, child }` binding whose `parent` descriptor has the
+flag, before anything else reads the request. A program that wants such a descriptor in the
+new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
+bindings in the child or successor start without the flag. The flag is set inside the call
+that creates or duplicates the binding, and a process's table has one guest thread, so no
+`spawn` or `exec` can see a binding before its flag. `path_open` takes no close-on-exec
+flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on the new descriptor straight after it.
+That is atomic in effect on the Preview 1 image route, because no guest code runs between the
+two imports. The typed thread route supplies neither `path_open` nor these three imports.
 
 ## Inherited descriptor list
 
@@ -377,14 +425,20 @@ failures return negative WASI errno before commit. The caller remains usable, an
 return `-EFAULT`. Unsupported socket bindings, roots, threaded images,
 and executors without an owned Worker return `-ENOTSUP`. A service without exec
 returns `-ENOSYS`; a missing common wake or revocation registration returns
-`-ENOTSUP`. Each attempt clears the previous diagnostic.
+`-ENOTSUP`. Each attempt clears the previous diagnostic. The `-ENOTSUP` for threaded
+images is about the calling image, which cannot be replaced while it runs threads. A
+threaded target whose selected launcher cannot start threads fails executable admission
+with `-ENOEXEC` instead, like any other image the launcher cannot run.
 
 Reservation, Worker construction, adapter setup, instantiation, and other failures
 after commit end the process with ordinary exit status 126 and a host diagnostic.
 A previously selected fatal signal keeps its outcome. Handled signal dispositions
 reset to default, ignored dispositions stay ignored, and a pending terminating
 signal prevents replacement launch. Handled signals are not consumed while the
-import waits.
+import waits. The signal mask and pending deliveries survive exec, as on Linux: a
+handled pending signal whose disposition resets to default stays pending while blocked or
+when its default terminates, and is discarded when unblocked with a default that ignores
+it. Only an unblocked pending signal whose new default terminates ends the process.
 
 A shared-memory caller can replace itself only with a fully resolved target registered
 through `Runtime.registerHostAdapter`. The exact current non-root Worker must be the
@@ -404,7 +458,7 @@ and its memory charge. This transition does not cancel descendants or change PID
 
 ### Descriptors and preopens across exec
 
-Aliases retain one shared open description, file offset, and descriptor flags.
+Aliases retain one shared open description, file offset, and file status flags.
 Pipes retain an independent same-PID lifetime for the successor, so rollback cannot
 close the caller and successful replacement introduces no EOF gap. Every unlisted
 descriptor closes. The successor also removes unlisted bootstrap stdio and preopens;
@@ -469,7 +523,7 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | EACCES  |        13 |                2 | Directory or existing file without its admitted executable registration                                   |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
 | ELOOP   |        40 |               32 | Bounded interpreter-script recursion or an interpreter cycle                                              |
-| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
+| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
@@ -722,7 +776,9 @@ All `runtime_proc` errors, including `signal` registration, use negative WASI er
 An executor without a signal adapter returns `-52` (`ENOSYS`), not a Linux errno.
 `signal(0,0)` dequeues a handled signal; `signal(0,4)` checks fatal state without
 consuming a delivery. Modes `0`, `1`, `2`, `3` select default, ignore, handler and
-self-raise respectively. `SIGKILL` cannot be ignored or handled.
+self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `2`) without
+changing it, so a new image reads what it inherited across exec. `SIGKILL` cannot be ignored
+or handled.
 
 `runtime_proc.kill(pid, 0)` and `runtime_proc.kill_job(job, 0)` perform the POSIX
 null-signal probe on execution handles and job IDs: they validate the signal number
@@ -754,13 +810,55 @@ are not logical PIDs and therefore answer `-71` (`ESRCH`). `runtime_proc.signal(
 and `runtime_proc.default_signal(0)` continue to return `-28` (`EINVAL`). Every
 non-zero signal keeps its existing rules.
 
+### Signal mask
+
+Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
+changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), `set` and
+`old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
+mask is stored at `old` when it is not `0`. A `set` of `0` only reads the mask, whatever
+`how` is; otherwise an unknown `how` returns `-28` (`EINVAL`). Bits for invalid signal
+numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking for them is
+not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
+blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
+process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
+(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+(`ENOSYS`), as `signal` does.
+
+Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
+transition below is one compare-and-swap of one cell:
+
+- A signal sent while blocked becomes pending whatever its disposition, as on Linux, and
+  neither wakes the process nor ends it. Repeated sends while it is pending coalesce.
+- Changing a disposition to ignore discards the pending delivery, even while blocked.
+  Restoring the default discards it when that default ignores the signal (`SIGCHLD`,
+  `SIGCONT`, `SIGURG`, `SIGWINCH`) and keeps it when the default terminates. Changing
+  between a handler and a terminating default keeps it.
+- Unblocking a pending handled signal makes it deliverable; `signal(0, 0)` dequeues it.
+  Waffle's libc runs its handler before `sigprocmask` returns.
+- A terminating default ends the process only when one observation of the cell shows the
+  default disposition, the pending bit and no blocked bit. That same compare-and-swap
+  consumes the pending bit, so one delivery claims at most one outcome. Every path takes
+  it: a send, a disposition change, a mask change and the exec reset. A sender that saw a
+  claimable cell claims nothing if the cell changed before its compare-and-swap; it
+  retries against the new cell. The caller whose change unblocks it, or whose `signal`
+  call restores the default, ends there.
+- Only two paths end a process outside this rule, and both are forced exits rather than
+  deliveries: `SIGKILL`, which no disposition or mask can stop, and the explicit
+  `default_signal` import, with which a process applies a signal's default action to
+  itself.
+
+A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+Its cells are initialized once, when it is published; adoption by the supervisor takes them
+as they are, so a signal sent to the child after publication stays pending.
+
 Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 `SIGCONT` (18), `SIGURG` (23) and `SIGWINCH` (28), which leave a running process alive.
 Explicit handlers still receive these signals through the same pending-signal table.
 Restoring default disposition discards pending delivery for a default-ignored
 signal, but selects terminal default action for a pending terminating signal.
-`default_signal` applies the same default actions independently of registered
-handlers; ignored defaults return zero without revocation or terminal unwind.
+`default_signal` is a forced self-exit: it applies the same default actions independently of
+registered handlers and of the mask, outside the cell rule above; ignored defaults return
+zero without revocation or terminal unwind.
 An already-selected `SIGKILL` remains authoritative across all these paths.
 
 ### Stop polling

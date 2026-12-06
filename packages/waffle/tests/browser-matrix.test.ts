@@ -1,9 +1,17 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts";
 import { installStorageBudget } from "./browser-matrix-fixture.ts";
+import { testCap } from "./subprocess-caps.ts";
+
+/**
+ * Every test runs the matrix command (`scripts/matrix-entry.ts`), alone or several at once, under
+ * this limit; the discovery tests run the same command.
+ */
+const MATRIX_LIMIT_MS = 45_000;
+setDefaultTimeout(testCap(1, MATRIX_LIMIT_MS));
 
 const runners = [
   "process-recycling",
@@ -29,7 +37,7 @@ const nativeGpu = "gpu-native";
 const asyncGpu = "gpu-async";
 const bootstrapArrival = "bootstrap-arrival";
 const memoryGroup = "memory-group";
-const chromiumOnly = [networkControls, memoryGroup];
+const isolatedBase = [networkControls, memoryGroup];
 const notification = "notification";
 const assetRecovery = "asset-load-recovery";
 const notificationFairness = "notification-fairness";
@@ -41,7 +49,7 @@ const reporterEngines = [reporterChromium, reporterFirefox, reporterWebkit];
 const reporterControls = [reporterPrepare].concat(reporterEngines);
 const processControls = "process-recycling-controls";
 const gpuAsyncControls = "gpu-async-controls";
-const runtimeIsolatedRunners = chromiumOnly.concat([
+const runtimeIsolatedRunners = isolatedBase.concat([
   processControls,
   gpuAsyncControls,
   notification,
@@ -57,7 +65,8 @@ function isolatedEngines(runner: string): string {
   if (runner === reporterFirefox) return "firefox,--prepared";
   if (runner === reporterWebkit) return "webkit,--prepared";
   if (runner === gpuAsyncControls) return "--ci,chromium,webkit";
-  if (runner === processControls || runner === networkControls) return "--page-controls,chromium";
+  if (runner === processControls) return "--page-controls,chromium";
+  if (runner === networkControls) return "--page-controls,chromium,webkit";
   return "chromium";
 }
 const splitEngineRunners = ["process-recycling", "storage", "gpu"];
@@ -196,6 +205,7 @@ if (process.env.MATRIX_FAIL.split("|").includes("bootstrap-arrival:" + engines))
 const matrixEntry = `
 import { writeFileSync } from "node:fs";
 let failures = [];
+await Bun.sleep(Number(process.env.MATRIX_START_DELAY_MS ?? 0));
 try {
   await import("./test-browser.ts");
 } catch (error) {
@@ -203,6 +213,11 @@ try {
   throw error;
 } finally {
   writeFileSync("failures.json", JSON.stringify(failures));
+  // A run that hangs after its report is written, as Sol's round-3 repro stalls it.
+  if (process.env.MATRIX_STALL_AFTER_REPORT === "1") {
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
 }
 `;
 
@@ -224,9 +239,10 @@ async function matrix(failing: readonly string[]): Promise<void> {
     );
     for (const name of ["browser-command.ts", "browser-supervisor.ts"])
       await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name));
+    await copyFile(join(import.meta.dir, "../testing/pidfd.ts"), join(root, "testing/pidfd.ts"));
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry);
     for (const runner of runners
-      .concat(chromiumOnly, [notification, assetRecovery, notificationFairness])
+      .concat(isolatedBase, [notification, assetRecovery, notificationFairness])
       .filter((name) => name !== networkControls))
       await writeFile(
         join(root, runner === "storage" ? "testing" : "tests", `${runner}-browser-runner.ts`),
@@ -252,7 +268,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
           MATRIX_FAIL: failing.join("|"),
           STORAGE_SCRATCH_ROOT: root,
         },
-        timeoutMs: 45_000,
+        timeoutMs: MATRIX_LIMIT_MS,
       });
     } catch (error) {
       cleanupError = error instanceof CommandCleanupError ? error : undefined;
@@ -311,50 +327,71 @@ async function matrix(failing: readonly string[]): Promise<void> {
 
 test("browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone", async () => {
   await matrix([]);
-}, 60_000);
+});
 
 test("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
   await matrix([`${bootstrapArrival}:webkit`]);
-}, 60_000);
+});
 
 for (const runner of runners) {
   for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
     test(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
       await matrix([`${runner}:${phase}`]);
-    }, 60_000);
+    });
   }
 }
 
 test("browser matrix reports ordered failures after every other suite finishes", async () => {
   await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
-}, 60_000);
+});
 
 test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
   await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
-}, 60_000);
+});
 
 test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
   await matrix([
     `${memoryGroup}:chromium`,
     "network:webkit",
-    `${networkControls}:--page-controls,chromium`,
+    `${networkControls}:--page-controls,chromium,webkit`,
     "storage:chromium",
   ]);
-}, 60_000);
+});
 
 for (const runner of reporterControls)
   test(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
     await matrix([`${runner}:${isolatedEngines(runner)}`]);
-  }, 60_000);
+  });
 
 test("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
   await matrix([`${nativeGpu}:chromium`]);
-}, 60_000);
+});
+
+/** A discovery run stopped at its deadline, with the report its entry wrote first, if any. */
+class DiscoveryTimeout extends Error {
+  constructor(
+    limitMs: number,
+    readonly report: unknown,
+  ) {
+    super(`scripts/matrix-entry.ts hung past its ${limitMs} ms limit`);
+  }
+}
+
+/** Settles once the entry's failure report exists; rejects if none appears within `ms`. */
+async function reportWritten(root: string, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!(await Bun.file(join(root, "failures.json")).exists())) {
+    if (Date.now() >= deadline) throw Error(`no failure report within ${ms} ms`);
+    await Bun.sleep(10);
+  }
+}
 
 async function discoverCommands(
   group: string | undefined,
   failingRunner?: string,
   extraEnv?: Record<string, string | undefined>,
+  /** Stall the entry after its report and stop it this long after that report exists. */
+  stallAfterReportMs?: number,
 ): Promise<{
   commands: string[];
   failures: unknown;
@@ -391,23 +428,34 @@ export async function runBrowserSuite(command) {
 }
 `,
     );
-    let failure: unknown;
-    try {
-      await runOwned([process.execPath, "scripts/matrix-entry.ts"], {
-        cwd: root,
-        env: {
-          ...process.env,
-          STORAGE_TEST_PORT: undefined,
-          WAFFLE_BROWSER_GROUP: group,
-          MATRIX_FAIL: failingRunner ?? "",
-          ...extraEnv,
-        },
-      });
-    } catch (error) {
-      cleanupError = error instanceof CommandCleanupError ? error : undefined;
-      failure = error;
+    const entry = startOwned([process.execPath, "scripts/matrix-entry.ts"], {
+      cwd: root,
+      env: {
+        ...process.env,
+        STORAGE_TEST_PORT: undefined,
+        WAFFLE_BROWSER_GROUP: group,
+        MATRIX_FAIL: failingRunner ?? "",
+        ...extraEnv,
+        MATRIX_STALL_AFTER_REPORT: stallAfterReportMs === undefined ? undefined : "1",
+      },
+      timeoutMs: stallAfterReportMs ?? MATRIX_LIMIT_MS,
+      // A stall's short deadline starts at its report, so a slow start cannot expire it first.
+      timeoutStartsAfter:
+        stallAfterReportMs === undefined ? undefined : reportWritten(root, MATRIX_LIMIT_MS),
+    });
+    const result = await entry.result.catch((error: unknown) => {
+      if (error instanceof CommandCleanupError) cleanupError = error;
+      throw error;
+    });
+    // A run stopped at its deadline may already have written the report a failing run writes, so
+    // a timeout is never read as the command's own failure.
+    if (result.timedOut) {
+      const report = Bun.file(join(root, "failures.json"));
+      throw new DiscoveryTimeout(
+        stallAfterReportMs ?? MATRIX_LIMIT_MS,
+        (await report.exists()) ? await report.json() : undefined,
+      );
     }
-    expect(cleanupError).toBeUndefined();
     const log = Bun.file(join(root, "commands.jsonl"));
     const commands = (await log.exists()) ? (await log.text()).trimEnd().split("\n") : [];
     const peakFile = Bun.file(join(root, "peak-concurrency.txt"));
@@ -416,7 +464,7 @@ export async function runBrowserSuite(command) {
     return {
       commands,
       failures,
-      failed: failure instanceof Error,
+      failed: result.exitCode !== 0,
       peakConcurrency,
     };
   } finally {
@@ -538,6 +586,32 @@ test("an unknown CI shard fails before dispatch", async () => {
   expect(result.failures).toEqual(["Error: Unknown WAFFLE_BROWSER_GROUP: unknown"]);
 });
 
+/**
+ * The deliberate deadline for a stand-in entry that never exits, counted from its report; it
+ * bounds a hang, not a speed. The entry's start is held back longer than this, so a deadline
+ * counted from spawn would expire before the report and fail the test.
+ */
+const STALL_AFTER_REPORT_MS = 2_000;
+const STALLED_START_DELAY_MS = 3_000;
+
+test("discovery rejects an entry that hangs after writing the expected failure report", async () => {
+  const stalled = discoverCommands(
+    "unknown",
+    undefined,
+    { MATRIX_START_DELAY_MS: String(STALLED_START_DELAY_MS) },
+    STALL_AFTER_REPORT_MS,
+  );
+  const error = await stalled.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(DiscoveryTimeout);
+  // The timeout proves the fix only once the entry wrote the report a failing run writes.
+  expect((error as DiscoveryTimeout).report).toEqual([
+    "Error: Unknown WAFFLE_BROWSER_GROUP: unknown",
+  ]);
+});
+
 for (const group of ["parallel", "serial"] as const)
   test(`native GPU executable discovery in CI ${group} group`, () =>
     nativeDiscovery(group, undefined));
@@ -550,22 +624,19 @@ test("native GPU error exits the designated CI group nonzero", () =>
   nativeDiscovery("parallel", "gpu-native"));
 test("draw-heavy GPU work runs in its own batch without changing engine groups", async () => {
   await matrix([]);
-}, 15_000);
+});
 
 test("process page controls fail separately after reporter controls without repeating the original desktop campaign", async () => {
   await matrix([`${processControls}:--page-controls,chromium`]);
-}, 15_000);
+});
 
 test("both process modes retain their independent failures in normal discovery order", async () => {
   await matrix(["process-recycling:chromium", `${processControls}:--page-controls,chromium`]);
-}, 15_000);
+});
 
 for (const engines of ["chromium,firefox", "webkit"])
-  test(
-    `compiled async ${engines} failure blocks without overlapping native controls`,
-    () => matrix([`${asyncGpu}:${engines}`]),
-    15_000,
-  );
+  test(`compiled async ${engines} failure blocks without overlapping native controls`, () =>
+    matrix([`${asyncGpu}:${engines}`]));
 
 for (const group of ["parallel", "serial"] as const)
   test(`compiled async error exits the ${group} CI group nonzero`, () =>
@@ -573,39 +644,39 @@ for (const group of ["parallel", "serial"] as const)
 
 test("page-owned GPU async controls are a separate blocking supervised CI command", async () => {
   await matrix([`${gpuAsyncControls}:--ci,chromium,webkit`]);
-}, 15_000);
+});
 
 test("stock and page-owned GPU async failures remain independently blocking", async () => {
   await matrix([`${asyncGpu}:chromium,firefox`, `${gpuAsyncControls}:--ci,chromium,webkit`]);
-}, 15_000);
+});
 
 test("page-owned GPU async controls fail the serial CI group", () =>
   nativeDiscovery("serial", "gpu-async-controls"));
 
 test("notification stock command runs once with its original empty engine arguments", async () => {
   await matrix([]);
-}, 15_000);
+});
 
 test("notification stock command failure remains blocking after the other commands", async () => {
   await matrix([`${notification}:`]);
-}, 15_000);
+});
 
 test("notification failure exits only its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "notification"));
 
 test("asset recovery failure remains blocking in its single serial invocation", async () => {
   await matrix([`${assetRecovery}:`]);
-}, 30_000);
+});
 
 test("asset recovery failure exits its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "asset-load-recovery"));
 
 test("notification fairness failure remains blocking in its single serial invocation", async () => {
   await matrix([`${notificationFairness}:`]);
-}, 30_000);
+});
 
 test("notification fairness failure exits its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "notification-fairness"));
 test("network controls fail independently without repeating the complete positive matrix", async () => {
-  await matrix([`${networkControls}:--page-controls,chromium`]);
-}, 15_000);
+  await matrix([`${networkControls}:--page-controls,chromium,webkit`]);
+});

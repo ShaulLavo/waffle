@@ -6,8 +6,15 @@ import { controlStore } from "../proc/control.js";
 import { collectDirectoryProcess, directoryHasProcessSibling } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
-import { claimOutcome } from "../proc/outcome.js";
+import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
+import {
+  SignalMaskHow,
+  blockedPendingSignals,
+  changeSignalMask,
+  requestSignal,
+  signalMask,
+} from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -368,6 +375,43 @@ for (const collectParent of [false, true]) {
     await f.supervisor.start(pid);
     expect(f.contexts.at(-1)!.pid).toBe(pid);
     expect(f.contexts.at(-1)!.cgroup).toBe("tree");
+    retained.dispose();
+  });
+}
+
+for (const collectParent of [false, true]) {
+  test(`adoption keeps a signal sent after publication, parent collection=${collectParent}`, async () => {
+    const f = fixture();
+    const creator = await f.spawn(f.parent);
+    const creatorCells = workerProcessState(creator.transport).signals.signalState;
+    changeSignalMask(creatorCells, SignalMaskHow.BLOCK, 2n);
+    const { pid, payload: notice } = await f.commit(creator.client);
+    const state = workerProcessState(notice.transport);
+    // Publication gave the child the creator's mask: SIGINT is blocked.
+    expect(signalMask(state.signals.signalState)).toBe(2n);
+    expect(requestSignal(state.signals, 2)).toEqual({ action: "blocked", outcome: null });
+    // The creator changes its own mask, or is collected, before the supervisor adopts.
+    changeSignalMask(creatorCells, SignalMaskHow.SETMASK, 0n);
+    if (collectParent) {
+      f.supervisor.exit(creator.pid, 0);
+      f.supervisor.wait(f.root.pid, creator.pid);
+    }
+    const retained = new DescriptorTable();
+    f.supervisor.reserveAdmittedSpawn(
+      creator.pid,
+      notice.request,
+      {
+        pid,
+        observation: notice.transport,
+        ...state.signals,
+        job: state.job,
+        processIdentity: state.processIdentity,
+      },
+      retained,
+    );
+    expect(signalMask(state.signals.signalState)).toBe(2n);
+    expect(blockedPendingSignals(state.signals.signalState)).toBe(2n);
+    expect(readOutcome(state.signals.outcome)).toBeNull();
     retained.dispose();
   });
 }

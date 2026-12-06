@@ -1,0 +1,29 @@
+open mode 0 reads: one
+open mode 0 write: -1 EBADF
+open mode 0 F_GETFL is O_RDONLY: 1
+walk tree/a/
+walk tree/a/b/
+walk tree/a/b/deep
+walk tree/a/one
+walk tree/c/
+walk tree/two
+getgrnam(getgrgid(gid)->gr_name) has gid: 1
+getgrnam(missing): null
+getgrgid(missing): null
+getgrgid_r: ok same name 1
+getgrnam_r: ok same gid 1
+getgrgid_r small buffer: ERANGE null 1
+getgrnam_r(missing): ok null 1
+getgrouplist into no room: -1
+getgrouplist lists the base group first: 1
+getgrent finds the group: 1
+setgroups: EPERM
+initgroups: EPERM
+_PATH_BSHELL /bin/sh _PATH_DEVNULL /dev/null _PATH_TMP /tmp/
+tzname: UTC daylight 0 timezone 0
+localtime(0): 1970-01-01 00:00:00 UTC
+fchownat unknown flag: EINVAL
+setlogmask default: 1
+setlogmask current: 1
+syslog LOG_PERROR: posix-wiring: error 7: No such file or directory
+done

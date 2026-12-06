@@ -1,7 +1,6 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js";
 import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import type { VfsEngine } from "../engine.js";
 
 import {
@@ -17,19 +16,15 @@ import {
   type ProcessFdEntry,
 } from "../kernel/index.js";
 import type { VfsOpenFile } from "../ofd.js";
-import {
-  ROOT_CALLER,
-  type CallerContext,
-  type DirectoryEntry,
-  type OpenOptions,
-  type PathStat,
-} from "../types.js";
-import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
+import { ROOT_CALLER, type CallerContext, type OpenOptions, type PathStat } from "../types.js";
+import { encodeEntryVersion, encodePathStat } from "./codec.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
 import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
+import { dispatchPathOp } from "./kernel-ops-path.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
+  AuthorityOpcode,
   DoorbellState,
   ERRNO_OWNER_LOST,
   LANE_PAYLOAD_BYTES,
@@ -38,7 +33,6 @@ import {
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
-  RenameFlagBit,
   ReplyFlagBit,
   StatFlagBit,
   VfsOpcode,
@@ -48,6 +42,7 @@ import {
   WORD_ARG1_LO,
   WORD_ARG2_HI,
   WORD_ARG2_LO,
+  WORD_ATTACH_GENERATION,
   WORD_AUX_LEN,
   WORD_CANCEL,
   WORD_DOORBELL_STATE,
@@ -67,8 +62,11 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
+  compareAttachGeneration,
   loadI64,
   loadU64,
+  maxAttachGeneration,
+  nextAttachGeneration,
   storeI64,
   wakeLaneWaiters,
   type LaneView,
@@ -86,6 +84,8 @@ export interface KernelDispatcherOptions {
 export interface AttachLaneOptions {
   /** Kernel-owned authenticated caller credentials (including supplementary groups). */
   readonly caller?: CallerContext;
+  /** Monotonic attachment generation acknowledged in `WORD_ATTACH_GENERATION` once active. */
+  readonly generation?: number | undefined;
 }
 
 /** No process record has this pid, so a process exit never retires an authority lane. */
@@ -116,6 +116,7 @@ interface AttachedLaneState {
   readonly authority: AuthorityServer | undefined;
   readonly pid: number;
   readonly processGeneration: bigint;
+  readonly attachGeneration: number;
   lastIncarnation: number;
   activeIncarnation: number;
   active: boolean;
@@ -211,13 +212,13 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
   };
 }
 
-/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
 function idleLane(
   view: LaneView,
   port: MessagePort | undefined,
   authority: AuthorityServer | undefined,
   pid: number,
   processGeneration: bigint,
+  attachGeneration = 0,
 ): AttachedLaneState {
   return {
     view,
@@ -225,6 +226,7 @@ function idleLane(
     authority,
     pid,
     processGeneration,
+    attachGeneration,
     lastIncarnation: 0,
     activeIncarnation: 0,
     active: false,
@@ -238,11 +240,23 @@ function idleLane(
   };
 }
 
+/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
 function interruptRequest(state: AttachedLaneState): void {
   state.cancelController?.abort();
   const waiter = state.frameWaiter;
   state.frameWaiter = undefined;
   waiter?.();
+}
+
+/** Reset lane control words left by a retired attachment while preserving OWNER_LOST. */
+function resetLaneControlForAttach(ctrl: Int32Array): void {
+  for (;;) {
+    const cur = Atomics.load(ctrl, WORD_STATE);
+    if (cur === LaneState.IDLE || cur === LaneState.OWNER_LOST) break;
+    if (Atomics.compareExchange(ctrl, WORD_STATE, cur, LaneState.IDLE) === cur) break;
+  }
+  Atomics.store(ctrl, WORD_CANCEL, 0);
+  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
 }
 
 /**
@@ -255,7 +269,10 @@ function interruptRequest(state: AttachedLaneState): void {
 export class VfsKernelDispatcher {
   readonly processTable: KernelProcessTable;
   private readonly attached = new Map<number, AttachedLaneState>();
-  private readonly detaching = new Map<number, Promise<void>>();
+  /** Replacement attachments waiting for an earlier attachment's task on the same lane to settle. */
+  private readonly pendingAttach = new Map<number, AttachedLaneState>();
+  /** Settling barrier for retired in-flight tasks per lane id; joined by re-attach and detach. */
+  private readonly retiring = new Map<number, Promise<void>>();
   /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
   private readonly inFlightPromises = new Set<Promise<void>>();
@@ -297,7 +314,10 @@ export class VfsKernelDispatcher {
     });
     this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
       this.wasiExt.closeProcessWatches(pid);
-      for (const state of Array.from(this.attached.values())) {
+      const lanes = Array.from(this.attached.values()).concat(
+        Array.from(this.pendingAttach.values()),
+      );
+      for (const state of lanes) {
         if (state.pid !== pid || state.processGeneration !== generation) continue;
         this.retireLaneState(state, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
@@ -306,25 +326,112 @@ export class VfsKernelDispatcher {
     });
   }
 
-  /** Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port. */
+  /**
+   * Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port.
+   * Attaching a lane id again retires the previous attachment, interrupts and joins any
+   * in-flight request on that lane, and only then activates the replacement and acknowledges
+   * `WORD_ATTACH_GENERATION`. A lane carries one guest client at a time, and old and new
+   * clients share its memory, so the previous client must be gone before re-attaching.
+   */
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
+    void this.beginAttachLane(view, port, options);
+  }
+
+  /**
+   * Attach `view`, retiring and joining any earlier attachment's in-flight request before
+   * activating `port` and acknowledging `WORD_ATTACH_GENERATION`. Returns `false` if this
+   * handoff was superseded, detached or closed before activation.
+   */
+  attachLaneSettled(
+    view: LaneView,
+    port: MessagePort,
+    options: AttachLaneOptions = {},
+  ): Promise<boolean> {
+    return this.beginAttachLane(view, port, options);
+  }
+
+  private beginAttachLane(
+    view: LaneView,
+    port: MessagePort,
+    options: AttachLaneOptions,
+  ): Promise<boolean> {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
+    const previous = this.attached.get(view.laneId);
+    const pending = this.pendingAttach.get(view.laneId);
+    const hadPrevious = previous !== undefined || pending !== undefined;
+    // The guest keeps the lane: retire only the old port, waiter and thread-cancel hook.
+    if (previous) this.retireLaneState(previous, false);
+    if (pending) this.retireLaneState(pending, false);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
     const proc = this.ensureProcess(caller);
-    const state = idleLane(view, port, undefined, caller.pid, proc.incarnation);
-    state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
+    const attachGeneration =
+      options.generation !== undefined
+        ? options.generation | 0
+        : nextAttachGeneration(
+            maxAttachGeneration(
+              maxAttachGeneration(
+                Atomics.load(view.ctrl, WORD_ATTACH_GENERATION),
+                previous?.attachGeneration ?? 0,
+              ),
+              pending?.attachGeneration ?? 0,
+            ),
+          );
+    const state = idleLane(view, port, undefined, caller.pid, proc.incarnation, attachGeneration);
+    const retiring = this.retiring.get(view.laneId);
+    if (!retiring) {
+      this.activateLane(state, hadPrevious || options.generation !== undefined);
+      return Promise.resolve(true);
+    }
+    this.pendingAttach.set(view.laneId, state);
+    return this.finishPendingAttach(state, retiring);
+  }
+
+  private async finishPendingAttach(
+    state: AttachedLaneState,
+    retiring: Promise<void>,
+  ): Promise<boolean> {
+    await retiring;
+    if (state.detached || this.pendingAttach.get(state.view.laneId) !== state) return false;
+    this.pendingAttach.delete(state.view.laneId);
+    if (!this.canAdmit(state)) {
+      this.retireLaneState(state, true);
+      return false;
+    }
+    this.activateLane(state, true);
+    return true;
+  }
+
+  private activateLane(state: AttachedLaneState, resetLane: boolean): void {
+    const ctrl = state.view.ctrl;
+    if (resetLane) resetLaneControlForAttach(ctrl);
+    state.unsubCancel = this.processTable.registerThreadCancel(state.pid, state.view.laneId, () => {
       if (!state.active || state.cancelController === undefined) return;
-      if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-      Atomics.store(view.ctrl, WORD_CANCEL, 1);
+      if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+      Atomics.store(ctrl, WORD_CANCEL, 1);
       interruptRequest(state);
     });
-    this.attached.set(view.laneId, state);
-    port.onmessage = () => {
-      this.onDoorbell(state);
-    };
-    this.startDoorbell(state);
+    this.attached.set(state.view.laneId, state);
+    if (state.port) {
+      state.port.onmessage = () => {
+        this.onDoorbell(state);
+      };
+    }
+    let needsDrain = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
+    if (!needsDrain && this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
+      // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
+      needsDrain = true;
+    }
+    if (
+      state.attachGeneration !== 0 &&
+      compareAttachGeneration(Atomics.load(ctrl, WORD_ATTACH_GENERATION), state.attachGeneration) <
+        0
+    ) {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, state.attachGeneration);
+      wakeLaneWaiters(ctrl);
+    }
+    if (needsDrain) queueMicrotask(() => this.onDoorbell(state));
   }
 
   /**
@@ -362,19 +469,19 @@ export class VfsKernelDispatcher {
   detachLane(laneId: number): void {
     const state = this.attached.get(laneId);
     if (state) this.retireLaneState(state, true);
+    const pending = this.pendingAttach.get(laneId);
+    if (pending) this.retireLaneState(pending, true);
   }
 
   /**
-   * Release `laneId` and wait for the request it was executing, so an acknowledged detach
-   * proves the lane can no longer mutate kernel state. A repeated detach joins the first one.
+   * Release `laneId` and wait for every retired request on it, so an acknowledged detach
+   * proves no earlier attachment can still write the lane or mutate kernel state.
    */
   async detachLaneSettled(laneId: number): Promise<void> {
-    const task = this.attached.get(laneId)?.activeTask ?? this.detaching.get(laneId);
     this.supervisor.releaseLane(laneId);
     this.detachLane(laneId);
-    const joined = task?.finally(() => this.detaching.delete(laneId));
-    if (joined) this.detaching.set(laneId, joined);
-    await task;
+    const retiring = this.retiring.get(laneId);
+    if (retiring) await retiring;
   }
 
   /**
@@ -444,17 +551,34 @@ export class VfsKernelDispatcher {
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
+  private trackRetiringTask(laneId: number, task: Promise<void>): void {
+    const clear = () => {
+      if (this.retiring.get(laneId) === settled) this.retiring.delete(laneId);
+    };
+    const settled: Promise<void> = task.then(clear, clear);
+    this.retiring.set(laneId, settled);
+  }
+
   private retireAllLanes(wakeGuest: boolean): void {
     for (const state of Array.from(this.attached.values())) {
+      this.retireLaneState(state, wakeGuest);
+    }
+    for (const state of Array.from(this.pendingAttach.values())) {
       this.retireLaneState(state, wakeGuest);
     }
   }
 
   private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
-    // However the lane left, a revoke or the exit itself, its pid's exit waits for its request.
-    if (state.activeTask) this.joinOnExit(state.pid, state.activeTask);
+    // However the lane left, its pid's exit, lane re-attach and detach wait for its active request.
+    if (state.activeTask) {
+      this.joinOnExit(state.pid, state.activeTask);
+      this.trackRetiringTask(state.view.laneId, state.activeTask);
+    }
     state.detached = true;
-    this.attached.delete(state.view.laneId);
+    if (this.attached.get(state.view.laneId) === state) this.attached.delete(state.view.laneId);
+    if (this.pendingAttach.get(state.view.laneId) === state) {
+      this.pendingAttach.delete(state.view.laneId);
+    }
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);
@@ -628,8 +752,8 @@ export class VfsKernelDispatcher {
   ): Promise<void> {
     if (state.authority) return this.handleAuthority(state, state.authority, req);
     switch (req.opcode) {
-      case VfsOpcode.SPAWN_FDS:
-      case VfsOpcode.EXIT_PROCESS:
+      case AuthorityOpcode.SPAWN_FDS:
+      case AuthorityOpcode.EXIT_PROCESS:
         throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may spawn or exit");
       case VfsOpcode.STAT:
         return this.handleStat(state, req);
@@ -650,34 +774,12 @@ export class VfsKernelDispatcher {
         return this.handleWrite(state, req, signal);
       case VfsOpcode.SEEK:
         return this.handleSeek(state, req);
-      case VfsOpcode.TRUNCATE:
-        return this.handleTruncatePath(state, req);
       case VfsOpcode.FTRUNCATE:
         return this.handleFtruncate(state, req);
-      case VfsOpcode.MKDIR:
-        return this.handleMkdir(state, req);
-      case VfsOpcode.UNLINK:
-        return this.handleUnlink(state, req);
-      case VfsOpcode.RMDIR:
-        return this.handleRmdir(state, req);
-      case VfsOpcode.RENAME:
-        return this.handleRename(state, req);
-      case VfsOpcode.LINK:
-        return this.handleLink(state, req);
-      case VfsOpcode.SYMLINK:
-        return this.handleSymlink(state, req);
-      case VfsOpcode.READLINK:
-        return this.handleReadlink(state, req);
-      case VfsOpcode.CHMOD:
-        return this.handleChmod(state, req);
-      case VfsOpcode.SET_TIMES:
-        return this.handleSetTimes(state, req);
       case VfsOpcode.SYNC:
         return this.handleSync(state, req);
       case VfsOpcode.FLOCK:
         return this.handleFlock(state, req, signal);
-      case VfsOpcode.READDIR:
-        return this.handleReaddir(state, req);
       case VfsOpcode.READ_FILE_FUSED:
         return this.handleReadFileFused(state, req, signal);
       default: {
@@ -692,6 +794,8 @@ export class VfsKernelDispatcher {
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
         );
+        const pathOp = dispatchPathOp(host, state.pid, req);
+        if (pathOp !== undefined) return pathOp;
         const handled =
           (await dispatchPhase2Op(host, state.pid, req, signal)) ||
           (await dispatchPhase3Op(host, state.pid, req)) ||
@@ -732,6 +836,7 @@ export class VfsKernelDispatcher {
       this.finishError(state, Errno.ENOENT, replyFlags, cacheable ? epochAfter : 0);
       return;
     }
+    if (!this.canAdmit(state)) return;
     const len = encodePathStat(res.stat, state.view.payload);
     this.finishOk(state, 0n, len, replyFlags, cacheable ? epochAfter : 0);
   }
@@ -763,6 +868,7 @@ export class VfsKernelDispatcher {
     entry.ofd.pinIo();
     try {
       const istat = await entry.ofd.resource.file.stat();
+      if (!this.canAdmit(state)) return;
       const stat: PathStat = { ...istat, version: { ...istat.version, entry: "" } };
       this.finishOk(state, 0n, encodePathStat(stat, state.view.payload));
     } finally {
@@ -871,6 +977,7 @@ export class VfsKernelDispatcher {
       let finished = false;
       const isPread = req.opcode === VfsOpcode.PREAD;
       const onChunk = async (chunk: Uint8Array, isFinal: boolean): Promise<boolean> => {
+        if (!this.canAdmit(state)) return false;
         state.view.payload.set(chunk, 0);
         if (isFinal) {
           totalSent += chunk.byteLength;
@@ -932,8 +1039,9 @@ export class VfsKernelDispatcher {
     let n = 0;
     if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
     else if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
+    if (!this.canAdmit(state)) return;
     if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
-    if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
+    this.finishOk(state, BigInt(n), n);
   }
 
   private createWriteFramePuller(
@@ -1114,18 +1222,6 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private async handleTruncatePath(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openPath(req.payload, { access: "write" }, req.caller, cwd),
-    );
-    try {
-      await file.truncate(req.arg0);
-    } finally {
-      await file.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
     if (entry.ofd.resource.kind !== "vfs") {
@@ -1140,171 +1236,6 @@ export class VfsKernelDispatcher {
     } finally {
       await ofd.unpinIo();
     }
-  }
-
-  private async handleMkdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.mkdir(res.leaf, { mode: Number(req.arg0) & 0o7777 });
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleUnlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      if (res.trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on unlink");
-      if (!(await res.parentRoot.unlink(res.leaf))) {
-        throw new VfsErrnoError(Errno.ENOENT, "Entry does not exist");
-      }
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleRmdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.rmdir(res.leaf);
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async withDualParentRoots(
-    pid: number,
-    caller: CallerContext,
-    fromBytes: Uint8Array,
-    toBytes: Uint8Array,
-    fn: (
-      fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
-      toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
-    ) => Promise<void>,
-  ): Promise<void> {
-    let fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
-    let toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
-    let bodyErr: unknown;
-    let hasBodyErr = false;
-    try {
-      await this.processTable.withCwdRef(pid, async (cwd) => {
-        fromRes = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
-        toRes = await this.engine.openParentRootForPath(toBytes, caller, cwd);
-      });
-      if (fromRes!.mountId !== toRes!.mountId) {
-        throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-      }
-      await fn(fromRes!, toRes!);
-    } catch (err) {
-      hasBodyErr = true;
-      bodyErr = err;
-    }
-    const closeResults = await Promise.allSettled([
-      toRes ? toRes.parentRoot.close() : Promise.resolve(),
-      fromRes ? fromRes.parentRoot.close() : Promise.resolve(),
-    ]);
-    if (hasBodyErr) throw bodyErr;
-    const failedClose = closeResults.find((r) => r.status === "rejected");
-    if (failedClose?.status === "rejected") throw failedClose.reason;
-  }
-
-  private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    await this.withDualParentRoots(
-      state.pid,
-      req.caller,
-      req.payload.subarray(0, split),
-      req.payload.subarray(split),
-      async (fromRes, toRes) => {
-        await validateRenameTrailingSlash(fromRes, toRes);
-        await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
-          noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
-          exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
-        });
-      },
-    );
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleLink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    await this.withDualParentRoots(
-      state.pid,
-      req.caller,
-      req.payload.subarray(0, split),
-      req.payload.subarray(split),
-      async (srcRes, dstRes) => {
-        if (srcRes.trailingSlash || dstRes.trailingSlash) {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
-        }
-        await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
-      },
-    );
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleSymlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    const dstRes = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload.subarray(split), req.caller, cwd),
-    );
-    try {
-      if (dstRes.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-      }
-      await dstRes.parentRoot.symlink(req.payload.subarray(0, split), dstRes.leaf);
-    } finally {
-      await dstRes.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleReadlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const target = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.readlinkPath(req.payload, req.caller, cwd),
-    );
-    if (target.byteLength > LANE_PAYLOAD_BYTES) {
-      throw new VfsErrnoError(Errno.ERANGE, "Symlink target exceeds lane payload");
-    }
-    state.view.payload.set(target, 0);
-    this.finishOk(state, BigInt(target.byteLength), target.byteLength);
-  }
-
-  private async handleChmod(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.chmod(res.leaf, Number(req.arg0) & 0o7777);
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleSetTimes(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.setTimes(
-        res.leaf,
-        { atimeNs: req.arg0, mtimeNs: req.arg1 },
-        { follow: (req.flags & StatFlagBit.FOLLOW) !== 0 },
-      );
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
   }
 
   private async handleSync(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1348,25 +1279,6 @@ export class VfsKernelDispatcher {
       this.finishOk(state, 0n, 0);
     } finally {
       await entry.ofd.unpinIo();
-    }
-  }
-
-  private async handleReaddir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const root = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openRoot(req.payload, {}, req.caller, cwd),
-    );
-    try {
-      const limit = Math.max(1, Math.min(256, Number(req.arg0) || 128));
-      const all: DirectoryEntry[] = [];
-      for await (const page of root.readdir(".", { pageEntries: limit })) {
-        const room = limit - all.length;
-        if (room <= 0) break;
-        all.push(...(page.length > room ? page.slice(0, room) : page));
-        if (all.length >= limit) break;
-      }
-      this.finishOk(state, BigInt(all.length), encodeDirectoryEntries(all, state.view.payload));
-    } finally {
-      await root.close();
     }
   }
 
@@ -1418,11 +1330,13 @@ export class VfsKernelDispatcher {
     const headerLen = encodeEntryVersion(stream.version, headerBuf, 0);
     const fileTotal = Number(stream.size);
     const firstTake = Math.min(LANE_PAYLOAD_BYTES - headerLen, fileTotal);
+    if (!this.canAdmit(state)) return;
     state.view.payload.set(headerBuf.subarray(0, headerLen), 0);
     let fileOff = 0;
     if (firstTake > 0) {
       const chunkBuf = new Uint8Array(firstTake);
       const n = await stream.readChunk(chunkBuf, 0n);
+      if (!this.canAdmit(state)) return;
       state.view.payload.set(chunkBuf.subarray(0, n), headerLen);
       fileOff += n;
     }
@@ -1447,7 +1361,7 @@ export class VfsKernelDispatcher {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
       const want = Math.min(scratch.byteLength, fileTotal - fileOff);
       const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff));
-      if (n === 0) break;
+      if (n === 0 || !this.canAdmit(state)) break;
       state.view.payload.set(scratch.subarray(0, n), 0);
       fileOff += n;
       if (fileOff >= fileTotal) {

@@ -349,6 +349,164 @@ describe("private process authority builtin boundary", () => {
     expect(result).toBe('{"observed":0,"spawned":true,"requestLabel":false}');
   });
 
+  test("descriptor collision rollback and error aggregation ignore replaced Error, AggregateError, iterator, and Math.min", async () => {
+    const built = await Bun.build({
+      entrypoints: [resolve(root, "core/descriptors.ts")],
+      target: "browser",
+      format: "cjs",
+    });
+    expect(built.success).toBe(true);
+    const bundled = `(function(){const module={exports:{}};${await built.outputs[0]!.text()};return module.exports;})()`;
+    const result: unknown = runInNewContext(
+      `
+      const NativeError = Error;
+      const NativeAggregateError = AggregateError;
+      const define = Object.defineProperty;
+      const api = ${bundled};
+      let observed = 0;
+      const replaced = () => {
+        observed++;
+        throw new NativeError("guest builtin reached");
+      };
+      define(globalThis, "Error", { __proto__: null, configurable: true, get: replaced });
+      define(globalThis, "AggregateError", { __proto__: null, configurable: true, get: replaced });
+      Array.prototype[Symbol.iterator] = replaced;
+      Object.prototype[Symbol.iterator] = replaced;
+      const keys = ["next", "done", "value"];
+      for (let i = 0; i < keys.length; i++)
+        define(Object.prototype, keys[i], { __proto__: null, configurable: true, get: replaced });
+      Math.min = replaced;
+      const probes = [
+        () => globalThis.Error,
+        () => globalThis.AggregateError,
+        () => [][Symbol.iterator](),
+        () => Math.min(1, 2),
+      ];
+      for (let i = 0; i < probes.length; i++) {
+        try { probes[i](); } catch {}
+      }
+      if (observed !== 4) throw new NativeError("missing positive canary: " + observed);
+      observed = 0;
+
+      const rights = { rightsBase: 7n, rightsInheriting: 3n };
+      const pipe = (onRelease) =>
+        new api.OpenDescription(
+          {
+            kind: "pipe",
+            read() { return 0; },
+            write() { return 0; },
+            readiness() { return { readable: false, writable: false, hangup: true }; },
+          },
+          onRelease,
+        );
+      const capture = (run) => {
+        try { run(); } catch (error) { return error; }
+        return undefined;
+      };
+
+      // 1. Plain #commit collision with poisoned Error getter.
+      const table1 = new api.DescriptorTable();
+      const incoming1 = pipe();
+      const installed1 = pipe();
+      table1.addAt(5, pipe(), rights);
+      table1.setOnClose(() => {
+        table1.setOnClose(undefined);
+        table1.addAt(5, installed1, rights);
+      });
+      const err1 = capture(() =>
+        table1.inherit(5, {
+          description: incoming1,
+          resource: incoming1.resource,
+          rightsBase: rights.rightsBase,
+          rightsInheriting: rights.rightsInheriting,
+        }),
+      );
+      if (!(err1 instanceof NativeError) || err1.message !== "descriptor 5 is already open")
+        throw new NativeError("plain collision error failed");
+      if (incoming1.references !== 0 || installed1.references !== 1)
+        throw new NativeError("plain collision leaked reference");
+      table1.dispose();
+
+      // 2. #commit collision where rollback drop also throws (with Error/AggregateError as throwing functions too).
+      define(globalThis, "Error", { __proto__: null, configurable: true, writable: true, value: replaced });
+      define(globalThis, "AggregateError", { __proto__: null, configurable: true, writable: true, value: replaced });
+      const dropSentinel = { tag: "drop" };
+      const table2 = new api.DescriptorTable();
+      const incoming2 = pipe(() => { throw dropSentinel; });
+      const installed2 = pipe();
+      table2.addAt(5, pipe(), rights);
+      table2.setOnClose(() => {
+        table2.setOnClose(undefined);
+        table2.addAt(5, installed2, rights);
+      });
+      const err2 = capture(() =>
+        table2.restore(5, {
+          description: incoming2,
+          resource: incoming2.resource,
+          rightsBase: rights.rightsBase,
+          rightsInheriting: rights.rightsInheriting,
+        }),
+      );
+      if (!(err2 instanceof NativeAggregateError) || err2.errors.length !== 2)
+        throw new NativeError("collision aggregate failed");
+      if (!(err2.errors[0] instanceof NativeError) || err2.errors[0].message !== "descriptor 5 is already open")
+        throw new NativeError("collision cause lost");
+      if (err2.errors[1] !== dropSentinel) throw new NativeError("collision drop error lost");
+      if (incoming2.references !== 0 || installed2.references !== 1)
+        throw new NativeError("collision rollback leaked reference");
+      table2.dispose();
+
+      // 3. #closeEntry (close & renumber) and #rollbackRetain with poisoned getters again.
+      define(globalThis, "Error", { __proto__: null, configurable: true, get: replaced });
+      define(globalThis, "AggregateError", { __proto__: null, configurable: true, get: replaced });
+      const hookSentinel = { tag: "hook" };
+      const releaseSentinel = { tag: "release" };
+      const table3 = new api.DescriptorTable();
+      const fd0 = table3.add(pipe(), rights);
+      const fd1 = table3.add(pipe(() => { throw releaseSentinel; }), rights);
+      table3.setOnClose(() => { throw hookSentinel; });
+      const closeErr = capture(() => table3.close(fd1));
+      if (!(closeErr instanceof NativeAggregateError) || closeErr.errors[0] !== hookSentinel || closeErr.errors[1] !== releaseSentinel)
+        throw new NativeError("close aggregate failed");
+      const renumberTarget = pipe(() => { throw releaseSentinel; });
+      const fd2 = table3.add(renumberTarget, rights);
+      const renumberErr = capture(() => table3.renumber(fd0, fd2));
+      if (!(renumberErr instanceof NativeAggregateError) || renumberErr.errors[0] !== hookSentinel || renumberErr.errors[1] !== releaseSentinel)
+        throw new NativeError("renumber aggregate failed");
+      if (renumberTarget.references !== 0) throw new NativeError("renumber leaked target");
+
+      const rollbackIncoming = pipe(() => { throw dropSentinel; });
+      const rollbackErr = capture(() =>
+        table3.inherit(fd2, {
+          description: rollbackIncoming,
+          resource: rollbackIncoming.resource,
+          rightsBase: rights.rightsBase,
+          rightsInheriting: rights.rightsInheriting,
+        }),
+      );
+      if (!(rollbackErr instanceof NativeAggregateError) || rollbackErr.errors[0] !== hookSentinel || rollbackErr.errors[1] !== dropSentinel)
+        throw new NativeError("rollback aggregate failed");
+      if (rollbackIncoming.references !== 0) throw new NativeError("rollback leaked incoming");
+
+      // 4. closeUnlisted and dispose aggregates.
+      const keptFd = table3.add(pipe(), rights);
+      const extraFd = table3.add(pipe(), rights);
+      const unlistedErr = capture(() => table3.closeUnlisted([keptFd]));
+      if (!(unlistedErr instanceof NativeAggregateError) || unlistedErr.errors.length !== 1 || unlistedErr.errors[0] !== hookSentinel)
+        throw new NativeError("closeUnlisted aggregate failed");
+      if (table3.get(extraFd) !== undefined || table3.get(keptFd) === undefined)
+        throw new NativeError("closeUnlisted state mismatch");
+      const disposeErr = capture(() => table3.dispose());
+      if (!(disposeErr instanceof NativeAggregateError) || disposeErr.errors.length !== 1 || disposeErr.errors[0] !== hookSentinel)
+        throw new NativeError("dispose aggregate failed");
+
+      JSON.stringify({ observed });
+    `,
+      {},
+    );
+    expect(result).toBe('{"observed":0}');
+  });
+
   test("capturing absent UUID allocation allows core imports but never uses a later replacement", async () => {
     const { captured, crypto: cryptoHost } = await isolatedIntrinsics();
     expect(typeof captured.arrayAppend).toBe("function");

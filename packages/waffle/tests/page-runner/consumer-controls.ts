@@ -140,9 +140,9 @@ class ConsumerDriver extends PlaywrightDriver {
       throw new Error(`Hosted list invoked consumer envelope: ${JSON.stringify(calls)}`);
     await this.seed(signal);
   }
-  private async inspect(source: string, signal: AbortSignal): Promise<unknown> {
+  private async inspect(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
     try {
-      return await super.script(source, signal);
+      return await super.script(source, signal, until);
     } catch (error) {
       throw new Error(`Consumer ${this.mode} script ${source.slice(0, 90)}: ${String(error)}`, {
         cause: error,
@@ -188,7 +188,7 @@ class ConsumerDriver extends PlaywrightDriver {
       throw new Error(`Wrong invocation/allocation count ${JSON.stringify(value)}`);
     this.bodyVerified = true;
   }
-  override async script(source: string, signal: AbortSignal): Promise<unknown> {
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
     const role = await this.inspect("return window.__suiteConfiguration.role", signal);
     if (role === "case" && this.mode === "late-error" && !this.injected) {
       this.injected = true;
@@ -198,7 +198,7 @@ class ConsumerDriver extends PlaywrightDriver {
       );
     }
     if (role === "finish") await this.verifyFinish(signal);
-    return this.inspect(source, signal);
+    return this.inspect(source, signal, until);
   }
   private async verifyFinish(signal: AbortSignal): Promise<void> {
     const value = await this.inspect(

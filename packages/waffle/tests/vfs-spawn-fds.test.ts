@@ -13,6 +13,7 @@ import {
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import {
+  AuthorityOpcode,
   LaneState,
   LANE_TOTAL_BYTES,
   MAX_SPAWN_FDS,
@@ -408,10 +409,10 @@ test("a guest lane is refused both authority requests and changes nothing", asyn
   const attached = await k.call({ type: "attachLane", ...guest, pid: PARENT, caller: CALLER });
   expect(attached.ok).toBe(true);
   const client = new LaneKernel(guest.sab, 1);
-  expect(await rawRequest(client, VfsOpcode.SPAWN_FDS, [fd])).toMatchObject({
+  expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS, [fd])).toMatchObject({
     errno: Errno.EBADF,
   });
-  expect(await rawRequest(client, VfsOpcode.EXIT_PROCESS)).toMatchObject({
+  expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
     errno: Errno.EBADF,
   });
   expect(k.table.getProcess(CHILD)).toBeUndefined();
@@ -423,7 +424,7 @@ test("an authority lane refuses more than 1,024 descriptions before it changes a
   const fd = await k.open("/f");
   const lane = await authorityLane(k);
   const fds = Array.from({ length: MAX_SPAWN_FDS + 1 }, () => fd);
-  expect(await rawRequest(lane.owner, VfsOpcode.SPAWN_FDS, fds)).toMatchObject({
+  expect(await rawRequest(lane.owner, AuthorityOpcode.SPAWN_FDS, fds)).toMatchObject({
     errno: Errno.E2BIG,
   });
   expect(k.table.getProcess(CHILD)).toBeUndefined();

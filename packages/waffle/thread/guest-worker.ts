@@ -7,6 +7,7 @@ import { ExecutionUnwind } from "../core/unwind.ts";
 import { createSupervisedWaitImports } from "../interrupt/wait.ts";
 import {
   Int32ArrayConstructor,
+  numberIsSafeInteger,
   reflectApply,
   isSharedArrayBuffer,
   wasmMemoryBuffer,
@@ -176,7 +177,7 @@ function validate(request: GuestWorkerRequest): void {
     );
   if (!supervised) throw new TypeError("thread guest requires supervised-thread admission");
   const tid = request.thread.tid;
-  if (!Number.isSafeInteger(tid) || tid < 1 || tid > 0x1fffffff)
+  if (!numberIsSafeInteger(tid) || tid < 1 || tid > 0x1fffffff)
     throw new TypeError("invalid thread identity");
   // Host lane 1 is initial; stock libc uses its own main sentinel above the child TID range.
   if (request.entry.kind === "initial" ? tid !== 1 : tid === 1 || tid !== request.entry.tid)
