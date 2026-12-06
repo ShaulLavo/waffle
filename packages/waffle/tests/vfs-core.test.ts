@@ -1485,4 +1485,50 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       await devRoot.close();
     }
   });
+
+  test("read-only O_CREAT on an existing directory fails with EISDIR", async () => {
+    const vfs = new VfsEngine();
+    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
+    await vfs.mount({ at: "/", driver: tmp });
+    const root = await vfs.openRoot("/");
+    try {
+      await root.mkdir("dir");
+      await expectErrno(root.open("dir", { access: "read", create: true }), Errno.EISDIR);
+      await expectErrno(vfs.openPath("/dir", { access: "read", create: true }), Errno.EISDIR);
+    } finally {
+      await root.close();
+    }
+  });
+
+  test("growOnly truncate enforces access, seals, and bounds before short-circuiting below EOF", async () => {
+    const vfs = new VfsEngine();
+    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
+    await vfs.mount({ at: "/", driver: tmp });
+    const root = await vfs.openRoot("/");
+    try {
+      const rw = await root.open("data", { access: "readwrite", create: true, mode: 0o644 });
+      await rw.write(enc.encode("abcdef"));
+      const before = await rw.stat();
+      // Writable OFD below EOF succeeds without shrinking or mutating content version.
+      await rw.truncate(2n, { growOnly: true });
+      expect(await rw.stat()).toEqual(before);
+      // Read-only OFD rejects growOnly even below EOF.
+      const ro = await root.open("data", { access: "read" });
+      await expectErrno(ro.truncate(1n, { growOnly: true }), Errno.EINVAL);
+      await ro.close();
+      // Sealed inode rejects growOnly even below EOF.
+      const sealed = await root.open("sealed", { access: "readwrite", create: true, mode: 0o644 });
+      await sealed.write(enc.encode("abcdef"));
+      tmp.sealInode(sealed.inode);
+      await expectErrno(sealed.truncate(1n, { growOnly: true }), Errno.EPERM);
+      await sealed.close();
+      // Above EOF grows with zeroes; negative / oversized bounds still fail.
+      await expectErrno(rw.truncate(-1n, { growOnly: true }), Errno.EINVAL);
+      await rw.truncate(8n, { growOnly: true });
+      expect(dec.decode((await root.readFile("data")).bytes)).toBe("abcdef\0\0");
+      await rw.close();
+    } finally {
+      await root.close();
+    }
+  });
 });

@@ -25,6 +25,7 @@ import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
   DoorbellState,
   ERRNO_OWNER_LOST,
+  FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FRAMED_WRITE_BYTES,
@@ -1152,14 +1153,18 @@ export class VfsKernelDispatcher {
 
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    if ((req.flags & ~FtruncateFlagBit.GROW_ONLY) !== 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "Invalid ftruncate flags");
+    }
     if (entry.ofd.resource.kind !== "vfs") {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support ftruncate");
     }
     const ofd = entry.ofd;
     const file = entry.ofd.resource.file;
+    const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
     ofd.pinIo();
     try {
-      await file.truncate(req.arg1);
+      await file.truncate(req.arg1, growOnly ? { growOnly: true } : undefined);
       this.finishOk(state, 0n, 0);
     } finally {
       await ofd.unpinIo();

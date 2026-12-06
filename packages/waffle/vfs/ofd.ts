@@ -1,9 +1,10 @@
 import type { DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { VfsLockManager } from "./locks.js";
-import { assertWritableMount } from "./permissions.js";
+import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
 import {
   BLOCK_SIZE,
+  MAX_FILE_SIZE,
   type AppliedMutation,
   type CallerContext,
   type CommitReceipt,
@@ -98,7 +99,7 @@ export interface VfsOpenFile {
     },
   ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
-  truncate(size: bigint): Promise<void>;
+  truncate(size: bigint, options?: { readonly growOnly?: boolean }): Promise<void>;
   sync(): Promise<SyncResult>;
   lock(request: LockRequest, holder?: LockHolderOverride): Promise<void>;
   getLock(
@@ -412,31 +413,11 @@ export function createOpenFileHandle(
           return next;
         }),
       ),
-    truncate: (size) =>
+    truncate: (size, options) =>
       withInFlight(() =>
-        host.inodeWrites.run(shared.mount.fsId, shared.inode, async () => {
-          if (shared.access === "read") {
-            throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
-          }
-          assertWritableMount(shared.mount.flags);
-          await host.runSerializedMutation(async () => {
-            const applied = await shared.mount.driver.apply(caller, {
-              kind: "truncate",
-              inode: shared.inode,
-              size,
-            });
-            if (!applied.inode) return;
-            await host.emitWatchMutation({
-              mountId: shared.mount.id,
-              driver: shared.mount.driver,
-              mutation: applied.mutationSeq,
-              kind: "modify",
-              entryKind: applied.inode.kind,
-              file: applied.inode.fileIdentity,
-              inode: shared.inode,
-            });
-          });
-        }),
+        host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
+          truncateOfd(host, shared, caller, size, options?.growOnly === true),
+        ),
       ),
     sync: () =>
       withInFlight(async () => {
@@ -495,6 +476,52 @@ function validateLockAccess(access: OpenOptions["access"], request: LockRequest)
   if (request.type === "exclusive" && access === "read") {
     throw new VfsErrnoError(Errno.EBADF, "Write lock requires writable descriptor");
   }
+}
+
+async function truncateOfd(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  size: bigint,
+  growOnly: boolean,
+): Promise<void> {
+  if (shared.access === "read") {
+    throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
+  }
+  assertWritableMount(shared.mount.flags);
+  await host.runSerializedMutation(async () => {
+    if (growOnly && (await isAlreadyAtLeastSize(shared, caller, size))) return;
+    const applied = await shared.mount.driver.apply(caller, {
+      kind: "truncate",
+      inode: shared.inode,
+      size,
+    });
+    if (!applied.inode) return;
+    await host.emitWatchMutation({
+      mountId: shared.mount.id,
+      driver: shared.mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "modify",
+      entryKind: applied.inode.kind,
+      file: applied.inode.fileIdentity,
+      inode: shared.inode,
+    });
+  });
+}
+
+async function isAlreadyAtLeastSize(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  size: bigint,
+): Promise<boolean> {
+  const current = await shared.mount.driver.getattr(caller, shared.inode);
+  if (current.kind !== "file") {
+    throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
+  }
+  assertUnsealedForContent(current);
+  if (size < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file size");
+  if (size > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File size exceeds maximum");
+  return size <= current.size;
 }
 
 async function readFromOfd(

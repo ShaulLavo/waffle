@@ -228,6 +228,13 @@ export const RenameFlagBit = {
   ROOTED: 1 << 2,
 } as const;
 
+export const FtruncateFlagBit = {
+  /** Only grow the file to the requested size; never shrink it. */
+  GROW_ONLY: 1 << 0,
+  /** Resolve relative to directory FD with POSIX root-namespace semantics (`TRUNCATE_AT`). */
+  ROOTED: 1 << 1,
+} as const;
+
 export const ReplyFlagBit = {
   CACHEABLE: 1 << 0,
   /** Returned on ENOENT from STAT_AT when the immediate parent directory exists and is searchable. */
