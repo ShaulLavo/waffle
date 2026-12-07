@@ -25,8 +25,6 @@ const {
   createSignalState,
   signalDisposition,
   setSignalDisposition,
-  publishSignal,
-  requestSignal,
   takeSignal,
   outcomeWord,
   claimOutcome,
@@ -34,8 +32,14 @@ const {
 
 const { reserveDirectoryProcess } =
   isolated.load<typeof import("../proc/directory.js")>("directory");
-const { SignalMaskHow, changeSignalMask, signalMask, blockedPendingSignals } =
-  isolated.load<typeof import("../proc/signals.js")>("signals");
+const {
+  SignalMaskHow,
+  changeSignalMask,
+  signalMask,
+  blockedPendingSignals,
+  publishSignal,
+  requestSignal,
+} = isolated.load<typeof import("../proc/signals.js")>("signals");
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 function deferred<T>() {

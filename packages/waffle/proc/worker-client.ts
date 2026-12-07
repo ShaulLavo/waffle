@@ -44,7 +44,11 @@ import {
 import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
-import { encodeOwnerRequest } from "./owner/request-codec.js";
+import {
+  encodeOwnerKillJob,
+  encodeOwnerKillPid,
+  encodeOwnerRequest,
+} from "./owner/request-codec.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import {
   OwnerAttachmentPort,
@@ -96,6 +100,7 @@ import {
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
+  Signal,
   checkedSignal,
   checkedKillSignal,
   checkedJobLifetime,
@@ -1103,7 +1108,24 @@ export class WorkerProcessClient {
     if (!this.canSignal(this.pid, pid))
       throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
     if (sig === 0) return;
-    this.deliver([this.find(pid)], sig);
+    const target = this.find(pid);
+    if (this.isSameImage(target) || sig === Signal.SIGKILL) {
+      this.deliverDirect(target, sig);
+      return;
+    }
+    this.runOwnerBlocking(encodeOwnerKillPid(pid, sig), "signal refused");
+  }
+  async killAsync(pid: number, signal: number): Promise<void> {
+    const sig = checkedKillSignal(signal);
+    if (!this.canSignal(this.pid, pid))
+      throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
+    if (sig === 0) return;
+    const target = this.find(pid);
+    if (this.isSameImage(target) || sig === Signal.SIGKILL) {
+      this.deliverDirect(target, sig);
+      return;
+    }
+    await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused");
   }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal);
@@ -1114,58 +1136,101 @@ export class WorkerProcessClient {
     }
     if (!this.canSignalJob(this.pid, job))
       throw new ProcessError(ProcessErrno.PERM, "job is not owned by the caller");
-    const directory = this.options.transport.directory;
-    const slots = directorySlots(directory);
-    const targets: ReturnType<typeof directoryState>[] = [];
-    // Do not hand private process records to Array.from, filter, or an iterator that a
-    // guest can replace after this module captured its own host intrinsics.
-    for (let index = 0; index < slots.length; index++) {
-      const slot = slots[index]!;
-      try {
-        const state = directoryState(this.options.transport, slot);
-        if (state.job === job) arrayAppend(targets, state);
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
-    this.deliver(targets, sig, true);
+    this.runOwnerBlocking(encodeOwnerKillJob(job, sig), "job signal refused");
   }
-  private deliver(
-    targets: { slot: number; pid: number; parentPid: number; signals: SignalTransport }[],
+  async killJobAsync(job: number, signal: number): Promise<void> {
+    const sig = checkedKillSignal(signal);
+    if (sig === 0) {
+      if (!this.canProbeJob(this.pid, job))
+        throw new ProcessError(ProcessErrno.PERM, "job is not owned by the caller");
+      return;
+    }
+    if (!this.canSignalJob(this.pid, job))
+      throw new ProcessError(ProcessErrno.PERM, "job is not owned by the caller");
+    await this.runOwnerAsync(encodeOwnerKillJob(job, sig), "job signal refused");
+  }
+  /** True only when `target` names this exact image (never another thread sharing logical PID). */
+  private isSameImage(target: { readonly slot: number; readonly pid: number }): boolean {
+    return target.slot === this.options.transport.slot && target.pid === this.pid;
+  }
+  /** Direct self-delivery or direct single-PID SIGKILL to an already-identified target. */
+  private deliverDirect(
+    target: { slot: number; pid: number; parentPid: number; signals: SignalTransport },
     signal: number,
-    collective = false,
   ): void {
     this.admit();
-    for (let index = 0; index < targets.length; index++) {
-      const target = targets[index]!;
-      try {
-        requestSignal(target.signals, signal);
-      } catch (error) {
-        if (!collective || !isCollectedProcess(error)) throw error;
-      }
-    }
+    requestSignal(target.signals, signal);
     settleDirectoryJobLifetimes(this.options.transport.directory);
-    // Select every target before resource callbacks, then freeze all canonical cursors before
-    // returning to the guest. A concurrently collected member cannot stop the remaining job.
-    for (let index = 0; index < targets.length; index++) {
-      const target = targets[index]!;
-      try {
-        if (readOutcome(target.signals.outcome)?.kind === "signaled")
-          this.options.revokeProcess?.(target.pid, this.options.transport);
-      } catch (error) {
-        if (!collective || !isCollectedProcess(error)) throw error;
-      }
-    }
-    // Every member and parent observes this one directory-wide sequence, not slot-local wakes.
+    if (readOutcome(target.signals.outcome)?.kind === "signaled")
+      this.options.revokeProcess?.(target.pid, this.options.transport);
     wakeWorkerProcess(this.options.transport);
-    const pids: number[] = [];
-    for (let index = 0; index < targets.length; index++) pids[index] = targets[index]!.pid;
     this.options.postMessage({
       type: "runtime-proc",
       operation: "signal",
       transport: this.options.transport,
-      targets: pids,
+      targets: [target.pid],
     });
+  }
+  private publishOwnerFrame(body: Uint8Array, failureMessage: string): OwnerSpawnTicket {
+    const owner = this.options.processOwner;
+    const turns = this.ownerTurns();
+    if (!owner || !turns)
+      throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+    if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+    const admission = workerProcessState(this.options.transport).imageAdmission;
+    this.checkImage(admission);
+    const lane = turns.lane;
+    lane.checkIdle();
+    const id = lane.publish(body);
+    return {
+      poll: () => {
+        const result = lane.result(id);
+        if (result === undefined) {
+          if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+          this.checkImage(admission);
+          return undefined;
+        }
+        if (result < 0) throw new ProcessError(-result, failureMessage);
+        return result;
+      },
+      cancel: () => {
+        lane.cancel(id);
+      },
+    };
+  }
+  private runOwnerBlocking(body: Uint8Array, failureMessage: string): number {
+    this.admit();
+    const ticket = this.publishOwnerFrame(body, failureMessage);
+    try {
+      return this.awaitSpawn(ticket);
+    } catch (error) {
+      ticket.cancel();
+      throw error;
+    }
+  }
+  private runOwnerAsync(body: Uint8Array, failureMessage: string): Promise<number> {
+    const turns = this.ownerTurns();
+    if (!turns)
+      return Promise.reject(new ProcessError(ProcessErrno.NOTSUP, "process has no process owner"));
+    const turn = turns.tail.then(() => this.runOwnerOnLane(body, failureMessage));
+    turns.tail = turn.catch(() => {});
+    return turn;
+  }
+  private async runOwnerOnLane(body: Uint8Array, failureMessage: string): Promise<number> {
+    this.admit();
+    const ticket = this.publishOwnerFrame(body, failureMessage);
+    try {
+      for (;;) {
+        const sequence = atomicsLoad(this.wake, 0);
+        const result = ticket.poll();
+        if (result !== undefined) return result;
+        this.checkAlive();
+        await atomicsWaitAsync(this.wake, 0, sequence).value;
+      }
+    } catch (error) {
+      ticket.cancel();
+      throw error;
+    }
   }
   defaultSignal(pid: number, signal: number): void {
     if (pid !== this.completion.pid)

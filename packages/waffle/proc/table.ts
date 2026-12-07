@@ -99,6 +99,8 @@ export interface ProcessRecord {
   /** Host-owned signal record; unlike shared words, a dying guest cannot overwrite it. */
   signal: number;
   revoked: boolean;
+  /** First synchronous revocation error thrown during retirement (tagged so `undefined` is distinct). */
+  revocationFailure?: { readonly error: unknown };
   stopping?: {
     readonly handle: Promise<void>;
     readonly complete: Promise<void>;

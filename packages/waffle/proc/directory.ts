@@ -934,22 +934,27 @@ function find(directory: SharedArrayBuffer, pid: number): DirectoryHandle | unde
     if (identityOf(slotToken(table, slot)) === pid) return { directory, slot, pid };
   return undefined;
 }
-function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean {
+function settleJobLifetime(
+  directory: SharedArrayBuffer,
+  slot: number,
+  signaled?: number[],
+): boolean {
   try {
     const group = directoryJob(directory, slot);
     const lifetime = controlLoad(group.lifetime);
     // Another sweep may have closed this job and not yet signalled its members: finish it.
-    if (lifetime === 3) return signalDirectoryJob(directory, group.id);
+    if (lifetime === 3) return signalDirectoryJob(directory, group.id, signaled);
     if (lifetime !== 1) return false;
     const owner = find(directory, group.ownerPid);
     // A concurrent sweep can settle the job and let its owner be collected after our sample.
-    if (!owner && controlLoad(group.lifetime) !== 1) return settleJobLifetime(directory, slot);
+    if (!owner && controlLoad(group.lifetime) !== 1)
+      return settleJobLifetime(directory, slot, signaled);
     if (!owner) throw new Error("owned job lost its owner identity");
     const outcome = readOutcome(directoryState(owner).signals.outcome);
     if (!outcome) return false;
     const next = outcome.kind === "signaled" ? 3 : 2;
     if (controlCas(group.lifetime, 0, 1, next) !== 1) return false;
-    if (next === 3) signalDirectoryJob(directory, group.id);
+    if (next === 3) signalDirectoryJob(directory, group.id, signaled);
     wakeDirectory(directory);
     return true;
   } catch (error) {
@@ -958,13 +963,17 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
   }
 }
 /** True when this delivery chose a member's outcome; a repeated SIGKILL changes nothing. */
-function signalDirectoryJob(directory: SharedArrayBuffer, job: number): boolean {
+function signalDirectoryJob(
+  directory: SharedArrayBuffer,
+  job: number,
+  signaled?: number[],
+): boolean {
   const table = slotTable(directory, false);
   let changed = false;
   for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
     if (!pid || slotWord(table, slot, 2, pid) !== job) continue;
-    changed = signalDirectoryMember(directory, slot, pid, job) || changed;
+    changed = signalDirectoryMember(directory, slot, pid, job, signaled) || changed;
   }
   return changed;
 }
@@ -973,11 +982,14 @@ function signalDirectoryMember(
   slot: number,
   pid: number,
   job: number,
+  signaled?: number[],
 ): boolean {
   try {
     const state = directoryState({ directory, slot, pid });
     if (state.job !== job) return false;
-    return requestSignal(state.signals, 9).action !== "settled";
+    const chosen = requestSignal(state.signals, 9).action !== "settled";
+    if (chosen && signaled) arrayAppend(signaled, pid);
+    return chosen;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return false;
@@ -989,13 +1001,17 @@ function signalDirectoryMember(
  * before signalling, and the sweep repeats until nothing changes, so a killed member's own
  * caller-fatal jobs close too.
  */
-export function settleDirectoryJobLifetimes(directory: SharedArrayBuffer): void {
+export function settleDirectoryJobLifetimes(
+  directory: SharedArrayBuffer,
+  signaled?: number[],
+): void {
   let changed: boolean;
   do {
     changed = false;
     const table = slotTable(directory, true);
     for (let slot = 0; slot < table.used; slot++)
-      if (settlingLifetime(table, slot)) changed = settleJobLifetime(directory, slot) || changed;
+      if (settlingLifetime(table, slot))
+        changed = settleJobLifetime(directory, slot, signaled) || changed;
   } while (changed);
 }
 /** Only an open caller-fatal job (1) or a closing one (3) can change; skip the rest unread. */

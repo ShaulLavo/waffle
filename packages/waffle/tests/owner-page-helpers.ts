@@ -276,7 +276,14 @@ export class InProcessOwnerWorker {
 
   constructor(options: InProcessOwnerOptions = {}) {
     this.service = new ProcessOwnerService(
-      { postMessage: (message) => this.toPage(message) },
+      {
+        postMessage: (message) => this.toPage(message),
+        reportError: (error) => {
+          queueMicrotask(() => {
+            if (!this.terminated) this.fail(String(error));
+          });
+        },
+      },
       options.barrier,
       options.kernelBarrier,
     );

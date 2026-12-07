@@ -529,6 +529,8 @@ test("job kill publishes every lazy direct and runtime root before callbacks and
     );
     await broker.adoptRuntimeRoot(generic, { memory: [], wake: snapshot });
     killing = broker.killJob(job, 9);
+    const deadline = performance.now() + 5_000;
+    while (snapshots.length < 4 && performance.now() < deadline) await Bun.sleep(1);
     expect(readOutcome(first.outcome)?.status).toBe(137);
     expect(readOutcome(second.outcome)?.status).toBe(137);
     expect(readOutcome(genericState.signals.outcome)?.status).toBe(137);
@@ -2880,9 +2882,10 @@ for (const activation of ["lazy", "eager"] as const)
           signalAt === "admitted"
             ? (await broker.ready()).waitForExit(bunPid, childPid)
             : undefined;
-        // Reserved descendants are targeted synchronously even before the page admits them.
-        expect(shell.abi.imports.kill_job!(job, 9)).toBe(0);
-        expect(readOutcome(child.client.signals.outcome)?.status).toBe(137);
+        // Reserved descendants are targeted through the process owner even before the page admits them.
+        await shell.client.killJobAsync(job, 9);
+        if (signalAt === "reserved")
+          expect(readOutcome(child.client.signals.outcome)?.status).toBe(137);
         if (signalAt === "reserved") await admit();
         while (messages.length) await broker.runtimeMessage(messages.shift()!, shell.client.pid);
         const supervisor = await broker.ready();

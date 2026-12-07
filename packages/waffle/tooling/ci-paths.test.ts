@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -1112,7 +1113,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
   );
-  expect(record(manifest.scripts).test).toBe("bun test ./tests");
+  expect(record(manifest.scripts).test).toBe("bun scripts/test-unit.ts");
   expect(record(manifest.scripts)["test:ci"]).toBe("bun test ./tooling/ci-paths.test.ts");
   const allocSource = readFileSync(
     new URL("./prepare-allocation-reference.ts", import.meta.url),
@@ -2164,7 +2165,13 @@ test("CI keeps reporting advisory, scopes report artifacts per attempt, and keep
   expect(publishReport["timeout-minutes"]).toBe(5);
   expect(record(publishReport.permissions)).toEqual({
     "pull-requests": "write",
+    "id-token": "write",
   });
+  for (const [id, rawJob] of Object.entries(jobs)) {
+    if (id === "publish-report") continue;
+    const perms = isRecord(rawJob) && isRecord(rawJob.permissions) ? rawJob.permissions : undefined;
+    expect(perms?.["id-token"], id).toBeUndefined();
+  }
 
   // publish-report never checks out PR code, runs local actions, reads PR caches, or runs bun install.
   for (const step of publishReportSteps) {
@@ -2219,7 +2226,10 @@ test("publish-report pins publisher integrity and wires standalone CLI steps", (
   expect(record(recordJobs.env).STANDARDS_CLI).toBe(
     "${{ runner.temp }}/standards-cli/package/dist/cli.js",
   );
-  expect(String(recordJobs.run)).toContain('timeout 15 node "$STANDARDS_CLI" report record');
+  expect(String(recordJobs.run)).toContain(
+    'timeout 15 env -u GITHUB_JOB -u GITHUB_RUN_ATTEMPT node "$STANDARDS_CLI" report record',
+  );
+  expect(String(recordJobs.run)).toContain('--producer-job "$gate"');
   expect(String(recordJobs.run)).toContain('|| echo "::warning::');
   for (const jobName of [
     "artifacts",
@@ -2240,6 +2250,8 @@ test("publish-report pins publisher integrity and wires standalone CLI steps", (
     "${{ runner.temp }}/standards-cli/package/dist/cli.js",
   );
   expect(record(publishStep.env).GATE_RESULT).toBe("${{ needs.gate.result }}");
+  expect(record(publishStep.env).STANDARDS_INGEST_URL).toBe("${{ vars.STANDARDS_INGEST_URL }}");
+  expect(record(publishStep.env).STANDARDS_REPORT_SOURCE).toBe("workflow-rollup");
   expect(String(publishStep.run)).toContain('timeout 240 node "$STANDARDS_CLI"');
 });
 
@@ -2344,6 +2356,8 @@ test("publish-report install step rejects tampered tarballs and runs the verifie
       cwd: scratch,
       env: {
         ...process.env,
+        GITHUB_JOB: "publish-report",
+        GITHUB_RUN_ATTEMPT: "3",
         STANDARDS_CLI: extractedCli,
         STANDARDS_REPORT_DIR: realReportDir,
         ARTIFACTS_RESULT: "success",
@@ -2355,6 +2369,18 @@ test("publish-report install step rejects tampered tarballs and runs the verifie
       },
     });
     expect(recordRun.exitCode, recordRun.stderr.toString()).toBe(0);
+    const writtenRecords = new Map(
+      readdirSync(realReportDir)
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => {
+          const parsed = record(JSON.parse(readFileSync(join(realReportDir, name), "utf8")));
+          return [String(parsed.gate), parsed] as const;
+        }),
+    );
+    expect(writtenRecords.get("artifacts")?.producerJob).toBe("artifacts");
+    expect(writtenRecords.get("artifacts")?.producerAttempt).toBeUndefined();
+    expect(writtenRecords.get("core")?.producerJob).toBe("core");
+    expect(writtenRecords.get("core")?.producerAttempt).toBeUndefined();
     const realPublish = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep.run)], {
       cwd: scratch,
       env: {
