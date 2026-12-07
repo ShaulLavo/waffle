@@ -688,6 +688,7 @@ test("CommandStdio reports CANCELED instead of EBADF when shared-memory revocati
   const notification = new Int32Array(new SharedArrayBuffer(4));
   let attempts = 0;
   let fatalSignalPublished = false;
+  let publishDuringTryWrite = false;
   descriptors.openAt(
     1,
     {
@@ -698,6 +699,7 @@ test("CommandStdio reports CANCELED instead of EBADF when shared-memory revocati
       tryWrite: () => {
         attempts++;
         if (attempts === 1) return -6;
+        if (publishDuringTryWrite) fatalSignalPublished = true;
         return -8;
       },
       readiness: () => ({ readable: false, writable: false, hangup: false }),
@@ -715,11 +717,17 @@ test("CommandStdio reports CANCELED instead of EBADF when shared-memory revocati
   Atomics.add(notification, 0, 1);
   Atomics.notify(notification, 0);
   expect(await failure(writing)).toMatchObject({ code: "CANCELED" });
+  expect(attempts).toBe(1);
 
-  // Also verify immediate -EBADF from tryWrite after revocation when abort has not fired yet.
+  // Publish cancellation mid-tryWrite right before -EBADF to exercise the post-I/O check directly.
+  fatalSignalPublished = false;
+  publishDuringTryWrite = true;
   expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "CANCELED" });
+  expect(attempts).toBe(2);
 
   // Genuine EBADF with no fatal signal or abort stays EBADF.
+  publishDuringTryWrite = false;
   fatalSignalPublished = false;
   expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "EBADF" });
+  expect(attempts).toBe(3);
 });
