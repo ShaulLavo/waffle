@@ -145,6 +145,7 @@ export type RuntimeFilesystem = Omit<
   | "connectSibling"
   | "stageSuccessor"
   | "initProcessCwd"
+  | "setTtyTable"
   | "stopped"
   | "kernelStopFailure"
   | "attachSpawned"
@@ -932,6 +933,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
           stageSuccessor: (source, keptFds, cwd) => filesystem.stageSuccessor(source, keptFds, cwd),
           initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
+          setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
           exitSpawned: (pid) => filesystem.exitSpawned(pid),
           exposeProcess: (pid) => filesystem.exposeProcess(pid),

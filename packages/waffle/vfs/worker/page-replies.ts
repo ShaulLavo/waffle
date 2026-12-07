@@ -1,11 +1,13 @@
+import { decodePathBytes } from "../../core/path-bytes.js";
 import { CorruptDiskError } from "../diskfs/format.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
-import type { MountInfo, SyncResult } from "../types.js";
+import type { MountInfo, SyncResult, WatchBatch } from "../types.js";
 import {
   REPLY_SEND_FAILED,
   UnsupportedFormatError,
   type Entry,
   type EntryMetadata,
+  type HostWatchNotification,
   type KernelWorkerInitResult,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -23,6 +25,38 @@ export interface HandledRequest {
   readonly response: KernelWorkerResponse;
   readonly transfer?: Transferable[];
   readonly settle?: (delivered: boolean) => void | Promise<void>;
+}
+
+export function toHostWatchEvents(
+  batch: WatchBatch,
+  filterFile: string | undefined,
+): HostWatchNotification["events"] | undefined {
+  if (batch.kind !== "changes") return undefined;
+  const matched =
+    filterFile === undefined ? batch.changes : batch.changes.filter((ch) => ch.file === filterFile);
+  if (matched.length === 0) return undefined;
+  return matched.map((ch) => ({
+    type:
+      ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
+    name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
+  }));
+}
+
+export function okResponse(
+  id: number,
+  result?: unknown,
+  onUndelivered?: () => void | Promise<void>,
+): HandledRequest {
+  const response = { id, ok: true, result } as const;
+  if (!onUndelivered) return { response };
+  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
+}
+
+export function reportPageReplyFailure(error: unknown): void {
+  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
+  queueMicrotask(() => {
+    throw error;
+  });
 }
 
 export function formatErrorResponse(

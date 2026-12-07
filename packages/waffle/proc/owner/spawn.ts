@@ -100,6 +100,7 @@ import {
   type WireResource,
 } from "./attachment.js";
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
+import type { TtyController } from "../tty/controller.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -111,6 +112,10 @@ export interface OwnerRoot {
   readonly pipeRegistry: PipePublicationRegistryHandle;
   /** The root's pipes as the page registered them; spawns name pipe ends by id in it. */
   readonly pipeDirectory: OwnerPipeDirectory;
+  /** Shared readiness/generation table for this root's PTYs. */
+  readonly ttyTable: SharedArrayBuffer;
+  /** Single owner of this root's PTY state, queues, holds, and controlling terminals. */
+  readonly ttys: TtyController;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
@@ -218,6 +223,7 @@ export interface OwnerRequestSource {
 interface Prepared {
   readonly stamp: DirectoryStampUnit;
   readonly pipes: PipePublicationRegistry;
+  readonly ttys: TtyController;
   readonly request: SpawnRequest;
   readonly processKind: ProcessKind;
   readonly pid: number;
@@ -230,6 +236,8 @@ interface Prepared {
   readonly resources: unknown[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
   readonly reservations: HeldReservation[];
+  /** Child-side TTY transfer holds this spawn holds until the child image adopts them. */
+  readonly ttyTransfers: number[];
   /** Parent kernel fds to clone, with captured incarnations and the resource index each clone replaces. */
   readonly kernelFds: number[];
   readonly kernelIncarnations: number[];
@@ -395,6 +403,13 @@ async function rollback(
 ): Promise<void> {
   try {
     for (const held of prepared.reservations) releaseQuietly(held, host);
+    for (const transferId of prepared.ttyTransfers) {
+      try {
+        prepared.ttys.releaseTransfer(transferId);
+      } catch (error) {
+        host.report(error);
+      }
+    }
     try {
       // The prepare turn registered the pid, so collection releases exactly its enrollment.
       prepared.pipes.collectProcess(prepared.pid);
@@ -474,6 +489,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   root.pipes.registerProcess(pid);
   const retained: Retained = {
     reservations: [],
+    ttyTransfers: [],
     kernelFds: [],
     kernelIncarnations: [],
     kernelResources: [],
@@ -488,6 +504,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
       throw fail(ProcessErrno.TOOBIG, "too many staged preopens");
   } catch (error) {
     for (const held of retained.reservations) held.pipe.release(held.reservation);
+    for (const transferId of retained.ttyTransfers) root.ttys.releaseTransfer(transferId);
     root.pipes.collectProcess(pid);
     throw error;
   }
@@ -495,6 +512,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   return {
     stamp,
     pipes: root.pipes,
+    ttys: root.ttys,
     request: snapshot,
     processKind,
     pid,
@@ -516,6 +534,7 @@ const MAX_WIRE_FD = 0x7fff_ffff;
 
 interface Retained {
   readonly reservations: HeldReservation[];
+  readonly ttyTransfers: number[];
   readonly kernelFds: number[];
   readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
@@ -555,10 +574,10 @@ function retainResources(
       });
       continue;
     }
-    if (resource.kind === "pty") {
-      const read = reserveChildEnd(image, pid, resource.read, into);
-      const write = reserveChildEnd(image, pid, resource.write, into);
-      into.resources.push({ kind: "pty", role: resource.role, read, write });
+    if (resource.kind === "tty") {
+      const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+      into.ttyTransfers.push(transfer.transferId);
+      into.resources.push({ kind: "tty", ...transfer });
       continue;
     }
     into.resources.push(resource);
@@ -914,6 +933,13 @@ function commit(
       }
     }
   }
+  if (prepared.processKind === "process") {
+    image.root.ttys.onSpawnProcess(
+      parent.processIdentity.pid,
+      prepared.pid,
+      Boolean(prepared.request.setsid),
+    );
+  }
   const transport: WorkerProcessTransport = {
     ...reserved,
     generation: 1,
@@ -923,7 +949,7 @@ function commit(
     cwd: prepared.cwd,
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
-    data: { pipeRegistry: image.root.pipeRegistry },
+    data: { pipeRegistry: image.root.pipeRegistry, ttyTable: { buffer: image.root.ttyTable } },
   };
   initializeCommandExec(transport);
   return transport;
@@ -1034,13 +1060,23 @@ function checkedResource(value: unknown): WireResource {
     }
     case "pipe":
       return { kind: "pipe", ...checkedPipe(resource) };
-    case "pty":
-      if (resource.role !== "master" && resource.role !== "slave") throw malformed();
+    case "tty":
+      if (
+        (resource.role !== "master" && resource.role !== "slave") ||
+        !Number.isInteger(resource.slot) ||
+        resource.slot < 0 ||
+        !Number.isInteger(resource.generation) ||
+        resource.generation <= 0 ||
+        !Number.isInteger(resource.endpointId) ||
+        resource.endpointId <= 0
+      )
+        throw malformed();
       return {
-        kind: "pty",
+        kind: "tty",
+        slot: resource.slot,
+        generation: resource.generation,
+        endpointId: resource.endpointId,
         role: resource.role,
-        read: checkedPipe(resource.read),
-        write: checkedPipe(resource.write),
       };
     case "machine-id-file":
       if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))

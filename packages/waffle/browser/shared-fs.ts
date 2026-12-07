@@ -924,6 +924,11 @@ export class SharedFilesystem {
     return { ...identity, port: channel.port2, attachGeneration };
   }
 
+  setTtyTable(pid: number, buffer: SharedArrayBuffer | null): void {
+    if (this.disposed) return;
+    void this.host.setTtyTable(pid, buffer).catch(() => {});
+  }
+
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,

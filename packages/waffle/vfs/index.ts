@@ -12,6 +12,6 @@ export {
 export { VfsLockManager } from "./locks.js";
 export { TmpfsBudget, TmpfsDriver } from "./tmpfs.js";
 export { ProcfsDriver, type ProcfsProcessSnapshot } from "./procfs.js";
-export { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
+export { DevfsDriver } from "./devfs.js";
 export { type VfsRootedFilesystem } from "./rooted.js";
 export { VfsEngine } from "./engine.js";
