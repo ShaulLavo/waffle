@@ -874,6 +874,39 @@ function createDeferredFinishWritable(): { stream: Writable; finished: () => boo
   return { stream, finished: () => sawFinish };
 }
 
+function createEpipeThenDestroyErrorWritable(destroyFailure: Error): Writable {
+  return new Writable({
+    highWaterMark: 1,
+    write(_chunk, _encoding, callback) {
+      callback(Object.assign(new Error("broken pipe"), { code: "EPIPE" }));
+    },
+    destroy(_error, callback) {
+      setTimeout(() => callback(destroyFailure), 20);
+    },
+  });
+}
+
+function createCorkedDestroyWriteStream(filePath: string): {
+  stream: Writable;
+  destroyedAfterBuffering: () => boolean;
+} {
+  const stream = createWriteStream(filePath, { emitClose: false });
+  stream.cork();
+  let triggered = false;
+  let bufferedBeforeDestroy = false;
+  const originalWrite = stream.write.bind(stream) as (...args: unknown[]) => boolean;
+  stream.write = ((...args: unknown[]): boolean => {
+    const ok = originalWrite(...args);
+    if (!triggered && stream.writableLength > 0) {
+      triggered = true;
+      bufferedBeforeDestroy = true;
+      setImmediate(() => stream.destroy());
+    }
+    return ok;
+  }) as typeof stream.write;
+  return { stream, destroyedAfterBuffering: () => bufferedBeforeDestroy };
+}
+
 test("spool replay respects destination backpressure, verifies exact digest, and handles closed/throwing sinks and callback errors", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-backpressure-"));
   const tempRoot = join(scratch, "tmp");
@@ -1052,49 +1085,70 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     expect(finishingOut.finished()).toBe(true);
     expect(readdirSync(tempRoot)).toEqual([]);
 
-    // Destroying a corked `fs.WriteStream` with `emitClose: false` reports `ERR_STREAM_DESTROYED`
-    // to the write callback without emitting `error` or `close`; replay must settle without abort
-    // and still deliver stderr diagnostics from peer steps.
+    // Destroying a corked `fs.WriteStream` with `emitClose: false` after a replay write is buffered
+    // reports `ERR_STREAM_DESTROYED` to the callback without `error` or `close`; replay must settle
+    // cleanly without abort and still deliver stderr diagnostics from peer steps.
     const corkedPath = join(scratch, "corked-stdout.log");
-    const corkedOut = createWriteStream(corkedPath, { emitClose: false });
-    corkedOut.cork();
+    const corked = createCorkedDestroyWriteStream(corkedPath);
     const corkedStderr = sink();
-    const destroyTimer = setTimeout(() => corkedOut.destroy(), 50);
-    let corkedExit: number;
-    try {
-      corkedExit = await runQualitySteps({
-        cwd: packageRoot,
-        env: { ...baseEnv(undefined), TMPDIR: tempRoot },
-        concurrency: 2,
-        stdout: corkedOut,
-        stderr: corkedStderr.stream,
-        steps: [
-          {
-            gate: "emit-corked-1",
-            command: [
-              process.execPath,
-              "-e",
-              'process.stdout.write("corked-a\\n"); process.stderr.write("corked-stderr-1\\n");',
-            ],
-            standardsNative: true,
-          },
-          {
-            gate: "emit-corked-2",
-            command: [
-              process.execPath,
-              "-e",
-              'process.stdout.write("corked-b\\n"); process.stderr.write("corked-stderr-2\\n");',
-            ],
-            standardsNative: true,
-          },
-        ],
-      });
-    } finally {
-      clearTimeout(destroyTimer);
-    }
+    const corkedExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+      concurrency: 2,
+      stdout: corked.stream,
+      stderr: corkedStderr.stream,
+      steps: [
+        {
+          gate: "emit-corked-1",
+          command: [
+            process.execPath,
+            "-e",
+            'process.stdout.write("corked-a\\n"); process.stderr.write("corked-stderr-1\\n");',
+          ],
+          standardsNative: true,
+        },
+        {
+          gate: "emit-corked-2",
+          command: [
+            process.execPath,
+            "-e",
+            'process.stdout.write("corked-b\\n"); process.stderr.write("corked-stderr-2\\n");',
+          ],
+          standardsNative: true,
+        },
+      ],
+    });
+    expect(corked.destroyedAfterBuffering()).toBe(true);
     expect(corkedExit).toBe(0);
     expect(corkedStderr.text()).toContain("corked-stderr-1");
     expect(corkedStderr.text()).toContain("corked-stderr-2");
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    // A write callback returning `EPIPE` followed by a different async `_destroy` error must still
+    // observe and propagate the `_destroy` error without leaving it uncaught.
+    const destroyAfterEpipeError = new Error("destroy failed after epipe");
+    const caughtEpipeDestroy = await captureError(
+      runQualitySteps({
+        cwd: packageRoot,
+        env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+        concurrency: 2,
+        stdout: createEpipeThenDestroyErrorWritable(destroyAfterEpipeError),
+        stderr: sink().stream,
+        steps: [
+          {
+            gate: "emit-epipe-destroy-1",
+            command: [process.execPath, "-e", 'process.stdout.write("epipe-1\\n");'],
+            standardsNative: true,
+          },
+          {
+            gate: "emit-epipe-destroy-2",
+            command: [process.execPath, "-e", 'process.stdout.write("epipe-2\\n");'],
+            standardsNative: true,
+          },
+        ],
+      }),
+    );
+    expect(caughtEpipeDestroy).toBe(destroyAfterEpipeError);
     expect(readdirSync(tempRoot)).toEqual([]);
 
     // A throwing replay writer must NOT trigger an unhandledRejection while a peer gate is running.

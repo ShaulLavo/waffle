@@ -283,6 +283,11 @@ function isBrokenPipeError(error: unknown): boolean {
   return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
 }
 
+function isCleanDestroyCallback(target: Writable, error: unknown): boolean {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  return code === "ERR_STREAM_DESTROYED" && target.errored === null && target.destroyed;
+}
+
 /**
  * Session-scoped destination wrapper for spool replay. Keeps one error/close/finish subscription
  * attached to a Node/Bun `Writable` across the replay phase and awaits each write callback through
@@ -402,12 +407,13 @@ class ReplaySink {
         settle(false, this.fatalError);
         return;
       }
-      if (hasCallbackError) {
-        if (isBrokenPipeError(callbackError) || this.sawErrorEvent || this.sawCloseEvent) {
-          settle(false, callbackError);
-        }
+      const callbackSettled =
+        this.sawErrorEvent || this.sawCloseEvent || isCleanDestroyCallback(target, callbackError);
+      if (hasCallbackError && callbackSettled) {
+        settle(false, callbackError);
         return;
       }
+      if (hasCallbackError) return;
       if (this.closed) {
         settle(false);
         return;
