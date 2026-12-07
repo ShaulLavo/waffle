@@ -45,6 +45,16 @@ export class ExitDeadline {
     for (const wait of this.waits) this.startTimer(wait);
   }
 
+  /** A stop attempt threw before producing an exit proof; clear timers until a retry. */
+  pause(): void {
+    if (this.over || !this.due) return;
+    this.due = false;
+    for (const wait of this.waits) {
+      clearTimeout(wait.timer);
+      wait.timer = undefined;
+    }
+  }
+
   /** The proof settled, either way: no wait can be overdue any more. */
   settled(): void {
     this.over = true;

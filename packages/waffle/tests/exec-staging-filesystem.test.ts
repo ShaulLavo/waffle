@@ -103,6 +103,8 @@ async function fixture(
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
+    withholdClose = false;
+    terminated = false;
     private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       workers.push(this);
@@ -118,7 +120,12 @@ async function fixture(
     }
     /** A terminated image is unreachable from the page, as a real Worker's would be. */
     terminate() {
-      workers.splice(workers.indexOf(this), 1);
+      this.terminated = true;
+      const index = workers.indexOf(this);
+      if (index >= 0) workers.splice(index, 1);
+      if (!this.withholdClose) this.deliverClose();
+    }
+    deliverClose() {
       for (const listener of Array.from(this.closeListeners))
         listener({ isTrusted: true } as Event);
     }
@@ -1734,4 +1741,128 @@ test("the broker refuses a filesystem that releases lanes without recording thei
   );
   // Refused before the process owner's fault cell or anything else was allocated.
   expect(reservations.snapshot().availableBytes).toBe(available);
+});
+
+async function startWithheldExec(f: Fixture, target = "cmd") {
+  const image = await f.source();
+  image.worker.withholdClose = true;
+  const descriptors = new DescriptorTable();
+  const { completion, admitted } = f.exec(image, descriptors, request(target));
+  await admitted;
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBe(0);
+  image.worker.emit({ type: "replaced" });
+  await until(() => image.worker.terminated, "outgoing worker native terminate");
+  return { image, descriptors };
+}
+
+function declaredGuestMemories(reservations: RuntimeReservations) {
+  return reservations
+    .snapshot()
+    .holders.filter((holder) => holder.label === "guest-memory" && holder.declaredBytes > 0);
+}
+
+function guestControls(reservations: RuntimeReservations): number {
+  return reservations.snapshot().holders.filter((holder) => holder.label === "guest-control")
+    .length;
+}
+
+async function expectWithheldChargesThenRefund(
+  f: Fixture,
+  reservations: RuntimeReservations,
+  image: Awaited<ReturnType<Fixture["source"]>>,
+  baselineControls: number,
+  label: string,
+): Promise<void> {
+  expect(declaredGuestMemories(reservations)).toHaveLength(1);
+  expect(guestControls(reservations)).toBe(baselineControls + 1);
+  expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
+  image.worker.deliverClose();
+  await f.fs.drain();
+  await until(() => declaredGuestMemories(reservations).length === 0, label);
+  expect(guestControls(reservations)).toBe(baselineControls);
+  expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(false);
+}
+
+test("kill while exec waits on outgoing exit proof settles immediately and keeps outgoing charges until proof", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    expect(cmdRuns).toBe(0);
+    expect(declaredGuestMemories(reservations)).toHaveLength(1);
+    f.supervisor.kill(image.pid, 9);
+    const exit = await image.exit;
+    expect(exit).toMatchObject({ kind: "signaled", code: 9 });
+    expect(cmdRuns).toBe(0);
+    // Cancellation ends only the exec wait; outgoing charges stay held until exit proof arrives.
+    await expectWithheldChargesThenRefund(
+      f,
+      reservations,
+      image,
+      baselineControls,
+      "late exit proof refunds outgoing charges",
+    );
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("disposal while exec waits on outgoing exit proof settles without hanging and keeps charges across disposal", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    expect(cmdRuns).toBe(0);
+    // Disposal must settle cleanly even when the outgoing Worker never emits close.
+    await f.broker.dispose();
+    await f.fs.dispose();
+    reservations.dispose();
+    expect(cmdRuns).toBe(0);
+    expect(declaredGuestMemories(reservations)).toHaveLength(1);
+    expect(guestControls(reservations)).toBe(baselineControls + 1);
+    // Delivering late proof after disposal still refunds the outgoing Worker's reservations.
+    image.worker.deliverClose();
+    expect(declaredGuestMemories(reservations)).toEqual([]);
+    expect(guestControls(reservations)).toBe(baselineControls);
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("exec with outgoing exit proof withheld past the bound continues without hanging and keeps outgoing charges held", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    // Without delivering close, the bounded exec wait expires and lets the successor run.
+    const exit = await image.exit;
+    expect(exit).toMatchObject({ kind: "exited", code: 0 });
+    expect(cmdRuns).toBe(1);
+    // Timeout is never exit proof: outgoing guest memory, control quota, and lane stay charged.
+    await expectWithheldChargesThenRefund(
+      f,
+      reservations,
+      image,
+      baselineControls,
+      "late proof refund after bounded exec",
+    );
+  } finally {
+    descriptors.dispose();
+  }
 });

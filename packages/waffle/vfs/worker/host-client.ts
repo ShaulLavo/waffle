@@ -216,14 +216,13 @@ export class VfsWorkerHostClient {
 
   /**
    * The page asked the kernel Worker to stop, without a loss (a startup failure, or disposal):
-   * reject every pending and later request, and report nothing. A rejected admission reads lost,
-   * which proves nothing; the exit watch stays, since only its proof ends the stop. Idempotent.
+   * clear any fence so nothing more reaches the dead Worker, reject every pending request, and
+   * report nothing. A disposed client keeps its disposed error for later calls. Idempotent.
    */
   stopped(error: Error): void {
-    // A disposed client already refuses every request; its own disposal settles the rest.
-    if (this.fatal || this.disposed) return;
-    this.fatal = error;
-    this.rejectPending(error);
+    this.fenced = false;
+    if (!this.fatal && !this.disposed) this.fatal = error;
+    if (this.pending.size > 0) this.rejectPending(this.fatal ?? error);
   }
 
   private notify(data: KernelWorkerNotification): void {

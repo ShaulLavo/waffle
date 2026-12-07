@@ -4104,3 +4104,115 @@ test("OPFS I/O Worker retirement waits for exit proof before posting retired", a
     io.mount.opfsControl.close();
   }
 });
+
+function fakeOpfsLifetimeWorker(onAttachPort?: () => void) {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const posted: string[] = [];
+  let holdArmExit: string | undefined;
+  let terminateCalls = 0;
+  const worker = {
+    addEventListener(type: string, listener: (event: Event) => void) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      listeners.get(type)?.delete(listener);
+    },
+    postMessage(message: { readonly type?: string; readonly arm?: { readonly exit: string } }) {
+      if (message.type) posted.push(message.type);
+      if (message.type === "holdLifetime" && message.arm) holdArmExit = message.arm.exit;
+      if (message.type === "attach-port") onAttachPort?.();
+    },
+    terminate() {
+      terminateCalls++;
+    },
+  };
+  const replyLifetime = (client: string) => {
+    for (const listener of Array.from(listeners.get("message") ?? [])) {
+      listener(
+        new MessageEvent("message", {
+          data: { type: "worker-lifetime", name: holdArmExit, client },
+        }),
+      );
+    }
+  };
+  return {
+    worker: worker as unknown as Worker,
+    posted,
+    holdArmExit: () => holdArmExit,
+    terminateCalls: () => terminateCalls,
+    replyLifetime,
+  };
+}
+
+test("OPFS I/O Worker that loses lifetime proof before attach still posts retired without attaching the port", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  // LockManager that refuses every anchor request so LifetimeAnchors.awaitExit() reports loss synchronously.
+  const refusingLocks: LockManager = {
+    request: (_name: string, optionsOrCb: unknown, maybeCb?: unknown) => {
+      const cb = (
+        typeof optionsOrCb === "function" ? optionsOrCb : maybeCb
+      ) as LockGrantedCallback<unknown>;
+      return Promise.resolve(cb(null));
+    },
+    query: async () => ({ held: [], pending: [] }),
+  };
+  const fake = fakeOpfsLifetimeWorker();
+  const io = createPageOpfsIo(fake.worker, refusingLocks);
+  const controlMessages: unknown[] = [];
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    controlMessages.push(event.data);
+  };
+  try {
+    expect(fake.posted).toEqual(["holdLifetime"]);
+    expect(fake.holdArmExit()).toBeDefined();
+    // Let the refused anchor requests drop so live.size reaches 0 before the reply arrives.
+    await Bun.sleep(0);
+    fake.replyLifetime("worker-1");
+    await until(
+      () => controlMessages.includes("lost") && controlMessages.includes("retired"),
+      "control peer receives lost and retired",
+    );
+    expect(fake.posted).toEqual(["holdLifetime"]);
+    expect(fake.terminateCalls()).toBe(1);
+    expect(controlMessages).toEqual(["lost", "retired"]);
+    // Repeated stop() settles immediately since the I/O port was never attached.
+    expect(io.stop()).toBeUndefined();
+  } finally {
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});
+
+test("OPFS I/O Worker whose attach-port transfer throws retires without stranding the kernel", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  let attachAttempts = 0;
+  const fake = fakeOpfsLifetimeWorker(() => {
+    attachAttempts++;
+    throw new DOMException("Port transfer failed", "DataCloneError");
+  });
+  const io = createPageOpfsIo(fake.worker, storage.locks as unknown as LockManager);
+  const controlMessages: unknown[] = [];
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    controlMessages.push(event.data);
+  };
+  try {
+    expect(fake.holdArmExit()).toBeDefined();
+    await Bun.sleep(0);
+    fake.replyLifetime("worker-2");
+    await until(
+      () => controlMessages.includes("lost") && controlMessages.includes("retired"),
+      "control peer receives lost and retired after attach-port throw",
+    );
+    expect(attachAttempts).toBe(1);
+    expect(fake.terminateCalls()).toBe(1);
+    expect(controlMessages).toEqual(["lost", "retired"]);
+    expect(io.stop()).toBeUndefined();
+  } finally {
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});

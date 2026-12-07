@@ -71,8 +71,10 @@ import { RollbackError } from "./rollback-error.js";
 import type { SpawnLane, SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 import {
+  FilesystemStartupStopError,
   abandonedStartupError,
   absolutePath,
+  attemptStop,
   createSocketScopeClient,
   createWatchHandle,
   machineIdFor,
@@ -84,9 +86,11 @@ import {
   reportFailure,
   resolveStorageKind,
   statFileOnHost,
+  stopAfterFailure,
   type PathStat,
   type StorageKind,
 } from "../vfs/worker/shared-fs-helpers.js";
+export { FilesystemStartupStopError };
 import {
   matchFileContentOnHost,
   parseWriteFileOptions,
@@ -181,46 +185,12 @@ const defaultFilesystemWorker = (): Worker =>
   new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
 
 /**
- * Filesystem startup failed, and a Worker it had started could not be proven stopped. That
- * Worker may still map the runtime's lanes, so the runtime keeps their charges and the page.
- */
-export class FilesystemStartupStopError extends AggregateError {
-  constructor(failure: unknown, stop: unknown) {
-    super([failure, stop], "filesystem startup failed and its Workers could not be stopped", {
-      cause: failure,
-    });
-  }
-}
-
-/**
  * How long a caller of `dispose()` waits for the kernel's exit proof once its stop is requested.
  * It bounds only that caller's wait, measured in elapsed time because it limits how long an
  * active page asks its caller to wait: the proof is still checked afterwards, a late proof
  * finishes the cleanup, and a later `dispose()` joins it again with a fresh bound.
  */
 const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
-
-/**
- * A stop from an event or a settled startup, where nothing can report a throw. One that fails
- * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
- * reports that failure.
- */
-function attemptStop(stop: () => void | Promise<void>): void {
-  try {
-    void stop()?.catch(() => {});
-  } catch {
-    // Retried, and reported, by disposal.
-  }
-}
-
-/** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
-function stopAfterFailure(failure: unknown, stop: () => void | Promise<void>): void {
-  try {
-    void stop()?.catch(() => {});
-  } catch (error) {
-    throw new FilesystemStartupStopError(failure, error);
-  }
-}
 
 interface ChargedLane {
   readonly charge: BufferCharge;
@@ -413,8 +383,12 @@ export class SharedFilesystem {
   private sealed = false;
   /** The kernel's exit is proven and the OPFS Worker has stopped. */
   private kernelStopped = false;
-  /** The kernel's exit proof, once its stop is requested; it alone finishes the stop. */
+  /** The kernel's exit proof, once its native stop succeeded; it alone finishes the stop. */
   private kernelExit?: Promise<void>;
+  /** In-flight OPFS I/O exit proof waiting to invoke `stopKernel()`; cleared on settlement. */
+  private opfsStopAttempt?: Promise<void>;
+  /** True once OPFS I/O exit proof rejected; keeps the kernel and its workspace lock alive (#911). */
+  private opfsStopUnproven = false;
   /** Bounds each caller's wait on the kernel's exit proof; see `boundedByKernelExit`. */
   private readonly exitDeadline = new ExitDeadline(
     KERNEL_EXIT_WAIT_MS,
@@ -1498,7 +1472,7 @@ export class SharedFilesystem {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     const host = this.host as VfsWorkerHostClient | undefined;
-    if (!host || this.kernelHalted || this.ownershipLost) return;
+    if (!host || this.skipKernelShutdown || this.ownershipLost) return;
     host.onKernelWait = (awaiting, answered) => {
       if (answered) this.clearShutdownDeadline();
       if (awaiting > 0) this.armShutdownDeadline();
@@ -1512,7 +1486,8 @@ export class SharedFilesystem {
   }
 
   private armShutdownDeadline(): void {
-    if (this.shutdownDeadline !== undefined || this.kernelHalted || this.ownershipLost) return;
+    if (this.shutdownDeadline !== undefined || this.skipKernelShutdown || this.ownershipLost)
+      return;
     this.shutdownDeadline = setTimeout(() => {
       this.shutdownDeadline = undefined;
       this.shutdownLoss = new VfsOwnerLostError(
@@ -1544,7 +1519,7 @@ export class SharedFilesystem {
     await this.joinAdmitted();
     // A lost owner or a terminated kernel cannot be asked; a refused startup's live kernel can.
     if (abandoned) await abandoned;
-    else if (!this.kernelHalted && !this.ownershipLost) await this.host.dispose();
+    else if (!this.skipKernelShutdown && !this.ownershipLost) await this.host.dispose();
   }
 
   /**
@@ -1566,7 +1541,7 @@ export class SharedFilesystem {
   }
 
   private startupPending(): boolean {
-    return this.vfs.persistent && this._state.status === "opening" && !this.kernelHalted;
+    return this.vfs.persistent && this._state.status === "opening" && !this.skipKernelShutdown;
   }
 
   /**
@@ -1576,26 +1551,44 @@ export class SharedFilesystem {
   private stopWorkers(): void | Promise<void> {
     if (this.kernelStopped) return;
     if (this.kernelExit) return this.kernelExit;
+    if (this.opfsStopAttempt) return this.opfsStopAttempt;
     // A failed or unproven OPFS stop leaves the kernel, and the workspace lock it holds, alive
     // (#911): the I/O Worker may still hold the workspace's handles.
     const opfsExit = this.opfsIo?.stop();
-    if (opfsExit) return this.trackKernelExit(opfsExit.then(() => this.stopKernel()));
-    const kernelExit = this.stopKernel();
-    if (kernelExit) return this.trackKernelExit(kernelExit);
+    if (opfsExit) return this.awaitOpfsThenStopKernel(opfsExit);
+    return this.stopKernel();
   }
 
-  private trackKernelExit(pending: Promise<void>): Promise<void> {
-    unprovenKernelStops.add(this);
-    this.clearShutdownDeadline();
-    this.kernelExit = pending;
-    const deadline = this.exitDeadline;
-    deadline.start();
-    const settled = () => deadline.settled();
-    pending.then(settled, settled);
-    return pending;
+  private awaitOpfsThenStopKernel(opfsExit: Promise<void>): Promise<void> {
+    this.exitDeadline.start();
+    const attempt = opfsExit.then(
+      () => this.stopKernelAfterOpfs(),
+      (error: unknown) => {
+        this.opfsStopUnproven = true;
+        this.exitDeadline.settled();
+        throw error;
+      },
+    );
+    this.opfsStopAttempt = attempt;
+    const clear = () => {
+      if (this.opfsStopAttempt === attempt) this.opfsStopAttempt = undefined;
+    };
+    attempt.then(clear, clear);
+    return attempt;
+  }
+
+  private stopKernelAfterOpfs(): void | Promise<void> {
+    try {
+      return this.stopKernel();
+    } catch (error) {
+      this.exitDeadline.pause();
+      throw error;
+    }
   }
 
   private stopKernel(): void | Promise<void> {
+    if (this.kernelStopped) return;
+    if (this.kernelExit) return this.kernelExit;
     unprovenKernelStops.add(this);
     // A terminated kernel answers nothing more; its exit proof has its own bound.
     this.clearShutdownDeadline();
@@ -1604,22 +1597,32 @@ export class SharedFilesystem {
     // Its stop is this page's own doing, not a loss. No reply is awaited now: a request in flight,
     // such as an authority lane's admission, settles. Startup may have failed before a client.
     host?.stopped(this.fatal ?? new VfsOwnerLostError("filesystem kernel stopped"));
-    const stopped = () => {
-      this.kernelStopped = true;
-      this.kernelRetirement.resolve();
-      this.spareLanes.length = 0;
-      this.spareSlotTables.length = 0;
-      // Keep non-root charge handles (unpinned) so a late guest exit proof can still refund them.
-      this.chargedLanes.delete(this.rootIdentity.pid);
-      for (const charged of this.chargedLanes.values()) {
-        for (const lane of charged.lanes.values()) lane.pinned = undefined;
-        if (charged.slotTable) charged.slotTable.pinned = undefined;
-      }
-      unprovenKernelStops.delete(this);
-      this.kernelExited();
-    };
-    if (!proof) return stopped();
-    return proof.then(stopped);
+    if (!proof) {
+      this.finishKernelStop();
+      return;
+    }
+    this.kernelExit = proof.then(() => this.finishKernelStop());
+    const deadline = this.exitDeadline;
+    deadline.start();
+    const settled = () => deadline.settled();
+    this.kernelExit.then(settled, settled);
+    return this.kernelExit;
+  }
+
+  private finishKernelStop(): void {
+    this.kernelStopped = true;
+    this.kernelRetirement.resolve();
+    this.spareLanes.length = 0;
+    this.spareSlotTables.length = 0;
+    // Keep non-root charge handles (unpinned) so a late guest exit proof can still refund them.
+    this.chargedLanes.delete(this.rootIdentity.pid);
+    for (const charged of this.chargedLanes.values()) {
+      for (const lane of charged.lanes.values()) lane.pinned = undefined;
+      if (charged.slotTable) charged.slotTable.pinned = undefined;
+    }
+    unprovenKernelStops.delete(this);
+    this.kernelExited();
+    this.exitDeadline.settled();
   }
 
   /** The kernel's exit is proven: no record an authority lane cloned is live any more. */
@@ -1639,6 +1642,14 @@ export class SharedFilesystem {
    */
   private get kernelHalted(): boolean {
     return this.kernelStopped || this.kernelExit !== undefined;
+  }
+
+  /**
+   * True when disposal must not send shutdown RPCs to the kernel: the kernel is already halted,
+   * or OPFS I/O termination is awaiting/lacking exit proof (#911).
+   */
+  private get skipKernelShutdown(): boolean {
+    return this.kernelHalted || this.opfsStopAttempt !== undefined || this.opfsStopUnproven;
   }
 
   /** Whether the kernel's exit is proven and the OPFS I/O Worker stopped. */

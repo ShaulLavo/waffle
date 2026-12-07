@@ -372,10 +372,8 @@ test("a started kernel whose ready reply was lost keeps answering, and dispose c
   expect(stops).toBe(1);
 });
 
-test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its disk closed", async () => {
-  withBrowserStorage();
-  const kernel = lostReadyKernel();
-  class OpfsIo {
+function scriptedOpfsIoWorker(onTerminate: (deliverClose: () => void) => void) {
+  return class ScriptedOpfsIo {
     private readonly closeListeners = new Set<(event: Event) => void>();
     addEventListener(type: string, listener: (event: Event) => void): void {
       if (type === "close") this.closeListeners.add(listener);
@@ -385,11 +383,21 @@ test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its di
     }
     postMessage(): void {}
     terminate(): void {
-      kernel.events.push("opfs:stop");
-      for (const listener of Array.from(this.closeListeners))
-        listener({ isTrusted: true } as Event);
+      onTerminate(() => {
+        for (const listener of Array.from(this.closeListeners))
+          listener({ isTrusted: true } as Event);
+      });
     }
-  }
+  };
+}
+
+test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its disk closed", async () => {
+  withBrowserStorage();
+  const kernel = lostReadyKernel();
+  const OpfsIo = scriptedOpfsIoWorker((deliverClose) => {
+    kernel.events.push("opfs:stop");
+    deliverClose();
+  });
   const restoreWorker = swapGlobalWorker(
     class {
       constructor(url: string | URL) {
@@ -883,3 +891,117 @@ test.each(["memory", "indexeddb"] as const)(
     expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
   },
 );
+
+function failingOpfsRuntime(options: {
+  readonly name: string;
+  readonly onKernelStop?: (count: number) => void;
+  readonly holdDispose?: boolean;
+}) {
+  let kernelStops = 0;
+  let opfsStops = 0;
+  let disposeRequests = 0;
+  let deliverOpfsClose: (() => void) | undefined;
+  class RefusingKernel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onerror: ((event: ErrorEvent) => void) | null = null;
+    onmessageerror: (() => void) | null = null;
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "dispose") {
+        disposeRequests++;
+        if (options.holdDispose) return;
+      }
+      if (message.type !== "init") {
+        queueMicrotask(() =>
+          this.onmessage?.(new MessageEvent("message", { data: { id: message.id, ok: true } })),
+        );
+        return;
+      }
+      queueMicrotask(() =>
+        this.onmessage?.(
+          new MessageEvent("message", {
+            data: { id: message.id, ok: false, errno: Errno.ENOENT, message: "missing" },
+          }),
+        ),
+      );
+    }
+    terminate(): void {
+      kernelStops++;
+      options.onKernelStop?.(kernelStops);
+    }
+  }
+  const DelayedOpfsIo = scriptedOpfsIoWorker((deliverClose) => {
+    opfsStops++;
+    deliverOpfsClose = deliverClose;
+  });
+  const restoreWorker = swapGlobalWorker(
+    class {
+      constructor(url: string | URL) {
+        if (String(url).endsWith("#opfs-io")) return new DelayedOpfsIo();
+        return new RefusingKernel();
+      }
+    },
+  );
+  let runtime: ReturnType<typeof createRuntime>;
+  try {
+    runtime = createRuntime({
+      filesystem: { storage: "opfs", name: options.name },
+      workers: { fs: "https://waffle.test/fs-worker.js" },
+    });
+  } finally {
+    restoreWorker();
+  }
+  cleanup.push(releaseRetainedPage);
+  cleanup.push(() => runtime.dispose());
+  return {
+    runtime,
+    counts: () => ({ kernelStops, opfsStops, disposeRequests }),
+    deliverOpfsClose: () => deliverOpfsClose!(),
+  };
+}
+
+test("dispose retries a kernel stop that threw after delayed OPFS I/O exit proof", async () => {
+  withBrowserStorage();
+  const harness = failingOpfsRuntime({
+    name: "delayed-opfs-retry",
+    onKernelStop: (count) => {
+      if (count === 1) throw new Error("kernel terminate failed once");
+    },
+  });
+  // Startup fails ENOENT, which requests OPFS I/O termination while exit proof is still delayed.
+  expect(await rejection(harness.runtime.filesystem.ready())).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(harness.counts()).toMatchObject({ opfsStops: 1, kernelStops: 0 });
+  // Delivering OPFS I/O exit proof triggers the first kernel terminate(), which throws.
+  harness.deliverOpfsClose();
+  await Bun.sleep(10);
+  expect(harness.counts().kernelStops).toBe(1);
+  // Disposal retries the kernel stop, succeeds, and frees the page for a successor runtime.
+  await harness.runtime.dispose();
+  expect(harness.counts().kernelStops).toBe(2);
+  const retry = memoryRuntime();
+  await retry.filesystem.ready();
+});
+
+test("dispose immediately after failed OPFS startup joins pending OPFS exit proof without hanging", async () => {
+  withBrowserStorage();
+  const harness = failingOpfsRuntime({
+    name: "immediate-dispose-pending-opfs",
+    holdDispose: true,
+  });
+  expect(await rejection(harness.runtime.filesystem.ready())).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(harness.counts()).toMatchObject({ opfsStops: 1, kernelStops: 0 });
+  const disposing = harness.runtime.dispose();
+  await Bun.sleep(10);
+  // Disposal waits for OPFS exit proof instead of asking the kernel to dispose early.
+  expect(harness.counts()).toMatchObject({ disposeRequests: 0, kernelStops: 0 });
+  harness.deliverOpfsClose();
+  expect(await settled(disposing)).toBe("resolved");
+  expect(harness.counts()).toMatchObject({ disposeRequests: 0, kernelStops: 1 });
+  const retry = memoryRuntime();
+  await retry.filesystem.ready();
+});

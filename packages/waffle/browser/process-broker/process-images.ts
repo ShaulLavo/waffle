@@ -1,3 +1,4 @@
+import { RECHECK_MS } from "../../core/lifetime.js";
 import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
@@ -128,6 +129,8 @@ interface RuntimeChild {
   quiescence?: Promise<void>;
   reaped?: void | Promise<void>;
   stopping?: Promise<void>;
+  /** Pending exit proof for cooperative exec replacement; never blocks `stopping`. */
+  unmapping?: Promise<void>;
   /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
   nativeStopping?: Promise<void>;
   /** Exact accepted entry handle, captured before acquisition is published. */
@@ -144,6 +147,9 @@ interface RuntimeChild {
   ownerImage?: number;
   ticket?: Ticket;
 }
+
+/** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
+const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS;
 
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
@@ -235,6 +241,7 @@ interface ImageHost {
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
   readonly #imageStops = new Map<number, Promise<void>>();
+  readonly #execUnmappingWaits = new Map<number, Set<() => void>>();
   #operations?: OperationOwner;
   #operationsUnavailable = false;
 
@@ -281,11 +288,16 @@ export class ProcessImages {
     return this.#handedOut.has(transport);
   }
 
+  readonly #workerLanes = new Set<number>();
+
   readonly #heldLanes = new HeldLanes(
     (pid) =>
       (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
         ?.filesystem?.pid,
-    (identity, unmapped) => this.options.filesystem.releaseLanes?.(identity, unmapped),
+    (identity, unmapped) => {
+      this.#workerLanes.delete(identity.pid);
+      this.options.filesystem.releaseLanes?.(identity, unmapped);
+    },
   );
 
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
@@ -354,6 +366,9 @@ export class ProcessImages {
     const filesystem = filesystemIdentity(transport);
     // An adapter acknowledgement covers only its own identity, not another transport.
     if (controller?.filesystem && filesystem.sections === controller.filesystem.sections) return;
+    // A Worker-owned lane is released only by that Worker's own exit proof, even after exec
+    // replacement removed the outgoing child entry from `this.children`.
+    if (this.#workerLanes.has(filesystem.pid)) return this.options.filesystem.quiesce(filesystem);
     const stopped = () => this.lanesStopped(pid, filesystem, true);
     return this.options.filesystem.quiesce(filesystem).then(stopped);
   }
@@ -441,6 +456,7 @@ export class ProcessImages {
    * revoke its filesystem right after this. See settlePorts.
    */
   releasePorts(pid: number): void {
+    this.cancelExecWait(pid);
     const child = this.children.get(pid);
     if (child) this.settlePorts(child);
     this.disposeNotifications(child);
@@ -535,11 +551,58 @@ export class ProcessImages {
     return child && this.stop(child);
   }
 
-  stopReplacing(pid: number, generation: number): void | Promise<void> {
+  async stopReplacing(
+    pid: number,
+    generation: number,
+    active: () => boolean = () => true,
+  ): Promise<void> {
     const child = this.children.get(pid);
     if (!child || child.generation !== generation)
       throw new Error("replacement lost its image owner");
-    return this.stopPhysical(child, true);
+    await this.stopPhysical(child, true);
+    const unmapping = child.unmapping;
+    child.unmapping = undefined;
+    if (!unmapping || !active() || this.host.suspended()) return;
+    await this.waitExecUnmapping(pid, unmapping, active);
+  }
+
+  cancelExecWait(pid: number): void {
+    const waiters = this.#execUnmappingWaits.get(pid);
+    if (!waiters) return;
+    this.#execUnmappingWaits.delete(pid);
+    for (const wake of waiters) wake();
+  }
+
+  cancelExecWaits(): void {
+    const all = Array.from(this.#execUnmappingWaits.values());
+    this.#execUnmappingWaits.clear();
+    for (const waiters of all) for (const wake of waiters) wake();
+  }
+
+  private async waitExecUnmapping(
+    pid: number,
+    unmapping: Promise<void>,
+    active: () => boolean,
+  ): Promise<void> {
+    const done = Promise.withResolvers<void>();
+    let waiters = this.#execUnmappingWaits.get(pid);
+    if (!waiters) {
+      waiters = new Set();
+      this.#execUnmappingWaits.set(pid, waiters);
+    }
+    const wake = () => done.resolve();
+    waiters.add(wake);
+    const timer = setTimeout(wake, EXEC_EXIT_PROOF_WAIT_MS);
+    (timer as { unref?: () => void }).unref?.();
+    void unmapping.then(wake, wake);
+    try {
+      if (!active() || this.host.suspended()) return;
+      await done.promise;
+    } finally {
+      clearTimeout(timer);
+      waiters.delete(wake);
+      if (!waiters.size) this.#execUnmappingWaits.delete(pid);
+    }
   }
 
   pendingStop(pid: number): Promise<void> | undefined {
@@ -555,6 +618,7 @@ export class ProcessImages {
   }
 
   stopAll(): Promise<void>[] {
+    this.cancelExecWaits();
     return Array.from(this.children.values(), (child) =>
       Promise.resolve().then(() => this.stop(child)),
     );
@@ -778,6 +842,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#workerLanes.add(filesystem.pid);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
@@ -859,7 +924,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, claim, context, this.owners.pipes);
+    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
@@ -890,6 +955,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#workerLanes.add(filesystem.pid);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
@@ -1320,6 +1386,7 @@ export class ProcessImages {
     }));
   }
   private stop(child: RuntimeChild): Promise<void> {
+    this.cancelExecWait(child.context.pid);
     this.host.closeObservation(child.context.pid);
     return Promise.resolve(this.stopPhysical(child)).then(() =>
       this.host.finalizeProcess(child.context.pid),
@@ -1366,7 +1433,7 @@ export class ProcessImages {
       child.group?.stopped();
       if (child.ownerImage !== undefined) this.host.processOwnerImageStopSettled(child.ownerImage);
       const unmapped = this.settleUnmapping(child);
-      if (replacing && unmapped) await unmapped;
+      if (replacing && unmapped) child.unmapping = unmapped;
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
@@ -1394,21 +1461,22 @@ export class ProcessImages {
     const directory = child.identity.directory;
     const token = child.directoryToken;
     const ownerImage = child.ownerImage;
-    const workerImage = child.workerImage;
+    const detached = child.workerImage?.detachExitObserver();
+    const settleTicket = detached?.settleTicket;
     const settle = (proven: boolean) => {
-      workerImage?.retireAllocation(proven);
+      settleTicket?.(proven);
       this.lanesStopped(pid, filesystem, proven);
       this.#directories.stopped(directory, token, proven);
       if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
     };
-    if (child.group || !workerImage) {
+    if (child.group || !detached) {
       // A group member's stop is no exit proof: its Worker may still map its lanes.
       settle(!child.group);
       return;
     }
     let settled = false;
     const wait = new Promise<void>((resolve) => {
-      workerImage.whenExited((proven) => {
+      detached.observer.whenExited((proven) => {
         settled = true;
         settle(proven);
         resolve();

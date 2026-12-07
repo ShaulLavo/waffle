@@ -37,6 +37,7 @@ class PageOpfsWorker implements PageOpfsIo {
   private readonly target: Worker;
   private worker: Worker | undefined;
   private portAttached = false;
+  private lifetimeLost = false;
   private stopRequested = false;
   private retiredSent = false;
   private watchingClose = false;
@@ -44,7 +45,10 @@ class PageOpfsWorker implements PageOpfsIo {
   private exitWait: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   private exitWatch: { readonly lifetime: LifetimeAnchors; ready: boolean } | undefined;
 
-  constructor(worker: Worker) {
+  constructor(
+    worker: Worker,
+    private readonly explicitLocks?: LockManager,
+  ) {
     this.target = worker;
     this.worker = worker;
     this.retireFailed = this.retireFailedSignal.promise;
@@ -89,14 +93,14 @@ class PageOpfsWorker implements PageOpfsIo {
     if (!this.portAttached) {
       // The Worker never received `attach-port`, so it holds no workspace handles.
       this.io.port2.close();
-      this.markExited();
+      this.retireUnattached();
       return;
     }
     if (this.exitOutcome === "exited") {
       this.confirmRetired();
       return;
     }
-    if (bunWorkers && this.watchingClose) return;
+    if (this.watchingClose) return;
     if (this.exitWatch?.ready) {
       this.exitWatch.lifetime.expectExit();
       return;
@@ -105,17 +109,17 @@ class PageOpfsWorker implements PageOpfsIo {
   }
 
   private armWorker(worker: Worker): void {
-    if (bunWorkers) {
+    const locks = this.explicitLocks ?? (bunWorkers ? undefined : lifetimeLocks());
+    if (!locks && bunWorkers) {
       if (typeof worker.addEventListener === "function") {
         this.watchingClose = true;
         worker.addEventListener("close", this.onClose);
       }
-      this.attachPort(worker);
+      this.attachPortOrAbort(worker);
       return;
     }
-    const locks = lifetimeLocks();
     if (!locks) {
-      this.attachPort(worker);
+      this.attachPortOrAbort(worker);
       return;
     }
     const lifetime = new LifetimeAnchors(locks, "waffle-opfs-io");
@@ -124,20 +128,38 @@ class PageOpfsWorker implements PageOpfsIo {
     try {
       worker.postMessage({ type: "holdLifetime", arm: lifetime.arm } satisfies HoldWorkerLifetime);
     } catch (error) {
-      this.releaseWatch();
-      this.io.port1.close();
-      this.io.port2.close();
-      this.control.port1.close();
-      this.control.port2.close();
-      worker.terminate();
+      this.abortStartup(worker);
       throw error;
     }
   }
 
+  private attachPortOrAbort(worker: Worker): void {
+    try {
+      this.attachPort(worker);
+    } catch (error) {
+      this.abortStartup(worker);
+      throw error;
+    }
+  }
+
+  private abortStartup(worker: Worker): void {
+    this.worker = undefined;
+    this.releaseWatch();
+    worker.removeEventListener("error", this.reportLoss);
+    worker.removeEventListener("messageerror", this.reportLoss);
+    worker.removeEventListener("message", this.onLifetimeReply);
+    if (this.watchingClose) worker.removeEventListener("close", this.onClose);
+    this.io.port1.close();
+    this.io.port2.close();
+    this.control.port1.close();
+    this.control.port2.close();
+    worker.terminate();
+  }
+
   private attachPort(worker: Worker): void {
     if (this.portAttached || this.worker !== worker) return;
-    this.portAttached = true;
     worker.postMessage({ type: "attach-port", port: this.io.port2 }, [this.io.port2]);
+    this.portAttached = true;
   }
 
   private readonly onControlMessage = (event: MessageEvent<string>): void => {
@@ -163,6 +185,7 @@ class PageOpfsWorker implements PageOpfsIo {
       return;
     if (watch.ready) return;
     if (!data.client) {
+      this.lifetimeLost = true;
       this.reportLoss();
       return;
     }
@@ -174,12 +197,19 @@ class PageOpfsWorker implements PageOpfsIo {
         if (!this.stopRequested) this.reportLoss();
       },
       () => {
-        this.markUnprovable();
+        this.lifetimeLost = true;
+        if (this.portAttached) this.markUnprovable();
+        else this.releaseWatch();
         if (!this.stopRequested) this.reportLoss();
       },
       false,
     );
-    if (this.worker) this.attachPort(this.worker);
+    if (!this.worker || this.lifetimeLost || this.exitOutcome !== "pending") return;
+    try {
+      this.attachPort(this.worker);
+    } catch {
+      this.reportLoss();
+    }
   };
 
   private readonly reportLoss = (): void => {
@@ -198,6 +228,13 @@ class PageOpfsWorker implements PageOpfsIo {
     // The kernel keeps a workspace lock past an unanswered close until this confirms the stop.
     this.control.port1.postMessage("retired");
     this.control.port1.close();
+  }
+
+  private retireUnattached(): void {
+    this.releaseWatch();
+    this.exitOutcome = "exited";
+    this.confirmRetired();
+    this.exitWait?.resolve();
   }
 
   private releaseWatch(): void {
@@ -221,6 +258,6 @@ class PageOpfsWorker implements PageOpfsIo {
   }
 }
 
-export function createPageOpfsIo(worker: Worker): PageOpfsIo {
-  return new PageOpfsWorker(worker);
+export function createPageOpfsIo(worker: Worker, locks?: LockManager): PageOpfsIo {
+  return new PageOpfsWorker(worker, locks);
 }

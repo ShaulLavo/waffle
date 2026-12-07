@@ -1050,3 +1050,79 @@ test("charge handles return a collected buffer's charge with finalization withhe
   deliver(receiptIds[1]!);
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
+
+for (const disposeFirst of [false, true])
+  test(`an unproven non-group stop keeps declared guest memory and control quota charged ${disposeFirst ? "when settled after disposal" : "before and after disposal"}`, () => {
+    const guestPages = 32; // 2 MiB
+    const guestMemoryBytes = guestPages * PAGE_BYTES;
+    const platform = bounded(
+      guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES + BOUNDED_ARENA_BYTES,
+    );
+    const { ledger, collect } = withheldFinalization(platform);
+    const runtime = ledger.openRuntime(platform);
+    const arena = runtime.arenas.create(null);
+    const ticket = runtime.admit({ ...plan(guestPages), controls: true });
+    const launched = ticket.launched();
+    const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
+      launched.controlAllocated(buffer),
+    );
+    allocate(32);
+    const expectedWorkerCharge = guestMemoryBytes + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES;
+    if (disposeFirst) {
+      runtime.dispose();
+      // Disposal marked guest memory and control quota as debt while proof is still pending.
+      expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+      launched.stopped(false);
+    } else {
+      launched.stopped(false);
+      // Before disposal, neither declared guest memory nor unused control quota is refunded.
+      expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+      expect(runtime.snapshot().reservedBytes).toBe(expectedWorkerCharge + BOUNDED_ARENA_BYTES);
+      runtime.dispose();
+    }
+    const afterDispose = runtime.snapshot();
+    expect(afterDispose.debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+    expect(afterDispose.holders.filter((holder) => holder.label === "guest-memory")).toHaveLength(
+      1,
+    );
+    expect(
+      afterDispose.holders
+        .filter((holder) => holder.label === "guest-control")
+        .map((holder) => holder.declaredBytes),
+    ).toEqual([CONTROL_GRANT_BYTES]);
+    expect(afterDispose.holders.filter((holder) => holder.label === "control")).toHaveLength(1);
+    expect(afterDispose.holders.filter((holder) => holder.label === "request-arena")).toHaveLength(
+      1,
+    );
+    // Finalizing the arena and control state still leaves the unproven guest memory and quota debt.
+    collect(arena);
+    if (ticket.control.kind === "bounded") collect(ticket.control.state);
+    expect(runtime.snapshot().reservedBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+  });
+
+test("a late positive exit proof refunds declared guest memory and unused control quota after disposal", () => {
+  const guestPages = 32; // 2 MiB
+  const guestMemoryBytes = guestPages * PAGE_BYTES;
+  const platform = bounded(guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES);
+  const { ledger } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const ticket = runtime.admit({ ...plan(guestPages), controls: true });
+  const launched = ticket.launched();
+  const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
+    launched.controlAllocated(buffer),
+  );
+  allocate(32);
+  // Disposal runs while exit proof is still pending: guest memory and control quota stay charged.
+  runtime.dispose();
+  expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+  expect(runtime.snapshot().reservedBytes).toBe(
+    guestMemoryBytes + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES,
+  );
+  // Late positive exit proof refunds guest memory, unused control quota, and grant state.
+  launched.stopped(true);
+  const afterProof = runtime.snapshot();
+  expect(afterProof.holders.filter((holder) => holder.label === "guest-memory")).toEqual([]);
+  expect(afterProof.holders.filter((holder) => holder.label === "control")).toEqual([]);
+  expect(afterProof.debtBytes).toBe(32);
+  expect(afterProof.reservedBytes).toBe(32);
+});
