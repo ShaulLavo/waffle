@@ -21,6 +21,8 @@ interface FakeBrowserRecord {
 function createFakeLifecycle(
   options: {
     holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+    holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+    onContextCloseStart?: (engine: Engine) => void;
     failClose?: Partial<Record<Engine, Error>>;
   } = {},
 ): {
@@ -88,6 +90,9 @@ function createFakeLifecycle(
             browser: () => browser,
             newPage: async () => makePage(record),
             close: async () => {
+              options.onContextCloseStart?.(record.engine);
+              const closeGate = options.holdContextClose?.[record.engine];
+              if (closeGate) await closeGate.promise;
               record.contextsClosed++;
               activeContexts.delete(record);
             },
@@ -246,11 +251,17 @@ test("first concurrent engine finishing closes itself while sibling stays open u
   }
 });
 
-test("sibling failure during a pending launch stops admission and retires the pending browser without opening a context", async () => {
+test("sibling failure stops admission before awaiting failing engine teardown so a pending launch opens zero contexts", async () => {
   const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-pending-"));
   const holdFirefox = Promise.withResolvers<void>();
+  const holdChromiumClose = Promise.withResolvers<void>();
+  const chromiumCloseStarted = Promise.withResolvers<void>();
   const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
     holdLaunch: { firefox: holdFirefox },
+    holdContextClose: { chromium: holdChromiumClose },
+    onContextCloseStart: (engine) => {
+      if (engine === "chromium") chromiumCloseStarted.resolve();
+    },
   });
 
   try {
@@ -268,10 +279,14 @@ test("sibling failure during a pending launch stops admission and retires the pe
         return "unreachable";
       },
     });
-    const deadline = Date.now() + 2000;
-    while (!admissionStopped() && Date.now() < deadline) await Bun.sleep(5);
+    // Wait until Chromium is blocked inside its context close, then resolve Firefox's launch.
+    await chromiumCloseStarted.promise;
     expect(admissionStopped()).toBe(true);
     holdFirefox.resolve();
+    await Bun.sleep(20);
+    const firefoxDuringClose = records.find((entry) => entry.engine === "firefox");
+    expect(firefoxDuringClose?.contextsCreated).toBe(0);
+    holdChromiumClose.resolve();
 
     let caught: unknown;
     try {
@@ -288,6 +303,54 @@ test("sibling failure during a pending launch stops admission and retires the pe
     expect(existsSync(createdScratch()!)).toBe(false);
   } finally {
     holdFirefox.resolve();
+    holdChromiumClose.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("external abort during the final evaluation triggers joined retirement and rejects without reporting pass", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"));
+  const controller = new AbortController();
+  const abortReason = new Error("external abort during final eval");
+  const { lifecycle, records, createdScratch } = createFakeLifecycle();
+  let sawClosedDuringEval = false;
+  const logged: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+
+  try {
+    let caught: unknown;
+    try {
+      await runIsolatedPages({
+        label: "isolated-final-abort",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        signal: controller.signal,
+        lifecycle,
+        async evaluate() {
+          controller.abort(abortReason);
+          // External abort triggers cleanup immediately without waiting for the 10-minute deadline.
+          const deadline = Date.now() + 2000;
+          while (!records[0]?.closed && Date.now() < deadline) await Bun.sleep(5);
+          sawClosedDuringEval = Boolean(records[0]?.closed);
+          return "should-never-pass";
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(abortReason);
+    expect(sawClosedDuringEval).toBe(true);
+    expect(records[0]?.closed).toBe(true);
+    expect(logged.some((line) => line.includes("should-never-pass"))).toBe(false);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    console.log = originalLog;
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });

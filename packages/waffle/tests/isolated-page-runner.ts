@@ -92,27 +92,32 @@ async function runEngines(
       controller.signal.throwIfAborted();
       await inPage(run, name, url, scratch, lifecycle, controller.signal);
     }
+    controller.signal.throwIfAborted();
     return;
   }
   let firstError: unknown;
   let hasError = false;
+  const recordFailure = (error: unknown): void => {
+    if (!hasError) {
+      hasError = true;
+      firstError = error;
+    }
+    lifecycle.stopAdmission();
+    controller.abort(error);
+  };
   await Promise.allSettled(
     names.map(async (name) => {
       try {
         controller.signal.throwIfAborted();
-        await inPage(run, name, url, scratch, lifecycle, controller.signal);
+        await inPage(run, name, url, scratch, lifecycle, controller.signal, recordFailure);
       } catch (error) {
-        if (!hasError) {
-          hasError = true;
-          firstError = error;
-        }
-        lifecycle.stopAdmission();
-        controller.abort(error);
+        recordFailure(error);
         throw error;
       }
     }),
   );
   if (hasError) throw firstError;
+  controller.signal.throwIfAborted();
 }
 
 /** One cross-origin-isolated page per engine. The run is the sole signal/deadline owner and owns
@@ -163,15 +168,23 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   const stop = () => {
     void exitAfterBrowserCleanup(run.label, cleanup);
   };
+  let externalAbortError: unknown;
+  let externallyAborted = false;
   const onExternalAbort = () => {
+    if (externallyAborted) return;
+    externallyAborted = true;
+    externalAbortError = run.signal?.reason ?? new Error(`${run.label} aborted`);
     lifecycle.stopAdmission();
-    controller.abort(run.signal?.reason);
+    controller.abort(externalAbortError);
+    void cleanup().catch(() => {});
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   if (run.signal?.aborted) onExternalAbort();
   else run.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const deadline = setTimeout(stop, 600_000);
+  let runError: unknown;
+  let hasRunError = false;
   try {
     controller.signal.throwIfAborted();
     const scratch = await lifecycle.directory(run.scratchRoot, run.scratchPrefix);
@@ -206,6 +219,10 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     });
     console.log(JSON.stringify({ serving: run.label, port: server.port }));
     await runEngines(run, validated, server.url.href, scratch, lifecycle, controller);
+    controller.signal.throwIfAborted();
+  } catch (error) {
+    hasRunError = true;
+    runError = externallyAborted ? externalAbortError : error;
   } finally {
     clearTimeout(deadline);
     process.removeListener("SIGINT", stop);
@@ -213,6 +230,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     run.signal?.removeEventListener("abort", onExternalAbort);
     await cleanup();
   }
+  if (hasRunError) throw runError;
 }
 
 async function bundle(sources: Readonly<Record<string, string>>): Promise<Map<string, Blob>> {
@@ -259,6 +277,7 @@ async function inPage(
   scratch: string,
   lifecycle: IsolatedPageLifecycle,
   signal: AbortSignal,
+  onFailure?: (error: unknown) => void,
 ): Promise<void> {
   const { browser, context, page } = await openTrackedPage(
     run.label,
@@ -283,11 +302,24 @@ async function inPage(
     },
   };
   let passed: unknown;
+  let evalError: unknown;
+  let hasEvalError = false;
+  let closeError: unknown;
   try {
     passed = await run.evaluate(page, pageContext);
-  } finally {
+  } catch (error) {
+    hasEvalError = true;
+    evalError = error;
+    onFailure?.(error);
+  }
+  try {
     await lifecycle.closeContext(context);
     await lifecycle.closeBrowser(browser);
+  } catch (error) {
+    closeError = error;
   }
+  if (hasEvalError) throw evalError;
+  if (closeError !== undefined) throw closeError;
+  signal.throwIfAborted();
   console.log(JSON.stringify({ engine: name, passed }));
 }

@@ -249,6 +249,19 @@ function filterTask(
   return { ...task, engines: narrowedArgs, targetEngines: matchedEngines };
 }
 
+function collectBatchPrerequisites(
+  tasks: readonly SuiteTask[],
+  scheduledPrerequisites: Set<SuiteTask>,
+): SuiteTask[] {
+  const batchPrerequisites: SuiteTask[] = [];
+  for (const task of tasks) {
+    if (!task.prerequisite || scheduledPrerequisites.has(task.prerequisite)) continue;
+    scheduledPrerequisites.add(task.prerequisite);
+    batchPrerequisites.push(task.prerequisite);
+  }
+  return batchPrerequisites;
+}
+
 function applySelection(
   baseBatches: readonly SuiteBatch[],
   selection: BrowserSelection,
@@ -261,17 +274,13 @@ function applySelection(
   let matchedExecutable = 0;
   for (const batch of baseBatches) {
     const matchedTasks: SuiteTask[] = [];
-    const batchPrerequisites: SuiteTask[] = [];
     for (const task of batch.tasks) {
       const matched = filterTask(task, engineSet, selection.filters);
       if (!matched) continue;
       matchedExecutable++;
       matchedTasks.push(matched);
-      if (matched.prerequisite && !scheduledPrerequisites.has(matched.prerequisite)) {
-        scheduledPrerequisites.add(matched.prerequisite);
-        batchPrerequisites.push(matched.prerequisite);
-      }
     }
+    const batchPrerequisites = collectBatchPrerequisites(matchedTasks, scheduledPrerequisites);
     if (batchPrerequisites.length > 0) planned.push({ concurrency: 1, tasks: batchPrerequisites });
     if (matchedTasks.length > 0)
       planned.push({ concurrency: batch.concurrency, tasks: matchedTasks });
