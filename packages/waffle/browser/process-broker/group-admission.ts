@@ -2,6 +2,7 @@ import {
   commitDirectoryAdmission,
   directoryAdmissionVersion,
   isCollectedProcess,
+  isDirectoryAdmissionExhausted,
 } from "../../proc/directory.js";
 import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
@@ -14,6 +15,7 @@ export class GroupAdmission {
     private readonly settled: (directory: SharedArrayBuffer) => boolean,
     private readonly onWake: () => void,
     private readonly report: (error: unknown) => void,
+    private readonly provenClosed?: (directory: SharedArrayBuffer) => boolean,
   ) {}
 
   close(): void {
@@ -21,6 +23,10 @@ export class GroupAdmission {
   }
 
   commit(directory: SharedArrayBuffer): boolean {
+    if (this.provenClosed?.(directory)) {
+      this.cancelGroupAdmissionWatch(directory);
+      return true;
+    }
     const wake = new Int32Array(directory, 4, 1);
     const seen = Atomics.load(wake, 0);
     try {
@@ -28,6 +34,10 @@ export class GroupAdmission {
       if (!this.settled(directory)) {
         this.deferGroupAdmission(directory, wake, seen);
         return false;
+      }
+      if (isDirectoryAdmissionExhausted(version)) {
+        this.cancelGroupAdmissionWatch(directory);
+        return true;
       }
       commitDirectoryAdmission(directory, version);
       this.cancelGroupAdmissionWatch(directory);

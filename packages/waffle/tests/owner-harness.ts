@@ -2,7 +2,12 @@ import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-brok
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
 import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
-import { findDirectoryJob, reserveDirectorySpawn, wakeDirectory } from "../proc/directory.js";
+import {
+  createDirectoryLifetime,
+  findDirectoryJob,
+  reserveDirectorySpawn,
+  wakeDirectory,
+} from "../proc/directory.js";
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
@@ -14,7 +19,11 @@ import {
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
 import type { OwnerSignalTarget } from "../proc/owner/signals.js";
-import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type {
+  OwnerLaunchPayload,
+  OwnerSpawnLaunchPayload,
+  OwnerSpawnStep,
+} from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import type {
   PipeEndpointHandle,
@@ -94,7 +103,7 @@ const OWNER_START_CAP_MS = 60_000;
 export function createOwnerHarness(options: OwnerHarnessOptions) {
   const { broker, root } = options;
   const errors: unknown[] = [];
-  const payloads = new Map<number, OwnerLaunchPayload>();
+  const payloads = new Map<number, OwnerSpawnLaunchPayload>();
   const admissions = new Map<number, Promise<void>>();
   const ports: MessagePort[] = [];
   const fault = new SharedArrayBuffer(4);
@@ -143,10 +152,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     filesystem,
     template: () => ({ pid: 1, caller }) as VfsIdentity,
     open: () => open,
+    allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
+    advanceDisposed: (sourceImage, id) => joins.advanceDisposed(sourceImage, id),
+    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
     admit: (transport, request, receipt) => broker.admitSpawned(transport, request, receipt),
     executableName: (_parent, executable) => executable,
     remembers: () => false,
-    registered: () => false,
+    registered: (pid) => broker.hasBinding(pid),
     join: (payload) =>
       payload.id === undefined
         ? Promise.resolve(undefined)
@@ -192,13 +205,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       }
       if (message.type === "root-retired") retiredRoots.push(message.key);
       if (message.type !== "launch") return;
-      payloads.set(message.payload.transport.pid, message.payload);
+      if (message.payload.kind === "spawn")
+        payloads.set(message.payload.transport.pid, message.payload);
       if (holding) held.push(message.payload);
       else receive(message.payload);
     },
   };
   function receive(payload: OwnerLaunchPayload) {
-    const pid = payload.transport.pid;
+    const pid = payloadPid(payload);
     receipts.receive(payload);
     admissions.set(pid, receipts.admitted(pid));
     const key = payload.sourceImage;
@@ -351,8 +365,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     /** The child's launch transport, as the page admitted it. */
     transport(pid: number): WorkerProcessTransport {
       const payload = payloads.get(pid);
-      if (!payload) throw new Error(`no launch payload for ${pid}`);
-      return payload.transport;
+      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`);
+      return Object.assign(payload.transport, {
+        lifetime:
+          (payload.transport as Partial<WorkerProcessTransport>).lifetime ??
+          createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
+      }) as WorkerProcessTransport;
     },
     /**
      * The child's launch transport with its attachment joined and every reservation bound, as
@@ -360,8 +378,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
      */
     async launched(pid: number): Promise<WorkerProcessTransport> {
       const payload = payloads.get(pid);
-      if (!payload) throw new Error(`no launch payload for ${pid}`);
-      const transport = payload.transport;
+      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`);
+      const transport = Object.assign(payload.transport, {
+        lifetime:
+          (payload.transport as Partial<WorkerProcessTransport>).lifetime ??
+          createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
+      }) as WorkerProcessTransport;
       if (bound.has(transport)) return transport;
       bound.add(transport);
       const attachment =
@@ -401,7 +423,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     },
     /** Hand only `pid`'s held payload to the page receipt; later launches stay held. */
     deliverOne(pid: number) {
-      const index = held.findIndex((payload) => payload.transport.pid === pid);
+      const index = held.findIndex((payload) => payloadPid(payload) === pid);
       if (index < 0) throw new Error(`no held launch payload for ${pid}`);
       receive(held.splice(index, 1)[0]!);
     },
@@ -574,6 +596,7 @@ export function reserveOwnerChild(
   );
   const transport: WorkerProcessTransport = {
     ...reserved,
+    lifetime: createDirectoryLifetime(reserved.directory, reserved.pid),
     generation: 1,
     identity: parent.identity,
     bindings: [],
@@ -583,4 +606,8 @@ export function reserveOwnerChild(
   };
   initializeCommandExec(transport);
   return transport;
+}
+
+function payloadPid(payload: OwnerLaunchPayload): number {
+  return payload.kind === "spawn" ? payload.transport.pid : payload.handle.pid;
 }

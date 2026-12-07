@@ -14,9 +14,10 @@ import {
   directoryState,
   findDirectoryJob,
   releaseDirectoryStampUnit,
+  releaseUnarmedDirectoryActive,
   reserveDirectorySpawn,
   settleDirectoryJobLifetimes,
-  takeDirectoryStampUnit,
+  stampDirectoryAdmission,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../directory.js";
@@ -44,6 +45,7 @@ import {
   snapshotSpawnWorker,
   type DescriptorBinding,
   type JobLifetime,
+  type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
 } from "../types.js";
@@ -154,15 +156,20 @@ export interface OwnerSpawnRequest {
   readonly setsid?: boolean;
 }
 
-/** Everything the page needs to register or reject the child. It owns the stamp unit. */
-export interface OwnerLaunchPayload {
+/** Owner-built transport without a page-ticketed `lifetime` SAB (zero owner SAB allocation). */
+type OwnerLaunchTransport = Omit<WorkerProcessTransport, "lifetime">;
+
+/** Everything the page needs to register or reject a spawned child. It owns the stamp unit. */
+export interface OwnerSpawnLaunchPayload {
+  readonly kind: "spawn";
   readonly sourceImage: number;
   readonly root: number;
   /**
-   * The child's transport. Its resources are the committed list: reservations and cloned
-   * kernel fds, which the page joins with the request's attachment and binds at receipt.
+   * The child's transport (without `lifetime`; page SpawnReceipts tickets it). Its resources
+   * are the committed list: reservations and cloned kernel fds, which the page joins with the
+   * request's attachment and binds at receipt.
    */
-  readonly transport: WorkerProcessTransport;
+  readonly transport: OwnerLaunchTransport;
   /** The image request id this payload commits, for the page's attachment join. */
   readonly id: number;
   /** Whether the request's launch attachment is on the image's attachment port. */
@@ -179,6 +186,20 @@ export interface OwnerLaunchPayload {
   /** True when `stageActions` already set the child's kernel working directory (`chdir`/`fchdir`). */
   readonly cwdStaged?: boolean;
 }
+
+/** A fork child that already settled inside the parent Worker (FORK_EXIT) and launches no Worker. */
+export interface OwnerPresetOutcomePayload {
+  readonly kind: "preset-outcome";
+  readonly sourceImage: number;
+  readonly root: number;
+  readonly id: number;
+  readonly handle: DirectoryHandle;
+  readonly outcome: ProcessExit;
+  readonly stamp: DirectoryStampUnit;
+}
+
+/** Owner-committed launch or preset-outcome handoff to the page. */
+export type OwnerLaunchPayload = OwnerSpawnLaunchPayload | OwnerPresetOutcomePayload;
 
 export interface OwnerSpawnHost {
   /** The owner's kernel lane; a runtime without a VFS kernel spawns without kernel fds. */
@@ -204,7 +225,6 @@ interface HeldPipeReservation {
 }
 
 interface Prepared {
-  readonly stamp: DirectoryStampUnit;
   readonly pipes: PipePublicationRegistry;
   readonly ttys: TtyController;
   readonly request: SpawnRequest;
@@ -239,6 +259,11 @@ interface PreparedStage {
   cloned?: number[];
   staged?: StageContextResult;
   exactPlan?: ExactStagePlan;
+}
+
+interface ArmedRowRollback {
+  readonly stamp: DirectoryStampUnit;
+  releaseRow(): void;
 }
 
 function hasStageActionCwd(actions: readonly StageFileAction[] | undefined): boolean {
@@ -308,17 +333,17 @@ export async function serveSpawn(
   host: OwnerSpawnHost,
   source: OwnerRequestSource,
 ): Promise<number> {
-  let stamp: DirectoryStampUnit;
+  const directory = image.root.directory;
   try {
-    stamp = takeDirectoryStampUnit(image.root.directory);
+    stampDirectoryAdmission(directory);
   } catch (error) {
     return failure(error);
   }
   let prepared: Prepared;
   try {
-    prepared = prepare(image, raw, stamp);
+    prepared = prepare(image, raw);
   } catch (error) {
-    releaseDirectoryStampUnit(stamp);
+    releaseUnarmedDirectoryActive(directory);
     return failure(error);
   }
   const forkChild = image.activeForkChild;
@@ -332,26 +357,39 @@ export async function serveSpawn(
   } catch (error) {
     const mayHold =
       stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
-    await rollback(prepared, mayHold, stage.staged?.childContextKey, forkChild !== undefined, host);
+    await rollback(
+      prepared,
+      directory,
+      mayHold,
+      stage.staged?.childContextKey,
+      forkChild !== undefined,
+      undefined,
+      host,
+    );
     return failure(error);
   }
   const { cloned, staged, exactPlan } = stage;
   const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined;
-  const effectiveCwd =
-    cwdStaged && staged?.stagedCwd !== undefined
-      ? checkedProcessCwd(staged.stagedCwd)
-      : prepared.cwd;
   const cwdContext =
     cwdStaged && staged !== undefined ? ({ pid: prepared.vfsPid } as const) : undefined;
-  let transport: WorkerProcessTransport;
+  let effectiveCwd = prepared.cwd;
+  let armedRollback: ArmedRowRollback | undefined;
+  let committed: { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit };
   try {
-    transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan);
+    if (cwdStaged && staged?.stagedCwd !== undefined) {
+      effectiveCwd = checkedProcessCwd(staged.stagedCwd);
+    }
+    committed = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan, (armed) => {
+      armedRollback = armed;
+    });
   } catch (error) {
     await rollback(
       prepared,
+      directory,
       cloned !== undefined || staged !== undefined,
       staged?.childContextKey,
       forkChild !== undefined,
+      armedRollback,
       host,
     );
     return failure(error);
@@ -367,17 +405,18 @@ export async function serveSpawn(
         };
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
+    kind: "spawn",
     root: image.root.key,
     sourceImage: image.key,
     id: source.id,
     attachment: prepared.needsAttachment,
-    transport,
+    transport: committed.transport,
     request: publishedRequest,
     vfsPid: prepared.vfsPid,
     cloned: cloned !== undefined || staged !== undefined,
     parentVfsPid: image.vfsPid,
     parentCaller: image.caller,
-    stamp,
+    stamp: committed.stamp,
     ...(forkChild ? { retiresChildContextKey: forkChild.childContextKey } : {}),
     ...(cwdStaged ? { cwdStaged: true } : {}),
   });
@@ -388,7 +427,7 @@ export async function serveSpawn(
       .catch((error) => host.report(error));
   }
   await host.barrier?.("committed");
-  return transport.pid;
+  return committed.transport.pid;
 }
 
 function stageKernelContext(
@@ -450,12 +489,14 @@ function failure(error: unknown): number {
   return -spawnError(error).errno;
 }
 
-/** Undo the prepare turn, then the kernel record, and release the stamp unit last. */
+/** Undo the prepare turn, then the kernel record, and release the active unit last. */
 async function rollback(
   prepared: Prepared,
+  directory: SharedArrayBuffer,
   cloned: boolean,
   stagedContextKey: bigint | undefined,
   sameTask: boolean,
+  armed: ArmedRowRollback | undefined,
   host: OwnerSpawnHost,
 ): Promise<void> {
   try {
@@ -469,20 +510,31 @@ async function rollback(
     } catch (error) {
       host.report(error);
     }
-    if (cloned) {
-      if (sameTask) {
-        const target =
-          stagedContextKey !== undefined
-            ? { contextKey: stagedContextKey }
-            : { pid: prepared.vfsPid };
-        await host.kernel!.retireContext(target).catch((error) => host.report(error));
-      } else {
-        await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
-      }
-    }
+    if (cloned) await unwindKernelContext(prepared, stagedContextKey, sameTask, host);
   } finally {
-    releaseDirectoryStampUnit(prepared.stamp);
+    if (armed) {
+      // Post-arming failure: settle STAMP_WITNESS strictly before freeing the phase-2 row.
+      releaseDirectoryStampUnit(armed.stamp);
+      armed.releaseRow();
+    } else {
+      releaseUnarmedDirectoryActive(directory);
+    }
   }
+}
+
+async function unwindKernelContext(
+  prepared: Prepared,
+  stagedContextKey: bigint | undefined,
+  sameTask: boolean,
+  host: OwnerSpawnHost,
+): Promise<void> {
+  if (!sameTask) {
+    await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
+    return;
+  }
+  const target =
+    stagedContextKey !== undefined ? { contextKey: stagedContextKey } : { pid: prepared.vfsPid };
+  await host.kernel!.retireContext(target).catch((error) => host.report(error));
 }
 
 function releaseTtyTransferQuietly(
@@ -509,14 +561,23 @@ function releaseQuietly(held: HeldPipeReservation, host: OwnerSpawnHost): void {
 function checkSource(image: OwnerImage): ReturnType<typeof directoryState> {
   if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired");
   const state = directoryState(image.handle);
+  checkLiveParent(image, state);
+  return state;
+}
+
+function checkLiveParent(
+  image: OwnerImage,
+  state: ReturnType<typeof directoryState>,
+  settleLifetimes = true,
+): void {
+  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired");
   if (controlLoad(state.imageAdmission) !== image.generation)
     throw fail(ProcessErrno.SRCH, "spawning image is no longer current");
   // Close caller-fatal jobs, including one a paused sweep closed and never signalled.
-  settleDirectoryJobLifetimes(image.root.directory);
+  if (settleLifetimes) settleDirectoryJobLifetimes(image.root.directory);
   if (readOutcome(state.signals.outcome)) throw fail(ProcessErrno.SRCH, "process has exited");
   if (commandTransferFailed(image.commandTransfer))
     throw fail(ProcessErrno.SRCH, "command transfer cleanup failed");
-  return state;
 }
 
 function joinedJob(image: OwnerImage, selector: number) {
@@ -534,7 +595,7 @@ function joinedJob(image: OwnerImage, selector: number) {
 }
 
 /** Turn P. Nothing it takes is visible to process, job or group lookups. */
-function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Prepared {
+function prepare(image: OwnerImage, raw: unknown): Prepared {
   const parent = checkSource(image);
   // Copy and check the whole request before enrolling anything, so no later read can throw.
   const request = checkedRequest(raw);
@@ -580,7 +641,6 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   }
   const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), 1, 1);
   return {
-    stamp,
     pipes: root.pipes,
     ttys: root.ttys,
     request: snapshot,
@@ -961,7 +1021,7 @@ function spawnSignalInit(prepared: Prepared): SpawnSignalInit | undefined {
   };
 }
 
-/** Turn C: recheck, then publish. After the reservation nothing here can fail. */
+/** Turn C: recheck, claim row & arm STAMP_WITNESS, then publish. Zero owner SABs allocated. */
 function commit(
   image: OwnerImage,
   prepared: Prepared,
@@ -969,7 +1029,8 @@ function commit(
   cloned: number[] | undefined,
   staged: StageContextResult | undefined,
   exactPlan: ExactStagePlan | undefined,
-): WorkerProcessTransport {
+  onArmed: (rollback: ArmedRowRollback) => void,
+): { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit } {
   const parent = checkSource(image);
   const existing = joinedJob(image, prepared.request.job);
   const membership = resolveSpawnMembership(
@@ -1001,7 +1062,12 @@ function commit(
     prepared.jobLifetime,
     prepared.processKind,
     membership,
-    spawnSignalInit(prepared),
+    {
+      armWitness: true,
+      onArmed,
+      checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),
+      signalInit: spawnSignalInit(prepared),
+    },
   );
   let resources: unknown[];
   let bindings: WorkerDescriptorBinding[];
@@ -1032,8 +1098,11 @@ function commit(
       Boolean(prepared.request.setsid),
     );
   }
-  const transport: WorkerProcessTransport = {
-    ...reserved,
+  const transport: OwnerLaunchTransport = {
+    kind: reserved.kind,
+    directory: reserved.directory,
+    slot: reserved.slot,
+    pid: reserved.pid,
     generation: 1,
     identity: image.root.identity,
     bindings,
@@ -1045,7 +1114,7 @@ function commit(
     data: { pipeRegistry: image.root.pipeRegistry, ttyTable: { buffer: image.root.ttyTable } },
   };
   initializeCommandExec(transport);
-  return transport;
+  return { transport, stamp: reserved.stamp };
 }
 
 function snapshotRequest(

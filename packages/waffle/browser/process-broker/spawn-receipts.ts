@@ -1,5 +1,15 @@
-import { releaseDirectoryStampUnit } from "../../proc/directory.js";
-import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
+import {
+  directoryState,
+  isCollectedProcess,
+  releaseDirectoryStampUnit,
+  type DirectoryHandle,
+  type DirectoryStampUnit,
+} from "../../proc/directory.js";
+import type {
+  OwnerLaunchPayload,
+  OwnerPresetOutcomePayload,
+  OwnerSpawnLaunchPayload,
+} from "../../proc/owner/spawn.js";
 import {
   committedReservations,
   committedTtyTransfers,
@@ -7,14 +17,23 @@ import {
   type CommittedResource,
   type SpawnAttachment,
 } from "../../proc/owner/attachment.js";
+import { claimOutcome, readOutcome } from "../../proc/outcome.js";
 import {
   attachPipeEndpoint,
   type PipeEndpointHandle,
   type PipeReservation,
 } from "../../proc/pipes.js";
-import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
+import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
+import { describeStartError } from "../../proc/start-diagnostic.js";
+import { startFailure } from "../../proc/start-failure.js";
+import {
+  ProcessErrno,
+  ProcessError,
+  type ProcessExit,
+  type SpawnRequest,
+} from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
@@ -25,6 +44,26 @@ export interface SpawnReceiptsHost {
   template(root: number): FilesystemIdentity | undefined;
   /** False once process admission closed: after a process-owner fault or suspension. */
   open(): boolean;
+  /** Page-side 16-byte lifetime SAB ticketing and initialization. Throws on budget refusal. */
+  allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer;
+  /** Release a ticketed lifetime SAB whose transport was dropped without launching a Worker. */
+  releaseLifetime?(lifetime: SharedArrayBuffer): void;
+  /** Discard a plain descriptor token during no-lifetime fallback or pre-admission drop. */
+  discard?(token: unknown): void;
+  /** Non-fallible attachment-join advance for `FORK_EXIT` / `preset-outcome` payloads. */
+  advanceDisposed?(sourceImage: number, id: number): void;
+  /** 6-step synchronous preset-outcome & no-lifetime fallback bridge. */
+  admitPresetOutcome(
+    handle: DirectoryHandle,
+    outcome: ProcessExit,
+    stamp: DirectoryStampUnit,
+    untrack: () => void,
+    open: () => boolean,
+  ): Promise<void>;
+  /** Retire owner-side process state (pipe registry enrollment and TTY mapping) for a refused spawn. */
+  collectProcess?(pid: number, directory: string): void;
+  /** Route kernel-loss errors during no-lifetime cleanup to the fault fence without confirming. */
+  kernelLost?(error: unknown): void;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -40,7 +79,7 @@ export interface SpawnReceiptsHost {
   /** True once the page registered `pid`: a settled receipt that admitted its child. */
   registered(pid: number): boolean;
   /** The payload's launch attachment; rejects when the page refuses the payload. */
-  join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined>;
+  join(payload: OwnerSpawnLaunchPayload): Promise<SpawnAttachment | undefined>;
   /** The child's endpoint for one reservation, with a lifetime cell charged to it. */
   bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
   /** Drop a reservation that no endpoint owns. */
@@ -61,8 +100,20 @@ interface Waiter {
   reject(error: unknown): void;
 }
 
-interface Received {
-  readonly payload: OwnerLaunchPayload;
+type ExitResult = { readonly exited: true } | { readonly exited: false; readonly error: unknown };
+
+interface FailedFallback {
+  readonly outcome?: ProcessExit;
+  exited: boolean;
+  exiting?: Promise<ExitResult>;
+  admitting?: Promise<void>;
+}
+
+interface SpawnReceived {
+  readonly kind: "spawn";
+  readonly pid: number;
+  readonly payload: OwnerSpawnLaunchPayload;
+  transport?: WorkerProcessTransport;
   /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
   readonly committed: readonly CommittedResource[];
   /**
@@ -72,9 +123,24 @@ interface Received {
   readonly reservations: Set<PipeReservation>;
   /** Unbound TTY transfer holds owned by this receipt until `bind` moves them to resources. */
   readonly ttyTransfers: Set<number>;
+  finalizer?: SpawnFinalizer;
+  failedFallback?: FailedFallback;
+  processCollected: boolean;
   settled?: Promise<void>;
   released: boolean;
+  abandoned: boolean;
 }
+
+interface PresetReceived {
+  readonly kind: "preset-outcome";
+  readonly pid: number;
+  readonly payload: OwnerPresetOutcomePayload;
+  settled?: Promise<void>;
+  released: boolean;
+  abandoned: boolean;
+}
+
+type Received = SpawnReceived | PresetReceived;
 
 function plainTokens(committed: readonly CommittedResource[]): unknown[] {
   const tokens: unknown[] = [];
@@ -82,15 +148,28 @@ function plainTokens(committed: readonly CommittedResource[]): unknown[] {
   return tokens;
 }
 
+function throwFallbackFailures(failures: readonly unknown[]): never {
+  if (failures.length === 1) throw failures[0];
+  throw new AggregateError(failures, "No-lifetime fallback cleanup failed");
+}
+
+function safeParentPid(handle: DirectoryHandle): number {
+  try {
+    return directoryState(handle).parentPid;
+  } catch (error) {
+    if (isCollectedProcess(error)) return 0;
+    throw error;
+  }
+}
+
 /**
- * The page's receipt of owner-committed spawns. From the task that receives a payload until
- * the child is registered or its rejection has settled, the page owns the child's VFS pid
- * and the payload's admission stamp unit, both named in the received set. Every path ends
- * in exactly one stamp release.
+ * The page's receipt of owner-committed spawns and preset-outcome rows. Keyed by process `pid`
+ * from receipt until its finalizer or preset bridge completes or abandons. Every path ends in at
+ * most one `STAMP_WITNESS` settlement.
  */
 export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
-  /** Receipts in progress by process pid, for `admitted`. */
+  /** Receipts in progress by process pid, for `admitted` and `fence`. */
   private readonly byPid = new Map<number, Received>();
   /** Settled receipts of page-hosted parents that no `admitted` call has consumed yet. */
   private readonly settledPids = new Map<number, number>();
@@ -109,37 +188,98 @@ export class SpawnReceipts {
     return this.received.size;
   }
 
+  /** Receipts whose admission is still in flight (before live launch, refusal, or drop). */
+  get pending(): number {
+    return this.byPid.size;
+  }
+
   /** Whether the received set names `pid`: a payload the page holds, admitted or not. */
   knows(pid: number): boolean {
-    return this.byPid.has(pid);
+    return this.byPid.has(pid) || this.received.has(pid);
   }
 
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
+    if (payload.kind === "preset-outcome") {
+      this.receivePreset(payload);
+      return;
+    }
+    this.receiveSpawn(payload);
+  }
+
+  private receivePreset(payload: OwnerPresetOutcomePayload): void {
+    this.host.advanceDisposed?.(payload.sourceImage, payload.id);
+    const pid = payload.handle.pid;
+    const entry: PresetReceived = {
+      kind: "preset-outcome",
+      pid,
+      payload,
+      released: false,
+      abandoned: false,
+    };
+    this.received.set(pid, entry);
+    this.byPid.set(pid, entry);
+    const parentPid = safeParentPid(payload.handle);
+    const remembered = parentPid !== 0 && this.host.remembers(parentPid);
+    const settled = this.host.open()
+      ? this.admitPreset(entry).catch((error: unknown) => this.host.report(error))
+      : this.dropPreset(entry);
+    this.trackSettlement(entry, payload.root, remembered, settled);
+  }
+
+  private receiveSpawn(payload: OwnerSpawnLaunchPayload): void {
     const committed = payload.transport.resources as CommittedResource[];
     // Raw reservations and wire entries are not descriptor tokens; only plain tokens are ready
     // for broker discard before `bind` runs.
     payload.transport.resources = plainTokens(committed);
+    const pid = payload.transport.pid;
     const ttyTransferIds = committedTtyTransfers(committed);
     if (ttyTransferIds.length) this.host.trackTtyTransfers?.(payload.root, ttyTransferIds);
-    const entry: Received = {
+    const entry: SpawnReceived = {
+      kind: "spawn",
+      pid,
       payload,
       committed,
       reservations: new Set(committedReservations(committed)),
       ttyTransfers: new Set(ttyTransferIds),
+      processCollected: false,
       released: false,
+      abandoned: false,
     };
-    const pid = payload.transport.pid;
-    this.received.set(payload.vfsPid, entry);
+    this.received.set(pid, entry);
     this.byPid.set(pid, entry);
-    const remembered = this.host.remembers(workerProcessState(payload.transport).parentPid);
-    const settled = this.host.open()
-      ? this.admit(entry).catch((error: unknown) => this.host.report(error))
-      : this.drop(entry);
+    const parentPid = safeParentPid(payload.transport);
+    const remembered = parentPid !== 0 && this.host.remembers(parentPid);
+    const settled = this.startSpawn(entry);
+    this.trackSettlement(entry, payload.root, remembered, settled);
+  }
+
+  private startSpawn(entry: SpawnReceived): Promise<void> {
+    if (!this.host.open()) return this.dropSpawn(entry).catch(() => {});
+    let lifetime: SharedArrayBuffer;
+    try {
+      lifetime = this.host.allocateLifetime(entry.payload.transport.directory, entry.pid);
+    } catch (error) {
+      return this.admitNoLifetime(entry, error).catch((err: unknown) => this.host.report(err));
+    }
+    // Attach in-place so `ProcessOwnerHost.launchBackings` and `handedOut` keep object identity.
+    const transport = Object.assign(entry.payload.transport, {
+      lifetime,
+    }) as WorkerProcessTransport;
+    entry.transport = transport;
+    return this.admitSpawn(entry, transport).catch((error: unknown) => this.host.report(error));
+  }
+
+  private trackSettlement(
+    entry: Received,
+    root: number,
+    remembered: boolean,
+    settled: Promise<void>,
+  ): void {
     entry.settled = settled.finally(() => {
-      if (this.byPid.get(pid) === entry) this.byPid.delete(pid);
-      const waiters = this.takeWaiters(pid);
-      if (remembered && waiters.length === 0) this.settledPids.set(pid, payload.root);
+      if (this.byPid.get(entry.pid) === entry) this.byPid.delete(entry.pid);
+      const waiters = this.takeWaiters(entry.pid);
+      if (remembered && waiters.length === 0) this.settledPids.set(entry.pid, root);
       for (const waiter of waiters) waiter.resolve();
     });
   }
@@ -176,37 +316,202 @@ export class SpawnReceipts {
   }
 
   /**
-   * Join every receipt in progress, then reap whatever the received set still names. Admission
-   * is closed first, so a receipt that has not attached yet refuses instead of launching. A
-   * registered child leaves the received set before its receipt settles, so join by pid: only
-   * waiters whose child was never received are refused.
+   * Join every receipt in progress, then reap whatever the received set still names. When
+   * `abandon` is true (closed-root fault), synchronously claim `abandoned` on every installed
+   * finalizer BEFORE awaiting `entry.settled` so paused rollbacks finish cleanup without
+   * confirming. Under normal disposal (`abandon = false`), installed finalizers stay owned by
+   * `broker.dispose()`.
    */
-  async fence(): Promise<void> {
+  async fence(abandon = false): Promise<void> {
+    if (abandon) {
+      for (const entry of Array.from(this.received.values())) {
+        entry.abandoned = true;
+        if (entry.kind === "spawn") entry.finalizer?.abandon();
+      }
+    }
     await Promise.allSettled(Array.from(this.byPid.values(), (entry) => entry.settled));
-    await Promise.allSettled(Array.from(this.received.values(), (entry) => this.drop(entry)));
+    const results = await Promise.allSettled(
+      Array.from(this.received.values(), (entry) => this.fenceRemaining(entry, abandon)),
+    );
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     for (const pid of Array.from(this.waiters.keys()))
       for (const waiter of this.takeWaiters(pid)) waiter.reject(closed);
+    this.throwFenceFailures(results);
   }
 
-  private async admit(entry: Received): Promise<void> {
+  private throwFenceFailures(results: readonly PromiseSettledResult<void>[]): void {
+    const failures: unknown[] = [];
+    for (const result of results) {
+      if (result.status === "rejected") failures.push(result.reason);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, "Spawn receipt cleanup failed");
+  }
+
+  private fenceRemaining(entry: Received, abandon: boolean): Promise<void> {
+    if (entry.kind === "preset-outcome") return this.dropPreset(entry);
+    if (entry.finalizer) {
+      if (abandon && entry.finalizer.state === "live") this.untrack(entry);
+      return Promise.resolve();
+    }
+    if (entry.failedFallback) return this.retryFailedFallback(entry, abandon);
+    return this.dropSpawn(entry);
+  }
+
+  private async ensureFallbackExited(
+    entry: SpawnReceived,
+    failed: FailedFallback,
+  ): Promise<ExitResult> {
+    if (failed.exited) return { exited: true };
+    failed.exiting ??= this.exitFallback(entry, entry.abandoned).finally(() => {
+      failed.exiting = undefined;
+    });
+    const result = await failed.exiting;
+    if (result.exited) failed.exited = true;
+    return result;
+  }
+
+  private async retryFailedFallback(entry: SpawnReceived, abandon: boolean): Promise<void> {
+    const failed = entry.failedFallback!;
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+    const exit = await this.ensureFallbackExited(entry, failed);
+    if (!exit.exited) cleanupErrors.push(exit.error);
+    if (cleanupErrors.length > 0) {
+      if (abandon || entry.abandoned) await failed.admitting?.catch(() => {});
+      throwFallbackFailures(cleanupErrors);
+    }
+    if (abandon || entry.abandoned || !this.host.open() || !failed.outcome) {
+      // Abandonment or closed admission suppresses publication once every cleanup step succeeded.
+      if (failed.admitting) await failed.admitting.catch(() => {});
+      this.releaseDroppedLifetime(entry);
+      this.release(entry);
+      return;
+    }
+    failed.admitting ??= this.host
+      .admitPresetOutcome(
+        entry.payload.transport,
+        failed.outcome,
+        entry.payload.stamp,
+        () => this.markSettledAndUntrack(entry),
+        () => this.host.open() && !entry.abandoned,
+      )
+      .finally(() => {
+        failed.admitting = undefined;
+      });
+    await failed.admitting;
+  }
+
+  private async admitPreset(entry: PresetReceived): Promise<void> {
+    const { payload } = entry;
+    await this.host.admitPresetOutcome(
+      payload.handle,
+      payload.outcome,
+      payload.stamp,
+      () => this.markSettledAndUntrack(entry),
+      () => this.host.open() && !entry.abandoned,
+    );
+  }
+
+  /** 0-byte buffer-free no-lifetime fallback when `allocateLifetime` fails (e.g. Safari budget). */
+  private async admitNoLifetime(entry: SpawnReceived, ticketError: unknown): Promise<void> {
+    const { payload } = entry;
+    let finalOutcome: ProcessExit;
+    try {
+      const state = directoryState(payload.transport);
+      claimOutcome(
+        state.signals.outcome,
+        startFailure(ticketError),
+        undefined,
+        describeStartError(ticketError),
+      );
+      finalOutcome = readOutcome(state.signals.outcome) ?? startFailure(ticketError);
+    } catch (error) {
+      const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+      const exit = await this.exitFallback(entry);
+      if (cleanupErrors.length > 0 || !exit.exited)
+        entry.failedFallback = { outcome: startFailure(ticketError), exited: exit.exited };
+      else this.release(entry);
+      if (isCollectedProcess(error)) return;
+      throw error;
+    }
+    const joined = this.host.join(payload);
+    joined.catch(() => {});
+    if (entry.committed.some((resource) => resource.kind === "plain-attached")) {
+      const attachment = await joined.catch(() => undefined);
+      this.collectPlainTokens(entry, attachment);
+    }
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+    const exit = await this.exitFallback(entry);
+    if (cleanupErrors.length > 0 || !exit.exited) {
+      // Keep failed cleanup or filesystem exit reachable for disposal or abandonment retry; never confirm yet.
+      entry.failedFallback = { outcome: finalOutcome, exited: exit.exited };
+      return;
+    }
+    if (entry.abandoned || !this.host.open()) {
+      this.release(entry);
+      return;
+    }
+    await this.host.admitPresetOutcome(
+      payload.transport,
+      finalOutcome,
+      payload.stamp,
+      () => this.markSettledAndUntrack(entry),
+      () => this.host.open() && !entry.abandoned,
+    );
+  }
+
+  private cleanupNoLifetimeResources(entry: SpawnReceived): unknown[] {
+    const reservationErrors = this.releaseReservations(entry);
+    const discarded = this.discardPlain(entry.payload.transport.resources);
+    entry.payload.transport.resources = discarded.remaining;
+    const collectErrors = this.collectNoLifetimeProcess(entry);
+    return reservationErrors.concat(discarded.errors, collectErrors);
+  }
+
+  private collectNoLifetimeProcess(entry: SpawnReceived): unknown[] {
+    if (entry.processCollected || !this.host.collectProcess) return [];
+    try {
+      this.host.collectProcess(entry.pid, workerProcessDirectoryId(entry.payload.transport));
+      entry.processCollected = true;
+      return [];
+    } catch (error) {
+      this.host.report(error);
+      return [error];
+    }
+  }
+
+  private async exitFallback(entry: SpawnReceived, reportOnly = false): Promise<ExitResult> {
+    try {
+      await this.host.filesystem.exitSpawned?.(
+        entry.payload.vfsPid,
+        entry.payload.retiresChildContextKey,
+      );
+      return { exited: true };
+    } catch (error) {
+      if (!reportOnly && this.host.kernelLost) this.host.kernelLost(error);
+      else this.host.report(error);
+      return { exited: false, error };
+    }
+  }
+
+  private async admitSpawn(entry: SpawnReceived, transport: WorkerProcessTransport): Promise<void> {
     const { payload } = entry;
     let staged: StagedSuccessor | undefined;
     let registered = false;
     // A refused attach whose own undo failed: the refusal is the child's start failure, and
     // the undo failure stays this receipt's cleanup failure.
     let failedUndo: { readonly error: unknown } | undefined;
-    const attached = this.attach(payload).then(
+    const attached = this.attach(payload, transport).then(
       (filesystem) => {
         staged = filesystem;
-        payload.transport.data = {
-          ...(payload.transport.data as object | undefined),
+        transport.data = {
+          ...(transport.data as object | undefined),
           filesystem: filesystem.identity,
         };
         // A refusal may have published the transport before its attach settled, and
         // `transportFor` may already have handed it out without this lane. A transport only
         // published, never handed out, keeps its lane private: it returns once the transport goes.
-        if (this.host.handedOut(payload.transport))
+        if (this.host.handedOut(transport))
           this.host.filesystem.exposeProcess?.(filesystem.identity.pid);
       },
       (error: unknown) => {
@@ -240,7 +545,7 @@ export class SpawnReceipts {
       cancelled = true;
       return (undo ??= Promise.allSettled([
         attached.then(
-          () => (registered ? undefined : this.host.rollback(payload.transport.pid, staged!)),
+          () => (registered ? undefined : this.host.rollback(transport.pid, staged!)),
           () => {
             if (failedUndo) throw failedUndo.error;
           },
@@ -254,25 +559,31 @@ export class SpawnReceipts {
       if (cancelled) return;
       const failure = filesystem.status === "rejected" ? filesystem : attachment;
       if (failure.status === "rejected") throw failure.reason;
-      this.bind(entry, attachment.status === "fulfilled" ? attachment.value : undefined);
+      this.bind(entry, transport, attachment.status === "fulfilled" ? attachment.value : undefined);
       bound = true;
     });
     ready.catch(() => {});
-    const parentPid = workerProcessState(payload.transport).parentPid;
+    const parentPid = directoryState(transport).parentPid;
     const request = {
       ...payload.request,
       executable: this.host.executableName(parentPid, payload.request.executable),
     };
     try {
-      await this.host.admit(payload.transport, request, {
+      await this.host.admit(transport, request, {
         attached: ready,
-        open: () => this.host.open(),
+        open: () => this.host.open() && !entry.abandoned,
         rollback,
         registered: () => {
           registered = true;
           staged!.publish();
-          this.release(entry);
+          if (!entry.finalizer) this.release(entry);
         },
+        installFinalizer: (finalizer) => {
+          entry.finalizer = finalizer;
+          if (entry.abandoned) finalizer.abandon();
+        },
+        settleStamp: () => this.settleStamp(entry),
+        untrack: () => this.untrack(entry),
       });
     } catch {
       // The child's start failure is its outcome; the admission already reported it.
@@ -282,16 +593,19 @@ export class SpawnReceipts {
       this.releaseReservations(entry);
       // A refusal the broker settled joined the undo and owns its failure; any other refusal,
       // even one before the attach finished, still undoes that attach here.
-      const joined = undo !== undefined;
+      const joinedUndo = undo !== undefined;
       await rollback().catch((error: unknown) => {
-        if (!joined) this.host.report(error);
+        if (!joinedUndo) this.host.report(error);
       });
-      this.release(entry);
+      if (!entry.finalizer) {
+        this.host.releaseLifetime?.(transport.lifetime);
+        this.release(entry);
+      }
     }
   }
 
   /** Collect plain-attached tokens on early refusal before `bind` so the broker discards them. */
-  private collectPlainTokens(entry: Received, attachment: SpawnAttachment | undefined): void {
+  private collectPlainTokens(entry: SpawnReceived, attachment: SpawnAttachment | undefined): void {
     const entries = attachment?.entries;
     if (!Array.isArray(entries)) return;
     for (let index = 0; index < entry.committed.length; index++) {
@@ -306,8 +620,11 @@ export class SpawnReceipts {
    * lifetime cell. On a failure the endpoints bound so far close and the rest stay raw for
    * the refusal to release; nothing is left in the child's resource list.
    */
-  private bind(entry: Received, attachment: SpawnAttachment | undefined): void {
-    const transport = entry.payload.transport;
+  private bind(
+    entry: SpawnReceived,
+    transport: WorkerProcessTransport,
+    attachment: SpawnAttachment | undefined,
+  ): void {
     const bound: PipeEndpointHandle[] = [];
     try {
       transport.resources = joinSpawnResources(
@@ -340,26 +657,51 @@ export class SpawnReceipts {
     }
   }
 
-  private releaseReservations(entry: Received): void {
-    for (const reservation of entry.reservations) {
-      entry.reservations.delete(reservation);
+  private releaseReservations(entry: SpawnReceived): unknown[] {
+    const errors: unknown[] = [];
+    for (const reservation of Array.from(entry.reservations)) {
       try {
         this.host.releasePipe(reservation);
+        entry.reservations.delete(reservation);
       } catch (error) {
+        errors.push(error);
         this.host.report(error);
       }
     }
-    for (const transferId of entry.ttyTransfers) {
-      entry.ttyTransfers.delete(transferId);
+    for (const transferId of Array.from(entry.ttyTransfers)) {
       try {
         this.host.releaseTtyTransfer(entry.payload.root, transferId);
+        entry.ttyTransfers.delete(transferId);
       } catch (error) {
+        errors.push(error);
         this.host.report(error);
       }
     }
+    return errors;
   }
 
-  private async attach(payload: OwnerLaunchPayload): Promise<StagedSuccessor> {
+  private discardPlain(tokens: readonly unknown[]): {
+    readonly remaining: unknown[];
+    readonly errors: unknown[];
+  } {
+    const remaining: unknown[] = [];
+    const errors: unknown[] = [];
+    for (const token of tokens) {
+      try {
+        this.host.discard?.(token);
+      } catch (error) {
+        remaining.push(token);
+        errors.push(error);
+        this.host.report(error);
+      }
+    }
+    return { remaining, errors };
+  }
+
+  private async attach(
+    payload: OwnerSpawnLaunchPayload,
+    transport: WorkerProcessTransport,
+  ): Promise<StagedSuccessor> {
     const template = this.host.template(payload.root);
     const filesystem = this.host.filesystem;
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
@@ -379,7 +721,7 @@ export class SpawnReceipts {
       ...(payload.retiresChildContextKey !== undefined
         ? { retiresChildContextKey: payload.retiresChildContextKey }
         : {}),
-      ...(payload.cwdStaged ? {} : { cwd: payload.transport.cwd }),
+      ...(payload.cwdStaged ? {} : { cwd: transport.cwd }),
     });
     if (this.host.open()) return staged;
     await staged.rollback().catch((cleanup: unknown) => {
@@ -388,31 +730,50 @@ export class SpawnReceipts {
     throw closed;
   }
 
-  /** A payload the page never admits: drop its pipe holds and its kernel record. */
-  private async drop(entry: Received): Promise<void> {
-    if (entry.released) return;
-    // A dropped payload was never bound: its pipe ends are still raw reservations.
-    this.releaseReservations(entry);
-    try {
-      await this.exit(entry.payload.vfsPid, entry.payload.retiresChildContextKey);
-    } finally {
-      this.release(entry);
-    }
+  private dropPreset(entry: PresetReceived): Promise<void> {
+    this.release(entry);
+    return Promise.resolve();
   }
 
-  private async exit(pid: number, retiresChildContextKey?: bigint): Promise<void> {
-    try {
-      await this.host.filesystem.exitSpawned?.(pid, retiresChildContextKey);
-    } catch (error) {
-      this.host.report(error);
+  /** A payload the page never admits: drop its pipe holds and its kernel record. */
+  private async dropSpawn(entry: SpawnReceived): Promise<void> {
+    if (entry.released) return;
+    entry.abandoned = true;
+    // A dropped payload was never bound: its pipe ends are still raw reservations.
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+    const exit = await this.exitFallback(entry, true);
+    if (!exit.exited) cleanupErrors.push(exit.error);
+    if (cleanupErrors.length > 0) {
+      entry.failedFallback = { exited: exit.exited };
+      throwFallbackFailures(cleanupErrors);
     }
+    this.releaseDroppedLifetime(entry);
+    this.release(entry);
+  }
+
+  private releaseDroppedLifetime(entry: SpawnReceived): void {
+    if (!entry.transport) return;
+    this.host.releaseLifetime?.(entry.transport.lifetime);
+    entry.transport = undefined;
+  }
+
+  private settleStamp(entry: Received): void {
+    if (entry.released) return;
+    entry.released = true;
+    releaseDirectoryStampUnit(entry.payload.stamp);
+  }
+
+  private untrack(entry: Received): void {
+    if (this.received.get(entry.pid) === entry) this.received.delete(entry.pid);
+  }
+
+  private markSettledAndUntrack(entry: Received): void {
+    entry.released = true;
+    this.untrack(entry);
   }
 
   private release(entry: Received): void {
-    if (entry.released) return;
-    entry.released = true;
-    if (this.received.get(entry.payload.vfsPid) === entry)
-      this.received.delete(entry.payload.vfsPid);
-    releaseDirectoryStampUnit(entry.payload.stamp);
+    this.settleStamp(entry);
+    this.untrack(entry);
   }
 }

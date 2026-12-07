@@ -40,11 +40,11 @@ import {
 } from "../proc/owner/lane.js";
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
-import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
-import { checkInheritedDescriptor } from "../proc/supervisor-helpers.js";
+import { checkInheritedDescriptor } from "../proc/supervisor/helpers.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
   WorkerProcessClient,
@@ -1398,10 +1398,10 @@ function createTestOwnerHarness(
   codec: ReturnType<typeof createFilesystemDescriptorCodec>,
   vfsPidStart: number,
 ) {
-  const launches: OwnerLaunchPayload[] = [];
+  const launches: OwnerSpawnLaunchPayload[] = [];
   const owner = new ProcessOwnerService({
     postMessage(msg: OwnerPageMessage) {
-      if (msg.type === "launch") launches.push(msg.payload);
+      if (msg.type === "launch" && msg.payload.kind === "spawn") launches.push(msg.payload);
     },
   });
   const ownerLane = sharedFs.openSpawnLane(() => {});

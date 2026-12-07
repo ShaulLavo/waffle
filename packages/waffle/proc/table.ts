@@ -1,4 +1,5 @@
-import type { ProcessObservationTransfer } from "./observation.js";
+import type { ProcessObservationSource } from "./observation.js";
+import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
 import type { ResolvedExecutable } from "./registry.js";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
@@ -74,7 +75,7 @@ export function createProcessImage(
 export interface ProcessRecord {
   readonly processIdentity: LogicalProcessIdentity;
   readonly processKind: ProcessKind;
-  readonly observation: ProcessObservationTransfer;
+  readonly observation: ProcessObservationSource;
   readonly pid: number;
   readonly parentPid: number;
   controlParent?: number;
@@ -92,6 +93,10 @@ export interface ProcessRecord {
   readonly signalState: ControlCells;
   readonly outcome: OutcomeWord;
   nativeReturn?: () => void;
+  /** One-shot no-Worker finalizer installed for owner-published directory rows. */
+  finalizer?: SpawnFinalizer;
+  /** Direct directory confirmation invoked before quiescentListeners on no-Worker exit. */
+  confirmDirect?: () => void;
   state: "reserved" | "starting" | "running" | "exited";
   result: ProcessExit | null;
   /** Job completion additionally waits for filesystem admission fences. */

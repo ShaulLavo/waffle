@@ -150,7 +150,7 @@ async function fixture(options: FixtureOptions = {}) {
     owner.hold();
     const pid = await request_(input);
     const payload = ownerWorker().payloads.get(pid)!;
-    return { pid, payload, transport: payload.transport };
+    return { pid, payload, transport: payload.transport as WorkerProcessTransport };
   }
   /** Host spawn, awaited until the page registered the child or settled its refusal. */
   async function spawn(input = request) {
@@ -168,7 +168,7 @@ async function fixture(options: FixtureOptions = {}) {
     const payload = ownerWorker().payloads.get(pid)!;
     await owner.deliver();
     await broker.admitted(pid);
-    return { pid, payload, transport: payload.transport };
+    return { pid, payload, transport: payload.transport as WorkerProcessTransport };
   }
   function close() {
     descriptors.dispose();

@@ -1,9 +1,8 @@
 import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
-import { allocateSharedControl } from "../memory/control.ts";
 import { atomicsWaitAsync, isSharedArrayBuffer } from "./intrinsics/host.js";
-import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
+import { rejectWorkerAccess } from "./worker-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
@@ -11,11 +10,17 @@ import {
   collectDirectoryJob,
   directoryProcesses,
   directoryGroups,
+  directoryState,
   findDirectoryJob,
   isCollectedProcess,
+  releaseDirectoryStampUnit,
+  returnDirectoryProcess,
   settleDirectoryJobLifetimes,
+  type DirectoryHandle,
+  type DirectoryStampUnit,
 } from "./directory.js";
-import { controlLoad, controlStore, controlCas, type ControlCells } from "./control.js";
+import { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
+import { controlLoad, controlStore, controlCas } from "./control.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
 import type { ExecutableCwdContext } from "../vfs/types.js";
 import { claimOutcome, readOutcome } from "./outcome.js";
@@ -24,7 +29,7 @@ import {
   type ProcessAdmissionEvent,
   type ProcessAdmissionObserver,
 } from "./admission.js";
-import { pruneSupervisorFatalSignals, requestSignal, type SignalTransport } from "./signals.js";
+import { pruneSupervisorFatalSignals, requestSignal } from "./signals.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -43,65 +48,27 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js";
+import {
+  attemptEach,
+  bindingHandle,
+  closedError,
+  collectUnlessCollected,
+  combineCleanupErrors,
+  confirmDisposedProcess,
+  confirmRejectedDirectory,
+  createBrokerAccesses,
+  loadUnlessCollected,
+  observeSharedOutcome,
+  preselectedReason,
+  sharedJobConsumed,
+  sharedLifetimeState,
+  throwFailures,
+  type BrokerProcessBinding,
+  type RejectedCleanup,
+  type SpawnRefusal,
+} from "./supervisor/worker-broker-helpers.js";
 
-interface SpawnRefusal {
-  readonly error: unknown;
-  /** The refused child's cleanup, started inside the turn that published the refusal. */
-  readonly cleanup: Promise<void>;
-}
-
-function closedError(reason: ProcessAdmissionEvent["reason"]): ProcessError {
-  if (reason === "unknown-parent")
-    return new ProcessError(ProcessErrno.SRCH, "unknown process directory");
-  return new ProcessError(ProcessErrno.SRCH, "process admission is closed");
-}
-
-function preselectedReason(outcome: ProcessExit | null): ProcessAdmissionEvent["reason"] {
-  if (!outcome) return undefined;
-  if (outcome.kind === "exited") return "preselected-exit";
-  if (outcome.kind === "signaled") return "preselected-signal";
-  return "preselected-start-failed";
-}
-
-function observeSharedOutcome(
-  supervisor: ProcessSupervisor,
-  pid: number,
-  signals: SignalTransport,
-): void {
-  const outcome = readOutcome(signals.outcome);
-  if (outcome?.kind === "signaled") {
-    supervisor.defaultSignal(pid, outcome.code);
-    return;
-  }
-  if (outcome?.kind === "start-failed") {
-    supervisor.failStart(pid, { code: outcome.error });
-    return;
-  }
-  if (outcome) {
-    supervisor.exit(pid, outcome.code);
-    return;
-  }
-  const signal = controlLoad(signals.requestedSignal, 0);
-  if (signal) supervisor.observeSignal(pid, signal);
-}
-
-/** Run every teardown step whatever the others throw, and return what they threw, in order. */
-export function attemptEach(steps: readonly (() => unknown)[]): unknown[] {
-  const failures: unknown[] = [];
-  for (const step of steps)
-    try {
-      step();
-    } catch (error) {
-      failures.push(error);
-    }
-  return failures;
-}
-
-/** Throw a single failure as it is, and several as one AggregateError. */
-export function throwFailures(failures: readonly unknown[], message: string): void {
-  if (failures.length > 1) throw new AggregateError(failures, message);
-  if (failures.length) throw failures[0];
-}
+export { attemptEach, throwFailures };
 
 export interface WorkerProcessBrokerOptions {
   /** Reuse the host's supervisor and executable registry, including its legacy Bun children. */
@@ -119,7 +86,13 @@ export interface WorkerProcessBrokerOptions {
   /** Transport admission only; the host owns adapter launch and startup-failure diagnostics. */
   onAdmission?: ProcessAdmissionObserver;
   /** Captures the exact lifetime once the supervisor owns its process record. */
-  nativeReturn?(transport: WorkerProcessTransport): () => void;
+  nativeReturn?(transport: WorkerProcessTransport, deferred?: boolean): () => void;
+  /** Live launch boundary: clear deferred native return on `NativeObservationOwner`. */
+  clearDeferredObservation?(pid: number): void;
+  /** Closed-root abandonment: remove drained `NativeObservationOwner` without writing word 78. */
+  abandonObservation?(pid: number): void;
+  /** Track a no-Worker `SpawnFinalizer` for disposal settlement; returns an untrack callback. */
+  trackNoWorkerFinalizer?(finalizer: SpawnFinalizer): () => void;
   onAdmitted?(transport: WorkerProcessTransport): void;
   beforeAdmit?(transport: WorkerProcessTransport): void;
   transferCleanup?(transport: WorkerProcessTransport, cleanup: () => Promise<void>): Promise<void>;
@@ -158,15 +131,21 @@ export interface SpawnReceipt {
    * kernel record; a rejection is a cleanup failure.
    */
   rollback(): Promise<void>;
-  /** The child is registered: publish its kernel record and release its stamp unit. */
+  /** The child is registered: publish its kernel record. */
   registered(): void;
+  /** Link the universal one-shot finalizer to this receipt before any fallible/awaitable step. */
+  installFinalizer?(finalizer: SpawnFinalizer): void;
+  /** One-shot `STAMP_WITNESS` settlement (`1 -> 0` + `active - 1`). */
+  settleStamp?(): void;
+  /** Remove this receipt from the received map once its finalizer completes or abandons. */
+  untrack?(): void;
 }
 
 /** Page-side admission over an existing supervisor. Spawns arrive from the process owner
  * already committed; guest messages are notices and exec requests.
  */
 export class WorkerProcessBroker {
-  private readonly transports = new Map<number, WorkerProcessTransport>();
+  private readonly bindings = new Map<number, BrokerProcessBinding>();
   private readonly queued = new Map<string, WorkerProcessTransport>();
   /** One root per active directory, not one tombstone per historical process. */
   private readonly directories = new Map<string, WorkerProcessTransport>();
@@ -179,10 +158,7 @@ export class WorkerProcessBroker {
    * generation never confirms a handoff another request owns.
    */
   private readonly execOwners = new Map<number, WorkerProcessTransport>();
-  private readonly rejectedCleanup = new Map<
-    number,
-    { resourcesReleased: boolean; fenced: boolean }
-  >();
+  private readonly rejectedCleanup = new Map<number, RejectedCleanup>();
   private readonly ownedJobs = new Map<string, Promise<void>>();
   private acknowledgingJob?: number;
   private supervisor?: ProcessSupervisor;
@@ -194,58 +170,10 @@ export class WorkerProcessBroker {
   /** Owner-committed spawns from receipt to settlement, including their rejection cleanup. */
   private readonly spawning = new Set<Promise<void>>();
   private readonly heldJobs = new Map<number, number>();
-  private readonly accesses = new WorkerExecutableAccess({
-    active: (sender) => !this.disposed && this.get(sender.pid) !== undefined,
-    check: async (sender, path, cwd, active, onCancel) => {
-      const supervisor = await this.ready();
-      active();
-      const wake = new Int32Array(allocateSharedControl(4));
-      const id = supervisor.accessStart(sender.pid, path, cwd, wake);
-      if (id < 0) return id;
-      let cancelled = false,
-        retired = false;
-      const stop = supervisor.registerRevocation(sender.pid, () =>
-        this.accesses.revoke(sender.pid, workerProcessDirectoryId(sender)),
-      );
-      const retire = () => {
-        if (retired) return;
-        retired = true;
-        try {
-          supervisor.accessCancel(sender.pid, id);
-        } catch (error) {
-          if (
-            !(error instanceof ProcessError) ||
-            (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.BADF)
-          )
-            throw error;
-        } finally {
-          Atomics.add(wake, 0, 1);
-          Atomics.notify(wake, 0);
-        }
-      };
-      onCancel(() => {
-        cancelled = true;
-        retire();
-      });
-      try {
-        for (;;) {
-          const expected = Atomics.load(wake, 0);
-          if (cancelled) return -ProcessErrno.BADF;
-          active();
-          if (supervisor.accessReady(sender.pid, id)) {
-            const result = supervisor.accessTake(sender.pid, id);
-            retired = true;
-            return result;
-          }
-          // No timeout: completion, cancellation and revocation all notify this word.
-          await atomicsWaitAsync(wake, 0, expected).value;
-        }
-      } finally {
-        stop();
-        retire();
-      }
-    },
-  });
+  private readonly accesses = createBrokerAccesses(
+    (sender) => !this.disposed && this.get(sender.pid) !== undefined,
+    () => this.ready(),
+  );
   constructor(private readonly options: WorkerProcessBrokerOptions) {}
   adoptRoot(transport: WorkerProcessTransport): void {
     if (transport.generation !== 1)
@@ -284,22 +212,30 @@ export class WorkerProcessBroker {
     const ownJob = this.sharedJob(state.job);
     if (ownJob && controlLoad(ownJob.group.pending) === 0)
       collectDirectoryJob(root.directory, ownJob.group.slot, state.job);
-    for (const [member, transport] of this.transports) {
-      if (workerProcessDirectoryId(transport) !== directory) continue;
-      this.dropTransport(member);
+    for (const [member, binding] of this.bindings) {
+      if (workerProcessDirectoryId(bindingHandle(binding)) !== directory) continue;
+      this.dropBinding(member);
       this.failedCleanup.delete(member);
     }
     this.directories.delete(directory);
   }
   get(pid: number): WorkerProcessTransport | undefined {
-    return this.transports.get(pid);
+    const binding = this.bindings.get(pid);
+    return binding?.kind === "worker" ? binding.transport : undefined;
   }
-  private setTransport(pid: number, transport: WorkerProcessTransport): void {
-    this.transports.set(pid, transport);
+  hasBinding(pid: number): boolean {
+    return this.bindings.has(pid);
+  }
+  private setTransport(
+    pid: number,
+    transport: WorkerProcessTransport,
+    finalizer?: SpawnFinalizer,
+  ): void {
+    this.bindings.set(pid, { kind: "worker", transport, ...(finalizer ? { finalizer } : {}) });
     this.options.onTransportChanged?.(pid);
   }
-  private dropTransport(pid: number): void {
-    if (!this.transports.delete(pid)) return;
+  private dropBinding(pid: number): void {
+    if (!this.bindings.delete(pid)) return;
     this.options.onTransportChanged?.(pid);
   }
   getIdentity(pid: number, directory?: string): WorkerProcessTransport | undefined {
@@ -324,17 +260,17 @@ export class WorkerProcessBroker {
     const shared = this.sharedJob(job);
     if (shared && controlLoad(shared.group.pending) === 0)
       collectDirectoryJob(shared.root.directory, shared.group.slot, job);
-    for (const [pid, transport] of this.transports) {
-      if (this.transportJob(pid, transport, job) !== job) continue;
-      this.dropTransport(pid);
+    for (const [pid, binding] of this.bindings) {
+      if (this.bindingJob(pid, binding, job) !== job) continue;
+      this.dropBinding(pid);
       this.failedCleanup.delete(pid);
     }
   }
   /** A directly reaped row no longer names its job, but its host record does until pump()
    * removes both. Dropping that transport for another job's reap would orphan the record. */
-  private transportJob(pid: number, transport: WorkerProcessTransport, reaped: number): number {
+  private bindingJob(pid: number, binding: BrokerProcessBinding, reaped: number): number {
     try {
-      return workerProcessState(transport).job;
+      return directoryState(bindingHandle(binding)).job;
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error;
       return this.supervisor?.get(pid)?.job ?? reaped;
@@ -380,11 +316,12 @@ export class WorkerProcessBroker {
           return true;
         });
         const stopChildAccess = supervisor.registerChildAccess((pid, consume) => {
-          const transport = this.transports.get(pid);
-          if (!transport) return true;
+          const binding = this.bindings.get(pid);
+          if (!binding) return true;
+          const handle = bindingHandle(binding);
           try {
-            if (consume) collectDirectoryProcess(transport);
-            else workerProcessState(transport);
+            if (consume) collectDirectoryProcess(handle);
+            else directoryState(handle);
             return true;
           } catch (error) {
             if (!isCollectedProcess(error)) throw error;
@@ -392,10 +329,10 @@ export class WorkerProcessBroker {
           }
         });
         const stopRemove = supervisor.table.onRemove((record) => {
-          const transport = this.transports.get(record.pid);
-          if (!transport || !record.result) return;
+          const binding = this.bindings.get(record.pid);
+          if (!binding || !record.result) return;
           try {
-            collectDirectoryProcess(transport);
+            collectDirectoryProcess(bindingHandle(binding));
           } catch (error) {
             if (
               !(error instanceof ProcessError) ||
@@ -406,7 +343,7 @@ export class WorkerProcessBroker {
               throw error;
             if (error.errno === ProcessErrno.AGAIN) return;
           }
-          this.dropTransport(record.pid);
+          this.dropBinding(record.pid);
           this.failedCleanup.delete(record.pid);
         });
         const stopReap = supervisor.onJobReap((job) => this.reapTransports(job));
@@ -424,9 +361,16 @@ export class WorkerProcessBroker {
   }
   private confirmQuiescentTransport(supervisor: ProcessSupervisor, pid: number): void {
     if (this.disposed) return;
-    const transport = this.transports.get(pid);
-    if (!transport || this.failedCleanup.has(pid)) return;
-    confirmWorkerProcessJob(transport);
+    const binding = this.bindings.get(pid);
+    if (!binding || binding.kind !== "worker" || this.failedCleanup.has(pid)) return;
+    const { transport, finalizer } = binding;
+    if (finalizer && finalizer.state !== "live") {
+      // No-Worker finalizer already confirmed in ProcessRetirement.publish() (or abandoned/failed).
+      if (finalizer.state !== "done") return;
+    } else {
+      confirmWorkerProcessJob(transport);
+      finalizer?.untrackLive();
+    }
     // Disposal may have removed the host process record while its asynchronous
     // fence was pending. Honor that retirement after safe shared confirmation.
     if (supervisor.get(pid)) return;
@@ -435,8 +379,48 @@ export class WorkerProcessBroker {
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
-    this.dropTransport(pid);
+    this.dropBinding(pid);
     this.failedCleanup.delete(pid);
+  }
+  /**
+   * 6-step synchronous preset-outcome & no-lifetime fallback admission: zero Worker, zero SAB,
+   * zero callbacks between Step 2 and Step 5.
+   */
+  async admitPresetOutcome(
+    handle: DirectoryHandle,
+    outcome: ProcessExit,
+    stamp: DirectoryStampUnit,
+    untrack: () => void,
+    open: () => boolean,
+  ): Promise<void> {
+    const supervisor = this.supervisor ?? (await this.ready());
+    if (this.disposed || !open()) {
+      releaseDirectoryStampUnit(stamp);
+      untrack();
+      return;
+    }
+    let admitted: ReturnType<ProcessSupervisor["admitPresetRecord"]>;
+    try {
+      admitted = supervisor.admitPresetRecord(handle, outcome);
+    } catch (error) {
+      releaseDirectoryStampUnit(stamp);
+      untrack();
+      if (isCollectedProcess(error)) return;
+      throw error;
+    }
+    const { record, state } = admitted;
+    this.bindings.set(state.pid, { kind: "preset", handle });
+    returnDirectoryProcess(handle);
+    releaseDirectoryStampUnit(stamp);
+    try {
+      confirmWorkerProcessJob(handle);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+    supervisor.finalizePresetRecord(record);
+    if (!supervisor.get(state.pid)) this.dropBinding(state.pid);
+    this.publishRetirement(state.job);
+    untrack();
   }
   /**
    * A spawn the process owner committed. The child is already published in its directory,
@@ -783,6 +767,29 @@ export class WorkerProcessBroker {
     if (!this.directories.has(workerProcessDirectoryId(transport))) return "unknown-parent";
     return undefined;
   }
+  private createFinalizer(
+    transport: WorkerProcessTransport,
+    pid: number,
+    receipt: SpawnReceipt,
+  ): { readonly finalizer: SpawnFinalizer; readonly publishNativeReturn: () => void } {
+    const publishNativeReturn =
+      this.options.nativeReturn?.(transport, true) ?? captureNativeReturn(transport);
+    let untrackBroker: (() => void) | undefined;
+    const finalizer = new SpawnFinalizer({
+      publishNativeReturn,
+      clearDeferred: () => this.options.clearDeferredObservation?.(pid),
+      abandonObservation: () => this.options.abandonObservation?.(pid),
+      settleStamp: () => receipt.settleStamp?.(),
+      untrack: () => receipt.untrack?.(),
+      onSettled: () => {
+        untrackBroker?.();
+        untrackBroker = undefined;
+      },
+    });
+    untrackBroker = this.options.trackNoWorkerFinalizer?.(finalizer);
+    receipt.installFinalizer?.(finalizer);
+    return { finalizer, publishNativeReturn };
+  }
   /** The second turn, after the attach: synchronous from the recheck to the launch. */
   private registerSpawn(
     transport: WorkerProcessTransport,
@@ -798,10 +805,13 @@ export class WorkerProcessBroker {
     this.pump();
     let codec: WorkerDescriptorCodec | undefined;
     let reason: ProcessAdmissionEvent["reason"] = "admission-failed";
+    let finalizer: SpawnFinalizer | undefined;
     try {
       codec = this.codec(transport);
+      const created = this.createFinalizer(transport, state.pid, receipt);
+      finalizer = created.finalizer;
       // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
-      this.setTransport(state.pid, transport);
+      this.setTransport(state.pid, transport, finalizer);
       reason = "reservation-failed";
       supervisor.reserveAdmittedSpawn(
         state.parentPid,
@@ -809,7 +819,7 @@ export class WorkerProcessBroker {
         {
           pid: state.pid,
           processIdentity: state.processIdentity,
-          nativeReturn: this.options.nativeReturn?.(transport) ?? captureNativeReturn(transport),
+          nativeReturn: created.publishNativeReturn,
           observation: transport,
           job: state.job,
           controlParent: controlLoad(state.controlParent),
@@ -825,9 +835,10 @@ export class WorkerProcessBroker {
           foreground: state.jobForeground,
           jobLifetime: state.jobLifetime,
         },
+        { finalizer, confirmDirect: () => confirmWorkerProcessJob(transport) },
       );
     } catch (error) {
-      return this.refuse(transport, receipt, error, reason, codec);
+      return this.refuse(transport, receipt, error, reason, codec, finalizer);
     }
     try {
       this.options.onAdmitted?.(transport);
@@ -839,7 +850,7 @@ export class WorkerProcessBroker {
       this.registerPipeRevocations(supervisor, state.pid, transport, descriptors);
       receipt.registered();
     } catch (error) {
-      return this.failAdmitted(transport, error, reason, codec, receipt);
+      return this.failAdmitted(transport, error, reason, codec, receipt, finalizer);
     }
     // A kill may have won before admission, including after the parent already exited.
     // start() adopts the shared decision and never launches an already-dead worker.
@@ -861,6 +872,7 @@ export class WorkerProcessBroker {
     reason: ProcessAdmissionEvent["reason"],
     codec: WorkerDescriptorCodec | undefined,
     receipt: SpawnReceipt,
+    finalizer: SpawnFinalizer,
   ): SpawnRefusal {
     this.trace(transport, "rejected", reason);
     const state = workerProcessState(transport);
@@ -869,7 +881,7 @@ export class WorkerProcessBroker {
     this.pendingAdmittedCleanup.add(state.pid);
     this.supervisor!.registerProcessQuiescence(state.pid, ready.promise);
     const cleanup = this.cleanupTransfer(transport, () =>
-      this.rejectAdmitted(transport, error, codec, receipt, ready),
+      this.rejectAdmitted(transport, error, codec, receipt, ready, finalizer),
     );
     cleanup.catch(() => {});
     return { error, cleanup };
@@ -884,14 +896,26 @@ export class WorkerProcessBroker {
     error: unknown,
     reason: ProcessAdmissionEvent["reason"],
     codec?: WorkerDescriptorCodec,
+    existingFinalizer?: SpawnFinalizer,
   ): SpawnRefusal {
     this.trace(transport, "rejected", reason);
     const state = workerProcessState(transport);
-    this.setTransport(state.pid, transport);
+    const finalizer =
+      existingFinalizer ?? this.createFinalizer(transport, state.pid, receipt).finalizer;
+    const rejected: RejectedCleanup = {
+      resourcesReleased: false,
+      fenced: false,
+      discardPending: true,
+      finalizer,
+      transport,
+      job: state.job,
+    };
+    this.rejectedCleanup.set(state.pid, rejected);
+    this.setTransport(state.pid, transport, finalizer);
     this.failedCleanup.add(state.pid);
     claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
     const cleanup = this.cleanupTransfer(transport, () =>
-      this.rejectSpawn(transport, codec, receipt),
+      this.rejectSpawn(transport, codec, receipt, rejected),
     );
     cleanup.catch(() => {});
     return { error, cleanup };
@@ -946,17 +970,17 @@ export class WorkerProcessBroker {
       if (this.heldJobs.has(job.id)) continue;
       supervisor.reconcileCollectedJob(job.id);
     }
-    for (const [pid, transport] of this.transports) {
+    for (const [pid, binding] of this.bindings) {
       const record = supervisor.get(pid);
       try {
-        const state = workerProcessState(transport);
+        const state = directoryState(bindingHandle(binding));
         if (!record || record.result || this.heldJobs.has(record.job)) continue;
         observeSharedOutcome(supervisor, pid, state.signals);
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;
         if (record?.result) supervisor.table.remove(pid);
         if (!record || record.result) {
-          this.dropTransport(pid);
+          this.dropBinding(pid);
           this.failedCleanup.delete(pid);
         }
       }
@@ -969,7 +993,9 @@ export class WorkerProcessBroker {
    * waits, so an unwaited zombie keeps only its identity and exit status. Tokens whose
    * discard failed stay for disposal to retry. */
   private releaseRetiredResources(supervisor: ProcessSupervisor, job: number): void {
-    for (const [pid, transport] of this.transports) {
+    for (const [pid, binding] of this.bindings) {
+      if (binding.kind !== "worker") continue;
+      const transport = binding.transport;
       if (transport.resources.length === 0 || this.failedCleanup.has(pid)) continue;
       const record = supervisor.get(pid);
       if (record?.job !== job || record.retirement?.kind !== "complete") continue;
@@ -1092,6 +1118,7 @@ export class WorkerProcessBroker {
     codec: WorkerDescriptorCodec | undefined,
     receipt: SpawnReceipt,
     ready: { resolve(): void; reject(error: unknown): void },
+    finalizer: SpawnFinalizer,
   ): Promise<void> {
     const state = workerProcessState(transport);
     // Discard is idempotent with imported descriptions released by failStart.
@@ -1099,19 +1126,24 @@ export class WorkerProcessBroker {
       this.discardResources(transport, codec),
     );
     this.pendingAdmittedCleanup.delete(state.pid);
+    const cleanupError = combineCleanupErrors(errors, "Spawn transfer cleanup failed");
     if (errors.length === 0) {
       transport.bindings = [];
       transport.resources = [];
       ready.resolve();
     } else {
       this.failedCleanup.add(state.pid);
-      ready.reject(
-        errors.length === 1
-          ? errors[0]
-          : new AggregateError(errors, "Spawn transfer cleanup failed"),
-      );
+      ready.reject(cleanupError);
     }
     this.supervisor!.failStart(state.pid, error);
+    if (finalizer.state === "abandoned") {
+      if (this.supervisor?.hasPendingRetirement(state.pid)) {
+        for (const err of errors) finalizer.recordAbandonedError(err);
+        return;
+      }
+      finalizer.settleAbandoned(cleanupError);
+      return;
+    }
     if (transport.commandTransfer) this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
   }
   /** An unadmitted child's cleanup, after its refusal was published. */
@@ -1119,33 +1151,106 @@ export class WorkerProcessBroker {
     transport: WorkerProcessTransport,
     codec: WorkerDescriptorCodec | undefined,
     receipt: SpawnReceipt,
+    cleanup: RejectedCleanup,
   ): Promise<void> {
     const state = workerProcessState(transport);
-    const errors = (await this.rollbackAttach(receipt)).concat(
-      this.discardResources(transport, codec),
-    );
-    const cleanup = { resourcesReleased: errors.length === 0, fenced: false };
-    this.rejectedCleanup.set(state.pid, cleanup);
+    const rollbackErrors = await this.rollbackAttach(receipt);
+    if (rollbackErrors.length > 0) cleanup.rollbackFailure = { error: rollbackErrors[0] };
+    const errors = rollbackErrors.concat(this.discardResources(transport, codec));
+    cleanup.discardPending = false;
+    cleanup.resourcesReleased = errors.length === 0;
+    if (cleanup.resourcesReleased) {
+      transport.bindings = [];
+      transport.resources = [];
+    }
+    const cleanupError = combineCleanupErrors(errors, "Spawn transfer cleanup failed");
+    if (cleanup.finalizer.abandoned) {
+      this.finishAbandonedRejected(state.pid, cleanup.finalizer, cleanupError);
+      return;
+    }
     if (transport.commandTransfer) {
-      try {
-        await this.options.quiesce?.(state.pid, transport);
-      } catch (error) {
-        errors.push(error);
-      }
-      this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
-      await this.options.retireRejected?.(transport);
+      await this.fenceRejectedCommand(transport, state.pid, errors, cleanup.finalizer);
     } else {
-      const returned = this.options.nativeReturn?.(transport) ?? captureNativeReturn(transport);
-      await this.options.quiesce?.(state.pid, transport);
-      returned();
+      await this.fenceRejectedNonCommand(transport, state.pid, errors, cleanup.finalizer);
+    }
+    if (cleanup.finalizer.abandoned) {
+      this.finishAbandonedRejected(state.pid, cleanup.finalizer, cleanupError);
+      return;
     }
     cleanup.fenced = true;
-    if (!cleanup.resourcesReleased) return;
-    this.dropTransport(state.pid);
-    this.failedCleanup.delete(state.pid);
-    this.rejectedCleanup.delete(state.pid);
-    confirmRejectedProcess(transport, cleanup);
-    this.publishRetirement(state.job);
+    if (!cleanup.resourcesReleased) {
+      if (this.disposed) cleanup.finalizer.fail(cleanupError);
+      return;
+    }
+    this.finishRejectedProcess(transport, state.pid, state.job, cleanup);
+  }
+  private finishAbandonedRejected(pid: number, finalizer: SpawnFinalizer, error: unknown): void {
+    this.dropBinding(pid);
+    this.failedCleanup.delete(pid);
+    this.rejectedCleanup.delete(pid);
+    finalizer.settleAbandoned(error);
+  }
+  private failOrAbandonRejected(pid: number, finalizer: SpawnFinalizer, error: unknown): void {
+    if (finalizer.abandoned) {
+      this.finishAbandonedRejected(pid, finalizer, error);
+      return;
+    }
+    finalizer.fail(error);
+  }
+  private async fenceRejectedNonCommand(
+    transport: WorkerProcessTransport,
+    pid: number,
+    errors: unknown[],
+    finalizer: SpawnFinalizer,
+  ): Promise<void> {
+    try {
+      await this.options.quiesce?.(pid, transport);
+      await this.options.retireRejected?.(transport);
+    } catch (error) {
+      const failure = combineCleanupErrors(errors.concat(error), "Spawn transfer cleanup failed");
+      this.failOrAbandonRejected(pid, finalizer, failure);
+      throw failure;
+    }
+  }
+  private async fenceRejectedCommand(
+    transport: WorkerProcessTransport,
+    pid: number,
+    errors: unknown[],
+    finalizer: SpawnFinalizer,
+  ): Promise<void> {
+    try {
+      await this.options.quiesce?.(pid, transport);
+    } catch (error) {
+      errors.push(error);
+    }
+    const failure = combineCleanupErrors(errors, "Spawn transfer cleanup failed");
+    if (failure !== undefined) {
+      this.failOrAbandonRejected(pid, finalizer, failure);
+      throw failure;
+    }
+    try {
+      await this.options.retireRejected?.(transport);
+    } catch (error) {
+      this.failOrAbandonRejected(pid, finalizer, error);
+      throw error;
+    }
+  }
+  private finishRejectedProcess(
+    transport: WorkerProcessTransport,
+    pid: number,
+    job: number,
+    cleanup: RejectedCleanup,
+  ): void {
+    const confirm = () => confirmRejectedDirectory(transport);
+    const afterTurn = () => {
+      this.dropBinding(pid);
+      this.failedCleanup.delete(pid);
+      this.rejectedCleanup.delete(pid);
+      this.publishRetirement(job);
+    };
+    if (cleanup.finalizer.state === "disposal")
+      cleanup.finalizer.finishDisposal(confirm, afterTurn);
+    else cleanup.finalizer.finishNormal(confirm, afterTurn);
   }
   /** The receipt's attach rollback, with its failure as a cleanup error. */
   private async rollbackAttach(receipt: SpawnReceipt): Promise<unknown[]> {
@@ -1178,70 +1283,26 @@ export class WorkerProcessBroker {
     this.disposed = true;
     this.heldJobs.clear();
     this.accesses.dispose();
-    const cleanup = new Map<number, { complete: boolean }>();
-    for (const [pid, transport] of this.transports) {
-      const record = this.supervisor?.get(pid);
-      if (!record) continue;
-      const gate = { complete: !this.failedCleanup.has(pid) };
-      cleanup.set(pid, gate);
-      // Exit waiters resolve at the host-work fence even if the embedding immediately
-      // disposes the supervisor and clears its event listeners. Retain shared identity
-      // only, never descriptor tokens, adapter payloads, or the broker itself.
-      const identity: WorkerProcessTransport = {
-        kind: "directory",
-        generation: transport.generation,
-        directory: transport.directory,
-        lifetime: transport.lifetime,
-        identity: transport.identity,
-        slot: transport.slot,
-        pid: transport.pid,
-        bindings: [],
-        resources: [],
-        cwd: transport.cwd,
-      };
-      try {
-        confirmDisposedProcess(
-          this.supervisor!.waitForExit(record.parentPid, pid),
-          identity,
-          gate,
-          this.options.onError,
-        );
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
-    }
-    for (const transport of Array.from(this.transports.values()).concat(
+    const cleanup = new Map<number, { complete: boolean; finalizer?: SpawnFinalizer }>();
+    for (const [pid, binding] of this.bindings) this.prepareDisposalBinding(pid, binding, cleanup);
+    for (const handle of Array.from(this.bindings.values(), bindingHandle).concat(
       Array.from(this.queued.values()),
     )) {
       try {
-        requestSignal(workerProcessState(transport).signals, 9);
+        requestSignal(directoryState(handle).signals, 9);
       } catch (error) {
         if (!(error instanceof ProcessError)) throw error;
       }
     }
     // A listener that throws while the pump drops a transport still leaves the rest of disposal.
     const failures = attemptEach([() => this.pump()]);
-    for (const [pid, transport] of this.transports) {
-      if (transport.resources.length === 0 || this.pendingAdmittedCleanup.has(pid)) {
-        wakeWorkerProcess(transport);
-        continue;
-      }
-      const released = this.discardResources(transport).length === 0;
-      const gate = cleanup.get(pid);
-      if (gate && !released) gate.complete = false;
-      const rejected = this.rejectedCleanup.get(pid);
-      if (rejected) {
-        rejected.resourcesReleased = released;
-        confirmRejectedProcess(transport, rejected);
-      }
-      wakeWorkerProcess(transport);
-    }
+    for (const [pid, binding] of this.bindings) this.disposeBindingResources(pid, binding, cleanup);
     this.rejectedCleanup.clear();
     this.execOwners.clear();
-    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it. A
+    // Through dropBinding, as a reap does, so every holder of a transport's lanes hears it. A
     // listener that throws still leaves every transport dropped and the broker unsubscribed.
     const dropped = attemptEach(
-      Array.from(this.transports.keys(), (pid) => () => this.dropTransport(pid)),
+      Array.from(this.bindings.keys(), (pid) => () => this.dropBinding(pid)),
     );
     this.directories.clear();
     this.failedCleanup.clear();
@@ -1249,6 +1310,128 @@ export class WorkerProcessBroker {
     this.stopListening?.();
     this.stopListening = undefined;
     throwFailures(failures.concat(dropped), "Process transport listeners failed during disposal");
+  }
+  private prepareDisposalBinding(
+    pid: number,
+    binding: BrokerProcessBinding,
+    cleanup: Map<number, { complete: boolean; finalizer?: SpawnFinalizer }>,
+  ): void {
+    if (binding.kind !== "worker") return;
+    const { transport, finalizer } = binding;
+    const record = this.supervisor?.get(pid);
+    if (!record) {
+      if (finalizer?.state === "live") finalizer.untrackLive();
+      else finalizer?.claimDisposal();
+      return;
+    }
+    const claimedDisposal = finalizer?.claimDisposal() ?? false;
+    if (finalizer && !claimedDisposal && finalizer.state !== "live") return;
+    const gate = {
+      complete: !this.failedCleanup.has(pid),
+      finalizer: claimedDisposal ? finalizer : undefined,
+    };
+    cleanup.set(pid, gate);
+    // Exit waiters resolve at the host-work fence even if the embedding immediately
+    // disposes the supervisor and clears its event listeners. Retain shared identity
+    // only, never descriptor tokens, adapter payloads, or the broker itself.
+    const identity: WorkerProcessTransport = {
+      kind: "directory",
+      generation: transport.generation,
+      directory: transport.directory,
+      lifetime: transport.lifetime,
+      identity: transport.identity,
+      slot: transport.slot,
+      pid: transport.pid,
+      bindings: [],
+      resources: [],
+      cwd: transport.cwd,
+    };
+    const supervisor = this.supervisor!;
+    try {
+      confirmDisposedProcess(
+        supervisor.waitForExit(record.parentPid, pid),
+        identity,
+        gate,
+        this.options.onError,
+        claimedDisposal ? finalizer : undefined,
+        claimedDisposal ? () => supervisor.completeDisposedNoWorkerRetirement(pid) : undefined,
+        finalizer?.state === "live" ? finalizer : undefined,
+      );
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      if (claimedDisposal) finalizer?.fail(error);
+      else if (finalizer?.state === "live") finalizer.untrackLive();
+    }
+  }
+  private disposeBindingResources(
+    pid: number,
+    binding: BrokerProcessBinding,
+    cleanup: Map<number, { complete: boolean; finalizer?: SpawnFinalizer }>,
+  ): void {
+    if (binding.kind !== "worker") return;
+    const { transport, finalizer } = binding;
+    const rejected = this.rejectedCleanup.get(pid);
+    if (this.pendingAdmittedCleanup.has(pid) || rejected?.discardPending) {
+      wakeWorkerProcess(transport);
+      return;
+    }
+    const discardErrors = transport.resources.length ? this.discardResources(transport) : [];
+    const discardFailure = combineCleanupErrors(
+      discardErrors,
+      "Process transport disposal discard failed",
+    );
+    const released = discardErrors.length === 0;
+    if (released) {
+      transport.bindings = [];
+      transport.resources = [];
+    }
+    if (finalizer?.state === "abandoned") {
+      this.disposeAbandonedBinding(pid, finalizer, rejected, discardErrors);
+      wakeWorkerProcess(transport);
+      return;
+    }
+    const gate = cleanup.get(pid);
+    if (gate && !released) {
+      gate.complete = false;
+      gate.finalizer?.fail(discardFailure);
+    }
+    if (rejected) this.disposeRejectedBinding(pid, transport, rejected, released, discardFailure);
+    wakeWorkerProcess(transport);
+  }
+  private disposeAbandonedBinding(
+    pid: number,
+    finalizer: SpawnFinalizer,
+    rejected: RejectedCleanup | undefined,
+    discardErrors: readonly unknown[],
+  ): void {
+    if ((rejected && !rejected.fenced) || this.supervisor?.hasPendingRetirement(pid)) {
+      for (const error of discardErrors) finalizer.recordAbandonedError(error);
+      return;
+    }
+    const abandonErrors = rejected?.rollbackFailure
+      ? [rejected.rollbackFailure.error].concat(discardErrors)
+      : discardErrors;
+    finalizer.settleAbandoned(
+      combineCleanupErrors(abandonErrors, "Process transport disposal discard failed"),
+    );
+  }
+  private disposeRejectedBinding(
+    pid: number,
+    transport: WorkerProcessTransport,
+    rejected: RejectedCleanup,
+    released: boolean,
+    discardFailure: unknown,
+  ): void {
+    if (rejected.rollbackFailure) {
+      rejected.finalizer.fail(rejected.rollbackFailure.error);
+      return;
+    }
+    if (!released) {
+      rejected.finalizer.fail(discardFailure);
+      return;
+    }
+    rejected.resourcesReleased = true;
+    if (rejected.fenced) this.finishRejectedProcess(transport, pid, rejected.job, rejected);
   }
   private trace(
     transport: WorkerProcessTransport,
@@ -1270,79 +1453,5 @@ export class WorkerProcessBroker {
     } catch {
       /* Diagnostics never own cleanup. */
     }
-  }
-}
-
-/** A listed directory job can be collected by another worker before its words are read.
- * A collected job is gone, so callers skip it. Every other failure still escapes. */
-function loadUnlessCollected(cells: ControlCells): number | undefined {
-  try {
-    return controlLoad(cells);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return undefined;
-  }
-}
-
-/** A collector publishes its claim (pending -1) before it frees the header, so a claimed job
- * still looks valid until then. Either state means another worker consumed it. */
-function sharedJobConsumed(group: NonNullable<ReturnType<typeof findDirectoryJob>>): boolean {
-  const pending = loadUnlessCollected(group.pending);
-  return pending === undefined || pending < 0;
-}
-
-/** CHILD here means another worker's wait won the collection, which finishes this job too. */
-function collectUnlessCollected(
-  directory: SharedArrayBuffer,
-  group: NonNullable<ReturnType<typeof findDirectoryJob>>,
-): void {
-  try {
-    collectDirectoryJob(directory, group.slot, group.id);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-  }
-}
-
-function sharedLifetimeState(value: number): "independent" | "attached" | "disarmed" | "closing" {
-  if (value === 0) return "independent";
-  if (value === 1) return "attached";
-  if (value === 2) return "disarmed";
-  if (value === 3) return "closing";
-  throw new ProcessError(ProcessErrno.INVAL, "invalid shared job lifetime state");
-}
-
-/** No closure here retains the broker, descriptor tokens, or adapter payloads through a fence. */
-function confirmDisposedProcess(
-  waiting: Promise<unknown>,
-  identity: WorkerProcessTransport,
-  gate: { complete: boolean },
-  onError: WorkerProcessBrokerOptions["onError"],
-): void {
-  void waiting.then(() => {
-    if (!gate.complete) return;
-    try {
-      confirmWorkerProcessJob(identity);
-    } catch (error) {
-      if (isCollectedProcess(error)) return;
-      try {
-        onError?.(error);
-      } catch {
-        /* Diagnostics do not own the fence. */
-      }
-    }
-  });
-}
-
-/** Rejected spawns have no supervisor record; their own cleanup state owns confirmation. */
-function confirmRejectedProcess(
-  transport: WorkerProcessTransport,
-  cleanup: { resourcesReleased: boolean; fenced: boolean },
-): void {
-  if (!cleanup.resourcesReleased || !cleanup.fenced) return;
-  try {
-    controlStore(workerProcessState(transport).confirmed, 0, 1);
-    confirmWorkerProcessJob(transport);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
   }
 }

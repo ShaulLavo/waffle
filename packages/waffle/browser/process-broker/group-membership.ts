@@ -10,7 +10,7 @@ import type { SharedLinkPlan } from "../../link/image.js";
 import type { Headroom } from "../../memory/reservations.js";
 import { controlLoad } from "../../proc/control.js";
 import { directoryProcesses } from "../../proc/directory.js";
-import type { ProcessObservationTransfer } from "../../proc/observation.js";
+import type { ProcessObservationSource } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import {
@@ -30,11 +30,13 @@ import type { RootDirectories } from "./root-directories.js";
 
 interface GroupHost {
   suspended(): boolean;
+  /** True once the process owner Worker is proven stopped AND its authority lane is fenced. */
+  ownerProvenClosed(): boolean;
   controllerNativeStopFor(pid: number): NativeStopHandle | undefined;
   rootStopped(pid: number): void;
   pendingLaunches(): Iterable<{
     readonly acquiring: boolean;
-    readonly observation: ProcessObservationTransfer;
+    readonly observation: ProcessObservationSource;
   }>;
   hasPendingLaunch(pid: number): boolean;
   groupAcquisition(pid: number, key: string): boolean | undefined;
@@ -52,6 +54,7 @@ export class GroupMembership {
     (directory) => this.groupIntentsSettled(directory),
     () => this.settleStopping(),
     (error) => this.host.report(error),
+    (directory) => this.directoryProvenClosed(directory),
   );
 
   constructor(
@@ -64,11 +67,11 @@ export class GroupMembership {
     private readonly host: GroupHost,
   ) {}
 
-  pendingAcquisition(observation: ProcessObservationTransfer): void {
+  pendingAcquisition(observation: ProcessObservationSource): void {
     this.#settledAcquisitions.delete(observationKey(observation));
   }
 
-  acquired(observation: ProcessObservationTransfer): void {
+  acquired(observation: ProcessObservationSource): void {
     this.#settledAcquisitions.add(observationKey(observation));
   }
 
@@ -76,8 +79,16 @@ export class GroupMembership {
     this.groups?.settleStopping();
   }
 
+  retrySeals(): void {
+    this.groups?.settleStopping();
+  }
+
   unsettled(): number {
     return this.groups?.unsettled() ?? 0;
+  }
+
+  unendedGroups(): number {
+    return this.groups?.unended() ?? 0;
   }
 
   closeWatches(): void {
@@ -181,12 +192,28 @@ export class GroupMembership {
     );
   }
 
+  private directoryProvenClosed(directory: SharedArrayBuffer): boolean {
+    if (!this.host.suspended() || !this.host.ownerProvenClosed()) return false;
+    const domain = Atomics.load(new BigInt64Array(directory, 8, 1), 0);
+    const sameDirectory = (source: ProcessObservationSource) =>
+      (source.kind === "directory" || source.kind === "directory-preset") &&
+      Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
+    for (const launch of this.host.pendingLaunches())
+      if (launch.acquiring && sameDirectory(launch.observation)) return false;
+    if (this.preparations.blocksAdmission(sameDirectory)) return false;
+    for (const state of directoryProcesses(directory)) {
+      const key = `directory:${domain}:${state.slot}:${state.pid}`;
+      if (this.host.groupAcquisition(state.pid, key) === true) return false;
+    }
+    return true;
+  }
+
   private groupIntentsSettled(directory: SharedArrayBuffer): boolean {
     const domain = Atomics.load(new BigInt64Array(directory, 8, 1), 0);
     const domainWords = new Uint32Array(directory, 8, 2);
     const lifetimeDomain = `${domainWords[0]}:${domainWords[1]}`;
-    const sameDirectory = (source: ProcessObservationTransfer) =>
-      source.kind === "directory" &&
+    const sameDirectory = (source: ProcessObservationSource) =>
+      (source.kind === "directory" || source.kind === "directory-preset") &&
       Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;

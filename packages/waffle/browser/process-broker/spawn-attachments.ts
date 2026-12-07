@@ -216,6 +216,13 @@ export class AttachmentJoins {
     join.stored.delete(id);
   }
 
+  /** Non-fallible disposition advance (e.g. preset-outcome FORK_EXIT): never rejects or waits. */
+  advanceDisposed(key: number, id: number): void {
+    const join = this.joins.get(key);
+    if (!join) return;
+    this.disposed(join, id);
+  }
+
   private disposed(join: Join, id: number): void {
     if (id > join.disposedThrough) join.disposedThrough = id;
     for (const stored of join.stored.keys()) if (stored < id) join.stored.delete(stored);

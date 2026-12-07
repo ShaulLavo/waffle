@@ -18,7 +18,11 @@ import {
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
 import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
-import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type {
+  OwnerLaunchPayload,
+  OwnerSpawnLaunchPayload,
+  OwnerSpawnStep,
+} from "../proc/owner/spawn.js";
 import { ProcessError, type SpawnRequest } from "../proc/types.js";
 import {
   allocateOwnerRequestArea,
@@ -268,7 +272,7 @@ export class InProcessOwnerWorker {
   readonly fault = new SharedArrayBuffer(4);
   readonly service: ProcessOwnerService;
   /** Every launch payload the owner posted, by child pid. */
-  readonly payloads = new Map<number, OwnerLaunchPayload>();
+  readonly payloads = new Map<number, OwnerSpawnLaunchPayload>();
   private held?: OwnerPageMessage[];
   /** The doorbell the page sent; a test without a page gets its own on first use. */
   private ownDoorbell?: SharedArrayBuffer;
@@ -349,8 +353,9 @@ export class InProcessOwnerWorker {
   }
 
   private toPage(message: OwnerPageMessage): void {
-    if (message.type === "launch")
+    if (message.type === "launch" && message.payload.kind === "spawn") {
       this.payloads.set(message.payload.transport.pid, message.payload);
+    }
     if (this.held && (message.type === "launch" || this.ordersAfterHeld(message))) {
       this.held.push(message);
       return;
@@ -444,6 +449,7 @@ export function payloadPipeReleased(
   pipe: PipeEndpoint | PipeEndpointHandle,
   index = 0,
 ): () => boolean {
+  if (payload.kind !== "spawn") throw new Error("preset-outcome payload carries no pipe resources");
   const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation };
   const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe;
   const shared = new SharedPipe(pipeSharedHandle(handle));

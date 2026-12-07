@@ -23,7 +23,7 @@ import {
 } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
-import { directoryState } from "../proc/directory.js";
+import { createDirectoryLifetime, directoryState } from "../proc/directory.js";
 import { installWorkerBindings } from "../proc/filesystem-codec.js";
 import { exportExactSpawnBindings, prepareExactExec } from "../proc/owner/exact-bindings.js";
 import { finalizeExactStage, planExactStage } from "../proc/owner/exact-stage.js";
@@ -47,7 +47,11 @@ import {
   encodeOwnerTtyOpenpt,
 } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
-import type { OwnerLaunchPayload, OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type {
+  OwnerSpawnLaunchPayload,
+  OwnerSpawnRequest,
+  OwnerSpawnStep,
+} from "../proc/owner/spawn.js";
 import {
   TtyEndpoint,
   decodeTtyEndpointReply,
@@ -240,12 +244,13 @@ async function createExactOwnerHarness(options?: {
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
   const ttyTable = allocateTtyTable();
   const ttyTableView = new TtyTableView(ttyTable);
-  const payloads: OwnerLaunchPayload[] = [];
+  const payloads: OwnerSpawnLaunchPayload[] = [];
   const errors: unknown[] = [];
   const owner = new ProcessOwnerService(
     {
       postMessage: (message: OwnerPageMessage) => {
-        if (message.type === "launch") payloads.push(message.payload);
+        if (message.type === "launch" && message.payload.kind === "spawn")
+          payloads.push(message.payload);
         if (message.type === "fault") errors.push(message.message);
       },
     },
@@ -1328,7 +1333,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
 
       const attachAndBootstrap = async (
-        payload: OwnerLaunchPayload,
+        payload: OwnerSpawnLaunchPayload,
         laneId: number,
         expectRooted: boolean,
       ) => {
@@ -1379,7 +1384,13 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
               slotSab,
               ownerEpoch: h.supervisor.ownerEpoch,
               caller: { ...payload.parentCaller, pid: payload.vfsPid },
-              transport: payload.transport,
+              transport: {
+                ...payload.transport,
+                lifetime: createDirectoryLifetime(
+                  payload.transport.directory,
+                  payload.transport.pid,
+                ),
+              },
             },
             [ch.port2],
           );
@@ -3082,7 +3093,11 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         payload.transport.bindings,
       );
       installWorkerBindings(
-        { ...payload.transport, resources: joined },
+        {
+          ...payload.transport,
+          lifetime: createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
+          resources: joined,
+        },
         descriptors,
         createRuntimeTerminalCodec({ fallback: stubFallback }),
       );
@@ -3379,7 +3394,11 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         payload.transport.bindings,
       );
       installWorkerBindings(
-        { ...payload.transport, resources: joined },
+        {
+          ...payload.transport,
+          lifetime: createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
+          resources: joined,
+        },
         descriptors,
         createRuntimeTerminalCodec({
           fallback: {
@@ -3626,7 +3645,12 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
       );
       const childDescriptors = new DescriptorTable();
       installWorkerBindings(
-        { ...payload.transport, bindings: childBindings, resources: joined },
+        {
+          ...payload.transport,
+          lifetime: createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
+          bindings: childBindings,
+          resources: joined,
+        },
         childDescriptors,
         codec,
       );

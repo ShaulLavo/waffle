@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
-import { takeDirectoryStampUnit } from "../proc/directory.js";
+import {
+  armDirectoryStampUnit,
+  createDirectoryLifetime,
+  stampDirectoryAdmission,
+} from "../proc/directory.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import type { SpawnReceipt } from "../proc/worker-broker.js";
@@ -31,6 +35,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     filesystem,
     template: () => template,
     open: () => open,
+    allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
+    admitPresetOutcome: async () => {},
     async admit(transport, _request, receipt: SpawnReceipt) {
       await receipt.attached;
       receipt.registered();
@@ -55,7 +61,9 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     report: (error) => void errors.push(error),
   });
   const transport = createWorkerProcessTransport({ pid: 2 });
+  stampDirectoryAdmission(transport.directory);
   const payload: OwnerLaunchPayload = {
+    kind: "spawn",
     root: 1,
     transport,
     request: { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] },
@@ -63,7 +71,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     cloned: false,
     parentVfsPid: template.pid,
     parentCaller: template.caller,
-    stamp: takeDirectoryStampUnit(transport.directory),
+    stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
     attachment: false,
     sourceImage: 1,
     id: 1,
@@ -85,6 +93,28 @@ test("a fence never refuses a waiter whose child registered before its receipt s
   revokeVfsIdentity(template);
 });
 
+function receiptHostDefaults() {
+  return {
+    filesystem: {
+      attachSpawned: async () => ({
+        identity: {},
+        kernelFds: [],
+        publish() {},
+        rollback: async () => {},
+      }),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    allocateLifetime: (directory: SharedArrayBuffer, childPid: number) =>
+      createDirectoryLifetime(directory, childPid),
+    admitPresetOutcome: async () => {},
+    executableName: (_parent: number, executable: string) => executable,
+    remembers: () => false,
+    registered: () => false,
+  };
+}
+
 test("a receipt whose second pipe bind throws closes the bound end and releases the raw reservation and TTY transfer", async () => {
   const transport = createWorkerProcessTransport({ capacity: 4 });
   const pid = transport.pid;
@@ -102,23 +132,10 @@ test("a receipt whose second pipe bind throws closes the bound end and releases 
   const pipe = new PipeController({ relay: "manual" });
   const bound = pipe.retain(pid, "read").handle();
   const receipts = new SpawnReceipts({
-    filesystem: {
-      attachSpawned: async () => ({
-        identity: {},
-        kernelFds: [],
-        publish() {},
-        rollback: async () => {},
-      }),
-      exitSpawned: async () => {},
-    } as never,
-    template: () => ({}) as never,
-    open: () => true,
+    ...receiptHostDefaults(),
     admit: async (_transport, _request, receipt) => {
       await receipt.attached;
     },
-    executableName: (_parent, executable) => executable,
-    remembers: () => false,
-    registered: () => false,
     join: async () => ({
       entries: [
         { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
@@ -137,7 +154,9 @@ test("a receipt whose second pipe bind throws closes the bound end and releases 
     handedOut: () => false,
     report: (error) => void reports.push(error),
   });
+  stampDirectoryAdmission(transport.directory);
   receipts.receive({
+    kind: "spawn",
     root: 1,
     transport,
     id: 1,
@@ -148,7 +167,7 @@ test("a receipt whose second pipe bind throws closes the bound end and releases 
     cloned: false,
     parentVfsPid: 1,
     parentCaller: {} as never,
-    stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+    stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
   } as OwnerLaunchPayload);
   await receipts.admitted(pid).catch(() => {});
   const deadline = performance.now() + 2000;
@@ -192,6 +211,8 @@ test("an early refusal while attaching keeps raw reservations off the transport 
     } as never,
     template: () => ({}) as never,
     open: () => true,
+    allocateLifetime: (directory, childPid) => createDirectoryLifetime(directory, childPid),
+    admitPresetOutcome: async () => {},
     admit: async (child, _request, receipt) => {
       // Refused in the first admission turn before attach or join settle.
       const rolling = receipt.rollback();
@@ -217,7 +238,9 @@ test("an early refusal while attaching keeps raw reservations off the transport 
     handedOut: () => false,
     report: (error) => void reports.push(error),
   });
+  stampDirectoryAdmission(transport.directory);
   receipts.receive({
+    kind: "spawn",
     root: 1,
     transport,
     id: 1,
@@ -228,7 +251,7 @@ test("an early refusal while attaching keeps raw reservations off the transport 
     cloned: false,
     parentVfsPid: 1,
     parentCaller: {} as never,
-    stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+    stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
   } as OwnerLaunchPayload);
   await receipts.admitted(pid).catch(() => {});
   // Even if the attachment arrives after rollback, the refused receipt must not bind it.
@@ -259,24 +282,11 @@ test("duplicate plain-attached receipts with held attachment settle through earl
   first.resources = [{ kind: "plain-attached" }];
   duplicate.resources = [{ kind: "plain-attached" }];
   const receipts = new SpawnReceipts({
-    filesystem: {
-      attachSpawned: async () => ({
-        identity: {},
-        kernelFds: [],
-        publish() {},
-        rollback: async () => {},
-      }),
-      exitSpawned: async () => {},
-    } as never,
-    template: () => ({}) as never,
-    open: () => true,
+    ...receiptHostDefaults(),
     admit: async (_child, _request, receipt) => {
       await receipt.rollback();
       throw new Error("refused");
     },
-    executableName: (_parent, executable) => executable,
-    remembers: () => false,
-    registered: () => false,
     join: (payload) => joins.payload(payload.sourceImage!, payload.id!, payload.attachment),
     bindPipe: () => {
       throw new Error("bind must not run");
@@ -287,8 +297,10 @@ test("duplicate plain-attached receipts with held attachment settle through earl
     handedOut: () => false,
     report: (error) => void reports.push(error),
   });
-  const payload = (transport: ReturnType<typeof createWorkerProcessTransport>, vfsPid: number) =>
-    ({
+  const payload = (transport: ReturnType<typeof createWorkerProcessTransport>, vfsPid: number) => {
+    stampDirectoryAdmission(transport.directory);
+    return {
+      kind: "spawn",
       root: 1,
       transport,
       id: 1,
@@ -299,8 +311,9 @@ test("duplicate plain-attached receipts with held attachment settle through earl
       cloned: false,
       parentVfsPid: 1,
       parentCaller: {} as never,
-      stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
-    }) as OwnerLaunchPayload;
+      stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
+    } as OwnerLaunchPayload;
+  };
   receipts.receive(payload(first, 1001));
   receipts.receive(payload(duplicate, 1002));
   joins.releaseAll(new Error("disposed"));

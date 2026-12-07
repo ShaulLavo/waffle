@@ -66,7 +66,7 @@ import {
   type AttachmentPortMessage,
   type SpawnAttachment,
 } from "./owner/attachment.js";
-import { MAX_ACCESS_REQUESTS } from "./access.js";
+import { MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
@@ -144,7 +144,7 @@ import {
   type ExecRequest,
 } from "./types.js";
 
-export { MAX_ACCESS_REQUESTS } from "./access.js";
+export { MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 // Two words: pending=0, complete=1, retired=2; then the signed WASI result.
 // The broker stores the result before publishing complete and the common wake.
 export type WorkerAccessRequest = { id: number; completion: SharedArrayBuffer };
@@ -289,7 +289,9 @@ function reserveRecord(
   initializeCommandExec(scoped);
   return scoped;
 }
-export function workerProcessDirectoryId(transport: WorkerProcessTransport): string {
+export function workerProcessDirectoryId(transport: {
+  readonly directory: SharedArrayBuffer;
+}): string {
   const header = new Uint32ArrayConstructor(transport.directory, 0, 8);
   return `${header[2]}:${header[3]}`;
 }

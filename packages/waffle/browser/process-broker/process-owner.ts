@@ -17,7 +17,7 @@ import type {
   PipeNoticeDisposition,
 } from "../../proc/owner/service.js";
 import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
-import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
+import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
@@ -177,6 +177,9 @@ export class ProcessOwnerHost {
   private kernelFence?: Promise<boolean>;
   private kernelDone = false;
   private exitWatch?: OwnerExitWatch;
+  private hasExitProofSource = false;
+  private ownerExitDeferred?: ReturnType<typeof Promise.withResolvers<void>>;
+  private ownerExitLost?: { readonly error: unknown };
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   /** Structured clones share the backing, but the ledger observes the page's wrapper. */
@@ -188,7 +191,7 @@ export class ProcessOwnerHost {
   private readonly ownerPipes = new Map<number, Map<string, SharedArrayBuffer[]>>();
   /** Root retirement proof for the command-root refund gate. */
   private readonly releasing = new Map<number, ReturnType<typeof Promise.withResolvers<boolean>>>();
-  private readonly launchBackings = new WeakMap<WorkerProcessTransport, LaunchedBacking>();
+  private readonly launchBackings = new WeakMap<object, LaunchedBacking>();
   /** Ledger-aliased buffers retained for a page-sent launch attachment until bound to a transport. */
   private readonly attachmentAliases = new WeakMap<SpawnAttachment, readonly SharedArrayBuffer[]>();
   private nextKey = 1;
@@ -733,6 +736,26 @@ export class ProcessOwnerHost {
     return this.worker === undefined;
   }
 
+  /**
+   * Resolves once the owner Worker is proven exited (or never started). Rejects terminally if
+   * exit proof is lost (`LifetimeAnchors` `onLost`, even while `disposed === true`) or if
+   * `terminate()` succeeded with no armed exit-proof source.
+   */
+  get ownerExitProof(): Promise<void> {
+    if (this.ownerStopped) return Promise.resolve();
+    if (this.ownerExitLost) return Promise.reject(this.ownerExitLost.error);
+    if (this.stopRequested && !this.hasExitProofSource) {
+      const error = new ProcessOwnerFault("process owner exit is unproven");
+      this.ownerExitLost = { error };
+      return Promise.reject(error);
+    }
+    if (!this.ownerExitDeferred) {
+      this.ownerExitDeferred = Promise.withResolvers<void>();
+      void this.ownerExitDeferred.promise.catch(() => {});
+    }
+    return this.ownerExitDeferred.promise;
+  }
+
   /** True once no authority lane was opened, or the kernel acknowledged its fence or stopped. */
   get kernelFenced(): boolean {
     return this.kernelDone || !this.options.kernel || this.kernelLane === undefined;
@@ -788,6 +811,11 @@ export class ProcessOwnerHost {
       this.stopRequested = true;
       this.terminationFailure = undefined;
       this.exitWatch?.lifetime.expectExit();
+      if (this.worker && !this.hasExitProofSource) {
+        const error = new ProcessOwnerFault("process owner exit is unproven");
+        this.ownerExitLost ??= { error };
+        this.ownerExitDeferred?.reject(error);
+      }
     } catch (error) {
       this.terminationFailure = { error };
       this.options.reportStopFailure?.(error);
@@ -797,12 +825,22 @@ export class ProcessOwnerHost {
     }
   }
 
+  private ownerExitProofLost(worker: Worker): void {
+    if (this.worker !== worker) return;
+    const error = new ProcessOwnerFault("process owner exit is unproven");
+    this.ownerExitLost ??= { error };
+    this.ownerExitDeferred?.reject(error);
+    this.enterFault(error);
+  }
+
   private ownerExited(worker: Worker): void {
     if (this.worker !== worker) return;
     this.worker = undefined;
+    this.hasExitProofSource = false;
     this.exitWatch?.lifetime.release();
     this.exitWatch = undefined;
     this.terminationFailure = undefined;
+    this.ownerExitDeferred?.resolve();
     this.releaseKernelLane();
     this.enterFault(new ProcessOwnerFault("process owner Worker exited"));
     this.ownerBackings.clear();
@@ -889,10 +927,7 @@ export class ProcessOwnerHost {
    * Carry a launch attachment's page-charged backing onto `transport`, so the child's image
    * registration and its descendants keep the charge alive while they can still map it.
    */
-  retainAttachmentBacking(
-    transport: WorkerProcessTransport,
-    attachment: SpawnAttachment | undefined,
-  ): void {
+  retainAttachmentBacking(transport: object, attachment: SpawnAttachment | undefined): void {
     if (!attachment) return;
     const aliases = this.attachmentAliases.get(attachment) ?? [];
     if (!aliases.length) return;
@@ -1009,10 +1044,12 @@ export class ProcessOwnerHost {
       this.enterFault(new ProcessOwnerFault(`process owner failed: ${event.message}`));
     };
     // Bun's native close event is dispatched after its Worker realm is destroyed.
-    if (bunWorkers)
-      worker.addEventListener?.("close", (event) => {
+    if (bunWorkers && typeof worker.addEventListener === "function") {
+      this.hasExitProofSource = true;
+      worker.addEventListener("close", (event) => {
         if (event.isTrusted) this.ownerExited(worker);
       });
+    }
     const locks = bunWorkers ? undefined : lifetimeLocks();
     if (locks) {
       const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
@@ -1055,10 +1092,11 @@ export class ProcessOwnerHost {
       return;
     }
     watch.ready = true;
+    this.hasExitProofSource = true;
     watch.lifetime.identify(client);
     watch.lifetime.awaitExit(
       () => this.ownerExited(worker),
-      () => this.enterFault(new ProcessOwnerFault("process owner exit is unproven")),
+      () => this.ownerExitProofLost(worker),
       false,
     );
     if (this.disposed || this.faulted) return;
@@ -1141,7 +1179,7 @@ export class ProcessOwnerHost {
         return;
       case "launch":
         if (this.faulted || this.disposed) return;
-        this.retainInheritedBacking(message.payload);
+        if (message.payload.kind === "spawn") this.retainInheritedBacking(message.payload);
         this.options.launch(message.payload);
         return;
       case "fault":
@@ -1221,7 +1259,7 @@ export class ProcessOwnerHost {
     );
   }
 
-  private retainInheritedBacking(payload: OwnerLaunchPayload): void {
+  private retainInheritedBacking(payload: OwnerSpawnLaunchPayload): void {
     const sourceImage = this.ownerBackings.get(payload.sourceImage);
     // A child launched with page-charged attachment backing passes that hold on to its
     // descendants, and its image registration keeps it until all of its owner turns finish.
