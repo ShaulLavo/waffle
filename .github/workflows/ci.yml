@@ -212,6 +212,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
@@ -240,6 +241,7 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -293,6 +295,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
@@ -326,6 +329,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
@@ -354,6 +358,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/program-notices.ts"
               - "tools/licenses/wasi-libc/**"
@@ -406,6 +411,7 @@ jobs:
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -419,6 +425,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/program-notices.ts"
               - "tools/licenses/wasi-libc/**"
@@ -443,6 +450,7 @@ jobs:
               - "packages/gh/**"
             jq:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -456,6 +464,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/program-notices.ts"
               - "tools/licenses/wasi-libc/**"
@@ -480,6 +489,7 @@ jobs:
               - "packages/curl/**"
             awk:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -493,6 +503,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
@@ -504,6 +515,7 @@ jobs:
               - "packages/awk/**"
             tar:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -517,6 +529,7 @@ jobs:
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-staged-cache*.ts"
               - "tools/program-notices.ts"
               - "tools/licenses/wasi-libc/**"
@@ -1096,6 +1109,11 @@ jobs:
       - run: bun run prepare:package
       - name: Prepare the trusted Bun adapter without rerunning native install scripts
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
+      - uses: ./.github/actions/ubuntu-main-archive
+        if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'
+      - name: Install awk build tools
+        if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
 
       # Shared native toolchains, restored at most once per run.
       - uses: actions/cache@v4
@@ -1349,6 +1367,7 @@ jobs:
         if: needs.artifacts.outputs.search == 'true'
         run: |
           bun run programs:grep
+          node packages/ripgrep/scripts/build-rg.ts --notices
           bun run --cwd packages/ripgrep test:wasi
           pack_output=$(bun run --cwd packages/ripgrep pack)
           printf '%s\n' "$pack_output"
@@ -1433,11 +1452,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/program-staged/awk
           key: ${{ steps.awk-staged-key.outputs.key }}
-      - uses: ./.github/actions/ubuntu-main-archive
-        if: needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit != 'true'
-      - name: Install awk build tools
-        if: needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
       - name: Verify and restore staged awk snapshot
         if: needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit == 'true'
         env:
@@ -1459,6 +1473,7 @@ jobs:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           AWK_SCRATCH_ROOT: ${{ runner.temp }}
         run: |
+          node packages/awk/scripts/notices.ts
           bun run --cwd packages/awk test:source
           bun run --cwd packages/awk test:oracle
           bun run --cwd packages/awk test:wasm
@@ -1538,6 +1553,7 @@ jobs:
       - name: Build and test diffutils
         if: needs.artifacts.outputs.diffutils == 'true'
         run: |
+          bun run --cwd packages/diffutils notices
           bun run --cwd packages/diffutils test:source
           bun run --cwd packages/diffutils test
           bun run --cwd packages/diffutils test:wasi
@@ -1625,6 +1641,7 @@ jobs:
           export PATH="$JQ_NATIVE_DIR:$PATH"
           test "$(command -v jq)" = "$JQ_NATIVE_DIR/jq"
           test "$(jq --version)" = "jq-1.8.2"
+          node packages/jq/scripts/notices.ts
           bun run --cwd packages/jq test:source
           bun run --cwd packages/jq test:oracle
           bun run --cwd packages/jq test
@@ -1686,6 +1703,7 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: |
+          node packages/tar/scripts/notices.ts
           node packages/tar/scripts/test-native.ts
           TAR_CHECK_ARTIFACTS=1 node --test packages/tar/tests/source.test.ts
           bun run --cwd packages/tar typecheck

@@ -7,18 +7,16 @@ import { programBytesIdentity } from "./program-derivation.ts";
 import { programLocaleImplementation, readProgramLocaleProof } from "./program-locales/prepare.ts";
 import { admitProgramPackage } from "./program-package.ts";
 import {
-  isStagedProgramFamily,
-  stagedProgramFamilies,
-  type StagedProgramFamily,
-} from "./program-staged-cache-key.ts";
-import {
   assertExactRegularFiles,
   assertRealDirectory,
   assertRegularFile,
   copyTreeFile,
   isDisjointPath,
+  isStagedProgramFamily,
   sha256,
-} from "./staged-cache-primitives.ts";
+  stagedProgramFamilies,
+  type StagedProgramFamily,
+} from "./staged-cache-snapshot.ts";
 
 export interface RawProgramSpec {
   /** Logical program name matching `dist/<name>-program.json`. */
@@ -42,7 +40,8 @@ export interface FamilySnapshotSpec {
   readonly rawDir: string;
   readonly rawPrograms: readonly RawProgramSpec[];
   readonly usesLocales: boolean;
-  readonly excludeNotices: boolean;
+  /** Generated recipe files excluded from the snapshot and regenerated fresh before pack. */
+  readonly excludedDistFiles: readonly string[];
   readonly recreatePublic: boolean;
   readonly native?: NativeOutputSpec;
 }
@@ -65,7 +64,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     rawDir: ".build/tar/wasm32-wasip1/release",
     rawPrograms: [{ name: "tar", rawFile: "tar.wasm" }],
     usesLocales: false,
-    excludeNotices: false,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt", "dist/tar.source.json"],
     recreatePublic: false,
     native: {
       directory: "packages/tar/.build/native",
@@ -79,7 +78,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     rawDir: ".build/ripgrep/wasm32-wasip1/release",
     rawPrograms: [{ name: "rg", rawFile: "rg.wasm" }],
     usesLocales: false,
-    excludeNotices: false,
+    excludedDistFiles: ["dist/rg.NOTICES.txt"],
     recreatePublic: true,
   },
   diffutils: {
@@ -91,7 +90,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
       { name: "cmp", rawFile: "cmp" },
     ],
     usesLocales: false,
-    excludeNotices: false,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: false,
   },
   jq: {
@@ -100,7 +99,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     rawDir: "packages/jq/.build/jq-build",
     rawPrograms: [{ name: "jq", rawFile: "jq" }],
     usesLocales: false,
-    excludeNotices: false,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: false,
   },
   awk: {
@@ -109,7 +108,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     rawDir: ".build/awk/wasm32-wasip1/release",
     rawPrograms: [{ name: "awk", rawFile: "awk.wasm" }],
     usesLocales: false,
-    excludeNotices: false,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: false,
     native: {
       directory: "packages/awk/.build/native",
@@ -123,7 +122,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     rawDir: ".build/sed/wasm32-wasip1/release",
     rawPrograms: [{ name: "sed", rawFile: "sed.wasm" }],
     usesLocales: true,
-    excludeNotices: true,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: true,
   },
   findutils: {
@@ -135,7 +134,7 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
       { name: "xargs", rawFile: "xargs.wasm" },
     ],
     usesLocales: true,
-    excludeNotices: true,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: true,
   },
 };
@@ -183,20 +182,21 @@ export function familyStagedRecipeFiles(
     Array.isArray(recipe.files) && recipe.files.every((entry) => typeof entry === "string"),
     `${family} package-artifacts.json files must be a string list`,
   );
-  return spec.excludeNotices
-    ? recipe.files.filter((entry) => entry !== "dist/THIRD_PARTY_NOTICES.txt")
-    : Array.from(recipe.files);
+  const excluded = new Set(spec.excludedDistFiles);
+  return recipe.files.filter((entry) => !excluded.has(entry));
 }
 
 function expectedDistFileNames(spec: FamilySnapshotSpec, recipeFiles: readonly string[]): string[] {
+  const excluded = new Set(spec.excludedDistFiles);
   const names = new Set<string>();
   for (const entry of recipeFiles) {
     assert.ok(entry.startsWith("dist/"), `Unexpected non-dist ${spec.family} recipe entry: ${entry}`);
+    assert.ok(
+      !excluded.has(entry),
+      `${spec.family} snapshot must not cache regenerated file: ${entry}`,
+    );
     const rel = entry.slice("dist/".length);
     assert.ok(rel.length > 0 && !rel.includes("/"), `Unexpected nested dist entry: ${entry}`);
-    if (spec.excludeNotices) {
-      assert.notEqual(rel, "THIRD_PARTY_NOTICES.txt", `${spec.family} snapshot must not cache notices`);
-    }
     names.add(rel);
     if (rel.endsWith(".wasm")) {
       names.add(`${rel}.gz`);

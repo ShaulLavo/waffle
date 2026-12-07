@@ -4,6 +4,17 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { programLocaleImplementation } from "./program-locales/prepare.ts";
 import {
+  isStagedProgramFamily,
+  sha256,
+  stagedProgramFamilies,
+  type StagedProgramFamily,
+} from "./staged-cache-snapshot.ts";
+export {
+  isStagedProgramFamily,
+  stagedProgramFamilies,
+  type StagedProgramFamily,
+} from "./staged-cache-snapshot.ts";
+import {
   defaultBuildEnvPattern,
   effectiveBuildEnv,
   extractProgramsProducerRecipe,
@@ -14,7 +25,6 @@ import {
   measureWasiSdk,
   measureWasmOpt,
   requiredEnv,
-  sha256,
   type CargoToolchainFingerprint,
   type CompilerFingerprint,
   type HostToolFingerprint,
@@ -23,22 +33,11 @@ import {
   type WasmOptFingerprint,
 } from "./staged-cache-primitives.ts";
 
-export const stagedProgramFamilies = [
-  "tar",
-  "ripgrep",
-  "diffutils",
-  "jq",
-  "awk",
-  "sed",
-  "findutils",
-] as const;
-
-export type StagedProgramFamily = (typeof stagedProgramFamilies)[number];
-
 export interface FamilyKeySpec {
   readonly family: StagedProgramFamily;
   readonly needsCargo: boolean;
   readonly needsNativeCc: boolean;
+  readonly needsBison: boolean;
   readonly needsCmakeNinja: boolean;
   readonly needsLocales: boolean;
   readonly stepPattern: RegExp;
@@ -54,6 +53,7 @@ export interface FamilyStagedKeyToolchains {
   readonly compiler?: CompilerFingerprint;
   readonly cargo?: CargoToolchainFingerprint;
   readonly cc?: HostToolFingerprint;
+  readonly bison?: HostToolFingerprint;
   readonly cmake?: HostToolFingerprint;
   readonly ninja?: HostToolFingerprint;
   readonly locales?: unknown;
@@ -84,6 +84,7 @@ const sharedBaseInputs: readonly string[] = [
   "tools/program-notices.ts",
   "tools/licenses/wasi-libc",
   "tools/staged-cache-primitives.ts",
+  "tools/staged-cache-snapshot.ts",
   "tools/program-staged-cache-key.ts",
   "tools/program-staged-cache.ts",
   "tools/wasi-command-startup-inventory.ts",
@@ -109,11 +110,13 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
     family: "tar",
     needsCargo: false,
     needsNativeCc: true,
+    needsBison: false,
     needsCmakeNinja: true,
     needsLocales: false,
-    stepPattern: new RegExp(`tar|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(`tar|ubuntu-main-archive|ninja-build|${sharedStepBase}`, "i"),
     requiredAnchors: [
       "setup-tools",
+      "ubuntu-main-archive",
       "wasi-sdk",
       "program-optimizer",
       "build-tar.ts --prepare",
@@ -121,12 +124,16 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
       "build-tar.ts",
       "program-staged-cache.ts populate tar",
     ],
-    trackedInputPaths: sharedBaseInputs.concat(["packages/tar"]),
+    trackedInputPaths: sharedBaseInputs.concat([
+      ".github/actions/ubuntu-main-archive",
+      "packages/tar",
+    ]),
   },
   ripgrep: {
     family: "ripgrep",
     needsCargo: true,
     needsNativeCc: false,
+    needsBison: false,
     needsCmakeNinja: false,
     needsLocales: false,
     stepPattern: new RegExp(`ripgrep|rust-build-cache|rust-toolchain|${sharedStepBase}`, "i"),
@@ -144,57 +151,83 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
     family: "diffutils",
     needsCargo: false,
     needsNativeCc: false,
+    needsBison: false,
     needsCmakeNinja: true,
     needsLocales: false,
-    stepPattern: new RegExp(`diffutils|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(`diffutils|ubuntu-main-archive|ninja-build|${sharedStepBase}`, "i"),
     requiredAnchors: [
       "setup-tools",
+      "ubuntu-main-archive",
       "wasi-sdk",
       "program-optimizer",
       "packages/diffutils prepare:package",
       "program-staged-cache.ts populate diffutils",
     ],
-    trackedInputPaths: sharedBaseInputs.concat(["packages/diffutils"]),
+    trackedInputPaths: sharedBaseInputs.concat([
+      ".github/actions/ubuntu-main-archive",
+      "packages/diffutils",
+    ]),
   },
   jq: {
     family: "jq",
     needsCargo: false,
     needsNativeCc: false,
+    needsBison: false,
     needsCmakeNinja: true,
     needsLocales: false,
-    stepPattern: new RegExp(`\\bjq\\b|packages/jq|jq-staged|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(
+      `\\bjq\\b|packages/jq|jq-staged|ubuntu-main-archive|ninja-build|${sharedStepBase}`,
+      "i",
+    ),
     requiredAnchors: [
       "setup-tools",
+      "ubuntu-main-archive",
       "wasi-sdk",
       "program-optimizer",
       "packages/jq prepare:package",
       "program-staged-cache.ts populate jq",
     ],
-    trackedInputPaths: sharedBaseInputs.concat(["packages/jq"]),
+    trackedInputPaths: sharedBaseInputs.concat([
+      ".github/actions/ubuntu-main-archive",
+      "packages/jq",
+    ]),
   },
   awk: {
     family: "awk",
     needsCargo: false,
     needsNativeCc: true,
+    needsBison: true,
     needsCmakeNinja: false,
     needsLocales: false,
-    stepPattern: new RegExp(`\\bawk\\b|packages/awk|awk-staged|bison|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(
+      `\\bawk\\b|packages/awk|awk-staged|ubuntu-main-archive|bison|${sharedStepBase}`,
+      "i",
+    ),
     requiredAnchors: [
       "setup-tools",
+      "ubuntu-main-archive",
+      "bison",
       "wasi-sdk",
       "program-optimizer",
       "packages/awk prepare:package",
       "program-staged-cache.ts populate awk",
     ],
-    trackedInputPaths: sharedBaseInputs.concat(["packages/awk"]),
+    trackedInputPaths: sharedBaseInputs.concat([
+      ".github/actions/ubuntu-main-archive",
+      "packages/awk",
+    ]),
   },
   sed: {
     family: "sed",
     needsCargo: true,
     needsNativeCc: false,
+    needsBison: false,
     needsCmakeNinja: false,
     needsLocales: true,
-    stepPattern: new RegExp(`\\bsed\\b|packages/sed|sed-staged|rust-build-cache|rust-toolchain|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(
+      `\\bsed\\b|packages/sed|sed-staged|rust-build-cache|rust-toolchain|${sharedStepBase}`,
+      "i",
+    ),
     requiredAnchors: [
       "setup-tools",
       "wasi-sdk",
@@ -211,6 +244,7 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
     family: "findutils",
     needsCargo: true,
     needsNativeCc: false,
+    needsBison: false,
     needsCmakeNinja: false,
     needsLocales: true,
     stepPattern: new RegExp(`findutils|xargs|rust-build-cache|rust-toolchain|${sharedStepBase}`, "i"),
@@ -256,6 +290,7 @@ function measureFamilyToolchains(
     wasmOpt: measureWasmOpt(root, env),
     ...(cargoTool ? { compiler: cargoTool.compiler, cargo: cargoTool.cargo } : {}),
     ...(spec.needsNativeCc ? { cc: measureHostTool("cc", ["--version"], root, env) } : {}),
+    ...(spec.needsBison ? { bison: measureHostTool("bison", ["--version"], root, env) } : {}),
     ...(spec.needsCmakeNinja
       ? {
           cmake: measureHostTool("cmake", ["--version"], root, env),
@@ -264,10 +299,6 @@ function measureFamilyToolchains(
       : {}),
     ...(spec.needsLocales ? { locales: programLocaleImplementation() } : {}),
   };
-}
-
-export function isStagedProgramFamily(value: string): value is StagedProgramFamily {
-  return Object.prototype.hasOwnProperty.call(familyKeySpecs, value);
 }
 
 /** Computes the exact-input staged cache key for one non-Coreutils WASI program family. */

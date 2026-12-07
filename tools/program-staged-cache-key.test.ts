@@ -46,6 +46,7 @@ const syntheticToolchains: FamilyStagedKeyToolchains = {
     effectiveConfig: "",
   },
   cc: { command: "cc", version: "cc 13.3", binarySha256: "cc-sha" },
+  bison: { command: "bison", version: "bison 3.8.2", binarySha256: "bison-sha" },
   cmake: { command: "cmake", version: "cmake 3.31", binarySha256: "cmake-sha" },
   ninja: { command: "ninja", version: "1.13", binarySha256: "ninja-sha" },
   locales: { impl: "v1" },
@@ -107,6 +108,36 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
     expect(changedFile, `${family} file`).not.toBe(base);
     expect(changedEnv, `${family} env`).not.toBe(base);
   }
+
+  const awkBase = programStagedCacheKey("awk", {
+    root: workspaceRoot,
+    env: baseEnv,
+    workflowText: realWorkflow,
+    toolchains: syntheticToolchains,
+    fileHashes: syntheticFiles,
+  });
+  const awkChangedBison = programStagedCacheKey("awk", {
+    root: workspaceRoot,
+    env: baseEnv,
+    workflowText: realWorkflow,
+    toolchains: {
+      ...syntheticToolchains,
+      bison: { command: "bison", version: "bison 3.9.0", binarySha256: "different-bison-sha" },
+    },
+    fileHashes: syntheticFiles,
+  });
+  const awkChangedArchive = programStagedCacheKey("awk", {
+    root: workspaceRoot,
+    env: baseEnv,
+    workflowText: realWorkflow.replace(
+      "- uses: ./.github/actions/ubuntu-main-archive\n        if: needs.artifacts.outputs.awk",
+      "- uses: ./.github/actions/ubuntu-main-archive@v2\n        if: needs.artifacts.outputs.awk",
+    ),
+    toolchains: syntheticToolchains,
+    fileHashes: syntheticFiles,
+  });
+  expect(awkChangedBison).not.toBe(awkBase);
+  expect(awkChangedArchive).not.toBe(awkBase);
 });
 
 test("missing required workflow anchor or runner env fails closed", () => {

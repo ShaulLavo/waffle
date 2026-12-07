@@ -83,6 +83,7 @@ export const coreutilsStagedTrackedInputPaths = [
   "tools/program-symbols.ts",
   "tools/program-package.ts",
   "tools/staged-cache-primitives.ts",
+  "tools/staged-cache-snapshot.ts",
   "tools/wasi-command-startup-inventory.ts",
   "tools/program-locales",
   "packages/program-support",

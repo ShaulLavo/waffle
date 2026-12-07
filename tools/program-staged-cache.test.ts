@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { brotliCompressSync, gzipSync } from "node:zlib";
+import { ensureXargsSysroot } from "../packages/findutils/scripts/xargs-artifact.ts";
 import { programBytesIdentity, transformationSourceIdentity } from "./program-derivation.ts";
 import {
   programOptimizationEnvironment,
@@ -25,11 +28,11 @@ import {
   restoreProgramSnapshot,
   verifyProgramSnapshot,
 } from "./program-staged-cache.ts";
-import type { StagedProgramFamily } from "./program-staged-cache-key.ts";
-import { sha256 } from "./staged-cache-primitives.ts";
+import { sha256, stagedProgramFamilies, type StagedProgramFamily } from "./staged-cache-snapshot.ts";
 
 // Minimal valid WebAssembly module without a name section (`\0asm\x01\0\0\0`).
 const minimalWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const workspaceRoot = resolve(import.meta.dirname, "..");
 
 function withScratch(fn: (root: string) => void): void {
   const root = mkdtempSync(resolve(tmpdir(), "waffle-program-staged-"));
@@ -38,6 +41,41 @@ function withScratch(fn: (root: string) => void): void {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+function makeReceipt(rawBytes: Uint8Array, finalBytes: Uint8Array) {
+  const inputId = programBytesIdentity(rawBytes);
+  const outputId = programBytesIdentity(finalBytes);
+  return {
+    operation: "optimize-and-strip-program",
+    input: inputId,
+    output: outputId,
+    transformer: {
+      commit: "a".repeat(40),
+      ...transformationSourceIdentity(),
+    },
+    operations: [
+      {
+        format: 1,
+        stage: "wasm-opt-before-name-strip",
+        input: inputId,
+        output: outputId,
+        optimizer: {
+          policy: programOptimizationPolicy,
+          version: programOptimizer.version,
+          sha256: programOptimizer.linuxX64Sha256,
+          flags: Array.from(programOptimizationFlags),
+          environment: programOptimizationEnvironment,
+        },
+        producerReceipt: null,
+      },
+      {
+        operation: "strip-wasm-name-sections",
+        input: outputId,
+        output: outputId,
+      },
+    ],
+  };
 }
 
 function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
@@ -57,38 +95,7 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
     if (spec.usesLocales) {
       writeFileSync(`${rawPath}.locales.json`, JSON.stringify({ program: program.name }) + "\n");
     }
-    const inputId = programBytesIdentity(rawBytes);
-    const outputId = programBytesIdentity(minimalWasm);
-    const receipt = {
-      operation: "optimize-and-strip-program",
-      input: inputId,
-      output: outputId,
-      transformer: {
-        commit: "a".repeat(40),
-        ...transformationSourceIdentity(),
-      },
-      operations: [
-        {
-          format: 1,
-          stage: "wasm-opt-before-name-strip",
-          input: inputId,
-          output: outputId,
-          optimizer: {
-            policy: programOptimizationPolicy,
-            version: programOptimizer.version,
-            sha256: programOptimizer.linuxX64Sha256,
-            flags: Array.from(programOptimizationFlags),
-            environment: programOptimizationEnvironment,
-          },
-          producerReceipt: null,
-        },
-        {
-          operation: "strip-wasm-name-sections",
-          input: outputId,
-          output: outputId,
-        },
-      ],
-    };
+    const receipt = makeReceipt(rawBytes, minimalWasm);
     writeFileSync(resolve(distDir, `${program.name}.wasm`), minimalWasm);
     writeFileSync(resolve(distDir, `${program.name}.wasm.gz`), gzipSync(minimalWasm));
     writeFileSync(resolve(distDir, `${program.name}.wasm.br`), brotliCompressSync(minimalWasm));
@@ -98,12 +105,12 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
     );
     artifactFiles.push(`dist/${program.name}.wasm`, `dist/${program.name}-program.json`);
   }
-  if (!spec.excludeNotices) {
-    const noticeName = family === "ripgrep" ? "rg.NOTICES.txt" : "THIRD_PARTY_NOTICES.txt";
-    writeFileSync(resolve(distDir, noticeName), "notices\n");
-    artifactFiles.push(`dist/${noticeName}`);
-  } else {
-    artifactFiles.push("dist/THIRD_PARTY_NOTICES.txt");
+  if (family === "tar" || family === "awk") {
+    writeFileSync(resolve(distDir, `${family}.sizes.json`), JSON.stringify({ ok: true }) + "\n");
+    artifactFiles.push(`dist/${family}.sizes.json`);
+  }
+  for (const excluded of spec.excludedDistFiles) {
+    artifactFiles.push(excluded);
   }
   writeFileSync(
     resolve(pkgRoot, "package-artifacts.json"),
@@ -123,8 +130,8 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
   return { pkgRoot, rawDir, distDir, nativeDir, snapshotDir: resolve(root, "snapshot", family) };
 }
 
-test("populate and restore round-trips C+native, Rust+public, and Rust+locales families cleanly", () => {
-  for (const family of ["tar", "awk", "ripgrep", "diffutils", "jq", "sed", "findutils"] as const) {
+test("populate and restore round-trips all seven families cleanly while excluding notices and regenerated markers", () => {
+  for (const family of stagedProgramFamilies) {
     withScratch((root) => {
       const fixture = seedFamilyWorkspace(root, family);
       const opts = {
@@ -136,6 +143,14 @@ test("populate and restore round-trips C+native, Rust+public, and Rust+locales f
       const populated = populateProgramSnapshot(family, fixture.snapshotDir, opts);
       expect(populated.length, family).toBeGreaterThan(0);
 
+      const spec = familySnapshotSpecs[family];
+      for (const excluded of spec.excludedDistFiles) {
+        const rel = excluded.slice("dist/".length);
+        expect(existsSync(resolve(fixture.snapshotDir, "dist", rel)), `${family} ${excluded}`).toBe(
+          false,
+        );
+      }
+
       // Poison workspace paths with stale files; restore must clear and replace them.
       writeFileSync(resolve(fixture.distDir, "stale.wasm"), "stale");
       writeFileSync(resolve(fixture.rawDir, "stale.tmp"), "stale");
@@ -145,7 +160,6 @@ test("populate and restore round-trips C+native, Rust+public, and Rust+locales f
       expect(existsSync(resolve(fixture.distDir, "stale.wasm"))).toBe(false);
       expect(existsSync(resolve(fixture.rawDir, "stale.tmp"))).toBe(false);
 
-      const spec = familySnapshotSpecs[family];
       if (spec.recreatePublic) {
         const publicDir = resolve(fixture.pkgRoot, "public/programs");
         for (const entry of restored) {
@@ -182,13 +196,13 @@ test("verification fails closed on missing companions, symlinks, raw mismatches,
     writeFileSync(brPath, brBytes);
 
     // 2. Symlink in dist/ fails closed.
-    const noticePath = resolve(fixture.snapshotDir, "dist/THIRD_PARTY_NOTICES.txt");
-    const noticeBytes = readFileSync(noticePath);
-    rmSync(noticePath);
-    symlinkSync(resolve(fixture.snapshotDir, "dist/tar-program.json"), noticePath);
+    const sizesPath = resolve(fixture.snapshotDir, "dist/tar.sizes.json");
+    const sizesBytes = readFileSync(sizesPath);
+    rmSync(sizesPath);
+    symlinkSync(resolve(fixture.snapshotDir, "dist/tar-program.json"), sizesPath);
     expect(() => verifyProgramSnapshot("tar", fixture.snapshotDir, opts)).toThrow(/regular file/);
-    rmSync(noticePath);
-    writeFileSync(noticePath, noticeBytes);
+    rmSync(sizesPath);
+    writeFileSync(sizesPath, sizesBytes);
 
     // 3. Corrupt native receipt hash fails closed.
     const nativeReceipt = resolve(fixture.snapshotDir, "native/tar.json");
@@ -208,22 +222,106 @@ test("verification fails closed on missing companions, symlinks, raw mismatches,
   });
 });
 
-test("verification rejects non-disjoint snapshot directory and notices cached for excludeNotices families", () => {
+test("verification rejects non-disjoint snapshot directories and cached notices or markers in every family", () => {
+  for (const family of stagedProgramFamilies) {
+    withScratch((root) => {
+      const fixture = seedFamilyWorkspace(root, family);
+      const opts = {
+        root: resolve(root, "workspace"),
+        verifier: () => ({}),
+        localeProof: () => ({}),
+      };
+      expect(() =>
+        populateProgramSnapshot(family, resolve(fixture.pkgRoot, "dist/nested"), opts),
+      ).toThrow(/must be disjoint/);
+
+      populateProgramSnapshot(family, fixture.snapshotDir, opts);
+      const excluded = familySnapshotSpecs[family].excludedDistFiles[0]!;
+      const rel = excluded.slice("dist/".length);
+      writeFileSync(resolve(fixture.snapshotDir, "dist", rel), "stale-cached-notice");
+      expect(() => verifyProgramSnapshot(family, fixture.snapshotDir, opts)).toThrow(
+        /inventory mismatch/,
+      );
+    });
+  }
+});
+
+test("warm tar restore plus regenerated notices and source marker matches cold dist inventory", () => {
   withScratch((root) => {
-    const fixture = seedFamilyWorkspace(root, "sed");
+    const fixture = seedFamilyWorkspace(root, "tar");
     const opts = {
       root: resolve(root, "workspace"),
       verifier: () => ({}),
-      localeProof: () => ({}),
     };
-    expect(() =>
-      populateProgramSnapshot("sed", resolve(fixture.pkgRoot, "dist/nested"), opts),
-    ).toThrow(/must be disjoint/);
+    const recipe = JSON.parse(
+      readFileSync(resolve(workspaceRoot, "packages/tar/package-artifacts.json"), "utf8"),
+    ) as { files: string[] };
+    expect(recipe.files).toContain("dist/tar.source.json");
+    expect(recipe.files).toContain("dist/THIRD_PARTY_NOTICES.txt");
 
-    populateProgramSnapshot("sed", fixture.snapshotDir, opts);
-    writeFileSync(resolve(fixture.snapshotDir, "dist/THIRD_PARTY_NOTICES.txt"), "stale");
-    expect(() => verifyProgramSnapshot("sed", fixture.snapshotDir, opts)).toThrow(
-      /inventory mismatch/,
+    // Simulate cold outputs including regenerated notices and tar.source.json.
+    writeFileSync(resolve(fixture.distDir, "THIRD_PARTY_NOTICES.txt"), "notices\n");
+    writeFileSync(resolve(fixture.distDir, "tar.source.json"), '{"schemaVersion":2}\n');
+    const coldFiles = readdirSync(fixture.distDir).toSorted();
+
+    populateProgramSnapshot("tar", fixture.snapshotDir, opts);
+    restoreProgramSnapshot("tar", fixture.snapshotDir, opts);
+    // Warm restore intentionally excludes regenerated notices and tar.source.json.
+    expect(existsSync(resolve(fixture.distDir, "THIRD_PARTY_NOTICES.txt"))).toBe(false);
+    expect(existsSync(resolve(fixture.distDir, "tar.source.json"))).toBe(false);
+
+    // Regenerating notices + source marker before pack produces the exact cold file set.
+    writeFileSync(resolve(fixture.distDir, "THIRD_PARTY_NOTICES.txt"), "notices\n");
+    writeFileSync(resolve(fixture.distDir, "tar.source.json"), '{"schemaVersion":2}\n');
+    expect(readdirSync(fixture.distDir).toSorted()).toEqual(coldFiles);
+  });
+});
+
+test("Node CLI smoke test runs under node without importing Bun", () => {
+  withScratch((root) => {
+    const missing = resolve(root, "missing-snapshot");
+    const missingResult = spawnSync(
+      "node",
+      [resolve(workspaceRoot, "tools/program-staged-cache.ts"), "verify", "tar", missing],
+      { cwd: workspaceRoot, encoding: "utf8" },
     );
+    expect(missingResult.status).not.toBe(0);
+    expect(missingResult.stderr).not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find package 'bun'/);
+    expect(missingResult.stderr).toMatch(/ENOENT/);
+
+    // Verify Node reaches snapshot admission and raw WASI verification on a real snapshot layout.
+    const fixture = seedFamilyWorkspace(root, "tar");
+    const realTarRecipe = readFileSync(
+      resolve(workspaceRoot, "packages/tar/package-artifacts.json"),
+      "utf8",
+    );
+    writeFileSync(resolve(fixture.pkgRoot, "package-artifacts.json"), realTarRecipe);
+    populateProgramSnapshot("tar", fixture.snapshotDir, {
+      root: resolve(root, "workspace"),
+      verifier: () => ({}),
+    });
+    const verifyResult = spawnSync(
+      "node",
+      [resolve(workspaceRoot, "tools/program-staged-cache.ts"), "verify", "tar", fixture.snapshotDir],
+      { cwd: workspaceRoot, encoding: "utf8" },
+    );
+    expect(verifyResult.stderr).not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find package 'bun'/);
+    // Past module load, root/dist inventory checks, and admitProgramPackage into verifyWasiGuest.
+    expect(verifyResult.stderr).toMatch(/memory|WASI|preopen|commandCwd|disassembl|sdk/i);
+  });
+});
+
+test("ensureXargsSysroot invokes locked sysroot preparation even without a pre-restored libc cache", () => {
+  withScratch((root) => {
+    const calls: Array<{ command: string; args: readonly string[]; cwd: string }> = [];
+    ensureXargsSysroot((command, args, options) => {
+      calls.push({ command, args, cwd: options.cwd });
+    }, root);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.command).toBe("flock");
+    expect(calls[0]?.args).toContain("--prepare");
+    expect(calls[0]?.args).toContain(root);
+    expect(calls[0]?.args).toContain(resolve(root, "packages/waffle"));
+    expect(existsSync(resolve(root, ".build/wasi-libc"))).toBe(true);
   });
 });

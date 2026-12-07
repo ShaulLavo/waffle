@@ -2,10 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -21,6 +19,15 @@ import {
   programOptimizationPolicy,
   programReleaseEnvironment,
 } from "./program-optimize.ts";
+import { sha256 } from "./staged-cache-snapshot.ts";
+export {
+  assertExactRegularFiles,
+  assertRealDirectory,
+  assertRegularFile,
+  copyTreeFile,
+  isDisjointPath,
+  sha256,
+} from "./staged-cache-snapshot.ts";
 
 export interface ExecutableFingerprint {
   readonly command: string;
@@ -75,10 +82,6 @@ export interface HostToolFingerprint {
 export const defaultBuildEnvPattern =
   /^(CARGO(?:$|_)|RUSTFLAGS$|RUSTC(?:$|_)|RUSTUP_TOOLCHAIN$|CC$|CFLAGS$|CPPFLAGS$|LDFLAGS$|WASI_SDK_PATH$|WASI_LIBC_JOBS$|WASM_OPT$|BINARYEN_|SOURCE_DATE_EPOCH$)/;
 
-export function sha256(bytes: Uint8Array | string): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
 export function fileSha256(path: string): string {
   return sha256(readFileSync(path));
 }
@@ -90,44 +93,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 export function asRecord(value: unknown, label: string): Record<string, unknown> {
   assert.ok(isRecord(value), `Expected mapping for ${label}`);
   return value;
-}
-
-export function isDisjointPath(first: string, second: string): boolean {
-  const a = resolve(first);
-  const b = resolve(second);
-  return a !== b && !a.startsWith(b + sep) && !b.startsWith(a + sep);
-}
-
-export function assertRealDirectory(path: string, label: string): void {
-  const stat = lstatSync(path);
-  assert.ok(stat.isDirectory(), `${label} must be a real directory: ${path}`);
-}
-
-export function assertRegularFile(path: string, label: string): Buffer {
-  const stat = lstatSync(path);
-  assert.ok(stat.isFile(), `${label} must be a regular file: ${path}`);
-  const bytes = readFileSync(path);
-  assert.ok(bytes.length > 0, `${label} is empty: ${path}`);
-  return bytes;
-}
-
-export function assertExactRegularFiles(
-  directory: string,
-  expected: readonly string[],
-  label: string,
-): void {
-  assertRealDirectory(directory, label);
-  const actual = readdirSync(directory).toSorted();
-  const sortedExpected = expected.toSorted();
-  assert.deepEqual(actual, sortedExpected, `${label} inventory mismatch`);
-  for (const name of actual) {
-    assertRegularFile(resolve(directory, name), `${label} entry ${name}`);
-  }
-}
-
-export function copyTreeFile(source: string, destination: string): void {
-  mkdirSync(dirname(destination), { recursive: true });
-  copyFileSync(source, destination);
 }
 
 function stepText(step: Record<string, unknown>): string {

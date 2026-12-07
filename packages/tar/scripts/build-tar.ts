@@ -24,7 +24,7 @@ import {
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import lock from "../sources.lock.json" with { type: "json" };
-import { generateNotices } from "./notices.ts";
+import { generateNotices, writeSourceMarker } from "./notices.ts";
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
@@ -496,7 +496,7 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
   };
   writeFileSync(resolve(directory, "tar.sizes.json"), JSON.stringify(receipt, null, 2) + "\n");
   generateNotices();
-  copyFileSync(resolve(packageRoot, "sources.lock.json"), resolve(directory, "tar.source.json"));
+  writeSourceMarker();
   return receipt;
 }
 

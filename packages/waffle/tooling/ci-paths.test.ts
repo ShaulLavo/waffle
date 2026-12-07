@@ -1468,6 +1468,7 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(step?.if).toBe("needs.artifacts.outputs.search == 'true'");
   expect(String(step?.run).trim().split("\n")).toEqual([
     "bun run programs:grep",
+    "node packages/ripgrep/scripts/build-rg.ts --notices",
     "bun run --cwd packages/ripgrep test:wasi",
     "pack_output=$(bun run --cwd packages/ripgrep pack)",
     "printf '%s\\n' \"$pack_output\"",
@@ -1666,16 +1667,57 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
 
 test("all seven non-Coreutils WASI program families use exact-input staged caches with post-gate saves", () => {
   const families = [
-    { family: "ripgrep", restoreGate: "search", saveGate: "search" },
-    { family: "sed", restoreGate: "sed", saveGate: "sed" },
-    { family: "diffutils", restoreGate: "diffutils", saveGate: "diffutils" },
-    { family: "jq", restoreGate: "jq", saveGate: "jq" },
-    { family: "awk", restoreGate: "awk", saveGate: "awk" },
-    { family: "tar", restoreGate: "tar", saveGate: "tar" },
-    { family: "findutils", restoreGate: "xargs_or_echo", saveGate: "findutils" },
+    {
+      family: "ripgrep",
+      restoreGate: "search",
+      saveGate: "search",
+      noticeNeedle: "packages/ripgrep/scripts/build-rg.ts --notices",
+    },
+    {
+      family: "sed",
+      restoreGate: "sed",
+      saveGate: "sed",
+      noticeNeedle: "bun run --cwd packages/sed notices",
+    },
+    {
+      family: "diffutils",
+      restoreGate: "diffutils",
+      saveGate: "diffutils",
+      noticeNeedle: "bun run --cwd packages/diffutils notices",
+    },
+    {
+      family: "jq",
+      restoreGate: "jq",
+      saveGate: "jq",
+      noticeNeedle: "packages/jq/scripts/notices.ts",
+    },
+    {
+      family: "awk",
+      restoreGate: "awk",
+      saveGate: "awk",
+      noticeNeedle: "packages/awk/scripts/notices.ts",
+    },
+    {
+      family: "tar",
+      restoreGate: "tar",
+      saveGate: "tar",
+      noticeNeedle: "packages/tar/scripts/notices.ts",
+    },
+    {
+      family: "findutils",
+      restoreGate: "xargs_or_echo",
+      saveGate: "findutils",
+      noticeNeedle: "bun run --cwd packages/findutils notices",
+    },
   ] as const;
 
-  for (const { family, restoreGate, saveGate } of families) {
+  const awkBisonIndex = programsSteps.findIndex((step) => step.name === "Install awk build tools");
+  expect(awkBisonIndex).toBeGreaterThan(0);
+  expect(programsSteps[awkBisonIndex]?.if).toBe(
+    "needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'",
+  );
+
+  for (const { family, restoreGate, saveGate, noticeNeedle } of families) {
     const keyIndex = programsSteps.findIndex((step) => step.id === `${family}-staged-key`);
     const cacheIndex = programsSteps.findIndex((step) => step.id === `${family}-staged`);
     const restoreIndex = programsSteps.findIndex((step) =>
@@ -1684,6 +1726,9 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
     const populateIndex = programsSteps.findIndex((step) =>
       String(step.run ?? "").includes(`tools/program-staged-cache.ts populate ${family}`),
     );
+    const noticeIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(noticeNeedle),
+    );
     const saveIndex = programsSteps.findIndex(
       (step) =>
         step.uses === "actions/cache/save@v4" &&
@@ -1691,10 +1736,14 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
     );
 
     expect(keyIndex, `${family} key`).toBeGreaterThan(0);
+    if (["awk", "diffutils", "jq", "tar"].includes(family)) {
+      expect(awkBisonIndex, `${family} build tools before key`).toBeLessThan(keyIndex);
+    }
     expect(cacheIndex, `${family} cache`).toBeGreaterThan(keyIndex);
     expect(restoreIndex, `${family} restore`).toBeGreaterThan(cacheIndex);
     expect(populateIndex, `${family} populate`).toBeGreaterThan(restoreIndex);
-    expect(saveIndex, `${family} save`).toBeGreaterThan(populateIndex);
+    expect(noticeIndex, `${family} notice`).toBeGreaterThan(populateIndex);
+    expect(saveIndex, `${family} save`).toBeGreaterThan(noticeIndex);
 
     const cacheStep = programsSteps[cacheIndex];
     const cacheWith = record(cacheStep?.with);
@@ -1709,15 +1758,11 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
     expect(programsSteps[populateIndex]?.if).toBe(
       `needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
     );
+    expect(programsSteps[noticeIndex]?.if).toBe(`needs.artifacts.outputs.${saveGate} == 'true'`);
     expect(programsSteps[saveIndex]?.if).toBe(
       `success() && needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
     );
   }
-
-  const awkBison = programsSteps.find((step) => step.name === "Install awk build tools");
-  expect(awkBison?.if).toBe(
-    "needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit != 'true'",
-  );
 });
 
 import "../../../tools/ci-release-coverage.test.ts";
