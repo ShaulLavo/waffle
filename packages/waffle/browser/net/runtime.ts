@@ -7,6 +7,7 @@ import {
   type NetHelperHooks,
   type PreviewConnection,
 } from "./helper.js";
+import { KernelSocketTable } from "./endpoints.js";
 import { CAPACITY } from "./ring.js";
 import type { FileHandle } from "../../core/filesystem.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
@@ -223,6 +224,7 @@ function releaseHelpers(helpers: ReadonlyMap<object, OwnedHelper>): void {
 /** Runtime-only owner. Consumers receive just the frozen network/helper projections. */
 export async function createRuntimeNetwork(assertLive: () => void, attach?: AttachSocketScope) {
   const namespace = await NetNamespace.create(assertLive);
+  const sockets = new KernelSocketTable(namespace);
   const cleanup = new PathCleanup();
   const helpers = new Map<object, OwnedHelper>();
   const runtimeId = crypto.randomUUID();
@@ -317,6 +319,7 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
   });
   return {
     network,
+    sockets,
     fenceListeners: () => namespace.stopListenerObservation(),
     /** Socket cleanup still needs the filesystem after a failed dispose. */
     retained: () => cleanup.retained(),
@@ -325,6 +328,11 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
     async dispose(): Promise<void> {
       namespace.stopListenerObservation();
       const failures: unknown[] = [];
+      try {
+        sockets.dispose();
+      } catch (error) {
+        failures.push(error);
+      }
       try {
         releaseHelpers(helpers);
       } catch (error) {

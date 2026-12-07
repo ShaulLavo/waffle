@@ -17,6 +17,7 @@ import {
 import type {
   DescriptorControl,
   FileHandle,
+  FileStat,
   KernelBinding,
   SlotCacheSnapshot,
 } from "./filesystem.js";
@@ -56,6 +57,10 @@ export interface Stream {
   shutdown?(how: number): number;
   /** Listener-only operation. Returns a new owned socket or negative WASI errno. */
   accept?(flags: number): Stream | number;
+  /** Optional live metadata for character-device streams (matches devfs stat). */
+  stat?(): FileStat;
+  /** Optional best-effort controlling-terminal acquisition after descriptor install succeeds. */
+  acquireControllingTty?(): void;
   close?(): void;
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle;

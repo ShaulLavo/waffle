@@ -1,4 +1,5 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
+import { stampTtyTableBootTimeOnce } from "../core/tty-table-boot.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
@@ -394,6 +395,8 @@ export class SharedFilesystem {
    * to end its parked waits. Disposal reports this, since the final sync may never have run.
    */
   private shutdownLoss: VfsOwnerLostError | undefined;
+  private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>();
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -458,6 +461,7 @@ export class SharedFilesystem {
       VfsWorkerHostClient.createForOwner(
         {
           mounts,
+          devfsBootTimeNs: this.devfsBootTimeNs,
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
@@ -895,6 +899,10 @@ export class SharedFilesystem {
 
   setTtyTable(pid: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return;
+    if (buffer && !this.stampedTtyTables.has(buffer)) {
+      stampTtyTableBootTimeOnce(buffer, this.devfsBootTimeNs);
+      this.stampedTtyTables.add(buffer);
+    }
     void this.host.setTtyTable(pid, buffer).catch(() => {});
   }
 

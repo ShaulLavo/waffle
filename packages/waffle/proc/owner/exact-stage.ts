@@ -67,7 +67,7 @@ const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
 export type ExactStageResource =
   | CommittedResource
   | { readonly kind: "deferred-pipe"; readonly end: WirePipe }
-  | { readonly kind: "deferred-tty"; readonly endpointId: number };
+  | { readonly kind: "deferred-tty"; readonly endpointId: number; readonly viaCtty?: boolean };
 
 /**
  * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted

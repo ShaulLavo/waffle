@@ -23,6 +23,7 @@ import {
 import {
   adoptStdio,
   bindingTargets,
+  createWorkerTtyDeviceOpener,
   installProcessImports,
   processBindingOptions,
   type ExecDescriptorHandoff,
@@ -1340,6 +1341,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         wait,
       });
       installProcessImports(processImports, process.imports, checkActive, observedPoll);
+      wasi.setTtyDeviceOpener(createWorkerTtyDeviceOpener(runtimeProcess, checkActive));
     } else {
       executor.beforeBindings?.(bindingsContext);
       if (done) return;

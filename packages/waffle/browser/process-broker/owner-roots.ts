@@ -470,11 +470,11 @@ export class OwnerRoots {
 
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
-    const key = this.host.registerRoot(transport, template);
     const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
     if (data?.ttyTable?.buffer) {
       this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
     }
+    const key = this.host.registerRoot(transport, template);
     const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
       this.deliverTerminalSignal(transport.pid, targets, signal),
     );

@@ -97,11 +97,12 @@ import {
   type Descriptor,
   type Stream,
 } from "../core/descriptors.js";
+import type { TtyDeviceIdentity } from "../core/filesystem.js";
 import { installWorkerBindings } from "./filesystem-codec.js";
 export { installWorkerBindings } from "./filesystem-codec.js";
 import {
-  createWorkerTtyClientTransport,
-  workerProcessTtyTable,
+  bindWorkerTtyTransport,
+  openWorkerTtyDevice,
   type OwnerTtyClientTransport,
 } from "./tty/client.js";
 export { workerProcessTtyTable } from "./tty/client.js";
@@ -1539,37 +1540,31 @@ export class WorkerProcessClient {
   }
   ttyTransport(): OwnerTtyClientTransport {
     if (this.ttyTransportCache) return this.ttyTransportCache;
-    const tableBuffer = workerProcessTtyTable(this.options.transport);
-    this.ttyTransportCache = createWorkerTtyClientTransport(
-      tableBuffer,
-      () => {
-        const owner = this.options.processOwner;
-        const turns = this.ownerTurns();
-        if (!owner || !turns)
-          throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
-        return {
-          owner,
-          lane: turns.lane,
-          admission: workerProcessState(this.options.transport).imageAdmission,
-          generation: this.options.transport.generation,
-          wake: this.wake,
-          signals: this.signals,
-          checkAlive: () => this.checkAlive(),
-        };
-      },
+    this.ttyTransportCache = bindWorkerTtyTransport(
+      this.options.transport,
+      this.options.processOwner,
+      () => this.ownerTurns()?.lane,
+      workerProcessState(this.options.transport).imageAdmission,
+      this.wake,
+      this.signals,
+      () => this.checkAlive(),
       this.options.allocateShared,
     );
     return this.ttyTransportCache;
   }
-  ttyOpenpt(callerPid: number, flags: number): TtyEndpoint {
+  private admitTty(callerPid: number): OwnerTtyClientTransport {
     this.admit();
     if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
-    return this.ttyTransport().openpt(flags);
+    return this.ttyTransport();
+  }
+  ttyOpenpt(callerPid: number, flags: number): TtyEndpoint {
+    return this.admitTty(callerPid).openpt(flags);
   }
   ttyOpenPeer(callerPid: number, masterEndpointId: number, flags: number): TtyEndpoint {
-    this.admit();
-    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
-    return this.ttyTransport().openPeer(masterEndpointId, flags);
+    return this.admitTty(callerPid).openPeer(masterEndpointId, flags);
+  }
+  ttyOpenDevice(callerPid: number, device: TtyDeviceIdentity, flags: number): TtyEndpoint {
+    return openWorkerTtyDevice(this.admitTty(callerPid), device, flags);
   }
   private report(error: unknown): void {
     try {

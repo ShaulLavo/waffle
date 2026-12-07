@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { OutboundSocket } from "../../waffle/browser/net/outbound-socket.js";
+import { OutboundSocket, ringOutboundSink } from "../../waffle/browser/net/outbound-socket.js";
 import { createRing, RingReader, RingWriter } from "../../waffle/browser/net/ring.js";
 import { Kind, AGAIN } from "../../waffle/browser/net/protocol.js";
 import { clientFlow } from "../src/tcp-client-flow.js";
@@ -57,7 +57,11 @@ function fixture(kind: FrameTransport["kind"], window: number) {
   const ring = createRing();
   const writer = new RingWriter(ring);
   const reader = new RingReader(ring);
-  const helper = new OutboundSocket(1, { host: "fixture.example", port: 80 }, writer, () => {});
+  const helper = new OutboundSocket(
+    { host: "fixture.example", port: 80 },
+    ringOutboundSink(1, writer),
+    () => {},
+  );
   let settled = 0;
   const sink = connection.stream.writable.getWriter();
   helper.start(async () => ({

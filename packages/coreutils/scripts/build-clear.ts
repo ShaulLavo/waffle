@@ -32,12 +32,9 @@ import { stageFamilyPrograms } from "./build-family.ts";
 
 export const clearSourceLock = clearProvenance;
 
-const recipeVersion = "ncurses-6.6-clear-v2";
+const recipeVersion = "ncurses-6.6-clear-v3";
 const scriptPath = fileURLToPath(import.meta.url);
-const clearRoot = resolve(packageRoot, "clear");
-const compatDirectory = resolve(clearRoot, "compat");
 const patchPath = resolve(packageRoot, clearSourceLock.localFiles.patch.path);
-const termiosPath = resolve(packageRoot, clearSourceLock.localFiles.termiosShim.path);
 const licensePath = resolve(packageRoot, clearSourceLock.license.localPath);
 const cacheRoot = resolve(workspaceRoot, ".build/clear");
 const cachedArchivePath = resolve(cacheRoot, "ncurses-6.6.tar.gz");
@@ -111,11 +108,6 @@ export function verifyClearSourceFiles(): void {
     fileSha256(patchPath),
     clearSourceLock.localFiles.patch.sha256,
     clearSourceLock.localFiles.patch.path,
-  );
-  assert.equal(
-    fileSha256(termiosPath),
-    clearSourceLock.localFiles.termiosShim.sha256,
-    clearSourceLock.localFiles.termiosShim.path,
   );
 }
 
@@ -460,7 +452,6 @@ function clearWasiEnvironment(
     NM: resolve(config.sdk, "bin/llvm-nm"),
     CFLAGS: [
       targetFlags,
-      `-I${compatDirectory}`,
       "-Oz",
       "-D_WASI_EMULATED_SIGNAL",
       "-D_WASI_EMULATED_GETPID",
@@ -468,13 +459,10 @@ function clearWasiEnvironment(
     ]
       .concat(config.cFlags)
       .join(" "),
-    CPPFLAGS: `-I${compatDirectory}`,
+    CPPFLAGS: targetFlags,
     LDFLAGS: ldflags,
     MAKEFLAGS: "",
     TMPDIR: paths.work,
-    ac_cv_header_termios_h: "yes",
-    ac_cv_func_tcgetattr: "yes",
-    ac_cv_func_tcsetattr: "yes",
   };
 }
 

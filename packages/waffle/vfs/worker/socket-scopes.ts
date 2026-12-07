@@ -1,9 +1,10 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
-import type { RetainedDirRef } from "../engine-helpers.js";
+import type { RetainedDirRef, SocketNodeIdentity } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import type { KernelProcessTable } from "../kernel/process-table.js";
+import type { KernelProcessState, KernelProcessTable } from "../kernel/process-table.js";
+import { ACCESS_WRITE } from "../permissions.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { PATH_MAX, type CallerContext, type InodeId, type MountId } from "../types.js";
 import {
@@ -13,6 +14,8 @@ import {
   ENOTCAPABLE as WASI_ENOTCAPABLE,
 } from "../../core/control/errno.js";
 import { posixToWasiErrno } from "../wasi/errno-map.js";
+import type { HandledRequest } from "./page-replies.js";
+import type { KernelWorkerRequest, PosixBoundSocketPath, PosixSocketKey } from "./protocol.js";
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
@@ -43,8 +46,29 @@ export interface BoundScopeSocket {
     readonly parent: number;
     readonly ino: number;
     readonly parentIno: number;
+    readonly mountKey: number;
   };
   readonly name: string;
+}
+
+function validatePosixSocketPath(rawPath: string): Uint8Array {
+  if (rawPath.length === 0) throw new VfsErrnoError(Errno.ENOENT, "Empty socket pathname");
+  if (rawPath.includes("\0")) throw new VfsErrnoError(Errno.EINVAL, "NUL byte in socket pathname");
+  const bytes = encodeBytePath(rawPath);
+  if (bytes.byteLength > PATH_MAX) {
+    throw new VfsErrnoError(Errno.ENAMETOOLONG, "Socket pathname exceeds PATH_MAX");
+  }
+  return bytes;
+}
+
+function contextHoldsDirectory(proc: KernelProcessState, mountId: MountId, ino: InodeId): boolean {
+  for (const entry of proc.fds.listEntries()) {
+    const res = entry.ofd.resource;
+    if (res.kind === "vfs" && res.file.mountId === mountId && res.file.inode === ino) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function mapScopeError(err: unknown): number {
@@ -78,13 +102,7 @@ function processHoldsDirectory(
 ): boolean {
   const proc = processTable.getProcess(pid);
   if (!proc) return false;
-  for (const entry of proc.fds.listEntries()) {
-    const res = entry.ofd.resource;
-    if (res.kind === "vfs" && res.file.mountId === mountId && res.file.inode === ino) {
-      return true;
-    }
-  }
-  return false;
+  return contextHoldsDirectory(proc, mountId, ino);
 }
 
 function isReplacedEntryError(err: unknown): boolean {
@@ -121,10 +139,12 @@ export async function unlinkSocketEntry(
 export class SocketScopeRegistry {
   private readonly dirHandles = new Map<number, RetainedDirEntry>();
   private readonly scopes = new Map<number, SocketScopeEntry>();
+  private readonly posixBindings = new Map<number, SocketBindingEntry>();
   private readonly rootKeys = new Map<string, number>();
   private nextDirHandleId = 1;
   private nextScopeId = 1;
   private nextBindingId = 1;
+  private nextRollbackId = 1;
   private nextRootKey = 1;
 
   constructor(
@@ -220,6 +240,7 @@ export class SocketScopeRegistry {
           parent: scopeId,
           ino: Number(created.ino),
           parentIno: Number(parent.parentRoot.rootInode),
+          mountKey: created.mountKey,
         },
         name: decodePathBytes(parent.leaf),
       };
@@ -232,16 +253,134 @@ export class SocketScopeRegistry {
   async connect(
     scopeId: number,
     rawPath: string,
-  ): Promise<{ readonly ino: number } | { readonly error: number }> {
+  ): Promise<{ readonly mountKey: number; readonly ino: number } | { readonly error: number }> {
     const scope = this.scopes.get(scopeId);
     if (!scope) return { error: WASI_EBADF };
     try {
       const rel = normalizeScopeRelative(rawPath);
       const resolved = await this.engine.resolveSocketNode(rel, scope.caller, scope.ref, true);
-      return { ino: Number(resolved.ino) };
+      return { mountKey: resolved.mountKey, ino: Number(resolved.ino) };
     } catch (err) {
       return { error: mapScopeError(err) };
     }
+  }
+
+  private requireRootedContext(
+    contextKey: bigint,
+    contextIncarnation: bigint,
+  ): { readonly proc: KernelProcessState; readonly rootIno: number } {
+    const proc = this.processTable.getByContextKey(contextKey);
+    if (!proc || !proc.alive || proc.incarnation !== contextIncarnation) {
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${contextKey} is no longer active`);
+    }
+    const root = this.engine.rootMountIdentity();
+    if (!contextHoldsDirectory(proc, root.mountId, root.rootIno)) {
+      throw new VfsErrnoError(Errno.EPERM, "Process does not hold root directory capability");
+    }
+    return { proc, rootIno: this.canonicalRootKey(root.mountId, root.rootIno) };
+  }
+
+  async bindProcessSocketPath(
+    contextKey: bigint,
+    contextIncarnation: bigint,
+    rawPath: string,
+  ): Promise<PosixBoundSocketPath> {
+    const { proc } = this.requireRootedContext(contextKey, contextIncarnation);
+    const bytes = validatePosixSocketPath(rawPath);
+    let pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let parentRoot: VfsRootedFilesystem | undefined;
+    let leaf: Uint8Array;
+    let created: SocketNodeIdentity;
+    try {
+      const parent = await this.engine.openParentRootForPath(bytes, proc.caller, pinnedCwd);
+      parentRoot = parent.parentRoot;
+      leaf = parent.leaf;
+      if (parent.trailingSlash) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Socket path cannot end with a slash");
+      }
+      created = await this.engine.createSocketNode(
+        leaf,
+        proc.caller,
+        { mountId: parentRoot.mountId, dirIno: parentRoot.rootInode },
+        true,
+        0o777,
+      );
+    } catch (err) {
+      if (parentRoot) await parentRoot.close().catch(() => {});
+      throw err;
+    } finally {
+      if (pinnedCwd) {
+        const ref = pinnedCwd;
+        pinnedCwd = undefined;
+        await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+      }
+    }
+    let live: { readonly proc: KernelProcessState; readonly rootIno: number };
+    try {
+      live = this.requireRootedContext(contextKey, contextIncarnation);
+    } catch (err) {
+      await unlinkSocketEntry(parentRoot, leaf, created.ino).catch(() => {});
+      await parentRoot.close().catch(() => {});
+      throw err;
+    }
+    const rollbackId = this.nextRollbackId++;
+    this.posixBindings.set(rollbackId, {
+      parentRoot,
+      leaf,
+      ino: created.ino,
+    });
+    return {
+      rootIno: live.rootIno,
+      mountKey: created.mountKey,
+      ino: Number(created.ino),
+      rollbackId,
+    };
+  }
+
+  async commitProcessSocketPath(rollbackId: number): Promise<void> {
+    const entry = this.posixBindings.get(rollbackId);
+    if (!entry) return;
+    this.posixBindings.delete(rollbackId);
+    await entry.parentRoot.close().catch(() => {});
+  }
+
+  async rollbackProcessSocketPath(rollbackId: number): Promise<void> {
+    const entry = this.posixBindings.get(rollbackId);
+    if (!entry) return;
+    this.posixBindings.delete(rollbackId);
+    try {
+      await unlinkSocketEntry(entry.parentRoot, entry.leaf, entry.ino);
+    } finally {
+      await entry.parentRoot.close().catch(() => {});
+    }
+  }
+
+  async connectProcessSocketPath(
+    contextKey: bigint,
+    contextIncarnation: bigint,
+    rawPath: string,
+  ): Promise<PosixSocketKey> {
+    const { proc } = this.requireRootedContext(contextKey, contextIncarnation);
+    const bytes = validatePosixSocketPath(rawPath);
+    let pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let resolved: SocketNodeIdentity;
+    try {
+      resolved = await this.engine.resolveSocketNode(
+        bytes,
+        proc.caller,
+        pinnedCwd,
+        false,
+        ACCESS_WRITE,
+      );
+    } finally {
+      if (pinnedCwd) {
+        const ref = pinnedCwd;
+        pinnedCwd = undefined;
+        await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+      }
+    }
+    const live = this.requireRootedContext(contextKey, contextIncarnation);
+    return { rootIno: live.rootIno, mountKey: resolved.mountKey, ino: Number(resolved.ino) };
   }
 
   async unbind(scopeId: number, bindingId: number, unlink: boolean): Promise<number> {
@@ -288,11 +427,99 @@ export class SocketScopeRegistry {
   }
 
   async closeAll(): Promise<void> {
+    for (const rollbackId of Array.from(this.posixBindings.keys())) {
+      await this.rollbackProcessSocketPath(rollbackId).catch(() => {});
+    }
     for (const scopeId of Array.from(this.scopes.keys())) {
       await this.closeScope(scopeId);
     }
     for (const handle of Array.from(this.dirHandles.keys())) {
       await this.closeDirHandle(handle);
+    }
+  }
+
+  /** Dispatch socket-scope and POSIX socket-path control RPCs owned by this registry. */
+  async dispatch(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
+    switch (req.type) {
+      case "openDirHandle": {
+        const result = await this.openDirHandle(req.path);
+        return {
+          response: { id: req.id, ok: true, result },
+          settle: async (delivered) => {
+            if (!delivered) await this.closeDirHandle(result.handle);
+          },
+        };
+      }
+      case "closeDirHandle":
+        await this.closeDirHandle(req.handle);
+        return { response: { id: req.id, ok: true } };
+      case "openSocketScope": {
+        const result = await this.openScope(req.pid, req.dirHandle, req.caller);
+        return {
+          response: { id: req.id, ok: true, result },
+          settle: async (delivered) => {
+            if (!delivered) await this.closeScope(result.scopeId);
+          },
+        };
+      }
+      case "scopeBindSocket": {
+        const result = await this.bind(req.scopeId, req.path);
+        if ("error" in result) return { response: { id: req.id, ok: true, result } };
+        return {
+          response: { id: req.id, ok: true, result },
+          settle: async (delivered) => {
+            if (!delivered) await this.discardBinding(req.scopeId, result.binding.node);
+          },
+        };
+      }
+      case "scopeConnectSocket":
+        return {
+          response: { id: req.id, ok: true, result: await this.connect(req.scopeId, req.path) },
+        };
+      case "scopeUnbindSocket":
+        return {
+          response: {
+            id: req.id,
+            ok: true,
+            result: await this.unbind(req.scopeId, req.bindingId, req.unlink),
+          },
+        };
+      case "closeSocketScope":
+        await this.closeScope(req.scopeId);
+        return { response: { id: req.id, ok: true } };
+      case "bindProcessSocketPath": {
+        const result = await this.bindProcessSocketPath(
+          req.contextKey,
+          req.contextIncarnation,
+          req.path,
+        );
+        return {
+          response: { id: req.id, ok: true, result },
+          settle: async (delivered) => {
+            if (!delivered) await this.rollbackProcessSocketPath(result.rollbackId);
+          },
+        };
+      }
+      case "commitSocketPath":
+        await this.commitProcessSocketPath(req.rollbackId);
+        return { response: { id: req.id, ok: true } };
+      case "rollbackSocketPath":
+        await this.rollbackProcessSocketPath(req.rollbackId);
+        return { response: { id: req.id, ok: true } };
+      case "connectProcessSocketPath":
+        return {
+          response: {
+            id: req.id,
+            ok: true,
+            result: await this.connectProcessSocketPath(
+              req.contextKey,
+              req.contextIncarnation,
+              req.path,
+            ),
+          },
+        };
+      default:
+        return undefined;
     }
   }
 }

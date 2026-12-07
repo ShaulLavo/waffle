@@ -1,4 +1,4 @@
-import { MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
+import { ensureTtyTableBootTime, MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
@@ -140,6 +140,20 @@ function parsePtsSlotName(name: Uint8Array): number | undefined {
   return value < MAX_PTYS ? value : undefined;
 }
 
+function validateTtyTableResolver(
+  resolve: (context: CallerContext) => TtyTableView | undefined,
+  bootTimeNs: bigint,
+): (context: CallerContext) => TtyTableView | undefined {
+  return (context) => {
+    const view = resolve(context);
+    if (!view) return undefined;
+    if (view.bootTimeNs !== bootTimeNs) {
+      throw new VfsErrnoError(Errno.EINVAL, "TTY table boot timestamp does not match devfs mount");
+    }
+    return view;
+  };
+}
+
 let nextDevfsId = 1;
 
 /** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
@@ -150,7 +164,7 @@ export class DevfsDriver implements FilesystemDriver {
   readonly rootInode: InodeId = INO_ROOT;
   readonly readOnlyDriver = true;
 
-  private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  readonly bootTimeNs: bigint;
   private readonly dirCursors = new RetainedDirCursorTable();
   private readonly resolveTtyTable: (context: CallerContext) => TtyTableView | undefined;
 
@@ -158,6 +172,7 @@ export class DevfsDriver implements FilesystemDriver {
     options: {
       readonly volumeId?: VolumeId;
       readonly devId?: bigint;
+      readonly bootTimeNs?: bigint;
       readonly ttyTable?:
         | SharedArrayBuffer
         | ((context: CallerContext) => TtyTableView | undefined);
@@ -166,14 +181,21 @@ export class DevfsDriver implements FilesystemDriver {
     const seq = nextDevfsId++;
     this.volumeId = options.volumeId ?? `devfs-${seq}`;
     this.devId = options.devId ?? 0x4000n + BigInt(seq);
+    this.bootTimeNs = options.bootTimeNs ?? BigInt(Date.now()) * 1_000_000n;
+    if (this.bootTimeNs <= 0n) throw new RangeError("devfs boot timestamp must be positive");
     if (typeof options.ttyTable === "function") {
-      this.resolveTtyTable = options.ttyTable;
+      this.resolveTtyTable = validateTtyTableResolver(options.ttyTable, this.bootTimeNs);
     } else if (options.ttyTable) {
-      const fixed = new TtyTableView(options.ttyTable);
+      const fixed = this.attachTtyTable(options.ttyTable);
       this.resolveTtyTable = () => fixed;
     } else {
       this.resolveTtyTable = () => undefined;
     }
+  }
+
+  /** Stamp an unstamped root `TtyTable` once for this devfs mount, or verify it already matches. */
+  attachTtyTable(buffer: SharedArrayBuffer): TtyTableView {
+    return ensureTtyTableBootTime(buffer, this.bootTimeNs);
   }
 
   async lookup(

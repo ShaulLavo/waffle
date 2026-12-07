@@ -2,6 +2,7 @@ import {
   FilesystemError,
   type DirectoryEntry as WasiDirectoryEntry,
   type FileStat,
+  type TtyDeviceIdentity,
 } from "../../core/filesystem.js";
 import { encodePathBytes } from "../../core/path-bytes.js";
 import {
@@ -127,15 +128,41 @@ function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
   return "file";
 }
 
+function parseTtyDeviceIdentity(stat: PathStat): TtyDeviceIdentity | undefined {
+  if (stat.kind !== "device" || !stat.version.content.startsWith("dev:c:")) return undefined;
+  const tag = stat.version.entry;
+  if (tag === "dev:ptmx") return { kind: "ptmx" };
+  if (tag === "dev:tty") return { kind: "tty" };
+  if (!tag.startsWith("dev:pts:")) return undefined;
+  const rest = tag.slice("dev:pts:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep === rest.length - 1) return undefined;
+  const slot = Number(rest.slice(0, sep));
+  const generation = Number(rest.slice(sep + 1));
+  if (
+    !Number.isInteger(slot) ||
+    slot < 0 ||
+    slot >= 64 ||
+    !Number.isInteger(generation) ||
+    generation <= 0 ||
+    generation > 0xffff_ffff
+  ) {
+    return undefined;
+  }
+  return { kind: "pts", slot, generation };
+}
+
 /** `dev` rides beside the mount-local `ino` so identity checks compare both. */
 export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: number } {
   const procSelf =
     stat.kind === "symlink" && stat.ino === 2n && stat.version.content.startsWith("proc:c:");
+  const ttyDevice = parseTtyDeviceIdentity(stat);
   const blocks = stat.kind === "file" && stat.size > 0n ? ((stat.size + 4095n) / 4096n) * 8n : 0n;
   return {
     kind: vfsKindToWasiKind(stat.kind),
     dev: Number(stat.dev),
     ino: Number(stat.ino),
+    ino64: stat.ino,
     nlink: Number(stat.nlink),
     size: Number(stat.size),
     blocks,
@@ -146,6 +173,7 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     uid: stat.uid,
     gid: stat.gid,
     ...(procSelf ? { procSelf: true as const } : {}),
+    ...(ttyDevice ? { ttyDevice } : {}),
   };
 }
 

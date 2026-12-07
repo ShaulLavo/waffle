@@ -16,6 +16,7 @@ import { ProcessError } from "../packages/waffle/proc/types.ts";
 const EFAULT = 21;
 const EINVAL = 28;
 const ENOSYS = 52;
+const ENOTTY = 59;
 const unsupported = () => ENOSYS;
 
 /**
@@ -121,9 +122,15 @@ export function commandSignalImports(memory: () => WebAssembly.Memory) {
   };
 }
 
-/** The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd and signals. */
+/** The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY stubs. */
 export function commandProcessImports(memory: () => WebAssembly.Memory, cwd: string) {
-  return { cwd: commandCwdImport(memory, cwd), ...commandSignalImports(memory) };
+  return {
+    cwd: commandCwdImport(memory, cwd),
+    ...commandSignalImports(memory),
+    tty_openpt: () => -ENOSYS,
+    tty_open_peer: () => -ENOSYS,
+    tty_ioctl: () => -ENOTTY,
+  };
 }
 
 interface WasiCommandOptions {

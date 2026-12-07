@@ -1,7 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
-import { TtyTableView } from "../../proc/tty/table.js";
+import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -154,6 +154,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
+  private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
@@ -427,9 +428,11 @@ export class VfsKernelWorkerHost {
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
-        if (req.buffer && !this.processTable.isRetired(req.pid))
-          this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
-        else this.ttyTables.delete(req.pid);
+        if (req.buffer && !this.processTable.isRetired(req.pid)) {
+          this.ttyTables.set(req.pid, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs));
+        } else {
+          this.ttyTables.delete(req.pid);
+        }
         return { response: { id: req.id, ok: true } };
       case "exitProcess":
         await this.spawns.handle(req, 0);
@@ -530,40 +533,11 @@ export class VfsKernelWorkerHost {
         await this.unbindSocketPath(req.path, req.expectedIno);
         return { response: { id: req.id, ok: true } };
       }
-      case "openDirHandle": {
-        const result = await this.socketScopes.openDirHandle(req.path);
-        return ok(req.id, result, () => this.socketScopes.closeDirHandle(result.handle));
-      }
-      case "closeDirHandle": {
-        await this.socketScopes.closeDirHandle(req.handle);
-        return { response: { id: req.id, ok: true } };
-      }
-      case "openSocketScope": {
-        const result = await this.socketScopes.openScope(req.pid, req.dirHandle, req.caller);
-        return ok(req.id, result, () => this.socketScopes.closeScope(result.scopeId));
-      }
-      case "scopeBindSocket": {
-        const result = await this.socketScopes.bind(req.scopeId, req.path);
-        if ("error" in result) return ok(req.id, result);
-        return ok(req.id, result, () =>
-          this.socketScopes.discardBinding(req.scopeId, result.binding.node),
-        );
-      }
-      case "scopeConnectSocket": {
-        const result = await this.socketScopes.connect(req.scopeId, req.path);
-        return { response: { id: req.id, ok: true, result } };
-      }
-      case "scopeUnbindSocket": {
-        const result = await this.socketScopes.unbind(req.scopeId, req.bindingId, req.unlink);
-        return { response: { id: req.id, ok: true, result } };
-      }
-      case "closeSocketScope": {
-        await this.socketScopes.closeScope(req.scopeId);
-        return { response: { id: req.id, ok: true } };
-      }
       case "sync":
         return ok(req.id, await this.engine.syncAll());
     }
+    const scopeHandled = await this.socketScopes.dispatch(req);
+    if (scopeHandled) return scopeHandled;
     throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`);
   }
 
@@ -752,6 +726,12 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
     }
     this.config = config;
+    if (config.devfsBootTimeNs !== undefined) {
+      if (config.devfsBootTimeNs <= 0n) {
+        throw new VfsErrnoError(Errno.EINVAL, "devfs boot timestamp must be positive");
+      }
+      this.devfsBootTimeNs = config.devfsBootTimeNs;
+    }
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts;
     for (const spec of mounts) {
@@ -798,7 +778,10 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver({ ttyTable: (caller) => this.ttyTables.get(caller.pid) });
+          : new DevfsDriver({
+              bootTimeNs: this.devfsBootTimeNs,
+              ttyTable: (caller) => this.ttyTables.get(caller.pid),
+            });
       return this.engine.mount({
         at: spec.at,
         driver,
