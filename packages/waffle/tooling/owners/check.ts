@@ -6,7 +6,7 @@
 // - No production file loads a retired import unless an exemption names that importer, entry and
 //   name; every exemption still matches a load, and every listed name is retired.
 // - Allowances only shrink: no known violation or exemption may be added relative to the
-//   comparison base (see scripts/quality-duplicates.ts), except in a table the base lacks. A base
+//   comparison base (see git-base.ts), except in a table the base lacks. A base
 //   commit with no map is the bootstrap; a missing ref or a base map that fails to read or parse
 //   fails the check.
 // - Each transport in "Operation sets" matches its declared operations, senders and handlers both
@@ -17,7 +17,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { resolveBaseRef } from "../../scripts/quality-duplicates.ts";
+import { resolveBaseRef } from "./git-base.ts";
 import {
   callerGlobs,
   globPattern,

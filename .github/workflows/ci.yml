@@ -847,9 +847,15 @@ jobs:
     needs: artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:
@@ -1013,8 +1019,56 @@ jobs:
           fi
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
-        run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-      - run: bun run --cwd packages/waffle quality
+        run: git fetch --no-tags origin "${{ github.base_ref }}"
+      - name: Record site typecheck in CI report
+        env:
+          SITE_INSTALL: ${{ steps.site-install.outcome }}
+          SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          if [[ "$SITE_INSTALL" != success ]]; then
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status failed \
+              --summary "site install $SITE_INSTALL (typecheck skipped)" --exit-code 1
+          elif [[ "$SITE_TYPECHECK" == success ]]; then
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status pass \
+              --summary "astro check passed" --exit-code 0
+          else
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status failed \
+              --summary "astro check $SITE_TYPECHECK" --exit-code 1
+          fi
+      - env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: bun run --cwd packages/waffle quality
+      - name: Check GitHub workflows
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: node_modules/.bin/standards actionlint
+      - name: Code quality
+        id: codequality
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BASE_SHA: ${{ github.event.before }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          args=(codequality --report-dir "$RUNNER_TEMP/codequality-report")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$PR_BASE_REF" ]]; then
+            args+=(--base "refs/remotes/origin/$PR_BASE_REF")
+          elif [[ "$GITHUB_EVENT_NAME" == push && -n "$PUSH_BASE_SHA" && ! "$PUSH_BASE_SHA" =~ ^0+$ ]]; then
+            args+=(--base "$PUSH_BASE_SHA")
+          fi
+          node_modules/.bin/standards "${args[@]}" > /dev/null
+      - name: Upload code quality report
+        if: always() && steps.codequality.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codequality-report
+          path: ${{ runner.temp }}/codequality-report/
+          if-no-files-found: error
+          retention-days: 14
       - name: Install native relay fixture
         if: needs.artifacts.outputs.relay == 'true'
         uses: actions/download-artifact@v4
@@ -1072,6 +1126,25 @@ jobs:
           if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success || "$SITE_TEST" != success ]]; then
             echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
             exit 1
+          fi
+      - name: Publish CI report
+        if: always()
+        timeout-minutes: 5
+        env:
+          JOB_STATUS: ${{ job.status }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          if [[ ! -x node_modules/.bin/standards ]]; then
+            exit 0
+          fi
+          args=(report --status "$JOB_STATUS")
+          if [[ "$JOB_STATUS" != cancelled ]]; then
+            args+=(--comment)
+          fi
+          if ! node_modules/.bin/standards "${args[@]}"; then
+            echo "::warning::standards report exited non-zero; skipping CI summary report."
           fi
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
@@ -1289,7 +1362,7 @@ jobs:
       - name: Lint procps
         if: needs.artifacts.outputs.procps == 'true'
         working-directory: packages/procps
-        run: ../waffle/node_modules/.bin/oxlint --config ../waffle/.oxlintrc.json --deny-warnings --report-unused-disable-directives src tests scripts
+        run: ../../node_modules/.bin/standards oxlint src tests scripts
       - name: Check procps formatting
         if: needs.artifacts.outputs.procps == 'true'
         working-directory: packages/procps

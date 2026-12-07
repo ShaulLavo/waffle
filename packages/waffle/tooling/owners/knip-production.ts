@@ -6,7 +6,6 @@
 // and never shares inodes with repository source files.
 // Discovery report only; never a blocking quality gate or sole authorization to delete code.
 // Usage: bun tooling/owners/knip-production.ts [--manifest <package.json>] [read-only knip-args...]
-import type { KnipConfig } from "knip";
 import {
   copyFileSync,
   existsSync,
@@ -17,6 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { startOwned } from "../../scripts/owned-command.ts";
@@ -72,6 +72,34 @@ const allowedReporters = new Set([
 
 const stageYieldBatch = 64;
 
+interface ProductionKnipConfig {
+  readonly includeEntryExports: boolean;
+  readonly bun: boolean;
+  readonly typescript: boolean;
+  readonly vite: boolean;
+  readonly playwright: boolean;
+  readonly vitest: boolean;
+  readonly "github-actions": boolean;
+  readonly ignore: readonly string[];
+  readonly tags: readonly string[];
+  readonly entry: readonly string[];
+  readonly project: readonly string[];
+}
+
+function resolveKnipEntrypoint(): string {
+  const repoRequire = createRequire(join(packageRoot, "..", "..", "package.json"));
+  const standardsPkg = repoRequire.resolve("@shaulavo/standards/package.json");
+  const standardsRequire = createRequire(standardsPkg);
+  const knipPkgPath = standardsRequire.resolve("knip/package.json");
+  const knipPkg = JSON.parse(readFileSync(knipPkgPath, "utf8")) as {
+    readonly bin?: string | Readonly<Record<string, string>>;
+  };
+  const binRel = typeof knipPkg.bin === "string" ? knipPkg.bin : knipPkg.bin?.knip;
+  if (!binRel)
+    throw new Error("knip-production: could not resolve knip binary from @shaulavo/standards");
+  return resolve(dirname(knipPkgPath), binRel);
+}
+
 export function buildProductionKnipConfig(manifestPath = join(packageRoot, "package.json")) {
   const root = dirname(manifestPath);
   const exportRoots = packageRoots(manifestPath).filter(isProduction);
@@ -92,7 +120,7 @@ export function buildProductionKnipConfig(manifestPath = join(packageRoot, "pack
     tags: ["-@browserEntry", "-@compileFixture", "-@public"],
     entry: entries,
     project,
-  } satisfies KnipConfig;
+  } satisfies ProductionKnipConfig;
 }
 
 function validateFlagValue(flag: string, value: string): void {
@@ -229,9 +257,10 @@ export async function runProductionKnip(options: RunProductionKnipOptions = {}):
   );
   try {
     const configPath = await stageProductionWorkspace(manifestPath, stagedRoot, options.signal);
-    const knipBin = join(packageRoot, "node_modules", ".bin", "knip");
+    const knipEntry = resolveKnipEntrypoint();
     const command = [
-      knipBin,
+      process.execPath,
+      knipEntry,
       "--directory",
       stagedRoot,
       "--config",

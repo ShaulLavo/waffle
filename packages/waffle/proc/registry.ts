@@ -15,7 +15,7 @@ export interface AdapterExecution {
   readonly threads?: "refuse" | "interpreter";
 }
 
-export type ExecutableLookupResult = { readonly path: string } & (
+type ExecutableLookupResult = { readonly path: string } & (
   | { readonly kind: "file"; readonly executable: boolean }
   | { readonly kind: "dir" | "socket" | "other" }
   | { readonly kind: "symlink"; readonly target?: string }
@@ -101,7 +101,7 @@ interface AdmittedExecutable {
   readonly onLoad?: ScriptExecutable["onLoad"];
 }
 
-export interface ResolvedModule {
+interface ResolvedModule {
   readonly kind: "module";
   readonly module: WebAssembly.Module;
   readonly adapter: string;

@@ -1,0 +1,3 @@
+{
+  "extends": ["../waffle/.oxlintrc.json"]
+}
