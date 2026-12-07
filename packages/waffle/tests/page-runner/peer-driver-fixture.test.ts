@@ -251,6 +251,9 @@ test("peer driver stop during verdict doc-complete never starts a post-stop reti
     await driver.navigate(server.url.href);
     const page = driver.windows.get("root");
     if (!page) throw new Error("Missing case document");
+    // Stop and drain heartbeats so the held doc-complete is the only work keeping stop() pending.
+    await page.reporter.stop();
+    expect(page.reporter.controlsPending).toBe(0);
     page.host.verdict({ status: "fail", error: "simulated close timeout" });
     await bounded(docCompleteEntered.promise, 1000, "verdict doc-complete entered");
 
@@ -270,7 +273,13 @@ test("peer driver stop during verdict doc-complete never starts a post-stop reti
     expect(polls).toBe(0);
   } finally {
     releaseDocComplete.resolve();
-    await driver.stop().catch(() => {});
-    await server.stop(true);
+    try {
+      for (const document of driver.windows.values()) {
+        document?.reporter.cancelDelivery("test cleanup");
+      }
+      await bounded(driver.stop(), 1000, "test cleanup driver stop").catch(() => {});
+    } finally {
+      await server.stop(true);
+    }
   }
 });
