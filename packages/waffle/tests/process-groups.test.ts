@@ -9,7 +9,10 @@ import {
   confirmDirectoryProcess,
   directoryMembershipSequence,
   directorySlots,
+  directoryState,
+  markDirectoryFatalSignal,
   readDirectoryMembership,
+  reserveDirectorySpawn,
   returnDirectoryProcess,
 } from "../proc/directory.js";
 import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
@@ -1191,4 +1194,60 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   expect(terminated).toContain(liveThreadA);
   expect(terminated).not.toContain(liveMain);
   expect(terminated).not.toContain(liveThreadB);
+});
+
+test("row-local thread kill does not poison later thread publication after leader exits normally, while no-leader fatal retirement does", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const leader = await tree.spawn(root, { pgroup: 0 });
+  const thread1 = await tree.spawn(leader, { processKind: "thread", job: -1 });
+  const thread2 = await tree.spawn(leader, { processKind: "thread", job: -1 });
+  const leaderTransport = tree.transport(leader);
+  const thread1Transport = tree.transport(thread1);
+  const thread2Transport = tree.transport(thread2);
+
+  // Row-local kill of thread1 while leader is live leaves fatalSignal unset (0).
+  claimOutcome(workerProcessState(thread1Transport).signals.outcome, {
+    kind: "signaled",
+    code: SIGKILL,
+  });
+  expect(controlLoad(workerProcessState(thread1Transport).fatalSignal)).toBe(0);
+
+  // Leader then exits normally; thread2 publishing thread3 must NOT be falsely signaled.
+  claimOutcome(workerProcessState(leaderTransport).signals.outcome, { kind: "exited", code: 0 });
+  const thread3Handle = reserveDirectorySpawn(
+    thread2Transport,
+    9201,
+    9301,
+    thread2,
+    undefined,
+    false,
+    "independent",
+    "thread",
+    { pgid: leader, sid: root },
+  );
+  expect(readOutcome(directoryState(thread3Handle).signals.outcome)).toBeNull();
+
+  // When thread2 enters process-wide fatal retirement with no live leader, a racing publication
+  // after thread2's scan immediately receives the fatal signal.
+  claimOutcome(workerProcessState(thread2Transport).signals.outcome, {
+    kind: "signaled",
+    code: SIGTERM,
+  });
+  markDirectoryFatalSignal(thread2Transport, SIGTERM);
+  const thread4Handle = reserveDirectorySpawn(
+    thread3Handle,
+    9202,
+    9302,
+    thread3Handle.pid,
+    undefined,
+    false,
+    "independent",
+    "thread",
+    { pgid: leader, sid: root },
+  );
+  expect(readOutcome(directoryState(thread4Handle).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: SIGTERM,
+  });
 });

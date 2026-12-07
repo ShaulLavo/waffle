@@ -1,5 +1,6 @@
 import { admitProcessObservation, captureNativeReturn } from "./observation.js";
 import {
+  directoryLogicalFatalState,
   directoryState,
   peekDirectoryJob,
   peekDirectoryProcess,
@@ -25,6 +26,7 @@ import {
   signalMask,
   resetImageSignals,
   requestSignal,
+  terminateSignal,
 } from "./signals.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import type { ResolvedExecutable } from "./registry.js";
@@ -789,6 +791,21 @@ export class ProcessSupervisor {
     if (settled) {
       this.retirement.finish(pid, settled);
       return Promise.resolve();
+    }
+    if (record.processKind === "thread" && record.observation.kind === "directory") {
+      const { fatal } = directoryLogicalFatalState(
+        record.observation.directory,
+        record.processIdentity.pid,
+        pid,
+      );
+      if (fatal !== 0) {
+        terminateSignal(record, fatal);
+        this.retirement.finish(
+          pid,
+          readOutcome(record.outcome) ?? { kind: "signaled", code: fatal },
+        );
+        return Promise.resolve();
+      }
     }
     try {
       this.options.assertProgramsCoherent?.();

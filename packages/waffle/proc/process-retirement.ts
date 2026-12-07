@@ -3,6 +3,7 @@ import {
   directoryHasProcessSibling,
   directoryLogicalMembers,
   isCollectedProcess,
+  markDirectoryFatalSignal,
 } from "./directory.js";
 import { claimOutcome, readOutcome, startStatus, type OutcomeWord } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
@@ -488,11 +489,19 @@ export class ProcessRetirement {
     return false;
   }
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
-    const directoryMembers =
-      record.observation.kind === "directory"
-        ? directoryLogicalMembers(record.observation.directory, record.processIdentity.pid)
-        : [];
-    if (this.hasLiveProcessLeader(record, directoryMembers)) return [];
+    const directory =
+      record.observation.kind === "directory" ? record.observation.directory : undefined;
+    const preMarkMembers = directory
+      ? directoryLogicalMembers(directory, record.processIdentity.pid)
+      : [];
+    if (this.hasLiveProcessLeader(record, preMarkMembers)) return [];
+    // Publish fatalSignal before scanning siblings so any thread publishing concurrently
+    // either appears in this scan or observes fatalSignal right after its phase-1 store.
+    if (record.observation.kind === "directory")
+      markDirectoryFatalSignal(record.observation, signal);
+    const directoryMembers = directory
+      ? directoryLogicalMembers(directory, record.processIdentity.pid)
+      : [];
     const siblings: ProcessRecord[] = [];
     for (const candidate of this.table.values()) {
       if (

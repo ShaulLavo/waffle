@@ -34,7 +34,13 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
-import { beginDirectoryAdmission, directoryLogicalMembers } from "../proc/directory.js";
+import {
+  beginDirectoryAdmission,
+  directoryLogicalMembers,
+  directoryState,
+  markDirectoryFatalSignal,
+  reserveDirectorySpawn,
+} from "../proc/directory.js";
 import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -2446,6 +2452,146 @@ test("leader fatal default on supervisor signals a reserved thread with a held l
         kind: "signaled",
         code: Signal.SIGTERM,
       });
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("typed thread published after leader fatal scan is signaled immediately and never launches while ordinary child still launches", async () => {
+  const f = await fixture();
+  try {
+    const leaderTransport = f.broker.transportFor(f.pid)!;
+    const leaderState = workerProcessState(leaderTransport);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+
+    // Leader claims SIGTERM, marks fatalSignal, completes its sibling scan, and retires.
+    f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+    await until(() => f.table.get(f.pid)?.result?.kind === "signaled");
+    const workersBefore = f.workers.length;
+    const brokerProcesses: {
+      admitSpawned(
+        transport: WorkerProcessTransport,
+        spec: SpawnRequest,
+        receipt: { attached: Promise<void>; registered(): void; open(): boolean },
+      ): Promise<void>;
+    } = Reflect.get(f.broker, "transport");
+    const makeTransport = (
+      reserved: ReturnType<typeof reserveDirectorySpawn>,
+    ): WorkerProcessTransport => ({
+      ...reserved,
+      generation: 1,
+      identity: f.root.identity,
+      bindings: [],
+      resources: [],
+      cwd: "/",
+      data: leaderTransport.data,
+    });
+    const receipt = () => ({
+      attached: Promise.resolve(),
+      registered() {},
+      open: () => true,
+    });
+
+    // Pre-publication race: typed thread publishes phase-1 row AFTER leader's fatal scan finished.
+    const tid = 9001;
+    const threadJob = 9101;
+    const reservedThread = reserveDirectorySpawn(
+      leaderTransport,
+      tid,
+      threadJob,
+      f.pid,
+      undefined,
+      false,
+      "independent",
+      "thread",
+      { pgid: f.pid, sid: f.root.pid },
+    );
+    expect(readOutcome(directoryState(reservedThread).signals.outcome)).toMatchObject({
+      kind: "signaled",
+      code: Signal.SIGTERM,
+    });
+
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      await brokerProcesses.admitSpawned(
+        makeTransport(reservedThread),
+        { ...request({ cwd: "/" }), job: -1, processKind: "thread", fds: [] },
+        receipt(),
+      );
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+
+    // Control: an ordinary child process published after parent fatal signal still adopts and launches.
+    const childPid = 9002;
+    const childJob = 9102;
+    const reservedChild = reserveDirectorySpawn(
+      leaderTransport,
+      childPid,
+      childJob,
+      f.pid,
+      undefined,
+      false,
+      "independent",
+      "process",
+      { pgid: f.pid, sid: f.root.pid },
+    );
+    expect(readOutcome(directoryState(reservedChild).signals.outcome)).toBeNull();
+    await brokerProcesses.admitSpawned(
+      makeTransport(reservedChild),
+      { ...request({ cwd: "/" }), job: -1, processKind: "process", fds: [] },
+      receipt(),
+    );
+    await until(() => f.workers.length === workersBefore + 1);
+    expect(f.workers.length).toBe(workersBefore + 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("supervisor.start blocks launching a typed thread when fatalSignal is marked before sibling scan reaches it", async () => {
+  const f = await fixture();
+  try {
+    const leaderTransport = f.broker.transportFor(f.pid)!;
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+    const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+      (member) => member.pid === tid,
+    );
+    expect(threadRow).toBeDefined();
+    expect(readOutcome(threadRow!.signals.outcome)).toBeNull();
+
+    // Simulate a peer worker paused between markDirectoryFatalSignal and its sibling scan.
+    markDirectoryFatalSignal(leaderTransport, Signal.SIGTERM);
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
       await f.deliverLaunch(tid);
       await until(() => threadExits.length > 0);
       expect(f.workers.length).toBe(workersBefore);
