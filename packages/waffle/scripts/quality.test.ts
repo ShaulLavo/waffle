@@ -11,8 +11,9 @@ import {
 } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Writable } from "node:stream";
 import manifest from "../package.json" with { type: "json" };
-import { confirmsRetirement, retireCommandGroup } from "./owned-command.ts";
+import { CommandCleanupError, startOwned, type OwnedCommand } from "./owned-command.ts";
 import { runQualitySteps } from "./quality.ts";
 
 const packageRoot = join(import.meta.dir, "..");
@@ -643,13 +644,31 @@ test("parallel phase overlaps read-only steps via barrier, spools large output i
   }
 }, 20_000);
 
+function killIgnoreMissing(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already retired.
+  }
+}
+
+async function captureError(work: Promise<unknown>): Promise<unknown> {
+  try {
+    await work;
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
 test("phase 1 failure closes admission before report recording finishes and returns first failing exit code in step order", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-fail-barrier-"));
   const reportDir = join(scratch, "report");
   const tempRoot = join(scratch, "tmp");
   const recordStarted = join(scratch, "record-started.txt");
   const recordRelease = join(scratch, "record-release.txt");
-  const step0Done = join(scratch, "step0-done.txt");
+  const step0Recorded = join(scratch, "step0-recorded.txt");
   const unstarted = join(scratch, "unstarted.txt");
   const phase2Marker = join(scratch, "phase2.txt");
   const gatedRecorder = join(scratch, "gated-standards.sh");
@@ -669,7 +688,10 @@ test("phase 1 failure closes admission before report recording finishes and retu
         `  printf 'recording' > "${recordStarted}"`,
         `  while [ ! -f "${recordRelease}" ]; do sleep 0.01; done`,
         "fi",
-        `exec "${realStandardsBin}" "$@"`,
+        `"${realStandardsBin}" "$@"`,
+        'if [ "$gate" = "fail-first-declared" ]; then',
+        `  printf 'recorded' > "${step0Recorded}"`,
+        "fi",
         "",
       ].join("\n"),
       "utf8",
@@ -691,10 +713,9 @@ test("phase 1 failure closes admission before report recording finishes and retu
             process.execPath,
             "-e",
             [
-              'import { existsSync, writeFileSync } from "node:fs";',
+              'import { existsSync } from "node:fs";',
               `while (!existsSync(${JSON.stringify(recordStarted)})) await Bun.sleep(5);`,
               'console.log("fail-first-declared");',
-              `writeFileSync(${JSON.stringify(step0Done)}, "done");`,
               "process.exit(23);",
             ].join("\n"),
           ],
@@ -731,9 +752,8 @@ test("phase 1 failure closes admission before report recording finishes and retu
       ],
     });
 
-    // Wait until step 1 is blocked inside report recording and step 0 has finished and freed its slot.
-    await waitForFile(step0Done, 10_000);
-    await Bun.sleep(50);
+    // Wait until step 0 has finished BOTH its process AND its recording while step 1 is still recording.
+    await waitForFile(step0Recorded, 10_000);
     expect(existsSync(unstarted)).toBe(false);
     writeFileSync(recordRelease, "go");
 
@@ -757,14 +777,130 @@ test("phase 1 failure closes admission before report recording finishes and retu
   }
 }, 20_000);
 
+test("phase 1 closes admission on nonzero leader exit even while a descendant is still retiring", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-retire-gate-"));
+  const leaderPidFile = join(scratch, "leader.pid");
+  const queuedMarker = join(scratch, "queued.txt");
+  const failingScript = join(scratch, "fail-with-child.sh");
+  try {
+    writeFileSync(
+      failingScript,
+      [
+        "#!/usr/bin/env bash",
+        "sleep 0.4 >/dev/null 2>&1 &",
+        `printf '%s\\n' "$$" > "${leaderPidFile}"`,
+        "exit 41",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(failingScript, 0o755);
+
+    const peerCode = [
+      'import { existsSync, readFileSync } from "node:fs";',
+      `while (!existsSync(${JSON.stringify(leaderPidFile)})) await Bun.sleep(5);`,
+      `const pid = Number(readFileSync(${JSON.stringify(leaderPidFile)}, "utf8").trim());`,
+      "for (;;) {",
+      "  try { process.kill(pid, 0); await Bun.sleep(5); } catch { break; }",
+      "}",
+      'console.log("peer-saw-leader-exit");',
+    ].join("\n");
+
+    const exitCode = await runQualitySteps({
+      cwd: packageRoot,
+      env: baseEnv(undefined),
+      concurrency: 2,
+      stdout: sink().stream,
+      stderr: sink().stream,
+      steps: [
+        { gate: "fail-retiring", command: [failingScript], standardsNative: true },
+        { gate: "peer-finish", command: [process.execPath, "-e", peerCode], standardsNative: true },
+        {
+          gate: "queued-never",
+          command: [
+            process.execPath,
+            "-e",
+            `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(queuedMarker)}, "ran");`,
+          ],
+          standardsNative: true,
+        },
+      ],
+    });
+    expect(exitCode).toBe(41);
+    expect(existsSync(queuedMarker)).toBe(false);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("spool replay respects destination backpressure without queuing the full transcript in memory", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-backpressure-"));
+  const tempRoot = join(scratch, "tmp");
+  try {
+    mkdirSync(tempRoot, { recursive: true });
+    let maxBuffered = 0;
+    let totalBytes = 0;
+    let sawB = false;
+    let orderValid = true;
+    const slowOut = new Writable({
+      highWaterMark: 8 * 1024,
+      write(chunk: Uint8Array, _encoding, callback) {
+        maxBuffered = Math.max(maxBuffered, slowOut.writableLength);
+        totalBytes += chunk.byteLength;
+        const first = chunk[0];
+        if (first === 66) sawB = true;
+        if (first === 65 && sawB) orderValid = false;
+        setTimeout(callback, 1);
+      },
+    });
+
+    const emitBlock = (char: string): string =>
+      [
+        `const chunk = ${JSON.stringify(char)}.repeat(65536);`,
+        "for (let i = 0; i < 16; i += 1) process.stdout.write(chunk);",
+      ].join("\n");
+
+    const exitCode = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+      concurrency: 2,
+      stdout: slowOut,
+      stderr: sink().stream,
+      steps: [
+        {
+          gate: "emit-a",
+          command: [process.execPath, "-e", emitBlock("A")],
+          standardsNative: true,
+        },
+        {
+          gate: "emit-b",
+          command: [process.execPath, "-e", emitBlock("B")],
+          standardsNative: true,
+        },
+      ],
+    });
+    const ended = Promise.withResolvers<void>();
+    slowOut.end(() => ended.resolve());
+    await ended.promise;
+
+    expect(exitCode).toBe(0);
+    expect(totalBytes).toBe(2 * 16 * 65536);
+    expect(orderValid).toBe(true);
+    // Replay pauses on `write() === false`, so queued bytes stay near one 64 KiB read chunk instead of 2 MiB.
+    expect(maxBuffered).toBeLessThan(256 * 1024);
+    expect(readdirSync(tempRoot)).toEqual([]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("runQualitySteps rejects invalid concurrency values before running any gate", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-bad-concurrency-"));
   const ranMarker = join(scratch, "ran.txt");
   try {
     for (const invalid of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) {
-      let caught: unknown;
-      try {
-        await runQualitySteps({
+      const caught = await captureError(
+        runQualitySteps({
           cwd: packageRoot,
           env: baseEnv(undefined),
           concurrency: invalid,
@@ -781,10 +917,8 @@ test("runQualitySteps rejects invalid concurrency values before running any gate
               standardsNative: true,
             },
           ],
-        });
-      } catch (error) {
-        caught = error;
-      }
+        }),
+      );
       expect(caught, String(invalid)).toBeInstanceOf(RangeError);
     }
     expect(existsSync(ranMarker)).toBe(false);
@@ -830,6 +964,23 @@ function writeNestedTermIgnoringFixture(
   return { nestedScript, qualityModule };
 }
 
+async function waitForActiveGrandchildAndSpool(
+  leafPidFile: string,
+  peerPidFile: string,
+  tempRoot: string,
+): Promise<{ readonly leafPid: number; readonly peerPid: number }> {
+  const leafPid = Number(await waitForFile(leafPidFile, 10_000));
+  const peerPid = Number(await waitForFile(peerPidFile, 10_000));
+  expect(leafPid).toBeGreaterThan(0);
+  expect(peerPid).toBeGreaterThan(0);
+  expect(readdirSync(tempRoot).some((name) => name.startsWith("waffle-quality-output-"))).toBe(
+    true,
+  );
+  expect(() => process.kill(leafPid, 0)).not.toThrow();
+  expect(() => process.kill(peerPid, 0)).not.toThrow();
+  return { leafPid, peerPid };
+}
+
 test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-ignoring grandchild and cleans spool scratch", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-signal-grandchild-"));
   const tempRoot = join(scratch, "tmp");
@@ -837,12 +988,16 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
   const peerPidFile = join(scratch, "peer.pid");
   const phase2Marker = join(scratch, "phase2.txt");
   const outerScript = join(scratch, "outer.ts");
-  let outerChild: Bun.Subprocess | undefined;
+  const stopOuter = new AbortController();
+  let outerOwned: OwnedCommand | undefined;
+  let outerSettled = false;
+  let cleanupError: CommandCleanupError | undefined;
   let leafPid: number | undefined;
   let peerPid: number | undefined;
   try {
     mkdirSync(tempRoot, { recursive: true });
     const { nestedScript, qualityModule } = writeNestedTermIgnoringFixture(scratch, leafPidFile);
+    const peerHangCode = `import { writeFileSync } from "node:fs"; process.stdout.write("peer-started\\n"); writeFileSync(${JSON.stringify(peerPidFile)}, String(process.pid)); await new Promise(() => {});`;
     writeFileSync(
       outerScript,
       [
@@ -852,7 +1007,7 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
         "  concurrency: 2,",
         "  steps: [",
         `    { gate: "nested-runner", command: [process.execPath, ${JSON.stringify(nestedScript)}], standardsNative: true },`,
-        `    { gate: "peer-hang", command: [process.execPath, "-e", 'import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(peerPidFile)}, String(process.pid)); await new Promise(() => {});'], standardsNative: true },`,
+        `    { gate: "peer-hang", command: [process.execPath, "-e", ${JSON.stringify(peerHangCode)}], standardsNative: true },`,
         `    { gate: "exclusive-phase-2", command: [process.execPath, "-e", 'import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(phase2Marker)}, "ran");'], standardsNative: true, exclusive: true },`,
         "  ],",
         "});",
@@ -861,60 +1016,60 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
       "utf8",
     );
 
-    const env: NodeJS.ProcessEnv = { ...baseEnv(undefined), TMPDIR: tempRoot };
-    delete env.WAFFLE_OWNED_COMMAND;
-    outerChild = Bun.spawn([process.execPath, outerScript], {
+    outerOwned = startOwned([process.execPath, outerScript], {
       cwd: packageRoot,
-      detached: true,
-      env,
-      stdout: "pipe",
-      stderr: "pipe",
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+      output: "pipe",
+      timeoutMs: 20_000,
+      signal: stopOuter.signal,
+      marker: "WAFFLE_QUALITY_TEST_MARKER",
     });
 
-    leafPid = Number(await waitForFile(leafPidFile, 10_000));
-    peerPid = Number(await waitForFile(peerPidFile, 10_000));
-    expect(leafPid).toBeGreaterThan(0);
-    expect(peerPid).toBeGreaterThan(0);
-    expect(() => process.kill(leafPid!, 0)).not.toThrow();
-    expect(() => process.kill(peerPid!, 0)).not.toThrow();
+    ({ leafPid, peerPid } = await waitForActiveGrandchildAndSpool(
+      leafPidFile,
+      peerPidFile,
+      tempRoot,
+    ));
 
-    outerChild.kill("SIGTERM");
-    const exitCode = await outerChild.exited;
-    expect(exitCode).toBe(128 + constants.signals.SIGTERM);
+    process.kill(outerOwned.pid, "SIGTERM");
+    const result = await outerOwned.result;
+    outerSettled = true;
+    expect(result.exitCode).toBe(128 + constants.signals.SIGTERM);
     expect(existsSync(phase2Marker)).toBe(false);
     // Both the TERM-ignoring grandchild and peer must already be retired before the runner returns.
     expect(() => process.kill(leafPid!, 0)).toThrow();
     expect(() => process.kill(peerPid!, 0)).toThrow();
     expect(readdirSync(tempRoot)).toEqual([]);
+  } catch (error) {
+    if (error instanceof CommandCleanupError) cleanupError = error;
+    throw error;
   } finally {
-    if (outerChild !== undefined) await retireCommandGroup(outerChild.pid);
-    if (leafPid !== undefined) {
-      try {
-        process.kill(leafPid, "SIGKILL");
-      } catch {
-        // Already retired.
-      }
+    stopOuter.abort();
+    if (outerOwned !== undefined && !outerSettled) {
+      const err = await captureError(outerOwned.result);
+      if (err instanceof CommandCleanupError) cleanupError ??= err;
+      outerSettled = true;
     }
-    if (peerPid !== undefined) {
-      try {
-        process.kill(peerPid, "SIGKILL");
-      } catch {
-        // Already retired.
-      }
+    killIgnoreMissing(leafPid);
+    killIgnoreMissing(peerPid);
+    if (outerSettled && cleanupError === undefined) {
+      rmSync(scratch, { recursive: true, force: true });
     }
-    if (confirmsRetirement()) rmSync(scratch, { recursive: true, force: true });
   }
 }, 20_000);
 
-test("aborting runQualitySteps retires a nested TERM-ignoring grandchild and blocks exclusive phase 2", async () => {
+test("aborting runQualitySteps retires a nested TERM-ignoring grandchild, cleans real spool scratch, and blocks exclusive phase 2", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-abort-"));
   const tempRoot = join(scratch, "tmp");
   const leafPidFile = join(scratch, "leaf.pid");
+  const peerPidFile = join(scratch, "peer.pid");
   const phase2Marker = join(scratch, "phase2.txt");
   const controller = new AbortController();
   let runPromise: Promise<number> | undefined;
   let settled = false;
+  let cleanupError: CommandCleanupError | undefined;
   let leafPid: number | undefined;
+  let peerPid: number | undefined;
   try {
     mkdirSync(tempRoot, { recursive: true });
     const { nestedScript } = writeNestedTermIgnoringFixture(scratch, leafPidFile);
@@ -933,6 +1088,15 @@ test("aborting runQualitySteps retires a nested TERM-ignoring grandchild and blo
           standardsNative: true,
         },
         {
+          gate: "peer-hang",
+          command: [
+            process.execPath,
+            "-e",
+            `import { writeFileSync } from "node:fs"; process.stdout.write("peer-started\\n"); writeFileSync(${JSON.stringify(peerPidFile)}, String(process.pid)); await new Promise(() => {});`,
+          ],
+          standardsNative: true,
+        },
+        {
           gate: "exclusive-after-abort",
           command: [
             process.execPath,
@@ -945,9 +1109,11 @@ test("aborting runQualitySteps retires a nested TERM-ignoring grandchild and blo
       ],
     });
 
-    leafPid = Number(await waitForFile(leafPidFile, 10_000));
-    expect(leafPid).toBeGreaterThan(0);
-    expect(() => process.kill(leafPid!, 0)).not.toThrow();
+    ({ leafPid, peerPid } = await waitForActiveGrandchildAndSpool(
+      leafPidFile,
+      peerPidFile,
+      tempRoot,
+    ));
 
     controller.abort();
     const exitCode = await runPromise;
@@ -955,20 +1121,22 @@ test("aborting runQualitySteps retires a nested TERM-ignoring grandchild and blo
     expect(exitCode).not.toBe(0);
     expect(existsSync(phase2Marker)).toBe(false);
     expect(() => process.kill(leafPid!, 0)).toThrow();
+    expect(() => process.kill(peerPid!, 0)).toThrow();
     expect(readdirSync(tempRoot)).toEqual([]);
+  } catch (error) {
+    if (error instanceof CommandCleanupError) cleanupError = error;
+    throw error;
   } finally {
     controller.abort();
     if (runPromise !== undefined && !settled) {
-      await runPromise.catch(() => undefined);
+      const err = await captureError(runPromise);
+      if (err instanceof CommandCleanupError) cleanupError ??= err;
       settled = true;
     }
-    if (leafPid !== undefined) {
-      try {
-        process.kill(leafPid, "SIGKILL");
-      } catch {
-        // Already retired.
-      }
+    killIgnoreMissing(leafPid);
+    killIgnoreMissing(peerPid);
+    if (settled && cleanupError === undefined) {
+      rmSync(scratch, { recursive: true, force: true });
     }
-    if (settled && confirmsRetirement()) rmSync(scratch, { recursive: true, force: true });
   }
 }, 20_000);
