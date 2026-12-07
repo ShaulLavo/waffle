@@ -755,7 +755,7 @@ test("cold file I/O uses nonblocking hooks and commits only the successful retry
   expect(commits).toBe(2);
 });
 
-test("poll observes remaining handled signals after a wake hint is consumed and returns on fatal interrupts", () => {
+test("poll observes remaining handled signals after a wake hint is consumed and unwinds on fatal interrupts", () => {
   const f = fixture();
   const [read] = f.pipe();
   f.sub(0, 0, read);
@@ -770,7 +770,7 @@ test("poll observes remaining handled signals after a wake hint is consumed and 
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(0);
   expect(f.abi.imports.interrupted!()).toBe(15);
   f.supervisor.kill(f.pid, 9);
-  expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(0);
+  expect(() => f.abi.imports.poll!(256, 1, -1, 512)).toThrow(ProcessSignalExit);
   expect(() => f.abi.imports.interrupted!()).toThrow(ProcessSignalExit);
 });
 

@@ -11,7 +11,7 @@ import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
 import { outcomeWord } from "../outcome.js";
-import type { ProcessRetirementOptions } from "../process-retirement.js";
+import type { ProcessRetirementOptions } from "./retirement.js";
 import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
 import { createSignalState, initializeSpawnSignals, signalMask } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";

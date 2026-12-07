@@ -49,7 +49,7 @@ export interface OwnerTtyLaneContext {
   readonly admission: ControlCells;
   readonly generation: number;
   readonly wake: Int32Array;
-  readonly signals: SignalTransport;
+  readonly signals: SignalTransport | (() => SignalTransport);
   checkAlive(): void;
 }
 
@@ -94,8 +94,9 @@ export function runOwnerTtyLaneBlocking(
       if (controlLoad(ctx.admission) !== ctx.generation)
         throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
       ctx.checkAlive();
+      const activeSignals = typeof ctx.signals === "function" ? ctx.signals() : ctx.signals;
       const outcome =
-        interruptible && signalPending(ctx.signals)
+        interruptible && signalPending(activeSignals)
           ? tryCancelPendingOrParked(ctx.lane, id)
           : undefined;
       if (outcome === "cancelled") {
@@ -132,7 +133,7 @@ export function bindWorkerTtyTransport(
   getLane: () => TtyRequestLane | undefined,
   admission: ControlCells,
   wake: Int32Array,
-  signals: SignalTransport,
+  getSignals: () => SignalTransport,
   checkAlive: () => void,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
 ): OwnerTtyClientTransport {
@@ -148,7 +149,7 @@ export function bindWorkerTtyTransport(
         admission,
         generation: transport.generation,
         wake,
-        signals,
+        signals: getSignals,
         checkAlive,
       };
     },

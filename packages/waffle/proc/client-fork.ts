@@ -1,20 +1,20 @@
-import { initializeCommandExec } from "../command-transfer.js";
+import { initializeCommandExec } from "./command-transfer.js";
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   descriptorKernelFd,
   type Descriptor,
-} from "../../core/descriptors.js";
-import { allocateSharedControl } from "../../memory/control.ts";
-import { type ControlCells, controlLoad } from "../control.js";
+} from "../core/descriptors.js";
+import { allocateSharedControl } from "../memory/control.ts";
+import { type ControlCells, controlLoad } from "./control.js";
 import {
   createDirectory,
   directoryState,
   reserveDirectoryProcess,
   wakeDirectory,
-} from "../directory.js";
-import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../exec.js";
-import { ProcessIdentityAllocator } from "../identity.js";
+} from "./directory.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion } from "./exec.js";
+import { ProcessIdentityAllocator } from "./identity.js";
 import {
   Int32ArrayConstructor,
   SetConstructor,
@@ -25,9 +25,9 @@ import {
   atomicsWaitAsync,
   setAdd,
   setHas,
-} from "../intrinsics.ts";
-import { hasLiveDirectoryLeader } from "./directory-siblings.js";
-import type { ForkExecSignalInit } from "../signals.js";
+} from "./intrinsics.ts";
+import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js";
+import type { ForkExecSignalInit } from "./signals.js";
 import {
   ProcessErrno,
   ProcessError,
@@ -35,23 +35,23 @@ import {
   type JobLifetime,
   type ProcessKind,
   type SpawnRequest,
-} from "../types.js";
-import type { OwnerSpawnTicket } from "../abi.js";
+} from "./types.js";
+import type { OwnerSpawnTicket } from "./abi.js";
 import type {
   OwnerSpawnPlan,
   WorkerProcessMessage,
   WorkerProcessOwner,
   WorkerProcessTransport,
   WorkerSpawnDescription,
-} from "../worker-client.js";
-import { OwnerAttachmentPort } from "./attachment.js";
-import type { OwnerRequestLane } from "./lane.js";
+} from "./worker-client.js";
+import { OwnerAttachmentPort } from "./owner/attachment.js";
+import type { OwnerRequestLane } from "./owner/lane.js";
 import {
   encodeOwnerForkExec,
   writeOwnerForkCancelFixed,
   writeOwnerForkExitFixed,
   writeOwnerForkReserveFixed,
-} from "./request-codec.js";
+} from "./owner/request-codec.js";
 
 export interface ForkLaneContext {
   readonly transport: WorkerProcessTransport;

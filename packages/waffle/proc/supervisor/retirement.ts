@@ -1,34 +1,34 @@
-import { controlLoad } from "./control.js";
+import { controlLoad } from "../control.js";
 import {
   directoryHasProcessSibling,
   directoryLogicalMembers,
   idleDirectoryAdmission,
   isCollectedProcess,
-} from "./directory.js";
+} from "../directory.js";
 import {
   claimOutcome,
   readOutcome,
   readOutcomeLocalSignal,
   startStatus,
   type OutcomeWord,
-} from "./outcome.js";
-import type { CommandPrograms } from "./registry.js";
-import { requestSignal, terminateSignal } from "./signals.js";
-import { describeStartError } from "./start-diagnostic.ts";
-import { appendDistinctErrors } from "./supervisor/spawn-finalizer.js";
+} from "../outcome.js";
+import type { CommandPrograms } from "../registry.js";
+import { requestSignal, terminateSignal } from "../signals.js";
+import { describeStartError } from "../start-diagnostic.ts";
+import { appendDistinctErrors } from "./spawn-finalizer.js";
 import {
   retainReplacementCleanup,
   type ProcessJob,
   type ProcessRecord,
   type ProcessTable,
-} from "./table.js";
+} from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
   Signal,
   type ChildExitEvent,
   type ProcessExit,
-} from "./types.js";
+} from "../types.js";
 
 export interface ProcessRetirementOptions {
   /** Defined for a page-owned command root: the programs its tree may run. Such a root also

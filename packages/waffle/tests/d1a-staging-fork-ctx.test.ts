@@ -17,7 +17,11 @@ import {
   allocateOwnerRequestArea,
 } from "../proc/owner/lane.js";
 import { LaneKernel, nextAuthorityIncarnation } from "../proc/owner/kernel-lane.js";
-import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import {
+  encodeOwnerForkExec,
+  encodeOwnerRequest,
+  writeOwnerForkReserveFixed,
+} from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
@@ -1023,6 +1027,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         pid: root.pid,
         generation: root.generation,
         vfsPid: parentCaller.pid,
+        vfsLaneId: parent.laneId,
         caller: parentCaller,
         lane: area.lane,
         body: area.body,
@@ -1109,24 +1114,49 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(dec.decode(await env.processTable.getcwd(launch1.vfsPid))).toBe("/sub");
       await env.processTable.exitProcess(launch1.vfsPid);
 
-      // 2. Fork-child spawn carrying stageActions + stagePreopens executes in sameTask mode & retires forkChild.
-      const forkChildKey = await owner.enterForkChild(10, parent.laneId, 450, 450);
-      const forkExecPid = await publishAndAwait({
-        executable: "exec-app",
-        argv: ["exec-app"],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-        bindings: [],
-        resources: [],
-        launchData: false,
-        stageActions: [{ kind: "chdir", path: "/sub" }],
-        stagePreopens: [{ path: "/sub", minFd: 5 }],
-      });
-      expect(forkExecPid).toBeGreaterThan(0);
+      // 2. FORK_RESERVE -> FORK_EXEC carrying stageActions + stagePreopens executes in sameTask mode & retires forkChild.
+      const reserveLen = writeOwnerForkReserveFixed(imageLane.scratch);
+      const reserveId = imageLane.publishFixed(reserveLen, false);
+      const reserveDeadline = performance.now() + 5_000;
+      let reservedPid: number | undefined;
+      while ((reservedPid = imageLane.result(reserveId)) === undefined) {
+        if (performance.now() > reserveDeadline) throw new Error("fork reserve reply timed out");
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      expect(reservedPid).toBeGreaterThan(0);
+      const activeKeys = env.processTable.listForkChildrenByAuthority(authLaneId);
+      expect(activeKeys).toHaveLength(1);
+      const forkChildKey = activeKeys[0]!;
+      const forkExecId = imageLane.publish(
+        encodeOwnerForkExec(
+          reservedPid,
+          { signalMask: 0n, signalIgnore: 0n, signalPending: 0n },
+          {
+            executable: "exec-app",
+            argv: ["exec-app"],
+            env: {},
+            cwd: "/",
+            job: -1,
+            fds: [],
+            bindings: [],
+            resources: [],
+            launchData: false,
+            stageActions: [{ kind: "chdir", path: "/sub" }],
+            stagePreopens: [{ path: "/sub", minFd: 5 }],
+          },
+        ),
+        () => {},
+      );
+      const execDeadline = performance.now() + 5_000;
+      let forkExecPid: number | undefined;
+      while ((forkExecPid = imageLane.result(forkExecId)) === undefined) {
+        if (performance.now() > execDeadline) throw new Error("fork exec reply timed out");
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      expect(forkExecPid).toBe(reservedPid);
       expect(launches.length).toBe(2);
       const launch2 = launches[1]!;
+      expect(launch2.forkExec).toBe(true);
       expect(launch2.retiresChildContextKey).toBe(forkChildKey);
       expect(launch2.transport.bindings.map((b) => b.fd)).toEqual([5]);
       expect(launch2.transport.bindings[0]).toMatchObject({
@@ -1136,7 +1166,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         preopen: "/sub",
       });
       const staged2 = env.processTable.requireProcess(launch2.vfsPid);
-      expect(staged2.taskPid).toBe(450);
+      expect(staged2.taskPid).toBe(reservedPid);
       expect(dec.decode(await env.processTable.getcwd(launch2.vfsPid))).toBe("/sub");
       await env.processTable.exitProcess(launch2.vfsPid);
       expect(env.processTable.getByContextKey(forkChildKey)).toBeUndefined();

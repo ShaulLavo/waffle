@@ -3,12 +3,40 @@ import {
   ForkPrecommitCache,
   validateForkExecModule,
 } from "../browser/process-broker/fork-precommit.js";
+import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
+import { bytes } from "../memory/reservations.js";
+import { createDirectoryLifetime } from "../proc/directory.js";
 import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
+import {
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+  allocateOwnerRequestArea,
+} from "../proc/owner/lane.js";
+import { serveForkExec, serveForkExit, serveForkReserve } from "../proc/owner/fork.js";
+import {
+  writeOwnerForkCancelFixed,
+  writeOwnerForkReserveFixed,
+} from "../proc/owner/request-codec.js";
+import type {
+  OwnerLaunchPayload,
+  OwnerPresetOutcomePayload,
+  OwnerSpawnLaunchPayload,
+} from "../proc/owner/spawn.js";
+import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { ProcessErrno } from "../proc/types.js";
-import { createWorkerProcessTransport } from "../proc/worker-client.js";
-import { buildWasmFixture } from "./fixtures/s2a2-harness.js";
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { ROOT_CALLER, type ExecutableCwdContext } from "../vfs/types.js";
+import {
+  buildWasmFixture,
+  createS2a2BrokerAndSupervisor,
+  createS2a2KernelEnv,
+  makeS2a2OwnerEnv,
+} from "./fixtures/s2a2-harness.js";
+import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { inProcessOwner } from "./owner-page-helpers.js";
 
 const ENOEXEC = 45;
 const EACCES = 2;
@@ -171,15 +199,23 @@ test("Gate 7: stopped-image waiter settles immediately with -ESRCH while shared 
   for (let i = 0; i < 20 && loadCount === 0; i++) await Promise.resolve();
   expect(loadCount).toBe(1);
 
-  // Stop Image A while the shared loader is still pending: A wakes immediately with -ESRCH!
+  // Stop Image A while the shared loader is still pending: A wakes AND handleResolve settles
+  // IMMEDIATELY with -ESRCH while the sibling and shared loader are STILL held!
   activeA = false;
-  cache.evictImage(100, senderA.pid);
+  cache.retirePending(100, senderA.pid);
   expect(readExecCompletion(msgA.completion)?.result).toBe(-ESRCH);
   expect(readExecCompletion(msgB.completion)).toBeNull();
+  let pASettledWhileHeld = false;
+  await pA.then(() => {
+    pASettledWhileHeld = true;
+  });
+  expect(pASettledWhileHeld).toBe(true);
+  // Shared loader and sibling waiter B are still pending after pA settled!
+  expect(readExecCompletion(msgB.completion)).toBeNull();
 
-  // Now resolve the shared loader: Image B succeeds, and Image A's late settlement is discarded!
+  // Now resolve the shared loader: Image B succeeds, and Image A's late settlement is absent!
   deferred.resolve(validMod);
-  await Promise.all([pA, pB]);
+  await pB;
 
   expect(readExecCompletion(msgA.completion)?.result).toBe(-ESRCH);
   expect(cache.consume(100, 1, 70)).toBeUndefined();
@@ -189,39 +225,406 @@ test("Gate 7: stopped-image waiter settles immediately with -ESRCH while shared 
   expect(loadCount).toBe(1);
 });
 
-test("Gate 7: stale cached precommit target is evicted on next request, owner refusal, mismatched pid, FORK_EXIT, and image retirement", async () => {
-  const validMod = buildWasmFixture("valid");
+test("Gate 7 (P1 #1): prepared targets survive newer precommits, parent revocation, and delayed older presets; missing target fails closed", async () => {
+  const modA = buildWasmFixture("valid");
+  const modB = buildWasmFixture("valid");
+  let resolveCalls = 0;
   const registry = new ExecutableRegistry();
-  registry.register("bin", { adapter: "preview1", module: validMod });
+  registry.register("bin-a", { adapter: "preview1", module: modA });
+  registry.register("bin-b", { adapter: "preview1", module: modB });
   const cache = new ForkPrecommitCache();
   const sender = createWorkerProcessTransport({ capacity: 4 });
 
-  const prime = async (requestId: number, reservationPid: number) => {
-    const msg = makeResolveMessage(sender, "bin", requestId, reservationPid);
+  const prime = async (name: string, requestId: number, reservationPid: number) => {
+    const msg = makeResolveMessage(sender, name, requestId, reservationPid);
     await cache.handleResolve(msg, sender, 1, {
       registry,
-      executableName: "bin",
+      executableName: name,
       active: () => true,
     });
     expect(readExecCompletion(msg.completion)?.result).toBe(0);
   };
 
-  // 1. Evicted on owner refusal / advance past requestId.
-  await prime(5, 80);
+  // 1. Exact refusal evicts only matching (sourceImage, requestId, *).
+  await prime("bin-a", 5, 80);
+  await prime("bin-b", 6, 81);
   cache.evictOnRequest(1, 5);
   expect(cache.consume(1, 5, 80)).toBeUndefined();
+  // Unrelated reservation 81 at requestId 6 stays intact!
+  expect(cache.consume(1, 6, 81)?.module).toBe(modB);
 
-  // 2. Evicted when consume sees a newer requestId or different reservationPid.
-  await prime(6, 80);
-  expect(cache.consume(1, 7, 80)).toBeUndefined();
-  expect(cache.consume(1, 6, 80)).toBeUndefined();
+  // 2. Hold A's launch notice while parent lands & precommits B OR parent revokes/starts retirement:
+  //    A's prepared target stays intact until A's launch notice consumes it!
+  await prime("bin-a", 10, 90);
+  await prime("bin-b", 11, 91);
+  // Parent revocation / retirement start cancels only pending lookups, NOT committed targets.
+  cache.retirePending(1, sender.pid);
+  expect(cache.consume(1, 10, 90)?.module).toBe(modA);
+  expect(cache.consume(1, 11, 91)?.module).toBe(modB);
 
-  await prime(8, 80);
-  expect(cache.consume(1, 8, 81)).toBeUndefined();
-  expect(cache.consume(1, 8, 80)).toBeUndefined();
+  // 3. Same reservationPid with higher requestId evicts older requestId < current for THAT pid only.
+  await prime("bin-a", 12, 92);
+  await prime("bin-b", 13, 92);
+  expect(cache.consume(1, 12, 92)).toBeUndefined();
+  expect(cache.consume(1, 13, 92)?.module).toBe(modB);
 
-  // 3. Evicted on FORK_EXIT / image retirement (evictImage).
-  await prime(9, 82);
+  // 4. Delayed older FORK_EXIT preset notice for pid 93 MUST NOT evict newer prepared target for pid 94!
+  const env = makeS2a2OwnerEnv({ capacity: 8 });
+  const launched: OwnerLaunchPayload[] = [];
+  const host = {
+    launch: (payload: OwnerLaunchPayload) => launched.push(payload),
+    report: (error: unknown) => {
+      throw error;
+    },
+    fault: (error: unknown) => {
+      throw error;
+    },
+  };
+  const pidA = await serveForkReserve(env.image, host);
+  const exitRes = await serveForkExit(env.image, pidA, "exited", 0, host, { id: 20 });
+  expect(exitRes).toBe(pidA);
+  const presetA = launched[0] as OwnerPresetOutcomePayload;
+
+  const pidB = await serveForkReserve(env.image, host);
+  await prime("bin-b", 21, pidB);
+  const execRes = await serveForkExec(
+    env.image,
+    pidB,
+    { signalMask: 0n, signalIgnore: 0n, signalPending: 0n },
+    {
+      executable: "bin-b",
+      argv: ["bin-b"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+      bindings: [],
+      resources: [],
+      launchData: false,
+    },
+    host,
+    { id: 21 },
+  );
+  expect(execRes).toBe(pidB);
+  const spawnB = launched[1] as OwnerSpawnLaunchPayload;
+  expect(spawnB.forkExec).toBe(true);
+
+  const spyRegistry = new ExecutableRegistry();
+  spyRegistry.register("bin-b", {
+    adapter: "preview1",
+    module: () => {
+      resolveCalls++;
+      return modA;
+    },
+  });
+  const launchedModules: WebAssembly.Module[] = [];
+  const { supervisor, broker } = createS2a2BrokerAndSupervisor(env.root, spyRegistry, (context) => {
+    launchedModules.push(context.module);
+    context.started();
+    context.exit(0);
+    return { terminate: () => {} };
+  });
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      attachSpawned: async () => ({
+        identity: { pid: 100 } as never,
+        kernelFds: [],
+        publish: () => {},
+        rollback: async () => {},
+      }),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({ pid: 1 }) as never,
+    open: () => true,
+    allocateLifetime: (d, p) => createDirectoryLifetime(d, p),
+    admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, open),
+    admit: (transport, request, receipt) => broker.admitSpawned(transport, request, receipt),
+    executableName: (_p, e) => e,
+    remembers: () => false,
+    registered: (p) => broker.hasBinding(p),
+    join: () => Promise.resolve(undefined),
+    bindPipe: () => {
+      throw new Error("unused");
+    },
+    releasePipe: () => {},
+    releaseTtyTransfer: () => {},
+    consumePreparedExecutable: (sourceImage, id, pid) => cache.consume(sourceImage, id, pid),
+    evictPreparedReservation: (sourceImage, pid) => cache.evictReservation(sourceImage, pid),
+    rollback: () => Promise.resolve(),
+    handedOut: () => false,
+    report: (error) => {
+      throw error;
+    },
+  });
+
+  // Deliver older delayed preset A first: MUST NOT evict B's prepared target!
+  receipts.receive(presetA);
+  await receipts.admitted(pidA);
+  // Now deliver B's fork-exec launch receipt: consumes B's prepared modB with ZERO registry lookup!
+  receipts.receive(spawnB);
+  await receipts.admitted(pidB);
+  await supervisor.start(pidB);
+  expect(resolveCalls).toBe(0);
+  expect(launchedModules).toEqual([modB]);
+
+  // 5. Fail-closed: a committed forkExec receipt missing its prepared target NEVER falls back to registry.resolve!
+  const pidC = await serveForkReserve(env.image, host);
+  const execC = await serveForkExec(
+    env.image,
+    pidC,
+    { signalMask: 0n, signalIgnore: 0n, signalPending: 0n },
+    {
+      executable: "bin-b",
+      argv: ["bin-b"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+      bindings: [],
+      resources: [],
+      launchData: false,
+    },
+    host,
+    { id: 22 },
+  );
+  expect(execC).toBe(pidC);
+  const spawnC = launched[2] as OwnerSpawnLaunchPayload;
+  expect(spawnC.forkExec).toBe(true);
+  receipts.receive(spawnC);
+  await receipts.admitted(pidC);
+  await supervisor.start(pidC);
+  expect(resolveCalls).toBe(0);
+  expect(launchedModules).toEqual([modB]);
+  expect(supervisor.wait(env.root.pid, pidC)?.kind).toBe("start-failed");
+
+  // 6. image-settled evicts any remaining prepared targets for that image.
+  await prime("bin-a", 30, 99);
   cache.evictImage(1);
-  expect(cache.consume(1, 9, 82)).toBeUndefined();
+  expect(cache.consume(1, 30, 99)).toBeUndefined();
+
+  broker.dispose();
+  supervisor.dispose();
+});
+
+test("Gate 7 (P2 #6): abandoned precommit target is evicted end-to-end on FORK_CANCEL via fork-disposed outside AttachmentJoins", async () => {
+  const validMod = buildWasmFixture("valid");
+  const registry = new ExecutableRegistry();
+  registry.register("bin", { adapter: "preview1", module: validMod });
+  const cache = new ForkPrecommitCache();
+  const reservations = testReservations();
+  const owner = inProcessOwner();
+  const disposedEvents: Array<{ key: number; pid: number }> = [];
+  const refusedEvents: Array<{ key: number; id: number }> = [];
+  const host = new ProcessOwnerHost({
+    worker: owner.source,
+    allocate: (length) =>
+      reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    allocateGrowable: (initial, maximum) =>
+      reservations.buffer("control", {
+        kind: "growable-buffer",
+        initial,
+        maximum: bytes(maximum),
+      }),
+    release: (buffer) => reservations.release("control", buffer),
+    launch: () => {},
+    attachPipe: () => "accepted",
+    rootLive: () => true,
+    onRefused: (key, id) => {
+      refusedEvents.push({ key, id });
+      cache.evictOnRequest(key, id);
+    },
+    onForkDisposed: (key, pid) => {
+      disposedEvents.push({ key, pid });
+      cache.evictReservation(key, pid);
+    },
+    onImageSettled: (key) => cache.evictImage(key),
+    report: (error) => {
+      throw error;
+    },
+    fault: (error) => {
+      throw error;
+    },
+  });
+  try {
+    const root = createWorkerProcessTransport({ capacity: 8 });
+    const pipes = new PipePublicationRegistry();
+    pipes.registerProcess(root.pid);
+    root.data = { pipeRegistry: pipes.handle() };
+    const vfsAllocator = new SharedArrayBuffer(8);
+    const fsId = {
+      pid: 1,
+      laneId: 1,
+      allocator: vfsAllocator,
+      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    } as never;
+    const rootKey = host.registerRoot(root, fsId);
+    const area = allocateOwnerRequestArea();
+    const { key: imageKey, channel } = host.registerImage(rootKey, root, fsId, "embedder", area);
+    const lane = new OwnerRequestLane(area, channel.doorbell);
+    const awaitLane = async (id: number) => {
+      const deadline = performance.now() + 5_000;
+      let res: number | undefined;
+      while ((res = lane.result(id)) === undefined) {
+        if (performance.now() > deadline) throw new Error("owner lane timed out");
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      return res;
+    };
+
+    const reserveId = lane.publishFixed(writeOwnerForkReserveFixed(lane.scratch), false);
+    const reservedPid = await awaitLane(reserveId);
+    expect(reservedPid).toBeGreaterThan(0);
+
+    // Precommit succeeds, then publication is abandoned (no FORK_EXEC published) and child cancels.
+    const abandonedReqId = lane.nextId;
+    const msg = makeResolveMessage(root, "bin", abandonedReqId, reservedPid);
+    await cache.handleResolve(msg, root, imageKey, {
+      registry,
+      executableName: "bin",
+      active: () => true,
+    });
+    expect(readExecCompletion(msg.completion)?.result).toBe(0);
+
+    const cancelId = lane.publishFixed(
+      writeOwnerForkCancelFixed(lane.scratch, lane.scratchView, reservedPid),
+      true,
+    );
+    expect(await awaitLane(cancelId)).toBe(0);
+
+    // Wait for fork-disposed message delivery on page.
+    const deadline = performance.now() + 5_000;
+    while (disposedEvents.length === 0 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    expect(disposedEvents).toEqual([{ key: imageKey, pid: reservedPid }]);
+    expect(refusedEvents).toEqual([]);
+    expect(cache.consume(imageKey, abandonedReqId, reservedPid)).toBeUndefined();
+    expect(workerProcessState(root).pid).toBe(root.pid);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("Gate 7 (P1 #2): precommit resolves relative executables against authenticated active child cwd across rename/replace and unlinked cwd", async () => {
+  const kenv = await createS2a2KernelEnv();
+  try {
+    const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+    const auth = await kenv.attachAuthority();
+    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const host = {
+      kernel: auth.kernel,
+      launch: () => {},
+      report: (error: unknown) => {
+        throw error;
+      },
+      fault: (error: unknown) => {
+        throw error;
+      },
+    };
+
+    // Build a kernel-backed ExecutableRegistry using processTable.withCwdRefForContext.
+    const lookup = async (path: string, cwdContext?: ExecutableCwdContext) => {
+      const resolved = cwdContext
+        ? await kenv.processTable.withCwdRefForContext(cwdContext, (cwd) =>
+            kenv.engine.resolveExecutablePath(path, ROOT_CALLER, {
+              cwd,
+              allowRelative: true,
+              followFinal: true,
+            }),
+          )
+        : await kenv.engine.resolveExecutablePath(path, ROOT_CALLER);
+      return resolved;
+    };
+    const registry = new ExecutableRegistry(lookup);
+    const modOrig = buildWasmFixture("valid");
+    const modReplaced = buildWasmFixture("valid");
+    const modRoot = buildWasmFixture("valid");
+    const modAbs = buildWasmFixture("valid");
+
+    // Seed /dir/tool, /root-tool, /abs/tool, and /ephemeral.
+    await parent.client.mkdir("/dir", 0o755);
+    await parent.client.mkdir("/abs", 0o755);
+    await parent.client.mkdir("/ephemeral", 0o755);
+    for (const file of ["/dir/tool", "/root-tool", "/abs/tool"]) {
+      const fd = await parent.client.open(file, { access: "write", create: true, mode: 0o755 });
+      await parent.client.closeFd(fd);
+    }
+
+    // 1. Renamed/replaced directory: child chdirs into /dir, then /dir -> /moved and a new /dir/tool is created.
+    const childPid1 = await serveForkReserve(env.image, host);
+    expect(childPid1).toBeGreaterThan(0);
+    await parent.client.chdir("/dir");
+    await parent.client.rename("/dir", "/moved");
+    await parent.client.mkdir("/dir", 0o755);
+    const replacedFd = await parent.client.open("/dir/tool", {
+      access: "write",
+      create: true,
+      mode: 0o755,
+    });
+    await parent.client.closeFd(replacedFd);
+
+    registry.register("/moved/tool", { adapter: "preview1", module: modOrig });
+    registry.register("/dir/tool", { adapter: "preview1", module: modReplaced });
+    registry.register("/root-tool", { adapter: "preview1", module: modRoot });
+    registry.register("/abs/tool", { adapter: "preview1", module: modAbs });
+
+    const cache = new ForkPrecommitCache();
+    const sender = createWorkerProcessTransport({ capacity: 4 });
+    // Even though guest message text claims stale cwd "/dir", authenticated child cwdContext resolves /moved/tool!
+    const msgRenamed = {
+      ...makeResolveMessage(sender, "./tool", 1, childPid1),
+      cwd: "/dir",
+    };
+    await cache.handleResolve(msgRenamed, sender, 1, {
+      registry,
+      executableName: "./tool",
+      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      active: () => true,
+    });
+    expect(readExecCompletion(msgRenamed.completion)?.result).toBe(0);
+    expect(cache.consume(1, 1, childPid1)?.module).toBe(modOrig);
+
+    // 2. Unlinked cwd: child chdirs into /ephemeral, then /ephemeral is unlinked.
+    //    Guest text sends "/" (libc fallback), yet relative lookup MUST fail ENOENT (no "/" fallback!),
+    //    while absolute lookup "/abs/tool" MUST still succeed!
+    await parent.client.chdir("/ephemeral");
+    await parent.client.rmdir("/ephemeral");
+
+    const msgRelUnlinked = {
+      ...makeResolveMessage(sender, "./root-tool", 2, childPid1),
+      cwd: "/",
+    };
+    await cache.handleResolve(msgRelUnlinked, sender, 1, {
+      registry,
+      executableName: "./root-tool",
+      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      active: () => true,
+    });
+    expect(readExecCompletion(msgRelUnlinked.completion)?.result).toBe(-ENOENT);
+    expect(cache.consume(1, 2, childPid1)).toBeUndefined();
+
+    const msgAbsUnlinked = {
+      ...makeResolveMessage(sender, "/abs/tool", 3, childPid1),
+      cwd: "/",
+    };
+    await cache.handleResolve(msgAbsUnlinked, sender, 1, {
+      registry,
+      executableName: "/abs/tool",
+      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      active: () => true,
+    });
+    expect(readExecCompletion(msgAbsUnlinked.completion)?.result).toBe(0);
+    expect(cache.consume(1, 3, childPid1)?.module).toBe(modAbs);
+
+    // Clean up kernel child context.
+    await auth.kernel.forkExitChild(
+      parent.laneId,
+      env.image.activeChildContext!.childContextKey,
+      "exit",
+    );
+    expect(OWNER_DOORBELL_BYTES).toBe(4);
+  } finally {
+    await kenv.dispose();
+  }
 });

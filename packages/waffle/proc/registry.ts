@@ -159,9 +159,28 @@ export type CommandPrograms = "byte-backed" | "guest";
  */
 type AdmissionMode = "access" | "execute" | CommandPrograms;
 
+export interface ExecutableResolveOptions {
+  readonly refuseHosted?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+interface ModuleWaiter {
+  resolve(module: WebAssembly.Module): void;
+  reject(error: unknown): void;
+}
+
+interface SharedModuleLoad {
+  settled: boolean;
+  value?: WebAssembly.Module;
+  hasError: boolean;
+  error?: unknown;
+  readonly waiters: Set<ModuleWaiter>;
+}
+
 export class ExecutableRegistry {
   private readonly entries = new Map<string, RegisteredExecutable | ScriptExecutable>();
   private readonly modules = new WeakMap<Executable["module"], Promise<WebAssembly.Module>>();
+  private readonly moduleLoads = new WeakMap<Promise<WebAssembly.Module>, SharedModuleLoad>();
   private readonly commands = new WeakMap<RegisteredCommand["load"], Promise<HostCommand>>();
   /** A page runtime supplies its filesystem; standalone registries may use opaque names. */
   constructor(
@@ -209,7 +228,7 @@ export class ExecutableRegistry {
     commandPrograms?: CommandPrograms,
     searchPath?: string,
     cwdContext?: ExecutableCwdContext,
-    options?: { readonly refuseHosted?: boolean },
+    options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
     const resolved = await this.prepare(
       name,
@@ -240,8 +259,9 @@ export class ExecutableRegistry {
     commandPrograms?: CommandPrograms,
     searchPath?: string,
     cwdContext?: ExecutableCwdContext,
-    options?: { readonly refuseHosted?: boolean },
+    options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
+    const signal = options?.signal;
     const admitted = await this.admit(
       name,
       cwd,
@@ -258,34 +278,12 @@ export class ExecutableRegistry {
         throw new ExecutableFormatError(`${name} is a hosted command; unsupported in fork exec`);
       return this.resolveCommand(entry, admitted.argv, assertActive);
     }
-    let pending = this.modules.get(entry.module);
-    if (!pending) {
-      let complete!: (module: WebAssembly.Module | PromiseLike<WebAssembly.Module>) => void;
-      let reject!: (error: unknown) => void;
-      pending = new Promise<WebAssembly.Module>((yes, no) => {
-        complete = yes;
-        reject = no;
-      });
-      // Publish before invoking a loader that can reenter. Invoke on this same stack,
-      // so cancellation cannot slip between the liveness check and starting new work.
-      this.modules.set(entry.module, pending);
-      try {
-        const loaded = typeof entry.module === "function" ? entry.module() : entry.module;
-        complete(
-          Promise.resolve(loaded).then((module) => {
-            if (!(module instanceof WebAssembly.Module))
-              throw new TypeError("executable loader did not return a compiled WebAssembly.Module");
-            return module;
-          }),
-        );
-      } catch (error) {
-        reject(error);
-      }
-    }
+    const pending = this.getOrStartModuleLoad(entry.module);
     let module: WebAssembly.Module;
     try {
-      module = await pending;
+      module = await this.awaitSharedModule(pending, signal);
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (this.modules.get(entry.module) === pending) this.modules.delete(entry.module);
       admitted.onLoad?.({ kind: "error", error });
       if (error instanceof WebAssembly.CompileError)
@@ -303,6 +301,85 @@ export class ExecutableRegistry {
       ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
       ...(admitted.argv ? { argv: admitted.argv } : {}),
     };
+  }
+
+  private getOrStartModuleLoad(source: Executable["module"]): Promise<WebAssembly.Module> {
+    const existing = this.modules.get(source);
+    if (existing) return existing;
+    let complete!: (module: WebAssembly.Module | PromiseLike<WebAssembly.Module>) => void;
+    let reject!: (error: unknown) => void;
+    const pending = new Promise<WebAssembly.Module>((yes, no) => {
+      complete = yes;
+      reject = no;
+    });
+    const load: SharedModuleLoad = { settled: false, hasError: false, waiters: new Set() };
+    this.moduleLoads.set(pending, load);
+    // Attach one shared settlement observer; cancelled per-image waiters unsubscribe from `load.waiters`
+    // so `pending` retains no reference to stopped images or their closures.
+    pending.then(
+      (module) => {
+        load.settled = true;
+        load.value = module;
+        const waiters = Array.from(load.waiters);
+        load.waiters.clear();
+        for (const waiter of waiters) waiter.resolve(module);
+      },
+      (error: unknown) => {
+        load.settled = true;
+        load.hasError = true;
+        load.error = error;
+        const waiters = Array.from(load.waiters);
+        load.waiters.clear();
+        for (const waiter of waiters) waiter.reject(error);
+      },
+    );
+    // Publish before invoking a loader that can reenter. Invoke on this same stack,
+    // so cancellation cannot slip between the liveness check and starting new work.
+    this.modules.set(source, pending);
+    try {
+      const loaded = typeof source === "function" ? source() : source;
+      complete(
+        Promise.resolve(loaded).then((module) => {
+          if (!(module instanceof WebAssembly.Module))
+            throw new TypeError("executable loader did not return a compiled WebAssembly.Module");
+          return module;
+        }),
+      );
+    } catch (error) {
+      reject(error);
+    }
+    return pending;
+  }
+
+  private awaitSharedModule(
+    pending: Promise<WebAssembly.Module>,
+    signal: AbortSignal | undefined,
+  ): Promise<WebAssembly.Module> {
+    if (!signal) return pending;
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const load = this.moduleLoads.get(pending);
+    if (!load) return pending;
+    if (load.settled) {
+      return load.hasError ? Promise.reject(load.error) : Promise.resolve(load.value!);
+    }
+    const deferred = Promise.withResolvers<WebAssembly.Module>();
+    const onAbort = () => {
+      load.waiters.delete(waiter);
+      deferred.reject(signal.reason);
+    };
+    const waiter: ModuleWaiter = {
+      resolve: (module) => {
+        signal.removeEventListener("abort", onAbort);
+        deferred.resolve(module);
+      },
+      reject: (error) => {
+        signal.removeEventListener("abort", onAbort);
+        deferred.reject(error);
+      },
+    };
+    load.waiters.add(waiter);
+    signal.addEventListener("abort", onAbort, { once: true });
+    return deferred.promise;
   }
 
   private async resolveCommand(

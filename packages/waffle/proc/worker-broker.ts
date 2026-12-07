@@ -134,6 +134,8 @@ export interface SpawnReceipt {
   rollback(): Promise<void>;
   /** The child is registered: publish its kernel record. */
   registered(): void;
+  /** True when this receipt commits a `FORK_EXEC` (requires `preparedExecutable`, never falls back). */
+  readonly forkExec?: true;
   /** Single-use prepared target from precommit `FORK_EXEC` resolution, if any. */
   readonly preparedExecutable?: ResolvedExecutable;
   /** Link the universal one-shot finalizer to this receipt before any fallible/awaitable step. */
@@ -855,6 +857,7 @@ export class WorkerProcessBroker {
         {
           finalizer,
           confirmDirect: () => confirmWorkerProcessJob(transport),
+          ...(receipt.forkExec ? { forkExec: true as const } : {}),
           ...(receipt.preparedExecutable ? { preparedExecutable: receipt.preparedExecutable } : {}),
         },
       );

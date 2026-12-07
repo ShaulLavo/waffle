@@ -973,7 +973,7 @@ export class KernelProcessTable {
     return previous;
   }
 
-  /** Pin the live `cwdRef` for a process pid or staged context key across an async callback. */
+  /** Pin the live `cwdRef` for a process pid, staged context key, or active fork child across an async callback. */
   withCwdRefForContext<T>(
     cwdContext: ExecutableCwdContext,
     fn: (cwd: RetainedDirRef | undefined) => Promise<T>,
@@ -987,7 +987,40 @@ export class KernelProcessTable {
       }
       return this.withCwdRef(proc.pid, fn);
     }
+    if ("forkParentPid" in cwdContext) {
+      const parent = this.getProcess(cwdContext.forkParentPid);
+      if (!parent) {
+        return Promise.reject(
+          new VfsErrnoError(
+            Errno.ESRCH,
+            `Parent process ${cwdContext.forkParentPid} is not active`,
+          ),
+        );
+      }
+      const child = this.activeForkChildForParent(parent.contextKey, cwdContext.childTaskPid);
+      if (!child) {
+        return Promise.reject(
+          new VfsErrnoError(
+            Errno.ESRCH,
+            `Active fork child ${cwdContext.childTaskPid} for parent ${cwdContext.forkParentPid} is not active`,
+          ),
+        );
+      }
+      return this.withCwdRef(child.pid, fn);
+    }
     return this.withCwdRef(cwdContext.pid, fn);
+  }
+
+  private activeForkChildForParent(
+    parentContextKey: bigint,
+    childTaskPid: number,
+  ): KernelProcessState | undefined {
+    for (const record of this.forkChildren.values()) {
+      if (record.parentContextKey !== parentContextKey) continue;
+      const child = this.getByContextKey(record.childContextKey);
+      if (child && child.taskPid === childTaskPid) return child;
+    }
+    return undefined;
   }
 
   /** Run an async VFS operation with a pinned reference to `pid`'s inode-bound `cwd`. */

@@ -68,7 +68,7 @@ import {
   runOwnerFrameAsync,
   runOwnerFrameBlocking,
   type ForkLaneContext,
-} from "./owner/client-fork.js";
+} from "./client-fork.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import {
   OwnerAttachmentPort,
@@ -129,6 +129,7 @@ import {
   requestSignal,
   type ForkExecSignalInit,
   type SignalTransport,
+  type SignalView,
 } from "./signals.js";
 import {
   ExitCompletionError,
@@ -365,6 +366,8 @@ export interface WorkerProcessClientOptions {
    * A shared pipe publication registry supplies this hook without entering the guest worker.
    */
   revokeProcess?(pid: number, transport: WorkerProcessTransport): void;
+  /** Active per-image signal view (swaps to local child transport during Phase 1 fork). */
+  signalView?: SignalView;
   createPipe?(): readonly [Stream, Stream];
   allocateShared?(length: number): SharedArrayBuffer;
   onError?(error: unknown): void;
@@ -1481,7 +1484,7 @@ export class WorkerProcessClient {
       () => this.ownerTurns()?.lane,
       workerProcessState(this.options.transport).imageAdmission,
       this.wake,
-      this.signals,
+      () => this.options.signalView?.signals ?? this.signals,
       () => this.checkAlive(),
       this.options.allocateShared,
     );

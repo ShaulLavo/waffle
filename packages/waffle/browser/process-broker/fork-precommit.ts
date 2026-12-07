@@ -1,3 +1,4 @@
+import { FilesystemError } from "../../core/filesystem.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "../../proc/exec.js";
 import { isSharedArrayBuffer } from "../../proc/intrinsics/host.js";
 import { readOutcome } from "../../proc/outcome.js";
@@ -21,6 +22,7 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import { isVfsIdentityRevoked as isRevoked } from "../../vfs/runtime-bridge.js";
+import type { ExecutableCwdContext } from "../../vfs/types.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 
 export type ForkExecResolveMessage = Extract<
@@ -39,8 +41,10 @@ interface PreparedForkTarget {
 interface PendingForkResolve {
   readonly sourceImage: number;
   readonly senderPid: number;
-  readonly transport: WorkerProcessTransport;
-  readonly completion: SharedArrayBuffer;
+  readonly abort: AbortController;
+  transport: WorkerProcessTransport | undefined;
+  completion: SharedArrayBuffer | undefined;
+  detach: (() => void) | undefined;
   retired: boolean;
 }
 
@@ -48,8 +52,13 @@ export interface ForkPrecommitResolveContext {
   readonly registry: ExecutableRegistry;
   readonly executableName: string;
   readonly commandPrograms?: CommandPrograms;
+  readonly cwdContext?: ExecutableCwdContext;
   readonly assertCoherent?: () => void;
   readonly active: () => boolean;
+}
+
+function preparedKey(requestId: number, reservationPid: number): string {
+  return `${requestId}:${reservationPid}`;
 }
 
 /**
@@ -68,7 +77,7 @@ export function validateForkExecModule(module: WebAssembly.Module, name: string)
 }
 
 function resolveErrno(error: unknown): number {
-  if (error instanceof ProcessError) return error.errno;
+  if (error instanceof ProcessError || error instanceof FilesystemError) return error.errno;
   return startFailureErrno(startFailure(error).error);
 }
 
@@ -94,12 +103,14 @@ export function rejectForkExecResolve(
 /**
  * Page-owned precommit `FORK_EXEC` target resolver and single-use prepared-target cache.
  *
- * Keeps at most one pending lookup and one single-use prepared target per source image key.
- * Stopped-image revocation wakes the waiter immediately without cancelling shared registry
- * loaders, and discards any late settlement.
+ * Keeps prepared targets keyed by exact `(sourceImage, requestId, reservationPid)` independently
+ * of pending lookups. Eviction follows exact owner dispositions (`launch`, `refused`,
+ * `preset-outcome`, `fork-disposed`, `image-settled`), never the next guest message or the start
+ * of parent retirement. Stopped-image revocation wakes the waiter and detaches all per-image
+ * references immediately without cancelling shared registry loaders.
  */
 export class ForkPrecommitCache {
-  private readonly prepared = new Map<number, PreparedForkTarget>();
+  private readonly prepared = new Map<number, Map<string, PreparedForkTarget>>();
   private readonly pending = new Map<number, PendingForkResolve>();
   private readonly pendingByPid = new Map<number, PendingForkResolve>();
 
@@ -115,40 +126,50 @@ export class ForkPrecommitCache {
       return;
     }
     this.retirePending(sourceImage, sender.pid);
-    this.prepared.delete(sourceImage);
+    this.evictOlderForReservation(sourceImage, message.reservationPid, message.requestId);
+    const live: { active?: () => boolean; assertCoherent?: () => void } = {
+      active: context.active,
+      assertCoherent: context.assertCoherent,
+    };
+    const abort = new AbortController();
     const lookup: PendingForkResolve = {
       sourceImage,
       senderPid: sender.pid,
+      abort,
       transport: sender,
       completion: message.completion,
+      detach: () => {
+        live.active = undefined;
+        live.assertCoherent = undefined;
+      },
       retired: false,
     };
     this.pending.set(sourceImage, lookup);
     this.pendingByPid.set(sender.pid, lookup);
     const assertLive = () => {
-      if (lookup.retired || !context.active())
+      if (lookup.retired || !live.active?.())
         throw new ProcessError(ProcessErrno.SRCH, "fork exec sender stopped");
-      context.assertCoherent?.();
+      live.assertCoherent?.();
     };
     try {
       assertLive();
       const resolved = await context.registry.resolve(
         context.executableName,
-        message.cwd,
+        context.cwdContext ? null : message.cwd,
         assertLive,
         message.argv,
         context.commandPrograms,
         undefined,
-        undefined,
-        { refuseHosted: true },
+        context.cwdContext,
+        { refuseHosted: true, signal: abort.signal },
       );
       if (lookup.retired) return;
       assertLive();
       if (resolved.kind !== "module")
         throw new ExecutableFormatError(`${context.executableName} is not a Wasm module`);
       validateForkExecModule(resolved.module, context.executableName);
-      this.clearPending(lookup);
-      this.prepared.set(sourceImage, {
+      this.finishPending(lookup);
+      this.storePrepared({
         sourceImage,
         senderPid: sender.pid,
         requestId: message.requestId,
@@ -158,7 +179,7 @@ export class ForkPrecommitCache {
       publishAndWake(sender, message.completion, 0);
     } catch (error) {
       if (lookup.retired) return;
-      this.clearPending(lookup);
+      this.finishPending(lookup);
       publishAndWake(sender, message.completion, -resolveErrno(error), error);
     }
   }
@@ -169,32 +190,63 @@ export class ForkPrecommitCache {
     requestId: number,
     reservationPid: number,
   ): ResolvedExecutable | undefined {
-    const cached = this.prepared.get(sourceImage);
+    const bucket = this.prepared.get(sourceImage);
+    if (!bucket) return undefined;
+    const key = preparedKey(requestId, reservationPid);
+    const cached = bucket.get(key);
     if (!cached) return undefined;
-    if (cached.requestId === requestId && cached.reservationPid === reservationPid) {
-      this.prepared.delete(sourceImage);
-      return cached.executable;
-    }
-    if (requestId >= cached.requestId || cached.reservationPid !== reservationPid) {
-      this.prepared.delete(sourceImage);
-    }
-    return undefined;
+    bucket.delete(key);
+    this.evictReservationEntries(sourceImage, bucket, reservationPid, requestId);
+    return cached.executable;
   }
 
-  /** Evict stale cached targets when the owner rejects or advances past `requestId`. */
+  /** Evict cached targets for the exact refused `(sourceImage, requestId, *)`. */
   evictOnRequest(sourceImage: number, requestId: number): void {
-    const cached = this.prepared.get(sourceImage);
-    if (cached && requestId >= cached.requestId) this.prepared.delete(sourceImage);
+    const bucket = this.prepared.get(sourceImage);
+    if (!bucket) return;
+    for (const [key, target] of Array.from(bucket.entries())) {
+      if (target.requestId === requestId) bucket.delete(key);
+    }
+    if (bucket.size === 0) this.prepared.delete(sourceImage);
   }
 
-  /** Evict cached targets and retire any pending lookup for an image (on stop, preset exit, retire). */
+  /** Evict cached targets for a disposed reservation `(sourceImage, *, reservationPid)`. */
+  evictReservation(sourceImage: number, reservationPid: number): void {
+    const bucket = this.prepared.get(sourceImage);
+    if (!bucket) return;
+    this.evictReservationEntries(sourceImage, bucket, reservationPid);
+  }
+
+  /**
+   * Cancel any in-flight precommit lookup for an image (on parent stop or retirement start)
+   * WITHOUT evicting committed prepared targets that still await their ordered owner launch notice.
+   */
+  retirePending(sourceImage: number | undefined, senderPid?: number): void {
+    const byImage = sourceImage === undefined ? undefined : this.pending.get(sourceImage);
+    const byPid = senderPid === undefined ? undefined : this.pendingByPid.get(senderPid);
+    if (byImage) this.failLookup(byImage);
+    if (byPid && byPid !== byImage) this.failLookup(byPid);
+  }
+
+  /** Evict all remaining cached targets and retire pending lookups on `image-settled`. */
   evictImage(sourceImage: number | undefined, senderPid?: number): void {
     if (sourceImage !== undefined) this.prepared.delete(sourceImage);
     this.retirePending(sourceImage, senderPid);
     if (senderPid !== undefined && sourceImage === undefined) {
-      for (const [key, target] of this.prepared) {
-        if (target.senderPid === senderPid) this.prepared.delete(key);
-      }
+      this.evictPreparedBySenderPid(senderPid);
+    }
+  }
+
+  private evictPreparedBySenderPid(senderPid: number): void {
+    for (const [imageKey, bucket] of Array.from(this.prepared.entries())) {
+      this.evictBucketBySenderPid(bucket, senderPid);
+      if (bucket.size === 0) this.prepared.delete(imageKey);
+    }
+  }
+
+  private evictBucketBySenderPid(bucket: Map<string, PreparedForkTarget>, senderPid: number): void {
+    for (const [entryKey, target] of Array.from(bucket.entries())) {
+      if (target.senderPid === senderPid) bucket.delete(entryKey);
     }
   }
 
@@ -231,13 +283,15 @@ export class ForkPrecommitCache {
       return;
     }
     const rootPid = workerProcessState(sender).rootPid;
+    const fsIdentity = filesystemIdentity(sender);
     await this.handleResolve(message, sender, host.sourceImage, {
       registry: host.registry,
       executableName: host.executableName(senderPid, message.executable),
       commandPrograms: host.commandPrograms(rootPid),
+      cwdContext: { forkParentPid: fsIdentity.pid, childTaskPid: message.reservationPid },
       assertCoherent: host.assertCoherent,
       active: () => {
-        if (host.suspended() || isRevoked(filesystemIdentity(sender))) return false;
+        if (host.suspended() || isRevoked(fsIdentity)) return false;
         try {
           return readOutcome(workerProcessState(sender).signals.outcome) === null;
         } catch {
@@ -245,6 +299,44 @@ export class ForkPrecommitCache {
         }
       },
     });
+  }
+
+  private storePrepared(target: PreparedForkTarget): void {
+    let bucket = this.prepared.get(target.sourceImage);
+    if (!bucket) {
+      bucket = new Map();
+      this.prepared.set(target.sourceImage, bucket);
+    }
+    bucket.set(preparedKey(target.requestId, target.reservationPid), target);
+  }
+
+  private evictOlderForReservation(
+    sourceImage: number,
+    reservationPid: number,
+    currentRequestId: number,
+  ): void {
+    const bucket = this.prepared.get(sourceImage);
+    if (!bucket) return;
+    for (const [key, target] of Array.from(bucket.entries())) {
+      if (target.reservationPid === reservationPid && target.requestId < currentRequestId) {
+        bucket.delete(key);
+      }
+    }
+    if (bucket.size === 0) this.prepared.delete(sourceImage);
+  }
+
+  private evictReservationEntries(
+    sourceImage: number,
+    bucket: Map<string, PreparedForkTarget>,
+    reservationPid: number,
+    maxRequestId?: number,
+  ): void {
+    for (const [key, target] of Array.from(bucket.entries())) {
+      if (target.reservationPid !== reservationPid) continue;
+      if (maxRequestId !== undefined && target.requestId > maxRequestId) continue;
+      bucket.delete(key);
+    }
+    if (bucket.size === 0) this.prepared.delete(sourceImage);
   }
 
   private validMessage(message: ForkExecResolveMessage): boolean {
@@ -268,18 +360,22 @@ export class ForkPrecommitCache {
       this.pendingByPid.delete(lookup.senderPid);
   }
 
-  private retirePending(sourceImage: number | undefined, senderPid: number | undefined): void {
-    const byImage = sourceImage === undefined ? undefined : this.pending.get(sourceImage);
-    const byPid = senderPid === undefined ? undefined : this.pendingByPid.get(senderPid);
-    if (byImage) this.failLookup(byImage);
-    if (byPid && byPid !== byImage) this.failLookup(byPid);
+  private finishPending(lookup: PendingForkResolve): void {
+    this.clearPending(lookup);
+    lookup.detach?.();
+    lookup.detach = undefined;
+    lookup.transport = undefined;
+    lookup.completion = undefined;
   }
 
   private failLookup(lookup: PendingForkResolve): void {
     if (lookup.retired) return;
     lookup.retired = true;
-    this.clearPending(lookup);
+    const transport = lookup.transport;
+    const completion = lookup.completion;
+    this.finishPending(lookup);
     const error = new ProcessError(ProcessErrno.SRCH, "fork exec sender stopped");
-    publishAndWake(lookup.transport, lookup.completion, -ProcessErrno.SRCH, error);
+    if (transport && completion) publishAndWake(transport, completion, -ProcessErrno.SRCH, error);
+    lookup.abort.abort(error);
   }
 }

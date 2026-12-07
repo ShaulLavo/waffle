@@ -40,6 +40,8 @@ import {
   releasePreparedResources,
   resolveStagedCwd,
   runStagePhase,
+  type OwnerActiveChildContext,
+  type OwnerForkReservation,
   type OwnerImage,
   type OwnerLaunchTransport,
   type OwnerRequestSource,
@@ -49,8 +51,35 @@ import {
 } from "./spawn.js";
 
 export interface OwnerForkHost extends OwnerSpawnHost {
-  /** Fault the process owner immediately (e.g. on `KernelLaneLost`) and abort the turn. */
+  /** Fault the process owner immediately (e.g. on `KernelLaneLost` or unexpected kernel rejection) and abort the turn. */
   fault(error: unknown): never;
+  /** Notify the page that a fork reservation `(key, pid)` was disposed without launch/preset. */
+  forkDisposed?(key: number, pid: number): void;
+}
+
+function releaseChildTtyHolds(image: OwnerImage, reservation: OwnerForkReservation): void {
+  if (reservation.childTtyHolds.size === 0) return;
+  for (const [endpointId, count] of Array.from(reservation.childTtyHolds.entries())) {
+    for (let i = 0; i < count; i++) image.root.ttys.closeHold(image.key, endpointId);
+  }
+  reservation.childTtyHolds.clear();
+}
+
+async function retireAbortedForkChild(
+  image: OwnerImage,
+  childContextKey: bigint,
+  host: OwnerForkHost,
+): Promise<void> {
+  if (!host.kernel) return;
+  try {
+    await host.kernel.forkExitChild(image.vfsLaneId!, childContextKey, "exit");
+  } catch (error) {
+    if (error instanceof KernelLaneLost) {
+      await host.kernel.stopped();
+      return;
+    }
+    host.fault(error);
+  }
 }
 
 const fail = (errno: number, message: string) => new ProcessError(errno, message);
@@ -111,11 +140,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   }
 
   if (image.retired) {
-    if (host.kernel) {
-      await host.kernel.forkExitChild(image.vfsLaneId!, childContextKey, "exit").catch((error) => {
-        if (error instanceof KernelLaneLost) return host.kernel!.stopped();
-      });
-    }
+    await retireAbortedForkChild(image, childContextKey, host);
     releaseReservedDirectoryRow(directory, reservedSlot, childPid);
     releaseDirectoryTerminalCredit(directory);
     return -ProcessErrno.SRCH;
@@ -126,6 +151,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     slot: reservedSlot,
     state: "reserved",
     childContextKey,
+    childTtyHolds: new Map(),
   };
   if (host.kernel) {
     image.activeChildContext = {
@@ -153,9 +179,7 @@ async function exitForkChildForTerminalCommit(
     try {
       await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exit");
     } catch (error) {
-      if (error instanceof KernelLaneLost) host.fault(error);
-      reservation.state = "reserved";
-      return forkFailure(error);
+      host.fault(error);
     }
     image.activeChildContext = undefined;
   }
@@ -163,8 +187,8 @@ async function exitForkChildForTerminalCommit(
 }
 
 /**
- * Fixed-frame `FORK_CANCEL`: retires the active child context, frees the hidden phase-2 row,
- * releases the terminal admission credit, and clears the reservation with zero attachments.
+ * Fixed-frame `FORK_CANCEL`: retires the active child context, releases child-only TTY holds,
+ * frees the hidden phase-2 row, releases the terminal admission credit, and notifies the page.
  */
 export async function serveForkCancel(
   image: OwnerImage,
@@ -174,9 +198,11 @@ export async function serveForkCancel(
   const reservation = await exitForkChildForTerminalCommit(image, reservationPid, host);
   if (typeof reservation === "number") return reservation;
   const directory = image.root.directory;
+  releaseChildTtyHolds(image, reservation);
   releaseReservedDirectoryRow(directory, reservation.slot, reservation.pid);
   releaseDirectoryTerminalCredit(directory);
   image.forkReservation = undefined;
+  host.forkDisposed?.(image.key, reservation.pid);
   return 0;
 }
 
@@ -234,11 +260,14 @@ export async function serveForkExit(
     // then settle STAMP_WITNESS strictly before freeing the hidden phase-2 row.
     settleDirectoryJobLifetimes(directory);
     releaseDirectoryStampUnit(witness);
+    releaseChildTtyHolds(image, reservation);
     releaseReservedDirectoryRow(directory, reservation.slot, reservation.pid);
     image.forkReservation = undefined;
+    host.forkDisposed?.(image.key, reservation.pid);
     return -ProcessErrno.SRCH;
   }
 
+  releaseChildTtyHolds(image, reservation);
   image.forkReservation = undefined;
   host.launch({
     kind: "preset-outcome",
@@ -373,6 +402,7 @@ export async function serveForkExec(
   }
 
   image.activeChildContext = undefined;
+  releaseChildTtyHolds(image, reservation);
   releaseDirectoryTerminalCredit(directory);
   image.forkReservation = undefined;
 
@@ -389,6 +419,7 @@ export async function serveForkExec(
     parentVfsPid: image.vfsPid,
     parentCaller: image.caller,
     stamp: publishedStamp,
+    forkExec: true,
     ...(active ? { retiresChildContextKey: active.childContextKey } : {}),
     ...(cwdStaged && stage.staged !== undefined ? { cwdStaged: true } : {}),
   });
@@ -397,8 +428,7 @@ export async function serveForkExec(
     try {
       await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exec-commit");
     } catch (error) {
-      if (error instanceof KernelLaneLost) host.fault(error);
-      host.report(error);
+      host.fault(error);
     }
   }
   await host.barrier?.("committed");
@@ -442,28 +472,48 @@ function commitForkExec(
   return { transport, stamp: published.stamp };
 }
 
+async function exitForkChildOnRetire(
+  active: OwnerActiveChildContext,
+  host: { readonly kernel?: LaneKernel; fault(error: unknown): void },
+): Promise<boolean> {
+  if (!host.kernel) return true;
+  try {
+    await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exit");
+    return true;
+  } catch (error) {
+    if (error instanceof KernelLaneLost) {
+      await host.kernel.stopped();
+      return true;
+    }
+    host.fault(error);
+    return false;
+  }
+}
+
 /**
  * Clean up any uncommitted fork reservation and active child context when an image retires,
- * strictly after all in-flight turns for that image have settled.
+ * strictly after all in-flight turns for that image have settled. Returns false if an unexpected
+ * kernel rejection faulted the owner so `retire()` must not emit `image-settled`.
  */
 export async function retireForkReservation(
   image: OwnerImage,
-  kernel: LaneKernel | undefined,
-): Promise<void> {
+  host: {
+    readonly kernel?: LaneKernel;
+    fault(error: unknown): void;
+    forkDisposed?(key: number, pid: number): void;
+  },
+): Promise<boolean> {
   const active = image.activeChildContext;
   if (active) {
     image.activeChildContext = undefined;
-    if (kernel) {
-      await kernel
-        .forkExitChild(active.parentLaneId, active.childContextKey, "exit")
-        .catch((error) => {
-          if (error instanceof KernelLaneLost) return kernel.stopped();
-        });
-    }
+    if (!(await exitForkChildOnRetire(active, host))) return false;
   }
   const reservation = image.forkReservation;
-  if (!reservation) return;
+  if (!reservation) return true;
   image.forkReservation = undefined;
+  releaseChildTtyHolds(image, reservation);
   releaseReservedDirectoryRow(image.root.directory, reservation.slot, reservation.pid);
   releaseDirectoryTerminalCredit(image.root.directory);
+  host.forkDisposed?.(image.key, reservation.pid);
+  return true;
 }

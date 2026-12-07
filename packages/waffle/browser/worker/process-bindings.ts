@@ -13,6 +13,7 @@ import {
   unlistenAbort,
 } from "../../proc/intrinsics.ts";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
+import type { SignalView } from "../../proc/signals.js";
 import { controlWait } from "../../proc/control.js";
 import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
@@ -61,6 +62,7 @@ interface ProcessBindingOptions {
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
   processOwner?: WorkerProcessOwner;
+  signalView?: SignalView;
   ttyTransport?(): TtyEndpointTransport;
 }
 
@@ -165,6 +167,7 @@ export function processBindingOptions(
     prepareExec,
     describeSpawn,
     ...(options.processOwner ? { processOwner: options.processOwner } : {}),
+    ...(options.signalView ? { signalView: options.signalView } : {}),
   };
 }
 

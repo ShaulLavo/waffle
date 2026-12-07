@@ -5,12 +5,19 @@ import {
   allocateOwnerRequestArea,
 } from "../../proc/owner/lane.js";
 import { LaneKernel } from "../../proc/owner/kernel-lane.js";
+import { directoryState } from "../../proc/directory.js";
 import { ProcessIdentityAllocator } from "../../proc/identity.js";
 import { OwnerPipeDirectory } from "../../proc/owner/pipe-directory.js";
+import { ProcessOwnerService, type OwnerPageMessage } from "../../proc/owner/service.js";
 import type { OwnerImage } from "../../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js";
+import type { ExecutableRegistry } from "../../proc/registry.js";
+import { ProcessSupervisor } from "../../proc/supervisor.js";
+import { ProcessTable } from "../../proc/table.js";
 import { TtyController } from "../../proc/tty/controller.js";
 import { allocateTtyTable } from "../../proc/tty/table.js";
+import type { ProcessContext, ProcessHandle } from "../../proc/types.js";
+import { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
   type WorkerProcessTransport,
@@ -103,6 +110,86 @@ export function makeS2a2OwnerEnv(
     retired: false,
   };
   return { root, identities, pipes, pipeDirectory, ttys, area, doorbell, guestLane, image };
+}
+
+export function createS2a2BrokerAndSupervisor(
+  root: WorkerProcessTransport,
+  registry: ExecutableRegistry,
+  launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>,
+) {
+  const table = new ProcessTable();
+  const supervisor = new ProcessSupervisor({ table, registry, launch });
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec: {
+      export: () => {
+        throw new Error("unused");
+      },
+      import: () => {
+        throw new Error("unused");
+      },
+      discard: () => {},
+    },
+  });
+  broker.adoptRoot(root);
+  const rootState = directoryState(root);
+  supervisor.createRoot({
+    pid: root.pid,
+    job: rootState.job,
+    cwd: "/",
+    outcome: rootState.signals.outcome,
+    interrupt: rootState.signals.interrupt,
+    requestedSignal: rootState.signals.requestedSignal,
+    signalState: rootState.signals.signalState,
+    observation: root,
+  });
+  return { table, supervisor, broker };
+}
+
+export function mountS2a2OwnerService(
+  env: ReturnType<typeof makeS2a2OwnerEnv>,
+  options: {
+    readonly kernel?: { readonly sab: SharedArrayBuffer; readonly ownerEpoch: number };
+    readonly vfsLaneId?: number;
+    readonly target?: { readonly slot: number; readonly pid: number };
+    readonly includeTtyTable?: boolean;
+  } = {},
+) {
+  const messages: OwnerPageMessage[] = [];
+  const service = new ProcessOwnerService({ postMessage: (msg) => messages.push(msg) });
+  service.handle({ type: "doorbell", doorbell: env.doorbell });
+  if (options.kernel) {
+    service.handle({
+      type: "kernel",
+      lane: options.kernel.sab,
+      epoch: options.kernel.ownerEpoch,
+    });
+  }
+  service.handle({
+    type: "root",
+    key: 1,
+    directory: env.root.directory,
+    identity: env.root.identity,
+    pipeRegistry: env.pipes.handle(),
+    vfsAllocator: env.image.root.vfsAllocator,
+    ...(options.includeTtyTable ? { ttyTable: env.image.root.ttyTable } : {}),
+  });
+  const target = options.target ?? env.root;
+  service.handle({
+    type: "image",
+    key: 2,
+    root: 1,
+    directory: env.root.directory,
+    slot: target.slot,
+    pid: target.pid,
+    generation: 1,
+    vfsPid: 1,
+    ...(options.vfsLaneId !== undefined ? { vfsLaneId: options.vfsLaneId } : {}),
+    caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    lane: env.area.lane,
+    body: env.area.body,
+  });
+  return { service, messages };
 }
 
 function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {

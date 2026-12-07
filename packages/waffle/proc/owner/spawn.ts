@@ -102,11 +102,13 @@ export interface OwnerActiveChildContext {
 }
 
 /** Reserved Phase 1 fork child identity, hidden phase-2 row, and terminal credit. */
-interface OwnerForkReservation {
+export interface OwnerForkReservation {
   readonly pid: number;
   readonly slot: number;
   state: "reserved" | "committing";
   readonly childContextKey: bigint;
+  /** Child-opened TTY holds acquired during this fork reservation (`endpointId -> refCount`). */
+  readonly childTtyHolds: Map<number, number>;
 }
 
 /** One registered process image: a guest Worker image, or a page-hosted command root. */
@@ -194,6 +196,8 @@ export interface OwnerSpawnLaunchPayload {
   readonly stamp: DirectoryStampUnit;
   /** Optional Phase 1 fork child context key to retire idempotently at page receipt. */
   readonly retiresChildContextKey?: bigint;
+  /** True when this launch payload commits a Phase 1 `FORK_EXEC` (never falls back to registry). */
+  readonly forkExec?: true;
   /** True when `stageActions` already set the child's kernel working directory (`chdir`/`fchdir`). */
   readonly cwdStaged?: boolean;
 }
@@ -369,11 +373,10 @@ export async function serveSpawn(
     releaseUnarmedDirectoryActive(directory);
     return failure(error);
   }
-  const forkChild = image.activeChildContext;
-  const cwdStaged = isCwdStaged(prepared, forkChild);
+  const cwdStaged = isCwdStaged(prepared, undefined);
   const stage: PreparedStage = {};
   try {
-    await runStagePhase(image, prepared, forkChild, cwdStaged, host, stage);
+    await runStagePhase(image, prepared, undefined, cwdStaged, host, stage);
   } catch (error) {
     const mayHold =
       stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
@@ -382,7 +385,7 @@ export async function serveSpawn(
       directory,
       mayHold,
       stage.staged?.childContextKey,
-      forkChild !== undefined,
+      false,
       undefined,
       host,
     );
@@ -406,7 +409,7 @@ export async function serveSpawn(
       directory,
       cloned !== undefined || staged !== undefined,
       staged?.childContextKey,
-      forkChild !== undefined,
+      false,
       armedRollback,
       host,
     );
@@ -426,15 +429,8 @@ export async function serveSpawn(
     parentVfsPid: image.vfsPid,
     parentCaller: image.caller,
     stamp: committed.stamp,
-    ...(forkChild ? { retiresChildContextKey: forkChild.childContextKey } : {}),
     ...(cwdStaged ? { cwdStaged: true } : {}),
   });
-  if (forkChild) {
-    image.activeChildContext = undefined;
-    await host.kernel
-      ?.forkExitChild(forkChild.parentLaneId, forkChild.childContextKey, "exec-commit")
-      .catch((error) => host.report(error));
-  }
   await host.barrier?.("committed");
   return committed.transport.pid;
 }

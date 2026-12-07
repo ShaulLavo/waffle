@@ -460,7 +460,9 @@ export class Wasi {
         return Object.hasOwn(impl, imp.name) ? this.wrap(imp.name, impl[imp.name]!) : undefined;
       }
       const supplied = resolveSuppliedNamespace(imp.module);
-      return supplied && Object.hasOwn(supplied, imp.name) ? supplied[imp.name] : undefined;
+      const resolved =
+        supplied && Object.hasOwn(supplied, imp.name) ? supplied[imp.name] : undefined;
+      return this.guardSuppliedImport(imp, resolved);
     };
     const out: WebAssembly.Imports = Object.create(null);
     this.importedMemory = undefined;
@@ -485,6 +487,20 @@ export class Wasi {
   /** Names of the preview1 functions this shim implements. */
   static implemented(): string[] {
     return Object.keys(Wasi.prototype.functions()).sort();
+  }
+
+  private guardSuppliedImport(
+    imp: WebAssembly.ModuleImportDescriptor,
+    resolved: WebAssembly.ImportValue | undefined,
+  ): WebAssembly.ImportValue | undefined {
+    const guard = this.opts.guardImport;
+    if (!guard || imp.kind !== "function" || typeof resolved !== "function") return resolved;
+    if (imp.module === "runtime_proc" && imp.name === "fork_restore") return resolved;
+    const fn = resolved as (...args: unknown[]) => unknown;
+    return (...args: unknown[]) => {
+      guard(imp.name);
+      return fn(...args);
+    };
   }
 
   private wrap(name: string, fn: (...args: never[]) => number | void) {

@@ -1,7 +1,7 @@
 import { decodeWasmLimits } from "../memory/limits.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 16;
+export const INTERRUPT_REWRITER_REVISION = 17;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -54,6 +54,9 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["access_cancel", { params: [0x7f], results: [0x7f] }],
   ["spawn", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["exec", { params: [0x7f, 0x7f], results: [0x7f] }],
+  ["fork_begin", { params: [], results: [0x7f] }],
+  ["fork_exit", { params: [0x7f], results: [0x7f] }],
+  ["fork_restore", { params: [], results: [0x7f] }],
   ["spawn_error", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["job_of", { params: [0x7f], results: [0x7f] }],
   ["pipe", { params: [0x7f], results: [0x7f] }],

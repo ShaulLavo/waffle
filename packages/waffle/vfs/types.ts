@@ -3,8 +3,11 @@ export type InodeId = bigint;
 export type MountId = string;
 export type VolumeId = string;
 export type FileIdentity = string;
-/** Live kernel process or staged context whose retained cwd resolves relative executable paths. */
-export type ExecutableCwdContext = { readonly pid: number } | { readonly contextKey: bigint };
+/** Live kernel process, staged context, or active fork child whose retained cwd resolves relative executable paths. */
+export type ExecutableCwdContext =
+  | { readonly pid: number }
+  | { readonly contextKey: bigint }
+  | { readonly forkParentPid: number; readonly childTaskPid: number };
 /** @public A package entry exports it because public signatures name it. */
 export type ContentVersion = string;
 /** @public A package entry exports it because public signatures name it. */

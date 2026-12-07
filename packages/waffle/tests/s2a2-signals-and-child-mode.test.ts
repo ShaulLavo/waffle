@@ -2,14 +2,25 @@ import { expect, test } from "bun:test";
 import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { WorkerForkController, createWorkerSignalView } from "../browser/worker/fork-controller.js";
 import { attachTerminalOutput, createTerminalOutput } from "../browser/terminal-output.js";
-import { DescriptorTable } from "../core/descriptors.js";
+import { DescriptorTable, type Stream } from "../core/descriptors.js";
+import { EINTR } from "../core/control/errno.js";
 import { Wasi } from "../core/index.js";
 import { ENOLCK, ENOSYS } from "../core/wasi/constants.js";
 import { RIGHTS_ALL } from "../core/rights.js";
+import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
-import { directoryState, releaseDirectoryStampUnit } from "../proc/directory.js";
-import { readOutcome } from "../proc/outcome.js";
+import {
+  directoryState,
+  releaseDirectoryStampUnit,
+  reserveDirectoryProcess,
+} from "../proc/directory.js";
+import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { serveForkExec, serveForkReserve } from "../proc/owner/fork.js";
+import { OWNER_DOORBELL_BYTES, allocateOwnerRequestArea } from "../proc/owner/lane.js";
+import {
+  writeOwnerForkCancelFixed,
+  writeOwnerForkReserveFixed,
+} from "../proc/owner/request-codec.js";
 import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../proc/owner/spawn.js";
 import {
   LOCAL_SIGNAL_TRANSPORT_BYTES,
@@ -24,13 +35,28 @@ import {
   signalPending,
   snapshotForkExecSignals,
 } from "../proc/signals.js";
-import { ProcessErrno, Signal } from "../proc/types.js";
-import type { WorkerProcessClient } from "../proc/worker-client.js";
+import {
+  decodeTtyEndpointReply,
+  encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
+  encodeOwnerTtyOpenpt,
+  encodeOwnerTtyRead,
+  encodeOwnerTtyWrite,
+} from "../proc/tty/endpoint.js";
+import { TtyIoctl, allocateTtyTable } from "../proc/tty/table.js";
+import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
+import {
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  workerProcessState,
+} from "../proc/worker-client.js";
 import { guestImports } from "../thread/guest-imports.js";
 import {
   buildImportProbeModule,
   buildWasmFixture,
   makeS2a2OwnerEnv,
+  mountS2a2OwnerService,
 } from "./fixtures/s2a2-harness.js";
 
 const ECHILD = ProcessErrno.CHILD;
@@ -656,4 +682,649 @@ test("Gate 6: memory snapshot, memory.grow zeroing, landing restore, observation
   expect(() =>
     (guestImports(threadRestoreMod, opts).runtime_proc!.fork_restore as () => number)(),
   ).toThrow(/fork_restore/);
+});
+
+function wasmSection(id: number, body: readonly number[]): number[] {
+  return [id, body.length].concat(body);
+}
+
+function wasmStr(value: string): number[] {
+  const bytes = Array.from(new TextEncoder().encode(value));
+  return [bytes.length].concat(bytes);
+}
+
+/** Build a minimal Wasm module with Wasm EH try_table/throw landing and a post-exit loop. */
+function buildForkLandingWasmBytes(): Uint8Array {
+  // Types: 0: () -> i32, 1: (i32) -> i32, 2: () -> ()
+  const types = wasmSection(1, [3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]);
+  // Imports: 0: runtime_proc.fork_begin (type 0), 1: fork_exit (type 1), 2: fork_restore (type 0)
+  const imp0 = wasmStr("runtime_proc").concat(wasmStr("fork_begin"), [0, 0]);
+  const imp1 = wasmStr("runtime_proc").concat(wasmStr("fork_exit"), [0, 1]);
+  const imp2 = wasmStr("runtime_proc").concat(wasmStr("fork_restore"), [0, 0]);
+  const imports = wasmSection(2, [3].concat(imp0, imp1, imp2));
+  // Defined functions: 3: _start (type 2), 4: land (type 0), 5: loop_after_exit (type 0)
+  const funcs = wasmSection(3, [3, 2, 0, 0]);
+  const memory = wasmSection(5, [1, 0, 1]);
+  // Tag section (13): 1 tag, attribute 0, type 2 (() -> ())
+  const tags = wasmSection(13, [1, 0, 2]);
+  const expMem = wasmStr("memory").concat([2, 0]);
+  const expStart = wasmStr("_start").concat([0, 3]);
+  const expLand = wasmStr("land").concat([0, 4]);
+  const expLoop = wasmStr("loop_after_exit").concat([0, 5]);
+  const exportsSec = wasmSection(7, [4].concat(expMem, expStart, expLand, expLoop));
+
+  const startBody = [0, 0x0b];
+  // block void (try_table void (catch 0 0) call 0; drop; i32.const 0; call 1; drop; throw 0; end; i32.const -1; return) end; call 2; end
+  const landBody = [
+    0,
+    0x02,
+    0x40, // block void ($caught)
+    0x1f,
+    0x40,
+    1,
+    0x00,
+    0,
+    0, // try_table void (1 catch: tag 0 -> label 0)
+    0x10,
+    0, // call fork_begin
+    0x1a, // drop
+    0x41,
+    0, // i32.const 0
+    0x10,
+    1, // call fork_exit
+    0x1a, // drop
+    0x08,
+    0, // throw tag 0
+    0x0b, // end try_table
+    0x41,
+    0x7f, // i32.const -1
+    0x0f, // return
+    0x0b, // end block
+    0x10,
+    2, // call fork_restore
+    0x0b, // end func
+  ];
+  // call 0; drop; i32.const 0; call 1; drop; loop void; br 0; end; i32.const 0; end
+  const loopBody = [
+    0,
+    0x10,
+    0,
+    0x1a,
+    0x41,
+    0,
+    0x10,
+    1,
+    0x1a,
+    0x03,
+    0x40, // loop void
+    0x0c,
+    0, // br 0
+    0x0b, // end loop
+    0x41,
+    0,
+    0x0b,
+  ];
+  const code = wasmSection(
+    10,
+    [3, startBody.length].concat(
+      startBody,
+      [landBody.length],
+      landBody,
+      [loopBody.length],
+      loopBody,
+    ),
+  );
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(types, imports, funcs, memory, tags, exportsSec, code),
+  );
+}
+
+test("Gate 6 (P2 #7): pendingLanding guards resolved runtime_proc.__waffle_fatal while real instrumented EH landing completes without trapping", () => {
+  const rewrittenBytes = rewriteInterrupts(buildForkLandingWasmBytes(), { interval: 1 });
+  const module = new WebAssembly.Module(rewrittenBytes);
+  const parentSignals = createLocalSignalTransport();
+  const signalView = createWorkerSignalView(parentSignals)!;
+  const memRef: { current?: WebAssembly.Memory } = {};
+  const wasi = new Wasi({
+    fs: createDummyFs(),
+    args: ["landing"],
+    env: {},
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    guardImport: () => controller.assertNotLanding(),
+    namespaces: {
+      runtime_proc: {},
+    },
+  });
+  const abi = new ProcessABI({
+    memory: () => memRef.current!,
+    descriptors: wasi.descriptors,
+    fs: createDummyFs(),
+    pid: 10,
+    processIdentity: { pid: 10, parentPid: 1 },
+    service: { pid: 10, job: 1, cwd: () => "/", defaultSignal: () => {} } as never,
+    signals: parentSignals,
+    signalView,
+  });
+  let nextPid = 200;
+  const mockClient = {
+    pid: 10,
+    processIdentity: { pid: 10, parentPid: 1 },
+    hasLiveSibling: () => false,
+    forkReserve: () => nextPid++,
+    forkCancel: () => {},
+    forkExit: (pid: number) => pid,
+    forkExec: (pid: number) => pid,
+  } as unknown as WorkerProcessClient;
+
+  const controller = new WorkerForkController({
+    module,
+    hasProcessOwner: true,
+    hasMemoryGroup: false,
+    hasLinkPlan: false,
+    hasGraphics: false,
+    hasCustomInstantiate: false,
+    hasExecutorNamespaces: false,
+    isThreadMember: () => false,
+    hasSpawnedThread: () => false,
+    memory: () => memRef.current,
+    wasi: () => wasi,
+    rebindMemory: (m) => wasi.bindMemory(m),
+    process: () => abi,
+    runtimeProcess: () => mockClient,
+    forkExec: (pid) => pid,
+    signalView: () => signalView,
+    checkActive: () => {},
+    setSnapshotBytes: () => {},
+  });
+
+  const procImports = controller.buildProcessImports({
+    wasi: () => wasi,
+    inherited: () => [],
+    fatal: () => 0,
+    defaultSignal: () => {},
+    checkActive: () => {},
+  });
+  const wasiWithProc = new Wasi({
+    fs: createDummyFs(),
+    args: ["landing"],
+    env: {},
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    guardImport: () => controller.assertNotLanding(),
+    namespaces: { runtime_proc: procImports },
+  });
+  const resolved = wasiWithProc.imports(module);
+  const instance = new WebAssembly.Instance(module, resolved);
+  memRef.current = instance.exports.memory as WebAssembly.Memory;
+  wasiWithProc.bindMemory(memRef.current);
+
+  // 1. Actual interrupt-rewritten (interval: 1) EH throw -> catch -> fork_restore completes cleanly!
+  const land = instance.exports.land as () => number;
+  expect(land()).toBe(200);
+  expect(controller.inChildMode).toBe(false);
+  expect(controller.hasPendingLanding).toBe(false);
+
+  // 2. Resolved runtime_proc.__waffle_fatal traps during pendingLanding (both directly and via instrumented loop)!
+  const loopAfterExit = instance.exports.loop_after_exit as () => number;
+  expect(() => loopAfterExit()).toThrow(/pending fork landing/);
+  const resolvedFatal = (resolved.runtime_proc as Record<string, (...args: number[]) => number>)
+    .__waffle_fatal!;
+  expect(() => resolvedFatal()).toThrow(/pending fork landing/);
+  // fork_restore still succeeds and clears pendingLanding!
+  expect(controller.forkRestore()).toBe(201);
+  expect(resolvedFatal()).toBe(0);
+});
+
+test("Gate 6 (P2 #8): runtime_proc.poll checks physical fatal mid-scan on direct ABI path, and WASI poll_oneoff & terminal-output hit second-check races", () => {
+  // 1. Direct ProcessABI.imports.poll mid-scan physical fatal (both ready stream AND non-ready + local pending signal).
+  for (const streamReady of [true, false]) {
+    const parentSignals = createLocalSignalTransport();
+    const childSignals = createLocalSignalTransport();
+    setSignalDisposition(childSignals.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const signalView = createWorkerSignalView(parentSignals)!;
+    signalView.signals = childSignals;
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const descriptors = new DescriptorTable();
+    const racingStream: Stream = {
+      kind: "pipe",
+      read: () => 0,
+      write: () => 0,
+      readiness: () => {
+        if (!streamReady) requestSignal(childSignals, Signal.SIGUSR1);
+        claimOutcome(parentSignals.outcome, { kind: "signaled", code: Signal.SIGKILL });
+        return { readable: streamReady, writable: false, hangup: false };
+      },
+    };
+    const fd = descriptors.open(racingStream, RIGHTS_ALL, RIGHTS_ALL);
+    const abi = new ProcessABI({
+      memory: () => memory,
+      descriptors,
+      fs: createDummyFs(),
+      pid: 10,
+      processIdentity: { pid: 10, parentPid: 1 },
+      service: { pid: 10, job: 1, cwd: () => "/", defaultSignal: () => {} } as never,
+      signals: parentSignals,
+      signalView,
+    });
+    const view = new DataView(memory.buffer);
+    // Subscription: kind=0 (fd read), id=fd, userdata=1n
+    view.setUint32(0, 0, true);
+    view.setUint32(4, fd, true);
+    view.setBigUint64(8, 1n, true);
+    expect(() => abi.imports.poll!(0, 1, 100, 64)).toThrow(ProcessSignalExit);
+  }
+
+  // 2. Force WASI poll_oneoff SECOND checkActive() race (after fd scan, before isInterruptPending -> EINTR).
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let pollCheckCalls = 0;
+  let pollFatal = false;
+  let readinessCalls = 0;
+  let interruptPendingCalls = 0;
+  const wasi = new Wasi({
+    fs: createDummyFs(),
+    args: ["poll-race"],
+    env: {},
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    checkActive: () => {
+      pollCheckCalls++;
+      if (pollFatal) throw new ProcessSignalExit(Signal.SIGKILL);
+    },
+    interruptPending: () => {
+      interruptPendingCalls++;
+      // Return false before scan (first check), true after scan (second check race!).
+      return readinessCalls > 0;
+    },
+  });
+  wasi.bindMemory(memory);
+  const nonReadyStream: Stream = {
+    kind: "pipe",
+    read: () => 0,
+    write: () => 0,
+    readiness: () => {
+      readinessCalls++;
+      // Flip fatal mid-scan so the SECOND checkActive() in poll_oneoff (line 413) wins ahead of EINTR!
+      pollFatal = true;
+      return { readable: false, writable: false, hangup: false };
+    },
+  };
+  const pollFd = wasi.descriptors.open(nonReadyStream, RIGHTS_ALL, RIGHTS_ALL);
+  const view = new DataView(memory.buffer);
+  // WASI fd_read subscription (48 bytes): userdata=1n, tag=1 (fd_read), fd=pollFd at offset 16.
+  view.setBigUint64(0, 1n, true);
+  view.setUint8(8, 1);
+  view.setUint32(16, pollFd, true);
+  const pollProbeMod = buildImportProbeModule([["wasi_snapshot_preview1", "poll_oneoff"]]);
+  const pollOneoff = (
+    wasi.imports(pollProbeMod).wasi_snapshot_preview1 as Record<string, (...a: number[]) => number>
+  ).poll_oneoff!;
+  expect(() => pollOneoff(0, 64, 1, 128)).toThrow(ProcessSignalExit);
+  expect(readinessCalls).toBe(1);
+  expect(pollCheckCalls).toBeGreaterThanOrEqual(2);
+  expect(interruptPendingCalls).toBe(1);
+
+  // 3. Force terminal-output SECOND checkActive() race (after tryWrite returns -AGAIN, before interrupted()).
+  const outReader = createTerminalOutput(256);
+  let termCheckCalls = 0;
+  let termInterruptedCalls = 0;
+  const writer = attachTerminalOutput(outReader.buffer, {
+    checkActive: () => {
+      termCheckCalls++;
+      // Fail on the 2nd checkActive (line 416 in write loop), NOT the 1st (line 384 in tryWrite).
+      if (termCheckCalls === 2) throw new ProcessSignalExit(Signal.SIGKILL);
+    },
+    interrupted: () => {
+      termInterruptedCalls++;
+      return true;
+    },
+    doorbell: () => {},
+  });
+  // Zero initial credit makes tryWrite return -AGAIN on call #1, reaching the 2nd checkActive at line 416!
+  expect(() => writer.write(1, [new Uint8Array(64)])).toThrow(ProcessSignalExit);
+  expect(termCheckCalls).toBe(2);
+  expect(termInterruptedCalls).toBe(0);
+});
+
+test("Gate 6 (P1 #3): parked child TTY wait ignores parent handler, interrupts on child handler with EINTR, and cancels immediately on physical parent death", () => {
+  const driveWorkerScript = `
+    self.onmessage = ({ data }) => {
+      const state = new BigInt64Array(data.lane, 0, 1);
+      const words = new Int32Array(data.lane);
+      const body = new Uint8Array(data.body);
+      const wake = new Int32Array(data.wake, data.wakeOffset, 1);
+      const outcome = new BigInt64Array(data.outcome, data.outcomeOffset, 1);
+      const PENDING = 1n, CLAIMED = 2n, DONE = 3n, PARKED = 5n;
+      const deadline = Date.now() + 5000;
+      let id = 0n;
+      while (Date.now() < deadline) {
+        const w = Atomics.load(state, 0);
+        if ((w & 0xffn) === PENDING) {
+          id = w >> 8n;
+          if (Atomics.compareExchange(state, 0, w, (id << 8n) | CLAIMED) === w) break;
+        }
+      }
+      Atomics.compareExchange(state, 0, (id << 8n) | CLAIMED, (id << 8n) | PARKED);
+      Atomics.add(wake, 0, 1);
+      Atomics.notify(wake, 0);
+      if (data.mode === "parent-handler") {
+        // Wake guest repeatedly while parked; parent handled signal MUST NOT cancel child wait.
+        const end = Date.now() + 25;
+        while (Date.now() < end) {
+          Atomics.add(wake, 0, 1);
+          Atomics.notify(wake, 0);
+        }
+        const parked = (id << 8n) | PARKED;
+        if (Atomics.compareExchange(state, 0, parked, (id << 8n) | CLAIMED) === parked) {
+          body.set([111, 107, 33, 10], 0);
+          Atomics.store(words, 5, 4);
+          Atomics.store(words, 2, 4);
+          Atomics.compareExchange(state, 0, (id << 8n) | CLAIMED, (id << 8n) | DONE);
+          Atomics.add(wake, 0, 1);
+          Atomics.notify(wake, 0);
+        }
+      } else if (data.mode === "parent-death") {
+        // Write physical SIGKILL outcome (tag=2 signaled, code=9 << 3) and wake guest!
+        Atomics.store(outcome, 0, (9n << 3n) | 2n);
+        Atomics.add(wake, 0, 1);
+        Atomics.notify(wake, 0);
+      }
+    };
+  `;
+  const workerUrl = URL.createObjectURL(
+    new Blob([driveWorkerScript], { type: "application/javascript" }),
+  );
+  try {
+    const setupClient = () => {
+      const transport = createWorkerProcessTransport({ capacity: 4 });
+      const ttyTable = allocateTtyTable();
+      transport.data = { ttyTable: { buffer: ttyTable } };
+      const area = allocateOwnerRequestArea();
+      const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+      const fault = new SharedArrayBuffer(4);
+      const state = workerProcessState(transport);
+      const signalView = createWorkerSignalView(state.signals)!;
+      const childSignals = createLocalSignalTransport();
+      setSignalDisposition(state.signals.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+      copyForkChildSignals(state.signals.signalState, childSignals.signalState);
+      signalView.signals = childSignals;
+      const client = new WorkerProcessClient({
+        transport,
+        descriptors: new DescriptorTable(),
+        codec: {
+          export: () => {
+            throw new Error("unused");
+          },
+          import: () => {
+            throw new Error("unused");
+          },
+          discard: () => {},
+        },
+        postMessage: () => {},
+        signalView,
+        processOwner: {
+          lane: area.lane,
+          body: area.body,
+          doorbell,
+          fault,
+          attachments: { postMessage() {} },
+        },
+      });
+      return { transport, area, state, childSignals, client };
+    };
+
+    // Case 1: pending parent handler MUST NOT interrupt parked child TTY read.
+    const c1 = setupClient();
+    requestSignal(c1.state.signals, Signal.SIGUSR1);
+    const w1 = new Worker(workerUrl);
+    try {
+      w1.postMessage({
+        mode: "parent-handler",
+        lane: c1.area.lane,
+        body: c1.area.body,
+        wake: c1.state.wake.buffer,
+        wakeOffset: c1.state.wake.byteOffset,
+        outcome: c1.state.signals.outcome.buffer,
+        outcomeOffset: c1.state.signals.outcome.byteOffset,
+      });
+      const reply = c1.client.ttyTransport().read(1, 16, false);
+      expect(reply.result).toBe(4);
+      expect(new TextDecoder().decode(reply.payload)).toBe("ok!\n");
+    } finally {
+      w1.terminate();
+    }
+
+    // Case 2: local child handler MUST interrupt parked child TTY read with EINTR.
+    const c2 = setupClient();
+    requestSignal(c2.childSignals, Signal.SIGUSR1);
+    let err2: unknown;
+    try {
+      c2.client.ttyTransport().read(1, 16, false);
+    } catch (error) {
+      err2 = error;
+    }
+    expect(err2).toBeInstanceOf(ProcessError);
+    expect((err2 as ProcessError).errno).toBe(EINTR);
+
+    // Case 3: physical parent death cancels parked child TTY read immediately!
+    const c3 = setupClient();
+    const w3 = new Worker(workerUrl);
+    try {
+      w3.postMessage({
+        mode: "parent-death",
+        lane: c3.area.lane,
+        body: c3.area.body,
+        wake: c3.state.wake.buffer,
+        wakeOffset: c3.state.wake.byteOffset,
+        outcome: c3.state.signals.outcome.buffer,
+        outcomeOffset: c3.state.signals.outcome.byteOffset,
+      });
+      expect(() => c3.client.ttyTransport().read(1, 16, false)).toThrow();
+    } finally {
+      w3.terminate();
+    }
+  } finally {
+    URL.revokeObjectURL(workerUrl);
+  }
+});
+
+test("Gate 6 (P1 #4): child mode blocks TIOCSCTTY, TIOCNOTTY, TIOCSPGRP, and implicit ctty acquisition for both session-leader and non-leader parents", async () => {
+  for (const role of ["leader", "non-leader"] as const) {
+    const env = makeS2a2OwnerEnv({ capacity: 8 });
+    // For non-leader case, spawn a child row inside root's session (sid === root.pid, logicalPid !== sid).
+    const targetRow =
+      role === "leader"
+        ? env.root
+        : reserveDirectoryProcess(
+            env.root,
+            env.identities.pid(),
+            env.root.pid,
+            directoryState(env.root).job,
+            env.root.pid,
+          );
+    const { service, messages } = mountS2a2OwnerService(env, {
+      target: targetRow,
+      includeTtyTable: true,
+    });
+
+    const awaitGuest = async (id: number) => {
+      const deadline = Date.now() + 5000;
+      while (env.guestLane.result(id) === undefined && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      return env.guestLane.result(id)!;
+    };
+    const sendFrame = async (body: Uint8Array) => {
+      const id = env.guestLane.publish(body);
+      const res = await awaitGuest(id);
+      return { res, payload: env.guestLane.reply(id) };
+    };
+
+    const rootsMap = Reflect.get(service, "roots") as Map<
+      number,
+      {
+        readonly ttys: {
+          controllingSlotOf(pid: number): number | undefined;
+          onSpawnProcess(parentPid: number, childPid: number, newSession: boolean): void;
+          openPtmx: (
+            caller: unknown,
+            flags: number,
+          ) => { slot: number; generation: number; endpointId: number };
+          openPeerByMaster: (
+            caller: unknown,
+            masterId: number,
+            flags: number,
+          ) => { slot: number; generation: number; endpointId: number };
+        };
+      }
+    >;
+    const ttys = rootsMap.get(1)!.ttys;
+
+    const emptyPayload = new Uint8Array(0);
+    // 1. Parent opens PTY1 (master + slave) and establishes ctty on PTY1.
+    const m1 = await sendFrame(encodeOwnerTtyOpenpt(0));
+    expect(m1.res).toBe(0);
+    const master1 = decodeTtyEndpointReply(m1.payload);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(master1.endpointId, TtyIoctl.TIOCSPTLCK, 0, emptyPayload),
+        )
+      ).res,
+    ).toBe(0);
+    const s1 = await sendFrame(encodeOwnerTtyOpenPeer(master1.endpointId, 0));
+    expect(s1.res).toBe(0);
+    const slave1 = decodeTtyEndpointReply(s1.payload);
+
+    // For non-leader parent, attach PTY1 as the session's controlling terminal via leader then inherit.
+    if (role === "non-leader") {
+      // Attach PTY1 to root's session directly and propagate ctty inheritance to targetRow.
+      const slots = Reflect.get(ttys, "slots") as Array<
+        { sid: number; foregroundPgid: number } | undefined
+      >;
+      const pair1 = slots[slave1.slot]!;
+      pair1.sid = env.root.pid;
+      pair1.foregroundPgid = env.root.pid;
+      const processCtty = Reflect.get(ttys, "processCtty") as Map<number, number>;
+      processCtty.set(env.root.pid, slave1.slot);
+      ttys.onSpawnProcess(env.root.pid, targetRow.pid, false);
+    }
+    expect(ttys.controllingSlotOf(targetRow.pid)).toBe(slave1.slot);
+
+    // Parent also opens unlocked PTY2 master (no ctty) for implicit-acquisition / TIOCSCTTY testing.
+    const m2 = await sendFrame(encodeOwnerTtyOpenpt(0));
+    expect(m2.res).toBe(0);
+    const master2 = decodeTtyEndpointReply(m2.payload);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(master2.endpointId, TtyIoctl.TIOCSPTLCK, 0, emptyPayload),
+        )
+      ).res,
+    ).toBe(0);
+
+    // 2. Enter fork child mode via FORK_RESERVE.
+    const reserveId = env.guestLane.publishFixed(
+      writeOwnerForkReserveFixed(env.guestLane.scratch),
+      false,
+    );
+    const childPid = await awaitGuest(reserveId);
+    expect(childPid).toBeGreaterThan(0);
+
+    // 3. Session-mutating ioctls (TIOCNOTTY, TIOCSPGRP, TIOCSCTTY) MUST fail with -EPERM in child mode!
+    expect(
+      (await sendFrame(encodeOwnerTtyIoctl(slave1.endpointId, TtyIoctl.TIOCNOTTY, 0, emptyPayload)))
+        .res,
+    ).toBe(-EPERM);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(slave1.endpointId, TtyIoctl.TIOCSPGRP, targetRow.pid, emptyPayload),
+        )
+      ).res,
+    ).toBe(-EPERM);
+
+    // Child opens PTY2 slave WITHOUT O_NOCTTY (via openSlave AND TIOCGPTPEER): succeeds for shared I/O,
+    // NEVER acquires controlling terminal!
+    const s2 = await sendFrame(encodeOwnerTtyOpenSlave(master2.slot, master2.generation, 0));
+    expect(s2.res).toBe(0);
+    const slave2 = decodeTtyEndpointReply(s2.payload);
+    expect(
+      (await sendFrame(encodeOwnerTtyIoctl(slave2.endpointId, TtyIoctl.TIOCSCTTY, 0, emptyPayload)))
+        .res,
+    ).toBe(-EPERM);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(master2.endpointId, TtyIoctl.TIOCGPTPEER, 0, emptyPayload),
+        )
+      ).res,
+    ).toBe(0);
+
+    // Shared terminal I/O still works in child mode!
+    const enc = new TextEncoder();
+    expect(
+      (await sendFrame(encodeOwnerTtyWrite(master2.endpointId, enc.encode("hi\n"), false))).res,
+    ).toBe(3);
+    const read2 = await sendFrame(encodeOwnerTtyRead(slave2.endpointId, 16, true));
+    expect(read2.res).toBe(3);
+
+    // Confirm parent's ctty & PTY1 session foreground group are completely untouched and no SIGHUP sent!
+    expect(ttys.controllingSlotOf(targetRow.pid)).toBe(slave1.slot);
+    expect(messages.some((m) => m.type === "signal-notice")).toBe(false);
+
+    // Also test implicit ctty acquisition when leader parent has NO ctty yet: child slave open without NOCTTY
+    // MUST NOT attach PTY2 as parent's ctty!
+    if (role === "leader") {
+      const slots = Reflect.get(ttys, "slots") as Array<
+        { sid: number; foregroundPgid: number } | undefined
+      >;
+      expect(slots[slave2.slot]!.sid).toBe(0);
+      // Temporarily detach parent's ctty before testing child open without ctty.
+      const cancelId1 = env.guestLane.publishFixed(
+        writeOwnerForkCancelFixed(env.guestLane.scratch, env.guestLane.scratchView, childPid),
+        true,
+      );
+      expect(await awaitGuest(cancelId1)).toBe(0);
+      expect(
+        (
+          await sendFrame(
+            encodeOwnerTtyIoctl(slave1.endpointId, TtyIoctl.TIOCNOTTY, 0, emptyPayload),
+          )
+        ).res,
+      ).toBe(0);
+      expect(ttys.controllingSlotOf(targetRow.pid)).toBeUndefined();
+
+      const reserveId2 = env.guestLane.publishFixed(
+        writeOwnerForkReserveFixed(env.guestLane.scratch),
+        false,
+      );
+      const childPid2 = await awaitGuest(reserveId2);
+      expect(childPid2).toBeGreaterThan(0);
+      // Open slave peer without O_NOCTTY: child mode must still not acquire ctty.
+      const openNoCtty = await sendFrame(encodeOwnerTtyOpenPeer(master2.endpointId, 0));
+      expect(openNoCtty.res).toBe(0);
+      expect(ttys.controllingSlotOf(targetRow.pid)).toBeUndefined();
+      expect(slots[master2.slot]!.sid).toBe(0);
+      const cancelId2 = env.guestLane.publishFixed(
+        writeOwnerForkCancelFixed(env.guestLane.scratch, env.guestLane.scratchView, childPid2),
+        true,
+      );
+      expect(await awaitGuest(cancelId2)).toBe(0);
+    } else {
+      const cancelId = env.guestLane.publishFixed(
+        writeOwnerForkCancelFixed(env.guestLane.scratch, env.guestLane.scratchView, childPid),
+        true,
+      );
+      expect(await awaitGuest(cancelId)).toBe(0);
+    }
+
+    service.stop();
+  }
 });

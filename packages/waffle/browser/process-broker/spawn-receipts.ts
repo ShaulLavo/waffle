@@ -95,8 +95,8 @@ export interface SpawnReceiptsHost {
     id: number,
     pid: number,
   ): ResolvedExecutable | undefined;
-  /** Evict any stale precommit `FORK_EXEC` target for `sourceImage`. */
-  evictPreparedExecutable?(sourceImage: number): void;
+  /** Evict any stale precommit `FORK_EXEC` target for `(sourceImage, *, reservationPid)`. */
+  evictPreparedReservation?(sourceImage: number, reservationPid: number): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
   /** True once `transportFor` handed `transport` out of the page. */
@@ -241,7 +241,7 @@ export class SpawnReceipts {
   }
 
   private receivePreset(payload: OwnerPresetOutcomePayload): void {
-    this.host.evictPreparedExecutable?.(payload.sourceImage);
+    this.host.evictPreparedReservation?.(payload.sourceImage, payload.handle.pid);
     this.host.advanceDisposed?.(payload.sourceImage, payload.id);
     const pid = payload.handle.pid;
     const entry: PresetReceived = {
@@ -267,11 +267,9 @@ export class SpawnReceipts {
     // for broker discard before `bind` runs.
     payload.transport.resources = plainTokens(committed);
     const pid = payload.transport.pid;
-    const preparedExecutable = this.host.consumePreparedExecutable?.(
-      payload.sourceImage,
-      payload.id,
-      pid,
-    );
+    const preparedExecutable = payload.forkExec
+      ? this.host.consumePreparedExecutable?.(payload.sourceImage, payload.id, pid)
+      : undefined;
     const ttyTransferIds = committedTtyTransfers(committed);
     if (ttyTransferIds.length) this.host.trackTtyTransfers?.(payload.root, ttyTransferIds);
     const entry: SpawnReceived = {
@@ -614,6 +612,7 @@ export class SpawnReceipts {
         attached: ready,
         open: () => this.host.open() && !entry.abandoned,
         rollback,
+        ...(payload.forkExec ? { forkExec: true as const } : {}),
         ...(entry.preparedExecutable ? { preparedExecutable: entry.preparedExecutable } : {}),
         registered: () => {
           registered = true;

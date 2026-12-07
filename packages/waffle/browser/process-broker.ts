@@ -227,10 +227,7 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
-      consumePreparedExecutable: (sourceImage, id, pid) =>
-        this.forkPrecommit.consume(sourceImage, id, pid),
-      evictPreparedRequest: (sourceImage, id) => this.forkPrecommit.evictOnRequest(sourceImage, id),
-      evictPreparedExecutable: (sourceImage) => this.forkPrecommit.evictImage(sourceImage),
+      forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
       handedOut: (transport) => this.images.handedOut(transport),
@@ -366,7 +363,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => {
-          this.forkPrecommit.evictImage(key);
+          this.forkPrecommit.retirePending(key);
           this.owners.host.retireImage(key);
         },
         processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
@@ -966,7 +963,10 @@ export class BrowserProcessBroker {
   }
   revokeRuntimeProcess(pid: number, directoryId?: string): void {
     this.accesses.revoke(pid, directoryId);
-    this.forkPrecommit.evictImage(this.images.ownerImageKey(pid) ?? this.owners.imageKey(pid), pid);
+    this.forkPrecommit.retirePending(
+      this.images.ownerImageKey(pid) ?? this.owners.imageKey(pid),
+      pid,
+    );
     this.images.disposeAccess(pid);
     if (directoryId === undefined) this.images.releasePorts(pid);
     // A root directory owns its publication registry. Rejected foreign identities cannot

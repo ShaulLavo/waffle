@@ -40,6 +40,8 @@ export interface TtyCaller {
   readonly uid: number;
   readonly gid: number;
   readonly groups?: readonly number[];
+  /** True while executing inside a Phase 1 fork child sharing the parent's image/lane. */
+  readonly forkChild?: true;
 }
 
 export interface TtyEndpointDescriptor {
@@ -811,6 +813,9 @@ export class TtyController {
   }
 
   private handleTiocspgrp(caller: TtyCaller, entry: EndpointLookup, pgid: number): TtyOpResult {
+    if (caller.forkChild) {
+      throw fail(EPERM, "terminal session control is unsupported in fork child mode");
+    }
     const pair = entry.pair;
     if (entry.role !== "slave")
       throw fail(ENOTTY, "TIOCSPGRP requires a controlling terminal slave");
@@ -830,6 +835,9 @@ export class TtyController {
   }
 
   private handleTiocsctty(caller: TtyCaller, entry: EndpointLookup): TtyOpResult {
+    if (caller.forkChild) {
+      throw fail(EPERM, "terminal session control is unsupported in fork child mode");
+    }
     const pair = entry.pair;
     if (entry.role !== "slave") throw fail(EINVAL, "TIOCSCTTY requires a PTY slave descriptor");
     if (!pair.openable || !pair.discipline.masterOpen) {
@@ -854,6 +862,9 @@ export class TtyController {
   }
 
   private handleTiocnotty(caller: TtyCaller, entry: EndpointLookup): TtyOpResult {
+    if (caller.forkChild) {
+      throw fail(EPERM, "terminal session control is unsupported in fork child mode");
+    }
     const pair = entry.pair;
     if (entry.role !== "slave" || this.controllingPairFor(caller) !== pair) {
       throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
@@ -880,6 +891,7 @@ export class TtyController {
     if (pair.locked) throw fail(EACCES, "PTY slave is locked");
     this.addHold(caller.imageKey, pair, "slave", pair.slaveEndpointId);
     if (
+      !caller.forkChild &&
       (flags & TtyOpenFlag.NOCTTY) === 0 &&
       caller.logicalPid === caller.sid &&
       pair.sid === 0 &&

@@ -385,6 +385,11 @@ export class TtyEndpoint implements Stream {
     this.transport.close(endpointId);
   }
 
+  /** Mark closed locally without publishing `TTY_CLOSE`: the owner already released child holds. */
+  discardForkChild(): void {
+    this.closed = true;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

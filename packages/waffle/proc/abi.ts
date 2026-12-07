@@ -1034,6 +1034,7 @@ export class ProcessABI {
           return 0;
         }
         if (flags === 1) return -ProcessErrno.AGAIN;
+        this.checkFatal();
         if (this.pending()) return -27; // EINTR; no signal consumed.
         assertTerminalWaitAllowed();
         if (this.options.wait) this.options.wait(10, word, sequence);
@@ -1101,7 +1102,6 @@ export class ProcessABI {
     if (outcome?.kind === "signaled") throw new ProcessSignalExit(outcome.code);
   }
   private pending(): boolean {
-    if (readOutcome(this.signalView.physicalOutcome)?.kind === "signaled") return true;
     return signalPending(this.signalView.signals);
   }
   private interrupted(): number {
@@ -1384,7 +1384,9 @@ export class ProcessABI {
     let sawFile = false;
     let allFs = subscriptions.length > 0;
     for (const sub of subscriptions) {
+      this.checkFatal();
       const state = this.readiness(sub, timeout);
+      this.checkFatal();
       if (state && ((sub.kind === 1 ? state.writable : state.readable) || state.hangup)) {
         ready.push({ sub, flags: state.hangup ? 1 : 0 });
         continue;
@@ -1426,6 +1428,7 @@ export class ProcessABI {
     if (typeof parsed === "number") return parsed;
     this.span(out, count * 16);
     const subscriptions = parsed;
+    this.checkFatal();
     if (this.pending()) return 0;
     const unregister: (() => void)[] = [];
     const wake = this.options.wake;
@@ -1438,6 +1441,7 @@ export class ProcessABI {
         const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         const fsSequence = fsWord ? controlLoad(fsWord, 0) : 0;
+        this.checkFatal();
         if (this.pending()) return 0;
         const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
           subscriptions,
@@ -1445,6 +1449,7 @@ export class ProcessABI {
           fsWord !== undefined,
         );
         if (ready.length) {
+          this.checkFatal();
           // Waiting/host services can grow memory; never retain a DataView across them.
           const output = this.view(out, ready.length * 16);
           ready.forEach(({ sub, flags }, index) => {
@@ -1455,6 +1460,7 @@ export class ProcessABI {
           });
           return ready.length;
         }
+        this.checkFatal();
         if (this.pending()) return 0;
         const remaining = deadline - this.now();
         if (remaining <= 0) return 0;

@@ -61,6 +61,8 @@ export interface Stream {
   stat?(): FileStat;
   /** Optional best-effort controlling-terminal acquisition after descriptor install succeeds. */
   acquireControllingTty?(): void;
+  /** Optional local teardown when exiting fork child mode after owner-side hold release. */
+  discardForkChild?(): void;
   close?(): void;
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle;
@@ -328,6 +330,14 @@ export class DescriptorTable {
         entry.handleReleased = true;
         entry.ownsHandle = false;
         control.discardHandle(handle);
+      }
+      if (
+        !mapHas(parentSnapshot.boundDescriptions, entry.description) &&
+        entry.resource.kind !== "file" &&
+        entry.resource.kind !== "directory" &&
+        entry.resource.discardForkChild
+      ) {
+        entry.resource.discardForkChild();
       }
       entry.description.drop();
     });

@@ -23,7 +23,7 @@ import {
   type TtyParkContext,
   type TtyTransferRecord,
 } from "../tty/controller.js";
-import { allocateTtyTable } from "../tty/table.js";
+import { allocateTtyTable, TtyIoctl, TtyOpenFlag } from "../tty/table.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import {
@@ -198,6 +198,8 @@ export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   /** The image's request `id` was claimed and refused: it commits no launch payload. */
   | { readonly type: "refused"; readonly key: number; readonly id: number }
+  /** A fork reservation `(key, pid)` was disposed without a launch or preset receipt. */
+  | { readonly type: "fork-disposed"; readonly key: number; readonly pid: number }
   /**
    * The owner dropped a retired image and finished every accepted turn using it. Every
    * disposition (launch payload or refusal) for that image precedes it.
@@ -689,39 +691,6 @@ export class ProcessOwnerService {
     return this.roots.get(root.key) === root;
   }
 
-  /** Enter Phase 1 fork child mode on `imageKey`'s guest lane via the filesystem authority lane (I7). */
-  async enterForkChild(
-    imageKey: number,
-    parentLaneId: number,
-    childVfsPid: number,
-    childTaskPid: number,
-  ): Promise<bigint> {
-    const image = this.images.get(imageKey);
-    if (!image || image.retired || this.faulted || !this.live(image.root)) {
-      throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
-    }
-    if (!this.kernel) throw new ProcessError(ProcessErrno.BADF, "runtime has no filesystem kernel");
-    if (image.activeChildContext) {
-      throw new ProcessError(ProcessErrno.AGAIN, "image is already in fork child mode");
-    }
-    const childContextKey = await this.kernel.forkEnterChild(
-      parentLaneId,
-      childVfsPid,
-      childTaskPid,
-    );
-    image.activeChildContext = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
-    return childContextKey;
-  }
-
-  /** Idempotently exit Phase 1 fork child mode for `imageKey` (I7). */
-  async exitForkChild(imageKey: number, mode: "exit" | "exec-commit"): Promise<void> {
-    const image = this.images.get(imageKey);
-    const active = image?.activeChildContext;
-    if (!image || !active) return;
-    image.activeChildContext = undefined;
-    await this.kernel?.forkExitChild(active.parentLaneId, active.childContextKey, mode);
-  }
-
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
@@ -737,13 +706,26 @@ export class ProcessOwnerService {
     }
     const requests = Array.from(this.inflight.get(key) ?? []);
     void Promise.allSettled(requests)
-      .then(() => (image ? retireForkReservation(image, this.kernel) : undefined))
-      .then(() => {
+      .then(() => this.settleRetiredFork(image))
+      .then((settled) => {
+        if (!settled || this.faulted) return;
         this.images.delete(key);
         this.inflight.delete(key);
         this.postPageMessage({ type: "image-settled", key });
         if (image) this.rootUnreferenced(image.root.key);
       });
+  }
+
+  private settleRetiredFork(image: OwnerImage | undefined): Promise<boolean> {
+    if (this.faulted) return Promise.resolve(false);
+    if (!image) return Promise.resolve(true);
+    return retireForkReservation(image, {
+      ...(this.kernel ? { kernel: this.kernel } : {}),
+      fault: (error) => this.faultOwner(error),
+      forkDisposed: (imageKey, pid) => {
+        this.postPageMessage({ type: "fork-disposed", key: imageKey, pid });
+      },
+    });
   }
 
   private notifyTtyExitIfTerminal(image: OwnerImage): void {
@@ -808,6 +790,7 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const desc = image.root.ttys.openPtmx(this.ttyCallerOf(image), frame.flags);
+          this.trackChildTtyOpen(image, desc.endpointId);
           result = 0;
           replyPayload = encodeTtyDescriptorReply(desc);
           break;
@@ -815,11 +798,13 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TTY_OPEN_PEER: {
           emitRefused = false;
           isTtyOp = true;
+          const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
           const desc = image.root.ttys.openPeerByMaster(
             this.ttyCallerOf(image),
             frame.masterEndpointId,
-            frame.flags,
+            flags,
           );
+          this.trackChildTtyOpen(image, desc.endpointId);
           result = 0;
           replyPayload = encodeTtyDescriptorReply(desc);
           break;
@@ -827,12 +812,14 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TTY_OPEN_SLAVE: {
           emitRefused = false;
           isTtyOp = true;
+          const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
           const desc = image.root.ttys.openSlaveBySlot(
             this.ttyCallerOf(image),
             frame.slot,
             frame.generation,
-            frame.flags,
+            flags,
           );
+          this.trackChildTtyOpen(image, desc.endpointId);
           result = 0;
           replyPayload = encodeTtyDescriptorReply(desc);
           break;
@@ -841,6 +828,7 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const desc = image.root.ttys.openControllingTty(this.ttyCallerOf(image), frame.flags);
+          this.trackChildTtyOpen(image, desc.endpointId);
           result = 0;
           replyPayload = encodeTtyDescriptorReply(desc);
           break;
@@ -888,6 +876,7 @@ export class ProcessOwnerService {
           if (op.kind === "parked") return;
           result = op.result;
           replyPayload = op.payload;
+          this.trackChildPeerIoctl(image, frame.request, result, replyPayload);
           break;
         }
         case OwnerRequestKind.TTY_CLOSE:
@@ -895,6 +884,7 @@ export class ProcessOwnerService {
           isTtyOp = true;
           this.ttyCallerOf(image);
           image.root.ttys.closeHold(image.key, frame.endpointId);
+          this.trackChildTtyClose(image, frame.endpointId);
           result = 0;
           break;
         case OwnerRequestKind.FORK_RESERVE:
@@ -966,12 +956,39 @@ export class ProcessOwnerService {
     }
   }
 
+  private trackChildTtyOpen(image: OwnerImage, endpointId: number): void {
+    const holds = image.forkReservation?.childTtyHolds;
+    if (!holds) return;
+    holds.set(endpointId, (holds.get(endpointId) ?? 0) + 1);
+  }
+
+  private trackChildPeerIoctl(
+    image: OwnerImage,
+    request: number,
+    result: number,
+    payload: Uint8Array | undefined,
+  ): void {
+    if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload || payload.byteLength < 12)
+      return;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    this.trackChildTtyOpen(image, view.getUint32(8, true));
+  }
+
+  private trackChildTtyClose(image: OwnerImage, endpointId: number): void {
+    const holds = image.forkReservation?.childTtyHolds;
+    const count = holds?.get(endpointId);
+    if (!holds || !count) return;
+    if (count > 1) holds.set(endpointId, count - 1);
+    else holds.delete(endpointId);
+  }
+
   private ttyCallerOf(image: OwnerImage): TtyCaller {
     if (!this.isImageCurrent(image))
       throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
     const member = readOwnerCallerMembership(image.handle);
     if (readOutcome(member.row.signals.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
+    const forkChild = image.forkReservation !== undefined || image.activeChildContext !== undefined;
     return {
       imageKey: image.key,
       pid: image.handle.pid,
@@ -981,6 +998,7 @@ export class ProcessOwnerService {
       uid: image.caller.uid,
       gid: image.caller.gid,
       groups: image.caller.groups,
+      ...(forkChild ? { forkChild: true as const } : {}),
     };
   }
 
@@ -1086,6 +1104,9 @@ export class ProcessOwnerService {
     return {
       ...(this.kernel ? { kernel: this.kernel } : {}),
       launch: (payload) => this.launch(payload),
+      forkDisposed: (key, pid) => {
+        this.postPageMessage({ type: "fork-disposed", key, pid });
+      },
       fault: (error) => {
         this.faultOwner(error);
         throw new OwnerFaulted();

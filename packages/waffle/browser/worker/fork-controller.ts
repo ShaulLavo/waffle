@@ -233,12 +233,28 @@ export class WorkerForkController {
       fork_begin: () => this.forkBegin(),
       fork_exit: (code) => this.forkExit(code!),
       fork_restore: () => this.forkRestore(),
-      signal: (signal, mode) => host.signal?.(signal!, mode!) ?? -WASI_ENOSYS,
-      signal_mask: () => -WASI_ENOSYS,
-      signal_pending: () => -WASI_ENOSYS,
-      interrupted: () => host.signal?.(0, 0) ?? 0,
-      __waffle_fatal: host.fatal,
+      signal: (signal, mode) => {
+        this.assertNotLanding();
+        return host.signal?.(signal!, mode!) ?? -WASI_ENOSYS;
+      },
+      signal_mask: () => {
+        this.assertNotLanding();
+        return -WASI_ENOSYS;
+      },
+      signal_pending: () => {
+        this.assertNotLanding();
+        return -WASI_ENOSYS;
+      },
+      interrupted: () => {
+        this.assertNotLanding();
+        return host.signal?.(0, 0) ?? 0;
+      },
+      __waffle_fatal: () => {
+        this.assertNotLanding();
+        return host.fatal();
+      },
       default_signal: (signal) => {
+        this.assertNotLanding();
         try {
           host.defaultSignal(signal!);
           return 0;

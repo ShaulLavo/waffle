@@ -23,12 +23,10 @@ import {
   type OwnerSpawnLaunchPayload,
 } from "../proc/owner/spawn.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { ProcessSupervisor } from "../proc/supervisor.js";
-import { ProcessTable } from "../proc/table.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
-import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   admissionWordView,
+  createS2a2BrokerAndSupervisor,
   createS2a2KernelEnv,
   makeS2a2OwnerEnv,
   packAdmission,
@@ -135,37 +133,9 @@ test("Gate 3 (Sol R3 F1): BOTH intent-limit and active-limit exhaustion allow re
     expect(startStatus(childState.signals.outcome)).toBe(0);
 
     // 5. Wire real WorkerProcessBroker + SpawnReceipts to settle preset-outcome.
-    const table = new ProcessTable();
     const registry = new ExecutableRegistry();
-    const supervisor = new ProcessSupervisor({
-      table,
-      registry,
-      launch: () => {
-        throw new Error("preset-outcome must never launch a Worker");
-      },
-    });
-    const broker = new WorkerProcessBroker({
-      supervisor: async () => supervisor,
-      codec: {
-        export: () => {
-          throw new Error("unused");
-        },
-        import: () => {
-          throw new Error("unused");
-        },
-        discard: () => {},
-      },
-    });
-    broker.adoptRoot(env.root);
-    supervisor.createRoot({
-      pid: env.root.pid,
-      job: directoryState(env.root).job,
-      cwd: "/",
-      outcome: directoryState(env.root).signals.outcome,
-      interrupt: directoryState(env.root).signals.interrupt,
-      requestedSignal: directoryState(env.root).signals.requestedSignal,
-      signalState: directoryState(env.root).signals.signalState,
-      observation: env.root,
+    const { supervisor, broker } = createS2a2BrokerAndSupervisor(env.root, registry, () => {
+      throw new Error("preset-outcome must never launch a Worker");
     });
     const receipts = new SpawnReceipts({
       filesystem: {} as never,

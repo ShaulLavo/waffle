@@ -27,16 +27,23 @@ import {
 import {
   OwnerRequestKind,
   decodeOwnerRequestFrame,
+  encodeOwnerForkExec,
   writeOwnerForkCancelFixed,
   writeOwnerForkExitFixed,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.js";
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
+import { TtyEndpoint, decodeTtyEndpointReply, encodeOwnerTtyOpenpt } from "../proc/tty/endpoint.js";
+import { TtyTableView } from "../proc/tty/table.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import { readSharedSlot } from "../vfs/kernel/index.js";
 import { AUTHORITY_INCARNATION_MAX } from "../vfs/transport/lane-layout.js";
-import { createS2a2KernelEnv, makeS2a2OwnerEnv, readAdmission } from "./fixtures/s2a2-harness.js";
+import {
+  createS2a2KernelEnv,
+  makeS2a2OwnerEnv,
+  mountS2a2OwnerService,
+  readAdmission,
+} from "./fixtures/s2a2-harness.js";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const procDir = fileURLToPath(new URL("../proc", import.meta.url));
@@ -487,31 +494,9 @@ test("Gate 2: ProcessOwnerService retire(key) settles active fork reservation an
     const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
     const auth = await kenv.attachAuthority();
     const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
-    const messages: OwnerPageMessage[] = [];
-    const service = new ProcessOwnerService({ postMessage: (msg) => messages.push(msg) });
-    service.handle({ type: "doorbell", doorbell: env.doorbell });
-    service.handle({ type: "kernel", lane: auth.sab, epoch: auth.ownerEpoch });
-    service.handle({
-      type: "root",
-      key: 1,
-      directory: env.root.directory,
-      identity: env.root.identity,
-      pipeRegistry: env.pipes.handle(),
-      vfsAllocator: env.image.root.vfsAllocator,
-    });
-    service.handle({
-      type: "image",
-      key: 2,
-      root: 1,
-      directory: env.root.directory,
-      slot: env.root.slot,
-      pid: env.root.pid,
-      generation: 1,
-      vfsPid: 1,
+    const { service, messages } = mountS2a2OwnerService(env, {
+      kernel: auth,
       vfsLaneId: parent.laneId,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
-      lane: env.area.lane,
-      body: env.area.body,
     });
 
     // Publish FORK_RESERVE on guest lane and wait for reply.
@@ -545,5 +530,179 @@ test("Gate 2: ProcessOwnerService retire(key) settles active fork reservation an
     service.stop();
   } finally {
     await kenv.dispose();
+  }
+});
+
+test("Gate 2 (P2 #5): idle lane refuses ordinary publish at 0x7fffffff, and child PTY opened before exhaustion is released immediately on FORK_EXIT through 0x7fffffff", async () => {
+  // 1. Idle lane (reservedFinal === false) MUST refuse ordinary publish at OWNER_MAX_REQUEST_ID.
+  const idleArea = allocateOwnerRequestArea();
+  const idleDoorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  const idleLane = new OwnerRequestLane(idleArea, idleDoorbell);
+  const idleState = new BigInt64Array(idleArea.lane, 0, 1);
+  Atomics.store(idleState, 0, (BigInt(OWNER_MAX_REQUEST_ID - 1) << 8n) | 3n);
+  expect(idleLane.reservedFinalId).toBe(false);
+  expect(idleLane.nextId).toBe(OWNER_MAX_REQUEST_ID);
+  expect(() => idleLane.checkIdle()).toThrow(ProcessError);
+  let publishErrno = 0;
+  try {
+    idleLane.publish(new Uint8Array([1, 2, 3]));
+  } catch (error) {
+    publishErrno = (error as ProcessError).errno;
+  }
+  expect(publishErrno).toBe(ProcessErrno.AGAIN);
+
+  // 2. Child opens a brand-new PTY right before exhaustion (at MAX - 1), then commits FORK_EXIT
+  //    through MAX_REQUEST_ID: child-only PTY hold is released immediately with zero post-commit lane requests!
+  const env = makeS2a2OwnerEnv();
+  const { service, messages } = mountS2a2OwnerService(env, { includeTtyTable: true });
+
+  const rootsMap = Reflect.get(service, "roots") as Map<
+    number,
+    { readonly ttys: { readonly liveCount: number } }
+  >;
+  const ownerTtys = rootsMap.get(1)!.ttys;
+  const awaitGuest = async (id: number) => {
+    const deadline = Date.now() + 5000;
+    while (env.guestLane.result(id) === undefined && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    return env.guestLane.result(id)!;
+  };
+
+  // Advance lane so FORK_RESERVE takes MAX - 2, child TTY_OPENPT takes MAX - 1, FORK_EXIT takes MAX.
+  const laneState = new BigInt64Array(env.area.lane, 0, 1);
+  Atomics.store(laneState, 0, (BigInt(OWNER_MAX_REQUEST_ID - 3) << 8n) | 3n);
+  expect(env.guestLane.nextId).toBe(OWNER_MAX_REQUEST_ID - 2);
+
+  const reserveId = env.guestLane.publishFixed(
+    writeOwnerForkReserveFixed(env.guestLane.scratch),
+    false,
+  );
+  const childPid = await awaitGuest(reserveId);
+  expect(childPid).toBeGreaterThan(0);
+  env.guestLane.setReservedFinalId(true);
+
+  const descriptors = new DescriptorTable();
+  descriptors.enterForkChild();
+
+  // Child opens a PTY at MAX_REQUEST_ID - 1.
+  const openId = env.guestLane.publish(encodeOwnerTtyOpenpt(0));
+  expect(openId).toBe(OWNER_MAX_REQUEST_ID - 1);
+  expect(await awaitGuest(openId)).toBe(0);
+  const info = decodeTtyEndpointReply(env.guestLane.reply(openId));
+  expect(ownerTtys.liveCount).toBe(1);
+
+  let closeCalled = 0;
+  const endpoint = new TtyEndpoint(info.slot, info.generation, info.endpointId, info.role, {
+    table: new TtyTableView(env.image.root.ttyTable),
+    read: () => ({ result: 0, payload: new Uint8Array(0) }),
+    write: () => 0,
+    ioctl: () => ({ result: 0, payload: new Uint8Array(0) }),
+    close: () => {
+      closeCalled++;
+    },
+    wrapEndpoint: () => {
+      throw new Error("unused");
+    },
+  });
+  descriptors.open(endpoint, RIGHTS_ALL, RIGHTS_ALL);
+
+  // Ordinary publish is now blocked at MAX_REQUEST_ID!
+  expect(env.guestLane.nextId).toBe(OWNER_MAX_REQUEST_ID);
+  expect(() => env.guestLane.publish(encodeOwnerTtyOpenpt(0))).toThrow(ProcessError);
+
+  // Child exits through MAX_REQUEST_ID via fixed FORK_EXIT frame.
+  const exitId = env.guestLane.publishFixed(
+    writeOwnerForkExitFixed(
+      env.guestLane.scratch,
+      env.guestLane.scratchView,
+      childPid,
+      "exited",
+      0,
+    ),
+    true,
+  );
+  expect(exitId).toBe(OWNER_MAX_REQUEST_ID);
+  expect(await awaitGuest(exitId)).toBe(childPid);
+  env.guestLane.setReservedFinalId(false);
+
+  // Child-only PTY hold is IMMEDIATELY released by the owner before fork_restore or image retirement!
+  expect(ownerTtys.liveCount).toBe(0);
+
+  // fork_restore calls exitForkChild(): must NOT attempt any post-commit TTY_CLOSE lane request!
+  descriptors.exitForkChild();
+  expect(closeCalled).toBe(0);
+
+  const preset = messages.find((m) => m.type === "launch");
+  if (preset && preset.type === "launch") releaseDirectoryStampUnit(preset.payload.stamp);
+  service.stop();
+});
+
+async function runRejectedForkExitChildCase(mode: "exec-commit" | "retire-image"): Promise<void> {
+  const kenv = await createS2a2KernelEnv();
+  try {
+    const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+    const auth = await kenv.attachAuthority();
+    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const { service, messages } = mountS2a2OwnerService(env, {
+      kernel: auth,
+      vfsLaneId: parent.laneId,
+    });
+
+    const reserveId = env.guestLane.publishFixed(
+      writeOwnerForkReserveFixed(env.guestLane.scratch),
+      false,
+    );
+    const deadline = Date.now() + 5000;
+    while (env.guestLane.result(reserveId) === undefined && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const childPid = env.guestLane.result(reserveId)!;
+    expect(childPid).toBeGreaterThan(0);
+
+    // Inject a nonzero kernel errno rejection (NOT KernelLaneLost!) on FORK_EXIT_CHILD.
+    const ownerKernel = Reflect.get(service, "kernel") as {
+      forkExitChild: (...args: unknown[]) => Promise<void>;
+    };
+    ownerKernel.forkExitChild = () =>
+      Promise.reject(new ProcessError(ProcessErrno.INVAL, "FORK_EXIT_CHILD failed"));
+
+    const waitFault = async () => {
+      const faultDeadline = Date.now() + 5000;
+      while (!messages.some((m) => m.type === "fault") && Date.now() < faultDeadline) {
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      expect(messages.some((m) => m.type === "fault")).toBe(true);
+    };
+
+    if (mode === "exec-commit") {
+      const execId = env.guestLane.publish(
+        encodeOwnerForkExec(childPid, EMPTY_FORK_SIGNALS, makeMinimalSpawnReq("child")),
+      );
+      await waitFault();
+      // Parent lane MUST NOT be completed (parent never resumes on broken child-context invariant!).
+      expect(env.guestLane.result(execId)).toBeUndefined();
+      const launchMsg = messages.find((m) => m.type === "launch");
+      if (launchMsg && launchMsg.type === "launch") {
+        releaseDirectoryStampUnit(launchMsg.payload.stamp);
+      }
+    } else {
+      service.handle({ type: "retire-image", key: 2 });
+      await waitFault();
+      // Must NOT emit image-settled or release reserved credit prematurely after rejected FORK_EXIT_CHILD!
+      await new Promise((r) => setTimeout(r, 20));
+      expect(messages.some((m) => m.type === "image-settled" && m.key === 2)).toBe(false);
+      expect(readAdmission(env.root.directory).reserved).toBe(1n);
+    }
+
+    service.stop();
+  } finally {
+    await kenv.dispose();
+  }
+}
+
+test("Gate 2 (P2 #9): rejected nonzero FORK_EXIT_CHILD kernel reply faults owner and neither resumes parent nor emits early image-settled", async () => {
+  for (const mode of ["exec-commit", "retire-image"] as const) {
+    await runRejectedForkExitChildCase(mode);
   }
 });

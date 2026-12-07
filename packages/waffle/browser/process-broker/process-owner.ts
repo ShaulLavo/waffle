@@ -90,6 +90,8 @@ export interface ProcessOwnerHostOptions {
   settlePorts?(key: number): void;
   /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
   onRefused?(key: number, id: number): void;
+  /** The owner disposed a fork reservation `(key, pid)` without launch/preset (e.g. `FORK_CANCEL`). */
+  onForkDisposed?(key: number, pid: number): void;
   /** The owner settled retirement of image `key` (evicts cached precommit targets). */
   onImageSettled?(key: number): void;
   report(error: unknown): void;
@@ -1179,6 +1181,9 @@ export class ProcessOwnerHost {
       case "refused":
         this.joins.refused(message.key, message.id);
         this.options.onRefused?.(message.key, message.id);
+        return;
+      case "fork-disposed":
+        this.options.onForkDisposed?.(message.key, message.pid);
         return;
       case "image-settled":
         this.dropImageBacking(message.key);

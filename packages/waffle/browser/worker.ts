@@ -1281,6 +1281,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           },
           ttyTransport: () => runtimeProcess!.ttyTransport(),
           ...(req.processOwner ? { processOwner: req.processOwner } : {}),
+          ...(signalView ? { signalView } : {}),
         },
         {
           WorkerPipeHost,

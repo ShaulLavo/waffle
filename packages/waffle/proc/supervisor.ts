@@ -16,7 +16,7 @@ import {
   startFailure,
   startFailureErrno,
 } from "./start-failure.js";
-import { ProcessRetirement } from "./process-retirement.js";
+import { ProcessRetirement } from "./supervisor/retirement.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { controlLoad } from "./control.js";
 import {
@@ -559,6 +559,7 @@ export class ProcessSupervisor {
     finalization?: {
       readonly finalizer: SpawnFinalizer;
       readonly confirmDirect: () => void;
+      readonly forkExec?: true;
       readonly preparedExecutable?: ResolvedExecutable;
     },
   ): number {
@@ -594,6 +595,7 @@ export class ProcessSupervisor {
     finalization?: {
       readonly finalizer: SpawnFinalizer;
       readonly confirmDirect: () => void;
+      readonly forkExec?: true;
       readonly preparedExecutable?: ResolvedExecutable;
     },
   ): number {
@@ -649,6 +651,7 @@ export class ProcessSupervisor {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
       const image = createProcessImage(1, request.cwd, descriptors, request, revocations);
+      if (finalization?.forkExec) image.forkExec = true;
       if (finalization?.preparedExecutable)
         image.preparedExecutable = finalization.preparedExecutable;
       this.table.insert(
@@ -863,6 +866,12 @@ export class ProcessSupervisor {
     image.preparedExecutable = undefined;
     try {
       this.options.assertProgramsCoherent?.();
+      if (image.forkExec && !prepared) {
+        throw new ProcessError(
+          ProcessErrno.SRCH,
+          "committed fork-exec receipt is missing its prepared executable",
+        );
+      }
       const executable =
         prepared ??
         (await this.options.registry.resolve(

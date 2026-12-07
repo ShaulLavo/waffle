@@ -203,7 +203,7 @@ export class OwnerRequestLane {
       throw new RangeError("owner request lane is busy");
     const next = this.nextId;
     if (next > OWNER_MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
-    if (this.reservedFinal && !allowReservedFinalId && next > OWNER_MAX_REQUEST_ID - 1)
+    if (!allowReservedFinalId && next >= OWNER_MAX_REQUEST_ID)
       throw new ProcessError(ProcessErrno.AGAIN, "owner request lane final id is reserved");
   }
   /**
