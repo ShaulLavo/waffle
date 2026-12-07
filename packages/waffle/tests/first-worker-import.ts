@@ -1,6 +1,12 @@
 import * as observations from "../proc/observation.js";
 import * as memoryControls from "../memory/control.js";
-import { bindImportedMemory, createWorkerMemorySampler } from "../browser/worker/memory.js";
+import {
+  bindImportedMemory,
+  createWorkerMemorySampler,
+  startStep,
+} from "../browser/worker/memory.js";
+import * as workerProcessBindings from "../browser/worker/process-bindings.js";
+import * as workerForkController from "../browser/worker/fork-controller.js";
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { ProcessReplaced } from "../proc/exec.js";
@@ -60,7 +66,10 @@ export async function failFirstWorkerImport(
       return restoreControls;
     },
     ...processIntrinsics,
+    ...workerProcessBindings,
+    ...workerForkController,
     createWorkerMemorySampler,
+    startStep,
     claimBootstrap,
     bindImportedMemory,
     closeDiscardedStdio,

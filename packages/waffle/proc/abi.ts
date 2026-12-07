@@ -3,6 +3,7 @@ import {
   arrayAppend,
   atomicsAdd,
   atomicsNotify,
+  ErrorConstructor,
   isInstance,
   isSharedArrayBuffer,
   DataViewConstructor,
@@ -13,7 +14,6 @@ import {
   dataViewSetInt32,
   dataViewSetUint32,
   objectFreeze,
-  objectValues,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -24,7 +24,6 @@ import {
   SetConstructor,
   setHas,
   setAdd,
-  objectHasOwn,
 } from "./intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion } from "./exec.js";
@@ -37,12 +36,7 @@ import {
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
-import {
-  isValidFd,
-  parseOptionalExactDescriptors,
-  parseOptionalFileActions,
-  parseSignalSetField,
-} from "./owner/spawn-action-parse.js";
+import { parseSpawnRequestJson } from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
@@ -70,26 +64,19 @@ import {
   signalPending,
   takeSignal,
   type SignalTransport,
+  type SignalView,
 } from "./signals.js";
 import {
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
   Signal,
-  checkedJobLifetime,
   checkedKillSignal,
-  checkedProcessCwd,
-  checkedProcessKind,
-  checkedSearchPath,
-  checkedSpawnAttributes,
-  checkedCgroup,
-  ownCgroup,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
   type SpawnRequest,
   type ExecRequest,
-  type DescriptorBinding,
 } from "./types.js";
 
 /** One outstanding owner spawn. */
@@ -173,6 +160,12 @@ interface NonblockingStream extends Stream {
 }
 type FileResource = Extract<Descriptor["resource"], { kind: "file" }>;
 
+export interface ProcessChildMode {
+  readonly childPid: number;
+  readonly parentLogicalPid: number;
+  readonly exec: (request: ExecRequest) => number;
+}
+
 export interface ProcessABIOptions {
   processIdentity: LogicalProcessIdentity;
   memory: WebAssembly.Memory | (() => WebAssembly.Memory);
@@ -181,6 +174,8 @@ export interface ProcessABIOptions {
   pid: number;
   service: ProcessService;
   signals: SignalTransport;
+  /** Optional mutable per-image signal view; defaults to wrapping `signals`. */
+  signalView?: SignalView;
   pipeCapacity?: number;
   /** Workers inject broker-owned endpoints; the default is an in-process controller. */
   createPipe?(): readonly [Stream, Stream];
@@ -223,7 +218,6 @@ const FAULT = 21,
   ISDIR = 31,
   NOSYS = 52,
   NOTCAPABLE = 76;
-const decode = new TextDecoder("utf-8", { fatal: true });
 // A leading BOM is a filename character, not a byte-order marker to strip.
 const pathDecode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const clock = performance.now.bind(performance);
@@ -315,8 +309,11 @@ function isTtyIntArgIoctl(req: number): boolean {
  * blocking read/write must expose tryRead/tryWrite. */
 export class ProcessABI {
   readonly imports: Readonly<Record<string, (...args: number[]) => number>>;
+  readonly signalView: SignalView;
   private readonly now: () => number;
-  private spawnFailure = "";
+  private readonly processIdentity: LogicalProcessIdentity;
+  private childMode: ProcessChildMode | undefined;
+  private landingPending = false;
   constructor(private readonly options: ProcessABIOptions) {
     if (
       options.wake &&
@@ -325,33 +322,73 @@ export class ProcessABI {
       throw new TypeError("poll wake must be one shared int32");
     }
     this.now = options.now ?? clock;
+    this.signalView = options.signalView ?? {
+      get physicalOutcome() {
+        return options.signals.outcome;
+      },
+      get physicalInterrupt() {
+        return options.signals.interrupt;
+      },
+      signals: options.signals,
+      spawnDiagnostic: "",
+    };
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
+    this.processIdentity = processIdentity;
     this.imports = objectFreeze({
-      getpid: () => options.pid,
-      process_id: () => processIdentity.pid,
-      parent_process_id: () => processIdentity.parentPid,
+      getpid: () => {
+        this.assertNotLanding();
+        return this.childMode ? this.childMode.childPid : options.pid;
+      },
+      process_id: () => {
+        this.assertNotLanding();
+        return this.childMode ? this.childMode.childPid : processIdentity.pid;
+      },
+      parent_process_id: () => {
+        this.assertNotLanding();
+        return this.childMode ? this.childMode.parentLogicalPid : processIdentity.parentPid;
+      },
       cwd: (ptr, capacity) => this.result(() => this.cwd(ptr!, capacity!)),
       access_start: (ptr, length, cwdPtr, cwdLength, mode) =>
-        this.result(() => this.accessStart(ptr!, length!, cwdPtr!, cwdLength!, mode!)),
+        this.result(() =>
+          this.childMode ? -NOSYS : this.accessStart(ptr!, length!, cwdPtr!, cwdLength!, mode!),
+        ),
       access_take: (request) =>
-        this.result(() => options.service.accessTake?.(options.pid, request!) ?? -NOSYS),
+        this.result(() =>
+          this.childMode ? -NOSYS : (options.service.accessTake?.(options.pid, request!) ?? -NOSYS),
+        ),
       access_cancel: (request) =>
-        this.result(() => options.service.accessCancel?.(options.pid, request!) ?? -NOSYS),
-      spawn: (ptr, length) => this.result(() => this.spawn(ptr!, length!)),
+        this.result(() =>
+          this.childMode
+            ? -NOSYS
+            : (options.service.accessCancel?.(options.pid, request!) ?? -NOSYS),
+        ),
+      spawn: (ptr, length) =>
+        this.result(() => (this.childMode ? -NOSYS : this.spawn(ptr!, length!))),
       spawn_error: (pid, ptr, capacity) =>
         this.result(() => this.spawnDiagnostic(pid!, ptr!, capacity!)),
       exec: (ptr, length) => this.result(() => this.exec(ptr!, length!)),
-      job_of: (pid) => this.result(() => options.service.jobOf(pid === 0 ? options.pid : pid!)),
+      job_of: (pid) =>
+        this.result(() =>
+          this.childMode
+            ? -ProcessErrno.CHILD
+            : options.service.jobOf(pid === 0 ? options.pid : pid!),
+        ),
       pipe: (ptr) => this.result(() => this.pipe(ptr!, 0)),
       pipe2: (ptr, flags) => this.result(() => this.pipe(ptr!, flags!)),
       tty_openpt: (flags, outFd) => this.result(() => this.ttyOpenpt(flags!, outFd!)),
       tty_open_peer: (masterFd, flags, outFd) =>
         this.result(() => this.ttyOpenPeer(masterFd!, flags!, outFd!)),
       tty_ioctl: (fd, request, argPtr) => this.result(() => this.ttyIoctl(fd!, request!, argPtr!)),
-      dup: (fd) => options.descriptors.dup(fd! >>> 0),
+      dup: (fd) => {
+        this.assertNotLanding();
+        return options.descriptors.dup(fd! >>> 0);
+      },
       fd_dup: (fd, target, flags) => this.result(() => this.fdDup(fd!, target!, flags!)),
       fd_cloexec: (fd, mode) => this.result(() => this.fdCloexec(fd!, mode!)),
-      fd_kind: (fd) => options.descriptors.kind(fd! >>> 0),
+      fd_kind: (fd) => {
+        this.assertNotLanding();
+        return options.descriptors.kind(fd! >>> 0);
+      },
       fd_reopen: (
         fd: number,
         oflags: number,
@@ -364,52 +401,51 @@ export class ProcessABI {
       },
       read: (fd, ptr, length) => this.result(() => this.io(false, fd!, ptr!, length!)),
       write: (fd, ptr, length) => this.result(() => this.io(true, fd!, ptr!, length!)),
-      wait: (pid, ptr) => this.result(() => this.wait(pid!, ptr!)),
-      wait_job: (job, flags, ptr) => this.result(() => this.waitJob(job!, flags!, ptr!)),
-      kill: (pid, signal) =>
-        this.result(() => {
-          const sig = checkedKillSignal(signal!);
-          const allowed =
-            sig === 0 && options.service.canProbe
-              ? options.service.canProbe(options.pid, pid!)
-              : options.service.canSignal?.(options.pid, pid!);
-          if (allowed === false) return -ProcessErrno.PERM;
-          if (sig === 0 && allowed === true) return 0;
-          options.service.kill(pid!, sig);
-          return 0;
-        }),
-      kill_job: (job, signal) =>
-        this.result(() => {
-          const sig = checkedKillSignal(signal!);
-          const allowed =
-            sig === 0 && options.service.canProbeJob
-              ? options.service.canProbeJob(options.pid, job!)
-              : options.service.canSignalJob?.(options.pid, job!);
-          if (allowed === false) return -ProcessErrno.PERM;
-          if (sig === 0 && allowed === true) return 0;
-          options.service.killJob(job!, sig);
-          return 0;
-        }),
+      wait: (pid, ptr) =>
+        this.result(() => (this.childMode ? -ProcessErrno.CHILD : this.wait(pid!, ptr!))),
+      wait_job: (job, flags, ptr) =>
+        this.result(() =>
+          this.childMode ? -ProcessErrno.CHILD : this.waitJob(job!, flags!, ptr!),
+        ),
+      kill: (pid, signal) => this.result(() => this.killImport(pid!, signal!)),
+      kill_job: (job, signal) => this.result(() => this.killJobImport(job!, signal!)),
       setpgid: (pid, pgid) =>
-        this.result(() => options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
-      setsid: () => this.result(() => options.service.setsid?.(options.pid) ?? -NOSYS),
-      getpgid: (pid) => this.result(() => options.service.getpgid?.(options.pid, pid!) ?? -NOSYS),
-      getsid: (pid) => this.result(() => options.service.getsid?.(options.pid, pid!) ?? -NOSYS),
+        this.result(() =>
+          this.childMode ? -NOSYS : (options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
+        ),
+      setsid: () =>
+        this.result(() =>
+          this.childMode ? -NOSYS : (options.service.setsid?.(options.pid) ?? -NOSYS),
+        ),
+      getpgid: (pid) => this.result(() => this.getpgidImport(pid!)),
+      getsid: (pid) => this.result(() => this.getsidImport(pid!)),
       kill_group: (pgid, signal) =>
-        this.result(
-          () =>
-            options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ?? -NOSYS,
+        this.result(() =>
+          this.childMode
+            ? -ProcessErrno.PERM
+            : (options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ??
+              -NOSYS),
         ),
       probe_process: (pid) =>
         this.result(() => {
+          if (this.childMode) return -ProcessErrno.CHILD;
           if (!options.service.canSignalProcess) return -NOSYS;
           return options.service.canSignalProcess(options.pid, pid!) ? 0 : -ProcessErrno.PERM;
         }),
-      start_status: (pid) => this.result(() => options.service.startStatus(options.pid, pid!)),
+      start_status: (pid) =>
+        this.result(() =>
+          this.childMode ? -ProcessErrno.CHILD : options.service.startStatus(options.pid, pid!),
+        ),
       poll: (ptr, count, timeout, out) =>
         this.result(() => this.poll(ptr!, count!, timeout!, out!)),
-      interrupted: () => this.interrupted(),
-      signal: (signal, mode) => this.signal(signal!, mode!),
+      interrupted: () => {
+        this.assertNotLanding();
+        return this.interrupted();
+      },
+      signal: (signal, mode) => {
+        this.assertNotLanding();
+        return this.signal(signal!, mode!);
+      },
       default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
       signal_mask: (how, setPtr, oldPtr) =>
         this.result(() =>
@@ -420,12 +456,79 @@ export class ProcessABI {
           dataViewSetBigUint64(
             this.view(ptr!, 8),
             0,
-            blockedPendingSignals(this.options.signals.signalState),
+            blockedPendingSignals(this.signalView.signals.signalState),
             true,
           );
           return 0;
         }),
     });
+  }
+  /** Enter Phase 1 fork child mode on this ABI instance. */
+  enterChildMode(mode: ProcessChildMode): void {
+    this.childMode = mode;
+    this.landingPending = false;
+  }
+  /** Latch pending fork landing: every non-restore import traps until `exitChildMode()`. */
+  markLandingPending(): void {
+    this.landingPending = true;
+  }
+  /** Exit Phase 1 fork child mode and clear any pending landing latch. */
+  exitChildMode(): void {
+    this.childMode = undefined;
+    this.landingPending = false;
+  }
+  get inChildMode(): boolean {
+    return this.childMode !== undefined;
+  }
+  get isLandingPending(): boolean {
+    return this.landingPending;
+  }
+  private assertNotLanding(): void {
+    if (this.landingPending) {
+      throw new ErrorConstructor("pending fork landing: only fork_restore is permitted");
+    }
+  }
+  private killImport(pid: number, signal: number): number {
+    const sig = checkedKillSignal(signal);
+    if (this.childMode) {
+      if (pid !== this.childMode.childPid) return -ProcessErrno.PERM;
+      if (sig === 0) return 0;
+      return this.signal(sig, 3);
+    }
+    const allowed =
+      sig === 0 && this.options.service.canProbe
+        ? this.options.service.canProbe(this.options.pid, pid)
+        : this.options.service.canSignal?.(this.options.pid, pid);
+    if (allowed === false) return -ProcessErrno.PERM;
+    if (sig === 0 && allowed === true) return 0;
+    this.options.service.kill(pid, sig);
+    return 0;
+  }
+  private killJobImport(job: number, signal: number): number {
+    if (this.childMode) return -ProcessErrno.PERM;
+    const sig = checkedKillSignal(signal);
+    const allowed =
+      sig === 0 && this.options.service.canProbeJob
+        ? this.options.service.canProbeJob(this.options.pid, job)
+        : this.options.service.canSignalJob?.(this.options.pid, job);
+    if (allowed === false) return -ProcessErrno.PERM;
+    if (sig === 0 && allowed === true) return 0;
+    this.options.service.killJob(job, sig);
+    return 0;
+  }
+  private getpgidImport(pid: number): number {
+    if (this.childMode) {
+      if (pid !== 0 && pid !== this.childMode.childPid) return -ProcessErrno.PERM;
+      return this.options.service.getpgid?.(this.options.pid, 0) ?? -NOSYS;
+    }
+    return this.options.service.getpgid?.(this.options.pid, pid) ?? -NOSYS;
+  }
+  private getsidImport(pid: number): number {
+    if (this.childMode) {
+      if (pid !== 0 && pid !== this.childMode.childPid) return -ProcessErrno.PERM;
+      return this.options.service.getsid?.(this.options.pid, 0) ?? -NOSYS;
+    }
+    return this.options.service.getsid?.(this.options.pid, pid) ?? -NOSYS;
   }
   private spawnDiagnostic(pid: number, ptr: number, capacity: number): number {
     if (
@@ -440,10 +543,13 @@ export class ProcessABI {
       capacity > 0xffffffff
     )
       return -ProcessErrno.INVAL;
+    if (this.childMode && pid !== 0) return -ProcessErrno.CHILD;
     this.options.service.cwd(this.options.pid);
     const output = this.span(ptr, capacity);
     const text =
-      pid === 0 ? this.spawnFailure : this.options.service.spawnDiagnostic?.(this.options.pid, pid);
+      pid === 0
+        ? this.signalView.spawnDiagnostic
+        : this.options.service.spawnDiagnostic?.(this.options.pid, pid);
     if (text === undefined) return -NOSYS;
     if (text === null) return -ProcessErrno.AGAIN;
     const bytes = diagnosticBytes(text),
@@ -485,6 +591,7 @@ export class ProcessABI {
     return 0;
   }
   private result(operation: () => number): number {
+    this.assertNotLanding();
     try {
       return operation();
     } catch (caught) {
@@ -540,128 +647,13 @@ export class ProcessABI {
       this.options.service.accessStart?.(this.options.pid, path, cwd, this.options.wake) ?? -NOSYS
     );
   }
-  private rejectExecOnlyFields(request: object): void {
-    const disallowed = [
-      "job",
-      "jobLifetime",
-      "worker",
-      "processKind",
-      "cgroup",
-      "pgroup",
-      "setsid",
-      "fileActions",
-      "signalMask",
-      "signalDefault",
-      "searchPath",
-    ];
-    for (let index = 0; index < disallowed.length; index++) {
-      if (objectHasOwn(request, disallowed[index]!)) {
-        throw new ProcessError(
-          ProcessErrno.INVAL,
-          "exec cannot select a job, worker, cgroup, process group, fileActions or signal attributes",
-        );
-      }
-    }
-  }
-  private checkedBaseSpawnFields(object: Partial<SpawnRequest> | null): void {
-    if (
-      !object ||
-      typeof object !== "object" ||
-      typeof object.executable !== "string" ||
-      !object.executable ||
-      !Array.isArray(object.argv) ||
-      !object.argv.every((value) => typeof value === "string") ||
-      !object.env ||
-      typeof object.env !== "object" ||
-      Array.isArray(object.env) ||
-      !objectValues(object.env).every((value) => typeof value === "string") ||
-      typeof object.cwd !== "string" ||
-      !object.cwd ||
-      !Number.isInteger(object.job) ||
-      object.job! < -1
-    ) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
-    }
-  }
-  private parseSpawnFds(
-    object: Partial<SpawnRequest>,
-    exactDescriptors: boolean | undefined,
-  ): DescriptorBinding[] {
-    const rawFds = objectHasOwn(object, "fds") ? object.fds : undefined;
-    if (exactDescriptors === true) {
-      if (rawFds !== undefined && (!Array.isArray(rawFds) || rawFds.length > 0)) {
-        throw new ProcessError(
-          ProcessErrno.INVAL,
-          "exactDescriptors cannot be combined with explicit fds",
-        );
-      }
-      return [];
-    }
-    if (
-      !Array.isArray(rawFds) ||
-      !rawFds.every(
-        (binding) =>
-          binding &&
-          typeof binding === "object" &&
-          isValidFd(binding.child) &&
-          isValidFd(binding.parent),
-      )
-    ) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
-    }
-    return this.withoutCloseOnExec(rawFds as DescriptorBinding[]);
-  }
   private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
     // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
     const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
-    let request: unknown;
-    try {
-      request = JSON.parse(decode.decode(bytes));
-    } catch {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
-    }
-    if (replacing && request && typeof request === "object") {
-      this.rejectExecOnlyFields(request);
-      request = { ...request, job: 0 };
-    }
-    const object = request as Partial<SpawnRequest> | null;
-    this.checkedBaseSpawnFields(object);
-    if (objectHasOwn(object!, "unresolvedCwd") || objectHasOwn(object!, "cwdContext")) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
-    }
-    const exactDescriptors = parseOptionalExactDescriptors(object!);
-    const fds = this.parseSpawnFds(object!, exactDescriptors);
-    const fileActions = parseOptionalFileActions(object!, exactDescriptors);
-    const signalMask = parseSignalSetField(object!, "signalMask");
-    const signalDefault = parseSignalSetField(object!, "signalDefault");
-    const rawSearchPath = objectHasOwn(object!, "searchPath") ? object!.searchPath : undefined;
-    const searchPath = checkedSearchPath(rawSearchPath, object!.executable!);
-    checkedJobLifetime(object!.job!, object!.jobLifetime);
-    checkedProcessCwd(object!.cwd!);
-    checkedProcessKind(object!.processKind);
-    checkedCgroup(ownCgroup(object!));
-    checkedSpawnAttributes(object!);
-    return {
-      ...(object as SpawnRequest),
-      fds,
-      ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
-      ...(fileActions === undefined ? {} : { fileActions }),
-      ...(signalMask === undefined ? {} : { signalMask }),
-      ...(signalDefault === undefined ? {} : { signalDefault }),
-      ...(searchPath === undefined ? {} : { searchPath }),
-    };
-  }
-  /** The transition drops every binding whose parent descriptor is close-on-exec. */
-  private withoutCloseOnExec(fds: readonly DescriptorBinding[]): DescriptorBinding[] {
-    const kept: DescriptorBinding[] = [];
-    for (let index = 0; index < fds.length; index++) {
-      const binding = fds[index]!;
-      if (this.options.descriptors.closeOnExec(binding.parent) !== true) arrayAppend(kept, binding);
-    }
-    return kept;
+    return parseSpawnRequestJson(bytes, this.options.descriptors, replacing);
   }
   private exec(ptr: number, length: number): number {
-    this.spawnFailure = "";
+    this.signalView.spawnDiagnostic = "";
     try {
       if (
         !Number.isInteger(ptr) ||
@@ -683,6 +675,7 @@ export class ProcessABI {
           ? {}
           : { exactDescriptors: parsed.exactDescriptors }),
       };
+      if (this.childMode) return this.childMode.exec(request);
       if (!this.options.service.exec)
         throw new ProcessError(NOSYS, "process service has no exec capability");
       const wake = this.options.wake;
@@ -704,12 +697,12 @@ export class ProcessABI {
     } catch (error) {
       if (error instanceof ExecutionUnwind) throw error;
       this.checkFatal();
-      this.spawnFailure = describeStartError(error);
+      this.signalView.spawnDiagnostic = describeStartError(error);
       throw spawnError(error);
     }
   }
   private spawn(ptr: number, length: number): number {
-    this.spawnFailure = "";
+    this.signalView.spawnDiagnostic = "";
     try {
       const request = this.spawnRequest(ptr, length);
       if (!this.options.service.requestSpawn)
@@ -718,7 +711,7 @@ export class ProcessABI {
     } catch (error) {
       // spawnError rethrows an unwind; it reads hostile throws without trapping.
       const normalized = spawnError(error);
-      this.spawnFailure = describeStartError(error);
+      this.signalView.spawnDiagnostic = describeStartError(error);
       throw normalized;
     }
   }
@@ -759,7 +752,7 @@ export class ProcessABI {
       this.checkFatal();
       const result = readExecCompletion(completion);
       if (result) {
-        this.spawnFailure = result.diagnostic;
+        this.signalView.spawnDiagnostic = result.diagnostic;
         if (result.result === 0) throw new ProcessReplaced("process image replaced");
         return result.result;
       }
@@ -1030,13 +1023,15 @@ export class ProcessABI {
       : undefined;
     try {
       for (;;) {
-        const word = wake ?? this.options.signals.interrupt;
+        this.checkFatal();
+        const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         const result = this.tryWaitJob(job, ptr);
         if (result) {
           this.writeWaitResult(ptr, result);
           return 0;
         }
+        this.checkFatal();
         if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
         if (this.options.wait) this.options.wait(10, word, sequence);
@@ -1048,8 +1043,10 @@ export class ProcessABI {
   }
   private tryWaitJob(job: number, ptr: number): ProcessExit | null {
     if (!this.options.service.jobEmpty(this.options.pid, job)) return null;
+    this.checkFatal();
     // A host readiness callback may grow memory. Validate again before consuming the job.
     this.span(ptr, 8);
+    this.checkFatal();
     return this.options.service.waitJob(this.options.pid, job);
   }
   private cleanupWait(job: number, ptr: number): number {
@@ -1099,25 +1096,28 @@ export class ProcessABI {
     return true;
   }
   private checkFatal(): void {
-    const outcome = readOutcome(this.options.signals.outcome);
+    const outcome = readOutcome(this.signalView.physicalOutcome);
     if (outcome?.kind === "signaled") throw new ProcessSignalExit(outcome.code);
   }
   private pending(): boolean {
-    return signalPending(this.options.signals);
+    return signalPending(this.signalView.signals);
   }
   private interrupted(): number {
     // Fatal outcomes are not handled deliveries. Stop before user code can run another handler.
-    const fatal = readOutcome(this.options.signals.outcome);
+    const fatal = readOutcome(this.signalView.physicalOutcome);
     if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
-    const signal = takeSignal(this.options.signals.signalState, this.options.signals.interrupt);
-    const raced = readOutcome(this.options.signals.outcome);
+    const signal = takeSignal(
+      this.signalView.signals.signalState,
+      this.signalView.signals.interrupt,
+    );
+    const raced = readOutcome(this.signalView.physicalOutcome);
     if (raced?.kind === "signaled") throw new ProcessSignalExit(raced.code);
     return signal;
   }
   private signal(signal: number, mode: number): number {
     if (signal === 0 && mode === 0) return this.interrupted();
     if (signal === 0 && mode === 4) {
-      const fatal = readOutcome(this.options.signals.outcome);
+      const fatal = readOutcome(this.signalView.physicalOutcome);
       if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
       return 0;
     }
@@ -1125,7 +1125,7 @@ export class ProcessABI {
       checkedSignalNumber(signal);
       // Mode 5 reads the disposition, so libc reports what an earlier image left, such as an
       // ignore that exec kept.
-      if (mode === 5) return signalDisposition(this.options.signals.signalState, signal);
+      if (mode === 5) return signalDisposition(this.signalView.signals.signalState, signal);
       if (
         !Number.isInteger(mode) ||
         mode < 0 ||
@@ -1134,22 +1134,21 @@ export class ProcessABI {
       )
         return -ProcessErrno.INVAL;
       if (mode === 3) {
-        const result = requestSignal(
-          this.options.signals,
-          signal,
-          isLocalSignalScopeFor(this.options.service, this.options.pid),
-        );
+        const localScope =
+          this.signalView.onTerminalSignal === undefined &&
+          isLocalSignalScopeFor(this.options.service, this.options.pid);
+        const result = requestSignal(this.signalView.signals, signal, localScope);
         if (result.action === "default" && result.outcome?.kind === "signaled")
-          this.defaultSignal(result.outcome.code);
+          return this.defaultSignal(result.outcome.code);
       } else if (
         setSignalDisposition(
-          this.options.signals.signalState,
+          this.signalView.signals.signalState,
           signal,
           mode,
-          this.options.signals.interrupt,
+          this.signalView.signals.interrupt,
         )
       )
-        this.defaultSignal(signal);
+        return this.defaultSignal(signal);
       return 0;
     } catch (error) {
       if (error instanceof ProcessError || error instanceof FilesystemError) return -error.errno;
@@ -1161,29 +1160,34 @@ export class ProcessABI {
    * signal applies its default action here; a handled one is left for the image to dequeue. */
   private signalMask(how: number, setPtr: number, oldPtr: number): number {
     this.checkFatal();
-    const state = this.options.signals.signalState;
+    const state = this.signalView.signals.signalState;
     // Check both buffers before the mask changes, so a fault leaves it as it was.
     const old = oldPtr === 0 ? undefined : this.view(oldPtr, 8);
     const set = setPtr === 0 ? undefined : dataViewGetBigUint64(this.view(setPtr, 8), 0, true);
     const change =
       set === undefined
         ? { previous: signalMask(state), fatal: 0 }
-        : changeSignalMask(state, how, set, this.options.signals.interrupt);
+        : changeSignalMask(state, how, set, this.signalView.signals.interrupt);
     if (old) dataViewSetBigUint64(old, 0, change.previous, true);
-    if (change.fatal) this.defaultSignal(change.fatal);
+    if (change.fatal) return this.defaultSignal(change.fatal);
     return 0;
   }
   private defaultSignal(signal: number): number {
     checkedSignalNumber(signal);
-    let winner = readOutcome(this.options.signals.outcome);
-    const killed = controlLoad(this.options.signals.requestedSignal, 0) === Signal.SIGKILL;
+    if (this.signalView.onTerminalSignal !== undefined) {
+      this.checkFatal();
+      if (signal !== Signal.SIGKILL && !defaultSignalTerminates(signal)) return 0;
+      return this.signalView.onTerminalSignal(signal);
+    }
+    let winner = readOutcome(this.signalView.signals.outcome);
+    const killed = controlLoad(this.signalView.signals.requestedSignal, 0) === Signal.SIGKILL;
     if (!winner && !killed && !defaultSignalTerminates(signal)) return 0;
     if (!winner || winner.kind === "signaled") {
       this.options.service.defaultSignal(
         this.options.pid,
         winner?.code ?? (killed ? Signal.SIGKILL : signal),
       );
-      winner = readOutcome(this.options.signals.outcome);
+      winner = readOutcome(this.signalView.signals.outcome);
     }
     if (!winner) throw new Error("default signal action did not publish a terminal outcome");
     if (winner.kind !== "signaled") throw new WasiExit(waitStatus(winner));
@@ -1378,7 +1382,9 @@ export class ProcessABI {
     let sawFile = false;
     let allFs = subscriptions.length > 0;
     for (const sub of subscriptions) {
+      this.checkFatal();
       const state = this.readiness(sub, timeout);
+      this.checkFatal();
       if (state && ((sub.kind === 1 ? state.writable : state.readable) || state.hangup)) {
         ready.push({ sub, flags: state.hangup ? 1 : 0 });
         continue;
@@ -1393,12 +1399,9 @@ export class ProcessABI {
     }
     return { ready, waitOnFs, sawFile, allFs };
   }
-  private poll(ptr: number, count: number, timeout: number, out: number): number {
-    count >>>= 0;
-    if (!Number.isInteger(timeout) || timeout < -1) return -ProcessErrno.INVAL;
+  private parsePollSubscriptions(ptr: number, count: number): Subscription[] | number {
     if (count > Math.floor(this.memory().buffer.byteLength / 16)) return -FAULT;
     const input = this.view(ptr, count * 16);
-    this.span(out, count * 16);
     const subscriptions: Subscription[] = [];
     for (let index = 0; index < count; index++) {
       const at = index * 16;
@@ -1407,9 +1410,23 @@ export class ProcessABI {
         id: dataViewGetUint32(input, at + 4, true),
         userdata: dataViewGetBigUint64(input, at + 8, true),
       };
+      if (this.childMode) {
+        if (sub.kind === 2 || sub.kind === 4 || sub.kind === 6) return -ProcessErrno.CHILD;
+        if (sub.kind === 3 || sub.kind === 5 || sub.kind === 7) return -NOSYS;
+      }
       if (sub.kind > 7 || (sub.kind === 7 && !this.options.futexReady)) return -ProcessErrno.INVAL;
       subscriptions.push(sub);
     }
+    return subscriptions;
+  }
+  private poll(ptr: number, count: number, timeout: number, out: number): number {
+    count >>>= 0;
+    if (!Number.isInteger(timeout) || timeout < -1) return -ProcessErrno.INVAL;
+    const parsed = this.parsePollSubscriptions(ptr, count);
+    if (typeof parsed === "number") return parsed;
+    this.span(out, count * 16);
+    const subscriptions = parsed;
+    this.checkFatal();
     if (this.pending()) return 0;
     const unregister: (() => void)[] = [];
     const wake = this.options.wake;
@@ -1419,9 +1436,10 @@ export class ProcessABI {
       const deadline = timeout === -1 ? Infinity : this.now() + timeout;
       for (;;) {
         // Observe sequence before state; publication racing scan makes Atomics.wait return immediately.
-        const word = wake ?? this.options.signals.interrupt;
+        const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         const fsSequence = fsWord ? controlLoad(fsWord, 0) : 0;
+        this.checkFatal();
         if (this.pending()) return 0;
         const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
           subscriptions,
@@ -1429,6 +1447,7 @@ export class ProcessABI {
           fsWord !== undefined,
         );
         if (ready.length) {
+          this.checkFatal();
           // Waiting/host services can grow memory; never retain a DataView across them.
           const output = this.view(out, ready.length * 16);
           ready.forEach(({ sub, flags }, index) => {
@@ -1439,6 +1458,7 @@ export class ProcessABI {
           });
           return ready.length;
         }
+        this.checkFatal();
         if (this.pending()) return 0;
         const remaining = deadline - this.now();
         if (remaining <= 0) return 0;

@@ -21,6 +21,10 @@ import {
 export interface ProcessImage {
   /** Exact resolved registration for this image. Never supplied by a spawn request. */
   execution?: import("./registry.js").AdapterExecution;
+  /** Single-use prepared target from precommit `FORK_EXEC` resolution; consumed on launch. */
+  preparedExecutable?: ResolvedExecutable;
+  /** True when this image came from a committed `FORK_EXEC` receipt (must never fall back to registry). */
+  forkExec?: true;
   readonly generation: number;
   readonly cwd: string;
   readonly descriptors: DescriptorTable;

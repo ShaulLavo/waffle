@@ -61,6 +61,8 @@ export interface Stream {
   stat?(): FileStat;
   /** Optional best-effort controlling-terminal acquisition after descriptor install succeeds. */
   acquireControllingTty?(): void;
+  /** Optional local teardown when exiting fork child mode after owner-side hold release. */
+  discardForkChild?(): void;
   close?(): void;
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle;
@@ -205,6 +207,10 @@ export class DescriptorTable {
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
   #onClose?: (entry: Descriptor) => void;
+  /** True while executing inside a Phase 1 fork child descriptor layer. */
+  get inForkChild(): boolean {
+    return this.#forkStack.length > 0;
+  }
   /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
   attachKernelControl(control: DescriptorControl | undefined): void {
     this.#control = control;
@@ -325,6 +331,14 @@ export class DescriptorTable {
         entry.ownsHandle = false;
         control.discardHandle(handle);
       }
+      if (
+        !mapHas(parentSnapshot.boundDescriptions, entry.description) &&
+        entry.resource.kind !== "file" &&
+        entry.resource.kind !== "directory" &&
+        entry.resource.discardForkChild
+      ) {
+        entry.resource.discardForkChild();
+      }
       entry.description.drop();
     });
     this.entries = parentSnapshot.entries;
@@ -332,7 +346,11 @@ export class DescriptorTable {
     this.boundDescriptions = parentSnapshot.boundDescriptions;
     this.next = parentSnapshot.next;
     const fds: number[] = [];
-    mapForEach(this.entries, (_entry, fd) => arrayAppend(fds, fd));
+    mapForEach(this.entries, (entry, fd) => {
+      // Flush local (fd, slotGen) endpoint cache before re-validating against re-hydrated parent slots.
+      if (entry.slotGen !== undefined) entry.slotGen = -1;
+      arrayAppend(fds, fd);
+    });
     for (let i = 0; i < fds.length; i++) {
       this.#validate(fds[i]!);
     }
@@ -958,7 +976,7 @@ export class DescriptorTable {
     const description = entry.description;
     const hasSibling = this.#hasSiblingInTable(description);
     try {
-      this.#onClose?.(entry);
+      if (this.#forkStack.length === 0) this.#onClose?.(entry);
     } catch (error) {
       this.recordCleanupFailure(error);
     }
@@ -1108,7 +1126,7 @@ export class DescriptorTable {
     const hasSibling = this.#hasSiblingInTable(description);
     const errors: unknown[] = [];
     try {
-      this.#onClose?.(entry);
+      if (this.#forkStack.length === 0) this.#onClose?.(entry);
     } catch (error) {
       arrayAppend(errors, error);
     }

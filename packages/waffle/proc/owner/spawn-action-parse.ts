@@ -1,8 +1,20 @@
-import { MAX_DESCRIPTOR } from "../../core/descriptors.js";
+import { MAX_DESCRIPTOR, type DescriptorTable } from "../../core/descriptors.js";
 import type { StageFileAction } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
-import { arrayAppend, arrayIsArray, objectHasOwn } from "../intrinsics.ts";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { arrayAppend, arrayIsArray, objectHasOwn, objectValues } from "../intrinsics.ts";
+import {
+  checkedCgroup,
+  checkedJobLifetime,
+  checkedProcessCwd,
+  checkedProcessKind,
+  checkedSearchPath,
+  checkedSpawnAttributes,
+  ownCgroup,
+  ProcessErrno,
+  ProcessError,
+  type DescriptorBinding,
+  type SpawnRequest,
+} from "../types.js";
 
 const POSIX_O_APPEND = 0x0001;
 const POSIX_O_DSYNC = 0x0002;
@@ -43,7 +55,7 @@ function isInteger(value: unknown): value is number {
   return typeof value === "number" && value % 1 === 0;
 }
 
-export function isValidFd(value: unknown): value is number {
+function isValidFd(value: unknown): value is number {
   return isInteger(value) && value >= 0 && value <= MAX_DESCRIPTOR;
 }
 
@@ -132,7 +144,7 @@ function parseFileAction(raw: unknown): StageFileAction {
   throw new ProcessError(ProcessErrno.INVAL, "unknown file action kind");
 }
 
-export function parseSignalSetField(object: object, key: string): bigint | undefined {
+function parseSignalSetField(object: object, key: string): bigint | undefined {
   if (!objectHasOwn(object, key)) return undefined;
   const value = (object as Record<string, unknown>)[key];
   if (value === undefined) return undefined;
@@ -143,7 +155,7 @@ export function parseSignalSetField(object: object, key: string): bigint | undef
   return bits;
 }
 
-export function parseOptionalExactDescriptors(object: object): boolean | undefined {
+function parseOptionalExactDescriptors(object: object): boolean | undefined {
   if (!objectHasOwn(object, "exactDescriptors")) return undefined;
   const value = (object as Record<string, unknown>).exactDescriptors;
   if (value === undefined) return undefined;
@@ -152,7 +164,7 @@ export function parseOptionalExactDescriptors(object: object): boolean | undefin
   return value;
 }
 
-export function parseOptionalFileActions(
+function parseOptionalFileActions(
   object: object,
   exactDescriptors: boolean | undefined,
 ): StageFileAction[] | undefined {
@@ -166,4 +178,139 @@ export function parseOptionalFileActions(
   for (let index = 0; index < raw.length; index++)
     arrayAppend(actions, parseFileAction(raw[index]));
   return actions;
+}
+
+const EXEC_DISALLOWED_FIELDS = [
+  "job",
+  "jobLifetime",
+  "worker",
+  "processKind",
+  "cgroup",
+  "pgroup",
+  "setsid",
+  "fileActions",
+  "signalMask",
+  "signalDefault",
+  "searchPath",
+] as const;
+
+function rejectExecOnlyFields(request: object): void {
+  for (let index = 0; index < EXEC_DISALLOWED_FIELDS.length; index++) {
+    if (objectHasOwn(request, EXEC_DISALLOWED_FIELDS[index]!)) {
+      throw new ProcessError(
+        ProcessErrno.INVAL,
+        "exec cannot select a job, worker, cgroup, process group, fileActions or signal attributes",
+      );
+    }
+  }
+}
+
+function allStrings(values: readonly unknown[]): boolean {
+  for (let index = 0; index < values.length; index++) {
+    if (typeof values[index] !== "string") return false;
+  }
+  return true;
+}
+
+function checkedBaseSpawnFields(object: Partial<SpawnRequest> | null): void {
+  if (
+    !object ||
+    typeof object !== "object" ||
+    typeof object.executable !== "string" ||
+    !object.executable ||
+    !arrayIsArray(object.argv) ||
+    !allStrings(object.argv) ||
+    !object.env ||
+    typeof object.env !== "object" ||
+    arrayIsArray(object.env) ||
+    !allStrings(objectValues(object.env)) ||
+    typeof object.cwd !== "string" ||
+    !object.cwd ||
+    !isInteger(object.job) ||
+    object.job < -1
+  ) {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+  }
+}
+
+function parseSpawnFds(
+  object: Partial<SpawnRequest>,
+  exactDescriptors: boolean | undefined,
+  descriptors: DescriptorTable,
+): DescriptorBinding[] {
+  const rawFds = objectHasOwn(object, "fds") ? object.fds : undefined;
+  if (exactDescriptors === true) {
+    if (rawFds !== undefined && (!arrayIsArray(rawFds) || rawFds.length > 0)) {
+      throw new ProcessError(
+        ProcessErrno.INVAL,
+        "exactDescriptors cannot be combined with explicit fds",
+      );
+    }
+    return [];
+  }
+  if (!arrayIsArray(rawFds)) {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+  }
+  const kept: DescriptorBinding[] = [];
+  for (let index = 0; index < rawFds.length; index++) {
+    const binding = rawFds[index] as Partial<DescriptorBinding> | null;
+    if (
+      !binding ||
+      typeof binding !== "object" ||
+      !isValidFd(binding.child) ||
+      !isValidFd(binding.parent)
+    ) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+    }
+    if (descriptors.closeOnExec(binding.parent) !== true) {
+      arrayAppend(kept, binding as DescriptorBinding);
+    }
+  }
+  return kept;
+}
+
+const decode = new TextDecoder("utf-8", { fatal: true });
+
+/** Validate and normalize a guest JSON `spawn` or `exec` request against `descriptors`. */
+export function parseSpawnRequestJson(
+  bytes: Uint8Array,
+  descriptors: DescriptorTable,
+  replacing = false,
+): SpawnRequest {
+  let request: unknown;
+  try {
+    request = JSON.parse(decode.decode(bytes));
+  } catch {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
+  }
+  if (replacing && request && typeof request === "object") {
+    rejectExecOnlyFields(request);
+    request = { ...request, job: 0 };
+  }
+  const object = request as Partial<SpawnRequest> | null;
+  checkedBaseSpawnFields(object);
+  if (objectHasOwn(object!, "unresolvedCwd") || objectHasOwn(object!, "cwdContext")) {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+  }
+  const exactDescriptors = parseOptionalExactDescriptors(object!);
+  const fds = parseSpawnFds(object!, exactDescriptors, descriptors);
+  const fileActions = parseOptionalFileActions(object!, exactDescriptors);
+  const signalMask = parseSignalSetField(object!, "signalMask");
+  const signalDefault = parseSignalSetField(object!, "signalDefault");
+  const rawSearchPath = objectHasOwn(object!, "searchPath") ? object!.searchPath : undefined;
+  const searchPath = checkedSearchPath(rawSearchPath, object!.executable!);
+  checkedJobLifetime(object!.job!, object!.jobLifetime);
+  checkedProcessCwd(object!.cwd!);
+  checkedProcessKind(object!.processKind);
+  checkedCgroup(ownCgroup(object!));
+  checkedSpawnAttributes(object!);
+  return {
+    ...(object as SpawnRequest),
+    fds,
+    ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
+    ...(fileActions === undefined ? {} : { fileActions }),
+    ...(signalMask === undefined ? {} : { signalMask }),
+    ...(signalDefault === undefined ? {} : { signalDefault }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+  };
 }

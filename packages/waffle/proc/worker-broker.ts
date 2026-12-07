@@ -30,6 +30,7 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { pruneSupervisorFatalSignals, requestSignal } from "./signals.js";
+import type { ResolvedExecutable } from "./registry.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -133,6 +134,10 @@ export interface SpawnReceipt {
   rollback(): Promise<void>;
   /** The child is registered: publish its kernel record. */
   registered(): void;
+  /** True when this receipt commits a `FORK_EXEC` (requires `preparedExecutable`, never falls back). */
+  readonly forkExec?: true;
+  /** Single-use prepared target from precommit `FORK_EXEC` resolution, if any. */
+  readonly preparedExecutable?: ResolvedExecutable;
   /** Link the universal one-shot finalizer to this receipt before any fallible/awaitable step. */
   installFinalizer?(finalizer: SpawnFinalizer): void;
   /** One-shot `STAMP_WITNESS` settlement (`1 -> 0` + `active - 1`). */
@@ -459,6 +464,20 @@ export class WorkerProcessBroker {
       const pending = this.admission.then(() => this.exec(message, senderPid));
       this.admission = pending.catch((error) => this.report(error));
       return pending;
+    }
+    if (message.operation === "fork-exec-resolve") {
+      if (
+        isSharedArrayBuffer(message.completion) &&
+        message.completion.byteLength === EXEC_COMPLETION_BYTES
+      ) {
+        publishExecCompletion(
+          message.completion,
+          -ProcessErrno.NOTSUP,
+          new ProcessError(ProcessErrno.NOTSUP, "fork-exec precommit requires browser broker"),
+        );
+      }
+      wakeWorkerProcess(message.transport);
+      return Promise.resolve();
     }
     if (message.operation === "access" || message.operation === "access-cancel") {
       const sender = this.get(senderPid ?? message.transport.pid);
@@ -835,7 +854,12 @@ export class WorkerProcessBroker {
           foreground: state.jobForeground,
           jobLifetime: state.jobLifetime,
         },
-        { finalizer, confirmDirect: () => confirmWorkerProcessJob(transport) },
+        {
+          finalizer,
+          confirmDirect: () => confirmWorkerProcessJob(transport),
+          ...(receipt.forkExec ? { forkExec: true as const } : {}),
+          ...(receipt.preparedExecutable ? { preparedExecutable: receipt.preparedExecutable } : {}),
+        },
       );
     } catch (error) {
       return this.refuse(transport, receipt, error, reason, codec, finalizer);

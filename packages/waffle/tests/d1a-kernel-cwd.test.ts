@@ -15,7 +15,11 @@ import {
   RIGHT_PATH_OPEN,
   RIGHTS_ALL,
 } from "../core/rights.js";
-import { readExecCompletion } from "../proc/exec.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { encodeOwnerForkExec, writeOwnerForkReserveFixed } from "../proc/owner/request-codec.js";
+import type { ExecutableRegistry } from "../proc/registry.js";
+import { buildWasmFixture } from "./fixtures/s2a2-harness.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
@@ -44,7 +48,7 @@ import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
-import { guestRequest, ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
+import { ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
 useGlobalWorkerRestore(afterEach);
@@ -1102,30 +1106,83 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     await parent.lane.write(noteFd, encoder.encode("fork-leaf"));
     await parent.lane.closeFd(noteFd);
 
-    // Enter fork child on the owner service, chdir into /orig, then rename /orig -> /moved.
-    const ownerWorker = f.owner.workers.at(-1)!;
-    const ownerService = ownerWorker.service;
-    const imagesMap = Reflect.get(ownerService, "images") as Map<
-      number,
-      { readonly vfsPid: number }
-    >;
-    let parentImageKey: number | undefined;
-    for (let attempt = 0; attempt < 50 && parentImageKey === undefined; attempt++) {
-      parentImageKey = Array.from(imagesMap.entries()).find(
-        ([, img]) => img.vfsPid === parent.identity.pid,
-      )?.[0];
-      if (parentImageKey === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(parentImageKey).toBeDefined();
-    await ownerService.enterForkChild(parentImageKey!, parent.identity.laneId, 950, 950);
+    // Enter fork child via FORK_RESERVE, chdir into /orig, then rename /orig -> /moved.
+    const processOwner = parent.worker.request.processOwner!;
+    const parentOwnerLane = new OwnerRequestLane(
+      { lane: processOwner.lane, body: processOwner.body },
+      processOwner.doorbell,
+    );
+    const awaitOwnerLane = async (id: number) => {
+      const deadline = performance.now() + 5_000;
+      let reply: number | undefined;
+      while ((reply = parentOwnerLane.result(id)) === undefined) {
+        if (performance.now() > deadline) throw new Error("owner lane reply timed out");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      return reply;
+    };
+    const reserveId = parentOwnerLane.publishFixed(
+      writeOwnerForkReserveFixed(parentOwnerLane.scratch),
+      false,
+    );
+    const reservedPid = await awaitOwnerLane(reserveId);
+    expect(reservedPid).toBeGreaterThan(0);
 
     await parent.lane.chdir("/orig");
     await parent.lane.rename("/orig", "/moved");
     expect(decoder.decode(await parent.lane.getcwd())).toBe("/moved");
 
-    // Replacement spawn sends transport cwd "/" and no stageActions chdir; fork child's
+    // Register a valid fork-exec Wasm target reusing the fixture launcher, precommit-resolve it,
+    // then commit FORK_EXEC sending transport cwd "/" with no stageActions chdir: fork child's
     // staged inode-pinned cwdRef must survive SpawnReceipts -> SpawnHost.attach.
-    const childPid = await parent.client.spawnAsync(parent.pid, guestRequest({ cwd: "/" }));
+    const brokerOptions = Reflect.get(f.broker, "options") as { registry: ExecutableRegistry };
+    const baseEntry = await brokerOptions.registry.check("guest", "/");
+    expect("command" in baseEntry).toBe(false);
+    if (!("command" in baseEntry)) {
+      brokerOptions.registry.register("fork-guest", {
+        adapter: baseEntry.adapter,
+        module: buildWasmFixture("valid"),
+        interruptible: true,
+        execution: baseEntry.execution,
+      });
+    }
+    const execRequestId = parentOwnerLane.nextId;
+    const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES);
+    await f.broker.runtimeMessage(
+      {
+        type: "runtime-proc",
+        operation: "fork-exec-resolve",
+        transport: parent.transport,
+        requestId: execRequestId,
+        reservationPid: reservedPid,
+        executable: "fork-guest",
+        cwd: "/",
+        argv: ["fork-guest"],
+        completion,
+      },
+      parent.pid,
+    );
+    expect(readExecCompletion(completion)?.result).toBe(0);
+
+    const execId = parentOwnerLane.publish(
+      encodeOwnerForkExec(
+        reservedPid,
+        { signalMask: 0n, signalIgnore: 0n, signalPending: 0n },
+        {
+          executable: "fork-guest",
+          argv: ["fork-guest"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [],
+          bindings: [],
+          resources: [],
+          launchData: false,
+        },
+      ),
+    );
+    const childPid = await awaitOwnerLane(execId);
+    expect(childPid).toBe(reservedPid);
     await f.flush();
     const child = await f.image(childPid);
 

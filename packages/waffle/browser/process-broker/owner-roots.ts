@@ -8,6 +8,7 @@ import {
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { ForkPrecommitCache } from "./fork-precommit.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
   PipeEndpointHandle,
@@ -64,6 +65,8 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
+  /** Precommit `FORK_EXEC` target cache owned by the broker. */
+  readonly forkPrecommit?: ForkPrecommitCache;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
   /** See `SpawnReceiptsHost.handedOut`. */
@@ -179,6 +182,10 @@ export class OwnerRoots {
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),
+      consumePreparedExecutable: (sourceImage, id, pid) =>
+        broker.forkPrecommit?.consume(sourceImage, id, pid),
+      evictPreparedReservation: (sourceImage, reservationPid) =>
+        broker.forkPrecommit?.evictReservation(sourceImage, reservationPid),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -220,6 +227,9 @@ export class OwnerRoots {
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
+      onRefused: (key, id) => broker.forkPrecommit?.evictOnRequest(key, id),
+      onForkDisposed: (key, pid) => broker.forkPrecommit?.evictReservation(key, pid),
+      onImageSettled: (key) => broker.forkPrecommit?.evictImage(key),
       report: (error) => broker.report(error),
       fault: (error) => this.enterFault(error),
     });

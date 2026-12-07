@@ -16,15 +16,13 @@ import {
   startFailure,
   startFailureErrno,
 } from "./start-failure.js";
-import { ProcessRetirement } from "./process-retirement.js";
+import { ProcessRetirement } from "./supervisor/retirement.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
-  initializeSpawnSignals,
-  signalMask,
   resetImageSignals,
   registerLocalSignalScope,
   registerSupervisorFatalPruner,
@@ -36,14 +34,14 @@ import type { ResolvedExecutable } from "./registry.js";
 import {
   admitPresetRecordInto,
   adoptSharedJob,
-  checkInheritedDescriptor,
   inheritSpawnDescriptors,
   isMissingRecordError,
+  prepareReservedControls,
   resolveSpawnCommandPrograms,
   signalWord,
   snapshot,
   spawnIdentity,
-  validFd,
+  validateSpawnFdBindings,
   type RootProcessOptions,
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
@@ -559,7 +557,12 @@ export class ProcessSupervisor {
     reservation: AdmittedSpawnReservation,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly forkExec?: true;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     this.options.assertProgramsCoherent?.();
     return this.reserveProcess(
@@ -590,7 +593,12 @@ export class ProcessSupervisor {
     admitted: boolean,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly forkExec?: true;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     const selector = spec.job;
@@ -610,36 +618,17 @@ export class ProcessSupervisor {
     const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors;
     if (!Number.isInteger(selector) || selector < -1)
       throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
-    const bindings = new Set<number>();
-    for (const binding of spec.fds) {
-      if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
-        throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding");
-      }
-      checkInheritedDescriptor(parentDescriptors, binding.parent);
-      bindings.add(binding.child);
-    }
-    const interrupt = signalWord(reservation.interrupt),
-      requestedSignal = signalWord(reservation.requestedSignal),
-      outcome = outcomeWord(reservation.outcome),
-      signalState = createSignalState(reservation.signalState);
+    validateSpawnFdBindings(spec.fds, parentDescriptors);
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
-    // An admitted child's cells were initialized and published by its directory owner, and
-    // may already hold a delivery: adoption takes them unchanged.
-    if (!admitted) {
-      initializeSpawnSignals(
-        signalState,
-        parent ? signalMask(parent.signalState) : 0n,
-        {
-          inheritIgnored: spec.exactDescriptors === true,
-          signalMask: spec.signalMask,
-          signalDefault: spec.signalDefault,
-        },
-        parent?.signalState,
-      );
-    }
+    const { interrupt, requestedSignal, outcome, signalState } = prepareReservedControls(
+      reservation,
+      spec,
+      admitted,
+      parent,
+    );
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -662,6 +651,10 @@ export class ProcessSupervisor {
     try {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
+      const image = createProcessImage(1, request.cwd, descriptors, request, revocations);
+      if (finalization?.forkExec) image.forkExec = true;
+      if (finalization?.preparedExecutable)
+        image.preparedExecutable = finalization.preparedExecutable;
       const commandPrograms = resolveSpawnCommandPrograms(
         parent,
         parentPid,
@@ -678,7 +671,7 @@ export class ProcessSupervisor {
           job,
           cgroup,
           ...(commandPrograms === undefined ? {} : { commandPrograms }),
-          image: createProcessImage(1, request.cwd, descriptors, request, revocations),
+          image,
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
           interrupt,
@@ -861,21 +854,31 @@ export class ProcessSupervisor {
   }
   private async launch(record: ProcessRecord): Promise<void> {
     const image = record.image;
+    const prepared = image.preparedExecutable;
+    image.preparedExecutable = undefined;
     try {
       this.options.assertProgramsCoherent?.();
-      const executable = await this.options.registry.resolve(
-        image.request!.executable,
-        image.request!.unresolvedCwd ? null : image.request!.cwd,
-        () => {
-          this.options.assertProgramsCoherent?.();
-          if (record.result || record.revoked || readOutcome(record.outcome))
-            throw new Error("process exited before executable admission completed");
-        },
-        image.request!.argv,
-        record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
-        image.request!.searchPath,
-        image.request!.cwdContext,
-      );
+      if (image.forkExec && !prepared) {
+        throw new ProcessError(
+          ProcessErrno.SRCH,
+          "committed fork-exec receipt is missing its prepared executable",
+        );
+      }
+      const executable =
+        prepared ??
+        (await this.options.registry.resolve(
+          image.request!.executable,
+          image.request!.unresolvedCwd ? null : image.request!.cwd,
+          () => {
+            this.options.assertProgramsCoherent?.();
+            if (record.result || record.revoked || readOutcome(record.outcome))
+              throw new Error("process exited before executable admission completed");
+          },
+          image.request!.argv,
+          record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
+          image.request!.searchPath,
+          image.request!.cwdContext,
+        ));
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
       if (settled) {

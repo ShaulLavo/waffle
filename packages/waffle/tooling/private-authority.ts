@@ -47,6 +47,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/gpu/codec.ts": "Service-only schema decoder and encoder.",
   "browser/command-owner.ts":
     "Page-only runtime-keyed command-owner channel and trusted Preview 1 launchers.",
+  "browser/process-broker/fork-precommit.ts":
+    "Page-only precommit FORK_EXEC target resolution and prepared-target cache.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
   "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
@@ -64,6 +66,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/fork.ts":
+    "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
@@ -75,7 +79,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor/helpers.ts":
     "Page-owned supervisor helpers, not imported by the guest bootstrap.",
-  "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
+  "proc/supervisor/retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/supervisor/spawn-finalizer.ts":
     "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
@@ -182,6 +186,7 @@ export const enforcedModules = [
   "browser/worker/process-bindings.ts",
   "browser/worker/preview1.ts",
   "browser/worker/memory.ts",
+  "browser/worker/fork-controller.ts",
   "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",
   "browser/guarded-stream.ts",
@@ -218,6 +223,7 @@ export const enforcedModules = [
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
+  "proc/client-fork.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",

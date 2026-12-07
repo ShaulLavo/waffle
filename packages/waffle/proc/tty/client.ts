@@ -13,7 +13,13 @@ import {
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
 } from "../intrinsics.ts";
-import { signalPending, type SignalTransport } from "../signals.js";
+import {
+  SIGNAL_BLOCKED,
+  SignalDisposition,
+  signalPending,
+  type SignalTransport,
+} from "../signals.js";
+import { Signal } from "../types.js";
 import type { WorkerProcessOwner, WorkerProcessTransport } from "../worker-client.js";
 import { createOwnerTtyTransport, type OwnerTtyRequestReply } from "./endpoint.js";
 import { TTY_TABLE_BYTES, TtyTableView } from "./table.js";
@@ -49,7 +55,7 @@ export interface OwnerTtyLaneContext {
   readonly admission: ControlCells;
   readonly generation: number;
   readonly wake: Int32Array;
-  readonly signals: SignalTransport;
+  readonly signals: SignalTransport | (() => SignalTransport);
   checkAlive(): void;
 }
 
@@ -94,8 +100,9 @@ export function runOwnerTtyLaneBlocking(
       if (controlLoad(ctx.admission) !== ctx.generation)
         throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
       ctx.checkAlive();
+      const activeSignals = typeof ctx.signals === "function" ? ctx.signals() : ctx.signals;
       const outcome =
-        interruptible && signalPending(ctx.signals)
+        interruptible && signalPending(activeSignals)
           ? tryCancelPendingOrParked(ctx.lane, id)
           : undefined;
       if (outcome === "cancelled") {
@@ -113,16 +120,23 @@ export function runOwnerTtyLaneBlocking(
 
 export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
 
+function isSigttouIgnoredOrBlocked(signals: SignalTransport): boolean {
+  const cell = controlLoad(signals.signalState, Signal.SIGTTOU);
+  return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
+}
+
 function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
+  isSigttouSuppressed?: () => boolean,
 ): OwnerTtyClientTransport {
   const table = new TtyTableView(tableBuffer);
   return createOwnerTtyTransport(
     table,
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
+    isSigttouSuppressed,
   );
 }
 
@@ -132,7 +146,7 @@ export function bindWorkerTtyTransport(
   getLane: () => TtyRequestLane | undefined,
   admission: ControlCells,
   wake: Int32Array,
-  signals: SignalTransport,
+  getSignals: () => SignalTransport,
   checkAlive: () => void,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
 ): OwnerTtyClientTransport {
@@ -148,11 +162,12 @@ export function bindWorkerTtyTransport(
         admission,
         generation: transport.generation,
         wake,
-        signals,
+        signals: getSignals,
         checkAlive,
       };
     },
     allocateShared,
+    () => isSigttouIgnoredOrBlocked(getSignals()),
   );
 }
 

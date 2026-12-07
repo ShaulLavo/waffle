@@ -159,9 +159,28 @@ export type CommandPrograms = "byte-backed" | "guest";
  */
 type AdmissionMode = "access" | "execute" | CommandPrograms;
 
+export interface ExecutableResolveOptions {
+  readonly refuseHosted?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+interface AsyncWaiter<T> {
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+interface SharedAsyncLoad<T> {
+  settled: boolean;
+  value?: T;
+  hasError: boolean;
+  error?: unknown;
+  readonly waiters: Set<AsyncWaiter<T>>;
+}
+
 export class ExecutableRegistry {
   private readonly entries = new Map<string, RegisteredExecutable | ScriptExecutable>();
   private readonly modules = new WeakMap<Executable["module"], Promise<WebAssembly.Module>>();
+  private readonly sharedLoads = new WeakMap<Promise<unknown>, SharedAsyncLoad<unknown>>();
   private readonly commands = new WeakMap<RegisteredCommand["load"], Promise<HostCommand>>();
   /** A page runtime supplies its filesystem; standalone registries may use opaque names. */
   constructor(
@@ -209,6 +228,7 @@ export class ExecutableRegistry {
     commandPrograms?: CommandPrograms,
     searchPath?: string,
     cwdContext?: ExecutableCwdContext,
+    options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
     const resolved = await this.prepare(
       name,
@@ -218,6 +238,7 @@ export class ExecutableRegistry {
       commandPrograms,
       searchPath,
       cwdContext,
+      options,
     );
     if (
       resolved.kind === "module" &&
@@ -238,7 +259,9 @@ export class ExecutableRegistry {
     commandPrograms?: CommandPrograms,
     searchPath?: string,
     cwdContext?: ExecutableCwdContext,
+    options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
+    const signal = options?.signal;
     const admitted = await this.admit(
       name,
       cwd,
@@ -247,38 +270,21 @@ export class ExecutableRegistry {
       commandPrograms ?? "execute",
       searchPath,
       cwdContext,
+      signal,
     );
     const entry = admitted.entry;
     assertActive();
-    if ("command" in entry) return this.resolveCommand(entry, admitted.argv, assertActive);
-    let pending = this.modules.get(entry.module);
-    if (!pending) {
-      let complete!: (module: WebAssembly.Module | PromiseLike<WebAssembly.Module>) => void;
-      let reject!: (error: unknown) => void;
-      pending = new Promise<WebAssembly.Module>((yes, no) => {
-        complete = yes;
-        reject = no;
-      });
-      // Publish before invoking a loader that can reenter. Invoke on this same stack,
-      // so cancellation cannot slip between the liveness check and starting new work.
-      this.modules.set(entry.module, pending);
-      try {
-        const loaded = typeof entry.module === "function" ? entry.module() : entry.module;
-        complete(
-          Promise.resolve(loaded).then((module) => {
-            if (!(module instanceof WebAssembly.Module))
-              throw new TypeError("executable loader did not return a compiled WebAssembly.Module");
-            return module;
-          }),
-        );
-      } catch (error) {
-        reject(error);
-      }
+    if ("command" in entry) {
+      if (options?.refuseHosted)
+        throw new ExecutableFormatError(`${name} is a hosted command; unsupported in fork exec`);
+      return this.resolveCommand(entry, admitted.argv, assertActive);
     }
+    const pending = this.getOrStartModuleLoad(entry.module);
     let module: WebAssembly.Module;
     try {
-      module = await pending;
+      module = await this.awaitSharedLoad(pending, signal);
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (this.modules.get(entry.module) === pending) this.modules.delete(entry.module);
       admitted.onLoad?.({ kind: "error", error });
       if (error instanceof WebAssembly.CompileError)
@@ -296,6 +302,94 @@ export class ExecutableRegistry {
       ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
       ...(admitted.argv ? { argv: admitted.argv } : {}),
     };
+  }
+
+  private getOrStartModuleLoad(source: Executable["module"]): Promise<WebAssembly.Module> {
+    const existing = this.modules.get(source);
+    if (existing) return existing;
+    let complete!: (module: WebAssembly.Module | PromiseLike<WebAssembly.Module>) => void;
+    let reject!: (error: unknown) => void;
+    const pending = new Promise<WebAssembly.Module>((yes, no) => {
+      complete = yes;
+      reject = no;
+    });
+    // Evict failed shared loads unconditionally here so an abort by the last waiter cannot leave a
+    // stale rejection cached for the next live resolve.
+    this.attachSharedLoad(pending, () => {
+      if (this.modules.get(source) === pending) this.modules.delete(source);
+    });
+    // Publish before invoking a loader that can reenter. Invoke on this same stack,
+    // so cancellation cannot slip between the liveness check and starting new work.
+    this.modules.set(source, pending);
+    try {
+      const loaded = typeof source === "function" ? source() : source;
+      complete(
+        Promise.resolve(loaded).then((module) => {
+          if (!(module instanceof WebAssembly.Module))
+            throw new TypeError("executable loader did not return a compiled WebAssembly.Module");
+          return module;
+        }),
+      );
+    } catch (error) {
+      reject(error);
+    }
+    return pending;
+  }
+
+  private attachSharedLoad<T>(pending: Promise<T>, onReject?: () => void): SharedAsyncLoad<T> {
+    const existing = this.sharedLoads.get(pending);
+    if (existing) return existing as SharedAsyncLoad<T>;
+    const load: SharedAsyncLoad<T> = { settled: false, hasError: false, waiters: new Set() };
+    this.sharedLoads.set(pending, load as SharedAsyncLoad<unknown>);
+    // Attach one shared settlement observer; cancelled per-image waiters unsubscribe from
+    // `load.waiters` so `pending` retains no reference to stopped images or their closures.
+    pending.then(
+      (value) => {
+        load.settled = true;
+        load.value = value;
+        const waiters = Array.from(load.waiters);
+        load.waiters.clear();
+        for (const waiter of waiters) waiter.resolve(value);
+      },
+      (error: unknown) => {
+        load.settled = true;
+        load.hasError = true;
+        load.error = error;
+        onReject?.();
+        const waiters = Array.from(load.waiters);
+        load.waiters.clear();
+        for (const waiter of waiters) waiter.reject(error);
+      },
+    );
+    return load;
+  }
+
+  private awaitSharedLoad<T>(pending: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    if (!signal) return pending;
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const load = this.sharedLoads.get(pending) as SharedAsyncLoad<T> | undefined;
+    if (!load) return pending;
+    if (load.settled) {
+      return load.hasError ? Promise.reject(load.error) : Promise.resolve(load.value as T);
+    }
+    const deferred = Promise.withResolvers<T>();
+    const onAbort = () => {
+      load.waiters.delete(waiter);
+      deferred.reject(signal.reason);
+    };
+    const waiter: AsyncWaiter<T> = {
+      resolve: (value) => {
+        signal.removeEventListener("abort", onAbort);
+        deferred.resolve(value);
+      },
+      reject: (error) => {
+        signal.removeEventListener("abort", onAbort);
+        deferred.reject(error);
+      },
+    };
+    load.waiters.add(waiter);
+    signal.addEventListener("abort", onAbort, { once: true });
+    return deferred.promise;
   }
 
   private async resolveCommand(
@@ -340,12 +434,34 @@ export class ExecutableRegistry {
     mode: AdmissionMode,
     searchPath?: string,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     if (searchPath !== undefined && name && !name.includes("/")) {
-      return this.admitFromSearchPath(name, cwd, searchPath, assertActive, argv, mode, cwdContext);
+      return this.admitFromSearchPath(
+        name,
+        cwd,
+        searchPath,
+        assertActive,
+        argv,
+        mode,
+        cwdContext,
+        signal,
+      );
     }
     const seen = new Set<string>();
-    return this.admitScript(name, cwd, assertActive, argv, mode, 0, seen, 0, name, cwdContext);
+    return this.admitScript(
+      name,
+      cwd,
+      assertActive,
+      argv,
+      mode,
+      0,
+      seen,
+      0,
+      name,
+      cwdContext,
+      signal,
+    );
   }
 
   private async admitFromSearchPath(
@@ -356,6 +472,7 @@ export class ExecutableRegistry {
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     const dirs = searchPath.split(":");
     let denied: ExecutableNotRunnable | undefined;
@@ -370,6 +487,7 @@ export class ExecutableRegistry {
         argv,
         mode,
         cwdContext,
+        signal,
       );
       if (outcome.kind === "admitted") return outcome.value;
       if (outcome.kind === "denied") denied ??= outcome.error;
@@ -385,6 +503,7 @@ export class ExecutableRegistry {
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<
     | { readonly kind: "admitted"; readonly value: AdmittedExecutable }
     | { readonly kind: "denied"; readonly error: ExecutableNotRunnable }
@@ -402,6 +521,7 @@ export class ExecutableRegistry {
         0,
         candidate,
         cwdContext,
+        signal,
       );
       return { kind: "admitted", value };
     } catch (error) {
@@ -428,6 +548,7 @@ export class ExecutableRegistry {
     symlinks: number,
     scriptName = name,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     assertActive();
     if (!name) throw new ExecutableNotFound(name);
@@ -448,6 +569,7 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
         cwdContext,
+        signal,
       );
     // Predict the key only to snapshot its exact registration before yielding. The
     // filesystem must still walk the original path; lexical cancellation is not admission.
@@ -473,6 +595,7 @@ export class ExecutableRegistry {
         symlinks + 1,
         scriptName,
         cwdContext,
+        signal,
       );
     }
     const resolved = file.path === predicted ? registered : this.entries.get(file.path);
@@ -499,6 +622,7 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
         cwdContext,
+        signal,
       );
     return this.admitShebang(
       lookupPath,
@@ -513,6 +637,7 @@ export class ExecutableRegistry {
       scriptName,
       activeCwdContext,
       cwdContext,
+      signal,
     );
   }
 
@@ -529,6 +654,7 @@ export class ExecutableRegistry {
     scriptName: string,
     readCwdContext: ExecutableCwdContext | undefined,
     cwdContext: ExecutableCwdContext | undefined,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     if (!this.read) throw this.notRunnable(canonicalPath, mode);
     if (seen.has(canonicalPath) || depth >= MAX_SHEBANG_DEPTH)
@@ -551,6 +677,7 @@ export class ExecutableRegistry {
       symlinks,
       shebang.interpreter,
       cwdContext,
+      signal,
     );
   }
 
@@ -586,6 +713,7 @@ export class ExecutableRegistry {
     symlinks: number,
     scriptName: string,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     if (mode === "byte-backed" || mode === "guest") return this.admitGuest(entry, path, argv, mode);
     if (!entry) throw new ExecutableNotFound(path);
@@ -602,6 +730,7 @@ export class ExecutableRegistry {
         symlinks,
         scriptName,
         cwdContext,
+        signal,
       );
     if ("command" in entry) this.checkCommand(entry.command);
     return { entry, ...(argv ? { argv } : {}) };
@@ -636,6 +765,7 @@ export class ExecutableRegistry {
     symlinks: number,
     scriptName: string,
     cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
   ): Promise<AdmittedExecutable> {
     if (seen.has(path) || depth >= MAX_SHEBANG_DEPTH)
       throw new ExecutableNotRunnable(path, false, "ELOOP");
@@ -653,6 +783,7 @@ export class ExecutableRegistry {
       symlinks,
       interpreter,
       cwdContext,
+      signal,
     );
     const selected = admitted.entry;
     if ("command" in selected)
@@ -671,7 +802,9 @@ export class ExecutableRegistry {
     const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
     try {
       assertActive();
-      await executable.script.prepare();
+      const pending = executable.script.prepare();
+      this.attachSharedLoad(pending);
+      await this.awaitSharedLoad(pending, signal);
       assertActive();
       return {
         ...admitted,
@@ -679,6 +812,7 @@ export class ExecutableRegistry {
         onLoad,
       };
     } catch (error) {
+      if (signal?.aborted) throw error;
       onLoad?.({ kind: "error", error });
       throw error;
     }
