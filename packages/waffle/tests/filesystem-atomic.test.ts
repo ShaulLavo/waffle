@@ -86,7 +86,10 @@ async function kernelFixture(tmpfsBytes = 64 * 1024 * 1024) {
     const identity = allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
     const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);
     const channel = new MessageChannel();
-    dispatcher.attachLane(admitted.view, channel.port1, { caller: identity.caller });
+    dispatcher.attachLane(admitted.view, channel.port1, {
+      caller: identity.caller,
+      slotTable: identity.slotTable,
+    });
     return { ...identity, port: channel.port2 };
   };
 

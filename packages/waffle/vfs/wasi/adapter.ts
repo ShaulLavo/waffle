@@ -88,6 +88,7 @@ type HandleRecord =
   | {
       kind: "open";
       fd: number;
+      slotIncarnation?: number;
       refCount: number;
       nodeKind: FileStat["kind"];
       cachedStat?: PathStat;
@@ -146,7 +147,6 @@ export class VfsWasiFileSystem implements FileSystem {
   // FD: the kernel hands the lowest free number to the next open, so a closed directory's
   // lookups must not answer for whatever directory reuses its number.
   private readonly incarnations = new Map<number, number>();
-  private readonly fdDescIds = new Map<number, number>();
   private nextIncarnation = 1;
   private readonly statCache = new ScopedCache<CachedStatAt>(MAX_STAT_CACHE);
   private readonly probeCache = new ScopedCache<number>(MAX_STAT_CACHE);
@@ -172,7 +172,32 @@ export class VfsWasiFileSystem implements FileSystem {
       (handle) => this.requireOpenFd(handle),
       lookupOpenFd,
     );
-    this.descriptorControl = createVfsDescriptorControl(this.client, lookupOpenFd);
+    this.descriptorControl = createVfsDescriptorControl(this.client, {
+      inspectOpenHandle: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind !== "open") return undefined;
+        return {
+          fd: rec.fd,
+          nodeKind: rec.nodeKind,
+          refCount: rec.refCount,
+          slotIncarnation: rec.slotIncarnation,
+        };
+      },
+      retainOpenHandle: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind === "open") rec.refCount++;
+      },
+      releaseOpenHandle: (handle) => this.release(handle),
+      adoptDuplicatedFd: (fd, nodeKind) => this.registerOpen(this.adoptFd(fd), nodeKind, 1),
+      replaceAfterDup2: (dstHandle, newFd, nodeKind) => {
+        const prev = this.handles.get(dstHandle);
+        if (prev?.kind === "open") {
+          this.dropIncarnationCaches(prev.fd);
+          this.handles.delete(dstHandle);
+        }
+        return this.registerOpen(this.adoptFd(newFd), nodeKind, 1);
+      },
+    });
     this.watches = this.createWatchAdapter();
   }
 
@@ -295,6 +320,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 1,
         nodeKind: "directory",
         cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -306,6 +332,7 @@ export class VfsWasiFileSystem implements FileSystem {
     this.handles.set(handle, {
       kind: "open",
       fd,
+      slotIncarnation: this.slotIncarnationFor(fd),
       refCount: 1,
       nodeKind: pathStatToFileStat(rec.stat).kind,
       cachedStat: rec.stat,
@@ -336,7 +363,7 @@ export class VfsWasiFileSystem implements FileSystem {
     rec.refCount--;
     if (rec.refCount > 0) return;
     this.handles.delete(handle);
-    this.closeKernelFd(rec.fd);
+    this.closeKernelFd(rec.fd, rec.slotIncarnation);
   }
 
   resolve(
@@ -1155,6 +1182,7 @@ export class VfsWasiFileSystem implements FileSystem {
     this.handles.set(handle, {
       kind: "open",
       fd,
+      slotIncarnation: this.slotIncarnationFor(fd),
       refCount,
       nodeKind,
       cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -1179,7 +1207,7 @@ export class VfsWasiFileSystem implements FileSystem {
         this.handles.delete(oldest);
       } else if (existing.refCount === 0) {
         this.handles.delete(oldest);
-        this.closeKernelFd(existing.fd);
+        this.closeKernelFd(existing.fd, existing.slotIncarnation);
       }
     }
   }
@@ -1215,6 +1243,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 0,
         nodeKind: "directory",
         cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -1231,6 +1260,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 0,
         nodeKind: "directory",
         cachedStat: rec.stat,
@@ -1340,39 +1370,36 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.adoptFd(Number(reply.res));
   }
 
+  private slotIncarnationFor(fd: number): number | undefined {
+    const inc = this.client.readSlot(fd)?.slotIncarnation;
+    return inc !== undefined && inc !== 0 ? inc : undefined;
+  }
+
   /** A descriptor the kernel just handed out starts a new incarnation. */
   private adoptFd(fd: number): number {
     this.incarnations.set(fd, this.nextIncarnation++);
-    const descId = this.client.readSlot(fd)?.descId;
-    if (descId !== undefined) this.fdDescIds.set(fd, descId);
-    else this.fdDescIds.delete(fd);
     return fd;
   }
 
-  /** Close a kernel descriptor and drop every cache entry its incarnation scoped. */
-  private closeKernelFd(fd: number): void {
+  private dropIncarnationCaches(fd: number): void {
     const scope = this.incarnations.get(fd);
     this.incarnations.delete(fd);
-    const expectedDescId = this.fdDescIds.get(fd);
-    this.fdDescIds.delete(fd);
-    if (scope !== undefined) {
-      this.statCache.drop(scope);
-      this.probeCache.drop(scope);
-      this.realpathCache.drop(scope);
-      this.readlinkCache.drop(scope);
-      this.readdirCache.delete(scope);
-      this.dirCursors.delete(scope);
-    }
-    if (expectedDescId !== undefined) {
-      const status = this.client.readSlotStatus(fd);
-      if (status === "closed" || (status !== undefined && status.descId !== expectedDescId)) {
-        return;
-      }
-    }
+    if (scope === undefined) return;
+    this.statCache.drop(scope);
+    this.probeCache.drop(scope);
+    this.realpathCache.drop(scope);
+    this.readlinkCache.drop(scope);
+    this.readdirCache.delete(scope);
+    this.dirCursors.delete(scope);
+  }
+
+  /** Close a kernel descriptor (guarded by its slot incarnation) and drop its scoped caches. */
+  private closeKernelFd(fd: number, expectedIncarnation?: number): void {
+    this.dropIncarnationCaches(fd);
     try {
-      this.client.closeFdSync(fd);
+      this.client.closeFdSync(fd, expectedIncarnation);
     } catch {
-      // Best-effort cleanup on close
+      // Best-effort cleanup on close (EBADF if already closed/replaced, or lane revoked).
     }
   }
 

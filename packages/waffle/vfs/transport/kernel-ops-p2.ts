@@ -175,7 +175,12 @@ async function handleDup2(
   const newFd = Number(req.arg1);
   const isDup3 = (req.flags & 1) !== 0;
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const installed = await proc.fds.dup2(oldFd, newFd, { cloexec, isDup3 });
+  const expectedDestIncarnation = req.arg2 !== 0n ? Number(req.arg2) : undefined;
+  const installed = await proc.fds.dup2(oldFd, newFd, {
+    cloexec,
+    isDup3,
+    ...(expectedDestIncarnation !== undefined ? { expectedDestIncarnation } : {}),
+  });
   host.finishOk(BigInt(installed), 0);
 }
 

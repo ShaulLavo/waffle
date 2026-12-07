@@ -17,7 +17,12 @@ import {
 } from "../filesystem.js";
 import { GuestWatchTable } from "../guest-watch.js";
 import { markResourceOfdLocked, resourceOfdId } from "../open-file.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../rights.js";
+import {
+  RIGHT_FD_READ,
+  RIGHT_FD_READDIR,
+  RIGHT_FD_WRITE,
+  RIGHT_POLL_FD_READWRITE,
+} from "../rights.js";
 import {
   EBADF,
   EFAULT,
@@ -54,6 +59,8 @@ export function watchOpen(state: WasiState, fd: number, flags: number, out: numb
   if (!entry) return EBADF;
   const resource = entry.resource;
   if (resource.kind !== "file" && resource.kind !== "directory") return EINVAL;
+  const required = resource.kind === "directory" ? RIGHT_FD_READDIR : RIGHT_FD_READ;
+  if ((entry.rightsBase & required) !== required) return ENOTCAPABLE;
   const table = watchTable(state);
   if (!table) return ENOTSUP;
   const id = table.open(resource.handle, (flags & 1) !== 0);

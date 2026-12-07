@@ -810,16 +810,8 @@ export class Wasi {
           return SUCCESS;
         },
       ),
-      fd_fdstat_set_rights: (fd: number, base: bigint, inheriting: bigint) => {
-        const result = this.descriptors.setRights(
-          fd,
-          BigInt.asUintN(64, base),
-          BigInt.asUintN(64, inheriting),
-        );
-        if (result === "badf") return EBADF;
-        if (result === "notcapable") return ENOTCAPABLE;
-        return SUCCESS;
-      },
+      fd_fdstat_set_rights: (fd: number, base: bigint, inheriting: bigint) =>
+        this.descriptors.setRights(fd, BigInt.asUintN(64, base), BigInt.asUintN(64, inheriting)),
       fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
         this.fdFilestat(resource, ptr, PREVIEW1_FILESTAT),
       ),

@@ -60,7 +60,10 @@ export async function createWatchKernel() {
     });
     const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);
     const channel = new MessageChannel();
-    dispatcher.attachLane(admitted.view, channel.port1, { caller: identity.caller });
+    dispatcher.attachLane(admitted.view, channel.port1, {
+      caller: identity.caller,
+      slotTable: identity.slotTable,
+    });
     return { ...identity, port: channel.port2 };
   };
 

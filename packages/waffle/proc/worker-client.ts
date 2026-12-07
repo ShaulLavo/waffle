@@ -76,6 +76,8 @@ import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   OpenDescription,
+  descriptorKernelFd,
+  descriptorSlotAccess,
   type Descriptor,
   type Resource,
   type Stream,
@@ -553,7 +555,7 @@ export class WorkerProcessClient {
     );
     const sources = this.spawnSources(snapshot);
     const completion = allocateSharedControl(EXEC_COMPLETION_BYTES);
-    const references = new MapConstructor<OpenDescription, number>();
+    const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>();
     let transfer: WorkerExecTransfer | undefined;
     let codec = this.options.codec;
     const staged: WorkerProcessTransport = {
@@ -609,16 +611,25 @@ export class WorkerProcessClient {
     transport: WorkerProcessTransport,
     request: SpawnRequest,
     sources: readonly Descriptor[],
-    references: Map<OpenDescription, number>,
+    references: Map<OpenDescription, Map<number | undefined, number>>,
     codec: WorkerDescriptorCodec,
   ): void {
     for (let index = 0; index < sources.length; index++) {
       const source = sources[index]!;
-      let reference = mapGet(references, source.description);
+      // Deduplicate by (OpenDescription, kernel slot access) so siblings with distinct kernel
+      // rights export their own kernel slot while siblings with identical rights share one clone.
+      const kfd = descriptorKernelFd(source);
+      const variant = kfd !== undefined ? (descriptorSlotAccess(source) ?? kfd) : undefined;
+      let byVariant = mapGet(references, source.description);
+      if (!byVariant) {
+        byVariant = new MapConstructor();
+        mapSet(references, source.description, byVariant);
+      }
+      let reference = mapGet(byVariant, variant);
       if (reference === undefined) {
         reference = transport.resources.length;
         arrayAppend(transport.resources, codec.export(source, transport.pid));
-        mapSet(references, source.description, reference);
+        mapSet(byVariant, variant, reference);
       }
       arrayAppend(transport.bindings, {
         fd: request.fds[index]!.child,
@@ -874,7 +885,7 @@ export class WorkerProcessClient {
       described,
       snapshot,
       sources,
-      new MapConstructor<OpenDescription, number>(),
+      new MapConstructor<OpenDescription, Map<number | undefined, number>>(),
       description?.codec ?? this.options.codec,
     );
     const split = splitSpawnResources(described.resources, description?.data);
@@ -1324,7 +1335,7 @@ export function installWorkerBindings(
   >();
   const staged = new DescriptorTable();
   const previous = new MapConstructor<number, Descriptor | undefined>();
-  const held: OpenDescription[] = [];
+  const held: (() => void)[] = [];
   const installed: number[] = [];
   let failed = false;
   let failure: unknown;
@@ -1357,15 +1368,14 @@ export function installWorkerBindings(
       }
     }
 
-    // Hold replaced descriptions until the transaction commits. This makes rollback safe even
-    // when an inherited fd aliases an existing stdio or preopen descriptor.
+    // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
+    // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
       const entry = descriptors.get(binding.fd);
       mapSet(previous, binding.fd, entry);
       if (entry) {
-        entry.description.retain();
-        arrayAppend(held, entry.description);
+        arrayAppend(held, descriptors.holdBinding(entry));
       }
     }
     for (let index = 0; index < transport.bindings.length; index++) {
@@ -1397,7 +1407,7 @@ export function installWorkerBindings(
   }
 
   cleanup(() => staged.dispose());
-  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!.drop());
+  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!());
   // Preserve the exact import error for startup classification, including non-Error throws.
   // Teardown must still refuse a safe completion when any abandoned resource failed release.
   for (const error of cleanupErrors) descriptors.recordCleanupFailure(error);

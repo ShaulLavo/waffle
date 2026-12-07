@@ -9,7 +9,6 @@ import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
-  readSharedSlot,
   readSharedSlotStatus,
   unpinSharedSlot,
   type SharedSlotSnapshot,
@@ -189,14 +188,16 @@ export class VfsGuestClient {
 
   /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
   readSlot(fd: number): SharedSlotSnapshot | undefined {
-    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
-    return readSharedSlot(this.slotTableCells, fd, () => this.isLaneAdmitted());
+    const status = this.readSlotStatus(fd);
+    return status === "closed" ? undefined : status;
   }
 
   /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */
   readSlotStatus(fd: number): SharedSlotSnapshot | "closed" | undefined {
     if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
-    return readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
+    const status = readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
+    if (status === undefined || !this.isLaneAdmitted()) return undefined;
+    return status;
   }
 
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
@@ -301,8 +302,17 @@ export class VfsGuestClient {
     return Number(this.unwrapSimple(res).res);
   }
 
-  closeFdSync(fd: number): void {
-    this.unwrapSimple(this.runSimpleSync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
+  closeFdSync(fd: number, expectedSlotIncarnation?: number): void {
+    this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.CLOSE,
+        0,
+        BigInt(fd),
+        BigInt(expectedSlotIncarnation ?? 0),
+        0n,
+        EMPTY,
+      ),
+    );
   }
 
   dupSync(fd: number): number {
@@ -313,10 +323,21 @@ export class VfsGuestClient {
   dup2Sync(
     oldFd: number,
     newFd: number,
-    options?: { readonly cloexec?: boolean; readonly isDup3?: boolean },
+    options?: {
+      readonly cloexec?: boolean;
+      readonly isDup3?: boolean;
+      readonly expectedDestIncarnation?: number;
+    },
   ): number {
     const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
-    const res = this.runSimpleSync(VfsOpcode.DUP2, flags, BigInt(oldFd), BigInt(newFd), 0n, EMPTY);
+    const res = this.runSimpleSync(
+      VfsOpcode.DUP2,
+      flags,
+      BigInt(oldFd),
+      BigInt(newFd),
+      BigInt(options?.expectedDestIncarnation ?? 0),
+      EMPTY,
+    );
     return Number(this.unwrapSimple(res).res);
   }
 

@@ -11,6 +11,8 @@ import {
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
+  type FileStat,
+  type KernelBinding,
   type RetainIntent,
   type SlotCacheSnapshot,
 } from "../../core/filesystem.js";
@@ -346,8 +348,12 @@ export function createVfsLockAdapter(
 }
 
 const WASI_READ_RIGHTS = RIGHT_FD_READ | RIGHT_FD_READDIR;
-const WASI_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_ALLOCATE;
+const WASI_WRITE_DATA_RIGHTS = RIGHT_FD_WRITE;
+const WASI_WRITE_SIZE_RIGHTS = RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_ALLOCATE;
+const WASI_WRITE_RIGHTS = WASI_WRITE_DATA_RIGHTS | WASI_WRITE_SIZE_RIGHTS;
 const WASI_SEEK_RIGHTS = RIGHT_FD_SEEK | RIGHT_FD_TELL;
+const WASI_SYNC_RIGHTS = RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
+const WASI_POLL_RIGHTS = RIGHT_POLL_FD_READWRITE;
 const WASI_STAT_RIGHTS =
   RIGHT_FD_FILESTAT_GET |
   RIGHT_FD_FILESTAT_SET_TIMES |
@@ -368,119 +374,197 @@ const WASI_STAT_RIGHTS =
   RIGHT_PATH_REMOVE_DIRECTORY |
   RIGHT_PATH_UNLINK_FILE;
 const WASI_ALL_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE | RIGHT_SOCK_ACCEPT;
-const WASI_KERNEL_READ_KEEP = WASI_READ_RIGHTS | RIGHT_PATH_OPEN;
-const WASI_KERNEL_SEEK_KEEP = WASI_SEEK_RIGHTS | RIGHT_POLL_FD_READWRITE;
-const WASI_KERNEL_STAT_KEEP =
-  WASI_STAT_RIGHTS | RIGHT_FD_FDSTAT_SET_FLAGS | RIGHT_FD_ADVISE | RIGHT_POLL_FD_READWRITE;
-const WASI_KERNEL_SYNC_KEEP = RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
+const WASI_POLL_REQUIRED_ACCESS = SlotAccess.POLL | SlotAccess.STAT | SlotAccess.SEEK;
 
 function wasiRightsToKernelMask(wasiBase: bigint): bigint {
   let mask = FD_RIGHT_LOCK | FD_RIGHT_IOCTL | FD_RIGHT_SOCK;
-  if ((wasiBase & WASI_KERNEL_READ_KEEP) !== 0n) mask |= FD_RIGHT_READ;
+  if ((wasiBase & WASI_READ_RIGHTS) !== 0n) mask |= FD_RIGHT_READ;
   if ((wasiBase & WASI_WRITE_RIGHTS) !== 0n) mask |= FD_RIGHT_WRITE;
-  if ((wasiBase & WASI_KERNEL_SEEK_KEEP) !== 0n) mask |= FD_RIGHT_SEEK;
-  if ((wasiBase & WASI_KERNEL_STAT_KEEP) !== 0n) mask |= FD_RIGHT_STAT;
-  if ((wasiBase & WASI_KERNEL_SYNC_KEEP) !== 0n) mask |= FD_RIGHT_SYNC;
-  if ((wasiBase & RIGHT_POLL_FD_READWRITE) !== 0n) mask |= FD_RIGHT_POLL;
+  if ((wasiBase & (WASI_SEEK_RIGHTS | WASI_POLL_RIGHTS)) !== 0n) mask |= FD_RIGHT_SEEK;
+  if (
+    (wasiBase &
+      (WASI_STAT_RIGHTS | WASI_POLL_RIGHTS | RIGHT_FD_FDSTAT_SET_FLAGS | RIGHT_FD_ADVISE)) !==
+    0n
+  ) {
+    mask |= FD_RIGHT_STAT;
+  }
+  if ((wasiBase & WASI_SYNC_RIGHTS) !== 0n) mask |= FD_RIGHT_SYNC;
+  if ((wasiBase & WASI_POLL_RIGHTS) !== 0n) mask |= FD_RIGHT_POLL;
   return mask;
 }
 
-function slotAccessToWasiMask(access: number): bigint {
+function slotAccessToWasiMask(
+  access: number,
+  includeSizeWrite: boolean,
+  isDirectory: boolean,
+): bigint {
   let mask = WASI_ALL_RIGHTS;
   if ((access & SlotAccess.READ) === 0) mask &= ~WASI_READ_RIGHTS;
-  if ((access & SlotAccess.WRITE) === 0) mask &= ~WASI_WRITE_RIGHTS;
+  if (!isDirectory && (access & SlotAccess.WRITE) === 0) {
+    mask &= ~(includeSizeWrite ? WASI_WRITE_RIGHTS : WASI_WRITE_DATA_RIGHTS);
+  }
   if ((access & SlotAccess.SEEK) === 0) mask &= ~WASI_SEEK_RIGHTS;
   if ((access & SlotAccess.STAT) === 0) mask &= ~WASI_STAT_RIGHTS;
+  if ((access & SlotAccess.SYNC) === 0) mask &= ~WASI_SYNC_RIGHTS;
+  if ((access & WASI_POLL_REQUIRED_ACCESS) !== WASI_POLL_REQUIRED_ACCESS) {
+    mask &= ~WASI_POLL_RIGHTS;
+  }
   return mask;
 }
 
-function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
+function toSlotCacheSnapshot(
+  snapshot: SharedSlotSnapshot,
+  nodeKind: FileStat["kind"],
+): SlotCacheSnapshot {
+  const isDirectory = nodeKind === "directory";
   return {
     generation: snapshot.generation,
     descId: snapshot.descId,
+    slotIncarnation: snapshot.slotIncarnation,
     cloexec: snapshot.cloexec,
     access: snapshot.access,
-    rightsMask: slotAccessToWasiMask(snapshot.access),
+    writable: (snapshot.access & SlotAccess.WRITE) !== 0,
+    initialRightsMask: slotAccessToWasiMask(snapshot.access, false, isDirectory),
+    rightsMask: slotAccessToWasiMask(snapshot.access, true, isDirectory),
   };
 }
 
-function isBadFdError(err: unknown): boolean {
-  return err instanceof VfsErrnoError && err.errno === Errno.EBADF;
+interface OpenHandleInfo {
+  readonly fd: number;
+  readonly nodeKind: FileStat["kind"];
+  readonly refCount: number;
+  readonly slotIncarnation: number | undefined;
+}
+
+interface VfsDescriptorControlHost {
+  inspectOpenHandle(handle: FileHandle): OpenHandleInfo | undefined;
+  retainOpenHandle(handle: FileHandle): void;
+  releaseOpenHandle(handle: FileHandle): void;
+  adoptDuplicatedFd(fd: number, nodeKind: FileStat["kind"]): FileHandle;
+  replaceAfterDup2(dstHandle: FileHandle, newFd: number, nodeKind: FileStat["kind"]): FileHandle;
+}
+
+function liveSnapshot(
+  client: VfsGuestClient,
+  fd: number,
+  nodeKind: FileStat["kind"],
+): SlotCacheSnapshot | undefined {
+  const status = client.readSlotStatus(fd);
+  return status === undefined || status === "closed"
+    ? undefined
+    : toSlotCacheSnapshot(status, nodeKind);
 }
 
 export function createVfsDescriptorControl(
   client: VfsGuestClient,
-  lookupOpenFd: (handle: FileHandle) => number | null,
+  host: VfsDescriptorControlHost,
 ): DescriptorControl {
+  const bindingFor = (
+    handle: FileHandle,
+    fd: number,
+    nodeKind: FileStat["kind"],
+  ): KernelBinding => ({
+    handle,
+    kernelFd: fd,
+    snapshot: liveSnapshot(client, fd, nodeKind),
+  });
   return {
-    kernelFdFor: (handle) => lookupOpenFd(handle) ?? undefined,
-    readSlot: (kernelFd) => {
-      const status = client.readSlotStatus(kernelFd);
-      if (status === undefined || status === "closed") return status;
-      return toSlotCacheSnapshot(status);
+    inspectHandle: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      return info ? bindingFor(handle, info.fd, info.nodeKind) : undefined;
     },
-    pinSlot: (kernelFd, requiredAccess = 0) => {
-      const snapshot = client.pinSlot(kernelFd, undefined, requiredAccess);
-      return snapshot ? toSlotCacheSnapshot(snapshot) : undefined;
+    retainHandle: (handle) => host.retainOpenHandle(handle),
+    releaseHandle: (handle) => host.releaseOpenHandle(handle),
+    dupHandle: (srcHandle, cloexec) => {
+      const src = host.inspectOpenHandle(srcHandle);
+      if (!src) return -8;
+      try {
+        const newFd = cloexec
+          ? Number(client.fcntlFdSync(src.fd, FcntlFdCmd.F_DUPFD_CLOEXEC, 0n))
+          : client.dupSync(src.fd);
+        const handle = host.adoptDuplicatedFd(newFd, src.nodeKind);
+        return bindingFor(handle, newFd, src.nodeKind);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    dup2Handle: (srcHandle, dstHandle, cloexec) => {
+      const src = host.inspectOpenHandle(srcHandle);
+      if (!src) return -8;
+      const dst = host.inspectOpenHandle(dstHandle);
+      if (!dst) return "stale-dst";
+      if (dst.refCount > 1) return "held-dst";
+      if (dst.slotIncarnation === undefined) return "stale-dst";
+      try {
+        const newFd = client.dup2Sync(src.fd, dst.fd, {
+          cloexec,
+          expectedDestIncarnation: dst.slotIncarnation,
+        });
+        const handle = host.replaceAfterDup2(dstHandle, newFd, src.nodeKind);
+        return bindingFor(handle, newFd, src.nodeKind);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) {
+          if (err.errno === Errno.ESTALE) return "stale-dst";
+          return -posixToWasiErrno(err.errno);
+        }
+        throw err;
+      }
+    },
+    readSlot: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return "closed";
+      const status = client.readSlotStatus(info.fd);
+      if (status === undefined || status === "closed") return status;
+      return toSlotCacheSnapshot(status, info.nodeKind);
+    },
+    pinSlot: (handle, requiredAccess = 0) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return undefined;
+      const snapshot = client.pinSlot(info.fd, undefined, requiredAccess);
+      if (!snapshot) return undefined;
+      if (
+        info.slotIncarnation !== undefined &&
+        snapshot.slotIncarnation !== 0 &&
+        snapshot.slotIncarnation !== info.slotIncarnation
+      ) {
+        client.unpinSlot();
+        return undefined;
+      }
+      return toSlotCacheSnapshot(snapshot, info.nodeKind);
     },
     unpinSlot: () => {
       client.unpinSlot();
     },
-    dupFd: (kernelFd, cloexec) => {
+    getCloexec: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return undefined;
       try {
-        if (cloexec) {
-          return Number(client.fcntlFdSync(kernelFd, FcntlFdCmd.F_DUPFD_CLOEXEC, 0n));
-        }
-        return client.dupSync(kernelFd);
+        return (Number(client.fcntlFdSync(info.fd, FcntlFdCmd.F_GETFD)) & FD_FLAG_CLOEXEC) !== 0;
       } catch (err) {
-        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        if (err instanceof VfsErrnoError && err.errno === Errno.EBADF) return undefined;
         throw err;
       }
     },
-    dup2Fd: (oldKernelFd, newKernelFd, cloexec) => {
+    setCloexec: (handle, cloexec) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return 8;
       try {
-        return client.dup2Sync(oldKernelFd, newKernelFd, { cloexec });
+        client.fcntlFdSync(info.fd, FcntlFdCmd.F_SETFD, cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n);
+        return 0;
       } catch (err) {
-        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
         throw err;
       }
     },
-    closeFd: (kernelFd, expectedDescId) => {
-      if (expectedDescId !== undefined) {
-        const status = client.readSlotStatus(kernelFd);
-        if (status === "closed" || (status !== undefined && status.descId !== expectedDescId)) {
-          return;
-        }
-      }
+    attenuateRights: (handle, wasiBase) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return 8;
       try {
-        client.closeFdSync(kernelFd);
-      } catch {
-        // Best-effort cleanup on close when lane is revoked or already closed.
-      }
-    },
-    getCloexec: (kernelFd) => {
-      try {
-        return (Number(client.fcntlFdSync(kernelFd, FcntlFdCmd.F_GETFD)) & FD_FLAG_CLOEXEC) !== 0;
+        client.fcntlFdSync(info.fd, FcntlFdCmd.ATTENUATE_RIGHTS, wasiRightsToKernelMask(wasiBase));
+        return 0;
       } catch (err) {
-        if (isBadFdError(err)) return undefined;
-        throw err;
-      }
-    },
-    setCloexec: (kernelFd, cloexec) => {
-      try {
-        client.fcntlFdSync(kernelFd, FcntlFdCmd.F_SETFD, cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n);
-        return true;
-      } catch (err) {
-        if (isBadFdError(err)) return false;
-        throw err;
-      }
-    },
-    attenuateRights: (kernelFd, wasiBase) => {
-      try {
-        client.fcntlFdSync(kernelFd, FcntlFdCmd.ATTENUATE_RIGHTS, wasiRightsToKernelMask(wasiBase));
-        return true;
-      } catch (err) {
-        if (isBadFdError(err)) return false;
+        if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
         throw err;
       }
     },
