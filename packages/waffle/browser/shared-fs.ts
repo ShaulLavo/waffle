@@ -208,6 +208,8 @@ interface ChargedLanes {
   slotTable?: ChargedLane;
   kernel?: Promise<void>;
   kernelReleased?: boolean;
+  /** Survives disposal so a late positive exit proof still lifts the guest hold on exposed backings. */
+  exposed?: boolean;
 }
 
 // A kernel without exit proof may still map the runtime's lanes after native termination.
@@ -713,7 +715,8 @@ export class SharedFilesystem {
     if (charge) charged.lanes.set(identity.laneId, { charge });
     if (slotTableCharge && !charged.slotTable) charged.slotTable = { charge: slotTableCharge };
     this.chargedLanes.set(identity.pid, charged);
-    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) {
+    if (this.lanesHandedOut || this.exposedPids.has(identity.pid) || charged.exposed) {
+      charged.exposed = true;
       charge?.expose();
       slotTableCharge?.expose();
     }
@@ -721,7 +724,12 @@ export class SharedFilesystem {
   }
 
   private laneCanRefund(pid: number): boolean {
-    return !this.lanesHandedOut && !this.exposedPids.has(pid) && !this.postedPids.has(pid);
+    return (
+      !this.lanesHandedOut &&
+      !this.exposedPids.has(pid) &&
+      !this.postedPids.has(pid) &&
+      !this.chargedLanes.get(pid)?.exposed
+    );
   }
 
   private pruneDetachedLanes(charged: ChargedLanes): void {
@@ -735,20 +743,20 @@ export class SharedFilesystem {
 
   /**
    * The kernel confirmed `laneId` is unmapped (or never attached it). Clear its strong pin so
-   * GC can collect it and return its receipt while `pid` lives; drop the entry altogether when
-   * direct refund is impossible.
+   * page wrappers can be collected; lift the guest-mapping hold only when the guest itself is
+   * detached (`guestStopped`), never on a kernel attach refusal alone.
    */
-  private unpinLane(pid: number, laneId: number): void {
+  private unpinLane(pid: number, laneId: number, guestStopped = false): void {
     const charged = this.chargedLanes.get(pid);
     if (!charged) return;
     const entry = charged.lanes.get(laneId);
     if (entry) {
       entry.pinned = undefined;
-      if (entry.deferred) {
+      if (guestStopped && entry.deferred) {
         entry.deferred = false;
         entry.charge.undefer();
       }
-      if (!this.laneCanRefund(pid)) charged.lanes.delete(laneId);
+      if (guestStopped && !this.laneCanRefund(pid)) charged.lanes.delete(laneId);
     }
     if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
       this.chargedLanes.delete(pid);
@@ -770,6 +778,7 @@ export class SharedFilesystem {
     if (entry) entry.pinned = identity.sab;
     if (charged?.slotTable) charged.slotTable.pinned = identity.slotTable;
     if (!this.embedderKernel) return;
+    if (charged) charged.exposed = true;
     this.reservations?.expose(identity.sab);
     this.reservations?.expose(identity.slotTable);
     this.postedPids.add(identity.pid);
@@ -792,17 +801,9 @@ export class SharedFilesystem {
     this.exposedPids.add(pid);
     const charged = this.chargedLanes.get(pid);
     if (!charged) return;
-    for (const [laneId, lane] of charged.lanes) {
-      lane.charge.expose();
-      if (!lane.pinned && !lane.deferred) charged.lanes.delete(laneId);
-    }
-    if (charged.slotTable) {
-      charged.slotTable.charge.expose();
-      if (!charged.slotTable.pinned && !charged.slotTable.deferred) charged.slotTable = undefined;
-    }
-    if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
-      this.chargedLanes.delete(pid);
-    }
+    charged.exposed = true;
+    for (const lane of charged.lanes.values()) lane.charge.expose();
+    charged.slotTable?.charge.expose();
   }
 
   /**
@@ -855,13 +856,12 @@ export class SharedFilesystem {
       return;
     }
     if (!charged) return;
-    if (this.lanesHandedOut || exposed || posted) {
-      // Guest exit is proven, but an external wrapper may still exist: lift the guest hold once
-      // the kernel also drops its mapping so collection (or immediate refund) can retire it.
-      this.releaseChargeOnKernel(charged, () => {
-        for (const lane of charged.lanes.values()) lane.charge.undefer();
-        charged.slotTable?.charge.undefer();
-      });
+    if (this.lanesHandedOut || exposed || posted || charged.exposed) {
+      // Guest exit is proven, but an external wrapper may still exist: lift the guest hold so
+      // collection (or immediate refund if already collected) retires it without registering a
+      // kernel-retirement reaction.
+      for (const lane of charged.lanes.values()) lane.charge.undefer();
+      charged.slotTable?.charge.undefer();
       return;
     }
     this.releaseChargeOnKernel(charged, () => {
@@ -1293,7 +1293,7 @@ export class SharedFilesystem {
     wakeVfsLaneLost(lane);
     const detach = this.track(this.host.detachGuestLane(lane.laneId, { releasePin: true }));
     void detach.then(
-      () => this.unpinLane(lane.pid, lane.laneId),
+      () => this.unpinLane(lane.pid, lane.laneId, true),
       () => {},
     );
   }

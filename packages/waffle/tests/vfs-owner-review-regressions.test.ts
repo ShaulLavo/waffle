@@ -1170,9 +1170,14 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   await Promise.resolve();
   await Promise.resolve();
   expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBeUndefined();
-  expect(
-    await collectGarbage(() => siblingRef.deref() === undefined && rootLanes() === baseline),
-  ).toBe(true);
+  // Kernel refusal drops the page pin so the wrapper collects, while keeping the guest hold
+  // until the sibling or process proves exit.
+  expect(await collectGarbage(() => siblingRef.deref() === undefined)).toBe(true);
+  expect(rootLanes()).toBe(baseline + 1);
+  await fs.reapProcess(retiredParent);
+  fs.releaseLanes(retiredParent, true);
+  await Promise.resolve();
+  expect(rootLanes()).toBe(baseline - 1);
 
   // Case 2: connect() whose attachLane fails in dispatcher.attachLane also rolls back supervisor registration and unpins.
   const directBaseline = rootLanes();
@@ -1221,9 +1226,19 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   await Promise.resolve();
   expect(lanesMap.has(directLaneId)).toBe(false);
   expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
-  expect(
-    await collectGarbage(() => directRef.deref() === undefined && rootLanes() === directBaseline),
-  ).toBe(true);
+  expect(await collectGarbage(() => directRef.deref() === undefined)).toBe(true);
+  expect(rootLanes()).toBe(directBaseline + 1);
+  // Guest exit proof then returns the refused attach's lane charge.
+  await fs.reapProcess({
+    pid: directPid,
+    laneId: directLaneId,
+    sab: new SharedArrayBuffer(fs.rootIdentity.sab.byteLength),
+    sections: new SharedArrayBuffer(4),
+    revocations: [],
+  } as unknown as Parameters<SharedFilesystem["reapProcess"]>[0]);
+  fs.releaseLanes({ pid: directPid }, true);
+  await Promise.resolve();
+  expect(rootLanes()).toBe(directBaseline);
 });
 
 test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {

@@ -81,6 +81,31 @@ function holderCount(reservations: RuntimeReservations, label: string): number {
   return reservations.snapshot().holders.filter((h) => h.label === label).length;
 }
 
+function createTrackedLedger(budgetBytes = 64 * 1024 * 1024) {
+  const receipts = new Map<object, number[]>();
+  let receive!: (id: number) => void;
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(budgetBytes),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const ledger = new SharedMemoryLedger(platform, undefined, (callback) => {
+    receive = callback;
+    return {
+      register(target: object, id: number) {
+        const list = receipts.get(target) ?? [];
+        list.push(id);
+        receipts.set(target, list);
+      },
+    };
+  });
+  const collect = (target: object) => {
+    for (const id of receipts.get(target) ?? []) receive(id);
+    receipts.delete(target);
+  };
+  return { reservations: ledger.openRuntime(platform), collect };
+}
+
 function createWithheldLedger(budgetBytes: number) {
   const platform = declareSharedMemoryPlatform({
     kind: "bounded",
@@ -745,28 +770,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
   });
 
   test("page wrapper collection never refunds a guest-connected lane or slot table until exit proof", async () => {
-    const receipts = new Map<object, number[]>();
-    let receive!: (id: number) => void;
-    const platform = declareSharedMemoryPlatform({
-      kind: "bounded",
-      budgetBytes: bytes(64 * 1024 * 1024),
-      counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
-    });
-    const ledger = new SharedMemoryLedger(platform, undefined, (callback) => {
-      receive = callback;
-      return {
-        register(target: object, id: number) {
-          const list = receipts.get(target) ?? [];
-          list.push(id);
-          receipts.set(target, list);
-        },
-      };
-    });
-    const collect = (target: object) => {
-      for (const id of receipts.get(target) ?? []) receive(id);
-      receipts.delete(target);
-    };
-    const reservations = ledger.openRuntime(platform);
+    const { reservations, collect } = createTrackedLedger();
     const Kernel = kernelWorkerClass();
     const fake = new Kernel();
     const fs = new SharedFilesystem(
@@ -825,5 +829,119 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       { state: "debt" },
     ]);
     expect(afterProof.debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+  });
+
+  test("exposed staged successors, refused attaches, and post-disposal late proofs preserve exit-proof accounting", async () => {
+    // 1. Exposed staged successor keeps deferred holds across wrapper collection and clears on late post-disposal proof.
+    {
+      const { reservations, collect } = createTrackedLedger();
+      const Kernel = kernelWorkerClass();
+      const fake = new Kernel();
+      const fs = new SharedFilesystem(
+        { storage: "memory", worker: () => fake as unknown as Worker },
+        undefined,
+        reservations,
+      );
+      await fs.ready();
+      const source = fs.createPrivateIdentity();
+      const sourceConn = fs.connect(source);
+      fs.exposeProcess(source.pid);
+      const unprovenSucc = await fs.stageSuccessor(source, []);
+      const provenSucc = await fs.stageSuccessor(source, []);
+      const unprovenConn = fs.connect(unprovenSucc.identity);
+      const provenConn = fs.connect(provenSucc.identity);
+      cleanups.push(() => {
+        sourceConn.port.close();
+        unprovenConn.port.close();
+        provenConn.port.close();
+      });
+      await fs.drain();
+      await fs.reapProcess(source);
+      await fs.reapProcess(unprovenSucc.identity);
+      await fs.reapProcess(provenSucc.identity);
+      collect(source.sab);
+      collect(source.slotTable);
+      collect(unprovenSucc.identity.sab);
+      collect(unprovenSucc.identity.slotTable);
+      collect(provenSucc.identity.sab);
+      collect(provenSucc.identity.slotTable);
+      // All 3 exposed processes remain charged before guest exit proof (root + 3 = 4 lanes/slots).
+      expect(holderCount(reservations, "filesystem-root")).toBe(4);
+      expect(holderCount(reservations, "filesystem-slot-table")).toBe(4);
+
+      fs.releaseLanes(unprovenSucc.identity, false);
+      await fs.dispose();
+      reservations.dispose();
+      // Late positive exit proof after performDispose() cleared exposedPids still clears source & provenSucc.
+      fs.releaseLanes(source, true);
+      fs.releaseLanes(provenSucc.identity, true);
+      expect(holderCount(reservations, "filesystem-root")).toBe(1);
+      expect(holderCount(reservations, "filesystem-slot-table")).toBe(1);
+      expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+    }
+
+    // 2. Embedder-kernel posted lane clears on late post-disposal positive proof without registering kernelRetirement reactions.
+    {
+      const { reservations, collect } = createTrackedLedger();
+      const Kernel = kernelWorkerClass();
+      const fake = new Kernel();
+      const fs = new SharedFilesystem(
+        { storage: "memory", worker: () => fake as unknown as Worker },
+        undefined,
+        reservations,
+        true,
+      );
+      await fs.ready();
+      const id = fs.createPrivateIdentity();
+      const conn = fs.connect(id);
+      cleanups.push(() => conn.port.close());
+      await fs.drain();
+      await fs.reapProcess(id);
+      collect(id.sab);
+      collect(id.slotTable);
+      expect(holderCount(reservations, "filesystem-root")).toBe(2);
+      expect(holderCount(reservations, "filesystem-slot-table")).toBe(2);
+      await fs.dispose();
+      reservations.dispose();
+      // Root lane/slot are exposed on embedder kernel too; collect them to isolate guest refund.
+      collect(fs.rootIdentity.sab);
+      collect(fs.rootIdentity.slotTable);
+      fs.releaseLanes(id, true);
+      expect(holderCount(reservations, "filesystem-root")).toBe(0);
+      expect(holderCount(reservations, "filesystem-slot-table")).toBe(0);
+    }
+
+    // 3. Refused primary attach drops its kernel pin without losing the guest hold or unproven debt.
+    {
+      const { reservations, collect } = createTrackedLedger();
+      const Kernel = kernelWorkerClass();
+      const fake = new Kernel();
+      const fs = new SharedFilesystem(
+        { storage: "memory", worker: () => fake as unknown as Worker },
+        undefined,
+        reservations,
+      );
+      await fs.ready();
+      const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+      const origAttach = dispatcher.attachLaneSettled.bind(dispatcher);
+      const id = fs.createPrivateIdentity();
+      dispatcher.attachLaneSettled = (...args) => {
+        dispatcher.attachLaneSettled = origAttach;
+        if (args[0].laneId === id.laneId) throw new VfsErrnoError(Errno.ESRCH, "retired");
+        return origAttach(...args);
+      };
+      const conn = fs.connect(id);
+      cleanups.push(() => conn.port.close());
+      await flushMicrotasks(10);
+      // Refused attach unpinned the lane, but wrapper collection must not drop its guest-mapped charge.
+      collect(id.sab);
+      collect(id.slotTable);
+      expect(holderCount(reservations, "filesystem-root")).toBe(2);
+      expect(holderCount(reservations, "filesystem-slot-table")).toBe(2);
+      fs.releaseLanes(id, false);
+      await fs.dispose();
+      reservations.dispose();
+      expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+    }
   });
 });
