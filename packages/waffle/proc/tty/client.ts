@@ -56,11 +56,22 @@ function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 
+function tryCancelPendingOrParked(
+  lane: TtyRequestLane,
+  id: number,
+): OwnerTtyRequestReply | "cancelled" | undefined {
+  if (lane.cancel(id)) return "cancelled";
+  const completed = lane.result(id);
+  return completed !== undefined ? { result: completed, payload: lane.reply(id) } : undefined;
+}
+
 /**
  * Execute one synchronous TTY request over the image's `OwnerRequestLane`.
  * When `interruptible` is true and a signal arrives while `PENDING` or `PARKED`:
  * - If `lane.cancel(id)` wins the CAS, throws `EINTR` without any owner queue mutation.
- * - If `lane.cancel(id)` loses to `CLAIMED`, waits for the already-committing reply `DONE`.
+ * - If `lane.cancel(id)` observes `CLAIMED`, waits for the owner's `park()` or `complete()`
+ *   wake: if the owner parked, retries cancellation on the next pass; if it completed, returns
+ *   the committed reply so no read is ever lost.
  */
 export function runOwnerTtyLaneBlocking(
   ctx: OwnerTtyLaneContext,
@@ -72,7 +83,7 @@ export function runOwnerTtyLaneBlocking(
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
   ctx.lane.checkIdle();
   const id = ctx.lane.publish(body);
-  let cancelLost = false;
+  let cancelled = false;
   try {
     for (;;) {
       const sequence = atomicsLoad(ctx.wake, 0);
@@ -82,18 +93,19 @@ export function runOwnerTtyLaneBlocking(
       if (controlLoad(ctx.admission) !== ctx.generation)
         throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
       ctx.checkAlive();
-      const shouldCancel = interruptible && !cancelLost && signalPending(ctx.signals);
-      if (shouldCancel && ctx.lane.cancel(id)) {
+      const outcome =
+        interruptible && signalPending(ctx.signals)
+          ? tryCancelPendingOrParked(ctx.lane, id)
+          : undefined;
+      if (outcome === "cancelled") {
+        cancelled = true;
         throw new ProcessError(EINTR, "TTY operation interrupted");
       }
-      if (shouldCancel) {
-        cancelLost = true;
-        continue;
-      }
+      if (outcome) return outcome;
       atomicsWait(ctx.wake, 0, sequence);
     }
   } catch (error) {
-    if (!cancelLost) ctx.lane.cancel(id);
+    if (!cancelled && ctx.lane.result(id) === undefined) ctx.lane.cancel(id);
     throw error;
   }
 }

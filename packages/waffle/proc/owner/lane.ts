@@ -199,7 +199,13 @@ export class OwnerRequestLane {
     const pending = packed(id, OwnerLanePhase.PENDING);
     if (atomicsCompareExchange(this.state, 0, pending, cancelled) === pending) return true;
     const parked = packed(id, OwnerLanePhase.PARKED);
-    return atomicsCompareExchange(this.state, 0, parked, cancelled) === parked;
+    if (atomicsCompareExchange(this.state, 0, parked, cancelled) === parked) {
+      // Wake the owner doorbell so the cancelled parked waiter is pruned immediately.
+      atomicsAdd(this.doorbell, 0, 1);
+      atomicsNotify(this.doorbell, 0, 1);
+      return true;
+    }
+    return false;
   }
 }
 
@@ -254,6 +260,10 @@ export class OwnerLaneView {
   /** The pipe notices the producer has posted on its attachment port. */
   announced(): number {
     return atomicsLoad(this.words, ANNOUNCED);
+  }
+  /** True while request `id` is still in `PARKED` (not yet claimed or cancelled). */
+  isParked(id: number): boolean {
+    return atomicsLoad(this.state, 0) === packed(id, OwnerLanePhase.PARKED);
   }
   /** Park a claimed blocking request so a guest signal can cancel it cleanly (`CLAIMED -> PARKED`). */
   park(id: number): boolean {

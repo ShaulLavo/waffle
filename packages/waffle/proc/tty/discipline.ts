@@ -106,6 +106,8 @@ export class TtyDiscipline {
   private recordHead = 0;
   private readableBytes = 0;
   private outputCol = 0;
+  private _inputEpoch = 0;
+  private _termiosEpoch = 0;
   private termios: Termios = createDefaultTermios();
   private winsize: TtyWinsize = { rows: 24, cols: 80, xpixel: 0, ypixel: 0 };
 
@@ -113,6 +115,12 @@ export class TtyDiscipline {
   hadSlave = false;
   slaveHolds = 0;
 
+  get inputEpoch(): number {
+    return this._inputEpoch;
+  }
+  get termiosEpoch(): number {
+    return this._termiosEpoch;
+  }
   getTermios(): Termios {
     return cloneTermios(this.termios);
   }
@@ -120,13 +128,16 @@ export class TtyDiscipline {
     return { ...this.winsize };
   }
   setWinsize(next: TtyWinsize): boolean {
-    const changed = next.rows !== this.winsize.rows || next.cols !== this.winsize.cols;
-    this.winsize = {
-      rows: next.rows & 0xffff,
-      cols: next.cols & 0xffff,
-      xpixel: next.xpixel & 0xffff,
-      ypixel: next.ypixel & 0xffff,
-    };
+    const rows = next.rows & 0xffff;
+    const cols = next.cols & 0xffff;
+    const xpixel = next.xpixel & 0xffff;
+    const ypixel = next.ypixel & 0xffff;
+    const changed =
+      rows !== this.winsize.rows ||
+      cols !== this.winsize.cols ||
+      xpixel !== this.winsize.xpixel ||
+      ypixel !== this.winsize.ypixel;
+    this.winsize = { rows, cols, xpixel, ypixel };
     return changed;
   }
   get isCanonical(): boolean {
@@ -159,12 +170,18 @@ export class TtyDiscipline {
   /** Apply termios immediately (caller handles TCSADRAIN/TCSAFLUSH wait/flush before calling). */
   setTermiosNow(next: Termios): readonly number[] {
     const wasCanon = this.isCanonical;
+    const prevVmin = this.vmin;
+    const prevVtime = this.vtime;
     const copy = cloneTermios(next);
     // Pre-stop slices (2-4): VSUSP reports _POSIX_VDISABLE so ^Z stays an ordinary byte.
     copy.cc[TermiosCC.VSUSP] = POSIX_VDISABLE;
     this.termios = copy;
-    if (wasCanon && !this.isCanonical && this.canonLine.length > 0) {
-      this.flushCanonLineToRaw();
+    if (wasCanon !== this.isCanonical || prevVmin !== this.vmin || prevVtime !== this.vtime) {
+      this._termiosEpoch++;
+    }
+    if (wasCanon && !this.isCanonical) {
+      this.stripEofRecords();
+      this.drainCanonLineToRaw();
     }
     return this.drainIngress();
   }
@@ -218,7 +235,7 @@ export class TtyDiscipline {
     const slaveGone = this.hadSlave && this.slaveHolds === 0;
     return {
       readable: this.outputQueue.size > 0 || !this.masterOpen || slaveGone,
-      writable: this.masterOpen && this.masterIngress.space > 0,
+      writable: this.masterOpen && this.slaveHolds > 0 && this.masterIngress.space > 0,
       hangup: !this.masterOpen || slaveGone,
       nbytes: this.outputQueue.size,
     };
@@ -284,6 +301,10 @@ export class TtyDiscipline {
   /** Strict ingress-order discipline drain. Stops at the first byte that cannot commit. */
   drainIngress(): number[] {
     const signals: number[] = [];
+    if (!this.isCanonical && this.canonLine.length > 0) {
+      this.drainCanonLineToRaw();
+      if (this.canonLine.length > 0) return signals;
+    }
     while (this.masterIngress.size > 0) {
       const raw = this.masterIngress.peek();
       const step = this.tryCommitIngressByte(raw);
@@ -517,6 +538,7 @@ export class TtyDiscipline {
     if (tail && tail.kind === "line" && tail.end < tail.bytes.byteLength) {
       tail.bytes[tail.end++] = b;
       this.readableBytes++;
+      this._inputEpoch++;
       return;
     }
     const buf = new Uint8Array(RAW_CHUNK_BYTES);
@@ -524,25 +546,41 @@ export class TtyDiscipline {
     this.pushRecord({ kind: "line", bytes: buf, offset: 0, end: 1 });
   }
 
-  private flushCanonLineToRaw(): void {
+  /** Remove canonical-only EOF records when switching to raw mode, preserving all byte order. */
+  private stripEofRecords(): void {
+    if (this.readableCount === 0) return;
+    const kept: ReadableRecord[] = [];
+    for (let i = this.recordHead; i < this.records.length; i++) {
+      const rec = this.records[i]!;
+      if (rec.kind === "line") kept.push(rec);
+    }
+    this.records = kept;
+    this.recordHead = 0;
+  }
+
+  /** Move pending canonical edit bytes into readable records without dropping or overtaking bytes. */
+  private drainCanonLineToRaw(): void {
     const free = TTY_READABLE_CAP - this.readableBytes;
     if (free <= 0 || this.canonLine.length === 0) return;
     const take = Math.min(free, this.canonLine.length);
     const bytes = new Uint8Array(this.canonLine.slice(0, take));
-    this.canonLine.splice(0, take);
     const tail = this.readableCount > 0 ? this.records[this.records.length - 1] : undefined;
     if (this.readableCount >= TTY_MAX_CANON_RECORDS && tail && tail.kind === "line") {
-      const merged = new Uint8Array(tail.end - tail.offset + bytes.byteLength);
+      const existing = tail.end - tail.offset;
+      const merged = new Uint8Array(existing + bytes.byteLength);
       merged.set(tail.bytes.subarray(tail.offset, tail.end), 0);
-      merged.set(bytes, tail.end - tail.offset);
+      merged.set(bytes, existing);
       tail.bytes = merged;
       tail.offset = 0;
       tail.end = merged.byteLength;
       this.readableBytes += bytes.byteLength;
+      this._inputEpoch++;
+      this.canonLine.splice(0, take);
       return;
     }
     if (this.readableCount < TTY_MAX_CANON_RECORDS) {
       this.pushRecord({ kind: "line", bytes, offset: 0, end: bytes.byteLength });
+      this.canonLine.splice(0, take);
     }
   }
 
@@ -646,7 +684,10 @@ export class TtyDiscipline {
 
   private pushRecord(rec: ReadableRecord): void {
     this.records.push(rec);
-    if (rec.kind === "line") this.readableBytes += rec.end - rec.offset;
+    if (rec.kind === "line") {
+      this.readableBytes += rec.end - rec.offset;
+      this._inputEpoch++;
+    }
   }
 
   private popRecord(): void {

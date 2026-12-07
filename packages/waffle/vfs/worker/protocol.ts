@@ -155,6 +155,12 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly type: "setTtyTable";
+      readonly pid: number;
+      readonly buffer: SharedArrayBuffer | null;
+    }
+  | {
+      readonly id: number;
       readonly type: "exitProcess";
       readonly pid: number;
       readonly retiresChildContextKey?: bigint;

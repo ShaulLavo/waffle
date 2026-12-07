@@ -21,6 +21,7 @@ import {
 
 /** Hard cap on live PTYs per runtime root (<= 12.25 MiB worst-case owner queue memory). */
 export const MAX_PTYS = 64;
+export const MAX_TTY_GENERATION = 0xffff_ffff;
 export const TTY_MASTER_INGRESS_CAP = 65_536;
 export const TTY_READABLE_CAP = 65_536;
 export const TTY_OUTPUT_CAP = 65_536;
@@ -461,15 +462,15 @@ export class TtyTableView {
     for (;;) {
       const before = atomicsLoad(this.words, base + W_SEQ);
       if ((before & 1) !== 0) continue;
-      const generation = atomicsLoad(this.words, base + W_GENERATION);
+      const generation = atomicsLoad(this.words, base + W_GENERATION) >>> 0;
       const state = atomicsLoad(this.words, base + W_STATE);
       const masterBits = atomicsLoad(this.words, base + W_MASTER_READY);
       const masterNbytes = atomicsLoad(this.words, base + W_MASTER_NBYTES);
       const slaveBits = atomicsLoad(this.words, base + W_SLAVE_READY);
       const slaveNbytes = atomicsLoad(this.words, base + W_SLAVE_NBYTES);
-      const uid = atomicsLoad(this.words, base + W_UID);
-      const gid = atomicsLoad(this.words, base + W_GID);
-      const mode = atomicsLoad(this.words, base + W_MODE);
+      const uid = atomicsLoad(this.words, base + W_UID) >>> 0;
+      const gid = atomicsLoad(this.words, base + W_GID) >>> 0;
+      const mode = atomicsLoad(this.words, base + W_MODE) >>> 0;
       const after = atomicsLoad(this.words, base + W_SEQ);
       if (before !== after) continue;
       return {
@@ -488,7 +489,7 @@ export class TtyTableView {
   }
   readiness(slot: number, expectedGeneration: number, role: TtyRole): Readiness {
     const snap = this.readSlot(slot);
-    if (!snap.live || snap.generation !== expectedGeneration) return DEAD_READINESS;
+    if (!snap.live || snap.generation !== expectedGeneration >>> 0) return DEAD_READINESS;
     return role === "master" ? snap.master : snap.slave;
   }
 }

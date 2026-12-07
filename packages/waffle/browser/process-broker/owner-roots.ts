@@ -10,6 +10,7 @@ import type {
   PipeSharedHandle,
 } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
+import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import {
   ownerAttachmentPort,
@@ -395,6 +396,10 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
+    const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
+    if (data?.ttyTable?.buffer) {
+      this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
+    }
     const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
       this.deliverTerminalSignal(transport.pid, targets, signal),
     );
@@ -462,7 +467,13 @@ export class OwnerRoots {
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
-    return this.host.registerImage(root.key, transport, filesystem, "guest");
+    const registered = this.host.registerImage(root.key, transport, filesystem, "guest");
+    for (const resource of transport.resources) {
+      if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined) {
+        this.ttyTransferRoots.delete(resource.transferId);
+      }
+    }
+    return registered;
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
@@ -479,6 +490,7 @@ export class OwnerRoots {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
     root.unregisterTerminalSignals();
+    this.broker.options.filesystem.setTtyTable?.(root.template.pid, null);
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);

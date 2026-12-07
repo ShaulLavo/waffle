@@ -72,6 +72,7 @@ const imports = `
   (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $fd_fdstat_set_flags (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
@@ -210,17 +211,22 @@ function buildDuplex(): Record<string, string> {
       ]),
     )
     .add("input", "hi\x7fo\n")
-    .add("bang", "!");
+    .add("bang", "!")
+    .add("pts0", "dev/pts/0");
   const parent = moduleWat(
     parentStrings,
     "(local $p0 i32) (local $p1 i32) (local $master i32) (local $slave i32) (local $pid i32) (local $got i32) (local $err i32) (local $hasOk i32) (local $i i32)",
     `
     (drop (call $setsid))
+    ;; Before opening master: stat("/dev/pts/0") -> ENOENT (44)
+    (call $rec (call $path_filestat_get (i32.const 3) (i32.const 0) ${parentStrings.ref("pts0")} (i32.const 18000)))
     (if (call $pipe (i32.const 16384)) (then unreachable))
     (local.set $p0 (i32.load (i32.const 16384)))
     (local.set $p1 (i32.load (i32.const 16388)))
     (if (call $tty_openpt (i32.const 0) (i32.const 16392)) (then unreachable))
     (local.set $master (i32.load (i32.const 16392)))
+    ;; While master is live: stat("/dev/pts/0") -> SUCCESS (0)
+    (call $rec (call $path_filestat_get (i32.const 3) (i32.const 0) ${parentStrings.ref("pts0")} (i32.const 18000)))
     (i32.store (i32.const 16400) (i32.const 0))
     (if (call $tty_ioctl (local.get $master) (i32.const ${TtyIoctl.TIOCSPTLCK}) (i32.const 16400))
       (then unreachable))
@@ -281,6 +287,8 @@ function buildDuplex(): Record<string, string> {
     (drop (call $fd_close (local.get $slave)))
     (drop (call $fd_close (local.get $master)))
     (call $rec (call $interrupted))
+    ;; After master closes: stat("/dev/pts/0") -> ENOENT (44)
+    (call $rec (call $path_filestat_get (i32.const 3) (i32.const 0) ${parentStrings.ref("pts0")} (i32.const 18000)))
     (drop (call $fd_close (local.get $p0)))
     (call $emit)`,
   );

@@ -839,9 +839,18 @@ export class ProcessABI {
     }
     if (req === TtyIoctl.TIOCGPTPEER) {
       const flags = argPtr | 0;
+      if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
+      const cell = endpoint.allocatePeerFdflags(flags);
       const reply = endpoint.ioctl(req, flags);
       if (reply.result < 0) return reply.result;
-      const peer = endpoint.wrapPeer(decodeTtyEndpointReply(reply.payload), flags);
+      const info = decodeTtyEndpointReply(reply.payload);
+      let peer: TtyEndpoint;
+      try {
+        peer = endpoint.wrapPeer(info, flags, cell);
+      } catch (error) {
+        endpoint.closePeer(info.endpointId);
+        throw error;
+      }
       return this.installTtyDescriptor(peer, flags);
     }
     if (isTtyIntArgIoctl(req)) return endpoint.ioctl(req, argPtr | 0).result;

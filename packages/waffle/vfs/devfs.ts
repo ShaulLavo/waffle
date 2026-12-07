@@ -1,3 +1,4 @@
+import { MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
@@ -109,9 +110,39 @@ const STATIC_BY_INO = new Map<InodeId, StaticDevEntry>(
 
 const PTS_NAME_BYTES = utf8Encoder.encode("pts");
 
+interface PtsBinding {
+  readonly ptsId: number;
+  readonly generation: bigint;
+}
+
+/** Bijective stateless packing of (generation, ptsId) into an InodeId (zero map growth). */
+function encodePtsIno(ptsId: number, generation: bigint): InodeId {
+  return (generation << 32n) | BigInt(ptsId);
+}
+
+function decodePtsIno(ino: InodeId): PtsBinding | undefined {
+  const generation = ino >> 32n;
+  if (generation <= 0n) return undefined;
+  const ptsId = Number(ino & 0xffff_ffffn);
+  if (ptsId < 0 || ptsId >= MAX_PTYS) return undefined;
+  return { ptsId, generation };
+}
+
+function parsePtsSlotName(name: Uint8Array): number | undefined {
+  if (name.byteLength === 0 || name.byteLength > 2) return undefined;
+  if (name.byteLength === 2 && name[0] === 0x30) return undefined;
+  let value = 0;
+  for (let i = 0; i < name.byteLength; i++) {
+    const ch = name[i]!;
+    if (ch < 0x30 || ch > 0x39) return undefined;
+    value = value * 10 + (ch - 0x30);
+  }
+  return value < MAX_PTYS ? value : undefined;
+}
+
 let nextDevfsId = 1;
 
-/** Virtual /dev filesystem: null, zero, urandom, and static /dev/{ptmx,pts,tty} nodes. */
+/** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
 export class DevfsDriver implements FilesystemDriver {
   readonly kind = "devfs" as const;
   readonly volumeId: VolumeId;
@@ -121,35 +152,92 @@ export class DevfsDriver implements FilesystemDriver {
 
   private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly dirCursors = new RetainedDirCursorTable();
+  private readonly resolveTtyTable: (context: CallerContext) => TtyTableView | undefined;
 
   constructor(
     options: {
       readonly volumeId?: VolumeId;
       readonly devId?: bigint;
+      readonly ttyTable?:
+        | SharedArrayBuffer
+        | ((context: CallerContext) => TtyTableView | undefined);
     } = {},
   ) {
     const seq = nextDevfsId++;
     this.volumeId = options.volumeId ?? `devfs-${seq}`;
     this.devId = options.devId ?? 0x4000n + BigInt(seq);
+    if (typeof options.ttyTable === "function") {
+      this.resolveTtyTable = options.ttyTable;
+    } else if (options.ttyTable) {
+      const fixed = new TtyTableView(options.ttyTable);
+      this.resolveTtyTable = () => fixed;
+    } else {
+      this.resolveTtyTable = () => undefined;
+    }
   }
 
   async lookup(
-    _context: CallerContext,
+    context: CallerContext,
     directory: InodeId,
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
     if (directory === INO_ROOT) return this.lookupRoot(name);
-    if (directory === INO_PTS_DIR) return undefined;
+    if (directory === INO_PTS_DIR) return this.lookupPts(context, name);
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
 
-  async getattr(_context: CallerContext, inode: InodeId): Promise<InodeRecord> {
+  async getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord> {
     if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
     if (def) {
       return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
     }
+    const pts = decodePtsIno(inode);
+    if (pts) return this.getattrPts(context, inode, pts);
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
+  }
+
+  private lookupPts(context: CallerContext, name: Uint8Array): LookupResult | undefined {
+    const slot = parsePtsSlotName(name);
+    if (slot === undefined) return undefined;
+    const view = this.resolveTtyTable(context);
+    if (!view) return undefined;
+    const info = view.readSlot(slot);
+    if (!info.openable || info.generation === 0) return undefined;
+    const gen = BigInt(info.generation);
+    const ino = encodePtsIno(slot, gen);
+    return {
+      inode: this.makeRecord(
+        ino,
+        "device",
+        info.mode,
+        info.uid,
+        info.gid,
+        1n,
+        gen,
+        `pts:${slot}:${info.generation}`,
+      ),
+      entryVersion: `dev:pts:${slot}:${info.generation}`,
+    };
+  }
+
+  private getattrPts(context: CallerContext, inode: InodeId, pts: PtsBinding): InodeRecord {
+    const view = this.resolveTtyTable(context);
+    if (!view) throw new VfsErrnoError(Errno.ENOENT, "PTY slave does not exist");
+    const info = view.readSlot(pts.ptsId);
+    if (!info.openable || BigInt(info.generation) !== pts.generation) {
+      throw new VfsErrnoError(Errno.ENOENT, "PTY slave generation is no longer openable");
+    }
+    return this.makeRecord(
+      inode,
+      "device",
+      info.mode,
+      info.uid,
+      info.gid,
+      1n,
+      pts.generation,
+      `pts:${pts.ptsId}:${info.generation}`,
+    );
   }
 
   async readlink(): Promise<ReadlinkResult> {
@@ -175,14 +263,14 @@ export class DevfsDriver implements FilesystemDriver {
       fillRandomBounded(into);
       return into.byteLength;
     }
-    throw new VfsErrnoError(Errno.EINVAL, "Device requires open resource handle");
+    throw new VfsErrnoError(Errno.EINVAL, "Character device requires TTY transport");
   }
 
   async writeDevice(_context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number> {
     if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM) {
       return bytes.byteLength;
     }
-    throw new VfsErrnoError(Errno.EINVAL, "Device requires open resource handle");
+    throw new VfsErrnoError(Errno.EINVAL, "Character device requires TTY transport");
   }
 
   async readDirectory(

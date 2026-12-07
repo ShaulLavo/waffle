@@ -7,7 +7,8 @@ import type { CallerContext } from "../../vfs/types.js";
 import { controlLoad } from "../control.js";
 import { directoryState, wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
-import { readOutcome } from "../outcome.js";
+import { claimOutcome, readOutcome } from "../outcome.js";
+import { failures } from "../start-errno.js";
 import {
   attachPipePublicationRegistry,
   type PipePublicationRegistryHandle,
@@ -305,6 +306,8 @@ export class ProcessOwnerService {
           message.doorbell,
           (key, request) => this.serve(key, request),
           this.tick,
+          undefined,
+          () => this.pruneCancelledTtyWaiters(),
         );
         return;
       case "kernel":
@@ -343,6 +346,7 @@ export class ProcessOwnerService {
             }
           },
           allocateTransferId: () => this.nextTtyTransferId++,
+          resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
         });
         const root: OwnerRoot = {
           key: message.key,
@@ -443,19 +447,55 @@ export class ProcessOwnerService {
       lane,
       retired: false,
     };
+    if (message.ttyTransfers && !this.adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+      return;
+    }
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
-    if (message.ttyTransfers) {
-      for (const transferId of message.ttyTransfers) {
-        try {
-          root.ttys.adoptTransfer(message.key, transferId);
-        } catch {
-          /* Stale or already-released transfer does not prevent registration. */
-        }
-      }
-    }
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane);
+  }
+
+  private adoptImageTtyTransfers(
+    root: OwnerRoot,
+    image: OwnerImage,
+    transferIds: readonly number[],
+  ): boolean {
+    try {
+      for (const transferId of transferIds) root.ttys.adoptTransfer(image.key, transferId);
+      return true;
+    } catch {
+      root.ttys.retireImage(image.key);
+      for (const transferId of transferIds) root.ttys.releaseTransfer(transferId);
+      this.failRejectedImage(image);
+      return false;
+    }
+  }
+
+  private failRejectedImage(image: OwnerImage): void {
+    image.retired = true;
+    try {
+      const outcome = directoryState(image.handle).signals.outcome;
+      try {
+        claimOutcome(
+          outcome,
+          { kind: "start-failed", code: failures.EIO.code },
+          undefined,
+          "TTY transfer adoption failed",
+        );
+      } catch {
+        claimOutcome(outcome, { kind: "signaled", code: Signal.SIGKILL });
+      }
+      wakeDirectory(image.handle.directory);
+    } catch {
+      /* Process row already collected or invalid. */
+    }
+  }
+
+  private pruneCancelledTtyWaiters(): void {
+    for (const root of this.roots.values()) {
+      if (root.ttys.parkedWaiterCount > 0) root.ttys.pruneCancelledWaiters();
+    }
   }
 
   private handleTtyRetainTransfer(
@@ -827,6 +867,7 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TTY_CLOSE:
           emitRefused = false;
           isTtyOp = true;
+          this.ttyCallerOf(image);
           image.root.ttys.closeHold(image.key, frame.endpointId);
           result = 0;
           break;
@@ -847,7 +888,32 @@ export class ProcessOwnerService {
     wakeDirectory(image.handle.directory);
   }
 
+  private isImageCurrent(image: OwnerImage): boolean {
+    if (image.retired || this.faulted || !this.live(image.root)) return false;
+    try {
+      const state = directoryState(image.handle);
+      return (
+        controlLoad(state.imageAdmission) === image.generation &&
+        readOutcome(state.signals.outcome) === null
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveLiveTtyCaller(imageKey: number): TtyCaller | undefined {
+    const image = this.images.get(imageKey);
+    if (!image || !this.isImageCurrent(image)) return undefined;
+    try {
+      return this.ttyCallerOf(image);
+    } catch {
+      return undefined;
+    }
+  }
+
   private ttyCallerOf(image: OwnerImage): TtyCaller {
+    if (!this.isImageCurrent(image))
+      throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
     const member = readOwnerCallerMembership(image.handle);
     if (readOutcome(member.row.signals.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
@@ -866,8 +932,11 @@ export class ProcessOwnerService {
     return {
       onPark: () => {
         lane.park(id);
+        // Wake the waiting guest so a signal that raced CLAIMED retries cancellation on PARKED.
+        wakeDirectory(image.handle.directory);
       },
-      tryClaim: () => !this.faulted && !image.retired && lane.claimParked(id),
+      isCancelled: () => this.faulted || !this.isImageCurrent(image) || !lane.isParked(id),
+      tryClaim: () => !this.faulted && this.isImageCurrent(image) && lane.claimParked(id),
       complete: (result, payload) => {
         if (this.faulted) return;
         lane.complete(id, result, payload ?? EMPTY_TTY_REPLY);

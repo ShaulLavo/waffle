@@ -69,8 +69,8 @@ function expectEqual(found: string[], label: string, actual: unknown, expected: 
 
 export function ttyFailures(reports: TtyReports): string[] {
   const found: string[] = [];
-  // duplex: [masterKind=2, slaveKind=2, hasOk=1, rawByte=33('!'), rows=42, cols=132, sigwinch=28, childExit=0, sighup=1]
-  expectEqual(found, "duplex", reports[TTY.duplex], [2, 2, 1, 33, 42, 132, 28, 0, 1]);
+  // duplex: [ptsBefore=44(ENOENT), ptsLive=0, masterKind=2, slaveKind=2, hasOk=1, rawByte=33('!'), rows=42, cols=132, sigwinch=28, childExit=0, sighup=1, ptsAfter=44(ENOENT)]
+  expectEqual(found, "duplex", reports[TTY.duplex], [44, 0, 2, 2, 1, 33, 42, 132, 28, 0, 1, 44]);
   // ctrlc: [err=27(EINTR), sig=2(SIGINT), ioctlRc=0, firstByte=111('o'), childExit=0]
   expectEqual(found, "ctrlc", reports[TTY.ctrlc], [27, 2, 0, 111, 0]);
   // grandchild: [inheritedFlags=4, badExec=-44(ENOENT), cloexecErr=8(EBADF), afterFlags=0, 'g'=103, '\r'=13, childExit=0, eioErr=29(EIO)]

@@ -1,6 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
+import { TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -161,6 +162,7 @@ export class VfsKernelWorkerHost {
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
+  private readonly ttyTables = new Map<number, TtyTableView>();
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -407,7 +409,12 @@ export class VfsKernelWorkerHost {
       case "publishProcess":
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
+      case "setTtyTable":
+        if (req.buffer) this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
+        else this.ttyTables.delete(req.pid);
+        return { response: { id: req.id, ok: true } };
       case "exitProcess":
+        this.ttyTables.delete(req.pid);
         await this.spawns.handle(req, 0);
         // The acknowledgement proves no request of the process can still write its lanes.
         await this.dispatcher.processExitSettled(req.pid);
@@ -764,7 +771,7 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver();
+          : new DevfsDriver({ ttyTable: (caller) => this.resolveTtyTable(caller) });
       return this.engine.mount({
         at: spec.at,
         driver,
@@ -773,6 +780,21 @@ export class VfsKernelWorkerHost {
       });
     }
     return this.mountDiskfs(spec, config);
+  }
+
+  private resolveTtyTable(caller: CallerContext): TtyTableView | undefined {
+    let pid = caller.pid;
+    for (let depth = 0; depth < 64 && pid > 0; depth++) {
+      const table = this.ttyTables.get(pid);
+      if (table) return table;
+      const proc = this.processTable.getProcess(pid);
+      if (!proc || proc.ppid <= 0 || proc.ppid === pid) break;
+      pid = proc.ppid;
+    }
+    if (this.ttyTables.size === 1) {
+      return this.ttyTables.values().next().value;
+    }
+    return undefined;
   }
 
   private async mountDiskfs(

@@ -9,6 +9,7 @@ import {
   ENOSPC,
   ENOTTY,
   EPERM,
+  ESRCH,
 } from "../core/control/errno.ts";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
@@ -22,6 +23,7 @@ import {
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
 } from "../proc/owner/request-codec.js";
+import { readOutcome } from "../proc/outcome.js";
 import { controlStore } from "../proc/control.js";
 import {
   createSignalState,
@@ -30,11 +32,17 @@ import {
   SIGNAL_PENDING,
   SignalDisposition,
 } from "../proc/signals.js";
-import { TtyController, type TtyCaller, type TtyParkContext } from "../proc/tty/controller.js";
+import {
+  TtyController,
+  type TtyCaller,
+  type TtyControllerHost,
+  type TtyParkContext,
+} from "../proc/tty/controller.js";
 import { runOwnerTtyLaneBlocking } from "../proc/tty/client.js";
 import {
   createOwnerTtyTransport,
   decodeTtyEndpointReply,
+  TTY_WRITE_MAX_BYTES,
   TtyEndpoint,
   type OwnerTtyRequestReply,
 } from "../proc/tty/endpoint.js";
@@ -46,6 +54,7 @@ import {
   encodeTermios,
   encodeWinsize,
   MAX_PTYS,
+  MAX_TTY_GENERATION,
   TERMIOS_BYTES,
   TermiosCC,
   TermiosLFlag,
@@ -54,6 +63,8 @@ import {
   TtyOpenFlag,
   TtyTableView,
 } from "../proc/tty/table.js";
+import { DevfsDriver } from "../vfs/devfs.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
@@ -837,6 +848,531 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect((await call(encodeOwnerTtyClose(slave.endpointId))).result).toBe(0);
       expect((await call(encodeOwnerTtyClose(master.endpointId))).result).toBe(0);
       expect(errors).toEqual([]);
+    } finally {
+      service.handle({ type: "retire-image", key: 2 });
+      service.handle({ type: "release-root", key: 1 });
+      service.stop();
+    }
+  });
+
+  test("non-reentrant wakeWaiters: completing parked TCSETSW never drops a second image's parked canonical read", () => {
+    const { controller } = makeController();
+    const c1 = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
+    const c2 = makeCaller({ imageKey: 2, pid: 101, logicalPid: 101, pgid: 100, sid: 100 });
+
+    const m = controller.openPtmx(c1, 0);
+    controller.ioctl(c1, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const s1 = controller.openPeerByMaster(c1, m.endpointId, 0);
+    const s2 = controller.openSlaveBySlot(c2, m.slot, m.generation, TtyOpenFlag.NOCTTY);
+
+    // Queue 1 output byte so TCSETSW parks
+    expect(controller.write(c1, s1.endpointId, enc.encode("x"), true)).toEqual({
+      kind: "done",
+      result: 1,
+    });
+    const next = createDefaultTermios();
+    next.lflag &= ~TermiosLFlag.ECHO;
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(next, tb);
+
+    const drainPark = makeParkHarness();
+    expect(controller.ioctl(c1, s1.endpointId, TtyIoctl.TCSETSW, 0, tb, drainPark.park)).toEqual({
+      kind: "parked",
+    });
+
+    // Park a canonical read from image 2 RIGHT AFTER the parked TCSETSW
+    const readPark = makeParkHarness();
+    expect(controller.read(c2, s2.endpointId, 32, false, readPark.park)).toEqual({
+      kind: "parked",
+    });
+
+    // Drain output -> TCSETSW completes, and image 2's reader stays parked (not dropped!)
+    expect(controller.read(c1, m.endpointId, 16, true)).toMatchObject({ kind: "done", result: 1 });
+    expect(drainPark.completed).toEqual({ result: 0, payload: undefined });
+    expect(readPark.completed).toBeUndefined();
+
+    // Now write a full line -> image 2's parked read completes with "hello\n"!
+    expect(controller.write(c1, m.endpointId, enc.encode("hello\n"), true)).toEqual({
+      kind: "done",
+      result: 6,
+    });
+    expect(readPark.completed?.result).toBe(6);
+    expect(dec.decode(readPark.completed?.payload)).toBe("hello\n");
+    controller.dispose();
+  });
+
+  test("session authorization separates foreign-session mutations, rechecks parked waiters on resume, and rejects hung-up TIOCSCTTY", () => {
+    const liveCallers = new Map<number, TtyCaller>();
+    const tableBuf = allocateTtyTable();
+    const signals: { kind: string; sid: number; pgid?: number; signal: number }[] = [];
+    const host: TtyControllerHost = {
+      signalGroup(sid, pgid, signal) {
+        signals.push({ kind: "group", sid, pgid, signal });
+      },
+      signalSessionLeader(sid, signal) {
+        signals.push({ kind: "leader", sid, signal });
+      },
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      resolveCaller: (imageKey) => liveCallers.get(imageKey),
+    };
+    const controller = new TtyController(tableBuf, host);
+    const leader = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
+    const child = makeCaller({ imageKey: 2, pid: 101, logicalPid: 101, pgid: 101, sid: 100 });
+    const foreign = makeCaller({ imageKey: 3, pid: 200, logicalPid: 200, pgid: 200, sid: 200 });
+    liveCallers.set(1, leader);
+    liveCallers.set(2, child);
+    liveCallers.set(3, foreign);
+
+    const m = controller.openPtmx(leader, 0);
+    controller.ioctl(leader, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+
+    // Unattached peer setup (O_NOCTTY when pair.sid === 0) succeeds!
+    const unattached = controller.openPeerByMaster(leader, m.endpointId, TtyOpenFlag.NOCTTY);
+    const ws = new Uint8Array(8);
+    encodeWinsize({ rows: 30, cols: 100, xpixel: 10, ypixel: 20 }, ws);
+    expect(controller.ioctl(leader, unattached.endpointId, TtyIoctl.TIOCSWINSZ, 0, ws)).toEqual({
+      kind: "done",
+      result: 0,
+    });
+
+    // Attach to session 100 -> pixel-only winsize change sends SIGWINCH
+    expect(
+      controller.ioctl(leader, unattached.endpointId, TtyIoctl.TIOCSCTTY, 0, new Uint8Array(0)),
+    ).toEqual({ kind: "done", result: 0 });
+    encodeWinsize({ rows: 30, cols: 100, xpixel: 999, ypixel: 20 }, ws);
+    expect(controller.ioctl(leader, unattached.endpointId, TtyIoctl.TIOCSWINSZ, 0, ws)).toEqual({
+      kind: "done",
+      result: 0,
+    });
+    expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGWINCH }]);
+
+    // Foreign-session slave opened with O_NOCTTY is rejected with EPERM on mutations!
+    const fSlave = controller.openSlaveBySlot(foreign, m.slot, m.generation, TtyOpenFlag.NOCTTY);
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(createDefaultTermios(), tb);
+    for (const req of [
+      () => controller.ioctl(foreign, fSlave.endpointId, TtyIoctl.TCSETS, 0, tb),
+      () => controller.ioctl(foreign, fSlave.endpointId, TtyIoctl.TIOCSWINSZ, 0, ws),
+      () =>
+        controller.ioctl(
+          foreign,
+          fSlave.endpointId,
+          TtyIoctl.TCFLSH,
+          TtyFlushSelector.TCIFLUSH,
+          new Uint8Array(0),
+        ),
+      () => controller.ioctl(foreign, fSlave.endpointId, TtyIoctl.TCSBRK, 0, new Uint8Array(0)),
+    ]) {
+      try {
+        req();
+        throw new Error("expected EPERM");
+      } catch (e) {
+        expect((e as ProcessError).errno).toBe(EPERM);
+      }
+    }
+
+    // Parked foreground read rechecks foreground pgid when TIOCSPGRP moves foreground to child (101)!
+    controller.onSpawnProcess(leader.logicalPid, child.logicalPid, false);
+    const oldFgRead = makeParkHarness();
+    expect(controller.read(leader, unattached.endpointId, 32, false, oldFgRead.park)).toEqual({
+      kind: "parked",
+    });
+    expect(
+      controller.ioctl(leader, unattached.endpointId, TtyIoctl.TIOCSPGRP, 101, new Uint8Array(0)),
+    ).toEqual({ kind: "done", result: 0 });
+    // Old foreground reader wakes with -EIO and does NOT consume input written for pgid 101!
+    expect(oldFgRead.completed).toEqual({ result: -EIO, payload: undefined });
+    expect(controller.write(leader, m.endpointId, enc.encode("for-child\n"), true)).toEqual({
+      kind: "done",
+      result: 10,
+    });
+    const childSlave = controller.openSlaveBySlot(child, m.slot, m.generation, TtyOpenFlag.NOCTTY);
+    const childRead = controller.read(child, childSlave.endpointId, 32, true);
+    expect(childRead.kind).toBe("done");
+    expect(childRead.kind === "done" && dec.decode(childRead.payload)).toBe("for-child\n");
+
+    // Closing master -> hung-up slave is rejected by TIOCSCTTY with EIO and does not block acquiring a live terminal!
+    controller.closeHold(leader.imageKey, m.endpointId);
+    try {
+      controller.ioctl(foreign, fSlave.endpointId, TtyIoctl.TIOCSCTTY, 0, new Uint8Array(0));
+      throw new Error("expected EIO");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(EIO);
+    }
+    expect(controller.controllingSlotOf(foreign.logicalPid)).toBeUndefined();
+    const mLive = controller.openPtmx(foreign, 0);
+    controller.ioctl(foreign, mLive.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const sLive = controller.openPeerByMaster(foreign, mLive.endpointId, 0);
+    expect(controller.controllingSlotOf(foreign.logicalPid)).toBe(sLive.slot);
+    controller.dispose();
+  });
+
+  test("unrelated slave output does not restart raw inter-byte VTIME timer, and termios change invalidates old timer", () => {
+    let nextTimerId = 1;
+    const timers = new Map<number, () => void>();
+    const cleared: number[] = [];
+    const tableBuf = allocateTtyTable();
+    const controller = new TtyController(tableBuf, {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      setTimeout: (cb) => {
+        const id = nextTimerId++;
+        timers.set(id, cb);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeout: (handle) => {
+        const id = handle as unknown as number;
+        cleared.push(id);
+        timers.delete(id);
+      },
+    });
+    const c = makeCaller();
+    const m = controller.openPtmx(c, 0);
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const s = controller.openPeerByMaster(c, m.endpointId, 0);
+
+    const raw = createDefaultTermios();
+    raw.lflag &= ~(TermiosLFlag.ICANON | TermiosLFlag.ECHO);
+    raw.cc[TermiosCC.VMIN] = 4;
+    raw.cc[TermiosCC.VTIME] = 2;
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(raw, tb);
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+
+    const p = makeParkHarness();
+    expect(controller.read(c, s.endpointId, 16, false, p.park)).toEqual({ kind: "parked" });
+    expect(timers.size).toBe(0);
+
+    // First input byte arms timer #1
+    controller.write(c, m.endpointId, enc.encode("a"), true);
+    expect(Array.from(timers.keys())).toEqual([1]);
+
+    // Unrelated slave output write must NOT clear or rearm timer #1!
+    controller.write(c, s.endpointId, enc.encode("output"), true);
+    expect(Array.from(timers.keys())).toEqual([1]);
+    expect(cleared).toEqual([]);
+
+    // Second input byte resets inter-byte timer (#1 cleared -> #2 armed)
+    controller.write(c, m.endpointId, enc.encode("b"), true);
+    expect(Array.from(timers.keys())).toEqual([2]);
+    expect(cleared).toEqual([1]);
+
+    // Changing termios back to canonical invalidates timer #2 immediately
+    const canon = createDefaultTermios();
+    encodeTermios(canon, tb);
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+    expect(timers.size).toBe(0);
+    expect(cleared).toEqual([1, 2]);
+    controller.dispose();
+  });
+
+  test("failed fdflags allocation leaves no leaked slot or ctty, and ordinary 64 KiB writes succeed as partial writes", () => {
+    const { tableBuf, controller } = makeController();
+    const c = makeCaller();
+    const view = new TtyTableView(tableBuf);
+
+    // Transport whose allocator always refuses control memory
+    const failingTransport = createOwnerTtyTransport(
+      view,
+      (body) => {
+        // Should NEVER be reached because fdflags pre-allocates before sending open!
+        void body;
+        throw new Error("owner should not be called when fdflags allocation fails");
+      },
+      () => {
+        throw new RangeError("control budget exhausted");
+      },
+    );
+    expect(() => failingTransport.openpt(0)).toThrow(RangeError);
+    expect(controller.liveCount).toBe(0);
+    expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined();
+
+    // Ordinary 64 KiB write through TtyEndpoint caps cleanly at TTY_WRITE_MAX_BYTES (65525)
+    const { descriptors, abi } = createDirectAbi(controller, tableBuf, c);
+    const okMem = abi.imports.tty_openpt!(0, 1024);
+    expect(okMem).toBe(0);
+    const mFd = 0; // first added fd in fresh DescriptorTable
+    const mEntry = descriptors.get(mFd)!;
+    const master = mEntry.resource as TtyEndpoint;
+    expect(master.ioctl(TtyIoctl.TIOCSPTLCK, 0).result).toBe(0);
+    const peerReply = master.ioctl(TtyIoctl.TIOCGPTPEER, 0);
+    expect(peerReply.result).toBe(0);
+    const slave = master.wrapPeer(decodeTtyEndpointReply(peerReply.payload), 0);
+
+    // Write 65,536 bytes (full 64 KiB) to slave -> returns partial write of 65,525 bytes (not -E2BIG!)
+    const big = new Uint8Array(65_536).fill(0x5a);
+    const written = slave.tryWrite([big]);
+    expect(written).toBe(TTY_WRITE_MAX_BYTES);
+    expect(written).toBe(65_525);
+    slave.close();
+    descriptors.dispose();
+    controller.dispose();
+  });
+
+  test("cancelled parked write is pruned immediately without waiting for I/O readiness", () => {
+    const { controller } = makeController();
+    const c = makeCaller();
+    const m = controller.openPtmx(c, 0);
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const s = controller.openPeerByMaster(c, m.endpointId, 0);
+
+    // Fill output queue so slave write parks with a copied payload
+    expect(controller.write(c, s.endpointId, new Uint8Array(65_536).fill(0x41), true)).toEqual({
+      kind: "done",
+      result: 65_536,
+    });
+    let cancelled = false;
+    const park: TtyParkContext = {
+      onPark() {},
+      tryClaim: () => !cancelled,
+      complete() {},
+      isCancelled: () => cancelled,
+    };
+    expect(controller.write(c, s.endpointId, new Uint8Array(4096).fill(0x42), false, park)).toEqual(
+      {
+        kind: "parked",
+      },
+    );
+    expect(controller.parkedWaiterCount).toBe(1);
+
+    cancelled = true;
+    controller.pruneCancelledWaiters();
+    expect(controller.parkedWaiterCount).toBe(0);
+
+    // Also prove CLAIMED -> PARKED signal race: first cancel sees CLAIMED (returns false),
+    // owner transitions CLAIMED -> PARKED and bumps wake, second iteration cancels PARKED -> EINTR!
+    const raceArea = allocateOwnerRequestArea();
+    const raceDoorbell = new SharedArrayBuffer(4);
+    const raceFault = new SharedArrayBuffer(4);
+    const raceGuest = new OwnerRequestLane(raceArea, raceDoorbell);
+    const raceOwner = new OwnerLaneView(raceArea);
+    const raceTransport = createWorkerProcessTransport({ capacity: 4 });
+    const raceState = workerProcessState(raceTransport);
+    setSignalDisposition(raceState.signals.signalState, Signal.SIGINT, SignalDisposition.HANDLE);
+    controlStore(
+      raceState.signals.signalState,
+      Signal.SIGINT,
+      SignalDisposition.HANDLE | SIGNAL_PENDING,
+    );
+    controlStore(raceState.signals.interrupt, 0, 1);
+
+    let cancelCalls = 0;
+    const raceLane = {
+      checkIdle: () => raceGuest.checkIdle(),
+      publish: (body: Uint8Array) => {
+        const id = raceGuest.publish(body);
+        // Simulate owner immediately claiming PENDING -> CLAIMED before guest tries to cancel!
+        expect(raceOwner.claim()).toBeDefined();
+        return id;
+      },
+      result: (id: number) => raceGuest.result(id),
+      reply: (id: number) => raceGuest.reply(id),
+      cancel: (id: number) => {
+        cancelCalls++;
+        const ok = raceGuest.cancel(id);
+        if (cancelCalls === 1) {
+          // First cancel observed CLAIMED and returned false; now owner parks and bumps wake!
+          expect(ok).toBe(false);
+          expect(raceOwner.park(id)).toBe(true);
+          Atomics.add(raceState.wake, 0, 1);
+        }
+        return ok;
+      },
+    };
+    try {
+      runOwnerTtyLaneBlocking(
+        {
+          owner: {
+            lane: raceArea.lane,
+            body: raceArea.body,
+            doorbell: raceDoorbell,
+            fault: raceFault,
+            attachments: { postMessage() {} },
+          },
+          lane: raceLane,
+          admission: raceState.imageAdmission,
+          generation: raceTransport.generation,
+          wake: raceState.wake,
+          signals: raceState.signals,
+          checkAlive() {},
+        },
+        encodeOwnerTtyRead(1, 16, false),
+        true,
+      );
+      throw new Error("expected EINTR");
+    } catch (e) {
+      expect(e).toBeInstanceOf(ProcessError);
+      expect((e as ProcessError).errno).toBe(EINTR);
+    }
+    expect(cancelCalls).toBe(2);
+    expect(raceOwner.claimParked(1)).toBe(false);
+    controller.dispose();
+  });
+
+  test("DevfsDriver /dev/pts/N lookup and stat track live TtyTable generations and reject closed/stale slots", async () => {
+    const { tableBuf, controller } = makeController();
+    const c = makeCaller({ uid: 1000, gid: 1000 });
+    const devfs = new DevfsDriver({ ttyTable: tableBuf });
+    const ctx = { pid: 1, uid: 1000, gid: 1000, umask: 0o022 };
+    const ptsDir = await devfs.lookup(ctx, devfs.rootInode, enc.encode("pts"));
+    expect(ptsDir).toBeDefined();
+
+    // Before open -> ENOENT (undefined lookup)
+    expect(await devfs.lookup(ctx, ptsDir!.inode.ino, enc.encode("0"))).toBeUndefined();
+
+    // Open slot 0 (generation 1) -> lookup & stat succeed with matching uid/gid/mode/deviceId
+    const m1 = controller.openPtmx(c, 0);
+    const hit1 = await devfs.lookup(ctx, ptsDir!.inode.ino, enc.encode("0"));
+    expect(hit1).toBeDefined();
+    const st1 = await devfs.getattr(ctx, hit1!.inode.ino);
+    expect(st1.kind).toBe("device");
+    expect(st1.uid).toBe(1000);
+    expect(st1.gid).toBe(1000);
+    expect(st1.mode).toBe(0o620);
+    expect(st1.deviceId).toBe("pts:0:1");
+
+    // Close master -> !openable -> lookup returns undefined and getattr on hit1 throws ENOENT
+    controller.closeHold(c.imageKey, m1.endpointId);
+    expect(await devfs.lookup(ctx, ptsDir!.inode.ino, enc.encode("0"))).toBeUndefined();
+    await expect(devfs.getattr(ctx, hit1!.inode.ino)).rejects.toThrow(VfsErrnoError);
+    try {
+      await devfs.getattr(ctx, hit1!.inode.ino);
+    } catch (e) {
+      expect((e as VfsErrnoError).errno).toBe(Errno.ENOENT);
+    }
+
+    // Reuse slot 0 (generation 2) -> stale hit1 still fails ENOENT, fresh lookup gets pts:0:2
+    const m2 = controller.openPtmx(c, 0);
+    expect(m2.generation).toBe(2);
+    await expect(devfs.getattr(ctx, hit1!.inode.ino)).rejects.toThrow(VfsErrnoError);
+    const hit2 = await devfs.lookup(ctx, ptsDir!.inode.ino, enc.encode("0"));
+    expect((await devfs.getattr(ctx, hit2!.inode.ino)).deviceId).toBe("pts:0:2");
+    controller.dispose();
+  });
+
+  test("stale imageAdmission generation, invalid transfer adoption rejection, unsigned generations, and ID exhaustion", async () => {
+    // 1. Unsigned u32 generation parity + exhaustion boundary
+    const highBuf = allocateTtyTable();
+    const highView = new TtyTableView(highBuf);
+    const highCtrl = new TtyController(highBuf, {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      initialGeneration: 0x8000_0000,
+    });
+    const c = makeCaller();
+    const highMaster = highCtrl.openPtmx(c, 0);
+    expect(highMaster.generation).toBe(0x8000_0001);
+    expect(highView.readSlot(0).generation).toBe(0x8000_0001);
+    expect(highView.readiness(0, 0x8000_0001, "slave").hangup).toBe(false);
+    highCtrl.dispose();
+
+    const exhaustedEndpoints = new TtyController(allocateTtyTable(), {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      initialEndpointId: 0xffff_ffff,
+    });
+    try {
+      exhaustedEndpoints.openPtmx(c, 0);
+      throw new Error("expected ENOSPC");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(ENOSPC);
+    }
+    exhaustedEndpoints.dispose();
+
+    const exhaustedGen = new TtyController(allocateTtyTable(), {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      initialGeneration: MAX_TTY_GENERATION,
+    });
+    try {
+      exhaustedGen.openPtmx(c, 0);
+      throw new Error("expected ENOSPC");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(ENOSPC);
+    }
+    exhaustedGen.dispose();
+
+    // 2. ProcessOwnerService: stale imageAdmission rejected on TTY ops + invalid transfer fails image outcome
+    const service = new ProcessOwnerService({ postMessage() {} });
+    const doorbell = new SharedArrayBuffer(4);
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    const registry = new PipePublicationRegistry({ processCapacity: 4, cellsPerProcess: 4 });
+    const ttyTable = allocateTtyTable();
+    service.handle({ type: "doorbell", doorbell });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: root.directory,
+      identity: root.identity,
+      pipeRegistry: registry.handle(),
+      ttyTable,
+      vfsAllocator: new SharedArrayBuffer(8),
+    });
+    const area1 = allocateOwnerRequestArea();
+    service.handle({
+      type: "image",
+      key: 2,
+      root: 1,
+      directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      generation: root.generation,
+      vfsPid: 1,
+      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      lane: area1.lane,
+      body: area1.body,
+    });
+    try {
+      const lane = new OwnerRequestLane(area1, doorbell);
+      const call = async (body: Uint8Array) => {
+        const id = lane.publish(body);
+        const deadline = performance.now() + 2000;
+        while (lane.result(id) === undefined && performance.now() < deadline) await Bun.sleep(1);
+        return lane.result(id);
+      };
+      // Advance imageAdmission past registered generation -> openpt and close return -ESRCH!
+      const state = workerProcessState(root);
+      controlStore(state.imageAdmission, 0, root.generation + 1);
+      expect(await call(encodeOwnerTtyOpenpt(0))).toBe(-ESRCH);
+      expect(await call(encodeOwnerTtyClose(1))).toBe(-ESRCH);
+
+      // Registering an image with a bogus transferId fails its shared outcome cleanly!
+      const badRoot = createWorkerProcessTransport({ capacity: 4 });
+      service.handle({
+        type: "root",
+        key: 10,
+        directory: badRoot.directory,
+        identity: badRoot.identity,
+        pipeRegistry: registry.handle(),
+        ttyTable: allocateTtyTable(),
+        vfsAllocator: new SharedArrayBuffer(8),
+      });
+      const area2 = allocateOwnerRequestArea();
+      service.handle({
+        type: "image",
+        key: 11,
+        root: 10,
+        directory: badRoot.directory,
+        slot: badRoot.slot,
+        pid: badRoot.pid,
+        generation: badRoot.generation,
+        vfsPid: 1,
+        caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+        lane: area2.lane,
+        body: area2.body,
+        ttyTransfers: [999_999],
+      });
+      expect(readOutcome(workerProcessState(badRoot).signals.outcome)?.kind).toBe("start-failed");
+      service.handle({ type: "release-root", key: 10 });
     } finally {
       service.handle({ type: "retire-image", key: 2 });
       service.handle({ type: "release-root", key: 1 });

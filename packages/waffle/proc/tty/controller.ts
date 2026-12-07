@@ -18,6 +18,7 @@ import {
   encodeTermios,
   encodeWinsize,
   MAX_PTYS,
+  MAX_TTY_GENERATION,
   TERMIOS_BYTES,
   TTY_OPEN_FLAGS_MASK,
   TtyFlowAction,
@@ -61,6 +62,11 @@ export interface TtyControllerHost {
   clearTimeout?(handle: ReturnType<typeof setTimeout>): void;
   /** Optional globally unique transfer ID allocator across roots in one owner Worker. */
   allocateTransferId?(): number;
+  /** Live caller lookup for rechecking session/pgid/liveness when a parked waiter resumes. */
+  resolveCaller?(imageKey: number): TtyCaller | undefined;
+  /** Optional initial endpoint ID / slot generation seed for deterministic boundary tests. */
+  readonly initialEndpointId?: number;
+  readonly initialGeneration?: number;
 }
 
 /**
@@ -72,6 +78,8 @@ export interface TtyParkContext {
   onPark(): void;
   tryClaim(): boolean;
   complete(result: number, payload?: Uint8Array): void;
+  /** Non-mutating check for whether the parked request was cancelled or its image retired. */
+  isCancelled?(): boolean;
 }
 
 export type TtyOpResult =
@@ -81,18 +89,22 @@ export type TtyOpResult =
 interface ReadWaiter {
   readonly kind: "read";
   readonly imageKey: number;
+  readonly caller: TtyCaller;
   readonly role: TtyRole;
   readonly maxBytes: number;
   readonly park: TtyParkContext;
   timer?: ReturnType<typeof setTimeout>;
   timerStarted: boolean;
   timerExpired: boolean;
+  lastInputEpoch: number;
+  lastTermiosEpoch: number;
   settled: boolean;
 }
 
 interface WriteWaiter {
   readonly kind: "write";
   readonly imageKey: number;
+  readonly caller: TtyCaller;
   readonly role: TtyRole;
   readonly bytes: Uint8Array;
   readonly park: TtyParkContext;
@@ -102,6 +114,8 @@ interface WriteWaiter {
 interface DrainWaiter {
   readonly kind: "drain";
   readonly imageKey: number;
+  readonly caller: TtyCaller;
+  readonly role: TtyRole;
   readonly termios?: Termios;
   readonly flushInput: boolean;
   readonly park: TtyParkContext;
@@ -109,6 +123,8 @@ interface DrainWaiter {
 }
 
 type TtyWaiter = ReadWaiter | WriteWaiter | DrainWaiter;
+
+const MAX_TTY_ENDPOINT_ID = 0xffff_ffff;
 
 interface TtyPair {
   readonly slot: number;
@@ -126,6 +142,7 @@ interface TtyPair {
   masterHolds: number;
   slaveHolds: number;
   transferHolds: number;
+  wakingWaiters: boolean;
   readonly waiters: TtyWaiter[];
 }
 
@@ -186,6 +203,10 @@ export class TtyController {
   constructor(tableBuffer: SharedArrayBuffer, host: TtyControllerHost = DEFAULT_HOST) {
     this.writer = new TtyTableWriter(tableBuffer);
     this.host = host;
+    if (host.initialEndpointId !== undefined) this.nextEndpointId = host.initialEndpointId;
+    if (host.initialGeneration !== undefined) {
+      for (let i = 0; i < MAX_PTYS; i++) this.generations[i] = host.initialGeneration;
+    }
   }
 
   get liveCount(): number {
@@ -198,9 +219,39 @@ export class TtyController {
     return this.transfers.size;
   }
 
+  /** Total parked waiters across all live PTY slots (for diagnostics & tests). */
+  get parkedWaiterCount(): number {
+    let count = 0;
+    for (let i = 0; i < MAX_PTYS; i++) count += this.slots[i]?.waiters.length ?? 0;
+    return count;
+  }
+
+  /** Prune cancelled or stale parked waiters immediately without waiting for I/O readiness. */
+  pruneCancelledWaiters(imageKey?: number): void {
+    for (let i = 0; i < MAX_PTYS; i++) {
+      const pair = this.slots[i];
+      if (!pair || pair.waiters.length === 0) continue;
+      this.pruneCancelledOnPair(pair, imageKey);
+    }
+  }
+
+  private pruneCancelledOnPair(pair: TtyPair, imageKey?: number): void {
+    for (let j = pair.waiters.length - 1; j >= 0; j--) {
+      const waiter = pair.waiters[j]!;
+      if (imageKey !== undefined && waiter.imageKey !== imageKey) continue;
+      if (!waiter.settled && waiter.park.isCancelled?.() !== true) continue;
+      this.clearWaiterTimer(waiter);
+      waiter.settled = true;
+      pair.waiters.splice(j, 1);
+    }
+  }
+
   /** Allocate a new PTY master/slave slot and grant one master hold to `caller.imageKey`. */
   openPtmx(caller: TtyCaller, flags: number): TtyEndpointDescriptor {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) throw fail(EINVAL, "invalid tty_openpt flags");
+    if (this.nextEndpointId > MAX_TTY_ENDPOINT_ID - 1) {
+      throw fail(ENOSPC, "TTY endpoint IDs exhausted");
+    }
     const slot = this.findFreeSlot();
     if (slot < 0) throw fail(ENOSPC, "no free PTY slots available");
     const generation = ++this.generations[slot]!;
@@ -222,6 +273,7 @@ export class TtyController {
       masterHolds: 0,
       slaveHolds: 0,
       transferHolds: 0,
+      wakingWaiters: false,
       waiters: [],
     };
     this.slots[slot] = pair;
@@ -419,11 +471,14 @@ export class TtyController {
     const waiter: ReadWaiter = {
       kind: "read",
       imageKey: caller.imageKey,
+      caller,
       role: entry.role,
       maxBytes,
       park,
       timerStarted: false,
       timerExpired: false,
+      lastInputEpoch: entry.pair.discipline.inputEpoch,
+      lastTermiosEpoch: entry.pair.discipline.termiosEpoch,
       settled: false,
     };
     entry.pair.waiters.push(waiter);
@@ -456,6 +511,7 @@ export class TtyController {
     entry.pair.waiters.push({
       kind: "write",
       imageKey: caller.imageKey,
+      caller,
       role: entry.role,
       bytes: bytes.slice(),
       park,
@@ -594,7 +650,7 @@ export class TtyController {
     payload: Uint8Array,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, pair);
+    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
     if (payload.byteLength < WINSIZE_BYTES) throw fail(EINVAL, "truncated winsize payload");
     const changed = pair.discipline.setWinsize(decodeWinsize(payload));
     if (changed && pair.sid > 0 && pair.foregroundPgid > 0) {
@@ -606,7 +662,7 @@ export class TtyController {
 
   private handleTcflsh(caller: TtyCaller, entry: EndpointLookup, argInt: number): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, pair);
+    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
     if (
       argInt !== TtyFlushSelector.TCIFLUSH &&
       argInt !== TtyFlushSelector.TCOFLUSH &&
@@ -626,13 +682,15 @@ export class TtyController {
     park?: TtyParkContext,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, pair);
+    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
     if (argInt !== 0 && pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) {
       if (!park) return { kind: "done", result: -EAGAIN };
       park.onPark();
       pair.waiters.push({
         kind: "drain",
         imageKey: caller.imageKey,
+        caller,
+        role: entry.role,
         flushInput: false,
         park,
         settled: false,
@@ -643,7 +701,7 @@ export class TtyController {
   }
 
   private handleTcxonc(caller: TtyCaller, entry: EndpointLookup, argInt: number): TtyOpResult {
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, entry.pair);
+    if (entry.role === "slave") this.checkSlaveMutate(caller, entry.pair);
     if (
       argInt !== TtyFlowAction.TCOOFF &&
       argInt !== TtyFlowAction.TCOON &&
@@ -687,7 +745,7 @@ export class TtyController {
     park?: TtyParkContext,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, pair);
+    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
     if (payload.byteLength < TERMIOS_BYTES) throw fail(EINVAL, "truncated termios payload");
     const next = decodeTermios(payload);
     if (drain && pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) {
@@ -696,6 +754,8 @@ export class TtyController {
       pair.waiters.push({
         kind: "drain",
         imageKey: caller.imageKey,
+        caller,
+        role: entry.role,
         termios: next,
         flushInput,
         park,
@@ -703,17 +763,19 @@ export class TtyController {
       });
       return { kind: "parked" };
     }
-    this.applyTermiosCommit(pair, next, flushInput);
+    const signals = this.applyTermiosDirect(pair, next, flushInput);
+    this.afterIoProgress(pair, signals);
     return { kind: "done", result: 0 };
   }
 
-  private applyTermiosCommit(pair: TtyPair, next: Termios, flushInput: boolean): void {
+  private applyTermiosDirect(pair: TtyPair, next: Termios, flushInput: boolean): readonly number[] {
     const signals: number[] = [];
     if (flushInput) {
       for (const s of pair.discipline.flush(TtyFlushSelector.TCIFLUSH)) signals.push(s);
     }
     for (const s of pair.discipline.setTermiosNow(next)) signals.push(s);
-    this.afterIoProgress(pair, signals);
+    this.deliverDisciplineSignals(pair, signals);
+    return signals;
   }
 
   private handleTiocspgrp(caller: TtyCaller, entry: EndpointLookup, pgid: number): TtyOpResult {
@@ -724,18 +786,23 @@ export class TtyController {
       throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
     }
     if (!Number.isInteger(pgid) || pgid <= 0) throw fail(EINVAL, "invalid process group id");
-    this.checkBackgroundMutate(caller, pair);
+    this.checkSlaveMutate(caller, pair);
     if (pair.sid !== caller.sid) throw fail(EPERM, "terminal belongs to a different session");
     if (!this.host.hasLiveGroupInSession(caller.sid, pgid)) {
       throw fail(EPERM, "target process group is not in the caller's session");
     }
     pair.foregroundPgid = pgid;
+    this.wakeWaiters(pair);
+    this.publish(pair);
     return { kind: "done", result: 0 };
   }
 
   private handleTiocsctty(caller: TtyCaller, entry: EndpointLookup): TtyOpResult {
     const pair = entry.pair;
     if (entry.role !== "slave") throw fail(EINVAL, "TIOCSCTTY requires a PTY slave descriptor");
+    if (!pair.openable || !pair.discipline.masterOpen) {
+      throw fail(EIO, "cannot attach hung-up terminal as controlling terminal");
+    }
     if (caller.logicalPid !== caller.sid) {
       throw fail(EPERM, "only a session leader can acquire a controlling terminal");
     }
@@ -837,10 +904,21 @@ export class TtyController {
     throw fail(EIO, "background process group write to controlling terminal with TOSTOP");
   }
 
+  private checkSessionForMutate(caller: TtyCaller, pair: TtyPair): void {
+    if (pair.sid > 0 && caller.sid !== pair.sid) {
+      throw fail(EPERM, "terminal belongs to a different session");
+    }
+  }
+
   private checkBackgroundMutate(caller: TtyCaller, pair: TtyPair): void {
     if (!this.isBackgroundOnCtty(caller, pair)) return;
     if (this.host.isSigttouIgnoredOrBlocked(caller)) return;
     throw fail(EIO, "background process group terminal mutation");
+  }
+
+  private checkSlaveMutate(caller: TtyCaller, pair: TtyPair): void {
+    this.checkSessionForMutate(caller, pair);
+    this.checkBackgroundMutate(caller, pair);
   }
 
   private tryWrite(
@@ -872,64 +950,97 @@ export class TtyController {
   }
 
   private wakeWaiters(pair: TtyPair): void {
-    let progressed = true;
-    while (progressed && pair.waiters.length > 0) {
-      progressed = false;
-      for (let i = 0; i < pair.waiters.length;) {
-        const waiter = pair.waiters[i]!;
-        if (waiter.settled) {
-          pair.waiters.splice(i, 1);
-          continue;
-        }
-        const advanced = this.tryAdvanceWaiter(pair, waiter);
-        if (advanced === "removed") {
-          pair.waiters.splice(i, 1);
-          progressed = true;
-          continue;
-        }
-        i++;
+    if (pair.wakingWaiters) return;
+    pair.wakingWaiters = true;
+    try {
+      let progressed = true;
+      while (progressed && pair.waiters.length > 0) {
+        progressed = this.runWaiterPass(pair);
       }
+    } finally {
+      pair.wakingWaiters = false;
     }
   }
 
-  private tryAdvanceWaiter(pair: TtyPair, waiter: TtyWaiter): "removed" | "waiting" {
+  private runWaiterPass(pair: TtyPair): boolean {
+    let progressed = false;
+    for (let i = 0; i < pair.waiters.length;) {
+      const waiter = pair.waiters[i]!;
+      const step = this.stepWaiter(pair, waiter);
+      if (step === "removed") {
+        pair.waiters.splice(i, 1);
+        progressed = true;
+        continue;
+      }
+      i++;
+    }
+    return progressed;
+  }
+
+  private stepWaiter(pair: TtyPair, waiter: TtyWaiter): "removed" | "waiting" {
+    if (waiter.settled || waiter.park.isCancelled?.() === true) {
+      this.clearWaiterTimer(waiter);
+      waiter.settled = true;
+      return "removed";
+    }
     if (waiter.kind === "drain") return this.tryAdvanceDrain(pair, waiter);
     if (waiter.kind === "write") return this.tryAdvanceWrite(pair, waiter);
     return this.tryAdvanceRead(pair, waiter);
   }
 
-  private tryAdvanceDrain(pair: TtyPair, waiter: DrainWaiter): "removed" | "waiting" {
-    if (pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) return "waiting";
-    if (!waiter.park.tryClaim()) {
-      waiter.settled = true;
-      return "removed";
+  private resolveWaiterCaller(waiter: TtyWaiter): TtyCaller | undefined {
+    if (!this.host.resolveCaller) return waiter.caller;
+    return this.host.resolveCaller(waiter.imageKey);
+  }
+
+  private checkWaiterAccess(check: () => void): number {
+    try {
+      check();
+      return 0;
+    } catch (error) {
+      return error instanceof ProcessError ? error.errno : EIO;
     }
+  }
+
+  private dropOrFailWaiter(waiter: TtyWaiter, errno?: number): "removed" {
+    this.clearWaiterTimer(waiter);
     waiter.settled = true;
-    if (waiter.termios) this.applyTermiosCommit(pair, waiter.termios, waiter.flushInput);
+    if (errno !== undefined && waiter.park.tryClaim()) {
+      waiter.park.complete(-errno);
+    }
+    return "removed";
+  }
+
+  private tryAdvanceDrain(pair: TtyPair, waiter: DrainWaiter): "removed" | "waiting" {
+    const current = this.resolveWaiterCaller(waiter);
+    if (!current) return this.dropOrFailWaiter(waiter);
+    if (waiter.role === "slave") {
+      const accessErr = this.checkWaiterAccess(() => this.checkSlaveMutate(current, pair));
+      if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
+    }
+    if (pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) return "waiting";
+    if (!waiter.park.tryClaim()) return this.dropOrFailWaiter(waiter);
+    waiter.settled = true;
+    if (waiter.termios) this.applyTermiosDirect(pair, waiter.termios, waiter.flushInput);
     waiter.park.complete(0);
     return "removed";
   }
 
   private tryAdvanceWrite(pair: TtyPair, waiter: WriteWaiter): "removed" | "waiting" {
-    if (!pair.discipline.masterOpen) {
-      if (!waiter.park.tryClaim()) {
-        waiter.settled = true;
-        return "removed";
-      }
-      waiter.settled = true;
-      waiter.park.complete(-EIO);
-      return "removed";
+    const current = this.resolveWaiterCaller(waiter);
+    if (!current) return this.dropOrFailWaiter(waiter);
+    if (waiter.role === "slave") {
+      const accessErr = this.checkWaiterAccess(() => this.checkBackgroundWrite(current, pair));
+      if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     }
+    if (!pair.discipline.masterOpen) return this.dropOrFailWaiter(waiter, EIO);
     const hasSpace =
       waiter.role === "master"
         ? pair.discipline.masterIngress.space > 0
         : pair.discipline.outputQueue.space >=
           pair.discipline.neededSlaveWriteSpace(waiter.bytes[0]!);
     if (!hasSpace) return "waiting";
-    if (!waiter.park.tryClaim()) {
-      waiter.settled = true;
-      return "removed";
-    }
+    if (!waiter.park.tryClaim()) return this.dropOrFailWaiter(waiter);
     waiter.settled = true;
     const outcome = this.tryWrite(pair, waiter.role, waiter.bytes);
     if (outcome.eio) {
@@ -942,15 +1053,17 @@ export class TtyController {
   }
 
   private tryAdvanceRead(pair: TtyPair, waiter: ReadWaiter): "removed" | "waiting" {
+    const current = this.resolveWaiterCaller(waiter);
+    if (!current) return this.dropOrFailWaiter(waiter);
+    if (waiter.role === "slave") {
+      const accessErr = this.checkWaiterAccess(() => this.checkBackgroundRead(current, pair));
+      if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
+    }
     if (!this.isReadWaiterReady(pair, waiter)) {
       this.armReadTimerIfNeeded(pair, waiter);
       return "waiting";
     }
-    if (!waiter.park.tryClaim()) {
-      this.clearWaiterTimer(waiter);
-      waiter.settled = true;
-      return "removed";
-    }
+    if (!waiter.park.tryClaim()) return this.dropOrFailWaiter(waiter);
     this.clearWaiterTimer(waiter);
     waiter.settled = true;
     const outcome =
@@ -987,15 +1100,27 @@ export class TtyController {
   /**
    * Raw-mode VTIME timer management:
    * - VMIN == 0, VTIME > 0: start timer immediately on park (return 0 if no byte arrives).
-   * - VMIN > 0, VTIME > 0: start/reset inter-byte timer once at least 1 byte has arrived.
+   * - VMIN > 0, VTIME > 0: start/reset inter-byte timer ONLY when new input bytes arrive
+   *   (never restarted by unrelated slave output writes); invalidate when termios changes.
    */
   private armReadTimerIfNeeded(pair: TtyPair, waiter: ReadWaiter): void {
-    if (waiter.role !== "slave" || pair.discipline.isCanonical) return;
-    const vtime = pair.discipline.vtime;
-    const vmin = pair.discipline.vmin;
-    if (vtime <= 0) return;
-    if (vmin > 0 && pair.discipline.fionreadBytes === 0) return;
-    if (vmin === 0 && waiter.timerStarted) return;
+    const d = pair.discipline;
+    if (waiter.role !== "slave") return;
+    if (waiter.lastTermiosEpoch !== d.termiosEpoch) {
+      this.clearWaiterTimer(waiter);
+      waiter.timerStarted = false;
+      waiter.timerExpired = false;
+      waiter.lastTermiosEpoch = d.termiosEpoch;
+    }
+    if (d.isCanonical || d.vtime <= 0) {
+      this.clearWaiterTimer(waiter);
+      waiter.timerStarted = false;
+      return;
+    }
+    if (d.vmin === 0 && waiter.timerStarted) return;
+    if (d.vmin > 0 && d.fionreadBytes === 0) return;
+    if (d.vmin > 0 && waiter.timerStarted && waiter.lastInputEpoch === d.inputEpoch) return;
+    waiter.lastInputEpoch = d.inputEpoch;
     this.clearWaiterTimer(waiter);
     waiter.timerStarted = true;
     const setTimer = this.host.setTimeout ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
@@ -1005,7 +1130,7 @@ export class TtyController {
       waiter.timerExpired = true;
       this.wakeWaiters(pair);
       this.publish(pair);
-    }, vtime * 100);
+    }, d.vtime * 100);
   }
 
   private clearWaiterTimer(waiter: TtyWaiter): void {
@@ -1112,7 +1237,9 @@ export class TtyController {
   }
 
   private findFreeSlot(): number {
-    for (let i = 0; i < MAX_PTYS; i++) if (!this.slots[i]) return i;
+    for (let i = 0; i < MAX_PTYS; i++) {
+      if (!this.slots[i] && this.generations[i]! < MAX_TTY_GENERATION) return i;
+    }
     return -1;
   }
 

@@ -1,6 +1,6 @@
 import type { Readiness, Stream } from "../../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
-import { EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
+import { E2BIG, EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
 import { ProcessError } from "../../core/control/errors.ts";
 import { allocateSharedControl } from "../../memory/control.ts";
 import {
@@ -25,6 +25,9 @@ import { TtyOpenFlag, TtyTableView, type TtyRole } from "./table.js";
 
 const TTY_FRAME_VERSION = 1;
 const TTY_FRAME_MAX_BYTES = 65_536;
+const TTY_WRITE_HEADER_BYTES = 11;
+/** Maximum payload bytes per single owner-lane TTY write frame (frame cap minus 11-byte header). */
+export const TTY_WRITE_MAX_BYTES = TTY_FRAME_MAX_BYTES - TTY_WRITE_HEADER_BYTES;
 
 export const TtyOwnerRequestKind = objectFreeze({
   TTY_OPENPT: 7,
@@ -55,7 +58,7 @@ function checkedNonNegativeU32(value: number): number {
 
 function allocTtyFrame(kind: number, bodyLen: number): { bytes: Uint8Array; view: DataView } {
   const total = 2 + bodyLen;
-  if (total > TTY_FRAME_MAX_BYTES) throw new ProcessError(7, "TTY request is too large");
+  if (total > TTY_FRAME_MAX_BYTES) throw new ProcessError(E2BIG, "TTY request is too large");
   const bytes = new Uint8ArrayConstructor(total);
   bytes[0] = TTY_FRAME_VERSION;
   bytes[1] = kind;
@@ -142,6 +145,7 @@ export interface TtyEndpointTransport {
     payload: Uint8Array,
   ): OwnerTtyRequestReply;
   close(endpointId: number): void;
+  allocateFdflags?(flags: number): SharedArrayBuffer;
   wrapEndpoint(
     info: DecodedTtyEndpoint,
     flags: number,
@@ -278,8 +282,23 @@ export class TtyEndpoint implements Stream {
     }
   }
 
-  wrapPeer(info: DecodedTtyEndpoint, flags: number): TtyEndpoint {
-    return this.transport.wrapEndpoint(info, flags);
+  allocatePeerFdflags(flags: number): SharedArrayBuffer {
+    const initial = (flags & TtyOpenFlag.NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0;
+    return this.transport.allocateFdflags
+      ? this.transport.allocateFdflags(flags)
+      : allocateTtyFdflags(initial);
+  }
+
+  wrapPeer(
+    info: DecodedTtyEndpoint,
+    flags: number,
+    fdflagsBuffer?: SharedArrayBuffer,
+  ): TtyEndpoint {
+    return this.transport.wrapEndpoint(info, flags, fdflagsBuffer);
+  }
+
+  closePeer(endpointId: number): void {
+    this.transport.close(endpointId);
   }
 
   close(): void {
@@ -307,7 +326,7 @@ export class TtyEndpoint implements Stream {
     if (this.closed) return -EBADF;
     const want = totalChunkBytes(chunks);
     if (want === 0) return 0;
-    const flat = flattenChunks(chunks, 65_536);
+    const flat = flattenChunks(chunks, TTY_WRITE_MAX_BYTES);
     try {
       return this.transport.write(this.endpointId, flat, nonBlock);
     } catch (error) {
@@ -375,6 +394,10 @@ export function createOwnerTtyTransport(
     ): TtyEndpoint;
   } = {
     table,
+    allocateFdflags(flags) {
+      const initial = (flags & TtyOpenFlag.NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0;
+      return allocateTtyFdflags(initial, allocateShared);
+    },
     wrapEndpoint(info, flags, fdflagsBuffer) {
       const initial = (flags & TtyOpenFlag.NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0;
       const cell = fdflagsBuffer ?? allocateTtyFdflags(initial, allocateShared);
@@ -389,12 +412,26 @@ export function createOwnerTtyTransport(
       );
     },
     openpt(flags) {
+      const cell = transport.allocateFdflags!(flags);
       const reply = checked(run(encodeOwnerTtyOpenpt(flags), false));
-      return transport.wrapEndpoint(decodeTtyEndpointReply(reply.payload), flags);
+      const info = decodeTtyEndpointReply(reply.payload);
+      try {
+        return transport.wrapEndpoint(info, flags, cell);
+      } catch (error) {
+        transport.close(info.endpointId);
+        throw error;
+      }
     },
     openPeer(masterEndpointId, flags) {
+      const cell = transport.allocateFdflags!(flags);
       const reply = checked(run(encodeOwnerTtyOpenPeer(masterEndpointId, flags), false));
-      return transport.wrapEndpoint(decodeTtyEndpointReply(reply.payload), flags);
+      const info = decodeTtyEndpointReply(reply.payload);
+      try {
+        return transport.wrapEndpoint(info, flags, cell);
+      } catch (error) {
+        transport.close(info.endpointId);
+        throw error;
+      }
     },
     read(endpointId, maxBytes, nonBlock) {
       return run(encodeOwnerTtyRead(endpointId, maxBytes, nonBlock), !nonBlock);

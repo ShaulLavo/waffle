@@ -409,4 +409,77 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     d2.writeMaster(new Uint8Array(TTY_MASTER_INGRESS_CAP).fill(0x61));
     expect(d2.writeMaster(new Uint8Array(1024).fill(0x61)).consumed).toBe(0);
   });
+
+  test("ICANON -> raw at full 4096 EOF-record cap and 64 KiB byte cap preserves edit bytes and order", () => {
+    // Case A: 4096 EOF records + 1 edited byte -> switching to raw strips EOF records and keeps edited byte
+    const d = openDiscipline();
+    const t = d.getTermios();
+    t.lflag &= ~TermiosLFlag.ECHO;
+    d.setTermiosNow(t);
+    const eofs = new Uint8Array(TTY_MAX_CANON_RECORDS).fill(0x04);
+    expect(d.writeMaster(eofs).consumed).toBe(TTY_MAX_CANON_RECORDS);
+    expect(d.readableCount).toBe(TTY_MAX_CANON_RECORDS);
+    expect(d.writeMaster(enc.encode("Q")).consumed).toBe(1);
+
+    const raw = d.getTermios();
+    raw.lflag &= ~TermiosLFlag.ICANON;
+    d.setTermiosNow(raw);
+    const res = d.readSlave(16);
+    expect(res.kind).toBe("data");
+    if (res.kind === "data") expect(dec.decode(res.bytes)).toBe("Q");
+
+    // Case B: 64 KiB readable byte cap full + edited byte + newer ingress -> strict FIFO order preserved
+    const d2 = openDiscipline();
+    const t2 = d2.getTermios();
+    t2.lflag &= ~TermiosLFlag.ECHO;
+    d2.setTermiosNow(t2);
+    // Fill 64 KiB readable bytes with 16 x 4096-byte canonical lines
+    const line = new Uint8Array(4096).fill(0x41);
+    line[4095] = 0x0a;
+    for (let i = 0; i < 16; i++) expect(d2.writeMaster(line).consumed).toBe(4096);
+    expect(d2.fionreadBytes).toBe(65_536);
+    // Edit byte "E" sits in canonLine; switch to raw while readableBytes === 65536
+    expect(d2.writeMaster(enc.encode("E")).consumed).toBe(1);
+    const raw2 = d2.getTermios();
+    raw2.lflag &= ~TermiosLFlag.ICANON;
+    d2.setTermiosNow(raw2);
+    // Newer raw byte "N" arrives in masterIngress while canonLine "E" is waiting for byte credit
+    expect(d2.writeMaster(enc.encode("N")).consumed).toBe(1);
+
+    // Drain all 65536 'A'/\n bytes, then verify "E" arrives STRICTLY before "N"
+    let drained = 0;
+    while (drained < 65_536) {
+      const r = d2.readSlave(4096);
+      expect(r.kind).toBe("data");
+      if (r.kind === "data") drained += r.bytes.byteLength;
+    }
+    const tail = d2.readSlave(16);
+    expect(tail.kind).toBe("data");
+    if (tail.kind === "data") expect(dec.decode(tail.bytes)).toBe("EN");
+  });
+
+  test("master POLLOUT requires an open slave and setWinsize detects pixel-only changes", () => {
+    const d = new TtyDiscipline();
+    // Never opened slave -> no hangup, but master writable requires an open slave
+    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: false });
+
+    // Open slave -> master becomes writable
+    d.hadSlave = true;
+    d.slaveHolds = 1;
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false });
+
+    // Last slave closes -> master reports hangup and writable=false
+    d.slaveHolds = 0;
+    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: true });
+
+    // Reopen slave -> clears hangup and restores writable=true
+    d.slaveHolds = 1;
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false });
+
+    // Pixel-only winsize change returns true
+    expect(d.setWinsize({ rows: 24, cols: 80, xpixel: 0, ypixel: 0 })).toBe(false);
+    expect(d.setWinsize({ rows: 24, cols: 80, xpixel: 800, ypixel: 0 })).toBe(true);
+    expect(d.setWinsize({ rows: 24, cols: 80, xpixel: 800, ypixel: 600 })).toBe(true);
+    expect(d.setWinsize({ rows: 24, cols: 80, xpixel: 800, ypixel: 600 })).toBe(false);
+  });
 });
