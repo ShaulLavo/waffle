@@ -375,10 +375,10 @@ export class SpawnReceipts {
     const failed = entry.failedFallback!;
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
     const exit = await this.ensureFallbackExited(entry, failed);
-    const failures = exit.exited ? cleanupErrors : cleanupErrors.concat(exit.error);
-    if (failures.length > 0) {
+    if (!exit.exited) cleanupErrors.push(exit.error);
+    if (cleanupErrors.length > 0) {
       if (abandon || entry.abandoned) await failed.admitting?.catch(() => {});
-      throwFallbackFailures(failures);
+      throwFallbackFailures(cleanupErrors);
     }
     if (abandon || entry.abandoned || !this.host.open() || !failed.outcome) {
       // Abandonment or closed admission suppresses publication once every cleanup step succeeded.
@@ -428,7 +428,7 @@ export class SpawnReceipts {
     } catch (error) {
       const cleanupErrors = this.cleanupNoLifetimeResources(entry);
       const exit = await this.exitFallback(entry);
-      if (cleanupErrors.length > 0)
+      if (cleanupErrors.length > 0 || !exit.exited)
         entry.failedFallback = { outcome: startFailure(ticketError), exited: exit.exited };
       else this.release(entry);
       if (isCollectedProcess(error)) return;
@@ -442,12 +442,12 @@ export class SpawnReceipts {
     }
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
     const exit = await this.exitFallback(entry);
-    if (cleanupErrors.length > 0) {
-      // Keep failed cleanup reachable for disposal or abandonment retry; never confirm yet.
+    if (cleanupErrors.length > 0 || !exit.exited) {
+      // Keep failed cleanup or filesystem exit reachable for disposal or abandonment retry; never confirm yet.
       entry.failedFallback = { outcome: finalOutcome, exited: exit.exited };
       return;
     }
-    if (entry.abandoned || !exit.exited || !this.host.open()) {
+    if (entry.abandoned || !this.host.open()) {
       this.release(entry);
       return;
     }
@@ -741,10 +741,10 @@ export class SpawnReceipts {
     // A dropped payload was never bound: its pipe ends are still raw reservations.
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
     const exit = await this.exitFallback(entry, true);
-    const failures = exit.exited ? cleanupErrors : cleanupErrors.concat(exit.error);
-    if (failures.length > 0) {
+    if (!exit.exited) cleanupErrors.push(exit.error);
+    if (cleanupErrors.length > 0) {
       entry.failedFallback = { exited: exit.exited };
-      throwFallbackFailures(failures);
+      throwFallbackFailures(cleanupErrors);
     }
     this.releaseDroppedLifetime(entry);
     this.release(entry);

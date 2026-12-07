@@ -110,10 +110,18 @@ function readRecordLocalSignal(record: ProcessRecord): boolean {
 async function joinQuiescence(pending: readonly Promise<void>[]): Promise<void> {
   const results = await Promise.allSettled(pending);
   const errors: unknown[] = [];
+  let rejected = false;
   for (const result of results) {
     if (result.status !== "rejected") continue;
-    appendDistinctErrors(errors, result.reason);
+    rejected = true;
+    const reason =
+      result.reason === undefined
+        ? new Error("Process retirement quiescence rejected")
+        : result.reason;
+    appendDistinctErrors(errors, reason);
   }
+  if (rejected && errors.length === 0)
+    errors.push(new Error("Process retirement quiescence rejected"));
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, "Process retirement quiescence failed");
 }

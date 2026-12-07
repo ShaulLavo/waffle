@@ -679,6 +679,14 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
   } as OwnerLaunchPayload);
   await receipts.admitted(child3Pid);
   expect(kernelLosses).toHaveLength(1);
+  expect(receipts.knows(child3Pid)).toBe(true);
+  expect(controlLoad(directoryState(child3).confirmed)).toBe(0);
+  expect(controlLoad(directoryState(child3).jobConfirmed)).toBe(0);
+  await expect(receipts.fence(true)).rejects.toThrow("kernel lane lost");
+  expect(receipts.knows(child3Pid)).toBe(true);
+  failExit = false;
+  await receipts.fence(true);
+  expect(receipts.knows(child3Pid)).toBe(false);
   expect(controlLoad(directoryState(child3).confirmed)).toBe(0);
   expect(controlLoad(directoryState(child3).jobConfirmed)).toBe(0);
   expect(admissionActive(root.directory)).toBe(0n);
@@ -1304,6 +1312,138 @@ test("Gate 4 (P2): abandonment fence(true) retains and surfaces still-failing cl
   await receipts.fence(true);
   expect(collectedPids).toEqual([staged.pid]);
   expectReleasedUnconfirmed(receipts, broker, supervisor, root, staged);
+
+  broker.dispose();
+  supervisor.dispose();
+});
+
+test("Gate 4 (P2): failed exitSpawned alone retains receipt across abandonment and array rejection reasons never bypass cleanup gate", async () => {
+  const { identities, root, rootState, supervisor, broker } = createPresetBrokerFixture(
+    6,
+    "abandoned no-lifetime fallback must never launch a Worker",
+  );
+  const exitEntered = Promise.withResolvers<void>();
+  const exitGate = Promise.withResolvers<void>();
+  const exitError = new Error("held exitSpawned rejected during abandonment");
+  const kernelLosses: unknown[] = [];
+  let failReason: unknown = exitError;
+  let shouldFail = true;
+  let exitCalls = 0;
+
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      exitSpawned: async () => {
+        exitCalls++;
+        if (exitCalls === 1) {
+          exitEntered.resolve();
+          await exitGate.promise;
+        }
+        if (shouldFail) throw failReason;
+      },
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    allocateLifetime: () => {
+      throw new RangeError("shared memory budget exhausted");
+    },
+    discard() {},
+    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
+    kernelLost: (error) => void kernelLosses.push(error),
+    admit: () => {
+      throw new Error("no-lifetime fallback must not invoke worker admission");
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => true,
+    registered: (pid) => broker.hasBinding(pid),
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("unused");
+    },
+    releasePipe() {},
+    releaseTtyTransfer() {},
+    rollback: async () => {},
+    handedOut: () => false,
+    report() {},
+  });
+
+  // 1. Resource cleanup succeeds, exitSpawned is held while fence(true) waits, then rejects.
+  const staged = stageNoLifetimeSpawn(root, identities, {
+    job: rootState.job,
+    jobSlot: rootState.jobSlot,
+    id: 1,
+    vfsPid: 630,
+    resources: [],
+  });
+  receipts.receive(staged.payload);
+  await exitEntered.promise;
+  const firstDrain = receipts.fence(true);
+  exitGate.resolve();
+  await expect(firstDrain).rejects.toBe(exitError);
+  expect(kernelLosses).toContain(exitError);
+  expect(receipts.knows(staged.pid)).toBe(true);
+  expect(Atomics.load(staged.raw, 78)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 71)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 72)).toBe(packedControl(staged.pid, 0));
+
+  // 2. An array-valued rejection reason ([]) must still fail retryFailedFallback() instead of spreading empty.
+  const emptyArrayReason: unknown[] = [];
+  failReason = emptyArrayReason;
+  await expect(receipts.fence(true)).rejects.toBe(emptyArrayReason);
+  expect(receipts.knows(staged.pid)).toBe(true);
+
+  // 3. Recovery releases cleanly without confirming.
+  shouldFail = false;
+  await receipts.fence(true);
+  expectReleasedUnconfirmed(receipts, broker, supervisor, root, staged);
+
+  // 4. Closed-at-receive dropSpawn() also fails the gate on an empty-array rejection reason.
+  const closedReports: unknown[] = [];
+  let dropFails = true;
+  const closedReceipts = new SpawnReceipts({
+    filesystem: {
+      exitSpawned: async () => {
+        if (dropFails) throw emptyArrayReason;
+      },
+    } as never,
+    template: () => ({}) as never,
+    open: () => false,
+    allocateLifetime: () => {
+      throw new RangeError("unused");
+    },
+    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
+    admit: () => {
+      throw new Error("closed receipt must not admit");
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => true,
+    registered: () => false,
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("unused");
+    },
+    releasePipe() {},
+    releaseTtyTransfer() {},
+    rollback: async () => {},
+    handedOut: () => false,
+    report: (error) => void closedReports.push(error),
+  });
+  const dropped = stageNoLifetimeSpawn(root, identities, {
+    job: rootState.job,
+    jobSlot: rootState.jobSlot,
+    id: 2,
+    vfsPid: 631,
+    resources: [],
+  });
+  closedReceipts.receive(dropped.payload);
+  await closedReceipts.admitted(dropped.pid);
+  expect(closedReceipts.knows(dropped.pid)).toBe(true);
+  await expect(closedReceipts.fence(true)).rejects.toBe(emptyArrayReason);
+  expect(closedReceipts.knows(dropped.pid)).toBe(true);
+  dropFails = false;
+  await closedReceipts.fence(true);
+  expectReleasedUnconfirmed(closedReceipts, broker, supervisor, root, dropped);
 
   broker.dispose();
   supervisor.dispose();

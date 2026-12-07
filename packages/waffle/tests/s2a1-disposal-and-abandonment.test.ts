@@ -1433,3 +1433,84 @@ test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard
   await expectUnconfirmedAbandonedDisposal(owners, childPid, raw, disposalPromise);
   f.reservations.dispose();
 });
+
+test("Gate 4 (P2): reasonless host quiescence rejection while rollback is held still rejects abandoned finalizer", async () => {
+  const fenceEntered = Promise.withResolvers<void>();
+  const fenceGate = Promise.withResolvers<void>();
+  const targetVfsPid = 286;
+  const {
+    filesystem: rollbackFs,
+    entered: rollbackEntered,
+    gate: rollbackGate,
+  } = createHeldRollbackFilesystem();
+  const filesystem: ProcessFilesystem = {
+    ...rollbackFs,
+    async quiesce(identity) {
+      if (identity.pid !== targetVfsPid) return;
+      fenceEntered.resolve();
+      await fenceGate.promise;
+      return Promise.reject();
+    },
+  };
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  mockImportFailure(f.broker, "force admitted binding failure");
+
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: targetVfsPid,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "plain", token: { ok: true } }],
+  });
+
+  await rollbackEntered.promise;
+  const noWorkerFinalizers = Reflect.get(f.broker, "noWorkerFinalizers") as Set<SpawnFinalizer>;
+  const finalizer = Array.from(noWorkerFinalizers)[0];
+  expect(finalizer).toBeDefined();
+
+  const fencing = owners.receipts.fence(true);
+  expect(finalizer!.state).toBe("abandoned");
+
+  let doneSettled = false;
+  let doneRejected = false;
+  let doneError: unknown;
+  const observingDone = finalizer!.done.then(
+    () => {
+      doneSettled = true;
+    },
+    (error) => {
+      doneSettled = true;
+      doneRejected = true;
+      doneError = error;
+    },
+  );
+
+  const disposalPromise = f.broker.dispose();
+  await fenceEntered.promise;
+
+  // Reasonless host fence rejection MUST NOT settle early or turn into fulfillment.
+  fenceGate.resolve();
+  await flushMicrotasks();
+  expect(doneSettled).toBe(false);
+
+  rollbackGate.resolve();
+  await observingDone;
+  await fencing;
+
+  expect(doneSettled).toBe(true);
+  expect(doneRejected).toBe(true);
+  expect(doneError).toBeInstanceOf(Error);
+  expect(owners.receipts.knows(childPid)).toBe(false);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  let disposalRejected = false;
+  try {
+    await disposalPromise;
+  } catch {
+    disposalRejected = true;
+  }
+  expect(disposalRejected).toBe(true);
+  f.reservations.dispose();
+});
