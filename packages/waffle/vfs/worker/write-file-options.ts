@@ -15,21 +15,25 @@ export function parseWriteFileOptions(options: unknown): ParsedWriteFileOptions 
     throw new TypeError("writeFile options must be an object");
   }
   const opts = options as WriteFileOptions;
-  if (opts.ifContent !== undefined && !(opts.ifContent instanceof Uint8Array)) {
+  const rawIfContent = opts.ifContent;
+  const rawExclusive = opts.exclusive;
+  const rawMode = opts.mode;
+  const rawDurable = opts.durable;
+  if (rawIfContent !== undefined && !(rawIfContent instanceof Uint8Array)) {
     throw new TypeError("writeFile ifContent must be a Uint8Array");
   }
-  if (opts.ifContent !== undefined && opts.exclusive === true) {
+  if (rawIfContent !== undefined && rawExclusive === true) {
     throw new TypeError("writeFile ifContent cannot be combined with exclusive");
   }
-  if (opts.ifContent !== undefined && opts.mode !== undefined) {
+  if (rawIfContent !== undefined && rawMode !== undefined) {
     throw new TypeError("writeFile ifContent cannot be combined with mode");
   }
-  validateWriteFileMode(opts.mode);
+  validateWriteFileMode(rawMode);
   return {
-    durable: opts.durable === true,
-    exclusive: opts.exclusive === true,
-    mode: opts.mode,
-    ifContent: opts.ifContent !== undefined ? new Uint8Array(opts.ifContent) : undefined,
+    durable: rawDurable === true,
+    exclusive: rawExclusive === true,
+    mode: rawMode,
+    ifContent: rawIfContent !== undefined ? new Uint8Array(rawIfContent) : undefined,
   };
 }
 

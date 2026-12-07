@@ -95,7 +95,10 @@ async function resolveExecutablePathOnce(
   const root = bridge.requireRootMount();
   let target: ExistingTarget;
   try {
-    target = await bridge.resolveExisting(raw, bridge.unconfinedPolicy(root, caller, false));
+    target = await bridge.resolveExisting(raw, {
+      ...bridge.unconfinedPolicy(root, caller, false),
+      captureParent: true,
+    });
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
     throw err;
@@ -234,23 +237,14 @@ async function inodeMatchesExpected(
   inode: InodeRecord,
   expected: Uint8Array,
 ): Promise<boolean> {
+  const rev = await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode.ino));
   try {
-    const rev = await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode.ino));
-    try {
-      if (rev.size !== BigInt(expected.byteLength)) return false;
-      if (expected.byteLength === 0) return true;
-      const buf = new Uint8Array(expected.byteLength);
-      const n = await readFromRevision(driver, rev, buf, 0n);
-      return n === buf.byteLength && bytesEqual(buf, expected);
-    } finally {
-      driver.releaseRevision(rev);
-    }
-  } catch (err) {
-    if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err;
+    if (rev.size !== BigInt(expected.byteLength)) return false;
+    if (expected.byteLength === 0) return true;
+    const buf = new Uint8Array(expected.byteLength);
+    const n = await readFromRevision(driver, rev, buf, 0n);
+    return n === buf.byteLength && bytesEqual(buf, expected);
+  } finally {
+    driver.releaseRevision(rev);
   }
-  if (inode.size !== BigInt(expected.byteLength)) return false;
-  if (expected.byteLength === 0) return true;
-  const buf = new Uint8Array(expected.byteLength);
-  const n = await useWalkedInode(driver.readRange(ROOT_CALLER, inode.ino, 0n, buf));
-  return n === buf.byteLength && bytesEqual(buf, expected);
 }

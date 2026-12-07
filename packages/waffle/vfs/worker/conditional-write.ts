@@ -228,6 +228,59 @@ async function publishConditionalTmpfs(
   return { durable: false, file };
 }
 
+type DiskfsStage = Awaited<ReturnType<DiskfsDriver["openFileStage"]>>;
+type DiskfsCommitResult =
+  | Awaited<ReturnType<DiskfsDriver["replaceContentFromStage"]>>
+  | Awaited<ReturnType<DiskfsDriver["commitFileStage"]>>;
+
+/**
+ * Shared diskfs staged publish lifecycle for both ordinary host writes and conditional
+ * in-place replacements: stages bytes, runs the caller's publish callback under
+ * `runRootedPublish`, aborts the stage on failure, and emits durable commit notifications.
+ */
+export async function runDiskfsStagedPublish<T>(
+  engine: VfsEngine,
+  driver: DiskfsDriver,
+  root: VfsRootedFilesystem,
+  leaf: Uint8Array,
+  bytes: Uint8Array,
+  stageMeta: Parameters<DiskfsDriver["openFileStage"]>[0],
+  durable: boolean,
+  commit: (
+    ctx: RootedPublishContext,
+    stage: DiskfsStage,
+  ) => Promise<{
+    readonly replace: boolean;
+    readonly committed: DiskfsCommitResult;
+    readonly value: T;
+  }>,
+): Promise<{ readonly durable: boolean; readonly value: T }> {
+  const stage = await driver.openFileStage(stageMeta);
+  let durableCommitted = false;
+  let watermark: CommitReceipt | undefined;
+  let value!: T;
+  try {
+    if (bytes.byteLength > 0) await driver.appendFileStage(stage, bytes);
+    await engine.runRootedPublish(root, leaf, HOST_PUBLISH, async (ctx) => {
+      if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+      const result = await commit(ctx, stage);
+      value = result.value;
+      await emitHostPublish(ctx, result.replace, result.committed.targetIno, result.committed);
+      durableCommitted =
+        "durableCommitted" in result.committed ? result.committed.durableCommitted : durable;
+      watermark =
+        ("durableWatermark" in result.committed ? result.committed.durableWatermark : undefined) ??
+        result.committed.receipt;
+    });
+  } catch (err) {
+    await driver.abortFileStage(stage).catch(() => {});
+    throw err;
+  }
+  if (!durable || !watermark) return { durable: false, value };
+  await engine.notifyDurableCommit(driver.volumeId, watermark);
+  return { durable: durableCommitted && watermark.kind === "durable", value };
+}
+
 async function publishConditionalDiskfs(
   engine: VfsEngine,
   driver: DiskfsDriver,
@@ -242,34 +295,21 @@ async function publishConditionalDiskfs(
   if (engine.listMounts().find((mount) => mount.id === mountId)?.readOnly) {
     throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
   }
-  const stage = await driver.openFileStage({
-    mode: 0o644,
-    uid: DEFAULT_GUEST_UID,
-    gid: DEFAULT_GUEST_GID,
-  });
-  let durableCommitted = false;
-  let watermark: CommitReceipt | undefined;
-  let file!: FileIdentity;
-  try {
-    if (bytes.byteLength > 0) await driver.appendFileStage(stage, bytes);
-    await engine.runRootedPublish(root, leaf, HOST_PUBLISH, async (ctx) => {
-      if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+  const { durable: committedDurable, value: file } = await runDiskfsStagedPublish(
+    engine,
+    driver,
+    root,
+    leaf,
+    bytes,
+    { mode: 0o644, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID },
+    durable,
+    async (ctx, stage) => {
       const expectEntry = await matchReplaceCandidate(ctx, ifContent, ifIdentity);
       const committed = await replaceDiskfsWithExpected(driver, stage, ctx, durable, expectEntry);
-      file = committed.entryVersion.file;
-      await emitHostPublish(ctx, true, committed.targetIno, committed);
-      durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
-      watermark =
-        ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
-        committed.receipt;
-    });
-  } catch (err) {
-    await driver.abortFileStage(stage).catch(() => {});
-    throw err;
-  }
-  if (!durable || !watermark) return { durable: false, file };
-  await engine.notifyDurableCommit(driver.volumeId, watermark);
-  return { durable: durableCommitted && watermark.kind === "durable", file };
+      return { replace: true, committed, value: committed.entryVersion.file };
+    },
+  );
+  return { durable: committedDurable, file };
 }
 
 async function rejectConditionalUnsupported(
@@ -281,6 +321,18 @@ async function rejectConditionalUnsupported(
     throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
   });
   throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
+}
+
+async function revisionBytesEqual(
+  driver: RootedPublishContext["driver"],
+  rev: Awaited<ReturnType<RootedPublishContext["driver"]["captureRevision"]>>,
+  expected: Uint8Array,
+): Promise<boolean> {
+  if (rev.size !== BigInt(expected.byteLength)) return false;
+  if (expected.byteLength === 0) return true;
+  const buf = new Uint8Array(expected.byteLength);
+  const n = await readFromRevision(driver, rev, buf, 0n);
+  return n === buf.byteLength && bytesEqual(buf, expected);
 }
 
 async function matchReplaceCandidate(
@@ -297,15 +349,8 @@ async function matchReplaceCandidate(
   }
   const rev = await ctx.driver.captureRevision(ROOT_CALLER, found.inode.ino);
   try {
-    if (rev.size !== BigInt(ifContent.byteLength)) {
+    if (!(await revisionBytesEqual(ctx.driver, rev, ifContent))) {
       throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile content does not match");
-    }
-    if (ifContent.byteLength > 0) {
-      const buf = new Uint8Array(ifContent.byteLength);
-      const n = await readFromRevision(ctx.driver, rev, buf, 0n);
-      if (n !== buf.byteLength || !bytesEqual(buf, ifContent)) {
-        throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile content does not match");
-      }
     }
     return {
       file: found.inode.fileIdentity,

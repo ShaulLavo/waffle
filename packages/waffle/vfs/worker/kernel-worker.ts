@@ -33,7 +33,6 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
-  type CommitReceipt,
   type FileIdentity,
   type MountInfo,
   type PathStat,
@@ -52,6 +51,7 @@ import {
   newFile,
   replaceWholeFileIfMatches,
   replacesExisting,
+  runDiskfsStagedPublish,
   symlinkReferent,
   validateMatchFileRequest,
   validateWriteFileRequest,
@@ -1173,13 +1173,15 @@ export class VfsKernelWorkerHost {
     publish: HostPublish,
     durable: boolean,
   ): Promise<boolean> {
-    const stage = await driver.openFileStage(newFile(publish));
-    let durableCommitted = false;
-    let watermark: CommitReceipt | undefined;
-    try {
-      if (publish.bytes.byteLength > 0) await driver.appendFileStage(stage, publish.bytes);
-      await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
-        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
+    const { durable: committedDurable } = await runDiskfsStagedPublish(
+      this.engine,
+      driver,
+      publish.root,
+      publish.leaf,
+      publish.bytes,
+      newFile(publish),
+      durable,
+      async (ctx, stage) => {
         const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
         const committed = replace
           ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
@@ -1187,19 +1189,10 @@ export class VfsKernelWorkerHost {
               exclusive: true,
               durable,
             });
-        await emitHostPublish(ctx, replace, committed.targetIno, committed);
-        durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
-        watermark =
-          ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
-          committed.receipt;
-      });
-    } catch (err) {
-      await driver.abortFileStage(stage).catch(() => {});
-      throw err;
-    }
-    if (!durable || !watermark) return false;
-    await this.engine.notifyDurableCommit(driver.volumeId, watermark);
-    return durableCommitted && watermark.kind === "durable";
+        return { replace, committed, value: undefined };
+      },
+    );
+    return committedDurable;
   }
 
   private async writeInPlace(

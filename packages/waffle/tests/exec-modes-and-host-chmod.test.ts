@@ -458,7 +458,7 @@ test("ExecutableRegistry rejects non-executable shebang without reading bytes", 
 });
 
 test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs and diskfs", async () => {
-  const { fs } = makeInRealmFs("memory");
+  const { fs, getWorker } = makeInRealmFs("memory");
   await fs.ready();
 
   // Bare string "exclusive" throws TypeError (and DurableWriteError with TypeError cause) before mkdir.
@@ -506,7 +506,90 @@ test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs a
     });
   }
 
-  // mode: 0 succeeds; create applies mode verbatim; overwrite preserves mode and owner.
+  // Accessor options are read once so a mutating getter cannot bypass validation or ifContent.
+  await fs.writeFile("/getter-target", "original");
+  let ifContentReads = 0;
+  const mutatingIfContent = {
+    get ifContent() {
+      return ++ifContentReads === 1 ? encode("mismatch") : undefined;
+    },
+  };
+  expect(
+    await caught(fs.writeFile("/getter-target", "clobbered", mutatingIfContent)),
+  ).toMatchObject({ errno: Errno.EAGAIN });
+  expect(ifContentReads).toBe(1);
+  expect(await fs.readText("/getter-target")).toBe("original");
+
+  let goodThenBadModeReads = 0;
+  const goodThenBadMode = {
+    get mode() {
+      return ++goodThenBadModeReads === 1 ? 0o755 : -1;
+    },
+  };
+  await fs.writeFile("/getter-good-mode/f", "ok", goodThenBadMode);
+  expect(goodThenBadModeReads).toBe(1);
+  expect((await fs.stat("/getter-good-mode/f"))?.mode).toBe(0o755);
+
+  let badThenGoodModeReads = 0;
+  const badThenGoodMode = {
+    get mode() {
+      return ++badThenGoodModeReads === 1 ? -1 : 0o755;
+    },
+  };
+  expect(await caught(fs.writeFile("/getter-bad-mode/f", "x", badThenGoodMode))).toBeInstanceOf(
+    RangeError,
+  );
+  expect(badThenGoodModeReads).toBe(1);
+  expect(await fs.lookup("/getter-bad-mode")).toBeUndefined();
+
+  let durableBadModeReads = 0;
+  const durableBadMode = {
+    get mode() {
+      return ++durableBadModeReads === 1 ? -1 : 0o755;
+    },
+  };
+  const durableGetterErr = await caught(
+    fs.writeFileDurable("/getter-bad-durable/f", "x", durableBadMode),
+  );
+  expect(durableGetterErr).toBeInstanceOf(DurableWriteError);
+  expect((durableGetterErr as DurableWriteError).cause).toBeInstanceOf(RangeError);
+  expect(durableBadModeReads).toBe(1);
+  expect(await fs.lookup("/getter-bad-durable")).toBeUndefined();
+
+  // mode: 0 succeeds; create applies mode verbatim; overwrite preserves mode and non-default owner.
+  const tmpfsEngine = Reflect.get(getWorker().kernel, "engine") as VfsEngine;
+  const customOwner = { ...ROOT_CALLER, uid: 2000, gid: 2001, umask: 0 };
+  await fs.mkdirp("/owned-dir");
+  await fs.chmod("/owned-dir", 0o777);
+  const tmpOwnerRoot = await tmpfsEngine.openRoot("/owned-dir", {}, customOwner);
+  const seededTmp = await tmpOwnerRoot.open("owned-tmp", {
+    access: "write",
+    create: true,
+    exclusive: true,
+    mode: 0o666,
+  });
+  await seededTmp.write(encode("v1"), 0n);
+  await seededTmp.close();
+  await tmpOwnerRoot.close();
+  expect(await tmpfsEngine.statPath("/owned-dir/owned-tmp")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  await fs.writeFile("/owned-dir/owned-tmp", "v2", { mode: 0o600 });
+  expect(await tmpfsEngine.statPath("/owned-dir/owned-tmp")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  await fs.writeFile("/owned-dir/owned-tmp", "v3", { ifContent: encode("v2") });
+  expect(await tmpfsEngine.statPath("/owned-dir/owned-tmp")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  expect(await fs.readText("/owned-dir/owned-tmp")).toBe("v3");
+
   await fs.writeFile("/zero-mode", "secret", { mode: 0 });
   expect((await fs.stat("/zero-mode"))?.mode).toBe(0);
   await fs.writeFile("/exec-mode", "v1", { mode: 0o777 });
@@ -548,10 +631,41 @@ test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs a
   ).toMatchObject({ errno: Errno.EROFS });
   expect(await fs.readText("/ro-src/file")).toBe("orig");
 
-  // Diskfs: mode: 0, durable create persists mode across reopen, overwrite preserves mode, RO bind EROFS.
+  // Diskfs: mode: 0, durable create persists mode across reopen, overwrite preserves mode & non-default owner, RO bind EROFS.
   const disk = new FaultingMemoryDisk();
   const diskRun1 = makeInRealmFs("disk", disk);
   await diskRun1.fs.ready();
+  const diskEngine1 = Reflect.get(diskRun1.getWorker().kernel, "engine") as VfsEngine;
+  await diskRun1.fs.mkdirp("/owned-dir");
+  await diskRun1.fs.chmod("/owned-dir", 0o777);
+  const diskOwnerRoot = await diskEngine1.openRoot("/owned-dir", {}, customOwner);
+  const seededDisk = await diskOwnerRoot.open("d-owned", {
+    access: "write",
+    create: true,
+    exclusive: true,
+    mode: 0o666,
+  });
+  await seededDisk.write(encode("dv1"), 0n);
+  await seededDisk.close();
+  await diskOwnerRoot.close();
+  expect(await diskEngine1.statPath("/owned-dir/d-owned")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  await diskRun1.fs.writeFile("/owned-dir/d-owned", "dv2", { mode: 0o600 });
+  expect(await diskEngine1.statPath("/owned-dir/d-owned")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  await diskRun1.fs.writeFile("/owned-dir/d-owned", "dv3", { ifContent: encode("dv2") });
+  expect(await diskEngine1.statPath("/owned-dir/d-owned")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+
   await diskRun1.fs.writeFile("/d-zero", "z", { mode: 0 });
   expect((await diskRun1.fs.stat("/d-zero"))?.mode).toBe(0);
   expect(await diskRun1.fs.writeFileDurable("/d-exec", "v1", { mode: 0o750 })).toEqual({
@@ -574,13 +688,28 @@ test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs a
   await diskRun1.fs.sync();
   await diskRun1.fs.dispose();
 
-  // Reopen the persisted disk image and verify mode 0o750 and content survived.
+  // Reopen the persisted disk image and verify modes, owner, and content survived.
   const reopened = await DiskfsDriver.open(disk.cloneAfterCrash());
   cleanups.push(() => reopened.release());
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: reopened, type: "diskfs" });
   expect((await engine.statPath("/d-exec")).mode).toBe(0o750);
   expect((await engine.statPath("/d-zero")).mode).toBe(0);
+  expect(await engine.statPath("/owned-dir/d-owned")).toMatchObject({
+    mode: 0o666,
+    uid: 2000,
+    gid: 2001,
+  });
+  const reopenedRoot = await engine.openRoot("/", {}, ROOT_CALLER);
+  try {
+    expect(new TextDecoder().decode((await reopenedRoot.readFile("d-exec")).bytes)).toBe("v3");
+    expect(new TextDecoder().decode((await reopenedRoot.readFile("d-zero")).bytes)).toBe("z");
+    expect(new TextDecoder().decode((await reopenedRoot.readFile("owned-dir/d-owned")).bytes)).toBe(
+      "dv3",
+    );
+  } finally {
+    await reopenedRoot.close();
+  }
 });
 
 test("host chmod covers files, directories, sticky/set-id bits, cross-mount symlinks, and RO mounts", async () => {

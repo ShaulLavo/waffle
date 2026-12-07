@@ -400,7 +400,14 @@ test("fenced borrowed restore waits for paused open interpreter, preserves ino/m
 
   const inst = await installPrograms(
     runtime,
-    [scriptPkg("borrowed", "/usr/bin/bscript", [], async () => "live-payload\n")],
+    [
+      scriptPkg(
+        "borrowed",
+        "/usr/bin/bscript",
+        ["/usr/bin/bscript-owned"],
+        async () => "live-payload\n",
+      ),
+    ],
     {
       launcher: customLaunch,
       launchInterpreter: (_interp, context, service) => customLaunch(context, service),
@@ -410,9 +417,13 @@ test("fenced borrowed restore waits for paused open interpreter, preserves ino/m
   const sh = await shell();
   const running = sh.exec("/usr/bin/bscript", ["bscript"]);
   await opened.promise;
-  // Start dispose while interpreter holds the open descriptor; restore must not happen yet.
+  // Start dispose while interpreter holds the open descriptor; wait until uninstall removes the
+  // owned sibling alias and drains (deterministic pre-fence checkpoint) before allowing the read.
   const disposing = inst.dispose();
-  await Bun.sleep(20);
+  while ((await runtime.filesystem.lookup("/usr/bin/bscript-owned")) !== undefined) {
+    // Wait for early owned-marker removal to commit in the fs worker.
+  }
+  await runtime.filesystem.drain();
   allowRead.resolve();
   await running;
   expect(bytesReadWhileDisposing).toBe("#!/bin/interp\nlive-payload\n");
@@ -446,6 +457,71 @@ test("fenced borrowed restore waits for paused open interpreter, preserves ino/m
   expect(shAgain.output.join("")).toBe("#!/bin/interp\nreinstalled\n");
   await reinstalled.dispose();
   expect(await runtime.filesystem.readText("/usr/bin/bscript")).toBe(initial);
+});
+
+test("disk-backed live borrowed script restores initialMarker preserving ino/mode and reinstalls cleanly", async () => {
+  const disk = new FaultingMemoryDisk();
+  const { runtime, shell } = makeRuntime({ disk });
+  await installInterpreter(runtime);
+  const initial = markerFor("disk-borrowed", "/usr/bin/dbscript");
+  await runtime.filesystem.writeFileDurable("/usr/bin/dbscript", initial, { mode: 0o700 });
+  const before = await runtime.filesystem.stat("/usr/bin/dbscript");
+  expect(before?.mode).toBe(0o700);
+
+  const inst = await installPrograms(
+    runtime,
+    [scriptPkg("disk-borrowed", "/usr/bin/dbscript", [], async () => "disk-v1\n")],
+    {
+      launcher: preview1Launcher(),
+      launchInterpreter: (_interp, context, service) => preview1Launcher()(context, service),
+    },
+  );
+  const sh1 = await shell();
+  expect(await sh1.exec("/usr/bin/dbscript", ["dbscript"])).toMatchObject({
+    kind: "exited",
+    code: 0,
+  });
+  expect(sh1.output.join("")).toBe("#!/bin/interp\ndisk-v1\n");
+
+  await inst.dispose();
+  expect(await runtime.filesystem.readText("/usr/bin/dbscript")).toBe(initial);
+  const afterDispose = await runtime.filesystem.stat("/usr/bin/dbscript");
+  expect(afterDispose?.ino).toBe(before?.ino);
+  expect(afterDispose?.mode).toBe(0o700);
+
+  // Reinstall against the restored persistent diskfs marker and run again.
+  const inst2 = await installPrograms(
+    runtime,
+    [scriptPkg("disk-borrowed", "/usr/bin/dbscript", [], async () => "disk-v2\n")],
+    {
+      launcher: preview1Launcher(),
+      launchInterpreter: (_interp, context, service) => preview1Launcher()(context, service),
+    },
+  );
+  const sh2 = await shell();
+  expect(await sh2.exec("/usr/bin/dbscript", ["dbscript"])).toMatchObject({
+    kind: "exited",
+    code: 0,
+  });
+  expect(sh2.output.join("")).toBe("#!/bin/interp\ndisk-v2\n");
+  await inst2.dispose();
+  await runtime.filesystem.sync();
+  await runtime.dispose();
+
+  // Verify the restored marker, inode, and mode persisted on diskfs across reopen.
+  const reopened = await DiskfsDriver.open(disk.cloneAfterCrash());
+  cleanups.push(() => reopened.release());
+  const eng = new VfsEngine();
+  await eng.mount({ at: "/", driver: reopened, type: "diskfs" });
+  const diskStat = await eng.statPath("/usr/bin/dbscript");
+  expect(Number(diskStat.ino)).toBe(before?.ino);
+  expect(diskStat.mode).toBe(0o700);
+  const root = await eng.openRoot("/");
+  try {
+    expect(decode((await root.readFile("usr/bin/dbscript")).bytes)).toBe(initial);
+  } finally {
+    await root.close();
+  }
 });
 
 test(
@@ -588,7 +664,7 @@ test("overlapping shutdown on collection-owned two-alias borrowed script stops b
   const removing = runB.runtime.programs.get("ov")!.remove();
   await firstRestoreAdmitted.promise;
   const disposing = runB.runtime.dispose();
-  await Bun.sleep(10);
+  expect(runB.runtime.disposed).toBe(true);
   releaseFirstRestore.resolve();
 
   // Only runtime.dispose()'s own drainForDisposal runs after the first restore is admitted (1);

@@ -1274,8 +1274,8 @@ export class VfsEngine {
         continue;
       }
 
-      const parentMount = curMount;
-      const parentInode = curInode;
+      const parentMount = policy.captureParent && isLast ? curMount : undefined;
+      const parentInode = policy.captureParent && isLast ? curInode : undefined;
       const crossed = await traverseMountedChildren(
         curMount,
         found.inode,
@@ -1290,7 +1290,9 @@ export class VfsEngine {
       ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
-      if (isLast) lastParent = { mount: parentMount, ino: parentInode, leaf: comp };
+      if (parentMount !== undefined && parentInode !== undefined) {
+        lastParent = { mount: parentMount, ino: parentInode, leaf: comp };
+      }
       curMount = crossed.mount;
       curInode = crossed.inode.ino;
       curRecord = crossed.inode;
