@@ -261,8 +261,9 @@ export class VfsWasiFileSystem implements FileSystem {
           ? this.stat(cachedRoot)
           : pathStatToFileStat(this.client.statSync(encodePathBytes("/")));
       return st.ino === rootSt.ino && st.dev === rootSt.dev;
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof FilesystemError || error instanceof VfsErrnoError) return false;
+      throw error;
     }
   }
 

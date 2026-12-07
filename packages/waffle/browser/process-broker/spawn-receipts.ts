@@ -173,7 +173,10 @@ export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
   /** Receipts in progress by process pid, for `admitted` and `fence`. */
   private readonly byPid = new Map<number, Received>();
-  /** Every pid whose launch or preset payload reached this page, by root key until `forgetRoot`. */
+  /**
+   * Pids whose launch or preset payload reached this page, by root key, retained until their
+   * `STAMP_WITNESS` settles (or `forgetRoot`).
+   */
   private readonly receivedByRoot = new Map<number, Set<number>>();
   /** Settled receipts of page-hosted parents that no `admitted` call has consumed yet. */
   private readonly settledPids = new Map<number, number>();
@@ -202,7 +205,7 @@ export class SpawnReceipts {
     return this.byPid.has(pid) || this.received.has(pid);
   }
 
-  /** Pids that acquired a page receipt under `root` before `forgetRoot(root)`. */
+  /** Pids under `root` that acquired a page receipt and still have an unsettled witness. */
   receivedPids(root: number): ReadonlySet<number> {
     return this.receivedByRoot.get(root) ?? EMPTY_RECEIVED_PIDS;
   }

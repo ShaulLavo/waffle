@@ -97,7 +97,12 @@ import {
   slotTableByteLength,
 } from "../vfs/kernel/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
-import { LANE_TOTAL_BYTES, MAX_SPAWN_FDS, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
+import {
+  LANE_TOTAL_BYTES,
+  MAX_SPAWN_FDS,
+  VfsOpcode,
+  WORD_OWNER_EPOCH,
+} from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext, type ExecutableCwdContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
@@ -4152,28 +4157,41 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
   });
 
   test("VfsWasiFileSystem.isRootDirectory handles attenuated root handles lacking FD_RIGHT_STAT without throwing EACCES", () => {
+    let fstatCalls = 0;
     const fakeClient = {
       view: { sab: makeLaneSab(1) },
+      currentNamespaceEpoch: 0n,
       openSync() {
         return 3;
       },
       readSlot() {
         return undefined;
       },
-      fstatSync() {
-        throw new FilesystemError(EACCES, "no stat right");
-      },
-      statSync() {
-        throw new FilesystemError(EACCES, "no stat right");
+      invokeSync(op: number) {
+        expect(op).toBe(VfsOpcode.FSTAT);
+        fstatCalls++;
+        return { errno: 13, payload: new Uint8Array(0) };
       },
       closeFdSync() {},
     };
     const adapter = new VfsWasiFileSystem(fakeClient as never);
     const rootPreopen = adapter.preopen("/");
     const adoptedRoot = adapter.adoptKernelFd(4, "directory");
-    // Exact cached "/" preopen matches without calling stat().
+    // Exact cached "/" preopen matches without calling FSTAT.
     expect(adapter.isRootDirectory(rootPreopen)).toBe(true);
+    expect(fstatCalls).toBe(0);
+    // Confirm the fixture actually produces a FilesystemError(EACCES) through stat().
+    let statError: unknown;
+    try {
+      adapter.stat(adoptedRoot);
+    } catch (error) {
+      statError = error;
+    }
+    expect(statError).toBeInstanceOf(FilesystemError);
+    expect((statError as FilesystemError).errno).toBe(EACCES);
+    expect(fstatCalls).toBe(1);
     // Adopted directory whose rights lack FD_RIGHT_STAT returns false conservatively instead of throwing EACCES.
     expect(adapter.isRootDirectory(adoptedRoot)).toBe(false);
+    expect(fstatCalls).toBe(2);
   });
 });
