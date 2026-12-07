@@ -1,4 +1,9 @@
 import type { CallerContext } from "../../vfs/types.js";
+import type {
+  StageContextResult,
+  StageFileAction,
+  StagePreopenSpec,
+} from "../../vfs/kernel/process-table.js";
 import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js";
 import { controlLoad } from "../control.js";
 import {
@@ -62,6 +67,14 @@ export interface OwnerRoot {
   readonly vfsAllocator: SharedArrayBuffer;
 }
 
+/** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
+interface ActiveForkChild {
+  readonly parentLaneId: number;
+  readonly childContextKey: bigint;
+  readonly childVfsPid: number;
+  readonly childTaskPid: number;
+}
+
 /** One registered process image: a guest Worker image, or a page-hosted command root. */
 export interface OwnerImage {
   readonly key: number;
@@ -74,6 +87,7 @@ export interface OwnerImage {
   readonly commandTransfer?: SharedArrayBuffer;
   readonly lane: OwnerLaneView;
   retired: boolean;
+  activeForkChild?: ActiveForkChild;
 }
 
 /** The spawn as the requester describes it. Nothing in it holds a reference. */
@@ -98,6 +112,10 @@ export interface OwnerSpawnRequest {
   readonly resources: WireResource[];
   /** The attachment carries the executor's launch data. */
   readonly launchData: boolean;
+  /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
+  readonly stageActions?: readonly StageFileAction[];
+  /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
+  readonly stagePreopens?: readonly StagePreopenSpec[];
 }
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
@@ -120,6 +138,8 @@ export interface OwnerLaunchPayload {
   readonly parentVfsPid: number;
   readonly parentCaller: CallerContext;
   readonly stamp: DirectoryStampUnit;
+  /** Optional Phase 1 fork child context key to retire idempotently at page receipt. */
+  readonly retiresChildContextKey?: bigint;
 }
 
 export interface OwnerSpawnHost {
@@ -158,6 +178,8 @@ interface Prepared {
   readonly kernelFds: number[];
   readonly kernelResources: number[];
   readonly needsAttachment: boolean;
+  readonly stageActions?: readonly StageFileAction[];
+  readonly stagePreopens?: readonly StagePreopenSpec[];
 }
 
 interface HeldReservation {
@@ -193,19 +215,36 @@ export async function serveSpawn(
     return failure(error);
   }
   let cloned: number[] | undefined;
+  let staged: StageContextResult | undefined;
+  const forkChild = image.activeForkChild;
+  const usesStageContext =
+    forkChild !== undefined ||
+    (prepared.stageActions !== undefined && prepared.stageActions.length > 0) ||
+    (prepared.stagePreopens !== undefined && prepared.stagePreopens.length > 0);
   try {
     await host.barrier?.("prepared");
-    if (prepared.kernelFds.length) cloned = await cloneKernelFds(image, prepared, host.kernel);
+    if (usesStageContext) {
+      staged = await stageKernelContext(image, prepared, forkChild, host.kernel);
+    } else if (prepared.kernelFds.length) {
+      cloned = await cloneKernelFds(image, prepared, host.kernel);
+    }
     await host.barrier?.("cloned");
   } catch (error) {
-    await rollback(prepared, cloned !== undefined || kernelMayHoldClone(error), host);
+    const mayHold = cloned !== undefined || staged !== undefined || kernelMayHoldClone(error);
+    await rollback(prepared, mayHold, staged?.childContextKey, forkChild !== undefined, host);
     return failure(error);
   }
   let transport: WorkerProcessTransport;
   try {
     transport = commit(image, prepared, cloned);
   } catch (error) {
-    await rollback(prepared, cloned !== undefined, host);
+    await rollback(
+      prepared,
+      cloned !== undefined || staged !== undefined,
+      staged?.childContextKey,
+      forkChild !== undefined,
+      host,
+    );
     return failure(error);
   }
   // The child is published; from here on its outcome, not a refusal, reports any failure.
@@ -217,13 +256,37 @@ export async function serveSpawn(
     transport,
     request: prepared.request,
     vfsPid: prepared.vfsPid,
-    cloned: cloned !== undefined,
+    cloned: cloned !== undefined || staged !== undefined,
     parentVfsPid: image.vfsPid,
     parentCaller: image.caller,
     stamp,
+    ...(forkChild ? { retiresChildContextKey: forkChild.childContextKey } : {}),
   });
+  if (forkChild) {
+    image.activeForkChild = undefined;
+    await host.kernel
+      ?.forkExitChild(forkChild.parentLaneId, forkChild.childContextKey, "exec-commit")
+      .catch((error) => host.report(error));
+  }
   await host.barrier?.("committed");
   return transport.pid;
+}
+
+function stageKernelContext(
+  image: OwnerImage,
+  prepared: Prepared,
+  forkChild: ActiveForkChild | undefined,
+  kernel: LaneKernel | undefined,
+): Promise<StageContextResult> {
+  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
+  return kernel.stageContext({
+    ...(forkChild ? { parentContextKey: forkChild.childContextKey } : { parentPid: image.vfsPid }),
+    childPid: prepared.vfsPid,
+    sameTask: forkChild !== undefined,
+    dropCloexec: true,
+    actions: prepared.stageActions,
+    preopens: prepared.stagePreopens,
+  });
 }
 
 function cloneKernelFds(
@@ -248,7 +311,13 @@ function failure(error: unknown): number {
 }
 
 /** Undo the prepare turn, then the kernel record, and release the stamp unit last. */
-async function rollback(prepared: Prepared, cloned: boolean, host: OwnerSpawnHost): Promise<void> {
+async function rollback(
+  prepared: Prepared,
+  cloned: boolean,
+  stagedContextKey: bigint | undefined,
+  sameTask: boolean,
+  host: OwnerSpawnHost,
+): Promise<void> {
   try {
     for (const held of prepared.reservations) releaseQuietly(held, host);
     try {
@@ -257,8 +326,17 @@ async function rollback(prepared: Prepared, cloned: boolean, host: OwnerSpawnHos
     } catch (error) {
       host.report(error);
     }
-    if (cloned)
-      await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
+    if (cloned) {
+      if (sameTask) {
+        const target =
+          stagedContextKey !== undefined
+            ? { contextKey: stagedContextKey }
+            : { pid: prepared.vfsPid };
+        await host.kernel!.retireContext(target).catch((error) => host.report(error));
+      } else {
+        await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
+      }
+    }
   } finally {
     releaseDirectoryStampUnit(prepared.stamp);
   }
@@ -349,6 +427,8 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     bindings: request.bindings,
     ...retained,
     needsAttachment: requestNeedsAttachment(request),
+    ...(request.stageActions ? { stageActions: request.stageActions } : {}),
+    ...(request.stagePreopens ? { stagePreopens: request.stagePreopens } : {}),
   };
 }
 
@@ -449,10 +529,12 @@ function commit(
     prepared.processKind,
   );
   const resources: unknown[] = prepared.resources.slice();
-  for (let index = 0; index < prepared.kernelResources.length; index++) {
-    const at = prepared.kernelResources[index]!;
-    const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
-    resources[at] = { ...file, kernelFd: cloned![index]! };
+  if (cloned) {
+    for (let index = 0; index < prepared.kernelResources.length; index++) {
+      const at = prepared.kernelResources[index]!;
+      const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
+      resources[at] = { ...file, kernelFd: cloned[index]! };
+    }
   }
   const transport: WorkerProcessTransport = {
     ...reserved,

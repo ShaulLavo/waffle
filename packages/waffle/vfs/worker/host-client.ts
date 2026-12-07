@@ -499,8 +499,12 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
-  exitProcess(pid: number): Promise<void> {
-    return this.call({ type: "exitProcess", pid }) as Promise<void>;
+  exitProcess(pid: number, retiresChildContextKey?: bigint): Promise<void> {
+    return this.call({
+      type: "exitProcess",
+      pid,
+      ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
+    }) as Promise<void>;
   }
 
   /** Clone `fds` of `parentPid` into new staged record `childPid`; resolves to its fds. */
@@ -518,6 +522,7 @@ export class VfsWorkerHostClient {
     parentCaller: CallerContext,
     generation?: number,
     slotTable?: SharedArrayBuffer,
+    retiresChildContextKey?: bigint,
   ): Promise<void> {
     return this.call(
       {
@@ -531,6 +536,7 @@ export class VfsWorkerHostClient {
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
+        ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;

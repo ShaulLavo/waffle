@@ -607,6 +607,8 @@ export interface ProcessFdTableOptions {
  * Separates per-FD `cloexec`, monotonic `rights`, and unique `slotId` lock-wait identity from
  * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`/`SCM_RIGHTS`.
  */
+const EMPTY_DIRTY_SLOTS: ReadonlySet<number> = new Set();
+
 export class ProcessFdTable {
   readonly lockOwnerPid: number;
 
@@ -616,7 +618,9 @@ export class ProcessFdTable {
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
   private _slotTable: SharedSlotTableWriter | undefined;
+  private dirtySlots: Set<number> | undefined;
   private maxFds: number;
+  private staged = false;
   private exited = false;
 
   constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
@@ -635,19 +639,16 @@ export class ProcessFdTable {
   }
 
   /**
-   * Attach a shared slot table to a process table created before its lane arrived (e.g. staged
-   * spawn/exec) and hydrate every existing descriptor into it before acknowledging attach.
+   * Mark this table as belonging to a staged (unpublished) context so staging file actions and
+   * staged rollback never release live `taskPid` POSIX record locks owned by the active context.
    */
-  attachSlotTable(writer: SharedSlotTableWriter): void {
+  setStaged(staged: boolean): void {
+    this.staged = staged;
+  }
+
+  private assertSlotTableFits(writer: SharedSlotTableWriter): void {
     if (this.exited) {
       throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
-    }
-    if (this._slotTable !== undefined) {
-      if (sameSlotTableBacking(this._slotTable, writer)) return;
-      throw new VfsErrnoError(
-        Errno.EEXIST,
-        "Process FD table already has a different slot table attached",
-      );
     }
     for (const entry of this.entries.values()) {
       if (entry.fd >= writer.capacity) {
@@ -662,9 +663,87 @@ export class ProcessFdTable {
         );
       }
     }
+  }
+
+  /**
+   * Attach a shared slot table to a process table created before its lane arrived (e.g. staged
+   * spawn/exec) and hydrate every existing descriptor into it before acknowledging attach.
+   */
+  attachSlotTable(writer: SharedSlotTableWriter): void {
+    if (this._slotTable !== undefined) {
+      if (sameSlotTableBacking(this._slotTable, writer)) return;
+      throw new VfsErrnoError(
+        Errno.EEXIST,
+        "Process FD table already has a different slot table attached",
+      );
+    }
+    this.assertSlotTableFits(writer);
     this._slotTable = writer;
     this.maxFds = Math.min(MAX_OPEN_FDS_PER_PROCESS, writer.capacity);
     writer.clearAll();
+    for (const entry of this.entries.values()) {
+      entry.ofd.bindSlotTable(this);
+      this.syncSlot(entry);
+    }
+  }
+
+  /**
+   * Detach the shared slot table without clearing its SAB cells (used when transferring an
+   * already-mapped parent slot table into Phase 1 fork child mode and back).
+   */
+  detachSlotTable(): {
+    readonly writer: SharedSlotTableWriter | undefined;
+    readonly dirtySlots: ReadonlySet<number>;
+  } {
+    const writer = this._slotTable;
+    const dirty = this.dirtySlots ?? EMPTY_DIRTY_SLOTS;
+    for (const entry of this.entries.values()) {
+      entry.ofd.unbindSlotTable(this);
+    }
+    this._slotTable = undefined;
+    this.dirtySlots = undefined;
+    return { writer, dirtySlots: dirty };
+  }
+
+  /**
+   * Attach the parent's already-mapped slot table in place for Phase 1 fork child mode (I7/I13),
+   * syncing open child slots with odd/even `SLOT_GEN` updates and tracking dirty slots.
+   */
+  attachSlotTableInPlace(writer: SharedSlotTableWriter): void {
+    if (this._slotTable !== undefined) {
+      throw new VfsErrnoError(Errno.EEXIST, "Process FD table already has a slot table attached");
+    }
+    this.assertSlotTableFits(writer);
+    this._slotTable = writer;
+    this.maxFds = Math.min(MAX_OPEN_FDS_PER_PROCESS, writer.capacity);
+    this.dirtySlots = new Set<number>();
+    for (const entry of this.entries.values()) {
+      entry.ofd.bindSlotTable(this);
+      this.syncSlot(entry);
+    }
+  }
+
+  /**
+   * Reattach a borrowed slot table back to the parent context on Phase 1 fork child exit:
+   * clears child-only dirty slots and re-hydrates every open parent slot (bumping `SLOT_GEN`
+   * and picking up any shared-OFD status-flag changes made while detached).
+   */
+  reattachSlotTable(writer: SharedSlotTableWriter, dirtySlots: ReadonlySet<number>): void {
+    if (this._slotTable !== undefined) {
+      if (sameSlotTableBacking(this._slotTable, writer)) return;
+      throw new VfsErrnoError(
+        Errno.EEXIST,
+        "Process FD table already has a different slot table attached",
+      );
+    }
+    this.assertSlotTableFits(writer);
+    this._slotTable = writer;
+    this.maxFds = Math.min(MAX_OPEN_FDS_PER_PROCESS, writer.capacity);
+    for (const fd of dirtySlots) {
+      if (!this.entries.has(fd) && fd >= 0 && fd < writer.capacity) {
+        writer.clearSlot(fd);
+      }
+    }
     for (const entry of this.entries.values()) {
       entry.ofd.bindSlotTable(this);
       this.syncSlot(entry);
@@ -1063,9 +1142,26 @@ export class ProcessFdTable {
     for (const entry of detached) {
       this.entries.delete(entry.fd);
       entry.ofd.unbindSlotTable(this);
+      this.dirtySlots?.add(entry.fd);
       this.slotTable?.clearSlot(entry.fd);
     }
     return detached;
+  }
+
+  /** Close every open descriptor >= `lowFd` (`posix_spawn_file_actions_addclosefrom_np`). */
+  async closeFrom(lowFd: number): Promise<void> {
+    if (!Number.isInteger(lowFd) || lowFd < 0) {
+      throw new VfsErrnoError(Errno.EBADF, `Invalid closefrom descriptor ${lowFd}`);
+    }
+    const detached = this.listEntries().filter((entry) => entry.fd >= lowFd);
+    if (detached.length === 0) return;
+    for (const entry of detached) {
+      this.entries.delete(entry.fd);
+      entry.ofd.unbindSlotTable(this);
+      this.dirtySlots?.add(entry.fd);
+      this.slotTable?.clearSlot(entry.fd);
+    }
+    await this.releaseDetachedEntries(detached);
   }
 
   /** Release entries detached by `detachCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
@@ -1096,6 +1192,7 @@ export class ProcessFdTable {
     }
     this.entries.delete(fd);
     entry.ofd.unbindSlotTable(this);
+    this.dirtySlots?.add(fd);
     this.slotTable?.clearSlot(fd);
     await this.releaseEntry(entry);
   }
@@ -1111,7 +1208,8 @@ export class ProcessFdTable {
       entry.ofd.unbindSlotTable(this);
     }
     this._slotTable = undefined;
-    this.locks?.releaseAllForProcess(this.lockOwnerPid);
+    this.dirtySlots = undefined;
+    if (!this.staged) this.locks?.releaseAllForProcess(this.lockOwnerPid);
     return all;
   }
 
@@ -1134,7 +1232,8 @@ export class ProcessFdTable {
       this.cancelWaitersForEntry(entry);
     }
     this._slotTable = undefined;
-    if (options?.releaseCloexecLocks) {
+    this.dirtySlots = undefined;
+    if (options?.releaseCloexecLocks && !this.staged) {
       for (const entry of all) {
         if (entry.cloexec) this.releasePosixLocksForEntry(entry);
       }
@@ -1168,6 +1267,7 @@ export class ProcessFdTable {
 
   private syncSlot(entry: ProcessFdEntry): void {
     if (!this.slotTable) return;
+    this.dirtySlots?.add(entry.fd);
     const meta = slotMetaForResource(entry.ofd.resource);
     this.slotTable.writeSlot(entry.fd, {
       descId: entry.ofd.slotDescId,
@@ -1208,6 +1308,7 @@ export class ProcessFdTable {
   }
 
   private releasePosixLocksForEntry(entry: ProcessFdEntry): void {
+    if (this.staged) return;
     // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this task on that inode,
     // and cancels any blocked waiter registered by this exact FD slot!
     if (this.locks && entry.ofd.resource.kind === "vfs") {

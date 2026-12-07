@@ -19,10 +19,10 @@ interface SpawnKernel {
 }
 
 /**
- * Spawn records and the process owner's authority lanes. A record cloned for the page's own
- * port carries tag 0 and is never fenced. A record cloned on an authority lane carries that
- * lane's id as its tag; the lane's fence seals it, joins its in-flight request and reaps the
- * records still pending under it.
+ * Spawn records, Phase 1 fork child contexts, and the process owner's authority lanes. A record
+ * cloned for the page's own port carries tag 0 and is never fenced. A record cloned or fork child
+ * entered on an authority lane carries that lane's id as its tag; the lane's fence seals it, joins
+ * its in-flight request, restores any active fork children, and reaps pending records under it.
  */
 export class SpawnHost {
   /** Clones and exits served, by where they came from: the page's host port or an authority lane. */
@@ -32,12 +32,44 @@ export class SpawnHost {
 
   /** `tag` 0 is the page's host port; any other tag is the authority lane it came from. */
   async handle(req: SpawnRequest, tag: number): Promise<unknown> {
-    if (req.type === "spawnFds" || req.type === "exitProcess") this.count(tag);
+    if (
+      req.type === "spawnFds" ||
+      req.type === "exitProcess" ||
+      req.type === "stageContext" ||
+      req.type === "retireContext" ||
+      req.type === "forkEnterChild" ||
+      req.type === "forkExitChild"
+    ) {
+      this.count(tag);
+    }
     const table = this.kernel.processTable;
     switch (req.type) {
       case "spawnFds":
         return table.spawnProcess(req.parentPid, req.childPid, req.fds, tag);
+      case "stageContext":
+        return table.stageContext({
+          parentPid: req.parentPid,
+          parentContextKey: req.parentContextKey,
+          childPid: req.childPid,
+          taskPid: req.taskPid,
+          sameTask: req.sameTask,
+          dropCloexec: req.dropCloexec,
+          actions: req.actions,
+          preopens: req.preopens,
+          port: tag,
+        });
+      case "retireContext":
+        if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey);
+        if (req.pid !== undefined) return table.retireContext(req.pid);
+        throw new VfsErrnoError(Errno.EINVAL, "retireContext requires pid or contextKey");
+      case "forkEnterChild":
+        return this.enterForkChild(req.parentLaneId, req.childPid, req.childTaskPid, tag);
+      case "forkExitChild":
+        return this.exitForkChild(req.childContextKey, req.mode);
       case "exitProcess":
+        if (req.retiresChildContextKey !== undefined) {
+          await this.exitForkChild(req.retiresChildContextKey, "exit");
+        }
         return table.exitProcess(req.pid);
       case "attachSpawnedLane":
         return this.attach(req);
@@ -46,8 +78,7 @@ export class SpawnHost {
       case "attachAuthorityLane":
         return this.attachAuthority(req.laneId, req.sab);
       case "fenceSpawnLane":
-        await this.kernel.dispatcher.detachLaneSettled(req.laneId);
-        return table.reapPending(req.laneId);
+        return this.fenceSpawnLane(req.laneId);
     }
   }
 
@@ -56,9 +87,52 @@ export class SpawnHost {
     else this.calls.lane++;
   }
 
+  private enterForkChild(
+    parentLaneId: number,
+    childPid: number,
+    childTaskPid: number,
+    authorityTag: number,
+  ): bigint {
+    const { dispatcher, processTable } = this.kernel;
+    const { parentPid, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId);
+    const child = processTable.enterForkChild(
+      parentPid,
+      parentIncarnation,
+      childPid,
+      childTaskPid,
+      authorityTag,
+    );
+    try {
+      dispatcher.bindLaneToForkChild(parentLaneId, child);
+    } catch (err) {
+      void this.exitForkChild(child.childContextKey, "exit").catch(() => {});
+      throw err;
+    }
+    return child.childContextKey;
+  }
+
+  private exitForkChild(childContextKey: bigint, mode: "exit" | "exec-commit"): Promise<void> {
+    const { dispatcher, processTable } = this.kernel;
+    return processTable.exitForkChild(childContextKey, mode, (parentContextKey) => {
+      dispatcher.rebindLaneFromForkChild(childContextKey, parentContextKey);
+    });
+  }
+
+  private async fenceSpawnLane(laneId: number): Promise<void> {
+    const { dispatcher, processTable } = this.kernel;
+    await dispatcher.detachLaneSettled(laneId);
+    const forkChildKeys = processTable.listForkChildrenByAuthority(laneId);
+    await Promise.all(forkChildKeys.map((key) => this.exitForkChild(key, "exit")));
+    await processTable.reapPending(laneId);
+  }
+
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
   private async attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): Promise<void> {
     const { supervisor, processTable, dispatcher } = this.kernel;
+    // Retire any fork child context idempotently before hydrating or refusing the successor (I7).
+    if (req.retiresChildContextKey !== undefined) {
+      await this.exitForkChild(req.retiresChildContextKey, "exec-commit");
+    }
     // A lane id already attached belongs to another request: refuse it and leave it untouched.
     if (supervisor.hasLane(req.laneId)) {
       req.doorbellPort.close();

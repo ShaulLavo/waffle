@@ -13,12 +13,26 @@ import {
   FD_RIGHT_WRITE,
   KernelProcessTable,
   KernelPtyEndpoint,
+  type EnterForkChildResult,
   type ProcessFdEntry,
 } from "../kernel/index.js";
 import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-table.js";
 import type { VfsOpenFile } from "../ofd.js";
-import { ROOT_CALLER, type CallerContext, type OpenOptions, type PathStat } from "../types.js";
+import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js";
 import { encodeEntryVersion, encodePathStat } from "./codec.js";
+import {
+  ScratchByteBudget,
+  callersEqual,
+  cloneCaller,
+  decodeOpenAccess,
+  idleLane,
+  interruptRequest,
+  isValidRequestIncarnation,
+  resetLaneControlForAttach,
+  snapshotArgs,
+  type AttachedLaneState,
+  type RequestSnapshot,
+} from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
 import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
 import { dispatchPathOp } from "./kernel-ops-path.js";
@@ -38,24 +52,15 @@ import {
   ReplyFlagBit,
   StatFlagBit,
   VfsOpcode,
-  WORD_ARG0_HI,
-  WORD_ARG0_LO,
-  WORD_ARG1_HI,
-  WORD_ARG1_LO,
-  WORD_ARG2_HI,
-  WORD_ARG2_LO,
   WORD_ATTACH_GENERATION,
-  WORD_AUX_LEN,
   WORD_CANCEL,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
-  WORD_FLAGS,
   WORD_FRAME_EOF,
   WORD_FRAME_LEN,
   WORD_FRAME_SEQ,
   WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
-  WORD_OPCODE,
   WORD_OWNER_EPOCH,
   WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
@@ -66,8 +71,6 @@ import {
   WORD_RES_LO,
   WORD_STATE,
   compareAttachGeneration,
-  loadI64,
-  loadU64,
   maxAttachGeneration,
   nextAttachGeneration,
   storeI64,
@@ -96,178 +99,10 @@ export interface AttachLaneOptions {
 
 /** No process record has this pid, so a process exit never retires an authority lane. */
 const AUTHORITY_PID = -1;
-
-const EMPTY_PAYLOAD = new Uint8Array(0);
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 const DOORBELL_RECHECK_MS = 250;
 
-interface RequestSnapshot {
-  readonly incarnation: number;
-  readonly opcode: number;
-  readonly flags: number;
-  readonly arg0: bigint;
-  readonly arg1: bigint;
-  readonly arg2: bigint;
-  readonly frameLen: number;
-  readonly auxLen: number;
-  readonly payload: Uint8Array;
-  readonly caller: CallerContext;
-}
-
-interface AttachedLaneState {
-  readonly view: LaneView;
-  /** A guest's doorbell port. An authority lane has none: it is woken only through waitAsync. */
-  readonly port: MessagePort | undefined;
-  /** Set on an authority lane: it has no process binding and may only spawn and exit. */
-  readonly authority: AuthorityServer | undefined;
-  readonly pid: number;
-  readonly processGeneration: bigint;
-  readonly attachGeneration: number;
-  lastIncarnation: number;
-  activeIncarnation: number;
-  active: boolean;
-  detached: boolean;
-  waitAsyncArmed: boolean;
-  frameWaiter: (() => void) | undefined;
-  frameExpectedState: number;
-  cancelController: AbortController | undefined;
-  unsubCancel: (() => void) | undefined;
-  unsubPin: (() => void) | undefined;
-  /** The request this lane is executing, joined before its detach is acknowledged. */
-  activeTask: Promise<void> | undefined;
-}
-
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
-
-/** Shared aggregate scratch byte budget across all lanes in one owner (Spec §10.3: 4 MiB). */
-class ScratchByteBudget {
-  private used = 0;
-
-  constructor(readonly limitBytes: number) {}
-
-  get usedBytes(): number {
-    return this.used;
-  }
-
-  available(): number {
-    return Math.max(0, this.limitBytes - this.used);
-  }
-
-  reserve(bytes: number): void {
-    if (bytes <= 0) return;
-    if (this.used + bytes > this.limitBytes) {
-      throw new VfsErrnoError(
-        Errno.ENOMEM,
-        `Aggregate owner write scratch limit (${this.limitBytes} B) exceeded`,
-      );
-    }
-    this.used += bytes;
-  }
-
-  release(bytes: number): void {
-    if (bytes <= 0) return;
-    this.used = Math.max(0, this.used - bytes);
-  }
-}
-
-function cloneCaller(caller: CallerContext): CallerContext {
-  return { ...caller, groups: Array.from(caller.groups ?? []) };
-}
-
-/** Credentials only: the umask is the kernel's live process state, which a lane never sets. */
-function callersEqual(a: CallerContext, b: CallerContext): boolean {
-  if (a.uid !== b.uid || a.gid !== b.gid) return false;
-  const ag = a.groups ?? [];
-  const bg = b.groups ?? [];
-  if (ag.length !== bg.length) return false;
-  for (let i = 0; i < ag.length; i++) {
-    if (ag[i] !== bg[i]) return false;
-  }
-  return true;
-}
-
-function decodeOpenAccess(flags: number): OpenOptions["access"] {
-  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
-  const r = (flags & OpenFlagBit.READ) !== 0;
-  const w = (flags & OpenFlagBit.WRITE) !== 0;
-  if (r && w) return "readwrite";
-  if (w) return "write";
-  return "read";
-}
-
-function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
-  const ctrl = view.ctrl;
-  const incarnation = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
-  const opcode = Atomics.load(ctrl, WORD_OPCODE);
-  const flags = Atomics.load(ctrl, WORD_FLAGS);
-  const frameLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
-  const auxLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_AUX_LEN)));
-  const copyLen = Math.min(LANE_PAYLOAD_BYTES, Math.max(frameLen, frameLen + auxLen));
-  const isWriteOp =
-    opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE || opcode === VfsOpcode.APPEND_FD;
-  return {
-    incarnation,
-    opcode,
-    flags,
-    arg0: loadI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI),
-    arg1: loadI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI),
-    arg2: loadU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI),
-    frameLen,
-    auxLen,
-    // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
-    payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
-    caller,
-  };
-}
-
-function idleLane(
-  view: LaneView,
-  port: MessagePort | undefined,
-  authority: AuthorityServer | undefined,
-  pid: number,
-  processGeneration: bigint,
-  attachGeneration = 0,
-): AttachedLaneState {
-  return {
-    view,
-    port,
-    authority,
-    pid,
-    processGeneration,
-    attachGeneration,
-    lastIncarnation: 0,
-    activeIncarnation: 0,
-    active: false,
-    detached: false,
-    waitAsyncArmed: false,
-    frameWaiter: undefined,
-    frameExpectedState: LaneState.IDLE,
-    cancelController: undefined,
-    unsubCancel: undefined,
-    unsubPin: undefined,
-    activeTask: undefined,
-  };
-}
-
-/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
-function interruptRequest(state: AttachedLaneState): void {
-  state.cancelController?.abort();
-  const waiter = state.frameWaiter;
-  state.frameWaiter = undefined;
-  waiter?.();
-}
-
-/** Reset lane control words left by a retired attachment while preserving OWNER_LOST. */
-function resetLaneControlForAttach(ctrl: Int32Array): void {
-  for (;;) {
-    const cur = Atomics.load(ctrl, WORD_STATE);
-    if (cur === LaneState.IDLE || cur === LaneState.OWNER_LOST) break;
-    if (Atomics.compareExchange(ctrl, WORD_STATE, cur, LaneState.IDLE) === cur) break;
-  }
-  Atomics.store(ctrl, WORD_CANCEL, 0);
-  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-  Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
-}
 
 /**
  * Event-driven kernel-side syscall dispatcher (Spec Section 10).
@@ -341,7 +176,9 @@ export class VfsKernelDispatcher {
         Array.from(this.pendingAttach.values()),
       );
       for (const state of lanes) {
-        if (state.pid !== pid || state.processGeneration !== generation) continue;
+        const matchesActive = state.pid === pid && state.processGeneration === generation;
+        const matchesBase = state.basePid === pid && state.baseGeneration === generation;
+        if (!matchesActive && !matchesBase) continue;
         this.retireLaneState(state, true, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
         this.supervisor.releaseLane(state.view.laneId, { clearPin: true });
@@ -404,7 +241,15 @@ export class VfsKernelDispatcher {
               pending?.attachGeneration ?? 0,
             ),
           );
-    const state = idleLane(view, port, undefined, caller.pid, proc.incarnation, attachGeneration);
+    const state = idleLane(
+      view,
+      port,
+      undefined,
+      caller.pid,
+      proc.incarnation,
+      proc.contextKey,
+      attachGeneration,
+    );
     const retiring = this.retiring.get(view.laneId);
     if (!retiring) {
       this.activateLane(state, hadPrevious || options.generation !== undefined);
@@ -493,9 +338,98 @@ export class VfsKernelDispatcher {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
     if (!atomicsWaitAsync) throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
-    const state = idleLane(view, undefined, serve, AUTHORITY_PID, -1n);
+    const state = idleLane(view, undefined, serve, AUTHORITY_PID, -1n, 0n);
     this.attached.set(view.laneId, state);
     this.startDoorbell(state);
+  }
+
+  /**
+   * Validate single-threaded Phase 1 fork preconditions for `parentLaneId` before creating the
+   * child context so a refusal leaves both process table and lane untouched (I7).
+   */
+  prepareForkEnter(parentLaneId: number): {
+    readonly parentPid: number;
+    readonly parentIncarnation: bigint;
+  } {
+    const state = this.attached.get(parentLaneId);
+    if (!state || state.authority !== undefined || state.detached) {
+      throw new VfsErrnoError(Errno.ESRCH, `Guest lane ${parentLaneId} is not active`);
+    }
+    if (state.active) {
+      throw new VfsErrnoError(Errno.EBUSY, `Guest lane ${parentLaneId} has an active request`);
+    }
+    if (state.activeContextKey !== state.baseContextKey) {
+      throw new VfsErrnoError(Errno.EAGAIN, `Guest lane ${parentLaneId} is already in child mode`);
+    }
+    let laneCount = 0;
+    for (const candidate of this.attached.values()) {
+      if (candidate.authority === undefined && !candidate.detached && candidate.pid === state.pid) {
+        laneCount++;
+      }
+    }
+    if (laneCount > 1) {
+      throw new VfsErrnoError(Errno.ENOSYS, "Phase 1 fork requires a single-threaded process");
+    }
+    return { parentPid: state.pid, parentIncarnation: state.processGeneration };
+  }
+
+  /** Bind `parentLaneId` onto a newly created Phase 1 fork child context (I7). */
+  bindLaneToForkChild(parentLaneId: number, child: EnterForkChildResult): void {
+    const state = this.attached.get(parentLaneId);
+    if (!state || state.authority !== undefined || state.detached) {
+      throw new VfsErrnoError(Errno.ESRCH, `Guest lane ${parentLaneId} is not active`);
+    }
+    const ctrl = state.view.ctrl;
+    const nextUnsub = this.processTable.registerThreadCancel(
+      child.childPid,
+      state.view.laneId,
+      () => {
+        if (!state.active || state.cancelController === undefined) return;
+        if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+        Atomics.store(ctrl, WORD_CANCEL, 1);
+        interruptRequest(state);
+      },
+    );
+    state.unsubCancel?.();
+    state.unsubCancel = nextUnsub;
+    state.pid = child.childPid;
+    state.processGeneration = child.childIncarnation;
+    state.activeContextKey = child.childContextKey;
+  }
+
+  /**
+   * Rebind any active guest lane currently bound to `childContextKey` back to its parent context.
+   * Guarded strictly by `activeContextKey === childContextKey` so a detached or rebound lane is
+   * never clobbered.
+   */
+  rebindLaneFromForkChild(childContextKey: bigint, parentContextKey: bigint): void {
+    for (const state of this.attached.values()) {
+      if (
+        state.authority !== undefined ||
+        state.detached ||
+        state.activeContextKey !== childContextKey
+      ) {
+        continue;
+      }
+      state.unsubCancel?.();
+      state.unsubCancel = undefined;
+      state.pid = state.basePid;
+      state.processGeneration = state.baseGeneration;
+      state.activeContextKey = parentContextKey;
+      if (this.processTable.isIncarnationAlive(state.basePid, state.baseGeneration)) {
+        const ctrl = state.view.ctrl;
+        state.unsubCancel = this.processTable.registerThreadCancel(
+          state.basePid,
+          state.view.laneId,
+          () => {
+            if (!state.active || state.cancelController === undefined) return;
+            if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+            Atomics.store(ctrl, WORD_CANCEL, 1);
+            interruptRequest(state);
+          },
+        );
+      }
+    }
   }
 
   /**
@@ -645,6 +579,7 @@ export class VfsKernelDispatcher {
     // However the lane left, its pid's exit, lane re-attach and detach wait for its active request.
     if (state.activeTask) {
       this.joinOnExit(state.pid, state.activeTask);
+      if (state.basePid !== state.pid) this.joinOnExit(state.basePid, state.activeTask);
       this.trackRetiringTask(state.view.laneId, state.activeTask);
     }
     state.detached = true;
@@ -800,7 +735,7 @@ export class VfsKernelDispatcher {
         : this.getProcessCaller(state.pid, state.processGeneration);
       const req = snapshotArgs(state.view, caller);
       state.activeIncarnation = req.incarnation;
-      if (req.incarnation <= state.lastIncarnation) {
+      if (!isValidRequestIncarnation(state, req.incarnation)) {
         this.finishError(state, Errno.EINVAL);
         return;
       }
@@ -837,10 +772,10 @@ export class VfsKernelDispatcher {
     signal: AbortSignal,
   ): Promise<void> {
     if (state.authority) return this.handleAuthority(state, state.authority, req);
+    if (req.opcode >= AuthorityOpcode.SPAWN_FDS) {
+      throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes");
+    }
     switch (req.opcode) {
-      case AuthorityOpcode.SPAWN_FDS:
-      case AuthorityOpcode.EXIT_PROCESS:
-        throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may spawn or exit");
       case VfsOpcode.STAT:
         return this.handleStat(state, req);
       case VfsOpcode.FSTAT:
@@ -901,8 +836,8 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
   ): Promise<void> {
     const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset);
-    const count = await serveAuthorityFrame(serve, req, reply);
-    this.finishOk(state, BigInt(count), count * 4);
+    const { res, replyInts } = await serveAuthorityFrame(serve, req, reply);
+    this.finishOk(state, res, replyInts * 4);
   }
 
   private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

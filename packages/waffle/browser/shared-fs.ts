@@ -1017,7 +1017,7 @@ export class SharedFilesystem {
         ),
       );
     } catch (error) {
-      await this.exitSpawned(child.pid).catch((cleanup: unknown) => {
+      await this.exitSpawned(child.pid, child.retiresChildContextKey).catch((cleanup: unknown) => {
         throw new RollbackError(error, cleanup);
       });
       throw error;
@@ -1031,7 +1031,7 @@ export class SharedFilesystem {
       const unclaimed = this.stagedPorts.has(identity.laneId);
       this.dropStagedPort(identity.laneId);
       if (!attaching) channel.port1.close();
-      await this.exitSpawned(identity.pid);
+      await this.exitSpawned(identity.pid, child.retiresChildContextKey);
       this.lanes.delete(identity.laneId);
       if (unclaimed && spare) this.spareLane(identity);
     };
@@ -1049,6 +1049,7 @@ export class SharedFilesystem {
         child.parentCaller,
         attachGeneration,
         identity.slotTable,
+        child.retiresChildContextKey,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -1065,9 +1066,11 @@ export class SharedFilesystem {
   }
 
   /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
-  exitSpawned(pid: number): Promise<void> {
+  exitSpawned(pid: number, retiresChildContextKey?: bigint): Promise<void> {
     if (this.kernelHalted) return Promise.resolve();
-    return this.released(this.track(this.kernelReleasing(pid, this.host.exitProcess(pid))));
+    return this.released(
+      this.track(this.kernelReleasing(pid, this.host.exitProcess(pid, retiresChildContextKey))),
+    );
   }
 
   /**
