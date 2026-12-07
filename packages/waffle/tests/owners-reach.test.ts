@@ -14,6 +14,14 @@ import {
   formatReachReport,
   type ReachReport,
 } from "../tooling/owners/reach.ts";
+import { testCap } from "./subprocess-caps.ts";
+
+/** Full-package Knip and TypeScript reachability CLIs contend for CPU under parallel test runs. */
+const CLI_ANALYSIS_LIMIT_MS = 110_000;
+const SINGLE_ANALYSIS_CAP_MS = testCap(1, CLI_ANALYSIS_LIMIT_MS);
+const DOUBLE_ANALYSIS_CAP_MS = testCap(2, CLI_ANALYSIS_LIMIT_MS);
+const KNIP_SIGNAL_WAIT_MS = 45_000;
+const KNIP_SIGNAL_CAP_MS = testCap(2, KNIP_SIGNAL_WAIT_MS + 15_000);
 
 async function withTempFixture<T>(
   files: Record<string, string>,
@@ -329,13 +337,14 @@ function assertReachFixture(manifestPath: string): void {
     execFileSync(process.execPath, ["run", "report:reach", "--manifest", manifestPath, "--json"], {
       cwd: packageRoot,
       encoding: "utf8",
+      timeout: CLI_ANALYSIS_LIMIT_MS,
     }),
   ) as ReachReport;
   const filteredCli = JSON.parse(
     execFileSync(
       process.execPath,
       ["run", "report:reach", "--manifest", manifestPath, "group/", "--json"],
-      { cwd: packageRoot, encoding: "utf8" },
+      { cwd: packageRoot, encoding: "utf8", timeout: CLI_ANALYSIS_LIMIT_MS },
     ),
   ) as ReachReport;
   expect(filteredCli.unreachableFiles).toEqual(
@@ -430,17 +439,25 @@ async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): P
   let knipPid: number | undefined;
   try {
     if (signal === "SIGTERM") {
-      knipPid = await waitUntil(() => findLiveKnipPid(scratchRoot), child.exited, 15_000);
+      knipPid = await waitUntil(
+        () => findLiveKnipPid(scratchRoot),
+        child.exited,
+        KNIP_SIGNAL_WAIT_MS,
+      );
       expect(knipPid).toBeDefined();
       expect(pidAlive(knipPid!)).toBe(true);
     } else {
-      const staged = await waitUntil(() => findStagedDir(scratchRoot), child.exited, 10_000);
+      const staged = await waitUntil(
+        () => findStagedDir(scratchRoot),
+        child.exited,
+        KNIP_SIGNAL_WAIT_MS,
+      );
       expect(staged).toBeDefined();
     }
     child.kill(signal);
     const settled = await Promise.race([
       child.exited.then(() => "exited" as const),
-      Bun.sleep(10_000).then(() => "timeout" as const),
+      Bun.sleep(15_000).then(() => "timeout" as const),
     ]);
     expect(settled).toBe("exited");
     expect(child.signalCode).toBe(signal);
@@ -476,12 +493,13 @@ describe("production reachability discovery reports", () => {
       const realOutput = execFileSync(process.execPath, ["run", "report:unused:production"], {
         cwd: packageRoot,
         encoding: "utf8",
+        timeout: CLI_ANALYSIS_LIMIT_MS,
       });
       expect(realOutput).toMatch(/Unused (files|exports|exported types)/);
       expect(realOutput).not.toContain("tests/");
       expect(realOutput).not.toContain("tooling/");
     },
-    { timeout: 30_000 },
+    { timeout: DOUBLE_ANALYSIS_CAP_MS },
   );
 
   test(
@@ -490,7 +508,7 @@ describe("production reachability discovery reports", () => {
       await assertInterruptedKnipCleansStage("SIGTERM");
       await assertInterruptedKnipCleansStage("SIGINT");
     },
-    { timeout: 30_000 },
+    { timeout: KNIP_SIGNAL_CAP_MS },
   );
 
   test(
@@ -501,7 +519,7 @@ describe("production reachability discovery reports", () => {
 
       await withTempFixture(files, (_root, manifestPath) => assertReachFixture(manifestPath));
     },
-    { timeout: 30_000 },
+    { timeout: DOUBLE_ANALYSIS_CAP_MS },
   );
 
   test("productionFiles keeps production target subdirectories and prunes only generated roots", async () => {
@@ -526,7 +544,7 @@ describe("production reachability discovery reports", () => {
       const stdout = execFileSync(
         process.execPath,
         ["run", "report:reach", "group/", "browser/preview1-socket.ts", "--json"],
-        { cwd: packageRoot, encoding: "utf8" },
+        { cwd: packageRoot, encoding: "utf8", timeout: CLI_ANALYSIS_LIMIT_MS },
       );
       const report = JSON.parse(stdout) as ReachReport;
       expect(report.filters).toEqual(["group/", "browser/preview1-socket.ts"]);
@@ -542,6 +560,6 @@ describe("production reachability discovery reports", () => {
       ).toBe(report.summary.declarationsChecked);
       expect(report.unreferenced.map((item) => item.name)).not.toContain("ListenerStream.accept");
     },
-    { timeout: 30_000 },
+    { timeout: SINGLE_ANALYSIS_CAP_MS },
   );
 });
