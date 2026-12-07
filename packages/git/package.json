@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "description": "Local Git commands for Waffle runtimes, backed by isomorphic-git",
-  "license": "MIT",
+  "license": "GPL-2.0-only",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -12,9 +12,13 @@
   "files": [
     "dist",
     "src",
+    "scripts/build-git.ts",
+    "scripts/patch-git-source.ts",
+    "scripts/git-notices.ts",
     "docs",
     "third-party",
     "LICENSE",
+    "NOTICE",
     "README.md",
     "provenance",
     "package-artifacts.json"
@@ -46,25 +50,24 @@
     "clean:patched": "node scripts/patch-git-source.ts clean",
     "notices": "node scripts/git-notices.ts",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test --timeout 60000 ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts ./tests/git-ref-delete.test.ts ./tests/git-branch-delete.test.ts ./tests/git-separate-gitdir.test.ts ./tests/git-index-lock.test.ts ./tests/git-merge-state.test.ts ./tests/git-stash.test.ts ./tests/git-stash-parity.test.ts ./tests/git-log-format.test.ts ./tests/git-add-file-directory.test.ts",
+    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test --parallel=4 --timeout 60000 ./tests/git-installation.test.ts ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts ./tests/git-ref-delete.test.ts ./tests/git-branch-delete.test.ts ./tests/git-separate-gitdir.test.ts ./tests/git-index-lock.test.ts ./tests/git-merge-state.test.ts ./tests/git-stash.test.ts ./tests/git-stash-parity.test.ts ./tests/git-stash-case.test.ts ./tests/git-log-format.test.ts ./tests/git-add-file-directory.test.ts ./tests/git-nested-repository.test.ts ./tests/git-config-write.test.ts ./tests/git-ref-clean.test.ts ./tests/git-crc32.test.ts ./tests/git-notice.test.ts ./tests/git-package-types.test.ts ./tests/git-path.test.ts",
     "test:browser": "bun scripts/test-git-six-browser.ts",
     "test:browser:lookup": "bun scripts/test-git-six-browser.ts lookup",
     "test:browser:dispose": "bun scripts/test-git-six-browser.ts dispose",
+    "test:browser:api": "bun scripts/test-git-six-browser.ts api",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
     "prepare:package": "node scripts/build-git.ts && node scripts/git-notices.ts"
-  },
-  "dependencies": {
-    "buffer": "6.0.3",
-    "diff": "8.0.2",
-    "isomorphic-git": "1.44.5"
   },
   "devDependencies": {
     "@playwright/test": "1.64.0",
     "@types/node": "26.6.3",
     "@waffle-os/runtime": "workspace:*",
+    "buffer": "6.0.3",
     "bun-wasm": "git+https://github.com/ShaulLavo/bun-wasm.git#59c88f03dc887fcafa9fa873fabcddca5e23cfa8",
+    "diff": "8.0.2",
     "esbuild": "0.28.2",
+    "isomorphic-git": "1.44.5",
     "typescript": "7.0.2"
   },
   "peerDependencies": {
@@ -78,5 +81,5 @@
     "bun-wasm",
     "esbuild"
   ],
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

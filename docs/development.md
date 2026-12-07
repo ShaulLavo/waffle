@@ -128,11 +128,12 @@ For the production Runtime's browser corpus and native Safari adapters, see
 
 The optional threads runner consumes an existing producer receipt and artifact. It verifies both
 against the current source before opening a browser and never invokes a compiler. Run it with
-Playwright's Chromium and Firefox, using an unused explicit loopback port:
+Playwright's Chromium and Firefox. Its page server takes a free loopback port; set
+`THREAD_BROWSER_PORT` to pin one:
 
 ```sh
 THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/work/tmp \
-THREAD_BROWSER_PORT=19437 bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
+  bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
 ```
 
 Add `--case pair`, `--case repeat`, or `--case nested` to run one stock Rust mode.
@@ -149,7 +150,7 @@ Prepare the same proof for actual desktop Safari without copying a checkout or i
 THREAD_FIXTURE_DIR=/absolute/path/to/fixture \
   bun packages/waffle/tests/threads-browser-runner.ts --prepare /work/tmp/threads-safari
 # Transfer that directory to a reserved Mac and start a task-owned safaridriver on port 19438.
-bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 19437
+bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 0
 ```
 
 The Safari runner checks packet hashes, requires desktop Safari capabilities, and deletes only
@@ -176,11 +177,10 @@ NETWORK_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/network-browser-runner.
 
 For just the relay cases, run `packages/waffle/tests/network-relay-browser-runner.ts` with the same engines.
 Use a physically short scratch root, at most 36 bytes, so browser profile socket paths fit.
-The Chromium and Firefox cases require the relay package's declared optional native peers.
-A normal frozen root install runs their installer. After an `--ignore-scripts` install, run
-`bun run --cwd packages/waffle-relay/node_modules/@fails-components/webtransport-transport-http3-quiche install`.
-The production native entry still verifies the exact package versions and addon checksum.
-WebSocket-only WebKit and iOS Safari never load that entry.
+The fixture uses the same native release binary on all engines. Set `WAFFLE_RELAY_SERVER_BIN` to a
+prepared binary, or let the test runner build one with the relay package's `server:build` producer.
+Chromium and Firefox enable WebTransport. WebKit and iOS Safari use the WebSocket listener.
+
 
 The report includes the engine version and actual carrier. Chromium and Firefox exercise the
 complete WebTransport probe with fragmented open headers, forced WebSocket, and real invalid-certificate

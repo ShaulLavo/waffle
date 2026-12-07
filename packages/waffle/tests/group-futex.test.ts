@@ -733,7 +733,7 @@ test("unsigned high-address snapshots and both widths use an i32 byte location a
   expect(f.cells.byteLength).toBe(MEMBER_CELL_WORDS * 4);
 });
 
-test("incarnation controls add 16 counted bytes and retired records retain their collection charge", () => {
+test("incarnation controls add 20 counted bytes and retired records retain their collection charge", () => {
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
   const receipts: { target: WeakRef<object>; id: number }[] = [];
   let collect: (id: number) => void = () => {};
@@ -752,23 +752,23 @@ test("incarnation controls add 16 counted bytes and retired records retain their
   const before = runtime.snapshot().reservedBytes;
   const launched = a.launch();
   ports.push(launched.request.port);
-  expect(launched.request.reply.byteLength).toBe(36 + 16);
-  expect(runtime.snapshot().reservedBytes - before).toBe(52);
+  expect(launched.request.reply.byteLength).toBe(36 + 20);
+  expect(runtime.snapshot().reservedBytes - before).toBe(56);
   const receipt = receipts.find((entry) => entry.target.deref() === launched.request.reply)!;
   expect(receipt).toBeDefined();
   a.stopped();
   expect(Reflect.get(groups.owner(a.group)!, "retiredWaits")).toHaveLength(1);
-  expect(runtime.snapshot().reservedBytes - before).toBe(52);
+  expect(runtime.snapshot().reservedBytes - before).toBe(56);
   b.abort();
   expect(Reflect.get(groups.owner(a.group)!, "retiredWaits")).toEqual([]);
   // Inject the ledger's collection receipt, not a claim about physical/native collection.
   const charged = runtime.snapshot().reservedBytes;
   collect(receipt.id);
-  expect(charged - runtime.snapshot().reservedBytes).toBe(52);
+  expect(charged - runtime.snapshot().reservedBytes).toBe(56);
   runtime.dispose();
 });
 
-test("a refused 13-word control construction refunds its provisional reservation", () => {
+test("a refused 14-word control construction refunds its provisional reservation", () => {
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
   const allocator: ReservationAllocator = {
     buffer(shape) {

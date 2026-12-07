@@ -70,6 +70,40 @@ async function readFrom(api: WorkspacesApi, id: string, path: string): Promise<s
   }
 }
 
+/** The page's reply to the release request `event` carries, once it sends one. */
+function replyTo(event: MessageEvent): Promise<unknown> {
+  const reply = (event.data as { reply: MessagePort }).reply;
+  const post = reply.postMessage.bind(reply);
+  const answered = Promise.withResolvers<unknown>();
+  reply.postMessage = (message: unknown) => {
+    answered.resolve(message);
+    post(message);
+  };
+  return answered.promise;
+}
+
+/**
+ * Hand each release request to the owner's page `lateMs` after the kernel sent it, as a loaded page
+ * receives it. With `pageTimeoutMs`, the page's deadline starts on arrival, `pageTimeoutMs` from
+ * then: a clock confined to the page, so its checkpoint gets the same time however late the request
+ * arrives. The kernel and the requester keep their own deadlines on the real clock.
+ */
+function deliverReleaseRequestsLate(owner: Owner, lateMs: number, pageTimeoutMs?: number): void {
+  const worker = owner.kernel as unknown as { onmessage: (event: MessageEvent) => void };
+  const page = worker.onmessage;
+  worker.onmessage = (event) => {
+    if ((event.data as { type?: unknown })?.type !== "release-request") return page(event);
+    setTimeout(() => page(arriving(event, pageTimeoutMs)), lateMs);
+  };
+}
+
+/** `event` as the page receives it now: with `pageTimeoutMs`, its deadline starts now. */
+function arriving(event: MessageEvent, pageTimeoutMs?: number): MessageEvent {
+  if (pageTimeoutMs === undefined) return event;
+  const data = { ...(event.data as object), expiresAt: Date.now() + pageTimeoutMs };
+  return new MessageEvent("message", { data });
+}
+
 /** The owner kept everything: still writable, still holding the workspace lock. */
 async function expectStillOwned(owner: Owner): Promise<void> {
   expect(owner.runtime.filesystem.ownershipLost).toBe(false);
@@ -116,19 +150,36 @@ test("a checkpoint that fails declines the takeover", async () => {
   await expectStillOwned(owner);
 });
 
-test("a checkpoint that outlives releaseTimeoutMs declines and sees its signal abort", async () => {
-  let seen: WorkspaceReleaseRequest | undefined;
-  const owner = await owningRuntime((request) => {
-    seen = request;
-    return new Promise<never>(() => {});
-  }, 50);
-  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
-    status: "busy",
-    reason: "declined",
-  });
-  expect(seen?.signal.aborted).toBe(true);
-  await expectStillOwned(owner);
-});
+test.each([
+  ["on time", 0],
+  ["after the kernel's deadline", 100],
+])(
+  "a checkpoint that outlives releaseTimeoutMs declines and sees its signal abort, delivered %s",
+  async (_delivery, lateMs) => {
+    const checkpoint = Promise.withResolvers<WorkspaceReleaseRequest>();
+    const owner = await owningRuntime((request) => {
+      checkpoint.resolve(request);
+      return new Promise<never>(() => {});
+    }, 50);
+    // On the real clock, a page that receives the request after the deadline never calls the
+    // checkpoint ("a release request the page receives after the kernel declined never runs the
+    // handler"). Here the page's deadline starts when the request arrives.
+    deliverReleaseRequestsLate(owner, lateMs, 50);
+    expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
+      status: "busy",
+      reason: "declined",
+    });
+    // The kernel's deadline declines, and the page aborts the checkpoint on its own timer once the
+    // request arrives: the requester may hear "declined" first. The checkpoint still sees its
+    // abort.
+    const { signal } = await checkpoint.promise;
+    if (!signal.aborted)
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    expect(signal.aborted).toBe(true);
+    await expectStillOwned(owner);
+  },
+  30_000,
+);
 
 test("no disk closes before the checkpoint resolves", async () => {
   const order: string[] = [];
@@ -184,14 +235,25 @@ test("a workspaces.open session asks its release handler too", async () => {
   await reopened.close();
 });
 
-test("a negative or non-finite releaseTimeoutMs fails EINVAL", async () => {
+// A timer fires a delay above 2^31 - 1 ms at once: such a wait is refused, not shortened.
+test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, null, "1000"])(
+  "releaseTimeoutMs %p fails EINVAL",
+  async (releaseTimeoutMs) => {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "invalid" });
+    const refused = await api.open(id, { releaseTimeoutMs: releaseTimeoutMs as number }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  },
+);
+
+test("the longest timer delay is a valid releaseTimeoutMs", async () => {
   const api = createBrowserWorkspacesApi();
-  const { id } = await api.create({ name: "invalid" });
-  const refused = await api.open(id, { releaseTimeoutMs: -1 }).then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  const { id } = await api.create({ name: "longest" });
+  const session = await api.open(id, { releaseTimeoutMs: 2 ** 31 - 1 });
+  await session.close();
 });
 
 /** Resolves once owners have acknowledged `count` distinct takeover requests. */
@@ -255,9 +317,10 @@ test("a release request the page receives after the kernel declined never runs t
     reason: "declined",
   });
   expect(held).toHaveLength(1);
-  // The page wakes up only now, after the round ended.
+  // The page wakes up only now, after the round ended: it declines without calling the handler.
+  const answer = replyTo(held[0]!);
   deliver(held[0]!);
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(await answer).toBe("decline");
   expect(calls).toBe(0);
   await expectStillOwned(owner);
 });
@@ -272,7 +335,11 @@ interface TwoMounts {
 
 /** A runtime mounting two catalog workspaces, at `/` and `/second`. */
 async function twoMountRuntime(
-  handler: (workspaces: TwoMounts, workspace: string) => Promise<"release" | "decline">,
+  handler: (
+    workspaces: TwoMounts,
+    workspace: string,
+    signal: AbortSignal,
+  ) => Promise<"release" | "decline">,
 ): Promise<TwoMounts> {
   const api = createBrowserWorkspacesApi();
   const first = (await api.create({ name: "first" })).id;
@@ -291,7 +358,7 @@ async function twoMountRuntime(
       ],
       workspaceOwnership: {
         releaseTimeoutMs: 5_000,
-        onReleaseRequest: ({ workspace }) => handler(mounts, workspace),
+        onReleaseRequest: ({ workspace, signal }) => handler(mounts, workspace, signal),
       },
       workers: { fs: () => kernel as unknown as Worker },
     }),
@@ -337,6 +404,28 @@ test("the second mounted workspace checkpoints before either disk closes", async
   expect(asked).toEqual([owner.first, owner.second]);
   expect(owner.runtime.filesystem.ownershipLost).toBe(true);
   expect(await readFrom(owner.api, owner.second, "recovery.json")).toBe('{"draft":"second"}');
+});
+
+test("disposal ends the consent under way: the handler asked is aborted and no other is asked", async () => {
+  const asked: string[] = [];
+  const signals: AbortSignal[] = [];
+  const answer = Promise.withResolvers<"release">();
+  const first = Promise.withResolvers<void>();
+  const owner = await twoMountRuntime((_mounts, workspace, signal) => {
+    asked.push(workspace);
+    signals.push(signal);
+    first.resolve();
+    return answer.promise;
+  });
+  const takeover = owner.api.requestTakeover(owner.first, { timeoutMs: 10_000 });
+  await first.promise;
+  await owner.runtime.dispose();
+  expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+  // The page's late release reaches nobody: no other workspace is asked.
+  answer.resolve("release");
+  expect(await takeover).toEqual({ status: "busy", reason: "declined" });
+  await Bun.sleep(50);
+  expect(asked).toEqual([owner.first]);
 });
 
 /** Moves `Date.now` forward by `ms` from here on, without running any timer. */
@@ -489,34 +578,46 @@ test("a takeover that cancels startup commits and closes before the page stops t
   await reopened.close();
 });
 
-test("a mount started while a takeover holds mounts fails EBUSY at once and never attaches later", async () => {
-  const api = createBrowserWorkspacesApi();
-  const leased = (await api.create({ name: "leased" })).id;
-  const blocker = await api.open(leased);
-  let mounting: Promise<number | string> | undefined;
-  const owner: Owner = await owningRuntime(
-    () => {
-      mounting ??= owner.runtime.mounts
-        .mount({ at: "/leased", type: "diskfs", workspace: leased, createMountPoint: true })
-        .then(
-          () => "mounted",
-          (error: unknown) => (error as { errno?: number }).errno ?? "failed",
-        );
-      return new Promise<never>(() => {});
-    },
-    100,
-    "wait",
-  );
-  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
-    status: "busy",
-    reason: "declined",
-  });
-  // The other tab lets go only after the hold lifted.
-  await blocker.close();
-  expect(await mounting).toBe(Errno.EBUSY);
-  expect(storage.locks.held(`waffle-diskfs-lock-${leased}`)).toBe(false);
-  await expectStillOwned(owner);
-});
+test.each([
+  ["on time", 0],
+  ["late", 200],
+])(
+  "a mount started while a takeover holds mounts fails EBUSY at once and never attaches later, delivered %s",
+  async (_delivery, lateMs) => {
+    const api = createBrowserWorkspacesApi();
+    const leased = (await api.create({ name: "leased" })).id;
+    const blocker = await api.open(leased);
+    let mounting: Promise<number | string> | undefined;
+    // The checkpoint answers once its mount settles, so the hold lasts until then: the kernel's
+    // deadline is far longer than any delivery delay. A mount that waited for the lock instead never
+    // settles while the other tab holds it, and the round declines at its deadline.
+    const owner: Owner = await owningRuntime(
+      async () => {
+        mounting ??= owner.runtime.mounts
+          .mount({ at: "/leased", type: "diskfs", workspace: leased, createMountPoint: true })
+          .then(
+            () => "mounted",
+            (error: unknown) => (error as { errno?: number }).errno ?? "failed",
+          );
+        await mounting;
+        return "decline" as const;
+      },
+      10_000,
+      "wait",
+    );
+    deliverReleaseRequestsLate(owner, lateMs);
+    expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 20_000 })).toEqual({
+      status: "busy",
+      reason: "declined",
+    });
+    // The other tab lets go only after the hold lifted.
+    await blocker.close();
+    expect(await mounting).toBe(Errno.EBUSY);
+    expect(storage.locks.held(`waffle-diskfs-lock-${leased}`)).toBe(false);
+    await expectStillOwned(owner);
+  },
+  30_000,
+);
 
 test("a handler that mounts another workspace on every checkpoint is asked once", async () => {
   const api = createBrowserWorkspacesApi();

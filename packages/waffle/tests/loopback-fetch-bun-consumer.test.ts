@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -11,7 +11,7 @@ import {
   loopbackFetchPairs,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs();
+const pair = loopbackFetchPairs(afterEach);
 
 const consumerRoot = process.env.BUN_WASM_SOURCE;
 const consumerTest = consumerRoot ? test : test.skip;

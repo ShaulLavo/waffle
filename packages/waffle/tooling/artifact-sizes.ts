@@ -50,15 +50,20 @@ async function readSizes(path: string): Promise<Map<string, number>> {
   return sizes;
 }
 
-async function report(headPath: string, basePath?: string) {
-  const head = await readSizes(headPath);
+/**
+ * The summary table. A row only one side measured has no delta: a new row shows "new" next to its
+ * size and a removed row shows "removed", so neither reads as growth from or to zero.
+ */
+export function sizeTable(
+  head: ReadonlyMap<string, number>,
+  base?: ReadonlyMap<string, number>,
+): string {
   const lines = ["### Runtime artifact sizes", ""];
-  if (!basePath) {
+  if (!base) {
     lines.push("| Artifact | Bytes |", "| --- | ---: |");
     for (const [name, size] of head) lines.push(`| ${name} | ${size} |`);
     return lines.join("\n");
   }
-  const base = await readSizes(basePath);
   lines.push(
     "| Artifact | Merge base (B) | PR head (B) | Delta (B) |",
     "| --- | ---: | ---: | ---: |",
@@ -66,12 +71,21 @@ async function report(headPath: string, basePath?: string) {
   for (const label of new Set(Array.from(base.keys()).concat(Array.from(head.keys())))) {
     const before = base.get(label);
     const after = head.get(label);
-    const delta = (after ?? 0) - (before ?? 0);
-    lines.push(
-      `| ${label} | ${before ?? "—"} | ${after ?? "—"} | ${delta > 0 ? "+" : ""}${delta} |`,
-    );
+    lines.push(`| ${label} | ${before ?? "—"} | ${after ?? "—"} | ${delta(before, after)} |`);
   }
   return lines.join("\n");
+}
+
+function delta(before: number | undefined, after: number | undefined): string {
+  if (before === undefined) return "new";
+  if (after === undefined) return "removed";
+  const change = after - before;
+  return `${change > 0 ? "+" : ""}${change}`;
+}
+
+async function report(headPath: string, basePath?: string) {
+  const head = await readSizes(headPath);
+  return sizeTable(head, basePath ? await readSizes(basePath) : undefined);
 }
 
 async function reuseNetwork(source: string, target: string): Promise<void> {

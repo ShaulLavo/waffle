@@ -881,6 +881,62 @@ for (const failure of ["transport-close", "sink-error"] satisfies RetirementFail
   }
 }
 
+test("host relay returns null bodies for HEAD, 204, 205, and 304 responses", async () => {
+  for (const [method, status, raw] of [
+    ["HEAD", 200, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Check: head\r\n\r\n"],
+    ["GET", 204, "HTTP/1.1 204 No Content\r\nX-Check: 204\r\n\r\n"],
+    ["GET", 205, "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nX-Check: 205\r\n\r\n"],
+    ["GET", 304, "HTTP/1.1 304 Not Modified\r\nX-Check: 304\r\n\r\n"],
+  ] as const) {
+    const f = fixture(raw);
+    const host = await f.router.bindHost({ port: 3137 });
+    try {
+      const response = await host.fetch(host.authorization, new Request(origin, { method }));
+      expect(response.status).toBe(status);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(response.headers.get("x-check")).toBeTruthy();
+      expect(f.stopped).toBe(1);
+    } finally {
+      host.close();
+    }
+  }
+});
+
+test("host relay strips all framing headers and preserves non-framing headers", async () => {
+  const f = fixture(
+    "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTransfer-Encoding: chunked\r\nX-Custom: kept\r\nContent-Type: text/plain\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+  );
+  const host = await f.router.bindHost({ port: 3137 });
+  try {
+    const response = await host.fetch(host.authorization, new Request(origin));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("connection")).toBeNull();
+    expect(response.headers.get("keep-alive")).toBeNull();
+    expect(response.headers.get("transfer-encoding")).toBeNull();
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(response.headers.get("x-custom")).toBe("kept");
+    expect(response.headers.get("content-type")).toBe("text/plain");
+    expect(await response.text()).toBe("ok");
+    expect(f.stopped).toBe(1);
+  } finally {
+    host.close();
+  }
+});
+
+test("host relay rejects <200 response statuses in responseHead", async () => {
+  const f = fixture("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+  const host = await f.router.bindHost({ port: 3137 });
+  try {
+    await expect(host.fetch(host.authorization, new Request(origin))).rejects.toThrow(
+      "Invalid preview HTTP response status",
+    );
+    expect(f.stopped).toBe(1);
+  } finally {
+    host.close();
+  }
+});
+
 test("preview entrypoint exports PreviewRequestOptions, PreviewHostDispatcher, and PreviewHostInput", () => {
   const options: PreviewRequestOptions = {};
   const input: PreviewHostInput = { type: "pull" };

@@ -40,7 +40,9 @@ function fixture() {
     }
     const absolute = `/${current.join("/")}`,
       entry = fs.lookup(absolute);
-    return entry && { path: absolute, kind: entry.kind };
+    if (!entry) return undefined;
+    if (entry.kind === "file") return { path: absolute, kind: "file", executable: true };
+    return { path: absolute, kind: entry.kind };
   });
   registry.register("/bin/guest", {
     adapter: "test",

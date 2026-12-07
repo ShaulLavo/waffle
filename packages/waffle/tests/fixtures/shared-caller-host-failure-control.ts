@@ -38,7 +38,7 @@ try {
     cooperative: true,
     module: new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
   });
-  await runtime.filesystem.writeFile("/host", "registered");
+  await runtime.filesystem.writeFile("/host", "registered", { mode: 0o755 });
   const service = await runtime.processes();
   const supervisor = await service.ready();
   const root = supervisor.createRoot();

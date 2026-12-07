@@ -22,6 +22,7 @@ import {
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { execCallerGuest } from "./exec-guest.js";
 import { installExecNodeWorkers } from "./exec-node-host.js";
+import { onAbandonedTest, realGlobalWorker } from "../helpers/global-worker.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "../owner-page-helpers.js";
 
 const encoder = new TextEncoder();
@@ -160,8 +161,16 @@ export async function runCommandCwdIntegration(
   options: CommandCwdRunOptions,
 ): Promise<CommandCwdRunResult> {
   // The process owner runs as a Web Worker; guests run on the installed Node workers.
-  const owner = ownerWorker(globalThis.Worker);
+  const owners: Worker[] = [];
+  const owner = () => {
+    const worker = ownerWorker(realGlobalWorker)();
+    owners.push(worker);
+    return worker;
+  };
   const restoreWorkers = installExecNodeWorkers();
+  const disarmOwners = onAbandonedTest(() => {
+    for (const worker of owners) worker.terminate();
+  });
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
   const identities = new ProcessIdentityAllocator();
@@ -171,6 +180,7 @@ export async function runCommandCwdIntegration(
   const disposals: (() => void)[] = [];
   // Successor lanes attached at exec staging, handed to the successor image's `connect`.
   const staged = new Map<number, ReturnType<typeof connectTestVfsIdentity>>();
+  const spawnedCwds = new Map<number, string>();
   const rootConn = connectTestVfsIdentity(rootFs);
   disposals.push(() => rootConn.dispose());
   const seedClient = new VfsRuntimeClient(rootConn.client);
@@ -188,22 +198,32 @@ export async function runCommandCwdIntegration(
     registry,
     onError: (error) => errors.push(error),
     processOwnerWorker: owner,
-    filesystem: spawnableFilesystem({
-      connect(identity) {
-        const connected = staged.get(identity.laneId) ?? connectTestVfsIdentity(identity);
-        staged.delete(identity.laneId);
-        disposals.push(() => connected.dispose());
-        return connected.client;
+    filesystem: spawnableFilesystem(
+      {
+        connect(identity) {
+          const cwd = spawnedCwds.get(identity.pid);
+          spawnedCwds.delete(identity.pid);
+          const connected =
+            staged.get(identity.laneId) ?? connectTestVfsIdentity(identity, "tmpfs", cwd);
+          staged.delete(identity.laneId);
+          disposals.push(() => connected.dispose());
+          return connected.client;
+        },
+        async stageSuccessor(source, keptFds, cwd) {
+          const successor = await stageTestVfsSuccessor(source, keptFds, cwd);
+          staged.set(successor.staged.identity.laneId, successor.connection);
+          return successor.staged;
+        },
+        revoke: revokeVfsIdentity,
+        reap: revokeVfsIdentity,
+        async quiesce() {},
       },
-      async stageSuccessor(source, keptFds) {
-        const successor = await stageTestVfsSuccessor(source, keptFds);
-        staged.set(successor.staged.identity.laneId, successor.connection);
-        return successor.staged;
+      {
+        attach(child) {
+          if (child.cwd !== undefined) spawnedCwds.set(child.pid, child.cwd);
+        },
       },
-      revoke: revokeVfsIdentity,
-      reap: revokeVfsIdentity,
-      async quiesce() {},
-    }),
+    ),
     launch: (context) =>
       broker.launchWorker(context, {
         worker: workerUrl,
@@ -273,6 +293,7 @@ export async function runCommandCwdIntegration(
       for (const dispose of disposals) dispose();
       reservations.dispose();
       restoreWorkers();
+      disarmOwners();
     }
   }
 }

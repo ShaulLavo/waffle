@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "WASI find and xargs for Waffle runtimes.",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -52,5 +53,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

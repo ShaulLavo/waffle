@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
-const OriginalWorker = globalThis.Worker;
+useGlobalWorkerRestore(afterEach);
 let workers: FakeWorker[];
 let pool: ReadyWorkerPool;
 let rejectConstruction = false;
+let restoreWorker = () => {};
 class FakeWorker {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
@@ -23,13 +25,13 @@ class FakeWorker {
 beforeEach(() => {
   workers = [];
   rejectConstruction = false;
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  restoreWorker = swapGlobalWorker(FakeWorker);
   pool = new ReadyWorkerPool();
 });
 afterEach(() => {
   pool.dispose();
   for (const worker of workers) worker.terminate();
-  globalThis.Worker = OriginalWorker;
+  restoreWorker();
 });
 const idleTurn = () => Bun.sleep(10);
 function take(url: string): FakeWorker {

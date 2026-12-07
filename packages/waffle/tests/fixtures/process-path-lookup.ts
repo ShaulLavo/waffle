@@ -3,9 +3,9 @@ import { normalize } from "../../core/path.js";
 import type { TestVfs } from "../vfs-test-fs.js";
 
 type ProcessLookup =
-  | { readonly path: string; readonly kind: "dir" }
+  | { readonly path: string; readonly kind: "dir" | "socket" | "other" }
   | { readonly path: string; readonly kind: "symlink"; readonly target: string }
-  | { readonly path: string; readonly kind: "file" | "socket" };
+  | { readonly path: string; readonly kind: "file"; readonly executable: boolean };
 
 function canonicalPath(fs: TestVfs, relative: string): string {
   const slash = relative.lastIndexOf("/");
@@ -23,7 +23,11 @@ function lookupResolved(fs: TestVfs, relative: string): ProcessLookup | undefine
   const path = canonicalPath(fs, relative);
   if (stat.kind === "directory") return { path, kind: "dir" };
   if (stat.kind === "symlink") return { path, kind: "symlink", target: fs.readlink(resolved.node) };
-  return { path, kind: stat.kind };
+  if (stat.kind === "socket") return { path, kind: "socket" };
+  if (stat.kind === "file") {
+    return { path, kind: "file", executable: ((stat.mode ?? 0) & 0o100) !== 0 };
+  }
+  return { path, kind: "other" };
 }
 
 /** The process-layer view of one absolute path: canonical parent, final component unfollowed. */

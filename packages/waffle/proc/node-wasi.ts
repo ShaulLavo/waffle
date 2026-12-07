@@ -113,7 +113,6 @@ export function installNodeWasiDescriptors(
           kind: "file",
           handle: fd,
           nodeWasiFd: fd,
-          offset: 0,
           append: (fdflags & FDFLAG_APPEND) !== 0,
           fdflags,
         };

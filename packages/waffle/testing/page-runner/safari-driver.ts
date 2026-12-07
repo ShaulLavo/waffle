@@ -2,7 +2,7 @@ import { inspectorEndpoint } from "./inspector-endpoint.js";
 import { settleBootstrapNavigation } from "./bootstrap-navigation.js";
 import { SafariObserver, observationIdentityExpression } from "./safari-observer.js";
 import { bootstrapIdentityClasses, bootstrapURLClass } from "./bootstrap-diagnostics.js";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { isNativeError } from "node:util/types";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
@@ -275,6 +275,21 @@ export function associateListener(
     return null;
   return { kind: "launchd-service", pid, started: match[4] ?? "" };
 }
+/** The process-wide facilities a SafariDriver uses. Tests pass stand-ins per driver. */
+export type SafariHost = {
+  readonly launch: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+  readonly timeout: (ms: number) => AbortSignal;
+  readonly now: () => number;
+};
+const processHost: SafariHost = {
+  launch: (command, args, options) => spawn(command, args, options),
+  timeout: (ms) => AbortSignal.timeout(ms),
+  now: () => performance.now(),
+};
+export type SafariDriverOptions = Partial<SafariHost> & {
+  readonly inspectorReceipt?: string;
+  readonly driverLogPath?: string;
+};
 export class SafariDriver implements Driver {
   readonly startupTimeoutMs = launcherStartupTimeoutMs + sessionCreationTimeoutMs + 5000;
   private child: ChildProcess | undefined;
@@ -287,13 +302,24 @@ export class SafariDriver implements Driver {
   private association: Association | null = null;
   private stopping: Promise<DriverCleanup> | undefined;
   uncertain = false;
+  private readonly host: SafariHost;
+  private readonly inspectorReceipt: string | undefined;
+  private readonly driverLogPath: string | undefined;
   constructor(
     private readonly udid: string,
     private readonly scratch: string,
     private readonly observeFailure?: (facts: NativeCommandFailure) => void,
-    private readonly inspectorReceipt = process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT,
-    private readonly driverLogPath?: string,
-  ) {}
+    options: SafariDriverOptions = {},
+  ) {
+    this.host = {
+      launch: options.launch ?? processHost.launch,
+      timeout: options.timeout ?? processHost.timeout,
+      now: options.now ?? processHost.now,
+    };
+    this.inspectorReceipt =
+      options.inspectorReceipt ?? process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT;
+    this.driverLogPath = options.driverLogPath;
+  }
   private readonly observedWindows = new Map<string, string>();
   private readonly observations = new Map<string, DriverObservation>();
   async observe(binding: DriverObservationBinding): Promise<DriverObservation> {
@@ -377,7 +403,7 @@ export class SafariDriver implements Driver {
   }
   async start(signal: AbortSignal): Promise<void> {
     await bounded(
-      this.startLauncher(AbortSignal.any([signal, AbortSignal.timeout(launcherStartupTimeoutMs)])),
+      this.startLauncher(AbortSignal.any([signal, this.host.timeout(launcherStartupTimeoutMs)])),
       launcherStartupTimeoutMs,
       "driver startup",
     );
@@ -389,7 +415,7 @@ export class SafariDriver implements Driver {
     const log = openSync(this.driverLogPath ?? join(this.scratch, "safaridriver.log"), "w", 0o600);
     try {
       if (this.driverLogPath) fchmodSync(log, 0o600);
-      this.child = spawn("/usr/bin/safaridriver", ["-p", String(this.port)], {
+      this.child = this.host.launch("/usr/bin/safaridriver", ["-p", String(this.port)], {
         stdio: ["ignore", log, log],
       });
       this.childExit = joined(this.child);
@@ -531,8 +557,8 @@ export class SafariDriver implements Driver {
     ms = 5000,
     marksUncertain = true,
   ): Promise<unknown> {
-    const dispatchedAt = this.observeFailure ? performance.now() : 0;
-    const deadline = AbortSignal.timeout(ms);
+    const dispatchedAt = this.observeFailure ? this.host.now() : 0;
+    const deadline = this.host.timeout(ms);
     const requestSignal = AbortSignal.any([signal, deadline]);
     let stage: CommandFailure["stage"] = "headers";
     let status: number | null = null;
@@ -574,7 +600,7 @@ export class SafariDriver implements Driver {
             method: commandMethod(method),
             path: commandPath(path),
             dispatchedAt,
-            settledAt: performance.now(),
+            settledAt: this.host.now(),
             stage,
             status,
             abort: requestAbort(requestSignal, signal, deadline),
@@ -714,7 +740,7 @@ export class SafariDriver implements Driver {
           "DELETE",
           `/session/${encodeURIComponent(this.session)}`,
           undefined,
-          AbortSignal.timeout(5000),
+          this.host.timeout(5000),
           5000,
           false,
         );

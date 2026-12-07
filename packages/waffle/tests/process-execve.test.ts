@@ -39,7 +39,7 @@ function reviewSymlink(fs: ReturnType<typeof fixture>["fs"], path: string, targe
   expect(fs.symlink(resolved, target)).toBe(0);
 }
 
-test("review: final symlink traversal respects the filesystem 40-link limit", async () => {
+test("final symlink traversal respects the filesystem 40-link limit", async () => {
   const state = fixture();
   try {
     for (let index = 0; index < 41; index++)
@@ -61,11 +61,11 @@ test("review: final symlink traversal respects the filesystem 40-link limit", as
   }
 });
 
-test("review: symlink scripts resolve relative shebang interpreters against process cwd", async () => {
+test("symlink scripts resolve relative shebang interpreters against process cwd", async () => {
   const state = fixture();
   try {
     state.fs.mkdirp("/links");
-    state.fs.writeFile("/tools/script", "#!./test-guest\n");
+    state.fs.writeFile("/tools/script", "#!./test-guest\n", 0o755);
     reviewSymlink(state.fs, "/links/script", "/tools/script");
     expect(
       await state.registry.resolve("/tools/script", "/bin", undefined, ["/tools/script", "arg"]),
@@ -78,7 +78,7 @@ test("review: symlink scripts resolve relative shebang interpreters against proc
   }
 });
 
-test("review: registered final link target can traverse a directory symlink", async () => {
+test("registered final link target can traverse a directory symlink", async () => {
   const state = fixture();
   try {
     reviewSymlink(state.fs, "/alias", "/bin");
@@ -97,7 +97,7 @@ test("review: registered final link target can traverse a directory symlink", as
   }
 });
 
-test("review: link registration cannot override target ownership and replacement is live", async () => {
+test("link registration cannot override target ownership and replacement is live", async () => {
   const state = fixture();
   try {
     reviewSymlink(state.fs, "/bin/link", "test-guest");
@@ -116,7 +116,7 @@ test("review: link registration cannot override target ownership and replacement
   }
 });
 
-test("review: multi-hop relative and absolute links retain caller argv and reject target deletion", async () => {
+test("multi-hop relative and absolute links retain caller argv and reject target deletion", async () => {
   const state = fixture();
   try {
     state.fs.mkdirp("/links");
@@ -137,7 +137,7 @@ test("review: multi-hop relative and absolute links retain caller argv and rejec
 
 function fixture() {
   const fs = testFilesystem();
-  fs.writeFile("/bin/test-guest", new Uint8Array());
+  fs.writeFile("/bin/test-guest", new Uint8Array(), 0o755);
   let loads = 0;
   const lookups: string[] = [],
     contexts: ProcessContext[] = [],
@@ -341,12 +341,12 @@ test("cached modules still require a live file for every spawn", async () => {
 test("shebang execution substitutes the registered interpreter and preserves script argv", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/interpreter", new Uint8Array());
+    state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
     state.registry.register("/bin/interpreter", {
       adapter: "interpreter",
       module,
     });
-    state.fs.writeFile("/bin/script", "#! /bin/interpreter -x y\nignored body");
+    state.fs.writeFile("/bin/script", "#! /bin/interpreter -x y\nignored body", 0o755);
     expect(await state.registry.check("./script", "/bin")).toMatchObject({
       adapter: "interpreter",
     });
@@ -377,9 +377,9 @@ for (const suffix of ["   ", "\t\t", " \t \t"])
   test(`shebang optional arguments trim trailing blanks (${JSON.stringify(suffix)})`, async () => {
     const state = fixture();
     try {
-      state.fs.writeFile("/usr/bin/env", new Uint8Array());
+      state.fs.writeFile("/usr/bin/env", new Uint8Array(), 0o755);
       state.registry.register("/usr/bin/env", { adapter: "env-fixture", module });
-      state.fs.writeFile("/bin/script", `#!/usr/bin/env node${suffix}\n`);
+      state.fs.writeFile("/bin/script", `#!/usr/bin/env node${suffix}\n`, 0o755);
       const pid = state.supervisor.reserveSpawn(state.root, {
         ...request("/bin/script"),
         argv: ["/bin/script", "argument"],
@@ -403,9 +403,9 @@ for (const suffix of ["   ", "\t\t", " \t \t"])
 test("shebang lines with only trailing blanks have no optional argument", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/interpreter", new Uint8Array());
+    state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
     state.registry.register("/bin/interpreter", { adapter: "interpreter", module });
-    state.fs.writeFile("/bin/script", "#!/bin/interpreter \t \t\n");
+    state.fs.writeFile("/bin/script", "#!/bin/interpreter \t \t\n", 0o755);
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/script"));
     await state.supervisor.start(pid);
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
@@ -421,10 +421,10 @@ test("shebang lines with only trailing blanks have no optional argument", async 
 test("shebang execution follows a package-bin symlink while retaining its caller path", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/interpreter", new Uint8Array());
+    state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
     state.registry.register("/bin/interpreter", { adapter: "interpreter", module });
     state.fs.mkdirp("/project/node_modules/.bin");
-    state.fs.writeFile("/project/vite.js", "#!/bin/interpreter\n");
+    state.fs.writeFile("/project/vite.js", "#!/bin/interpreter\n", 0o755);
     const link = state.fs.resolveAbsolute("/project/node_modules/.bin/vite");
     if (typeof link === "number") throw new Error("missing symlink path");
     expect(state.fs.symlink(link, "../../vite.js")).toBe(0);
@@ -450,7 +450,7 @@ test("shebang execution follows a package-bin symlink while retaining its caller
 test("missing shebang interpreters fail access and spawn with ENOENT", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/script", "#!/bin/missing\n");
+    state.fs.writeFile("/bin/script", "#!/bin/missing\n", 0o755);
     await expect(state.registry.check("/bin/script")).rejects.toMatchObject({ code: "ENOENT" });
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/script"));
     await state.supervisor.start(pid);
@@ -467,8 +467,8 @@ test("missing shebang interpreters fail access and spawn with ENOENT", async () 
 test("shebang recursion is bounded and cycles report ELOOP", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/a", "#!/bin/b\n");
-    state.fs.writeFile("/bin/b", "#!/bin/a\n");
+    state.fs.writeFile("/bin/a", "#!/bin/b\n", 0o755);
+    state.fs.writeFile("/bin/b", "#!/bin/a\n", 0o755);
     await expect(state.registry.check("/bin/a")).rejects.toMatchObject({ code: "ELOOP" });
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/a"));
     await state.supervisor.start(pid);
@@ -485,7 +485,7 @@ test("shebang recursion is bounded and cycles report ELOOP", async () => {
 test("registered executables keep priority over file contents", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/test-guest", "#!/bin/missing\n");
+    state.fs.writeFile("/bin/test-guest", "#!/bin/missing\n", 0o755);
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/test-guest"));
     await state.supervisor.start(pid);
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
@@ -501,7 +501,7 @@ test("registered executables keep priority over file contents", async () => {
 test("malformed shebangs retain ENOEXEC instead of guessing a shell", async () => {
   const state = fixture();
   try {
-    state.fs.writeFile("/bin/malformed", "#!\nplain text");
+    state.fs.writeFile("/bin/malformed", "#!\nplain text", 0o755);
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/malformed"));
     await state.supervisor.start(pid);
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
@@ -515,16 +515,18 @@ test("malformed shebangs retain ENOEXEC instead of guessing a shell", async () =
 });
 
 test("asynchronous filesystem admission retains the exact registered program", async () => {
-  let release!: (file: { path: "/bin/test-guest"; kind: "file" }) => void;
-  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file" }>((resolve) => {
-    release = resolve;
-  });
+  let release!: (file: { path: "/bin/test-guest"; kind: "file"; executable: true }) => void;
+  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file"; executable: true }>(
+    (resolve) => {
+      release = resolve;
+    },
+  );
   const registry = new ExecutableRegistry(() => lookup);
   registry.register("/bin/test-guest", { module, adapter: "original", interruptible: true });
   const pending = registry.resolve("./test-guest", "/bin");
   registry.unregister("/bin/test-guest");
   registry.register("/bin/test-guest", { module, adapter: "replacement", interruptible: false });
-  release({ path: "/bin/test-guest", kind: "file" });
+  release({ path: "/bin/test-guest", kind: "file", executable: true });
   expect(await pending).toEqual({
     kind: "module",
     module,
@@ -540,10 +542,12 @@ test("asynchronous filesystem admission retains the exact registered program", a
 });
 
 test("cancellation during filesystem admission releases descriptors and never launches", async () => {
-  let release!: (file: { path: "/bin/test-guest"; kind: "file" }) => void;
-  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file" }>((resolve) => {
-    release = resolve;
-  });
+  let release!: (file: { path: "/bin/test-guest"; kind: "file"; executable: true }) => void;
+  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file"; executable: true }>(
+    (resolve) => {
+      release = resolve;
+    },
+  );
   const registry = new ExecutableRegistry(() => lookup);
   let loads = 0;
   registry.register("/bin/test-guest", {
@@ -582,13 +586,13 @@ test("cancellation during filesystem admission releases descriptors and never la
       status: 137,
     });
     expect(closed).toBe(1);
-    release({ path: "/bin/test-guest", kind: "file" });
+    release({ path: "/bin/test-guest", kind: "file", executable: true });
     await starting;
     expect(launched).toBe(0);
     expect(loads).toBe(0);
     expect(closed).toBe(1);
   } finally {
-    release({ path: "/bin/test-guest", kind: "file" });
+    release({ path: "/bin/test-guest", kind: "file", executable: true });
     supervisor.dispose();
   }
 });
@@ -631,7 +635,7 @@ test("canceling a process does not cancel compilation shared with another proces
   });
   let loads = 0,
     launches = 0;
-  const registry = new ExecutableRegistry((path) => ({ path, kind: "file" }));
+  const registry = new ExecutableRegistry((path) => ({ path, kind: "file", executable: true }));
   registry.register("/bin/test-guest", {
     adapter: "test",
     module: () => {

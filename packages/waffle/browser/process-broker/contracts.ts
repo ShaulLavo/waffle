@@ -9,6 +9,7 @@ import type { Headroom, RuntimeReservations } from "../../memory/reservations.js
 import type { CommandCapabilities } from "../../proc/command-runner.js";
 import type { ProcessIdentityAllocator } from "../../proc/identity.js";
 import type { ProcessAdmissionObserver } from "../../proc/admission.js";
+import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type {
@@ -25,6 +26,7 @@ import type { GraphicsGrant } from "../display/protocol.js";
 import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
+import type { ProcessStartRecord } from "../process-start.js";
 import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
 
@@ -45,10 +47,21 @@ export interface StagedSuccessor {
 export interface SpawnedFilesystem {
   /** The VFS pid the owner drew from the shared allocator. */
   readonly pid: number;
-  /** SPAWN_FDS created the record, so the attach adopts it. */
+  /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
   readonly cloned: boolean;
   readonly parentPid: number;
   readonly parentCaller: FilesystemIdentity["caller"];
+  /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
+  readonly retiresChildContextKey?: bigint;
+  /** Initial working directory to apply in the kernel unless already set by staged actions. */
+  readonly cwd?: string;
+}
+/** The process owner's authority lane on the filesystem kernel. */
+export interface SpawnLane {
+  readonly laneId: number;
+  readonly sab: SharedArrayBuffer;
+  /** The kernel epoch the lane serves; a cleared epoch word means the kernel is lost. */
+  readonly ownerEpoch: number;
 }
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
@@ -57,25 +70,46 @@ export interface ProcessFilesystem {
    * attach its lane. A rejection has already undone every step, or rejects with
    * `RollbackError` when that undo failed.
    */
-  stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
+  stageSuccessor?(
+    source: FilesystemIdentity,
+    keptFds: readonly number[],
+    cwd?: string,
+  ): Promise<StagedSuccessor>;
+  /**
+   * Initialize an adopted root process's kernel working directory before its guest runs.
+   * Returns transactional commit/rollback callbacks so failed adoption restores the exact retained
+   * directory inode or discards a speculative process record.
+   */
+  initProcessCwd?(
+    identity: FilesystemIdentity,
+    cwd: string,
+  ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
   /**
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.
    */
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
-  /** Exit a spawned pid that never attached. */
-  exitSpawned?(pid: number): Promise<void>;
+  /** Exit a spawned pid that never attached (retiring any linked fork child context idempotently). */
+  exitSpawned?(pid: number, retiresChildContextKey?: bigint): Promise<void>;
   /**
    * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
    * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.
    */
   exposeProcess?(pid: number): void;
   /**
-   * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
-   * after the bind, so the owner can settle a request the kernel will never answer.
+   * Open the process owner's authority lane, admitted asynchronously. `stopped` runs once the
+   * kernel Worker is stopped, or at once if it already is, or when admission is refused: from
+   * then on no record the lane cloned can still be live.
    */
-  bindSpawnPort?(port: MessagePort, lost: () => void): Promise<number>;
-  fenceSpawnPort?(tag: number): Promise<void>;
+  openSpawnLane?(stopped: () => void): SpawnLane;
+  /**
+   * Seal the authority lane, join its in-flight request and reap what it left pending.
+   * Resolves `true` only once the kernel affirmatively acknowledged the fence, refused the lane,
+   * or stopped; resolves `false` when the fence went unproven.
+   */
+  fenceSpawnLane?(laneId: number): Promise<boolean>;
+  /** The process owner can no longer map the authority lane. */
+  releaseSpawnLane?(laneId: number): void;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,
@@ -84,15 +118,15 @@ export interface ProcessFilesystem {
   connectSibling?(identity: FilesystemIdentity, headroom?: Headroom | null): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
-  reap(identity: FilesystemIdentity): void;
+  reap(identity: FilesystemIdentity): void | Promise<void>;
   quiesce(identity: FilesystemIdentity): Promise<void>;
   /**
    * Every Worker that held the process's lanes has physically stopped. Called once per process,
-   * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
-   * member, whose stop is no exit proof) the lanes are only forgotten, and keep their charges
-   * until disposal or their receipts.
+   * after its fence and its ticket's physical stop. With `unmapped` false (an unproven exit, or a
+   * memory group member whose stop is no exit proof) the lanes are only forgotten, and keep their
+   * charges until their receipts.
    */
-  releaseLanes?(identity: FilesystemIdentity, unmapped: boolean): void;
+  releaseLanes?(identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void;
   sweep?(): void;
 }
 export interface ProcessController {
@@ -219,4 +253,17 @@ export interface WorkerMemoryObservation {
   readonly directory: string;
   /** null until actual memory becomes visible; may be stale between host boundaries. */
   readonly bytes: number | null;
+}
+
+export interface PendingLaunch {
+  readonly observation: ProcessObservationTransfer;
+  readonly start: ProcessStartRecord;
+  acquiring: boolean;
+  readonly acquired: Promise<void>;
+  readonly settled: Promise<void>;
+}
+
+export interface RuntimeLaunch {
+  active: boolean;
+  pending?: PendingLaunch;
 }

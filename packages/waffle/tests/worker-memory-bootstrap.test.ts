@@ -169,7 +169,7 @@ for (const namespaceInherited of [false, true])
   }
 
 for (const observe of [false, true])
-  test(`r708 custom instance group keeps side-module imports, observed=${observe}`, async () => {
+  test(`custom instance group keeps side-module imports, observed=${observe}`, async () => {
     const sideModule = namedMemoryImportGuest();
     let calls = 0;
     let completeImports: WebAssembly.Imports | undefined;

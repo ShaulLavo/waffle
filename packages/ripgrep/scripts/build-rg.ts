@@ -110,20 +110,29 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
   verifier(guest, { commandCwd: "shared" });
 }
 
+export async function writeRipgrepNotices() {
+  await prepareRipgrepSource();
+  const notices = await ripgrepNotices(source, process.env);
+  for (const directory of ["dist", "public/programs"]) {
+    mkdirSync(resolve(packageRoot, directory), { recursive: true });
+    await writeFile(resolve(packageRoot, directory, "rg.NOTICES.txt"), notices);
+  }
+}
+
 export async function stageRipgrep() {
   const destinations = ["dist", "public/programs"].map((directory) =>
     resolve(packageRoot, directory, "rg.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
   stageProgram(guest, destinations, { commandCwd: "shared" });
-  const notices = await ripgrepNotices(source, process.env);
-  for (const directory of ["dist", "public/programs"])
-    await writeFile(resolve(packageRoot, directory, "rg.NOTICES.txt"), notices);
+  await writeRipgrepNotices();
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   if (process.argv.includes("--prepare-only")) {
     await prepareRipgrepSource();
+  } else if (process.argv.includes("--notices")) {
+    await writeRipgrepNotices();
   } else {
     await buildRipgrep();
     await stageRipgrep();

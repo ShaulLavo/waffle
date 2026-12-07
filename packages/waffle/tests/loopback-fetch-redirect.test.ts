@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   body,
   decode,
@@ -10,7 +10,7 @@ import {
   response,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs();
+const pair = loopbackFetchPairs(afterEach);
 
 /** The error record the guest reads for a failed fetch handle. */
 async function guestError(client: Peer, id: number): Promise<unknown> {
@@ -313,11 +313,39 @@ test("POST redirect to external GET drops stale request length and content heade
       ["content-length", "7"],
     ],
   });
-  expect(await head(client, id)).toMatchObject({ status: 200, redirected: true });
+  expect(await head(client, id)).toMatchObject({
+    status: 200,
+    url: "https://fixture.invalid/done",
+    redirected: true,
+  });
   expect(decode(await body(client, id))).toBe("external done");
   expect(destination?.method).toBe("GET");
   expect(destination?.body).toBeNull();
   expect(new Headers(destination?.headers).has("content-type")).toBe(false);
   expect(new Headers(destination?.headers).has("content-length")).toBe(false);
   await serving;
+});
+
+test("the guest sees the injected host response's final URL and redirect state", async () => {
+  const target = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/start")
+        return Response.redirect(new URL("/end", request.url));
+      return new Response("host result");
+    },
+  });
+  try {
+    const { client } = await pair(() => fetch(new URL("/start", target.url)));
+    const id = await handle(client, { op: "fetch", url: "https://fixture.invalid/start" });
+    expect(await head(client, id)).toMatchObject({
+      status: 200,
+      url: new URL("/end", target.url).href,
+      redirected: true,
+    });
+    expect(decode(await body(client, id))).toBe("host result");
+  } finally {
+    await target.stop(true);
+  }
 });

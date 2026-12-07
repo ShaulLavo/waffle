@@ -12,6 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -25,6 +26,7 @@ import { buildRebind, type RebindOptions } from "./program-rebind.ts";
 
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
 import { collectPackageSpdxClosure } from "../tools/program-license-closure.ts";
+import { wasiLibcNotices } from "../tools/program-notices.ts";
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
@@ -103,7 +105,7 @@ function writePackage(root: string, directory: string, manifest: object, artifac
   const packedManifest = {
     ...manifest,
     files: artifact
-      ? ["dist", "index.js", "LICENSE", "package-artifacts.json"]
+      ? ["dist", "index.js", "LICENSE", "THIRD_PARTY_NOTICES.txt", "package-artifacts.json"]
       : ["index.js", "LICENSE"],
   };
   writeFileSync(
@@ -111,6 +113,9 @@ function writePackage(root: string, directory: string, manifest: object, artifac
     `${JSON.stringify(packedManifest, null, 2)}\n`,
   );
   writeFileSync(resolve(packageRoot, "LICENSE"), mitFixtureLicense);
+  if (artifact) {
+    writeFileSync(resolve(packageRoot, "THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+  }
   const program = artifact
     ? 'export const guest = new URL("./dist/tool.wasm", import.meta.url);\n'
     : "export const program = { name: import.meta.url };\n";
@@ -467,10 +472,12 @@ function assertPayloadsPreserved(
   }
 }
 
-afterEach(() => {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
+afterEach(async () => {
+  const dir = scratch;
   scratch = "";
-});
+  if (!dir) return;
+  await rm(dir, { recursive: true, force: true });
+}, 60_000);
 
 describe("program peer rebind", () => {
   test("rebinds with distinct historical checker and matching acceptance roots", async () => {

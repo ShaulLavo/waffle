@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createConnection, createServer, type Socket } from "node:net";
 import { NetHelper, NetNamespace, type NetConnect } from "../browser/net/helper.js";
 import { NetConnectError, type NetOutboundStream } from "../browser/net/outbound.js";
@@ -7,7 +7,7 @@ import { CAPACITY, createRing, RingReader, RingWriter } from "../browser/net/rin
 import { Kind, MAX_RECORD } from "../browser/net/protocol.js";
 import { networkPeers } from "./network-worker-peer.js";
 
-const networkPeer = networkPeers();
+const networkPeer = networkPeers(afterEach);
 
 const WINDOW = 1 << 20;
 const EMPTY = new Uint8Array();

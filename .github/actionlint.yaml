@@ -1,0 +1,5 @@
+# GitHub's ubuntu-26.04 hosted runner image is used by program-release.yml
+# and is not yet in actionlint 1.7.12's built-in label list.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

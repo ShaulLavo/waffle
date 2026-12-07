@@ -40,7 +40,7 @@ async function turn(): Promise<void> {
 test("the exact original post receiver, arguments, object return and falsy throws are untouched", async () => {
   const { owner, bodies } = pageFixture();
   const channel = {};
-  // eslint-disable-next-line unicorn/no-thenable -- This hostile original return must never be assimilated.
+  // oxlint-disable-next-line unicorn/no-thenable -- This hostile original return must never be assimilated.
   const returned = Object.defineProperty({}, "then", {
     get(): never {
       throw new Error("Observed original return");

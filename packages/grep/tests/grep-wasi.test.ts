@@ -5,6 +5,7 @@ import { createRuntime } from "@waffle-os/runtime";
 import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import type { Stream } from "../../waffle/core/descriptors.ts";
 import { Wasi } from "../../waffle/core/wasi.ts";
+import { installLibcProfile } from "../../waffle/core/wasi/libc-profile.ts";
 import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
 import {
   runFamilyAcceptance,
@@ -12,6 +13,7 @@ import {
   type LaunchRequest,
 } from "../../../tools/family-acceptance.ts";
 import { grep } from "../src/index.ts";
+import { commandSignalImports } from "../../../tools/program-wasi-command.ts";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -1106,6 +1108,10 @@ function runDirectGrepWithFaultyStdin(
     stdio: { 0: createFaultyReadPipe(payload, errno) },
     namespaces: {
       runtime_proc: {
+        ...commandSignalImports(() => {
+          if (!memory) throw new Error("grep memory is required before runtime_proc");
+          return memory;
+        }),
         cwd: (ptr: number, cap: number) => {
           if (cap === 0) return 1;
           if (!memory || cap < 1) return -68;
@@ -1119,6 +1125,7 @@ function runDirectGrepWithFaultyStdin(
     sleep() {},
   });
   try {
+    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
     const instance = new WebAssembly.Instance(module, wasi.imports(module));
     memory = instance.exports.memory as WebAssembly.Memory;
     const status = wasi.start(instance);

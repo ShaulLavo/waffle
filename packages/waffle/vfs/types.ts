@@ -137,6 +137,7 @@ export interface OpenOptions {
 export interface LockRequest {
   readonly style: "flock" | "posix" | "ofd";
   readonly type: "shared" | "exclusive" | "unlock";
+  readonly whence?: "set" | "current" | "end";
   readonly start?: bigint;
   readonly length?: bigint;
   readonly wait?: boolean;

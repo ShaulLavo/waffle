@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { claimFileOffset, shareFileResource } from "../core/open-file.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
 
 test("the thread service submits real file reads and advances the shared cursor once", async () => {
@@ -14,7 +13,7 @@ test("the thread service submits real file reads and advances the shared cursor 
       }),
     ).toEqual({ kind: "ok", value: 3 });
     expect(new Uint8Array(value.memory.buffer, 64, 3)).toEqual(new Uint8Array([65, 65, 65]));
-    expect(value.resource.offset).toBe(3);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(3n);
     value.send({ kind: "release" });
     expect(await value.service.submit(value.call(), { kind: "tell", fd: value.fd })).toEqual({
       kind: "ok",
@@ -30,7 +29,7 @@ for (const mode of ["cold", "growth"] as const) {
     const value = await serviceFixture(mode);
     try {
       new Uint8Array(value.memory.buffer, 64, 3).set([80, 81, 82]);
-      if (mode === "growth") value.resource.offset = 65536;
+      if (mode === "growth") value.client.seek(value.resource.handle, 65536n, "set");
       let settled = false;
       const pending = value.service
         .submit(value.call(), {
@@ -79,7 +78,6 @@ for (const mode of ["cold", "growth"] as const) {
       });
       value.send({ kind: "release" });
       expect(await pending).toEqual({ kind: "ok", value: 3 });
-      expect(value.resource.offset).toBe(mode === "cold" ? 3 : 65539);
       expect(description.references).toBe(0);
       expect(value.descriptors.get(replacement)!.resource.kind).toBe("device");
       const root = value.client.preopen("/");
@@ -121,7 +119,7 @@ test("same-description calls queue in order and positioned writes do not change 
     value.send({ kind: "release" });
     expect(await first).toEqual({ kind: "ok", value: 2 });
     expect(await second).toEqual({ kind: "ok", value: 2 });
-    expect(value.resource.offset).toBe(4);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(4n);
     expect(
       await value.service.submit(value.call(), {
         kind: "write",
@@ -130,7 +128,7 @@ test("same-description calls queue in order and positioned writes do not change 
         spans: [{ address: 67, length: 1 }],
       }),
     ).toEqual({ kind: "ok", value: 1 });
-    expect(value.resource.offset).toBe(4);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(4n);
     const actual = new Uint8Array(4);
     expect(value.client.read(value.resource.handle, [actual], 0)).toBe(4);
     expect(actual).toEqual(new Uint8Array([80, 83, 82, 83]));
@@ -143,6 +141,7 @@ test("append uses the filesystem EOF and returns an honest partial write", async
   const value = await serviceFixture("growth");
   try {
     value.send({ kind: "release" });
+    expect(value.client.setFileFlags(value.resource.handle, 1)).toBe(0);
     value.resource.append = true;
     new Uint8Array(value.memory.buffer, 64, 65537).fill(90);
     expect(
@@ -152,7 +151,7 @@ test("append uses the filesystem EOF and returns an honest partial write", async
         spans: [{ address: 64, length: 65537 }],
       }),
     ).toEqual({ kind: "ok", value: 4096 });
-    expect(value.resource.offset).toBe(69632);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(69632n);
     expect(value.client.stat(value.resource.handle).size).toBe(69632);
     expect(
       await value.service.submit(value.call(), {
@@ -162,7 +161,7 @@ test("append uses the filesystem EOF and returns an honest partial write", async
         whence: "end",
       }),
     ).toEqual({ kind: "ok", value: 69631 });
-    expect(value.resource.offset).toBe(69631);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(69631n);
     expect(
       await value.service.submit(value.call(), {
         kind: "read",
@@ -172,7 +171,7 @@ test("append uses the filesystem EOF and returns an honest partial write", async
       }),
     ).toEqual({ kind: "ok", value: 2 });
     expect(new Uint8Array(value.memory.buffer, 0, 2)).toEqual(new Uint8Array([90, 90]));
-    expect(value.resource.offset).toBe(69631);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(69631n);
   } finally {
     await value.dispose();
   }
@@ -205,31 +204,10 @@ test("rejected spans, rights, and stale call keys have no file effects", async (
         spans: [{ address: 64, length: 1 }],
       }),
     ).toEqual({ kind: "error", errno: 76 });
-    expect(value.resource.offset).toBe(0);
+    expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(0n);
     const actual = new Uint8Array(1);
     expect(value.client.read(value.resource.handle, [actual], 0)).toBe(1);
     expect(actual).toEqual(new Uint8Array([65]));
-  } finally {
-    await value.dispose();
-  }
-});
-
-test("an async offset lease commits once and duplicate release cannot unlock its successor", async () => {
-  const value = await serviceFixture();
-  try {
-    const buffer = shareFileResource(value.resource, value.client.connection);
-    const claim = claimFileOffset(value.resource);
-    if (claim.kind !== "acquired") throw new Error("offset unavailable");
-    claim.lease.commit(4);
-    expect(() => claim.lease.commit(7)).toThrow("uncommitted");
-    claim.lease.release();
-    const next = claimFileOffset(value.resource);
-    if (next.kind !== "acquired") throw new Error("successor unavailable");
-    expect(next.lease.position).toBe(4);
-    claim.lease.release();
-    expect(Atomics.load(new Int32Array(buffer), 0)).toBe(value.client.connection.owner);
-    next.lease.release();
-    expect(Atomics.load(new Int32Array(buffer), 0)).toBe(0);
   } finally {
     await value.dispose();
   }
@@ -261,7 +239,6 @@ test("a completed file read cannot publish after actual filesystem revocation", 
     release.resolve();
     expect(await pending).toEqual({ kind: "error", errno: 11 });
     expect(new Uint8Array(value.memory.buffer)[256]).toBe(91);
-    expect(value.resource.offset).toBe(1);
   } finally {
     release.resolve();
     await value.dispose();
@@ -269,7 +246,7 @@ test("a completed file read cannot publish after actual filesystem revocation", 
 });
 
 for (const failureMode of ["revoke", "owner-death"] as const) {
-  test(`a threaded write that committed before ${failureMode} advances and unlocks the shared offset`, async () => {
+  test(`a threaded write that committed before ${failureMode} cancels without stranding quiesce`, async () => {
     const { revokeVfsIdentity, wakeVfsLaneLost } = await import("../vfs/runtime-bridge.ts");
     const value = await serviceFixture("growth");
     const published = Promise.withResolvers<void>();
@@ -282,7 +259,6 @@ for (const failureMode of ["revoke", "owner-death"] as const) {
       return result;
     };
     try {
-      const shared = shareFileResource(value.resource, value.client.connection);
       new Uint8Array(value.memory.buffer).set([65, 66], 256);
       const pending = value.service.submit(value.call(), {
         kind: "write",
@@ -296,8 +272,7 @@ for (const failureMode of ["revoke", "owner-death"] as const) {
       else wakeVfsLaneLost(value.client.connection);
       release.resolve();
       expect(await pending).toEqual({ kind: "error", errno: 11 });
-      expect(value.resource.offset).toBe(2);
-      expect(Atomics.load(new Int32Array(shared), 0)).toBe(0);
+      await value.service.quiesce();
     } finally {
       release.resolve();
       await value.dispose();
@@ -305,12 +280,11 @@ for (const failureMode of ["revoke", "owner-death"] as const) {
   });
 }
 
-test("a threaded write still held by the kernel at owner death settles as an error and unlocks the cursor", async () => {
+test("a threaded write still held by the kernel at owner death settles as an error and quiesces", async () => {
   const { wakeVfsLaneLost } = await import("../vfs/runtime-bridge.ts");
   const value = await serviceFixture("growth");
   const { connection } = value.client;
   try {
-    const shared = shareFileResource(value.resource, connection);
     new Uint8Array(value.memory.buffer).set([69, 70], 256);
     const pending = value.service.submit(value.call(), {
       kind: "write",
@@ -318,13 +292,10 @@ test("a threaded write still held by the kernel at owner death settles as an err
       spans: [{ address: 256, length: 2 }],
     });
     await value.event("held");
-    expect(Atomics.load(new Int32Array(shared), 0)).toBe(connection.owner);
     // The owner-death wake reaches the lane while the kernel still holds the write. Its outcome
-    // is uncertain, so the call must not report bytes written, and siblings must not park on
-    // a cursor that nothing will ever release.
+    // is uncertain, so the call must not report bytes written and quiesce must settle cleanly.
     wakeVfsLaneLost(connection);
     expect(await pending).toEqual({ kind: "error", errno: 11 });
-    expect(Atomics.load(new Int32Array(shared), 0)).toBe(0);
     await value.service.quiesce();
     expect(
       await value.service.submit(value.call(2), {
@@ -334,6 +305,83 @@ test("a threaded write still held by the kernel at owner death settles as an err
       }),
     ).toEqual({ kind: "error", errno: 11 });
   } finally {
+    await value.dispose();
+  }
+});
+
+test("thread service preserves exact 64-bit cursors above MAX_SAFE_INTEGER on tell, seek, and EOF read", async () => {
+  const { createThreadLaneOwner, THREAD_LANE_BYTES } = await import("../thread/lane.ts");
+  const value = await serviceFixture();
+  const channel = new MessageChannel();
+  const reply = new SharedArrayBuffer(THREAD_LANE_BYTES);
+  const failures: unknown[] = [];
+  const owner = createThreadLaneOwner({
+    thread: { directory: "test", pid: 1, tid: 7 },
+    lane: { port: channel.port1, reply },
+    dispatcher: {
+      dispatch: (call, request) => {
+        if (request.kind === "spawn") throw new Error("unexpected spawn");
+        return value.service.submit(call, request);
+      },
+    },
+    terminal: () => false,
+    failed: (cause) => failures.push(cause),
+  });
+  try {
+    value.send({ kind: "release" });
+    const largeOffset = (1n << 60n) + 123n;
+    expect(value.client.seek(value.resource.handle, largeOffset, "set")).toBe(largeOffset);
+    expect(await value.service.submit(value.call(), { kind: "tell", fd: value.fd })).toEqual({
+      kind: "ok",
+      value: largeOffset,
+    });
+    expect(
+      await value.service.submit(value.call(), {
+        kind: "seek",
+        fd: value.fd,
+        offset: -23,
+        whence: "current",
+      }),
+    ).toEqual({
+      kind: "ok",
+      value: largeOffset - 23n,
+    });
+    expect(
+      await value.service.submit(value.call(), {
+        kind: "read",
+        fd: value.fd,
+        spans: [{ address: 64, length: 4 }],
+      }),
+    ).toEqual({ kind: "ok", value: 0 });
+    const words = new Int32Array(reply);
+    const view = new DataView(reply);
+    channel.port2.postMessage({ sequence: 1, request: { kind: "tell", fd: value.fd } });
+    await new Promise<void>((resolve) => {
+      const check = () => (Atomics.load(words, 0) === 1 ? resolve() : setTimeout(check, 2));
+      check();
+    });
+    expect(failures).toEqual([]);
+    expect(Atomics.load(words, 2)).toBe(0);
+    expect(Atomics.load(words, 3)).toBe(4);
+    expect(view.getBigUint64(24, true)).toBe(largeOffset - 23n);
+    // Large bigint seek offset over ThreadLane succeeds and round-trips exact 64-bit position.
+    const larger = (1n << 61n) + 77n;
+    channel.port2.postMessage({
+      sequence: 2,
+      request: { kind: "seek", fd: value.fd, offset: larger, whence: "set" },
+    });
+    await new Promise<void>((resolve) => {
+      const check = () => (Atomics.load(words, 0) === 2 ? resolve() : setTimeout(check, 2));
+      check();
+    });
+    expect(failures).toEqual([]);
+    expect(Atomics.load(words, 2)).toBe(0);
+    expect(Atomics.load(words, 3)).toBe(4);
+    expect(view.getBigUint64(24, true)).toBe(larger);
+  } finally {
+    await owner.retire();
+    channel.port1.close();
+    channel.port2.close();
     await value.dispose();
   }
 });

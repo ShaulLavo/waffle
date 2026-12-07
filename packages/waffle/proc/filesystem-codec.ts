@@ -1,9 +1,29 @@
-import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
+import {
+  DescriptorTable,
+  MAX_DESCRIPTOR,
+  OpenDescription,
+  descriptorKernelFd,
+  type Descriptor,
+  type Resource,
+} from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
-import { shareDirectoryOfd, shareFileResource } from "../core/open-file.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { shareDirectoryOfd } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
-import { isInstance, isSharedArrayBuffer } from "./intrinsics.ts";
-import type { WorkerDescriptorCodec } from "./worker-client.js";
+import { directoryState } from "./directory.js";
+import {
+  arrayAppend,
+  isInstance,
+  isSharedArrayBuffer,
+  MapConstructor,
+  mapGet,
+  mapSet,
+  SetConstructor,
+  setAdd,
+  setHas,
+} from "./intrinsics.ts";
+import { ProcessErrno, ProcessError } from "./types.js";
+import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js";
 
 /**
  * A source's own kernel fd. Spawn's owner and exec's page clone it into the child's table and
@@ -13,7 +33,7 @@ export interface FilesystemKernelFdToken {
   readonly kind: "filesystem";
   readonly resource: "file" | "directory";
   readonly kernelFd: number;
-  readonly offset?: SharedArrayBuffer;
+  readonly fdflags?: number;
   readonly ofd?: SharedArrayBuffer;
 }
 
@@ -49,16 +69,23 @@ export function createFilesystemDescriptorCodec(
         throw new TypeError("not a filesystem descriptor");
       }
       if (!client) throw new TypeError("filesystem export requires a client");
-      const offset =
-        resource.kind === "file" ? shareFileResource(resource, client.connection) : undefined;
+      let fdflags: number | undefined;
+      if (resource.kind === "file") {
+        const live = client.getFileFlags(resource.handle);
+        const base = resource.fdflags ?? 0;
+        fdflags =
+          live !== undefined
+            ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
+            : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+      }
       const dirOfd =
         resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
-      const kernelFd = client.kernelFd(resource.handle);
+      const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle);
       return {
         kind: "filesystem",
         resource: resource.kind,
         kernelFd,
-        ...(offset ? { offset } : {}),
+        ...(fdflags !== undefined ? { fdflags } : {}),
         ...(dirOfd ? { ofd: dirOfd } : {}),
       };
     },
@@ -83,20 +110,143 @@ export function createFilesystemDescriptorCodec(
   };
 }
 
-/** Rebuild an imported descriptor's resource around `handle`, sharing its offset or OFD state. */
+/** Rebuild an imported descriptor's resource around `handle`, sharing its kernel OFD state. */
 function importedResource(
   token: FilesystemKernelFdToken,
   identity: VfsIdentity,
   handle: number,
 ): Resource {
   if (token.resource === "file") {
-    if (!isSharedArrayBuffer(token.offset)) throw new TypeError("file offset is missing");
-    const resource: Resource = { kind: "file", handle, offset: 0, append: false };
-    shareFileResource(resource, identity, token.offset);
-    return resource;
+    const fdflags = token.fdflags ?? 0;
+    return { kind: "file", handle, append: (fdflags & 1) !== 0, fdflags };
   }
   if (token.resource !== "directory") throw new TypeError("filesystem resource kind is unknown");
   const resource: Resource = { kind: "directory", handle };
   if (isSharedArrayBuffer(token.ofd)) shareDirectoryOfd(resource, identity, token.ofd);
   return resource;
+}
+
+/** Validate every child binding before importing or replacing a descriptor. */
+function validateWorkerBindings(transport: WorkerProcessTransport): void {
+  requireBootstrapClaim(transport);
+  const targets = new SetConstructor<number>();
+  for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+    if (
+      !Number.isInteger(binding.fd) ||
+      binding.fd < 0 ||
+      binding.fd > MAX_DESCRIPTOR ||
+      setHas(targets, binding.fd)
+    ) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
+    }
+    setAdd(targets, binding.fd);
+    if (binding.preopen !== undefined && typeof binding.preopen !== "string")
+      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name");
+    if (
+      !Number.isInteger(binding.reference) ||
+      binding.reference < 0 ||
+      binding.reference >= transport.resources.length
+    ) {
+      throw new TypeError("invalid transferred descriptor reference");
+    }
+  }
+}
+
+/** Group duplicate bindings by open description, retaining exactly one transferred lifetime. */
+export function installWorkerBindings(
+  transport: WorkerProcessTransport,
+  descriptors: DescriptorTable,
+  codec: WorkerDescriptorCodec,
+): void {
+  validateWorkerBindings(transport);
+  const imported = new MapConstructor<
+    number,
+    { description: OpenDescription; resource: Resource }
+  >();
+  const staged = new DescriptorTable();
+  const previous = new MapConstructor<number, Descriptor | undefined>();
+  const held: (() => void)[] = [];
+  const installed: number[] = [];
+  let failed = false;
+  let failure: unknown;
+  const cleanupErrors: unknown[] = [];
+  const cleanup = (action: () => void) => {
+    try {
+      action();
+    } catch (error) {
+      arrayAppend(cleanupErrors, error);
+    }
+  };
+
+  // Import every token before changing the descriptor table. A malformed later token must not
+  // leave an earlier inherited descriptor live while the worker reports its typed startup error.
+  try {
+    for (let index = 0; index < transport.bindings.length; index++) {
+      const binding = transport.bindings[index]!;
+      let source = mapGet(imported, binding.reference);
+      if (!source) {
+        const description = codec.import(
+          transport.resources[binding.reference],
+          directoryState(transport).pid,
+        );
+        staged.add(description, {
+          rightsBase: binding.rightsBase,
+          rightsInheriting: binding.rightsInheriting,
+        });
+        source = { description, resource: description.resource };
+        mapSet(imported, binding.reference, source);
+      }
+    }
+
+    // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
+    // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
+    for (let index = 0; index < transport.bindings.length; index++) {
+      const binding = transport.bindings[index]!;
+      const entry = descriptors.get(binding.fd);
+      mapSet(previous, binding.fd, entry);
+      if (entry) arrayAppend(held, descriptors.holdBinding(entry));
+    }
+    for (let index = 0; index < transport.bindings.length; index++) {
+      const binding = transport.bindings[index]!;
+      const source = mapGet(imported, binding.reference)!;
+      if (binding.preopen !== undefined && source.resource.kind !== "directory")
+        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
+      const target: Descriptor = {
+        ...source,
+        rightsBase: binding.rightsBase,
+        rightsInheriting: binding.rightsInheriting,
+      };
+      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target);
+      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen });
+      arrayAppend(installed, binding.fd);
+    }
+  } catch (error) {
+    failed = true;
+    failure = error;
+    rollbackInstalledBindings(descriptors, installed, previous, cleanup);
+  }
+
+  cleanup(() => staged.dispose());
+  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!());
+  // Preserve the exact import error for startup classification, including non-Error throws.
+  // Teardown must still refuse a safe completion when any abandoned resource failed release.
+  for (let index = 0; index < cleanupErrors.length; index++)
+    descriptors.recordCleanupFailure(cleanupErrors[index]!);
+  if (failed) throw failure;
+  if (cleanupErrors.length)
+    throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
+}
+
+function rollbackInstalledBindings(
+  descriptors: DescriptorTable,
+  installed: readonly number[],
+  previous: ReadonlyMap<number, Descriptor | undefined>,
+  cleanup: (step: () => void) => void,
+): void {
+  for (let index = installed.length - 1; index >= 0; index--) {
+    const fd = installed[index]!;
+    const entry = mapGet(previous, fd);
+    cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd));
+  }
 }

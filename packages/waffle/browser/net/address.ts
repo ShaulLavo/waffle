@@ -99,6 +99,16 @@ export function isPeerAddr(value: unknown, allowZeroPort = false): value is Peer
   );
 }
 
+/** The URL parser's serialization of an IPv4 host in 127.0.0.0/8. Domains never match. */
+const IPV4_LOOPBACK = /^127(?:\.\d{1,3}){3}$/;
+
+/**
+ * The one rule for hosts that name this machine: `localhost` and `localhost.`, 127.0.0.0/8, ::1,
+ * IPv4-mapped 127.0.0.0/8, and the unspecified 0.0.0.0 and ::. IP literals are read as the URL
+ * parser reads them, so `127.1` and `0x7f.0.0.1` are loopback while the domain `127.cafe` is not.
+ * It returns the canonical address a virtual socket uses, or undefined for any other host.
+ * `listen`, `connect` and `fetch` all classify hosts here.
+ */
 export function tcpAddress(host: string): TcpAddress | undefined {
   const normalized = host.toLowerCase();
   if (normalized === "localhost" || normalized === "localhost.")
@@ -110,7 +120,7 @@ export function tcpAddress(host: string): TcpAddress | undefined {
     const ipv6 = literal.includes(":");
     const address = new URL(`http://${ipv6 ? `[${literal}]` : literal}/`).hostname;
     if (address === "0.0.0.0") return { address, family: "IPv4" };
-    if (address.startsWith("127.")) return { address: "127.0.0.1", family: "IPv4" };
+    if (IPV4_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
     if (address === "[::]" || address === "[::1]")
       return { address: address.slice(1, -1), family: "IPv6" };
     if (/^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(address))

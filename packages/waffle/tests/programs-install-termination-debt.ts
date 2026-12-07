@@ -26,10 +26,9 @@ const runtime = createRuntime({
   },
   processHost: (options) => new BrowserProcessBroker({ ...options, onError: stopReported.resolve }),
 });
-const installRuntime: typeof runtime = {
-  ...runtime,
-  filesystem: { ...runtime.filesystem, drain },
-};
+const installRuntime: typeof runtime = Object.create(runtime, {
+  filesystem: { value: { ...runtime.filesystem, drain } },
+}) as typeof runtime;
 
 async function drain(): Promise<void> {
   await runtime.filesystem.drain();

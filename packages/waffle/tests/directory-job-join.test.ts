@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { TaggedCells, controlCas, controlLoad } from "../proc/control.js";
 import {
+  collectDirectoryJob,
   confirmDirectoryProcess,
   directoryCapacity,
   directoryJob,
+  directoryJobs,
   directorySlots,
+  findDirectoryJob,
   findDirectoryProcess,
   reserveDirectoryProcess,
   settleDirectoryJobLifetimes,
@@ -19,6 +22,8 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { allocateOwnerRequestArea, OwnerLaneView } from "../proc/owner/lane.js";
+import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
 import { serveSpawn, type OwnerImage } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
@@ -124,12 +129,14 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       identities,
       pipes,
       pipeRegistry: pipes.handle(),
+      pipeDirectory: new OwnerPipeDirectory(),
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },
     generation: caller.generation,
     vfsPid: 1,
     caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    lane: new OwnerLaneView(allocateOwnerRequestArea()),
     retired: false,
   };
 }
@@ -165,17 +172,22 @@ async function refusedOwnerSpawn(
     cells: [],
   };
   try {
-    const result = await serveSpawn(ownerImage(caller), request, {
-      launch() {
-        throw new Error("a refused spawn launched its child");
+    const result = await serveSpawn(
+      ownerImage(caller),
+      request,
+      {
+        launch() {
+          throw new Error("a refused spawn launched its child");
+        },
+        report(error) {
+          throw error;
+        },
+        barrier: (step) => {
+          if (step === "cloned") pause?.arm();
+        },
       },
-      report(error) {
-        throw error;
-      },
-      barrier: (step) => {
-        if (step === "cloned") pause?.arm();
-      },
-    });
+      { id: 1 },
+    );
     expect(result).toBeLessThan(0);
     return -result;
   } finally {
@@ -521,4 +533,30 @@ test("a spawn cascades a paused closure into the caller-fatal jobs its members o
       code: 9,
     });
   expect(directorySlots(root.directory)).toHaveLength(before);
+});
+
+test("directory scans reach the highest claimed slot after the slots below it are freed", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const member = () => {
+    const job = ids.job();
+    const process = {
+      ...root,
+      ...reserveDirectoryProcess(root, ids.pid(), root.pid, job, root.pid),
+    };
+    return { process, job, slot: workerProcessState(process).jobSlot };
+  };
+  const freed = [member(), member()];
+  const highest = member();
+  for (const { process, job, slot } of freed) {
+    confirmExit(process);
+    collectDirectoryJob(root.directory, slot, job);
+  }
+  expect(directoryJobs(root.directory)).toEqual([0, highest.slot]);
+  expect(findDirectoryJob(root.directory, highest.job)?.slot).toBe(highest.slot);
+  expect(findDirectoryProcess(root, highest.process.pid)?.pid).toBe(highest.process.pid);
+  // A new job refills the lowest free slot; the highest one stays in every scan.
+  const refill = member();
+  expect(refill.slot).toBeLessThan(highest.slot);
+  expect(directoryJobs(root.directory)).toEqual([0, refill.slot, highest.slot]);
 });

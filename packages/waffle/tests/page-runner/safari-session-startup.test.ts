@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
   SafariDriver,
   type NativeCommandFailure,
@@ -36,8 +36,13 @@ test("session creation accepts headers after five seconds without changing comma
       return sessionAnswer();
     },
   });
-  const timeout = spyOn(AbortSignal, "timeout");
-  const driver = new SafariDriver(udid, "no-native-resources");
+  const bounds: number[] = [];
+  const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+    timeout(ms) {
+      bounds.push(ms);
+      return AbortSignal.timeout(ms);
+    },
+  });
   Reflect.set(driver, "startLauncher", async (signal: AbortSignal) => {
     signal.throwIfAborted();
     Reflect.set(driver, "base", server.url.origin);
@@ -50,9 +55,7 @@ test("session creation accepts headers after five seconds without changing comma
     await driver.press("Enter", { signal, dispatch: (send) => send() });
     expect((await driver.stop()).session.status).toBe("confirmed");
     expect(driver.uncertain).toBe(false);
-    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([
-      20_000, 30_000, 5000, 5000, 5000, 5000, 5000,
-    ]);
+    expect(bounds).toEqual([20_000, 30_000, 5000, 5000, 5000, 5000, 5000]);
     expect(calls).toEqual([
       "POST /session",
       "POST /session/startup-session/timeouts",
@@ -64,7 +67,6 @@ test("session creation accepts headers after five seconds without changing comma
     clearTimeout(timer);
     release.resolve();
     await driver.stop();
-    timeout.mockRestore();
     await server.stop(true);
   }
 }, 8000);
@@ -85,15 +87,17 @@ for (const abort of ["deadline", "caller"] as const) {
       },
     });
     const failures: NativeCommandFailure[] = [];
-    const driver = new SafariDriver(udid, "no-native-resources", (facts) => failures.push(facts));
     const deadline = new AbortController();
     const caller = new AbortController();
-    const realTimeout = AbortSignal.timeout;
-    const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-      ms === 30_000 ? deadline.signal : realTimeout(ms),
-    );
+    const bounds: number[] = [];
     const clock = { now: 123.25 };
-    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const driver = new SafariDriver(udid, "no-native-resources", (facts) => failures.push(facts), {
+      timeout(ms) {
+        bounds.push(ms);
+        return ms === 30_000 ? deadline.signal : AbortSignal.timeout(ms);
+      },
+      now: () => clock.now,
+    });
     const reason =
       abort === "deadline"
         ? new DOMException("Session creation cancelled", "TimeoutError")
@@ -103,7 +107,7 @@ for (const abort of ["deadline", "caller"] as const) {
       .catch((error: unknown) => error);
     try {
       await entered.promise;
-      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([30_000]);
+      expect(bounds).toEqual([30_000]);
       clock.now = abort === "deadline" ? 30_123.875 : 987.5;
       (abort === "deadline" ? deadline : caller).abort(reason);
       expect(await pending).toBe(reason);
@@ -133,8 +137,6 @@ for (const abort of ["deadline", "caller"] as const) {
       caller.abort(reason);
       release.resolve();
       await pending;
-      now.mockRestore();
-      timeout.mockRestore();
       await driver.stop();
       await server.stop(true);
     }

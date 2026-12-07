@@ -1,0 +1,83 @@
+pipe EOF after the last writer
+  read "peer" then EOF
+  writer: exited 0
+EPIPE once the only reader exits
+  reader: exited 0
+  write: -1, EPIPE
+dup2 onto an open descriptor
+  replaced close-on-exec: 0
+  second pipe read 'y'
+  first pipe read after its writer was replaced: 0
+dup2 onto itself
+  dup2(fd, fd) = fd: 1
+  close-on-exec kept: 1
+  dup2 of a closed fd: -1, EBADF
+  dup3(fd, fd): -1, EINVAL
+  dup3 onto an open fd with O_CLOEXEC: 1, close-on-exec 1
+close-on-exec descriptors after spawn
+  open O_CLOEXEC sets FD_CLOEXEC: 1
+  dup2 of a flagged source: source 1, copy 0
+  F_SETFD 0 clears the flag: 1
+  F_DUPFD_CLOEXEC: closed
+  pipe2 read: closed
+  pipe2 write: closed
+  open O_CLOEXEC: closed
+  F_DUPFD: open
+  dup2 copy: open
+  F_SETFD cleared: open
+  child: exited 0
+close-on-exec descriptors after exec
+  before exec: close-on-exec 1 1 1 1 0
+  F_DUPFD_CLOEXEC: closed
+  pipe2 read: closed
+  pipe2 write: closed
+  open O_CLOEXEC: closed
+  dup: open
+  F_SETFD cleared: open
+  successor: exited 0
+wait statuses
+  exit 7: exited 7
+  kill(getpid(), SIGTERM): signaled 15
+  kill(child, SIGINT): signaled 2
+  missing executable: exited 127
+  non-executable file: exited 126
+  child: getppid matches 1
+  identity: exited 0
+WNOHANG and a null status
+  running child: 0, status untouched 1
+  blocking null-status wait returns the pid: 1
+  second wait: -1, ECHILD
+EINTR from a handled signal
+  waitpid: -1, EINTR, signal 10
+  grandchild: exited 0
+  waiter: exited 0
+fcntl record locks between two processes
+  F_GETLK over the parent's lock: write lock, start 0 len 10
+  F_GETLK over a free range: unlocked, start 20 len 10
+  F_GETLK at SEEK_CUR + 2: write lock, start 30 len 2
+  F_SETLK overlapping: EAGAIN
+  F_SETLK disjoint: ok
+  prober: exited 0
+  F_GETLK after the prober exited: unlocked, start 20 len 10
+  F_SETLKW while the parent holds the range: -1, EINTR, signal 10
+  interrupted locker: exited 0
+  F_SETLKW once the parent unlocks: ok
+  waiter: exited 0
+flock between two processes
+  LOCK_EX: ok
+  child LOCK_EX|LOCK_NB: EAGAIN
+  child LOCK_SH|LOCK_NB: EAGAIN
+  child F_SETLK: ok
+  contender: exited 0
+  LOCK_UN: ok
+  child LOCK_EX|LOCK_NB: ok
+  child LOCK_SH|LOCK_NB: ok
+  child F_SETLK: ok
+  contender: exited 0
+self-kill signal delivery
+  probe count: 0
+  immediate handled count: 1
+  blocked count: 1, pending: 1
+  blocked probe count: 1
+  unblocked count: 2, pending: 0
+done

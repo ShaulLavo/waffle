@@ -6,7 +6,6 @@ import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { declareModuleMemory } from "../memory/declarations.js";
-import { shareFileResource } from "../core/open-file.js";
 import {
   SharedMemoryLedger,
   bytes,
@@ -28,6 +27,7 @@ import {
 } from "../proc/types.js";
 import {
   WorkerProcessClient,
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -35,7 +35,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -45,11 +45,24 @@ import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
-import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
+import { VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
+import {
+  attachOwner,
+  commandSpawn,
+  onlyAdoptedRootLane,
+  ownerWorker,
+} from "./owner-page-helpers.js";
+import {
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore(afterEach);
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -81,30 +94,47 @@ async function fixture(
   run: HostCommand = async () => 0,
   reservations: RuntimeReservations = testReservations(),
   scope: "runtime" | "command" = "runtime",
+  embedderKernel = false,
 ) {
-  const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
+  const owners: Worker[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
+    withholdClose = false;
+    terminated = false;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       workers.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
     }
     /** A terminated image is unreachable from the page, as a real Worker's would be. */
     terminate() {
-      workers.splice(workers.indexOf(this), 1);
+      this.terminated = true;
+      const index = workers.indexOf(this);
+      if (index >= 0) workers.splice(index, 1);
+      if (!this.withholdClose) this.deliverClose();
+    }
+    deliverClose() {
+      for (const listener of Array.from(this.closeListeners))
+        listener({ isTrusted: true } as Event);
     }
     emit(data: unknown) {
       this.onmessage?.({ data } as MessageEvent);
     }
   }
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(FakeWorker);
   cleanup.push(() => {
-    globalThis.Worker = previous;
+    restoreWorker();
   });
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
@@ -112,6 +142,7 @@ async function fixture(
     { storage: "memory", worker: () => fake as unknown as Worker },
     undefined,
     reservations,
+    embedderKernel,
   );
   await fs.ready();
   const identities = new ProcessIdentityAllocator();
@@ -132,7 +163,11 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
-    processOwnerWorker: ownerWorker(previous),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: {
       connect: (identity, headroom) => fs.connect(identity, headroom),
       connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
@@ -141,12 +176,14 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
+      stageSuccessor: (source, keptFds, cwd) => fs.stageSuccessor(source, keptFds, cwd),
+      initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
       exposeProcess: (pid) => fs.exposeProcess(pid),
-      bindSpawnPort: (port, lost) => fs.bindSpawnPort(port, lost),
-      fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
+      openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
+      fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),
@@ -158,8 +195,12 @@ async function fixture(
     });
   }
   cleanup.push(async () => {
-    await broker.dispose().catch(() => {});
-    await fs.dispose();
+    try {
+      await broker.dispose().catch(() => {});
+      await fs.dispose();
+    } finally {
+      for (const owner of owners) owner.terminate();
+    }
   });
   const plain = createWorkerProcessTransport({ identity: identities.buffer, capacity: 64 });
   // A command root owns a transfer buffer its scoped execs hand off and confirm through.
@@ -178,10 +219,16 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // A runtime root's guest posts pipe notices on its image's attachment port; a command
+  // root's pipes attach on the page, as `commandPipeHost` does.
   const pipes = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => {
+      if (scope !== "command")
+        return ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle);
+      (Reflect.get(broker, "pipes") as WorkerPipeBroker).attach(handle, root.pid);
+    },
   });
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() };
   const parent = new WorkerProcessClient({
@@ -210,28 +257,33 @@ async function fixture(
   /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
   const spawnFromRoot = (spec: SpawnRequest) =>
     scope === "command"
-      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      ? commandSpawn(broker, root, parent, spec)
       : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
   const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  /** Guest lanes the kernel holds; the process owner's authority lane lives as long as the runtime. */
+  const guestLanes = (lanes: Map<number, unknown>) => {
+    const owner = Reflect.get(fs, "authorityLanes") as Map<number, unknown>;
+    return Array.from(lanes.keys()).filter((laneId) => !owner.has(laneId)).length;
+  };
   const lanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "supervisor") as LaneSupervisor, "lanes") as Map<
         number,
         unknown
-      >
-    ).size;
-  /** Lanes the kernel dispatcher still holds an attachment record for. */
+      >,
+    );
+  /** Guest lanes the kernel dispatcher still holds an attachment record for. */
   const dispatcherLanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "dispatcher") as VfsKernelDispatcher, "attached") as Map<
         number,
         unknown
-      >
-    ).size;
+      >,
+    );
 
   /**
    * Spawn and start one guest source image; returns its process client. Its parent reaps it once
@@ -280,9 +332,9 @@ async function fixture(
       export(descriptor) {
         const resource = descriptor.resource;
         if (resource.kind !== "file") throw new TypeError("fixture keeps files only");
-        // As the guest codec does: share the offset cell, describe the kernel fd.
-        const offset = shareFileResource(resource, image.identity);
-        return { kind: "filesystem", resource: resourceName, kernelFd: resource.handle, offset };
+        // As the guest codec does: describe the kernel fd and carry its status flags.
+        const fdflags = resource.fdflags ?? (resource.append ? 1 : 0);
+        return { kind: "filesystem", resource: resourceName, kernelFd: resource.handle, fdflags };
       },
       import() {
         throw new TypeError("guest imports nothing here");
@@ -312,7 +364,10 @@ async function fixture(
     return processTable.requireProcess(pid).fds.install(ofd);
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     hooks,
     fs,
     fake,
@@ -359,7 +414,7 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
   if (exposed) f.fs.exposeProcess(image.identity.pid);
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   let successor: Extract<KernelWorkerRequest, { type: "attachSpawnedLane" }> | undefined;
   f.hooks.onRequest = (req) => {
     if (req.type === "attachSpawnedLane") successor = req;
@@ -418,6 +473,15 @@ test("repeated execs retire every successor and reuse rolled-back lanes", async 
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) await expectExecReleased(f, outcome);
+});
+
+test("an exec clones its successor over the page's host port, not the owner's authority lane", async () => {
+  const f = await fixture();
+  const before = f.spawnCalls();
+  expect(f.alive((await execOnce(f, "retired")).pid)).toBe(false);
+  const after = f.spawnCalls();
+  expect(after.port).toBeGreaterThan(before.port);
+  expect(after.lane).toBe(before.lane);
 });
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */
@@ -479,13 +543,113 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
   expect(f.diagnostics).toEqual([]);
 });
 
+test("a lane posted to a kernel served through the worker option stays the runtime's own", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const baseline = reservations.snapshot().availableBytes!;
+  let posted = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "attachSpawnedLane") posted++;
+  };
+  const image = await f.source();
+  expect(posted).toBe(1);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  await f.fs.drain();
+  await ownerLanesReturned(f);
+  // Only the runtime's own `workers.fs` makes the kernel the embedder's: this lane returns.
+  await budgetReturns(reservations, baseline);
+});
+
+// An embedder's kernel Worker keeps the lanes it is posted; one never posted stays the runtime's.
+for (const refusal of ["clone", "attach"] as const)
+  test(`with an embedder kernel, execs whose ${refusal} is refused keep only the lanes they posted`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations, "runtime", true);
+    const image = await f.source();
+    const fd = await f.openKernelFile(image.identity.pid, "/kept");
+    const descriptors = new DescriptorTable();
+    // A clone of a description the kernel does not hold is refused before any lane is attached.
+    const handle = refusal === "clone" ? fd + 1000 : fd;
+    descriptors.openAt(5, { kind: "file", handle, append: true }, ALL_RIGHTS, 0n);
+    let posted = 0;
+    f.hooks.onRequest = (req) => {
+      if (req.type === "attachSpawnedLane") posted++;
+    };
+    const claim = f.processTable.claimSpawned;
+    if (refusal === "attach")
+      f.processTable.claimSpawned = () => {
+        throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+      };
+    const before = chargedLanes(reservations);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { completion, admitted } = f.exec(
+          image,
+          descriptors,
+          request("cmd", [{ parent: 5, child: 1 }]),
+        );
+        await admitted;
+        await until(() => readExecCompletion(completion) !== null, "exec completion");
+        expect(readExecCompletion(completion)!.result).not.toBe(0);
+        await f.fs.drain();
+      }
+    } finally {
+      f.processTable.claimSpawned = claim;
+      f.hooks.onRequest = undefined;
+    }
+    // Refused clones post nothing: their rollbacks share one spare. Refused attaches were posted.
+    expect(posted).toBe(refusal === "clone" ? 0 : 3);
+    expect(f.spareLanes()).toHaveLength(refusal === "clone" ? 1 : 0);
+    expect(chargedLanes(reservations) - before).toBe(refusal === "clone" ? 1 : 3);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await image.exit;
+    descriptors.dispose();
+  });
+
+// A post the host refuses, here because disposal began while the clone was in flight, never
+// reaches the embedder's Worker: that lane stays the runtime's own.
+test("with an embedder kernel, a successor whose post disposal refused is never exposed", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const exposed: SharedArrayBuffer[] = [];
+  const expose = reservations.expose.bind(reservations);
+  reservations.expose = (buffer) => {
+    exposed.push(buffer);
+    expose(buffer);
+  };
+  const requests: string[] = [];
+  f.hooks.onRequest = (req) => {
+    requests.push(req.type);
+  };
+  try {
+    const staging = f.fs.stageSuccessor(image.identity, [fd]);
+    const disposing = f.fs.dispose();
+    await expect(staging).rejects.toThrow("VFS Kernel Worker is disposed");
+    await disposing;
+  } finally {
+    f.hooks.onRequest = undefined;
+  }
+  expect(requests).toContain("spawnFds");
+  expect(requests).not.toContain("attachSpawnedLane");
+  expect(exposed).toHaveLength(0);
+  expect(Reflect.get(f.fs, "postedPids")).toEqual(new Set());
+  reservations.dispose();
+  // Only the fixture's own root and the source's posted lane stay charged after the ledger ends.
+  expect(chargedLanes(reservations)).toBe(2);
+});
+
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
   test(`exec cycles that end ${outcome} never ratchet the budget, with finalization withheld`, async () => {
     const reservations = withheldFinalization();
     const f = await fixture(async () => 0, reservations);
     const roots = chargedLanes(reservations);
-    // A rolled-back successor's lane stays as one spare, reused by every later rollback.
-    const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES;
+    // A rolled-back successor's lane and slot table stay as one spare, reused by every later rollback.
+    const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
     const baseline = reservations.snapshot().availableBytes! - spare;
     for (let cycle = 0; cycle < 6; cycle++) {
       expect(f.alive((await execOnce(f, outcome)).pid)).toBe(false);
@@ -506,12 +670,13 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
-  // Exactly one more lane fits the budget.
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
+  // Exactly one more successor lane + slot table fits the budget.
   const available = reservations.snapshot().availableBytes!;
+  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
   const filler = reservations.buffer("control", {
     kind: "fixed-buffer",
-    length: bytes(available - VFS_LANE_BYTES),
+    length: bytes(available - successorBytes),
   });
   async function attempt(): Promise<number> {
     const { completion, admitted } = f.exec(
@@ -539,7 +704,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   expect(f.lanes()).toBe(0);
   expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
-  expect(filler.byteLength).toBe(available - VFS_LANE_BYTES);
+  expect(filler.byteLength).toBe(available - successorBytes);
 });
 
 /** A fresh source keeping `/kept` at fd 5, as `execOnce` sets it up. */
@@ -547,7 +712,7 @@ async function keptSource(f: Fixture) {
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   return { image, descriptors };
 }
 
@@ -710,7 +875,7 @@ test("a host-command successor appends to an inherited file through its own lane
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/out");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   const watch = stdioWatch(f);
   const kept = request("cmd", [
     { parent: 5, child: 1 },
@@ -748,8 +913,8 @@ test("stopping a host-command successor during a pending stdin read releases its
   const input = await f.openKernelFile(image.identity.pid, "/in", "read");
   const output = await f.openKernelFile(image.identity.pid, "/out");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: input, offset: 0, append: false }, ALL_RIGHTS, 0n);
-  descriptors.openAt(6, { kind: "file", handle: output, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: input, append: false }, ALL_RIGHTS, 0n);
+  descriptors.openAt(6, { kind: "file", handle: output, append: true }, ALL_RIGHTS, 0n);
   const watch = stdioWatch(f);
   // The real read lands in the kernel; its completion on the page is held.
   const held = Promise.withResolvers<void>();
@@ -839,6 +1004,11 @@ test("a source killed while its successor's attach is held finishes retiring onl
   expect(f.pageLanes()).toBe(0);
 });
 
+/** Observe the first pooled spare lane in its own frame so the caller never holds the buffer. */
+function weakSpare(f: Fixture): WeakRef<SharedArrayBuffer> {
+  return new WeakRef(f.spareLanes()[0]!);
+}
+
 test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
   const f = await fixture();
   const { image, descriptors } = await keptSource(f);
@@ -849,10 +1019,9 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
-  // A second refusal whose kernel exit is held until disposal has begun.
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
+  // A second refusal reuses that spare; its rollback exit is held until disposal has begun.
   const held = Promise.withResolvers<void>();
   cleanup.push(() => held.resolve());
   let successor = 0;
@@ -865,14 +1034,19 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   };
   const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await until(() => exitHeld, "held rollback exit");
+  expect(f.spareLanes()).toHaveLength(0);
   f.processTable.claimSpawned = claim;
   const disposed = f.fs.dispose();
-  expect(spares()).toHaveLength(0);
   held.resolve();
   await late.admitted;
   await disposed;
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
   f.hooks.onRequest = undefined;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
@@ -889,11 +1063,15 @@ test("disposal releases an idle spare lane", async () => {
   const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
   await refused.admitted;
   f.processTable.claimSpawned = claim;
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
+  expect(f.spareLanes()).toHaveLength(1);
+  const spare = weakSpare(f);
   await f.fs.dispose();
-  expect(spares()).toHaveLength(0);
+  expect(f.spareLanes()).toHaveLength(0);
+  expect(f.pageLanes()).toBe(0);
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await image.exit;
+  descriptors.dispose();
   expect(await collectGarbage(() => spare.deref() === undefined)).toBe(true);
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();
@@ -1238,7 +1416,12 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
       .holders.filter((holder) => holder.state === "awaiting-collection")
       .map((holder) => holder.label),
   );
-  expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
+  expect(Array.from(kept).toSorted()).toEqual([
+    "control",
+    "filesystem-root",
+    "filesystem-slot-table",
+    "pipe-registry",
+  ]);
 });
 
 for (const kernel of ["answers late", "fails"] as const)
@@ -1317,6 +1500,41 @@ test("a memory group member's lanes are forgotten at its stop, never refunded", 
   // Forgotten, so no later stop of the same pid can refund it either.
   f.fs.releaseLanes(identity, true);
   expect(chargedLanes(reservations)).toBe(before + 1);
+});
+
+test("a posted lane with an embedder kernel registers no kernel-retirement reaction when its ack fails or is absent", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations, "runtime", true);
+  const retirement = (Reflect.get(f.fs, "kernelRetirement") as { promise: Promise<void> }).promise;
+  let reactions = 0;
+  const then = retirement.then;
+  Reflect.set(retirement, "then", function (this: Promise<void>, ...args: unknown[]) {
+    reactions++;
+    return Reflect.apply(then, this, args);
+  });
+  try {
+    // Failed exitProcess acknowledgement while the kernel is still running.
+    const image = await f.source();
+    const host = Reflect.get(f.fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const exitProcess = host.exitProcess.bind(host);
+    host.exitProcess = (pid) =>
+      pid === image.identity.pid ? Promise.reject(new Error("ack unavailable")) : exitProcess(pid);
+    image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
+    await image.exit;
+    await ownerLanesReturned(f);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+
+    // Posted lane retired without any kernel exitProcess acknowledgement.
+    const direct = f.fs.createPrivateIdentity();
+    const connection = f.fs.connect(direct);
+    connection.port.close();
+    f.fs.releaseLanes(direct);
+    await f.fs.drain();
+    expect(reactions).toBe(0);
+  } finally {
+    Reflect.deleteProperty(retirement, "then");
+  }
 });
 
 test("a refused spawn's lane never reaches the spare pool while its transport is served, and returns once it drops", async () => {
@@ -1523,4 +1741,128 @@ test("the broker refuses a filesystem that releases lanes without recording thei
   );
   // Refused before the process owner's fault cell or anything else was allocated.
   expect(reservations.snapshot().availableBytes).toBe(available);
+});
+
+async function startWithheldExec(f: Fixture, target = "cmd") {
+  const image = await f.source();
+  image.worker.withholdClose = true;
+  const descriptors = new DescriptorTable();
+  const { completion, admitted } = f.exec(image, descriptors, request(target));
+  await admitted;
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBe(0);
+  image.worker.emit({ type: "replaced" });
+  await until(() => image.worker.terminated, "outgoing worker native terminate");
+  return { image, descriptors };
+}
+
+function declaredGuestMemories(reservations: RuntimeReservations) {
+  return reservations
+    .snapshot()
+    .holders.filter((holder) => holder.label === "guest-memory" && holder.declaredBytes > 0);
+}
+
+function guestControls(reservations: RuntimeReservations): number {
+  return reservations.snapshot().holders.filter((holder) => holder.label === "guest-control")
+    .length;
+}
+
+async function expectWithheldChargesThenRefund(
+  f: Fixture,
+  reservations: RuntimeReservations,
+  image: Awaited<ReturnType<Fixture["source"]>>,
+  baselineControls: number,
+  label: string,
+): Promise<void> {
+  expect(declaredGuestMemories(reservations)).toHaveLength(1);
+  expect(guestControls(reservations)).toBe(baselineControls + 1);
+  expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
+  image.worker.deliverClose();
+  await f.fs.drain();
+  await until(() => declaredGuestMemories(reservations).length === 0, label);
+  expect(guestControls(reservations)).toBe(baselineControls);
+  expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(false);
+}
+
+test("kill while exec waits on outgoing exit proof settles immediately and keeps outgoing charges until proof", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    expect(cmdRuns).toBe(0);
+    expect(declaredGuestMemories(reservations)).toHaveLength(1);
+    f.supervisor.kill(image.pid, 9);
+    const exit = await image.exit;
+    expect(exit).toMatchObject({ kind: "signaled", code: 9 });
+    expect(cmdRuns).toBe(0);
+    // Cancellation ends only the exec wait; outgoing charges stay held until exit proof arrives.
+    await expectWithheldChargesThenRefund(
+      f,
+      reservations,
+      image,
+      baselineControls,
+      "late exit proof refunds outgoing charges",
+    );
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("disposal while exec waits on outgoing exit proof settles without hanging and keeps charges across disposal", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    expect(cmdRuns).toBe(0);
+    // Disposal must settle cleanly even when the outgoing Worker never emits close.
+    await f.broker.dispose();
+    await f.fs.dispose();
+    reservations.dispose();
+    expect(cmdRuns).toBe(0);
+    expect(declaredGuestMemories(reservations)).toHaveLength(1);
+    expect(guestControls(reservations)).toBe(baselineControls + 1);
+    // Delivering late proof after disposal still refunds the outgoing Worker's reservations.
+    image.worker.deliverClose();
+    expect(declaredGuestMemories(reservations)).toEqual([]);
+    expect(guestControls(reservations)).toBe(baselineControls);
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("exec with outgoing exit proof withheld past the bound continues without hanging and keeps outgoing charges held", async () => {
+  const reservations = withheldFinalization();
+  let cmdRuns = 0;
+  const f = await fixture(async () => {
+    cmdRuns++;
+    return 0;
+  }, reservations);
+  const baselineControls = guestControls(reservations);
+  const { image, descriptors } = await startWithheldExec(f);
+  try {
+    // Without delivering close, the bounded exec wait expires and lets the successor run.
+    const exit = await image.exit;
+    expect(exit).toMatchObject({ kind: "exited", code: 0 });
+    expect(cmdRuns).toBe(1);
+    // Timeout is never exit proof: outgoing guest memory, control quota, and lane stay charged.
+    await expectWithheldChargesThenRefund(
+      f,
+      reservations,
+      image,
+      baselineControls,
+      "late proof refund after bounded exec",
+    );
+  } finally {
+    descriptors.dispose();
+  }
 });

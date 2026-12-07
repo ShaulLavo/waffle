@@ -208,7 +208,7 @@ describe("bounded terminal output buffer", () => {
   });
 
   test("a reentrant drain while the destination accepts nothing returns at once", () => {
-    // R733: a destination that reports room from inside a refused delivery used to spin.
+    // A destination that reports room from inside a refused delivery must not spin.
     const { budget, reader, writer } = granted(16);
     writer.tryWrite(1, [Uint8Array.of(1)]);
     let calls = 0;
@@ -350,8 +350,8 @@ describe("root terminal output budget", () => {
   });
 
   test("a stopped writer's accepted bytes stay owned by the root, within one budget", () => {
-    // R733: every stopped writer used to keep its whole buffer. Now the root's budget bounds
-    // them all, and later writers wait for credit instead of taking new storage.
+    // Every stopped writer shares the root's budget rather than keeping its whole buffer,
+    // and later writers wait for credit instead of taking new storage.
     const budget = new TerminalOutputBudget(64);
     const stopped: { reader: ReturnType<typeof createTerminalOutput>; accepted: number }[] = [];
     for (let index = 0; index < 8; index++) {
@@ -479,7 +479,7 @@ describe("generic preview1 Worker terminal output", () => {
     tryOutput?: Pick<BoundedTerminal, "tryWrite">;
     output?: Uint8Array[];
   }) {
-    await runtime.filesystem.writeFile("/bin/writer", "");
+    await runtime.filesystem.writeFile("/bin/writer", "", { mode: 0o755 });
     const service = await runtime.processes();
     const transport = createWorkerProcessTransport({
       pid: runtime.identities.pid(),
@@ -655,8 +655,8 @@ describe("generic preview1 Worker terminal output", () => {
   }, 20_000);
 
   test("killed and reaped writers keep at most one budget of accepted output", async () => {
-    // R733: eight blocked children killed, reaped and physically stopped used to keep eight
-    // full buffers. The root's budget now holds every accepted byte, and later writers wait.
+    // Eight blocked children killed, reaped, and physically stopped must not retain eight
+    // full buffers. The root's budget holds every accepted byte, and later writers wait.
     let open = false;
     const offered: Uint8Array[] = [];
     const shell = await root({

@@ -1,4 +1,4 @@
-import { afterEach } from "bun:test";
+import type { afterEach } from "bun:test";
 import { createRuntime, type Runtime } from "../../index.js";
 import { allocateSharedControl } from "../../memory/allocator.js";
 import { installFakeBrowserStorage, type FakeBrowserStorage } from "./fake-browser-storage.js";
@@ -11,10 +11,10 @@ import { kernelWorkerClass } from "./runtime-kernel-worker.js";
  * a test still holds. A test whose runtime is still installed as the realm's shared-control
  * allocator afterwards fails: every later test in the process would charge that runtime.
  */
-export function catalogMountHarness() {
+export function catalogMountHarness(register: typeof afterEach) {
   const cleanup: (() => unknown)[] = [];
   const releases: (() => void)[] = [];
-  afterEach(async () => {
+  register(async () => {
     for (const release of releases.splice(0)) release();
     for (const stop of cleanup.splice(0).reverse())
       await Promise.resolve()

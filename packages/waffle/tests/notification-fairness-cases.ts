@@ -94,7 +94,7 @@ async function withTraffic<T>(
   const reader = pipe.retain(1, "read");
   const writer = pipe.retain(2, "write");
   const ring = createRing();
-  const progress = new Int32Array(new SharedArrayBuffer(16));
+  const progress = new Int32Array(new SharedArrayBuffer(12));
   const producer = new Worker(urls.traffic, { type: "module" });
   const notices = new Notices(producer);
   let stopped = false;
@@ -198,12 +198,10 @@ async function relayTraffic(
       values,
     );
     const guest = reparkingGuest(state, () => void parker.park());
-    // The park and the probe travel on different channels: probe until the park has landed.
-    let before = await probe(worker, notices, "idle-before");
-    for (let attempt = 0; attempt < 100 && before.registrations !== 3; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      before = await probe(worker, notices, "idle-before");
-    }
+    // The relay answers a sync on the guest's own port after every earlier park on it.
+    channel.port2.postMessage({ type: "probe-sync" });
+    await notices.wait("synced");
+    const before = await probe(worker, notices, "idle-before");
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
     const quiet = await notices.wait("timer");
@@ -214,9 +212,13 @@ async function relayTraffic(
     check(quiet.timers === 0 && Atomics.load(state, 0) === 0, "idle relay polled or published");
     const initialSources = values();
     second = await secondGuest(worker, sources);
-    await start();
-    const initialOps = Atomics.load(progress, 3);
     const sequence = Atomics.load(state, 0);
+    // Hold the relay's source-wait completions, so a wake for this guest is in flight while
+    // traffic and both probes make progress. Neither may stand in for the relay's publication.
+    await probe(worker, notices, "hold");
+    await start();
+    await notices.wait("held-1");
+    const initialRounds = Atomics.load(progress, 1);
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
     worker.postMessage({ probe: "control" });
@@ -224,8 +226,22 @@ async function relayTraffic(
     const control = await notices.wait("control");
     const controlMs = performance.now() - controlStart;
     const timer = await notices.wait("timer");
-    check(Atomics.load(progress, 3) > initialOps, "traffic did not remain active during probes");
+    await moved(progress, 1, initialRounds, "traffic made no further progress before release");
+    check(Atomics.load(state, 0) === sequence, "relay published without a source completion");
+    // Establish a waiter on guest 1's sequence word before draining so the held completion
+    // must notify a real waiting agent, not merely write the sequence word.
+    const waiter = Atomics.waitAsync(state, 0, sequence, 10_000);
+    check(waiter.async, "guest 1 sequence changed before drain");
+    // Deliver only the completions held so far; later ones stay held, so the wake must come
+    // from a completion that was held through the probes.
+    const drained = await probe(worker, notices, "drain");
+    void waiter.value;
+    const delivered = drained.delivered as Record<string, number>;
+    const notified = drained.notified as Record<string, number>;
+    check((delivered["1"] ?? 0) > 0, "relay held no source completion for this guest");
     check(Atomics.load(state, 0) !== sequence, "actual relay did not forward sustained traffic");
+    check((notified["1"] ?? 0) > 0, "relay updated guest 1 sequence without notifying its waiter");
+    await probe(worker, notices, "open");
     check(
       sources.every(
         (cells, index) => Atomics.load(cells, index === 0 ? 3 : 0) !== initialSources[index],
@@ -258,12 +274,15 @@ async function relayTraffic(
       controlMs,
       disposeMs,
       timer,
+      delivered,
+      notified,
       idle: quiet,
       coverage,
     };
   } finally {
     second?.close();
     Atomics.store(state, 1, 1);
+    Atomics.notify(state, 0);
     channel.port1.close();
     channel.port2.close();
     await worker.terminate();
@@ -358,19 +377,36 @@ function probe(worker: Worker, notices: Notices, name: string) {
   return notices.wait(name);
 }
 
-/** Parks once, then again after each publication, until the fence closes. */
+/** Parks once, then again only after a publication, until the fence closes. Like a blocked
+ * guest, it never replaces a park whose wake is still in flight. */
 function reparkingGuest(state: Int32Array, park: () => void) {
   const loop = async () => {
     while (!Atomics.load(state, 1)) {
       const sequence = Atomics.load(state, 0);
       park();
-      // Timed, because this page loop is not the relay under test and WebKit can lose
-      // untimed async wakes; a repeated park on unchanged values registers nothing new.
-      const waiting = Atomics.waitAsync(state, 0, sequence, 50);
-      if (waiting.async) await waiting.value;
+      await publishedOrFenced(state, sequence);
     }
   };
   return { stopped: loop() };
+}
+
+async function publishedOrFenced(state: Int32Array, sequence: number): Promise<void> {
+  while (Atomics.load(state, 0) === sequence && !Atomics.load(state, 1)) {
+    // Timed, because this page loop is not the relay under test and WebKit can lose untimed
+    // async wakes; it rechecks without parking again.
+    const waiting = Atomics.waitAsync(state, 0, sequence, 50);
+    if (waiting.async) await waiting.value;
+  }
+}
+
+/** Waits for `cells[index]` to move past `seen`. Timed rechecks cover WebKit's lost async
+ * wakes; the attempt count only bounds a hang. */
+async function moved(cells: Int32Array, index: number, seen: number, message: string) {
+  for (let attempt = 0; attempt < 100 && Atomics.load(cells, index) === seen; attempt++) {
+    const waiting = Atomics.waitAsync(cells, index, seen, 100);
+    if (waiting.async) await waiting.value;
+  }
+  check(Atomics.load(cells, index) !== seen, message);
 }
 
 async function deadlineFairness(urls: FairnessUrls) {
@@ -396,7 +432,6 @@ async function deadlineTraffic(
         mode: "deadline",
         filesystem: connection,
         ring,
-        progress,
         connection: bridge.connection,
       },
       [connection.port, bridge.connection.port],
@@ -419,7 +454,6 @@ async function deadlineTraffic(
         mode: "replacement",
         filesystem: next,
         ring,
-        progress,
         connection: replacement.connection,
       },
       [next.port, replacement.connection.port],

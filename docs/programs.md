@@ -38,7 +38,7 @@ Heavyweight runtimes, copyleft tools, and network-capable CLIs are opt-in packag
 
 | Package | Commands | Upstream source | License | Distribution |
 | --- | --- | --- | --- | --- |
-| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT | npm |
+| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 with code adapted from Git v2.56.0 (local Git CLI + API) | GPL-2.0-only | npm |
 | `@waffle-os/python` | `python` | CPython 3.15.2 + standard library | PSF-2.0 | npm |
 | `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive | In-repo |
 | `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / ICU / BSD-3-Clause / BSD-2-Clause | In-repo |
@@ -54,7 +54,7 @@ Exact SPDX closures and third-party license texts live in each package's `source
 
 Every program package in this monorepo declares its exact pinned upstream archive URL, SHA-256 hash, patches, and license files in `sources.lock.json` and `package-artifacts.json`. Before packing or releasing any program package, `tools/program-package.ts` and `tools/program-spdx.ts` enforce:
 
-- **SPDX license closure:** `@waffle-os/base` accepts only permissive licenses; copyleft packages such as `@waffle-os/diffutils` (GPL-3.0-or-later) stay strictly opt-in and emit verified notice and corresponding-source metadata.
+- **SPDX license closure:** `@waffle-os/base` accepts only permissive licenses; copyleft packages, `@waffle-os/git` (GPL-2.0-only) and `@waffle-os/diffutils` (GPL-3.0-or-later), stay strictly opt-in and emit verified notice and corresponding-source metadata.
 - **Shared command-cwd startup:** C and Rust WASI binaries link Waffle's patched `wasi-libc` startup object (`__waffle_init_command_cwd`) so `_start` initializes `cwd` from `runtime_proc.cwd` before constructors and `main`. See [Guest libc](wasi-libc.md).
 - **WASI guest verification and stripping:** `verifyWasiGuest` from `@waffle-os/runtime/tooling` verifies imports, memory bounds, and function names, and `stripWasmNames` performs the separate name-section stripping step before packaging.
 
@@ -84,5 +84,5 @@ Install it with `await runtime.programs.onDemand(myTools)` or `installPrograms(r
 Separate repositories ship full shells, language runtimes, and applications that borrow a Waffle runtime:
 
 - **[Bash Web](https://github.com/ShaulLavo/bash-web):** Interactive POSIX/Bash shell (`installBash`, `startBash`, `runBash`, `createShell`) with pipelines, job control, and Ghostty / xterm.js terminal binding.
-- **[Bun in the browser](https://bun.shaulavo.dev/):** Browser build of Bun (`installBun`, `bunMemoryPolicy`) running TypeScript, JavaScript, package installs, and framework dev servers on Waffle.
+- **[Bun in the browser](https://bun.waffleos.dev/):** Browser build of Bun (`installBun`, `bunMemoryPolicy`) running TypeScript, JavaScript, package installs, and framework dev servers on Waffle.
 - **[Sprockt](https://sprockt.dev/):** Browser IDE combining Waffle storage, Bash Web, Git, dev servers, and live Service Worker previews.

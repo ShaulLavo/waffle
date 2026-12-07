@@ -22,7 +22,7 @@ Waffle is a browser kernel written directly for WebAssembly programs. A page cre
 
 Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: a WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
 
-Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.shaulavo.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
+Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.waffleos.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/waffle-overview.dark.svg">
@@ -139,7 +139,7 @@ Read [Processes and IPC](docs/processes.md), [Unix sockets](docs/unix-sockets.md
 
 - **Virtual loopback TCP:** `await runtime.network()` lazily loads a Rust `wasm32-unknown-unknown` network stack. Guests bind and connect on `127.0.0.1` inside the tab with zero external traffic, plus runtime-owned listener snapshots.
 - **Browser preview router:** `@waffle-os/runtime/preview` and `@waffle-os/runtime/preview/sw` route HTTP requests from a browser tab or iframe straight to a dev server listening inside a guest process.
-- **Authenticated outbound relay:** `@waffle-os/relay` adds optional, host-injected outbound HTTP and TCP connectivity for Node, Bun, and Cloudflare Workers. Guests never see relay credentials.
+- **Authenticated outbound relay:** `@waffle-os/relay` provides a host-injected TCP connector for the native WebSocket and WebTransport relay. The page holds relay credentials.
 - **Display and GPU bridge:** `await runtime.display()` provides lazy display surfaces and a WebGPU stream bridge for graphical WASI guests.
 
 Read [Networking](docs/network.md) and [Preview URL contract](docs/preview.md).
@@ -156,7 +156,7 @@ Waffle builds real upstream Unix tools to `wasm32-wasip1` and verifies every pac
 | `@waffle-os/grep` | `grep` | FreeBSD `grep` 2.6.0-FreeBSD | BSD-2-Clause | npm |
 | `@waffle-os/ripgrep` | `rg` | ripgrep 15.2.0 | MIT / Unlicense | npm |
 | `@waffle-os/sed` | `sed` | uutils sed | MIT | npm |
-| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 (local Git CLI + API) | MIT | npm |
+| `@waffle-os/git` | `git` | isomorphic-git 1.44.5 with code adapted from Git v2.56.0 (local Git CLI + API) | GPL-2.0-only | npm |
 | `@waffle-os/python` | `python` | CPython 3.15.2 + standard library (opt-in) | PSF-2.0 | npm |
 | `@waffle-os/awk` | `awk` | The One True Awk (20260426) | Lucent permissive | In-repo |
 | `@waffle-os/jq` | `jq` | jqlang/jq 1.8.2 + Oniguruma 6.9.10 | MIT / ICU / BSD | In-repo |
@@ -171,7 +171,7 @@ Exact SPDX closures for each package live in its `sources.lock.json` under `pack
 Built on top of Waffle in separate repositories:
 
 - **[Bash Web](https://github.com/ShaulLavo/bash-web):** Interactive POSIX/Bash shell with pipelines, job control, and terminal integration.
-- **[Bun in the browser](https://bun.shaulavo.dev/):** Browser build of Bun running TypeScript, tests, and dev servers as Waffle processes.
+- **[Bun in the browser](https://bun.waffleos.dev/):** Browser build of Bun running TypeScript, tests, and dev servers as Waffle processes.
 - **[Sprockt](https://sprockt.dev/):** Browser IDE combining Waffle storage, Bash Web, Git, dev servers, and live previews.
 
 Read [Programs and userland](docs/programs.md).
@@ -200,4 +200,4 @@ See [Status and roadmap](docs/status.md) for the complete compatibility table an
 
 ## License
 
-[MIT](LICENSE). Copied or adapted upstream code is documented in [docs/bun-patches.md](docs/bun-patches.md) with third-party notices in [LICENSES/](LICENSES/). Report security issues through [SECURITY.md](SECURITY.md).
+The runtime is [MIT](LICENSE). Program packages declare their own licences; `@waffle-os/git` (GPL-2.0-only) and `@waffle-os/diffutils` (GPL-3.0-or-later) are GPL programs that Waffle runs as processes. Copied or adapted upstream code is documented in [docs/bun-patches.md](docs/bun-patches.md) with third-party notices in [LICENSES/](LICENSES/). Report security issues through [SECURITY.md](SECURITY.md).

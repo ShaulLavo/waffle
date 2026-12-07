@@ -1,3 +1,4 @@
+import { RECHECK_MS } from "../../core/lifetime.js";
 import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
@@ -23,7 +24,7 @@ import { SenderAdmission, senderRevoked } from "./sender-admission.js";
 import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
-import { WorkerImage } from "./worker-image.js";
+import { WorkerImage, type StopDrain } from "./worker-image.js";
 import { claimBootstrapCapabilities } from "./bootstrap-claims.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
@@ -43,7 +44,7 @@ import {
   commitDirectoryAdmission,
   isCollectedProcess,
 } from "../../proc/directory.js";
-import { controlCas } from "../../proc/control.js";
+import { controlCas, controlLoad } from "../../proc/control.js";
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
@@ -115,6 +116,8 @@ interface RuntimeChild {
   threads?: Promise<ThreadAggregate | undefined>;
   memory: BigInt64Array;
   identity: Omit<WorkerMemoryObservation, "bytes">;
+  /** Token for MappedDirectories so a pending exit proof never pins this child's transports. */
+  readonly directoryToken: object;
   notifications?: NotificationBridge;
   filesystem: FilesystemIdentity;
   context: ProcessContext;
@@ -124,7 +127,10 @@ interface RuntimeChild {
   failed: boolean;
   stopped: boolean;
   quiescence?: Promise<void>;
+  reaped?: void | Promise<void>;
   stopping?: Promise<void>;
+  /** Pending exit proof for cooperative exec replacement; never blocks `stopping`. */
+  unmapping?: Promise<void>;
   /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
   nativeStopping?: Promise<void>;
   /** Exact accepted entry handle, captured before acquisition is published. */
@@ -141,6 +147,9 @@ interface RuntimeChild {
   ownerImage?: number;
   ticket?: Ticket;
 }
+
+/** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
+const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS;
 
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
@@ -196,8 +205,12 @@ interface ImageHost {
     filesystem: FilesystemIdentity,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
-  /** A launched image's guest stopped; `unmapped` false for a memory group member. */
+  /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
+  processOwnerImageStopSettled(key: number): void;
+  /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void;
+  /** What its Worker's terminate waits for on the image's attachment port. */
+  processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -228,6 +241,7 @@ interface ImageHost {
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
   readonly #imageStops = new Map<number, Promise<void>>();
+  readonly #execUnmappingWaits = new Map<number, Set<() => void>>();
   #operations?: OperationOwner;
   #operationsUnavailable = false;
 
@@ -274,15 +288,20 @@ export class ProcessImages {
     return this.#handedOut.has(transport);
   }
 
+  readonly #workerLanes = new Set<number>();
+
   readonly #heldLanes = new HeldLanes(
     (pid) =>
       (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
         ?.filesystem?.pid,
-    (identity, unmapped) => this.options.filesystem.releaseLanes?.(identity, unmapped),
+    (identity, unmapped) => {
+      this.#workerLanes.delete(identity.pid);
+      this.options.filesystem.releaseLanes?.(identity, unmapped);
+    },
   );
 
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
-  lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
+  lanesStopped(pid: number, identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void {
     this.#heldLanes.stopped(pid, identity, unmapped);
   }
 
@@ -312,18 +331,14 @@ export class ProcessImages {
       this.#directories.forget(workerProcessDirectoryId(root));
       return;
     }
-    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) => ({
-      label,
-      buffer: new WeakRef(buffer),
-    }));
+    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) =>
+      this.options.reservations.charge(label, buffer),
+    );
     const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
     void Promise.all([ownerDropped, unmapped, commandRootReleased(root)]).then(
       ([dropped, stopped]) => {
         if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
-        for (const { label, buffer } of held) {
-          const backing = buffer.deref();
-          if (backing) this.options.reservations.release(label, backing);
-        }
+        for (const charge of held) charge?.release();
       },
     );
   }
@@ -351,6 +366,9 @@ export class ProcessImages {
     const filesystem = filesystemIdentity(transport);
     // An adapter acknowledgement covers only its own identity, not another transport.
     if (controller?.filesystem && filesystem.sections === controller.filesystem.sections) return;
+    // A Worker-owned lane is released only by that Worker's own exit proof, even after exec
+    // replacement removed the outgoing child entry from `this.children`.
+    if (this.#workerLanes.has(filesystem.pid)) return this.options.filesystem.quiesce(filesystem);
     const stopped = () => this.lanesStopped(pid, filesystem, true);
     return this.options.filesystem.quiesce(filesystem).then(stopped);
   }
@@ -438,6 +456,7 @@ export class ProcessImages {
    * revoke its filesystem right after this. See settlePorts.
    */
   releasePorts(pid: number): void {
+    this.cancelExecWait(pid);
     const child = this.children.get(pid);
     if (child) this.settlePorts(child);
     this.disposeNotifications(child);
@@ -532,11 +551,58 @@ export class ProcessImages {
     return child && this.stop(child);
   }
 
-  stopReplacing(pid: number, generation: number): void | Promise<void> {
+  async stopReplacing(
+    pid: number,
+    generation: number,
+    active: () => boolean = () => true,
+  ): Promise<void> {
     const child = this.children.get(pid);
     if (!child || child.generation !== generation)
       throw new Error("replacement lost its image owner");
-    return this.stopPhysical(child, true);
+    await this.stopPhysical(child, true);
+    const unmapping = child.unmapping;
+    child.unmapping = undefined;
+    if (!unmapping || !active() || this.host.suspended()) return;
+    await this.waitExecUnmapping(pid, unmapping, active);
+  }
+
+  cancelExecWait(pid: number): void {
+    const waiters = this.#execUnmappingWaits.get(pid);
+    if (!waiters) return;
+    this.#execUnmappingWaits.delete(pid);
+    for (const wake of waiters) wake();
+  }
+
+  cancelExecWaits(): void {
+    const all = Array.from(this.#execUnmappingWaits.values());
+    this.#execUnmappingWaits.clear();
+    for (const waiters of all) for (const wake of waiters) wake();
+  }
+
+  private async waitExecUnmapping(
+    pid: number,
+    unmapping: Promise<void>,
+    active: () => boolean,
+  ): Promise<void> {
+    const done = Promise.withResolvers<void>();
+    let waiters = this.#execUnmappingWaits.get(pid);
+    if (!waiters) {
+      waiters = new Set();
+      this.#execUnmappingWaits.set(pid, waiters);
+    }
+    const wake = () => done.resolve();
+    waiters.add(wake);
+    const timer = setTimeout(wake, EXEC_EXIT_PROOF_WAIT_MS);
+    (timer as { unref?: () => void }).unref?.();
+    void unmapping.then(wake, wake);
+    try {
+      if (!active() || this.host.suspended()) return;
+      await done.promise;
+    } finally {
+      clearTimeout(timer);
+      waiters.delete(wake);
+      if (!waiters.size) this.#execUnmappingWaits.delete(pid);
+    }
   }
 
   pendingStop(pid: number): Promise<void> | undefined {
@@ -552,6 +618,7 @@ export class ProcessImages {
   }
 
   stopAll(): Promise<void>[] {
+    this.cancelExecWaits();
     return Array.from(this.children.values(), (child) =>
       Promise.resolve().then(() => this.stop(child)),
     );
@@ -768,13 +835,15 @@ export class ProcessImages {
         job: state.job,
         directory: workerProcessDirectoryId(transport),
       },
+      directoryToken: {},
       acknowledged: false,
       failed: false,
       stopped: false,
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
-    this.#directories.mapped(child.identity.directory, child);
+    this.#workerLanes.add(filesystem.pid);
+    this.#directories.mapped(child.identity.directory, child.directoryToken);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -855,7 +924,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, claim, context, this.owners.pipes);
+    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
@@ -871,6 +940,7 @@ export class ProcessImages {
         job: state.job,
         directory: workerProcessDirectoryId(transport),
       },
+      directoryToken: {},
       filesystem,
       context,
       workerImage,
@@ -885,7 +955,8 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
-    this.#directories.mapped(child.identity.directory, child);
+    this.#workerLanes.add(filesystem.pid);
+    this.#directories.mapped(child.identity.directory, child.directoryToken);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -899,7 +970,9 @@ export class ProcessImages {
         // Imported page/worker descriptions share one close-once lifetime. Keep an independent
         // diagnostic capability through worker cleanup; bootstrap closes it at executable entry
         // so it cannot postpone ordinary guest fd2 closure or EOF.
-        child.startupStderr = this.owners.pipes.attach(stderr.handle()).duplicate(stderr);
+        child.startupStderr = this.owners.pipes
+          .attach(stderr.handle(), state.rootPid)
+          .duplicate(stderr);
         context.registerRevocation(() => child.startupStderr!.close());
       }
       const notification = options.notificationWorker ?? this.options.notificationWorker;
@@ -968,11 +1041,16 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
-        processOwner?.port.close();
+        processOwner?.attachments.close();
         this.disposeNetwork(child);
       },
     });
     return { terminate: () => this.stopWorker(child) };
+  }
+  /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
+  settleOwnerPorts(key: number): void {
+    for (const child of this.children.values())
+      if (child.ownerImage === key) this.settlePorts(child);
   }
   /** The image's own owner port: closed to new claims once the image is revoked. */
   private registerOwnerImage(
@@ -1079,7 +1157,8 @@ export class ProcessImages {
     this.disposeNotifications(child);
     this.disposeNetwork(child);
     child.acknowledged = true;
-    this.options.filesystem.reap(filesystem);
+    child.reaped = this.options.filesystem.reap(filesystem);
+    if (child.reaped) void child.reaped.catch(() => {});
     if (data.cleanupErrors?.length)
       this.host.report(new Error(`Worker cleanup: ${data.cleanupErrors.join("; ")}`));
     if (data.type === "exit" && data.signal) context.defaultSignal(data.signal);
@@ -1147,8 +1226,8 @@ export class ProcessImages {
     if (!this.settlePorts(child))
       return (child.quiescence = this.options.filesystem.quiesce(child.filesystem));
     // A guest stopped before it started has no section to join: release it like an exit.
-    this.options.filesystem.reap(child.filesystem);
-    return (child.quiescence = Promise.resolve());
+    child.reaped = this.options.filesystem.reap(child.filesystem);
+    return (child.quiescence = Promise.resolve(child.reaped).catch(() => {}));
   }
   /**
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
@@ -1307,6 +1386,7 @@ export class ProcessImages {
     }));
   }
   private stop(child: RuntimeChild): Promise<void> {
+    this.cancelExecWait(child.context.pid);
     this.host.closeObservation(child.context.pid);
     return Promise.resolve(this.stopPhysical(child)).then(() =>
       this.host.finalizeProcess(child.context.pid),
@@ -1324,7 +1404,7 @@ export class ProcessImages {
         .then(() => {
           child.stopped = true;
           this.lanesStopped(child.context.pid, child.filesystem, true);
-          this.#directories.stopped(child.identity.directory, child, true);
+          this.#directories.stopped(child.identity.directory, child.directoryToken, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1347,14 +1427,13 @@ export class ProcessImages {
       // The launch revocation backing stays strongly owned through physical guest stop.
       child.graphics = undefined;
       child.controllerNativeStop?.imageReturned();
-      if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
+      if (child.replacementAcknowledged)
+        child.reaped = this.options.filesystem.reap(child.filesystem);
+      if (child.reaped) await child.reaped.catch(() => {});
       child.group?.stopped();
-      child.workerImage?.retireAllocation();
-      // A group member's stop is no exit proof: its Worker may still map its lanes.
-      this.lanesStopped(child.context.pid, child.filesystem, !child.group);
-      this.#directories.stopped(child.identity.directory, child, !child.group);
-      if (child.ownerImage !== undefined)
-        this.host.processOwnerImageStopped(child.ownerImage, !child.group);
+      if (child.ownerImage !== undefined) this.host.processOwnerImageStopSettled(child.ownerImage);
+      const unmapped = this.settleUnmapping(child);
+      if (replacing && unmapped) child.unmapping = unmapped;
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
@@ -1375,6 +1454,35 @@ export class ProcessImages {
     });
     this.#imageStops.set(child.context.pid, child.stopping);
     return child.stopping;
+  }
+  private settleUnmapping(child: RuntimeChild): Promise<void> | undefined {
+    const pid = child.context.pid;
+    const filesystem = { pid: child.filesystem.pid };
+    const directory = child.identity.directory;
+    const token = child.directoryToken;
+    const ownerImage = child.ownerImage;
+    const detached = child.workerImage?.detachExitObserver();
+    const settleTicket = detached?.settleTicket;
+    const settle = (proven: boolean) => {
+      settleTicket?.(proven);
+      this.lanesStopped(pid, filesystem, proven);
+      this.#directories.stopped(directory, token, proven);
+      if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
+    };
+    if (child.group || !detached) {
+      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      settle(!child.group);
+      return;
+    }
+    let settled = false;
+    const wait = new Promise<void>((resolve) => {
+      detached.observer.whenExited((proven) => {
+        settled = true;
+        settle(proven);
+        resolve();
+      });
+    });
+    return settled ? undefined : wait;
   }
   private async stopAcceptedAdapter(child: RuntimeChild): Promise<void> {
     await child.launch.pending?.acquired;
@@ -1399,8 +1507,11 @@ export class ProcessImages {
     if (child.notifications) await this.stopNotifications(child, errors);
     await settleStop(
       () =>
-        child.workerImage?.terminate(!!child.replacing, child.group, () =>
-          this.host.signalStop(child.context.pid),
+        child.workerImage?.terminate(
+          !!child.replacing,
+          child.group,
+          () => this.host.signalStop(child.context.pid),
+          this.attachmentDrain(child),
         ),
       errors,
     );
@@ -1410,6 +1521,23 @@ export class ProcessImages {
     );
     await settleStop(() => child.cleanup?.(), errors);
     if (errors.length) throw new AggregateError(errors, "Child native resource stop failed");
+  }
+  /**
+   * The owner refuses the image's requests once its outcome is published, its admission is
+   * closed, or its incarnation is collected.
+   */
+  private attachmentDrain(child: RuntimeChild): StopDrain | undefined {
+    if (child.ownerImage === undefined) return undefined;
+    const fenced = () => {
+      try {
+        const admission = workerProcessState(child.transport).imageAdmission;
+        if (controlLoad(admission) !== child.generation) return true;
+        return readOutcome(child.context.outcome) !== null;
+      } catch {
+        return true; // collected
+      }
+    };
+    return this.host.processOwnerImageDrain(child.ownerImage, fenced);
   }
   private stopSafely(child: RuntimeChild): void {
     try {

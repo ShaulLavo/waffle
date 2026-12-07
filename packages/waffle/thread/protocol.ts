@@ -7,7 +7,7 @@ export type CallKey = Readonly<{ thread: ThreadKey; sequence: number }>;
 export type GuestSpan = Readonly<{ address: number; length: number }>;
 export type ThreadOperation =
   | { kind: "read" | "write"; fd: number; spans: readonly GuestSpan[]; position?: number }
-  | { kind: "seek"; fd: number; offset: number; whence: "set" | "current" | "end" }
+  | { kind: "seek"; fd: number; offset: number | bigint; whence: "set" | "current" | "end" }
   | { kind: "tell" | "stat" | "fdstat" | "close"; fd: number };
 export interface ThreadDescriptorStat {
   readonly filetype: number;
@@ -15,6 +15,11 @@ export interface ThreadDescriptorStat {
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
 }
+/** The stat of a descriptor with no inode: a pipe, terminal or socket stream. */
+interface ThreadStreamStat {
+  /** Preview 1 filetype. */
+  readonly stream: number;
+}
 export type ThreadResult =
-  | { kind: "ok"; value: number | FileStat | ThreadDescriptorStat }
+  | { kind: "ok"; value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat }
   | { kind: "error"; errno: number };

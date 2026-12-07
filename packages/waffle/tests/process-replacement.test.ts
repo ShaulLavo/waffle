@@ -1,4 +1,10 @@
-import { expect, test, spyOn } from "bun:test";
+import { afterEach, expect, test, spyOn } from "bun:test";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { MemoryGroups } from "../group/state.js";
 import {
@@ -16,6 +22,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import {
   connectTestVfsPair as connectFilesystemIdentity,
   createTestVfsIdentity as createFilesystemIdentity,
+  TestVfs,
 } from "./vfs-test-fs.js";
 import {
   reapVfsIdentity,
@@ -27,28 +34,50 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
-import { beginDirectoryAdmission } from "../proc/directory.js";
+import {
+  beginDirectoryAdmission,
+  collectDirectoryProcess,
+  confirmDirectoryProcess,
+  directoryLogicalMembers,
+  directoryState,
+  releaseDirectoryStampUnit,
+  reserveDirectorySpawn,
+  returnDirectoryProcess,
+  takeDirectoryStampUnit,
+} from "../proc/directory.js";
 import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
-import { readOutcome } from "../proc/outcome.js";
+import {
+  claimOutcome,
+  readOutcome,
+  readOutcomeLocalSignal,
+  type OutcomeWord,
+} from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
+  changeSignalMask,
+  isLocalSignalScopeFor,
   setSignalDisposition,
   SignalDisposition,
+  SignalMaskHow,
   signalDisposition,
   requestSignal,
+  terminateSignal,
 } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import {
   ProcessError,
   ProcessErrno,
+  Signal,
   type ExecRequest,
   type ProcessContext,
+  type SpawnRequest,
 } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   workerProcessDirectoryId,
@@ -57,13 +86,20 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
-import { bytes } from "../memory/reservations.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
-import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { bytes, SharedMemoryLedger } from "../memory/reservations.js";
+import {
+  PipePublicationRegistry,
+  type PipeEndpoint,
+  type PipeEndpointHandle,
+} from "../proc/pipes.js";
+import { collectGarbage } from "./collect-garbage.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { createSharedControlAllocator } from "../memory/control.js";
+import { testReservations, testSharedMemory } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
-import type { OwnerSpawnTicket } from "../proc/abi.js";
+import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/abi.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -78,6 +114,8 @@ const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
 function deferred() {
   return Promise.withResolvers<void>();
 }
+useGlobalWorkerRestore(afterEach);
+
 async function until(check: () => boolean): Promise<void> {
   const deadline = performance.now() + 2000;
   while (!check()) {
@@ -122,6 +160,13 @@ async function fixture(
       | import("../proc/types.js").ProcessHandle
       | Promise<import("../proc/types.js").ProcessHandle>;
     hostOnly?: boolean;
+    /** Guest pipe notices never leave the guest, as if still in flight on its port. */
+    dropNotices?: boolean;
+    /**
+     * Whether a fake guest answers its physical stop's SIGKILL by reporting exit, as a polling
+     * guest does; true by default. False leaves the broker to its bounded unwind wait.
+     */
+    unwinds?: boolean;
     shared?: boolean;
     typed?: boolean;
     processKind?: "process" | "thread";
@@ -130,9 +175,12 @@ async function fixture(
     wrap?: (
       handle: import("../proc/types.js").ProcessHandle,
     ) => import("../proc/types.js").ProcessHandle;
+    /** The runtime's reservations, from a ledger the test inspects. */
+    reservations?: ReturnType<typeof testReservations>;
+    /** The root's own pipes are charged to its control grant, as a runtime root's are. */
+    chargeRootPipes?: boolean;
   } = {},
 ) {
-  const previous = globalThis.Worker;
   const workers: FakeWorker[] = [];
   const ports: MessagePort[] = [];
   const descriptors: DescriptorTable[] = [];
@@ -140,10 +188,13 @@ async function fixture(
   const diagnostics: unknown[] = [];
   const reaped: number[] = [];
   const successors: StagedFixture[] = [];
+  const owners: Worker[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
+    /** The outcome word the guest captured when it claimed its bootstrap, as a real guest does. */
+    outcome?: OutcomeWord;
     stops = 0;
     constructor() {
       options.construct?.();
@@ -151,7 +202,10 @@ async function fixture(
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
-      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.runtimeProcess);
+      if (!(options.claims?.(workers.indexOf(this)) ?? true)) return;
+      claimBootstrap(value.runtimeProcess);
+      if (value.runtimeProcess)
+        this.outcome = workerProcessState(value.runtimeProcess).signals.outcome;
     }
     terminate() {
       this.stops++;
@@ -164,7 +218,17 @@ async function fixture(
       this.onerror?.({ message: "retiring worker failed", preventDefault() {} } as ErrorEvent);
     }
   }
-  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(FakeWorker);
+  const stopHeld = () => {
+    for (const owner of owners) owner.terminate();
+    for (const port of ports) port.close();
+    restoreWorker();
+  };
+  const disarm = onAbandonedTest(stopHeld);
+  const release = () => {
+    stopHeld();
+    disarm();
+  };
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -185,7 +249,7 @@ async function fixture(
       },
     }),
   });
-  const reservations = testReservations();
+  const reservations = options.reservations ?? testReservations();
   const broker = new BrowserProcessBroker({
     identities,
     table,
@@ -193,7 +257,11 @@ async function fixture(
     reservations,
     onError: (error) => diagnostics.push(error),
     // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
-    processOwnerWorker: () => holdableOwner(ownerWorker(previous)(), launches),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return holdableOwner(owner, launches);
+    },
     filesystem: spawnableFilesystem({
       connect(identity) {
         const pair = connectFilesystemIdentity(identity);
@@ -259,6 +327,7 @@ async function fixture(
       return options.acquired ? options.acquired(context).then(() => accepted) : accepted;
     },
   });
+  if (options.unwinds ?? true) unwindOnStop(broker, workers);
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 32 });
   const notices: WorkerProcessMessage[] = [];
   const pipeRegistry = new PipePublicationRegistry({
@@ -271,14 +340,20 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // Every guest pipe host here posts its notices on its image's attachment port.
+  const pipeNotice = (owner: WorkerProcessOwner | undefined) => (handle: PipeEndpointHandle) => {
+    if (!owner) throw new Error("a guest pipe host needs its image's owner channel");
+    if (options.dropNotices) return;
+    ownerAttachmentPort(owner).postPipe(handle);
+  };
   const rootHost = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => pipeNotice(broker.processOwner(root.pid))(handle),
   });
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: rootHost.registry.handle() };
   const spawned: number[] = [];
-  const launches: HeldLaunches = { holding: false, held: [] };
+  const launches: HeldLaunches = { holding: false, held: [], posted: [] };
   /** A guest image's owner channel, as its Worker bootstrap carries it. */
   function ownerChannel(transport: WorkerProcessTransport): WorkerProcessOwner | undefined {
     const worker = workers.findLast(
@@ -289,10 +364,17 @@ async function fixture(
   function client(transport: WorkerProcessTransport, processOwner = ownerChannel(transport)) {
     const fds = new DescriptorTable();
     descriptors.push(fds);
+    const charged = options.chargeRootPipes && transport === root;
+    const rootAllocator = () =>
+      createSharedControlAllocator(broker.rootControlGrant(root.pid), (buffer) =>
+        broker.rootControlAllocated(root.pid, buffer),
+      );
     const host = new WorkerPipeHost({
       transport,
       registry: rootHost.registry,
-      postMessage: (message) => notices.push(message),
+      ...(charged ? { allocateShared: (length: number) => rootAllocator()(length) } : {}),
+      // A page-held client gets its owner channel once attached.
+      notice: (handle) => pipeNotice(processOwner ?? service.options.processOwner)(handle),
     });
     const service = new WorkerProcessClient({
       transport,
@@ -384,8 +466,7 @@ async function fixture(
       for (const fds of descriptors) fds.dispose();
       await broker.dispose();
     } finally {
-      for (const port of ports) port.close();
-      globalThis.Worker = previous;
+      release();
     }
   }
   return {
@@ -419,12 +500,62 @@ async function fixture(
     close,
     holdLaunches,
     deliverLaunch,
+    /** Every page-to-owner message, in posting order. */
+    posted: launches.posted,
   };
+}
+
+/**
+ * After a physical stop, the stopped image's fake guest reports its exit from another task, as a
+ * guest polling its outcome would: the SIGKILL the stop published, or the outcome already
+ * selected before it. A stop that published no outcome leaves the guest running into the
+ * broker's bounded wait. Test-only reflection.
+ */
+function unwindOnStop(
+  broker: BrowserProcessBroker,
+  workers: readonly {
+    request?: RuntimeWorkerRequest;
+    outcome?: OutcomeWord;
+    stops: number;
+    emit(data: unknown): void;
+  }[],
+): void {
+  const signals: { signalStop(pid: number): void } = Reflect.get(broker, "signals");
+  const signalStop = signals.signalStop.bind(signals);
+  signals.signalStop = (pid) => {
+    signalStop(pid);
+    const guest = workers.findLast(
+      (worker) => worker.request?.runtimeProcess?.pid === pid && worker.stops === 0,
+    );
+    if (!guest?.outcome) return;
+    const outcome = publishedOutcome(guest.outcome);
+    if (!outcome) return;
+    const signal = outcome.kind === "signaled" ? outcome.code : undefined;
+    // The report arrives from the guest's own task, never on the broker's stack.
+    setTimeout(() => {
+      if (guest.stops === 0) guest.emit({ type: "exit", code: outcome.status, signal });
+    });
+  };
+}
+
+/**
+ * The outcome a started guest sees in the word it captured when it claimed its bootstrap. A guest
+ * that never claimed it never started and holds no word: looking the word up instead would claim
+ * the bootstrap the broker may be retiring. Null once the incarnation was collected.
+ */
+function publishedOutcome(word: OutcomeWord) {
+  try {
+    return readOutcome(word);
+  } catch (error) {
+    if (error instanceof ProcessError) return null;
+    throw error;
+  }
 }
 
 interface HeldLaunches {
   holding: boolean;
   readonly held: MessageEvent[];
+  readonly posted: unknown[];
   page?: (event: MessageEvent) => void;
 }
 
@@ -440,8 +571,10 @@ function holdableOwner(worker: Worker, launches: HeldLaunches): Worker {
     else launches.page?.(event);
   };
   return {
-    postMessage: (message: unknown, transfer: Transferable[]) =>
-      worker.postMessage(message, transfer),
+    postMessage: (message: unknown, transfer: Transferable[]) => {
+      launches.posted.push(message);
+      worker.postMessage(message, transfer);
+    },
     terminate: () => worker.terminate(),
     set onmessage(handler: ((event: MessageEvent) => void) | null) {
       launches.page = handler ?? undefined;
@@ -832,6 +965,36 @@ test("exec preserves aliases, pipe flags and EOF continuity while closing omitte
   }
 });
 
+test("an exec successor names an inherited pipe its predecessor's notice never delivered", async () => {
+  // The successor is a new image with its own lane: the predecessor's notices never count for
+  // it. Its pipes reach the owner's directory through the page's exec import instead, on the
+  // same page-to-owner port and before the successor image is registered.
+  const f = await fixture({ dropNotices: true });
+  try {
+    const [reader, writer] = f.caller.host.createPipe();
+    const fd = f.caller.fds.open(writer, 0n, 0n);
+    await f.flush(f.pid);
+    await f.replace(request({ fds: [{ parent: fd, child: 7 }] }));
+    const id = writer.handle().id;
+    const posted = f.posted as { type?: string; key?: number; pipe?: { id?: string } }[];
+    const registered = posted.findIndex((m) => m.type === "pipe-register" && m.pipe?.id === id);
+    const successor = posted.findLastIndex((m) => m.type === "image");
+    expect(registered).toBeGreaterThanOrEqual(0);
+    expect(registered).toBeLessThan(successor);
+    const child = f.caller.service.spawn(f.pid, {
+      ...request({ fds: [{ parent: 7, child: 1 }] }),
+      job: -1,
+    });
+    expect(child).toBeGreaterThan(0);
+    await f.flush(f.pid);
+    f.caller.fds.close(7);
+    writer.close();
+    reader.close();
+  } finally {
+    await f.close();
+  }
+});
+
 for (const failure of ["refused", "killed", "lookup"] as const)
   test(`a ${failure} successor staging rolls back only its own holds before the commit`, async () => {
     const waiting = deferred();
@@ -1008,6 +1171,7 @@ test("a killed exec successor that claimed its bootstrap but has not reported ke
   let joining = false;
   let successor: { request: RuntimeWorkerRequest } | undefined;
   const f = await fixture({
+    unwinds: false,
     quiesce(identity) {
       if (identity.sections === successor?.request.filesystem.sections) joining = true;
       return waitForVfsQuiescence(identity);
@@ -1076,6 +1240,7 @@ test("a never-reported successor in a section of its transport's nested filesyst
   let successor: { request: RuntimeWorkerRequest; stops: number } | undefined;
   const f = await fixture({
     claims: (index) => index === 0,
+    unwinds: false,
     quiesce(identity) {
       if (identity.sections === successor?.request.filesystem.sections) joining = true;
       return waitForVfsQuiescence(identity);
@@ -1249,6 +1414,69 @@ for (const failure of ["worker-error", "cleanup-error"] as const)
       expect(f.workers[0]!.stops).toBe(1);
       expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
     } finally {
+      await f.close();
+    }
+  });
+
+const execMaskCases = [
+  { name: "a handled SIGUSR1", signal: 10, handled: true, end: { kind: "signaled", code: 10 } },
+  { name: "a default SIGINT", signal: 2, handled: false, end: { kind: "signaled", code: 2 } },
+  { name: "a handled SIGCHLD", signal: 17, handled: true, end: { kind: "exited", code: 0 } },
+] as const;
+
+for (const { name, signal, handled, end } of execMaskCases)
+  test(`the successor sees ${name} blocked and pending across exec, and unblocking applies the default`, async () => {
+    const f = await fixture();
+    const descriptors = new DescriptorTable();
+    try {
+      const record = f.table.require(f.pid);
+      const bit = 1n << BigInt(signal - 1);
+      if (handled)
+        setSignalDisposition(
+          record.signalState,
+          signal,
+          SignalDisposition.HANDLE,
+          record.interrupt,
+        );
+      changeSignalMask(record.signalState, SignalMaskHow.BLOCK, bit, record.interrupt);
+      f.supervisor.kill(f.pid, signal);
+      await f.replace();
+      expect(record.result).toBeNull();
+      // The successor image reads its state through its own runtime_proc imports.
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      const words = new BigUint64Array(memory.buffer);
+      const abi = new ProcessABI({
+        processIdentity: record.processIdentity,
+        memory,
+        descriptors,
+        fs: new TestVfs(),
+        pid: f.pid,
+        signals: workerProcessState(f.broker.transportFor(f.pid)!).signals,
+        service: f.caller.service,
+      });
+      expect(abi.imports.signal!(signal, 5)).toBe(SignalDisposition.DEFAULT);
+      expect(abi.imports.signal_pending!(8)).toBe(0);
+      expect(words[1]).toBe(bit);
+      expect(abi.imports.signal_mask!(SignalMaskHow.BLOCK, 0, 16)).toBe(0);
+      expect(words[2]).toBe(bit);
+      words[3] = bit;
+      if (end.kind === "signaled") {
+        expect(() => abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, 24, 0)).toThrow(
+          ProcessSignalExit,
+        );
+        await f.flush(f.pid);
+      } else {
+        // SIGCHLD's default ignores it: unblocking discards the delivery.
+        expect(abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, 24, 0)).toBe(0);
+        expect(abi.imports.signal_pending!(8)).toBe(0);
+        expect(words[1]).toBe(0n);
+        expect(record.result).toBeNull();
+        f.workers.at(-1)!.emit({ type: "exit", code: 0 });
+      }
+      await until(() => record.result !== null);
+      expect(record.result).toMatchObject(end);
+    } finally {
+      descriptors.dispose();
       await f.close();
     }
   });
@@ -1438,11 +1666,7 @@ test("an export failure before post leaves the source's descriptors untouched", 
   try {
     const [reader, writer] = f.caller.host.createPipe();
     const fd = f.caller.fds.open(writer, 0n, 0n);
-    const unsupported = f.caller.fds.open(
-      { kind: "file", handle: 123, offset: 0, append: false },
-      0n,
-      0n,
-    );
+    const unsupported = f.caller.fds.open({ kind: "file", handle: 123, append: false }, 0n, 0n);
     await f.flush(f.pid);
     let posted = 0;
     f.caller.service.options.postMessage = () => {
@@ -1894,19 +2118,24 @@ test("an opaque sibling acquisition stays visible after it constructs an indepen
  */
 async function hostSpawn(
   f: Awaited<ReturnType<typeof fixture>>,
-  body: ReturnType<WorkerProcessClient["ownerRequest"]>,
+  client: WorkerProcessClient,
+  request: SpawnRequest,
 ): Promise<number> {
   const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
   const owner = owners.host;
   const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
   const root = roots.get(f.root.pid)!;
-  const image = owner.registerHostImage(root.key, f.broker.transportFor(f.pid)!, root.template);
+  const transport = f.broker.transportFor(f.pid)!;
+  const image = owner.registerImage(root.key, transport, root.template, "command");
   try {
-    const child = await owner.spawn(image, body);
+    const child = await owner.hostSpawn(image.key, () => {
+      client.options.processOwner = image.channel;
+      return client.spawnAsync(f.pid, request);
+    });
     await f.broker.admitted(child);
     return child;
   } finally {
-    owner.retireImage(image);
+    owner.retireImage(image.key);
   }
 }
 
@@ -1918,13 +2147,7 @@ test("the classified host successor can spawn ordinary phase children in fresh g
     await until(() => f.contexts.length === 2);
     // A host successor has no guest image; the page spawns for it through the owner.
     const host = f.client(f.broker.transportFor(f.pid)!, undefined);
-    const child = await hostSpawn(
-      f,
-      host.service.ownerRequest(f.pid, {
-        ...request({ cwd: "/" }),
-        job: -1,
-      }),
-    );
+    const child = await hostSpawn(f, host.service, { ...request({ cwd: "/" }), job: -1 });
     await f.supervisor.start(child);
     expect(f.broker.memoryGroupOf(f.pid)).toBeUndefined();
     expect(f.broker.memoryGroupOf(child)).toBeDefined();
@@ -2174,6 +2397,493 @@ for (const generation of [1, 2]) {
   });
 }
 
+test("post-fence exec rollback in generation 1 reopens admission so parent setpgid still succeeds", async () => {
+  const f = await fixture();
+  try {
+    const options: SupervisorOptions = Reflect.get(f.supervisor, "options");
+    const commit = options.commitReplacement!;
+    const childState = workerProcessState(f.broker.transportFor(f.pid)!);
+    let sibling = 0;
+    f.holdLaunches();
+    options.commitReplacement = (...args) => {
+      options.commitReplacement = commit;
+      expect(controlLoad(childState.imageAdmission)).toBe(1);
+      sibling = f.caller.service.spawn(f.pid, {
+        ...request({ cwd: "/" }),
+        job: -1,
+        processKind: "thread",
+      });
+      const closed = commit(...args);
+      expect(controlLoad(childState.imageAdmission)).toBe(-1);
+      return closed;
+    };
+    expect((await f.stage()).result).toBe(-ProcessErrno.NOTSUP);
+    expect(controlLoad(childState.imageAdmission)).toBe(1);
+    expect(controlLoad(childState.execCommitted)).toBe(0);
+    await rollbackThreadNotice(f, sibling);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    expect(f.parent.service.getpgid(f.root.pid, f.pid)).toBe(f.pid);
+    await f.replace();
+    expect(controlLoad(childState.execCommitted)).toBe(1);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.root.pid)).toBe(
+      -ProcessErrno.ACCES,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("leader fatal default on supervisor signals a reserved thread with a held launch and prevents launch", async () => {
+  const f = await fixture();
+  try {
+    const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    expect(f.table.get(tid)).toBeUndefined();
+    const workersBefore = f.workers.length;
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+    expect(readOutcome(leaderState.signals.outcome)).toBeNull();
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+      const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+        (member) => member.pid === tid,
+      );
+      expect(threadRow).toBeDefined();
+      expect(readOutcome(threadRow!.signals.outcome)).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGTERM,
+      });
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("typed thread published after leader fatal scan is signaled at admission even after leader row collection and slot reuse, while ordinary child still launches", async () => {
+  const f = await fixture();
+  try {
+    const leaderTransport = f.broker.transportFor(f.pid)!;
+    const leaderState = workerProcessState(leaderTransport);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+
+    // Hold an owner admission stamp (matching Turn P) across leader death, collection, and slot reuse.
+    const stamp = takeDirectoryStampUnit(f.root.directory);
+    let stampReleased = false;
+    const releaseStamp = () => {
+      if (stampReleased) return;
+      stampReleased = true;
+      releaseDirectoryStampUnit(stamp);
+    };
+    try {
+      // Leader claims SIGTERM, records fatalLogicalSignals, completes its sibling scan, and retires.
+      const leaderJob = f.supervisor.jobOf(f.pid);
+      f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+      await until(() => f.table.get(f.pid)?.result?.kind === "signaled");
+      await until(() => f.supervisor.jobRetired(leaderJob));
+      const workersBefore = f.workers.length;
+      const brokerProcesses: {
+        admitSpawned(
+          transport: WorkerProcessTransport,
+          spec: SpawnRequest,
+          receipt: { attached: Promise<void>; registered(): void; open(): boolean },
+        ): Promise<void>;
+        pump(): void;
+      } = Reflect.get(f.broker, "transport");
+      const makeTransport = (
+        reserved: ReturnType<typeof reserveDirectorySpawn>,
+      ): WorkerProcessTransport => ({
+        ...reserved,
+        generation: 1,
+        identity: f.root.identity,
+        bindings: [],
+        resources: [],
+        cwd: "/",
+        data: leaderTransport.data,
+      });
+
+      // Pre-publication race: publish thread AFTER leader's fatal scan (row outcome still null).
+      const tid = 9001;
+      const threadJob = 9101;
+      const reservedThread = reserveDirectorySpawn(
+        leaderTransport,
+        tid,
+        threadJob,
+        f.pid,
+        undefined,
+        false,
+        "independent",
+        "thread",
+        { pgid: f.pid, sid: f.root.pid },
+      );
+      expect(readOutcome(directoryState(reservedThread).signals.outcome)).toBeNull();
+
+      // Ordinary child published after parent fatal signal (must still adopt and launch).
+      const childPid = 9002;
+      const childJob = 9102;
+      const reservedChild = reserveDirectorySpawn(
+        leaderTransport,
+        childPid,
+        childJob,
+        f.pid,
+        undefined,
+        false,
+        "independent",
+        "process",
+        { pgid: f.pid, sid: f.root.pid },
+      );
+      expect(readOutcome(directoryState(reservedChild).signals.outcome)).toBeNull();
+
+      // Confirm, collect, return, and reuse leader's directory slot BEFORE tid's launch arrives.
+      confirmDirectoryProcess(leaderTransport);
+      collectDirectoryProcess(leaderTransport);
+      returnDirectoryProcess(leaderTransport);
+      const reusedSlot = reserveDirectorySpawn(
+        f.root,
+        9003,
+        9103,
+        f.root.pid,
+        undefined,
+        false,
+        "independent",
+        "process",
+        { pgid: f.root.pid, sid: f.root.pid },
+      );
+      expect(reusedSlot.slot).toBe(leaderTransport.slot);
+
+      const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+      const offExit = f.supervisor.onChildExit((event) => {
+        if (event.pid === tid) threadExits.push(event);
+      });
+      try {
+        await brokerProcesses.admitSpawned(
+          makeTransport(reservedThread),
+          { ...request({ cwd: "/" }), job: -1, processKind: "thread", fds: [] },
+          {
+            attached: Promise.resolve(),
+            registered: releaseStamp,
+            open: () => true,
+          },
+        );
+        await until(() => threadExits.length > 0);
+        expect(f.workers.length).toBe(workersBefore);
+        // Preserves exact SIGTERM (143), never degrades to SIGKILL (137) after slot reuse.
+        expect(threadExits).toMatchObject([
+          { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM, status: 143 } },
+        ]);
+        // Leader was already collected and removed from table; releasing stamp + pump prunes fatal entry.
+        brokerProcesses.pump();
+        const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+          f.supervisor,
+          "retirement",
+        );
+        expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+      } finally {
+        offExit();
+      }
+
+      // Control: ordinary child still adopts and constructs a Worker.
+      await brokerProcesses.admitSpawned(
+        makeTransport(reservedChild),
+        { ...request({ cwd: "/" }), job: -1, processKind: "process", fds: [] },
+        {
+          attached: Promise.resolve(),
+          registered() {},
+          open: () => true,
+        },
+      );
+      await until(() => f.workers.length === workersBefore + 1);
+      expect(f.workers.length).toBe(workersBefore + 1);
+    } finally {
+      releaseStamp();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("guest-side fatal exit racing a typed thread launch notice is reconciled before launch", async () => {
+  const f = await fixture();
+  try {
+    const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+    const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+      (member) => member.pid === tid,
+    );
+    expect(threadRow).toBeDefined();
+    expect(readOutcome(threadRow!.signals.outcome)).toBeNull();
+
+    // Simulate a guest worker claiming SIGTERM whose sibling scan missed a racing thread row.
+    claimOutcome(leaderState.signals.outcome, { kind: "signaled", code: Signal.SIGTERM });
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("row-local thread kill followed by normal leader exit does not poison an in-flight thread spawn from that parent", async () => {
+  const f = await fixture();
+  try {
+    const thread1 = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    await f.flush(f.pid);
+    await until(() => f.workers.length === 2);
+    const thread1Client = f.client(f.workers[1]!.request.runtimeProcess!);
+
+    // Thread1 spawns thread2 while leader is live; launch notice stays in flight.
+    f.holdLaunches();
+    const thread2 = thread1Client.service.spawn(thread1, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+
+    // Kill thread1 row-locally while leader is live (must NOT mark logical process fatal).
+    f.supervisor.kill(thread1, Signal.SIGKILL);
+    await until(() => f.table.get(thread1)?.result?.kind === "signaled");
+    expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+
+    // Leader then exits normally before thread2's launch notice arrives.
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+    // Thread2 must NOT inherit thread1's old row-local SIGKILL; it launches normally.
+    await f.deliverLaunch(thread2);
+    await until(() => f.workers.length === workersBefore + 1);
+    expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+    expect(f.workers.length).toBe(workersBefore + 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("delayed host reconciliation of a guest thread-local exit after normal leader exit spares surviving and in-flight siblings", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
+
+    // Thread1 starts spawning thread3; launch notice stays in flight.
+    f.holdLaunches();
+    const thread3 = thread1Client.service.spawn(thread1, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+
+    // Guest-side exit on thread1 while leader is genuinely live records row-local scope.
+    const thread1Exits: { readonly pid: number; readonly result: unknown }[] = [];
+    const exitOrder: number[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === f.pid || event.pid === thread1) exitOrder.push(event.pid);
+      if (event.pid === thread1) thread1Exits.push(event);
+    });
+    try {
+      expect(thread1Client.service.exit({ kind: "signaled", code: Signal.SIGKILL })).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGKILL,
+      });
+      expect(thread1Exits).toEqual([]);
+      expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+
+      // Leader exits normally BEFORE the page reconciles thread1's delayed outcome.
+      f.workers[0]!.emit({ type: "exit", code: 0 });
+      await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+      // Delivering thread3 runs broker.pump(), reconciling thread1's delayed SIGKILL after leader exit.
+      await f.deliverLaunch(thread3);
+      await until(() => f.workers.length === workersBefore + 1);
+      await until(() => thread1Exits.length > 0);
+      expect(exitOrder).toEqual([f.pid, thread1]);
+      expect(thread1Exits).toMatchObject([
+        { pid: thread1, result: { kind: "signaled", code: Signal.SIGKILL } },
+      ]);
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread3).outcome)).toBeNull();
+      const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+        f.supervisor,
+        "retirement",
+      );
+      expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+async function spawnSiblingThreads(f: Awaited<ReturnType<typeof fixture>>) {
+  const thread1 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  const thread2 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  await f.flush(f.pid);
+  await until(() => f.workers.length === 3);
+  return { thread1, thread2, thread1Client: f.client(f.workers[1]!.request.runtimeProcess!) };
+}
+
+test("atomic outcome-word signal scope survives pause immediately after claim before normal leader exit", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+    expect(isLocalSignalScopeFor(thread1Client.service, thread1)).toBe(true);
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(true);
+
+    // Claim SIGKILL atomically with row-local scope and pause immediately after the CAS,
+    // without running completeSelectedOutcome or any second shared-memory write.
+    const delivery = requestSignal(
+      thread1Record,
+      Signal.SIGKILL,
+      isLocalSignalScopeFor(thread1Client.service, thread1),
+    );
+    expect(delivery.action).toBe("default");
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(true);
+    expect(captureProcessObserver(thread1Record.observation).read()).toEqual({
+      kind: "selected",
+      result: { kind: "signaled", code: Signal.SIGKILL, status: 137 },
+    });
+
+    // Leader exits normally before the page reconciles thread1's already-visible outcome.
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(false);
+
+    // Page reconciles thread1's already-visible outcome: thread2 must survive.
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    await until(() => thread1Record.result?.kind === "signaled");
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    expect(thread2Record.result).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+test("competing row-local thread death and process-wide leader SIGTERM preserve SIGTERM for surviving siblings", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    // Thread1 claims a row-local SIGKILL while leader is live, then leader claims SIGTERM.
+    claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    claimOutcome(f.table.require(f.pid).outcome, { kind: "signaled", code: Signal.SIGTERM });
+
+    // Reconciling thread1 first must neither kill thread2 nor record SIGKILL as logical-wide
+    // (terminateLogicalSiblings runs synchronously inside defaultSignal -> finish -> complete).
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+
+    // Reconciling leader next terminates thread2 with SIGTERM (143), not SIGKILL (137).
+    f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+    await until(
+      () => thread1Record.result?.kind === "signaled" && thread2Record.result?.kind === "signaled",
+    );
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(retirement.fatalLogicalSignal(f.pid)).toBe(Signal.SIGTERM);
+  } finally {
+    await f.close();
+  }
+});
+
+test("process-wide termination winning a thread outcome over a racing local claim stays process-wide", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+    // Process-wide SIGTERM wins thread1's outcome before a racing row-local SIGKILL CAS runs.
+    expect(terminateSignal(thread1Record, Signal.SIGTERM)).toBe(true);
+    const loser = claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    expect(loser).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(false);
+
+    f.supervisor.defaultSignal(thread1, Signal.SIGTERM);
+    await until(() => thread2Record.result?.kind === "signaled");
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+  } finally {
+    await f.close();
+  }
+});
+
 test("plain singleton exec ignores an unrelated pending directory admission", async () => {
   const f = await fixture();
   const release = beginDirectoryAdmission(f.root.directory);
@@ -2293,9 +3003,10 @@ test("SIGKILL is selected before terminate(), except for an exec-replaced image"
 
 // docs/host-abi.md, "Stop polling": terminate() landing while a guest still calls host imports
 // in a loop can crash a WebKit page, so a started guest gets a bounded time to unwind first.
-async function stopTimed(options: { shared?: boolean; stop?: () => void } = {}) {
+async function stopTimed(options: { shared?: boolean; stop?: () => void; unwinds?: boolean } = {}) {
   const handles: import("../proc/types.js").ProcessHandle[] = [];
   const f = await fixture({
+    unwinds: false,
     ...options,
     wrap: (handle) => {
       handles.push(handle);
@@ -2303,10 +3014,7 @@ async function stopTimed(options: { shared?: boolean; stop?: () => void } = {}) 
     },
   });
   const worker = f.workers.at(-1)!;
-  const stop = () => {
-    const start = performance.now();
-    return Promise.resolve(handles.at(-1)!.terminate()).then(() => performance.now() - start);
-  };
+  const stop = () => Promise.resolve(handles.at(-1)!.terminate());
   return { f, worker, stop };
 }
 
@@ -2328,12 +3036,16 @@ test("a physical stop selects SIGKILL, then terminates only after the guest repo
 
 test("a started guest that never reports exit is still terminated after the bounded wait", async () => {
   const { f, worker, stop } = await stopTimed();
-  const timers = unwindTimers();
+  const timers = unwindTimers({ hold: true });
   try {
-    const waited = await stop();
+    const stopping = stop();
+    await until(() => timers.held() === 1);
+    await Bun.sleep(0);
+    // The broker is waiting for the guest: no terminate() before the wait runs out.
+    expect(worker.stops).toBe(0);
+    timers.expire();
+    await stopping;
     expect(worker.stops).toBe(1);
-    // A lower bound only: the broker waited for the guest before terminate().
-    expect(waited).toBeGreaterThanOrEqual(900);
     // Control for the parked test below: a real wait schedules one unwind timer.
     expect(timers.count()).toBe(1);
   } finally {
@@ -2421,6 +3133,92 @@ test("a physical stop whose SIGKILL publication throws still terminates the work
   }
 });
 
+// The fixture's fake guest stands in for one polling its outcome: it may report exit only for a
+// SIGKILL the stop actually published, or a lost publication would pass unnoticed.
+for (const publication of ["published", "disabled"] as const)
+  test(`the fake guest reports exit only for a published SIGKILL (${publication})`, async () => {
+    const { f, worker, stop } = await stopTimed({ unwinds: true });
+    const signals: { publishStopSignal(pid: number): void } = Reflect.get(f.broker, "signals");
+    const publish = spyOn(signals, "publishStopSignal");
+    if (publication === "disabled") publish.mockImplementation(() => {});
+    const timers = unwindTimers({ hold: true });
+    try {
+      const stopping = stop();
+      await until(() => timers.held() === 1);
+      if (publication === "published") {
+        // The guest's report ends the wait; the held unwind timer never has to run out.
+        await until(() => worker.stops === 1);
+        await stopping;
+        expect(worker.stops).toBe(1);
+        expect(readOutcome(f.table.require(f.pid).outcome)).toMatchObject({
+          kind: "signaled",
+          code: 9,
+        });
+        return;
+      }
+      await Bun.sleep(20);
+      expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+      expect(worker.stops).toBe(0);
+      timers.expire();
+      await stopping;
+      expect(worker.stops).toBe(1);
+    } finally {
+      timers.restore();
+      publish.mockRestore();
+      await f.close();
+    }
+  });
+
+// A direct stop of a successor that never claimed its bootstrap retires the image without joining
+// its filesystem sections. The fake guest must not claim the bootstrap on the broker's stack
+// while it checks for an outcome to report.
+test("a direct stop of an unstarted successor retires it without joining its sections", async () => {
+  let joined = false;
+  let successor: { request: RuntimeWorkerRequest } | undefined;
+  const handles: import("../proc/types.js").ProcessHandle[] = [];
+  const f = await fixture({
+    claims: (index) => index === 0,
+    quiesce(identity) {
+      if (identity.sections === successor?.request.filesystem.sections) joined = true;
+    },
+    wrap: (handle) => {
+      handles.push(handle);
+      return handle;
+    },
+  });
+  try {
+    await f.replace();
+    successor = f.workers.at(-1)!;
+    await handles.at(-1)!.terminate();
+    expect(f.workers.at(-1)!.stops).toBe(1);
+    expect(joined).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
+// Bun abandons a timed-out test without running its `finally`. The first test below leaves its
+// fixture and timer spy in place the same way; the second must still start from the real globals.
+const realSetTimeout = globalThis.setTimeout;
+test("an abandoned fixture and timer spy stay installed until the test ends", async () => {
+  await fixture();
+  unwindTimers();
+  expect(globalThis.Worker).not.toBe(realGlobalWorker);
+  expect(globalThis.setTimeout).not.toBe(realSetTimeout);
+});
+
+test("the next test after an abandoned fixture gets the real Worker, setTimeout and owner", async () => {
+  expect(globalThis.Worker).toBe(realGlobalWorker);
+  expect(globalThis.setTimeout).toBe(realSetTimeout);
+  // Its first spawn blocks on a real owner Worker; a fake one would never answer.
+  const f = await fixture();
+  try {
+    expect(f.table.get(f.pid)).toBeDefined();
+  } finally {
+    await f.close();
+  }
+});
+
 test("a physical stop selects SIGKILL before its quiesce fence revokes the process", async () => {
   const atQuiesce: unknown[] = [];
   let outcome = (): unknown => undefined;
@@ -2446,11 +3244,187 @@ test("a physical stop selects SIGKILL before its quiesce fence revokes the proce
   }
 });
 
-/** Counts the broker's unwind waits: setTimeout calls with STOP_UNWIND_MS (1000). */
-function unwindTimers() {
+/**
+ * Counts the broker's unwind waits: setTimeout calls with STOP_UNWIND_MS (1000). With `hold`, an
+ * unwind timer is kept until `expire()` instead of being scheduled, so a test decides when the
+ * wait runs out. `restore()` expires any timer still held, so a stop the test gave up on still
+ * ends and closing its fixture does not wait on it. The spy is restored even if the test is
+ * abandoned.
+ */
+function unwindTimers(options: { hold?: boolean } = {}) {
+  const schedule = globalThis.setTimeout;
+  const held: (() => void)[] = [];
   const spy = spyOn(globalThis, "setTimeout");
+  if (options.hold)
+    spy.mockImplementation(((callback: () => void, delay?: number) => {
+      if (delay !== 1000) return schedule(callback, delay);
+      held.push(callback);
+      return schedule(() => {}, 0);
+    }) as typeof setTimeout);
+  const expire = () => {
+    for (const callback of held.splice(0)) callback();
+  };
+  const cleanup = () => {
+    spy.mockRestore();
+    expire();
+  };
+  const disarm = onAbandonedTest(cleanup);
+  const restore = () => {
+    cleanup();
+    disarm();
+  };
   return {
     count: () => spy.mock.calls.filter((call) => call[1] === 1000).length,
-    restore: () => spy.mockRestore(),
+    held: () => held.length,
+    expire,
+    restore,
   };
 }
+
+/** The guest image's attachment join, through the production broker's owner host. */
+function guestJoin(f: Awaited<ReturnType<typeof fixture>>) {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const images: object = Reflect.get(f.broker, "images");
+  const children: unknown = Reflect.get(images, "children");
+  if (!(children instanceof Map)) throw new Error("missing child ownership map");
+  const key: unknown = Reflect.get(children.get(f.pid) as object, "ownerImage");
+  if (typeof key !== "number") throw new Error("the guest image has no owner registration");
+  const joins = owners.host.joins;
+  const join = () =>
+    (Reflect.get(joins, "joins") as Map<number, { drain?: unknown; portThrough: number }>).get(key);
+  const worker = f.workers.at(-1)!;
+  return { joins, key, join, worker, channel: worker.request.processOwner! };
+}
+
+// The production stop: the kill retires the image, whose image-settled reaches the page before
+// the physical stop; ProcessImages then drains the fenced image's port before terminate().
+test("a stopped image's counted attachment that arrives during its drain is dispatched before terminate()", async () => {
+  const atTerminate: number[] = [];
+  let probe = (): number => -1;
+  const f = await fixture({ stop: () => void atTerminate.push(probe()) });
+  try {
+    const { join, worker, channel } = guestJoin(f);
+    probe = () => join()?.portThrough ?? -1;
+    const lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
+    const id = lane.nextId;
+    // Counted now; on the port only once the stop drains, as a slow delivery would be.
+    lane.markAttached(id);
+    const posting = setInterval(() => {
+      if (!join()?.drain) return;
+      clearInterval(posting);
+      channel.attachments.postMessage({ type: "attach", id, attachment: { entries: [] } });
+    }, 0);
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    await until(() => worker.stops === 1);
+    clearInterval(posting);
+    expect(atTerminate).toEqual([id]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a stopped image's counted attachment that never arrives is refused at once after terminate()", async () => {
+  const f = await fixture();
+  try {
+    const { joins, key, worker, channel } = guestJoin(f);
+    const lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
+    const id = lane.nextId;
+    // Counted, then lost: an engine dropped it when the Worker was terminated.
+    lane.markAttached(id);
+    lane.announce();
+    const payload = joins.payload(key, id, true).then(
+      () => "delivered",
+      (error: unknown) => error,
+    );
+    f.supervisor.kill(f.pid, 9);
+    worker.emit({ type: "exit", code: 137, signal: 9 });
+    // Within the test's hang cap, far below the 60 s loss backstop.
+    expect(await payload).toMatchObject({ errno: ProcessErrno.SRCH });
+    await until(() => !joins.has(key));
+    expect(f.diagnostics.filter((error) => String(error).includes("attachment port lost"))).toEqual(
+      [],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+/** Whether the owner host's page side still holds pipe `id` for the owner's directory. */
+function ownerHoldsPipe(f: Awaited<ReturnType<typeof fixture>>, id: string): boolean {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const holds: Map<number, Map<string, unknown>> = Reflect.get(owners.host, "ownerPipes");
+  return Array.from(holds.values()).some((pipes) => pipes.has(id));
+}
+
+/** A charged root pipe whose both ends a guest child inherits; the parent drops its own. */
+async function childOwnedPipe(
+  f: Awaited<ReturnType<typeof fixture>>,
+  values: WeakMap<object, { readonly id: number }>,
+) {
+  const [reader, writer] = f.parent.host.createPipe();
+  const original = writer.handle().buffer;
+  const charge = values.get(original)?.id;
+  const read = f.parent.fds.open(reader, 0n, 0n);
+  const write = f.parent.fds.open(writer, 0n, 0n);
+  // Asynchronous: the owner waits on this page to dispatch the pipe's notice.
+  const pid = await f.parent.service.spawnAsync(f.root.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    fds: [
+      { parent: read, child: 0 },
+      { parent: write, child: 1 },
+    ],
+  });
+  await f.broker.admitted(pid);
+  f.parent.fds.close(read);
+  f.parent.fds.close(write);
+  const worker = f.workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
+  const transport = worker.request.runtimeProcess!;
+  const ends = transport.resources as { endpoint: PipeEndpointHandle }[];
+  return { id: writer.handle().id, charge, original: new WeakRef(original), ends, transport };
+}
+
+test("a page-held image's pipe stays charged while its child maps it after the parent drops it", async () => {
+  const ledger = new SharedMemoryLedger(testSharedMemory);
+  const values: WeakMap<object, { readonly id: number }> = Reflect.get(ledger, "values");
+  const holders: Map<number, unknown> = Reflect.get(ledger, "holders");
+  const f = await fixture({
+    reservations: ledger.openRuntime(testSharedMemory),
+    chargeRootPipes: true,
+  });
+  try {
+    const pipe = await childOwnedPipe(f, values);
+    expect(pipe.charge).toBeNumber();
+    // The child's ring came through the attachment port as a clone of the page's original.
+    for (const { endpoint } of pipe.ends) {
+      expect(endpoint.buffer).not.toBe(pipe.original.deref());
+      expect(values.get(endpoint.buffer)?.id).toBe(pipe.charge!);
+    }
+    // The owner's directory maps the pipe too: the page holds it for the owner.
+    expect(ownerHoldsPipe(f, pipe.id)).toBe(true);
+    expect(await collectGarbage(() => pipe.original.deref() === undefined)).toBe(true);
+    expect(holders.has(pipe.charge!)).toBe(true);
+    // The child, importing its descriptors as its guest would, still writes and reads.
+    const child = f.client(pipe.transport);
+    const reader = child.fds.get(0)!.resource as PipeEndpoint;
+    const writer = child.fds.get(1)!.resource as PipeEndpoint;
+    expect(writer.tryWrite([new TextEncoder().encode("live")])).toBe(4);
+    const bytes = new Uint8Array(4);
+    const admission: { pump(): void } = Reflect.get(f.broker, "transport");
+    let read = 0;
+    await until(() => {
+      admission.pump();
+      read = reader.tryRead([bytes]);
+      return read !== -ProcessErrno.AGAIN;
+    });
+    expect(read).toBe(4);
+    expect(new TextDecoder().decode(bytes)).toBe("live");
+    // Once the child closes it, the pipe retires and the owner's hold ends.
+    child.fds.close(0);
+    child.fds.close(1);
+    await until(() => !ownerHoldsPipe(f, pipe.id));
+  } finally {
+    await f.close();
+  }
+});

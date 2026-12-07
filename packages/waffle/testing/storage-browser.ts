@@ -12,6 +12,7 @@ import {
 } from "../vfs/diskfs/format.js";
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
+import { DISKFS_OPFS_META, DISKFS_OPFS_ROOT } from "../vfs/diskfs/opfs-layout.js";
 import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
@@ -505,17 +506,63 @@ function instrumentWorker(workerURL: string | URL, probe: string): string[] {
   return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
 }
 
-async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
+async function holdOpfsMetaHandle(workspaceName: string): Promise<() => void> {
+  const source = `
+    (async () => {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const disks = await root.getDirectoryHandle(${JSON.stringify(DISKFS_OPFS_ROOT)});
+        const dir = await disks.getDirectoryHandle(${JSON.stringify(workspaceName)});
+        const meta = await dir.getFileHandle(${JSON.stringify(DISKFS_OPFS_META)});
+        globalThis.__heldMeta = await meta.createSyncAccessHandle();
+        self.postMessage({ ok: true });
+      } catch (error) {
+        self.postMessage({ ok: false, message: String(error) });
+      }
+    })();
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  const worker = new Worker(url, { type: "module" });
+  const release = () => {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  };
+  try {
+    const reply = await firstMessage<{ readonly ok: boolean; readonly message?: string }>(
+      worker,
+      10_000,
+    );
+    check(reply?.ok, `Failed to hold OPFS metadata handle: ${reply?.message ?? "timed out"}`);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function remountAfterFailedClose(
+  open: OpenWorkspace,
+  _measure: (index: number) => Promise<number>,
+  workspace: (index: number) => string,
+): Promise<void> {
   const NativeWorker = globalThis.Worker;
   let held: (() => void) | undefined;
+  let releaseMeta: (() => void) | undefined;
   let selected = false;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  const terminateRequested = Promise.withResolvers<void>();
   const stopHeld = () => {
     const stop = held;
     held = undefined;
     stop?.();
   };
-  // Keep a real Worker and its native metadata handle live past the old one-second open window.
+  const stopMeta = () => {
+    const stop = releaseMeta;
+    releaseMeta = undefined;
+    stop?.();
+  };
+  // Hold the first OPFS I/O Worker alive past terminate() to prove the workspace lock stays held
+  // until exit proof arrives, then exercise native metadata handle handoff after unmount finishes.
   globalThis.Worker = class extends NativeWorker {
     private readonly delayed: boolean;
 
@@ -528,7 +575,11 @@ async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
     }
 
     override terminate(): void {
-      if (!this.delayed) super.terminate();
+      if (this.delayed) {
+        terminateRequested.resolve();
+        return;
+      }
+      super.terminate();
     }
   };
   try {
@@ -539,13 +590,27 @@ async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
     const [root, ...support] = first.mounts.list();
     check(root && held, "Expected a named OPFS root and its page-owned Worker");
     for (const mount of support.reverse()) await first.mounts.unmount(mount.id);
-    const error: unknown = await first.mounts.unmount(root.id).catch((reason: unknown) => reason);
+    const unmounting = first.mounts.unmount(root.id).catch((reason: unknown) => reason);
+    await terminateRequested.promise;
+
+    // While the old OPFS I/O Worker is still alive, retirement waits for exit proof and keeps the
+    // workspace lock, so a successor open fails busy immediately.
+    const locked: unknown = await open(0).catch((reason: unknown) => reason);
+    check(
+      locked instanceof VfsError && locked.code === "WORKSPACE_BUSY",
+      `Expected workspace lock contention before OPFS exit proof, got ${String(locked)}`,
+    );
+
+    stopHeld();
+    const error = await unmounting;
     check(
       error instanceof Error && error.message === CLOSE_SEND_FAILURE,
       "Expected close send failure",
     );
     check(first.mounts.list().length === 0, "Unmount left the old root mounted");
 
+    // Simulate a native metadata sync access handle outliving the workspace lock across shutdown.
+    releaseMeta = await holdOpfsMetaHandle(workspace(0));
     const contention: unknown = await open(0).catch((reason: unknown) => reason);
     check(
       contention instanceof VfsError &&
@@ -554,21 +619,25 @@ async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
       `Expected retryable workspace contention while the old handle is held, got ${String(contention)}`,
     );
 
-    stopTimer = setTimeout(stopHeld, 2_200);
+    stopTimer = setTimeout(stopMeta, 2_200);
     const successor = await open(0);
     check((await successor.readText("/handoff.txt")) === "kept", "Remount lost committed data");
   } finally {
     clearTimeout(stopTimer);
     stopHeld();
+    stopMeta();
     globalThis.Worker = NativeWorker;
   }
 }
 
-/** The first message on `channel`, or undefined after `ms`. */
-function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | undefined> {
+/** The first message on `target`, or undefined after `ms`. */
+function firstMessage<T>(
+  target: { onmessage: ((event: MessageEvent<T>) => void) | null },
+  ms: number,
+): Promise<T | undefined> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(undefined), ms);
-    channel.onmessage = (event: MessageEvent<T>) => {
+    target.onmessage = (event: MessageEvent<T>) => {
       clearTimeout(timer);
       resolve(event.data);
     };

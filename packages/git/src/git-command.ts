@@ -1,14 +1,17 @@
 import * as git from "#isomorphic-git";
-import type { GitFilesystem, GitInvocation } from "./git-types";
+import type { GitFilesystem, GitInvocation, RunGit } from "./git-types";
 import {
   absolute,
+  advice,
   arity,
+  directoryOperands,
   findGitdir,
   GitFailure,
   options,
   output,
   pathspec,
   selected,
+  selectedRow,
   porcelain,
   requireNoLeadingSymlink,
   workingDirectory,
@@ -20,7 +23,16 @@ import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
 import { checkConversions, commandFilesystem } from "./git-convert";
-import { conflictStatus, heldFiles, stagePaths, withIndexLock } from "./git-index";
+import {
+  conflictStatus,
+  gitlink,
+  heldFiles,
+  indexGitlinks,
+  stagePaths,
+  warn,
+  withIndexLock,
+  type StoredBlob,
+} from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -72,6 +84,8 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     return error instanceof GitFailure ? error.status : 128;
   }
 }
+
+runGit satisfies RunGit;
 
 /** One `warning:` line on the command's stderr, as native `warning()` prints it. */
 async function warning(invocation: GitInvocation, message: string) {
@@ -144,7 +158,8 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     specs.push(spec);
   }
   const force = flags.has("-f") || flags.has("--force");
-  return withIndexLock(context, () => addPaths(context, specs, update, force));
+  const exact = directoryOperands(paths, specs);
+  return withIndexLock(context, () => addPaths(context, specs, exact, update, force));
 }
 
 /**
@@ -168,7 +183,13 @@ async function requireDirectoryOperand(context: GitContext, spec: string, path: 
  * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
  * staging failure after the list still exits 128.
  */
-async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
+async function addPaths(
+  context: GitContext,
+  specs: string[],
+  exact: ReadonlySet<string>,
+  update: boolean,
+  force: boolean,
+) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
   // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
@@ -178,6 +199,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
     ignored: force,
     refresh: false,
     statChanges: true,
+    nested: true,
   });
   const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
   const refused: string[] = [];
@@ -185,7 +207,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
       !ignored.has(filepath) &&
-      selected(filepath, specs) &&
+      selectedRow(filepath, specs, exact) &&
       !(update && head === 0 && stage === 0),
   );
   // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
@@ -198,17 +220,87 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   // `core.safecrlf` judges each file as its phase reaches it.
   const paths = (rows: git.StatusRow[]) => rows.map(([filepath]) => filepath).sort(byteOrder);
   const tracked = paths(added.filter(([, , , stage]) => stage !== 0));
-  const created = paths(added.filter(([, , , stage]) => stage === 0));
+  const created = paths(await untrackedRows(context, rows, added));
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
-  requireNewPaths(context, tracked.concat(created));
+  // An embedded repository is a new path `sub/`, whose name is `sub`.
+  requireNewPaths(context, tracked.concat(created.map((path) => path.replace(/\/$/u, ""))));
   await checkConversions(context.fs, tracked);
   const beforeCreated = async () => {
     if (refused.length) await listIgnored(context, refused);
-    await checkConversions(context.fs, created);
+    return await addCreated(context, created);
   };
   await stagePaths(context, { tracked, created, removed }, beforeCreated);
   return refused.length ? 1 : 0;
 }
+
+/**
+ * Native `add_files` over the new paths, in order: `core.safecrlf` judges each file, and an
+ * embedded repository (`sub/`) becomes a gitlink to its HEAD commit, then is warned about, with
+ * `advice.addEmbeddedRepo`'s hint once per command. One without a commit stops the command.
+ */
+async function addCreated(context: GitContext, created: readonly string[]) {
+  const gitlinks: StoredBlob[] = [];
+  for (const path of created) {
+    if (!path.endsWith("/")) {
+      await checkConversions(context.fs, [path]);
+      continue;
+    }
+    const name = path.slice(0, -1);
+    const entry = await gitlink(context, name);
+    if (!entry) throw new GitFailure(unborn(path), 128, true);
+    const hint = gitlinks.length ? "" : await advice(context, "addEmbeddedRepo", embedded(name));
+    await warn(context, `warning: adding embedded git repository: ${name}\n${hint}`);
+    gitlinks.push(entry);
+  }
+  return gitlinks;
+}
+
+/**
+ * The rows without an index entry that native `add` stages: the untracked files its walk finds.
+ * That walk never enters a gitlink's directory or a repository's (`sub/`), so HEAD's file there,
+ * which the work tree still has, is not staged; native's `add_files_to_cache` takes only index
+ * entries.
+ */
+async function untrackedRows(
+  context: GitContext,
+  rows: readonly git.StatusRow[],
+  added: readonly git.StatusRow[],
+) {
+  const created = added.filter(([, , , stage]) => stage === 0);
+  if (!created.some(([path, head]) => head !== 0 && path.includes("/"))) return created;
+  const repositories = await indexGitlinks(context);
+  for (const [path] of rows) if (path.endsWith("/")) repositories.add(path.slice(0, -1));
+  return created.filter(([path, head]) => head === 0 || !insideAny(path, repositories));
+}
+
+/** Whether a leading directory of `path` is in `directories`. */
+function insideAny(path: string, directories: ReadonlySet<string>) {
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+    if (directories.has(path.slice(0, end))) return true;
+  return false;
+}
+
+const unborn = (path: string) =>
+  `error: '${path}' does not have a commit checked out\n` +
+  `error: unable to index file '${path}'\nfatal: adding files failed\n`;
+
+/** Native `embedded_advice` (builtin/add.c). */
+const embedded = (name: string) =>
+  [
+    "You've added another git repository inside your current repository.",
+    "Clones of the outer repository will not contain the contents of",
+    "the embedded repository and will not know how to obtain it.",
+    "If you meant to add a submodule, use:",
+    "",
+    `\tgit submodule add <url> ${name}`,
+    "",
+    "If you added this path by mistake, you can remove it from the",
+    "index with:",
+    "",
+    `\tgit rm --cached ${name}`,
+    "",
+    'See "git help submodule" for more information.',
+  ].join("\n");
 
 /** Native `add_files`' list of ignored operands, printed before it stages the others. */
 async function listIgnored(context: GitContext, paths: readonly string[]) {
@@ -224,15 +316,23 @@ async function listIgnored(context: GitContext, paths: readonly string[]) {
   await context.invocation.stderr(new TextEncoder().encode(text));
 }
 
-const encoder = new TextEncoder();
-
-/** Compare two names by their UTF-8 bytes, as native's `strcmp` orders them. */
+/**
+ * Compare two names by their UTF-8 bytes, as native's `strcmp` orders them, without encoding
+ * them: UTF-8 orders code points, and UTF-16 code units do too once a surrogate, which only a
+ * code point above U+FFFF has, ranks above every other unit.
+ */
 function byteOrder(a: string, b: string) {
-  const left = encoder.encode(a);
-  const right = encoder.encode(b);
-  const at = left.findIndex((byte, index) => byte !== right[index]);
-  if (at >= 0 && at < right.length) return left[at]! - right[at]!;
-  return left.length - right.length;
+  const end = Math.min(a.length, b.length);
+  let at = 0;
+  while (at < end && a.charCodeAt(at) === b.charCodeAt(at)) at++;
+  if (at === end) return a.length - b.length;
+  return codePointRank(a.charCodeAt(at)) - codePointRank(b.charCodeAt(at));
+}
+
+function codePointRank(unit: number) {
+  if (unit >= 0xe000) return unit - 0x800;
+  if (unit >= 0xd800) return unit + 0x2000;
+  return unit;
 }
 
 /**
@@ -261,9 +361,13 @@ async function ignoredOperand(
 ) {
   if (ignored.has(spec)) return true;
   if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
-  if ((await present(context, spec)) && (await git.isIgnored({ ...context, filepath: spec })))
-    return true;
-  throw new GitFailure(`pathspec '${spec}' did not match any files`);
+  const missing = new GitFailure(`pathspec '${spec}' did not match any files`);
+  if (!(await present(context, spec))) throw missing;
+  // Native's walk never enters an embedded repository (`sub/`), so a path inside it is neither
+  // matched nor ignored, but it exists, so naming it is no error either.
+  if (rows.some(([path]) => path.endsWith("/") && spec.startsWith(path))) return false;
+  if (await git.isIgnored({ ...context, filepath: spec })) return true;
+  throw missing;
 }
 
 async function present(context: GitContext, spec: string) {
@@ -284,16 +388,34 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   if (parsed.named.has("--untracked-files") && parsed.named.get("--untracked-files") !== "all")
     throw new GitFailure("only --untracked-files=all is supported", 129);
   const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
+  const exact = directoryOperands(parsed.paths, specs);
   await requireSafeNames(context);
-  const rows = await git.statusMatrix(context);
-  await output(
-    context,
-    porcelain(
-      rows.filter(([path]) => selected(path, specs)),
-      await conflictStatus(context),
-    ),
-  );
+  const rows = await git.statusMatrix({ ...context, nested: true });
+  const selected = specs.length ? rows.filter(([path]) => selectedRow(path, specs, exact)) : rows;
+  await output(context, porcelain(byFullName(selected), await conflictStatus(context)));
 }
+
+/**
+ * Native sorts by full name in bytes, a repository's with its slash: `a.c` and `sub.z` before
+ * `a/b` and `sub/`. The walk orders each directory's names, so the rows are usually in order
+ * already, which one pass confirms more cheaply than a sort.
+ */
+function byFullName(rows: git.StatusRow[]) {
+  for (let at = 1; at < rows.length; at++) {
+    if (!inOrder(rows[at - 1]![0], rows[at]![0])) return rows.sort(([a], [b]) => byteOrder(a, b));
+  }
+  return rows;
+}
+
+/**
+ * Whether `a` sorts before `b` in bytes. Their UTF-16 units order as UTF-8's bytes unless the
+ * first that differ are a surrogate and one at U+E000 or above, which only such a `b` can hold.
+ */
+function inOrder(a: string, b: string) {
+  return a < b && (!aboveSurrogates.test(b) || byteOrder(a, b) < 0);
+}
+
+const aboveSurrogates = /[\ue000-\uffff]/;
 
 async function gitConfig(context: GitContext, args: readonly string[]) {
   const { paths } = options(args, ["--local"]);

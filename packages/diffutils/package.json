@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "GNU diff and cmp WASI programs for Waffle runtimes.",
+  "license": "MIT AND GPL-3.0-or-later",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -47,5 +48,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

@@ -142,7 +142,7 @@ try {
     port.postMessage({ kind: "child-entry", pid: client.pid, started });
     attachment.dispose();
     descriptors.dispose();
-    client.exit(7);
+    client.exit({ kind: "exited", code: 7 });
   }
 } catch (cause) {
   port.postMessage({ kind: "failure", pid: client.pid, error: String(cause) });

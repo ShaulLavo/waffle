@@ -3,6 +3,7 @@ import { MemoryGroups } from "../group/state.js";
 import { source } from "./fixtures/link-initialization.js";
 import { withMemberWorkers } from "./fixtures/link-member-workers.js";
 import { linkedRelayBrowser } from "./link-relay-browser.js";
+import { linkStep } from "./link-page-steps.js";
 
 function reply(worker: Worker): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -16,6 +17,7 @@ function assert(value: unknown, message: string): asserts value {
 
 /** @browserEntry */
 export async function sharedLinkBrowser() {
+  linkStep("prepare plan");
   const plan = await prepareLinkPlan(source(true, true));
   const groups = new MemoryGroups({ stackBytes: 65536, maximumPages: 32 });
   const observations: Record<string, unknown>[] = [];
@@ -36,6 +38,7 @@ export async function sharedLinkBrowser() {
         { kind: "launch", request: launch.request, mark: 100 + index, linkPlan: plan.shared },
         launch.transfer,
       );
+      linkStep(`member ${index} launch`);
       observations.push(await response);
     }
     for (const value of observations) {
@@ -50,7 +53,9 @@ export async function sharedLinkBrowser() {
       observations[0]!.coreMark === 100 && observations[1]!.coreMark === 101,
       "independent marks",
     );
+    linkStep("members stopping");
   });
+  linkStep("group draining");
   // A member stopped while not parked keeps the ended group draining until its exit lock is
   // granted, a task later; the hang cap only catches a proof that never comes.
   const until = performance.now() + 10_000;

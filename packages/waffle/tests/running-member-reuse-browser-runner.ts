@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import type { Page } from "playwright";
-import { navigateTestPage } from "../testing/browser-navigation.js";
-import { engines, runIsolatedPages } from "./isolated-page-runner.js";
+import { engines, runIsolatedPages, type IsolatedPageContext } from "./isolated-page-runner.js";
 import type { Attack, RunningMemberOptions } from "./running-member-reuse-browser.js";
 
 // Plan group-futex-retirement, gap 1: a member terminated while running guest code must not
@@ -85,23 +84,6 @@ function engineOf(page: Page): string | undefined {
   return page.context().browser()?.browserType().name();
 }
 
-/**
- * WebKit keeps a terminated busy guest's thread spinning after its page and context close, and
- * such threads can get later pages closed. Closing the whole browser ends its processes.
- */
-async function inFreshBrowser(page: Page, run: (fresh: Page) => Promise<Report>) {
-  const type = page.context().browser()?.browserType();
-  if (!type) throw new Error("page has no browser");
-  const browser = await type.launch({ headless: true });
-  try {
-    const fresh = await (await browser.newContext()).newPage();
-    await navigateTestPage(fresh, page.url());
-    return await run(fresh);
-  } finally {
-    await browser.close();
-  }
-}
-
 function optionsFor(pages: number): RunningMemberOptions {
   // Chromium proves a busy member's exit about 2 s after terminate(); the cap is a hang cap.
   return { repetitions, pages, scanMs: 5, quietMs: 50, proofCapMs: 10_000 };
@@ -125,9 +107,13 @@ function busyOptionsFor(page: Page, pages: number): RunningMemberOptions {
   return { ...options, repetitions: 2, proofCapMs: 1_000 };
 }
 
-async function busyCase(page: Page, pages: number): Promise<string[]> {
+async function busyCase(
+  page: Page,
+  context: IsolatedPageContext,
+  pages: number,
+): Promise<string[]> {
   const options = busyOptionsFor(page, pages);
-  const busy = await inFreshBrowser(page, (fresh) => call(fresh, "runningMemberReuse", options));
+  const busy = await context.inFreshBrowser((fresh) => call(fresh, "runningMemberReuse", options));
   return failures(`busy ${pages}`, busy, options.repetitions, engineOf(page) !== "webkit");
 }
 
@@ -136,39 +122,95 @@ async function busyCase(page: Page, pages: number): Promise<string[]> {
  * so its thread outlives terminate() for about 2 s on Chromium and forever on WebKit: a hint the
  * owner trusted would hand its chunk to the keeper while it still writes there.
  */
-async function attackCase(page: Page, attack: Attack): Promise<string[]> {
+async function attackCase(
+  page: Page,
+  context: IsolatedPageContext,
+  attack: Attack,
+): Promise<string[]> {
   const options = { ...busyOptionsFor(page, 1), attack };
-  const report = await inFreshBrowser(page, (fresh) => call(fresh, "runningMemberReuse", options));
+  const report = await context.inFreshBrowser((fresh) =>
+    call(fresh, "runningMemberReuse", options),
+  );
   const proofRequired = engineOf(page) !== "webkit";
   return attackFailures(`${attack} 1`, attack, report, options.repetitions, proofRequired);
 }
 
+interface BoundedCasesState {
+  readonly tasks: readonly (() => Promise<string[]>)[];
+  readonly results: string[][];
+  readonly signal: AbortSignal;
+  next: number;
+  failed: boolean;
+}
+
+async function runBoundedCaseWorker(state: BoundedCasesState): Promise<void> {
+  while (!state.failed && !state.signal.aborted && state.next < state.tasks.length) {
+    const index = state.next++;
+    try {
+      state.results[index] = await state.tasks[index]!();
+    } catch (error) {
+      state.failed = true;
+      throw error;
+    }
+  }
+}
+
+export async function runBoundedCases(
+  tasks: readonly (() => Promise<string[]>)[],
+  concurrency: number,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const state: BoundedCasesState = {
+    tasks,
+    results: Array.from({ length: tasks.length }, () => []),
+    signal,
+    next: 0,
+    failed: false,
+  };
+  const limit = Math.max(1, Math.min(concurrency, tasks.length));
+  const workers = Array.from({ length: limit }, () => runBoundedCaseWorker(state));
+  for (const worker of workers) {
+    worker.catch(() => {});
+  }
+  await Promise.all(workers);
+  return state.results.flat();
+}
+
+// Run steal-anchors first (LPT): it waits out the full proof cap per repetition, so overlapping
+// it with the shorter busy/attack sessions avoids a 60 s tail on concurrency-2 engines.
 const attacks: readonly Attack[] = [
+  "steal-anchors",
   "steal-exit",
   "hold-exit",
   "queue-anchors",
   "steal-one-anchor",
-  "steal-anchors",
 ];
 
-await runIsolatedPages({
-  label: "running-member-reuse-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wrunning-member-",
-  port: 0,
-  sources: {
-    "/tests.js": "running-member-reuse-browser.ts",
-    "/worker.js": "fixtures/running-member-worker.ts",
-    "/attacker.js": "fixtures/lock-attacker-worker.ts",
-  },
-  names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
-  async evaluate(page) {
-    page.on("crash", () => console.error(JSON.stringify({ engine: engineOf(page), crash: true })));
-    let found: string[] = [];
-    for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
-    for (const pages of pageSizes) found = found.concat(await busyCase(page, pages));
-    for (const attack of attacks) found = found.concat(await attackCase(page, attack));
-    if (found.length) throw new Error(found.join("; "));
-    return pageSizes.map((pages) => ({ pages, repetitions }));
-  },
-});
+if (import.meta.main) {
+  await runIsolatedPages({
+    label: "running-member-reuse-browser",
+    scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+    scratchPrefix: "wrunning-member-",
+    port: 0,
+    sources: {
+      "/tests.js": "running-member-reuse-browser.ts",
+      "/worker.js": "fixtures/running-member-worker.ts",
+      "/attacker.js": "fixtures/lock-attacker-worker.ts",
+    },
+    names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
+    async evaluate(page, context) {
+      page.on("crash", () =>
+        console.error(JSON.stringify({ engine: engineOf(page), crash: true })),
+      );
+      let found: string[] = [];
+      for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
+      const nestedConcurrency = context.engine === "webkit" ? 1 : 2;
+      const nestedTasks: (() => Promise<string[]>)[] = attacks
+        .map((attack) => () => attackCase(page, context, attack))
+        .concat(pageSizes.map((pages) => () => busyCase(page, context, pages)));
+      found = found.concat(await runBoundedCases(nestedTasks, nestedConcurrency, context.signal));
+      if (found.length) throw new Error(found.join("; "));
+      return pageSizes.map((pages) => ({ pages, repetitions }));
+    },
+  });
+}

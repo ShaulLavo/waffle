@@ -43,6 +43,7 @@ await runIsolatedPages({
     "/process-owner-worker.js": "../browser/process-owner-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
+  parallelEngines: true,
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
     const found: string[] = [];

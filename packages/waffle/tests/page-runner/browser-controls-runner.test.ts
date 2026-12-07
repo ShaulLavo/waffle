@@ -2,17 +2,31 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testCap } from "../subprocess-caps.ts";
 import { type StallSession, stalledTest } from "./browser-controls-stall.js";
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts");
 
 /**
- * Hang caps, not speed checks: each test starts two or three Bun processes, and a loaded host can
- * take many seconds to do so. A child that outlives its cap is killed, and the test then fails on
- * the outcome it checks.
+ * Hang caps, not speed checks: each child is a Bun process that starts Bun processes of its own,
+ * and a loaded host can take many seconds to start them. A child that outlives its cap is killed,
+ * and the test then fails on the outcome it checks. A test's cap covers every child it runs in turn.
  */
 const childCapMs = 30_000;
-setDefaultTimeout(120_000);
+/** The nested timeout fixture runs a stalled test and the test after it, each under its own cap. */
+const nestedFixtureCapMs = childCapMs * 2;
+setDefaultTimeout(testCap(1, childCapMs));
+
+/** The outer browser supervisor's shutdown grace for the CI suite, and for the orphan control. */
+const ciSupervisorGraceMs = 65_000;
+const orphanSupervisorGraceMs = 500;
+/** How long the supervisor waits for detached descendants after its suite exits. */
+const supervisorReapMs = 5_000;
+/**
+ * The cap for a test whose child is the outer supervisor: Bun sends it SIGTERM at the child cap,
+ * the supervisor gives its suite `graceMs` to write results and exit, then reaps descendants.
+ */
+const supervisedCap = (graceMs: number) => testCap(1, childCapMs + graceMs + supervisorReapMs);
 
 /**
  * Every child's environment. The stall checkpoint and the supervisor's suite deadline are set
@@ -37,7 +51,7 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
       ? [
           process.execPath,
           join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
-          "65000",
+          String(ciSupervisorGraceMs),
         ].concat(command)
       : command,
     {
@@ -77,7 +91,7 @@ async function temporary(run: (root: string) => Promise<void>) {
   }
 }
 
-test("browser controls retain default results after removing owned scratch", async () => {
+test.concurrent("browser controls retain default results after removing owned scratch", async () => {
   await temporary(async (root) => {
     const { code } = await invoke(root, ["chromium"]);
     expect(code).toBe(1);
@@ -90,7 +104,7 @@ test("browser controls retain default results after removing owned scratch", asy
   });
 });
 
-test("browser controls retain the process failure and original top-level exception", async () => {
+test.concurrent("browser controls retain the process failure and original top-level exception", async () => {
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const { code, stderr } = await invoke(root, ["unsupported", "--result", resultPath]);
@@ -105,7 +119,7 @@ test("browser controls retain the process failure and original top-level excepti
   });
 });
 
-test.skipIf(process.platform !== "linux")(
+test.concurrent.skipIf(process.platform !== "linux")(
   "CI results survive the outer browser supervisor's scratch teardown",
   async () => {
     await temporary(async (root) => {
@@ -118,6 +132,7 @@ test.skipIf(process.platform !== "linux")(
       expect(await readdir(join(root, "scratch"))).toEqual([]);
     });
   },
+  supervisedCap(ciSupervisorGraceMs),
 );
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
@@ -162,7 +177,7 @@ async function synthetic(root: string, mode: string, stall?: Stall) {
   }
 }
 
-test("native capture bounds browser output and keeps launcher and control diagnostics", async () => {
+test.concurrent("native capture bounds browser output and keeps launcher and control diagnostics", async () => {
   await temporary(async (root) => {
     const { code, stderr } = await synthetic(root, "native-diagnostics");
     expect(code).toBe(0);
@@ -211,7 +226,7 @@ for (const [mode, expected] of [
   ["signal", 143],
   ["forwarded-signal", 1],
 ] as const) {
-  test(`passing control verdicts do not hide ${mode} process outcome`, () =>
+  test.concurrent(`passing control verdicts do not hide ${mode} process outcome`, () =>
     assertProcessOutcome(mode, expected));
 }
 
@@ -240,7 +255,7 @@ async function timedOutStall(startDelayMs: number): Promise<unknown> {
           STALL_TIMEOUT_DIRECTORY: root,
           STALL_TIMEOUT_START_DELAY_MS: String(startDelayMs),
         }),
-        timeout: childCapMs * 2,
+        timeout: nestedFixtureCapMs,
         stdout: "pipe",
         stderr: "pipe",
       },
@@ -271,6 +286,7 @@ test.skipIf(process.platform !== "linux")(
       openStallWriters: 0,
     });
   },
+  testCap(1, nestedFixtureCapMs),
 );
 
 // A test timed out before it opens its stall must not open one during the next test.
@@ -284,9 +300,10 @@ test.skipIf(process.platform !== "linux")(
       openStallWriters: 0,
     });
   },
+  testCap(1, nestedFixtureCapMs),
 );
 
-test("failed control verdict and its original error remain blocking", async () => {
+test.concurrent("failed control verdict and its original error remain blocking", async () => {
   await temporary(async (root) => {
     const { code, summary } = await synthetic(root, "verdict-failure");
     expect(code).toBe(1);
@@ -322,7 +339,7 @@ async function superviseOnce(mode: string, resultPath: string) {
   }
 }
 
-test("a process spawn exception retains its original identity and a final report", async () => {
+test.concurrent("a process spawn exception retains its original identity and a final report", async () => {
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const { code, stdout, stderr } = await superviseOnce("spawn-failure", resultPath);
@@ -350,7 +367,7 @@ function orphanStderr(stall?: Stall): Promise<void> {
       [
         process.execPath,
         join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
-        "500",
+        String(orphanSupervisorGraceMs),
         process.execPath,
         fixture,
         "supervise",
@@ -398,9 +415,10 @@ function orphanStderr(stall?: Stall): Promise<void> {
   });
 }
 
-test.skipIf(process.platform !== "linux")(
+test.concurrent.skipIf(process.platform !== "linux")(
   "a descendant-held stderr pipe cannot block final results and outer cleanup",
   () => orphanStderr(),
+  supervisedCap(orphanSupervisorGraceMs),
 );
 
 // The outer supervisor's own deadline is not the test's: a stall must not turn the orphan's
@@ -408,6 +426,7 @@ test.skipIf(process.platform !== "linux")(
 test.serial.skipIf(process.platform !== "linux")(
   "a stalled control under the outer supervisor still reports its descendant-held stderr pipe",
   stalledTest(childCapMs, (session) => orphanStderr({ session, ms: 5_000 })),
+  supervisedCap(orphanSupervisorGraceMs),
 );
 
 test("one-time control preparation remains a successful reported process", async () => {
@@ -453,14 +472,21 @@ async function phaseEvidence(root: string, flagFirst: boolean): Promise<void> {
   for (const [path, original] of retained) expect(await Bun.file(path).text()).toBe(original);
 }
 
-test("split control phases retain separate preparation and engine evidence", () =>
-  temporary((root) => phaseEvidence(root, false)));
+// Each runs the prepare, chromium and webkit phases in turn.
+test(
+  "split control phases retain separate preparation and engine evidence",
+  () => temporary((root) => phaseEvidence(root, false)),
+  testCap(3, childCapMs),
+);
 
-test("leading prepared flags keep each engine report and sidecars separate", () =>
-  temporary((root) => phaseEvidence(root, true)));
+test(
+  "leading prepared flags keep each engine report and sidecars separate",
+  () => temporary((root) => phaseEvidence(root, true)),
+  testCap(3, childCapMs),
+);
 
 for (const signal of ["SIGINT", "SIGTERM"])
-  test(`retained control results cannot turn forwarded ${signal} into a negative pass`, async () => {
+  test.concurrent(`retained control results cannot turn forwarded ${signal} into a negative pass`, async () => {
     await temporary(async (root) => {
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;

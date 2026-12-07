@@ -1,4 +1,7 @@
+import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
 import { pages, SharedMemoryAdmissionError, type WasmPages } from "./reservations.js";
+
+export { decodeWasmLimits, type WasmLimits };
 export type MemoryDeclaration =
   | {
       readonly kind: "private";
@@ -40,22 +43,21 @@ class Reader {
     this.take(this.u32());
   }
 }
-function limits(
-  reader: Reader,
-  memory: boolean,
-): { initial: number; maximum?: number; shared: boolean } {
-  const flags = reader.u32();
-  if (flags & 4)
-    throw new SharedMemoryAdmissionError({
-      kind: "configuration",
-      configuration: "memory64-module",
-    });
-  if (flags & ~3) throw new WebAssembly.CompileError("Unknown memory limits");
-  const initial = reader.u32();
-  const maximum = flags & 1 ? reader.u32() : undefined;
-  if (memory && flags & 2 && maximum === undefined)
+function limits(reader: Reader, memory: boolean): WasmLimits {
+  const value = decodeWasmLimits(
+    () => reader.u32(),
+    (flags) => {
+      if (flags & 4)
+        throw new SharedMemoryAdmissionError({
+          kind: "configuration",
+          configuration: "memory64-module",
+        });
+      if (flags & ~3) throw new WebAssembly.CompileError("Unknown memory limits");
+    },
+  );
+  if (memory && value.shared && value.maximum === undefined)
     throw new WebAssembly.CompileError("Shared memory requires maximum");
-  return { initial, maximum, shared: Boolean(flags & 2) };
+  return value;
 }
 function memory(reader: Reader, origin: MemoryDeclaration["origin"]): MemoryDeclaration {
   const value = limits(reader, true);
@@ -155,6 +157,12 @@ export function threadModuleDeclaration(
   return threadDeclarations.get(module);
 }
 type Signature = { parameters: number[]; results: number[] };
+type ThreadFunctionImport = { module: string; name: string; type: number };
+/**
+ * The imports a threaded source may declare: `wasi.thread-spawn` and these Preview 1 functions,
+ * which the supervised thread route serves (docs/host-abi.md#threaded-program-imports). The libc
+ * profile's `runtime_fs` and `runtime_proc` imports are not among them yet.
+ */
 const threadSignatures: Readonly<Record<string, readonly number[]>> = {
   args_get: [0x7f, 0x7f],
   args_sizes_get: [0x7f, 0x7f],
@@ -214,7 +222,7 @@ function threadSections(data: Uint8Array): Map<number, Uint8Array> | undefined {
 }
 function threadImports(data: Uint8Array | undefined) {
   const imports = new Reader(data ?? new Uint8Array([0]));
-  const functions: { module: string; name: string; type: number }[] = [];
+  const functions: ThreadFunctionImport[] = [];
   const memories: { module: string; name: string; declaration: MemoryDeclaration }[] = [];
   const count = imports.u32();
   for (let index = 0; index < count; index++) {
@@ -226,6 +234,25 @@ function threadImports(data: Uint8Array | undefined) {
     else return undefined;
   }
   return { functions, memories };
+}
+/** A threaded source imports a function the supervised thread route does not serve. */
+export class UnsupportedThreadImportError extends WebAssembly.CompileError {
+  constructor(
+    readonly module: string,
+    readonly field: string,
+  ) {
+    super(
+      `Threaded programs cannot import ${module}.${field}: the thread route serves only ` +
+        "wasi.thread-spawn and its listed Preview 1 functions",
+    );
+    this.name = "UnsupportedThreadImportError";
+  }
+}
+function threadImportParameters(value: ThreadFunctionImport): readonly number[] {
+  if (value.module === "wasi" && value.name === "thread-spawn") return [0x7f];
+  if (value.module === "wasi_snapshot_preview1" && Object.hasOwn(threadSignatures, value.name))
+    return threadSignatures[value.name]!;
+  throw new UnsupportedThreadImportError(value.module, value.name);
 }
 /** Source-only admission. Reflection cannot certify imported memory limits or function types. */
 export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration | undefined {
@@ -257,15 +284,9 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
   const typesReader = new Reader(sections.get(1) ?? new Uint8Array([0]));
   const types = Array.from({ length: typesReader.u32() }, () => signature(typesReader));
   for (const value of functions) {
-    let parameters: readonly number[] | undefined;
-    if (value.module === "wasi" && value.name === "thread-spawn") parameters = [0x7f];
-    else if (
-      value.module === "wasi_snapshot_preview1" &&
-      Object.hasOwn(threadSignatures, value.name)
-    )
-      parameters = threadSignatures[value.name];
+    const parameters = threadImportParameters(value);
     const results = value.name === "proc_exit" ? [] : [0x7f];
-    if (!parameters || !matchesSignature(types[value.type], parameters, results)) fail();
+    if (!matchesSignature(types[value.type], parameters, results)) fail();
   }
   const functionReader = new Reader(sections.get(3) ?? new Uint8Array([0]));
   const indices = functions

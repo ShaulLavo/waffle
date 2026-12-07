@@ -217,3 +217,69 @@ for (const reply of [
     }
   });
 }
+
+test("peer driver stop during verdict doc-complete never starts a post-stop retirement poll", async () => {
+  const driver = new PeerDriverFixture();
+  const docCompleteEntered = Promise.withResolvers<void>();
+  const releaseDocComplete = Promise.withResolvers<void>();
+  let polls = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/retire") {
+        polls++;
+        return Response.json({ kind: "live", retire: false });
+      }
+      if (path === "/heartbeat") return Response.json({ kind: "live", retire: false });
+      if (path === "/report") {
+        const body: unknown = await request.json();
+        if (!record(body) || typeof body.seq !== "number" || typeof body.kind !== "string")
+          throw new Error("Invalid fixture report");
+        if (body.kind === "doc-complete") {
+          docCompleteEntered.resolve();
+          await releaseDocComplete.promise;
+        }
+        return Response.json({ ackedThrough: body.seq });
+      }
+      const config = { run: "verdict-stop-unit", token: "case", group: "case", role: "case" };
+      return new Response(`<script>window.__suiteConfiguration=${JSON.stringify(config)}</script>`);
+    },
+  });
+  try {
+    await driver.navigate(server.url.href);
+    const page = driver.windows.get("root");
+    if (!page) throw new Error("Missing case document");
+    // Stop and drain heartbeats so the held doc-complete is the only work keeping stop() pending.
+    await page.reporter.stop();
+    expect(page.reporter.controlsPending).toBe(0);
+    page.host.verdict({ status: "fail", error: "simulated close timeout" });
+    await bounded(docCompleteEntered.promise, 1000, "verdict doc-complete entered");
+
+    let stopped = false;
+    const stopping = driver.stop().then(() => {
+      stopped = true;
+    });
+    await Bun.sleep(0);
+    expect(stopped).toBe(false);
+
+    releaseDocComplete.resolve();
+    await bounded(stopping, 1000, "driver stop joined verdict completion");
+    await server.stop(true);
+    await Bun.sleep(10);
+    // Repeated stop must not observe an ECONNREFUSED from a post-stop retirement poll.
+    await expect(driver.stop()).resolves.toBeDefined();
+    expect(polls).toBe(0);
+  } finally {
+    releaseDocComplete.resolve();
+    try {
+      for (const document of driver.windows.values()) {
+        document?.reporter.cancelDelivery("test cleanup");
+      }
+      await bounded(driver.stop(), 1000, "test cleanup driver stop").catch(() => {});
+    } finally {
+      await server.stop(true);
+    }
+  }
+});

@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mixedNotificationCases } from "./notification-mixed-cases.js";
 import { guestWatchCase } from "./guest-watch-browser-cases.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore(afterEach);
 
 test("real blocked Worker composes filesystem, network and process notifications", async () => {
   const result = await mixedNotificationCases(

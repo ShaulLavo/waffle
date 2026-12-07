@@ -16,10 +16,12 @@ export {
   installWorkerBindings,
   wakeWorkerProcess,
   WorkerProcessClient,
+  type WorkerExitRequest,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
   type WorkerDescriptorCodec,
   workerProcessPipeRegistry,
+  ownerAttachmentPort,
   type WorkerProcessOwner,
   type WorkerSpawnDescription,
 } from "../proc/worker-client.js";
@@ -59,7 +61,7 @@ export {
   type Readiness,
 } from "../core/descriptors.js";
 export { type MemoryViews, memoryViews } from "../core/memory-views.js";
-export { shareFileResource, withFileOffset, shareDirectoryOfd } from "../core/open-file.js";
+export { shareDirectoryOfd } from "../core/open-file.js";
 export {
   VfsRuntimeClient as FilesystemClient,
   type VfsConnection as FilesystemConnection,

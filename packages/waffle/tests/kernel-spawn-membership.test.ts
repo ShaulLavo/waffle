@@ -22,11 +22,11 @@ function membership(processes: KernelProcessTable, pid: number) {
   return { pgid: proc.pgid, sid: proc.sid };
 }
 
-test("R1 #8: a child spawned with cloned fds joins its parent's group and session", () => {
+test("a child spawned with cloned fds joins its parent's group and session", () => {
   const { processes, signalled } = table();
   processes.spawnProcess(10, 11, [], 1);
   expect(membership(processes, 11)).toEqual({ pgid: 5, sid: 4 });
-  // R2 #4: staged, the child is not yet a member a group signal selects.
+  // While staged, the child is not yet a member a group signal selects.
   processes.deliverSignalToGroup(5, SIGTERM);
   expect(signalled.toSorted((a, b) => a - b)).toEqual([5, 10]);
   // Published, a signal to the parent's group reaches the child as well.
@@ -36,7 +36,7 @@ test("R1 #8: a child spawned with cloned fds joins its parent's group and sessio
   expect(signalled.toSorted((a, b) => a - b)).toEqual([5, 10, 11]);
 });
 
-test("R2 #4: a staged child does not keep its group selectable as a foreground group", async () => {
+test("a staged child does not keep its group selectable as a foreground group", async () => {
   const processes = new KernelProcessTable(new VfsEngine());
   processes.createProcess({ pid: 4 });
   const pty = processes.ptyManager.allocatePair(caller);
@@ -65,7 +65,7 @@ async function sessionLeaderExitsDuringSpawn() {
   processes.setControllingTerminal(30, pty.id);
   processes.spawnProcess(30, 31, [], 1);
   await processes.exitProcess(30);
-  // R4 #1: the staged child's lane can open /dev/tty before publication; it must not resolve.
+  // The staged child's lane can open /dev/tty before publication; it must not resolve.
   expect(processes.getControllingPtyId(31)).toBeUndefined();
   const pair = processes.ptyManager.getPair(pty.id)!;
   // TIOCGPGRP reads these: the dead session no longer owns the terminal.
@@ -80,7 +80,7 @@ async function sessionLeaderExitsDuringSpawn() {
   return { processes, pair };
 }
 
-test("R3 #1: a staged child does not keep a dead session's terminal; refusing it leaves the new owner", async () => {
+test("a staged child does not keep a dead session's terminal; refusing it leaves the new owner", async () => {
   const { processes, pair } = await sessionLeaderExitsDuringSpawn();
   await processes.exitProcess(31);
   expect({ sessionId: pair.sessionId, foregroundPgid: pair.foregroundPgid }).toEqual({
@@ -89,7 +89,7 @@ test("R3 #1: a staged child does not keep a dead session's terminal; refusing it
   });
 });
 
-test("R3 #1: a staged child published after its session lost the terminal has none", async () => {
+test("a staged child published after its session lost the terminal has none", async () => {
   const { processes, pair } = await sessionLeaderExitsDuringSpawn();
   processes.publishProcess(31);
   expect(processes.getControllingPtyId(31)).toBeUndefined();
@@ -97,7 +97,7 @@ test("R3 #1: a staged child published after its session lost the terminal has no
   expect(pair.sessionId).toBe(40);
 });
 
-test("PR924 #1: a session's last exit with no staged member visits no other record", async () => {
+test("a session's last exit with no staged member visits no other record", async () => {
   const processes = new KernelProcessTable(new VfsEngine());
   // Many exited records from other sessions, which the exit must not walk.
   for (let pid = 100; pid < 2100; pid++) {
@@ -121,13 +121,13 @@ test("PR924 #1: a session's last exit with no staged member visits no other reco
   expect(visited).toBe(0);
 });
 
-test("R1 #8: a child attached without fds joins its parent's group and session", () => {
+test("a child attached without fds joins its parent's group and session", () => {
   const { processes } = table();
   processes.claimSpawned(12, "create", 10, caller);
   expect(membership(processes, 12)).toEqual({ pgid: 5, sid: 4 });
 });
 
-test("R1 #8: a child attached after its parent exited still joins the parent's group", async () => {
+test("a child attached after its parent exited still joins the parent's group", async () => {
   const { processes, signalled } = table();
   await processes.exitProcess(10);
   processes.claimSpawned(13, "create", 10, caller);

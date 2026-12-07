@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test";
+import { expect, type afterEach } from "bun:test";
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper.js";
 import { AGAIN } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
@@ -11,13 +11,13 @@ export const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
  * helpers and namespace close after each test. Bun loads this module once per process, so a hook
  * registered as it loads would run only in the first test file that imports it.
  */
-export function loopbackFetchPairs() {
+export function loopbackFetchPairs(register: typeof afterEach) {
   let scope = new TestScope();
-  afterEach(() => {
+  register(() => {
     scope.close();
     scope = new TestScope();
   });
-  return (fetchRequest?: NetFetch) => pair(scope, fetchRequest);
+  return (fetchRequest?: NetFetch, host?: string) => pair(scope, fetchRequest, host);
 }
 /** What one test's pairs hold open. Setup still pending when its test ends opens nothing more. */
 class TestScope {
@@ -26,9 +26,10 @@ class TestScope {
 
   close(): void {
     this.ended = true;
-    for (const close of this.teardown) close();
+    for (const close of Array.from(this.teardown).reverse()) close();
   }
 }
+const ENDED_BEFORE_START = "The test ended before its loopback pair started";
 function peer(
   { teardown }: TestScope,
   namespace: NetNamespace,
@@ -62,6 +63,10 @@ function peer(
     teardown.delete(close);
     worker.terminate();
     helper.dispose();
+    const closed = Error(ENDED_BEFORE_START);
+    ready.reject(closed);
+    for (const call of pending.values()) call.reject(closed);
+    pending.clear();
   };
   teardown.add(close);
   worker.postMessage({ ring });
@@ -132,22 +137,25 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-async function pair(scope: TestScope, fetchRequest?: NetFetch) {
+async function pair(scope: TestScope, fetchRequest?: NetFetch, host?: string) {
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
   const namespace = await NetNamespace.create();
   if (scope.ended) {
     namespace.dispose();
-    throw Error("The test ended before its loopback pair started");
+    throw Error(ENDED_BEFORE_START);
   }
   const { teardown } = scope;
-  const server = peer(scope, namespace);
-  const client = peer(scope, namespace, fetchRequest);
   const closeNamespace = () => {
     teardown.delete(closeNamespace);
     namespace.dispose();
   };
   teardown.add(closeNamespace);
+  const server = peer(scope, namespace);
+  const client = peer(scope, namespace, fetchRequest);
   await Promise.all([server.ready, client.ready]);
-  const listener = await handle(server, { op: "listen", port: 32216 });
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
+  const listener = await handle(server, { op: "listen", port: 32216, host });
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
   expect(listener).toBeGreaterThan(0);
   return { server, client, listener, url: "http://localhost:32216" };
 }

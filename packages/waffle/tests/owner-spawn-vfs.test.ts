@@ -8,17 +8,21 @@ import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { ProcessErrno } from "../proc/types.js";
 import { workerProcessState, type WorkerProcessTransport } from "../proc/worker-client.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { MAX_ADMITTED_LANES } from "../vfs/transport/lane-layout.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import {
+  ALL_RIGHTS,
   guestRequest,
   ownerVfsFixture,
   until,
   type OwnerVfsFixture,
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
+useGlobalWorkerRestore(afterEach);
 
 // §7 owner-spawn checks that need the real kernel: SPAWN_FDS, attachSpawnedLane, procfs and
 // the runtime lane ledger, behind the real page broker and process owner.
@@ -100,6 +104,7 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   const parent = await f.source();
   await f.inherit(parent, 5, "/data");
   await f.inherit(parent, 6, "/dir", "directory");
+  const calls = f.spawnCalls();
   // A sibling that inherits the same descriptions, spawned first.
   const siblingPid = await parent.client.spawnAsync(
     parent.pid,
@@ -120,6 +125,8 @@ test("exporter retirement: a child keeps its inherited files and directories aft
       ],
     }),
   );
+  // Both clones rode the owner's authority lane; neither crossed the page's host port.
+  expect(f.spawnCalls()).toEqual({ port: calls.port, lane: calls.lane + 2 });
   // The parent retires right after spawn returned, before the page has even launched the child.
   expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
   expect(f.alive(parent.identity.pid)).toBe(false);
@@ -153,7 +160,7 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #5: a sibling listing /proc during the SPAWN_FDS window does not see the staged child", async () => {
+test("a sibling listing /proc during the SPAWN_FDS window does not see the staged child", async () => {
   const { arm, barrier } = armedBarrier();
   const f = await fixture({ barrier });
   await f.fs.writeFile("/data", "abc");
@@ -192,7 +199,7 @@ test("R2 #5: a sibling listing /proc during the SPAWN_FDS window does not see th
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #6: a child whose parent stops before page receipt takes its lane from the page reservation", async () => {
+test("a child whose parent stops before page receipt takes its lane from the page reservation", async () => {
   const f = await fixture();
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
@@ -246,8 +253,15 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   const refs = ofd.refCount;
   const slots = directorySlots(f.root.directory).length;
   const lanes = f.pageLanes();
-  const children = clonedChildren(f);
+  const children: number[] = [];
+  // Page requests carry an id; the owner's authority-lane requests do not.
+  const portExits: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") children.push(req.childPid);
+    if ("id" in req && req.type === "exitProcess") portExits.push(req.pid);
+  };
   let cloned = 0;
+  const calls = f.spawnCalls();
   Object.assign(arm, {
     step: "cloned",
     run: () => {
@@ -266,6 +280,10 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   expect(children).toHaveLength(1);
   expect(cloned).toBe(refs + 1);
   await until(() => stampIdle(f), "the stamp release");
+  // The clone and its rollback exit rode the authority lane; the port carried only the killed
+  // parent's own exit.
+  expect(f.spawnCalls()).toEqual({ port: calls.port + 1, lane: calls.lane + 2 });
+  expect(portExits).toEqual([parent.identity.pid]);
   // The stamp goes last, after the rollback exited the clone and dropped its OFD reference.
   expect(f.alive(children[0]!)).toBe(false);
   expect(ofd.refCount).toBeLessThanOrEqual(refs);
@@ -277,7 +295,7 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #7: a spawned host command writes its redirected stdout through its own connection after its parent retired", async () => {
+test("a spawned host command writes its redirected stdout through its own connection after its parent retired", async () => {
   const gate = Promise.withResolvers<void>();
   releases.push(() => gate.resolve());
   const command: HostCommand = async (context) => {
@@ -310,7 +328,7 @@ test("R2 #7: a spawned host command writes its redirected stdout through its own
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R1 #5: a live descendant still spawns after the directory's template root exited", async () => {
+test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture();
   // Independent, so the root's exit leaves it running and the directory stays adopted.
   const parentPid = await f.rootClient.spawnAsync(
@@ -330,7 +348,7 @@ test("R1 #5: a live descendant still spawns after the directory's template root 
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #3: a refused attach whose kernel exit fails keeps the clone a cleanup failure", async () => {
+test("a refused attach whose kernel exit fails keeps the clone a cleanup failure", async () => {
   const f = await fixture();
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
@@ -362,4 +380,77 @@ test("R2 #3: a refused attach whose kernel exit fails keeps the clone a cleanup 
     f.processTable.exitProcess = exit;
     f.hooks.onRequest = undefined;
   }
+});
+
+test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any clone", async () => {
+  const f = await fixture();
+  await f.fs.writeFile("/data", "abc");
+  const parent = await f.source();
+  const fd = await f.inherit(parent, 5, "/data");
+  const ofd = f.processTable.requireProcess(parent.identity.pid).fds.require(fd).ofd;
+  const refs = ofd.refCount;
+  // Narrowed to int32 this number is exactly `fd`: an occupied slot, but not the one named.
+  parent.descriptors.openAt(6, { kind: "directory", handle: 2 ** 32 + fd }, ALL_RIGHTS, ALL_RIGHTS);
+  const calls = f.spawnCalls();
+  const children: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") children.push(req.childPid);
+  };
+  const refused = await parent.client
+    .spawnAsync(parent.pid, guestRequest({ fds: [{ parent: 6, child: 3 }] }))
+    .then(
+      () => 0,
+      (error: { errno?: number }) => error.errno,
+    );
+  expect(refused).toBe(ProcessErrno.BADF);
+  expect(children).toEqual([]);
+  expect(f.spawnCalls()).toEqual(calls);
+  expect(ofd.refCount).toBe(refs);
+  expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("filling all guest lane slots before first owner start does not break later fd-inheriting spawns", async () => {
+  const guests: ReturnType<OwnerVfsFixture["fs"]["fork"]>[] = [];
+  const f = await fixture({
+    beforeStart: async (fs, kernel) => {
+      const supervisor = Reflect.get(kernel, "supervisor") as {
+        readonly lanes: Map<number, unknown>;
+        readonly authorityLanes: Set<number>;
+      };
+      while (supervisor.lanes.size < MAX_ADMITTED_LANES) {
+        guests.push(fs.fork());
+        await fs.drain();
+      }
+      expect(supervisor.lanes.size).toBe(MAX_ADMITTED_LANES);
+      expect(supervisor.authorityLanes.size).toBe(0);
+    },
+  });
+  const supervisor = Reflect.get(f.kernel, "supervisor") as {
+    readonly lanes: Map<number, unknown>;
+    readonly authorityLanes: Set<number>;
+  };
+  // The owner's authority lane admitted outside the full 30-slot guest table.
+  expect(supervisor.authorityLanes.size).toBe(1);
+  // Release every temporary guest lane, then inherit a file descriptor through the same owner.
+  for (const guest of guests) {
+    guest.port.close();
+    await f.fs.reapProcess(guest);
+  }
+  await f.fs.writeFile("/under-pressure", "ok");
+  const parent = await f.source();
+  await f.inherit(parent, 5, "/under-pressure");
+  const childPid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ fds: [{ parent: 5, child: 3 }] }),
+  );
+  const child = await f.image(childPid);
+  expect(await read(child, childKernelFd(child.transport, 3), 2, 0n)).toBe("ok");
+  const childExit = f.supervisor.waitForExit(parent.pid, child.pid);
+  f.supervisor.kill(child.pid, 9);
+  child.unwound();
+  expect(await childExit).toMatchObject({ kind: "signaled", code: 9 });
+  parent.client.wait(parent.pid, child.pid);
+  expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(f.diagnostics).toEqual([]);
 });

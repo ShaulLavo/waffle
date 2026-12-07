@@ -959,20 +959,25 @@ export class Collector {
     }
   }
   deadline(budgets: Budgets, runStartedAt: number): string | null {
+    return this.overdue(budgets, runStartedAt)?.category ?? null;
+  }
+  /** The first missed deadline at one clock reading. A run timeout belongs to the run; any other
+   * names the live document that missed it. */
+  overdue(
+    budgets: Budgets,
+    runStartedAt: number,
+  ):
+    | { category: "run-timeout"; state: undefined }
+    | { category: string; state: DocumentState }
+    | null {
     const now = this.now();
-    if (now - runStartedAt >= budgets.run) return "run-timeout";
-    const live = this.documents.filter((item) => this.owns(item) && item.cutoff === null);
-    for (const item of live) {
-      const failure = this.documentDeadline(item, budgets, now);
-      if (failure) return failure;
+    if (now - runStartedAt >= budgets.run) return { category: "run-timeout", state: undefined };
+    for (const state of this.documents) {
+      if (!this.owns(state) || state.cutoff !== null) continue;
+      const category = this.documentDeadline(state, budgets, now);
+      if (category) return { category, state };
     }
     return null;
-  }
-  overdueDocument(budgets: Budgets): DocumentState | undefined {
-    return this.documents.find(
-      (item) =>
-        this.owns(item) && item.cutoff === null && this.documentDeadline(item, budgets, this.now()),
-    );
   }
   private documentDeadline(state: DocumentState, budgets: Budgets, now: number): string | null {
     if (!state.doc && now - state.startedAt >= budgets.hello) return "no-hello";

@@ -13,6 +13,7 @@ import {
   createFilesystemDescriptorCodec,
   createRuntimeTerminalCodec,
   workerProcessPipeRegistry,
+  ownerAttachmentPort,
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "@waffle-os/runtime/adapter/worker";
@@ -87,6 +88,8 @@ export interface FamilyAcceptanceSession {
   outputBytes(): { stdout: number; stderr: number };
   resetOutput(): void;
   waitForOutput(text: string): Promise<void>;
+  /** POSIX `umask` of the session's root process, which each program it spawns inherits. */
+  umask(mask: number): number;
   dispose(): Promise<void>;
 }
 
@@ -233,9 +236,15 @@ class Session implements FamilyAcceptanceSession {
     private readonly launches: LaunchRecord[],
     readonly descriptors: DescriptorTable,
     private readonly output: Output,
-    private readonly files: FilesystemClient | undefined,
+    /** The root's one filesystem client for the session's lifetime: its umask and redirects. */
+    private readonly files: FilesystemClient,
+    private readonly redirectFiles: boolean,
   ) {
     this.filesystem = runtime.filesystem;
+  }
+
+  umask(mask: number): number {
+    return this.files.umask(mask);
   }
 
   private async flush() {
@@ -318,7 +327,8 @@ class Session implements FamilyAcceptanceSession {
     rights: bigint,
     offset: number,
   ) {
-    const files = required(this.files, "file descriptor client");
+    assert(this.redirectFiles, "Expected a session with redirected files");
+    const files = this.files;
     const slash = path.lastIndexOf("/");
     assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path");
     const directory = files.preopen(path.slice(0, slash) || "/");
@@ -329,9 +339,10 @@ class Session implements FamilyAcceptanceSession {
       const handle = resolved.node;
       files.retain(handle);
       try {
+        if (kind === "file" && offset !== 0) files.seek(handle, BigInt(offset), "set");
         const resource =
           kind === "file"
-            ? ({ kind: "file", handle, offset, append: false } as const)
+            ? ({ kind: "file", handle, append: false } as const)
             : ({ kind: "directory", handle } as const);
         return this.descriptors.open(resource, rights, 0n, () => files.release(handle));
       } catch (error) {
@@ -370,7 +381,7 @@ class Session implements FamilyAcceptanceSession {
       this.children.clear();
     } finally {
       this.descriptors.dispose();
-      this.files?.dispose();
+      this.files.dispose();
     }
   }
 }
@@ -400,10 +411,9 @@ async function createSession(
   });
   const notices: WorkerProcessMessage[] = [];
   const descriptors = new DescriptorTable();
+  // One client per root lane: reconnecting the same identity would restart its request numbering.
   // Redirected files are the root's own descriptors: SPAWN_FDS clones them from its VFS pid.
-  const files = redirectFiles
-    ? new FilesystemClient(runtime.filesystem.connect(rootFilesystem))
-    : undefined;
+  const files = new FilesystemClient(runtime.filesystem.connect(rootFilesystem));
   try {
     const pipes = new WorkerPipeHost({
       allocateShared: createSharedControlAllocator(
@@ -412,7 +422,8 @@ async function createSession(
       ),
       transport,
       registry: workerProcessPipeRegistry(transport),
-      postMessage: (message) => notices.push(message),
+      // The root's pipes reach the owner on its image's attachment port, as a guest's would.
+      notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
     });
     for (const fd of [0, 1, 2]) {
       descriptors.openAt(
@@ -433,7 +444,7 @@ async function createSession(
       descriptors,
       codec: terminalCodec,
       processOwner: service.processOwner(transport.pid),
-      ...(files
+      ...(redirectFiles
         ? {
             describeSpawn: () => ({
               codec: createRuntimeTerminalCodec({
@@ -458,10 +469,11 @@ async function createSession(
       descriptors,
       output,
       files,
+      redirectFiles,
     );
   } catch (error) {
     descriptors.dispose();
-    files?.dispose();
+    files.dispose();
     throw error;
   }
 }

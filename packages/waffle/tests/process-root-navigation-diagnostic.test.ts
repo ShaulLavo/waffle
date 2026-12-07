@@ -711,7 +711,7 @@ function sampleState(): RunState {
 }
 const quietJournal = { event() {} };
 
-test("R66 queued capture tail and late response or ACK never certify a complete cancellation window", () => {
+test("queued capture tail and late response or ACK never certify a complete cancellation window", () => {
   const parts = exchange();
   const requestOnly = correlateWire(parts.slice(0, 3).join(""), receipt);
   const lateResponse = correlateWire(parts.slice(0, 4).join(""), receipt);
@@ -723,7 +723,7 @@ test("R66 queued capture tail and late response or ACK never certify a complete 
     expect(classify(true, true, [retained])).toBe("CENSORED_CAPTURE");
 });
 
-test("R66 failed context close stops the factory and retains ownership", async () => {
+test("failed context close stops the factory and retains ownership", async () => {
   const state = sampleState();
   const closeFailure = new Error("context close rejected");
   const context = {
@@ -751,7 +751,7 @@ test("R66 failed context close stops the factory and retains ownership", async (
   expect(caught).toBe(closeFailure);
 });
 
-test("R66 abnormal tracer status or missing terminal records cannot promote a saved loss", () => {
+test("abnormal tracer status or missing terminal records cannot promote a saved loss", () => {
   const root = mkdtempSync(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-r66-trace-"));
   try {
     const trace =
@@ -770,7 +770,7 @@ test("R66 abnormal tracer status or missing terminal records cannot promote a sa
   }
 });
 
-test("R66 collector independently attempts every release after termination failure", async () => {
+test("collector independently attempts every release after termination failure", async () => {
   const attempted: string[] = [];
   await cleanupCollection([
     [
@@ -803,7 +803,7 @@ test("R66 collector independently attempts every release after termination failu
   expect(attempted).toEqual(["child", "streams", "journal", "handlers"]);
 });
 
-test("R66 failed and cancel-stalled readers are bounded and release locks", async () => {
+test("failed and cancel-stalled readers are bounded and release locks", async () => {
   let released = 0;
   const errors = new Failures();
   const readers = [
@@ -837,7 +837,7 @@ test("R66 failed and cancel-stalled readers are bounded and release locks", asyn
   expect(errors.cleanupErrors.join("\n")).toContain("reader cancel rejected");
 }, 6000);
 
-test("R66 failed journal cannot abort later owned cleanup releases", async () => {
+test("failed journal cannot abort later owned cleanup releases", async () => {
   const state = sampleState();
   const primary = new Error("original failure");
   state.failures.fail(primary);
@@ -877,7 +877,7 @@ test("R66 failed journal cannot abort later owned cleanup releases", async () =>
 });
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "identity" })]) {
-  test(`R66 exact first rejection survives cleanup: ${String(reason)}`, async () => {
+  test(`exact first rejection survives cleanup: ${String(reason)}`, async () => {
     const state = sampleState();
     const context = {
       close: async () => {
@@ -901,7 +901,7 @@ for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "ide
   });
 }
 
-test("R66 signal failure still attempts both owned child signals", async () => {
+test("signal failure still attempts both owned child signals", async () => {
   const signals: string[] = [];
   const errors = new Failures();
   await stopCollectedChild({ pid: 123, exited: Promise.resolve(1) }, errors, (_child, signal) => {
@@ -913,7 +913,7 @@ test("R66 signal failure still attempts both owned child signals", async () => {
 });
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "collector" })]) {
-  test(`R66 falsy supplied collector primary cannot clear failure: ${String(reason)}`, () => {
+  test(`falsy supplied collector primary cannot clear failure: ${String(reason)}`, () => {
     const root = mkdtempSync(
       join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-r66-falsy-"),
     );
@@ -974,7 +974,7 @@ function writeTerminalFixture(
   );
 }
 
-test("R66 expected loss exit is closed but censored; abnormal, missing and signal trace ends are not closed", () => {
+test("expected loss exit is closed but censored; abnormal, missing and signal trace ends are not closed", () => {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-r66-terminal-"),
   );
@@ -1015,7 +1015,7 @@ for (const reason of [
   "",
   Object.freeze({ retained: "object identity" }),
 ]) {
-  test(`R66 rejection presence, exit and rethrow retain ${String(reason)}`, async () => {
+  test(`rejection presence, exit and rethrow retain ${String(reason)}`, async () => {
     const failures = new Failures();
     expect(diagnosticExitStatus(failures.primary)).toBe(0);
     failures.fail(reason);
@@ -1044,7 +1044,7 @@ for (const reason of [
   });
 }
 
-test("R66 cleanup bounds a never-settling release and retains ownership without skipping later journals/handlers", async () => {
+test("cleanup bounds a never-settling release and retains ownership without skipping later journals/handlers", async () => {
   const failures = new Failures();
   const primary = Object.freeze({ first: "retain identity" });
   failures.fail(primary);
@@ -1100,7 +1100,7 @@ test("R66 cleanup bounds a never-settling release and retains ownership without 
   if (failures.primary.kind === "rejected") expect(failures.primary.reason).toBe(primary);
 });
 
-test("R66 unknown object formatting cannot overwrite the first primary or abort releases", async () => {
+test("unknown object formatting cannot overwrite the first primary or abort releases", async () => {
   const failures = new Failures();
   const primary = Object.freeze({
     toString() {
@@ -1138,7 +1138,7 @@ test("R66 unknown object formatting cannot overwrite the first primary or abort 
   expect(caught).toBe(primary);
 });
 
-test("R66 current child identity, descendant terminals and exact collected hashes are required", () => {
+test("current child identity, descendant terminals and exact collected hashes are required", () => {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-r66-current-"),
   );
@@ -1289,17 +1289,17 @@ async function checkUnconfirmedCapture(
   expect(caught).toBe(primary.reason);
 }
 
-test("R69 fulfilled capture stop with unconfirmed shutdown is unresolved and nonzero", async () => {
+test("fulfilled capture stop with unconfirmed shutdown is unresolved and nonzero", async () => {
   await unconfirmedCaptureCleanup({ kind: "none" });
 });
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "capture-primary" })]) {
-  test(`R69 capture cleanup preserves earlier primary ${String(reason)}`, async () => {
+  test(`capture cleanup preserves earlier primary ${String(reason)}`, async () => {
     await unconfirmedCaptureCleanup({ kind: "rejected", reason });
   });
 }
 
-test("R69 confirmed stopped capture releases ownership", async () => {
+test("confirmed stopped capture releases ownership", async () => {
   const state = sampleState();
   state.capture = {
     diagnosticPid: 456,
@@ -1324,7 +1324,7 @@ test("R69 confirmed stopped capture releases ownership", async () => {
 });
 
 for (const mode of ["disabled", "unstarted"]) {
-  test(`R69 ${mode} capture has no owned release or snapshot requirement`, async () => {
+  test(`${mode} capture has no owned release or snapshot requirement`, async () => {
     const state = sampleState();
     let calls = 0;
     await cleanupRun(state, quietJournal, {
@@ -1348,7 +1348,7 @@ for (const snapshot of [
   { stopped: true, exitCode: null, serverPort: 43037 },
   { stopped: true, exitCode: 0, serverPort: 43038 },
 ]) {
-  test(`R69 unconfirmed reader, process or capture identity retains ownership ${JSON.stringify(snapshot)}`, async () => {
+  test(`unconfirmed reader, process or capture identity retains ownership ${JSON.stringify(snapshot)}`, async () => {
     const state = sampleState();
     const recovery = {
       diagnosticPid: 456,
@@ -1364,7 +1364,7 @@ for (const snapshot of [
   });
 }
 
-test("R69 default observer boundary is inert before any capture start", async () => {
+test("default observer boundary is inert before any capture start", async () => {
   const state = sampleState();
   await cleanupRun(state, quietJournal);
   expect(state.failures.receipt().primaryPresent).toBe(false);

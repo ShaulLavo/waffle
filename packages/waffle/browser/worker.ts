@@ -38,6 +38,11 @@ import {
   type RuntimeHostIdentity,
   type RuntimeProcessIdentity,
 } from "./process-context.js";
+import {
+  EIO as WASI_EIO,
+  ENOENT as WASI_ENOENT,
+  ENOTCAPABLE as WASI_ENOTCAPABLE,
+} from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess } from "../proc/directory.js";
@@ -58,6 +63,7 @@ import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js"
 import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
+  fsErrno,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
   type VfsConnection as FilesystemConnection,
@@ -73,7 +79,6 @@ import {
   type PosixTeardownMode,
 } from "./worker/stdio.js";
 import { drainDiagnostic } from "./diagnostic.js";
-import { withFileOffset } from "../core/open-file.js";
 import type { ProcessABI } from "../proc/abi.js";
 
 import { ExecutableFormatError, startFailure, type StartFailure } from "../proc/start-failure.js";
@@ -106,6 +111,12 @@ import {
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 
+import type { LifetimeArm } from "../core/lifetime.js";
+import {
+  awaitWorkerLifetime,
+  startWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../core/worker-exit-lock.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import type { GroupMember } from "../group/member.js";
 
@@ -134,6 +145,8 @@ export interface RuntimeWorkerRequest {
   terminalOutput?: SharedArrayBuffer;
   /** Broker-owned memory group membership. Its PIE image links into the shared group memory. */
   memoryGroup?: MemoryGroupMemberRequest;
+  /** Broker-owned exit-proof arm; held until this Worker thread exits. */
+  lifetime?: LifetimeArm;
   /** Admitted code with fatal-only instrumentation, not an admission bypass. */
   interruptible?: boolean;
   trace?: boolean;
@@ -142,6 +155,7 @@ export interface RuntimeWorkerRequest {
 export type SleepMode = "atomics" | "busy-wait";
 export type RuntimeWorkerMessage =
   | WorkerProcessMessage
+  | WorkerLifetimeReply
   | { type: "replaced"; cleanupErrors?: string[] }
   | { type: "shared-control-allocation"; buffer: SharedArrayBuffer }
   | { type: "phase"; name: string; duration: number }
@@ -555,6 +569,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   operations?: GuestOperationBinding,
 ): Promise<void> {
   postToHost({ type: "phase", name: "worker-start", duration: 0 });
+  const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
   const recording = operations
     ? await captureOperations(operations, req.filesystem, () => started)
@@ -1109,35 +1124,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       if (!data.length) return 0;
       if (resource.kind !== "file")
         return immediate ? (resource.tryWrite?.([data]) ?? -58) : resource.write([data]);
-      if (immediate) {
-        return withFileOffset(
-          resource,
-          () => {
-            if (resource.append) {
-              const result = fs.tryAppend(resource.handle, [data]);
-              if (typeof result === "number") return result;
-              resource.offset = result.offset;
-              return result.written;
-            }
-            const written = fs.tryWrite(resource.handle, [data], resource.offset);
-            if (written >= 0) resource.offset += written;
-            return written;
-          },
-          true,
-        );
-      }
-      const written = withFileOffset(resource, () => {
-        if (resource.append) {
-          const result = fs.append(resource.handle, [data]);
-          if (typeof result === "number") return result;
-          resource.offset = result.offset;
-          return result.written;
-        }
-        const written = fs.write(resource.handle, [data], resource.offset);
-        if (written >= 0) resource.offset += written;
-        return written;
-      });
-      return written;
+      return writeWorkerFile(fs, resource, data, immediate);
     };
     writeDiagnostic = (data) => {
       diagnosticWrite = true;
@@ -1165,10 +1152,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       post,
       finish,
     };
+    await awaitWorkerLifetime(lifetimeReady, startupCancelled);
     const settings = executorStartupOptions(context);
     if (!settings) return;
     const { env, namespaces } = settings;
-    groupMember = await attachGroupMember(req, checkActive, runtime);
+    groupMember = await attachGroupMember(req, checkActive, cancellation.signal, runtime);
     startStep(memorySampler, "group-joined");
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
@@ -1192,6 +1180,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         return inherited[index! >>> 0] ?? -44; // WASI ENOENT ends the list
       },
       signal: (signal, mode) => executor.signal?.(signal!, mode!) ?? -52,
+      // The mask calls need the kernel's signal cells; without a runtime process they report
+      // ENOSYS like `signal`, and a runtime process replaces them below.
+      signal_mask: () => -52,
+      signal_pending: () => -52,
       // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
       // Instrumented source checkpoints use the private fatal import below so a pre-existing
       // interrupted import is never rebound to immutable supervisor-outcome semantics.
@@ -1306,6 +1298,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           createFilesystemDescriptorCodec,
           createRuntimeTerminalCodec,
           workerProcessPipeRegistry: runtime!.workerProcessPipeRegistry,
+          ownerAttachmentPort: runtime!.ownerAttachmentPort,
         },
       );
       const descriptors = clientOptions.descriptors;
@@ -1337,6 +1330,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         signals: runtimeProcess.signals,
         wake: runtimeProcess.wake,
         futexReady: groupMember.watchReady,
+        threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),
         createPty: (cols, rows) => runtimeProcess!.createPty(cols, rows),
         wait,
@@ -1366,6 +1360,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       // after it has stopped its helpers. Errors outside run() stay worker failures.
       finish({ code: await executor.run(hostProgramContext(bindingsContext, bindMemory, enter)) });
       return;
+    }
+    if (wasi.needsFilesystemExtension(req.module)) {
+      const { installLibcProfile } = await import("../core/wasi/libc-profile.js");
+      checkActive();
+      installLibcProfile(wasi);
     }
     inherited = wasi.descriptors.inheritable();
     const instantiating = perfNow();
@@ -1478,9 +1477,6 @@ function captureNetworkPort(connection: { readonly port: MessagePort } | undefin
 
 // Iovec and nwritten in the first page, payload in the second.
 const HOST_PAYLOAD = 65536;
-const WASI_EIO = 29;
-const WASI_ENOENT = 44;
-const WASI_ENOTCAPABLE = 76;
 
 /** Binds the private memory and commits process entry; the caller runs the program next. */
 function hostProgramContext<R extends RuntimeWorkerRequest>(
@@ -1552,6 +1548,7 @@ const noGroup: GroupAttachment = {
 async function attachGroupMember(
   req: RuntimeWorkerRequest,
   checkActive: () => void,
+  signal: AbortSignal,
   runtime: typeof import("../proc/worker-client.js") | null,
 ): Promise<GroupAttachment> {
   if (!req.memoryGroup) return noGroup;
@@ -1561,12 +1558,39 @@ async function attachGroupMember(
     throw new ExecutableFormatError("memory group members load through waffle/link plans");
   const { createGroupMember, holdMemberLifetime } = await import("../group/member.js");
   // Before any guest code: the owner reuses this member's pages only once these prove its exit.
-  await holdMemberLifetime(req.memoryGroup);
+  // A cancelled startup unwinds as the outcome it claimed, like any other startup step.
+  try {
+    await holdMemberLifetime(req.memoryGroup, signal);
+  } catch (error) {
+    checkActive();
+    throw error;
+  }
   const transport = req.runtimeProcess;
   return createGroupMember(req.memoryGroup, {
     checkActive,
     wake: transport && runtime ? () => runtime.wakeWorkerProcess(transport) : undefined,
   });
+}
+
+function writeWorkerFile(
+  fs: FilesystemClient,
+  resource: { readonly handle: number; readonly append: boolean },
+  data: Uint8Array,
+  immediate: boolean,
+): number {
+  let isAppend = resource.append;
+  try {
+    const liveFlags = fs.getFileFlags(resource.handle);
+    if (liveFlags !== undefined) isAppend = (liveFlags & 1) !== 0;
+  } catch (error) {
+    return -fsErrno(error);
+  }
+  if (!isAppend)
+    return immediate ? fs.tryWrite(resource.handle, [data]) : fs.write(resource.handle, [data]);
+  const result = immediate
+    ? fs.tryAppend(resource.handle, [data])
+    : fs.append(resource.handle, [data]);
+  return typeof result === "number" ? result : result.written;
 }
 
 /** A group member's PIE image imports its memory instead of exporting one. */

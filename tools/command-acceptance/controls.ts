@@ -7,7 +7,7 @@ const decoder = new TextDecoder();
 const path = (name: string) => "/test/" + name;
 
 async function register(runtime: Runtime, name: string) {
-  await runtime.filesystem.writeFile(path(name), "");
+  await runtime.filesystem.writeFile(path(name), "", { mode: 0o755 });
   runtime.registerProgram(path(name), {
     adapter: "command-controls",
     source: async () => new Uint8Array(await (await fetch("/fixtures/" + name)).arrayBuffer()),
@@ -170,7 +170,7 @@ async function admission(runtime: Runtime) {
     forbidden++;
     throw Error("entered host adapter");
   });
-  await runtime.filesystem.writeFile(path("script"), "#!/test/exit130");
+  await runtime.filesystem.writeFile(path("script"), "#!/test/exit130", { mode: 0o755 });
   runtime.registerProgram(path("script"), {
     adapter: "command-controls",
     script: {
@@ -180,8 +180,8 @@ async function admission(runtime: Runtime) {
       },
     },
   });
-  await runtime.filesystem.writeFile(path("shebang"), "#!/test/exit130");
-  await runtime.filesystem.writeFile(path("host"), "");
+  await runtime.filesystem.writeFile(path("shebang"), "#!/test/exit130", { mode: 0o755 });
+  await runtime.filesystem.writeFile(path("host"), "", { mode: 0o755 });
   runtime.registerProgram(path("host"), {
     adapter: "forbidden",
     source: () => {
@@ -190,12 +190,12 @@ async function admission(runtime: Runtime) {
     },
   });
   await alias(runtime);
-  await runtime.filesystem.writeFile(path("broken"), "");
+  await runtime.filesystem.writeFile(path("broken"), "", { mode: 0o755 });
   runtime.registerProgram(path("broken"), {
     adapter: "command-controls",
     source: new Uint8Array([0, 1, 2]),
   });
-  await runtime.filesystem.writeFile(path("opaque"), "");
+  await runtime.filesystem.writeFile(path("opaque"), "", { mode: 0o755 });
   runtime.registerProgram(path("opaque"), {
     adapter: "command-controls",
     cooperative: true,

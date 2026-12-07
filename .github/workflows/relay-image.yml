@@ -58,7 +58,6 @@ jobs:
       - name: Run the smoke rows on the image digest
         working-directory: packages/waffle-relay
         env:
-          WAFFLE_RELAY_CONFORMANCE_SERVER: native
           WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
           CONFORMANCE_CONTAINER_PREFIX: relay-image-
           CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
@@ -112,4 +111,4 @@ jobs:
           trap 'rm -rf "$STAGE"' EXIT
           bun tools/ci-relay-oci.ts cleanup "$STAGE"
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

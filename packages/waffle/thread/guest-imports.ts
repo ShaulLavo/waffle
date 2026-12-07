@@ -1,4 +1,3 @@
-import type { FileStat } from "../core/filesystem.ts";
 import {
   arrayAppend,
   typedArrayLength,
@@ -17,6 +16,8 @@ import {
   objectKeys,
   wasmModuleImports,
 } from "../proc/intrinsics.ts";
+import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
+import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
 import type { GuestSpan, ThreadOperation } from "./protocol.ts";
@@ -30,9 +31,6 @@ const floor = Math.floor;
 const integer = Number.isSafeInteger;
 const number = Number;
 const bigint = BigInt;
-const EFAULT = 21;
-const EINVAL = 28;
-const EIO = 29;
 type GuestFunction = (...args: never[]) => number | void;
 export interface GuestImportOptions {
   readonly memory: WebAssembly.Memory;
@@ -61,6 +59,9 @@ class GuestMemory {
   u64(pointer: number, value: bigint): void {
     this.span(pointer, 8);
     dataViewSetBigUint64(this.view(), pointer >>> 0, value, true);
+  }
+  u64Number(pointer: number, value: number): void {
+    this.u64(pointer, bigint(value));
   }
   iovecs(pointer: number, count: number): GuestSpan[] {
     const size = count >>> 0;
@@ -144,6 +145,10 @@ function numeric(
   const result = options.lane.call(request);
   options.lane.check();
   if (result.kind === "error") return result.errno;
+  if (width === 8 && typeof result.value === "bigint") {
+    memory.u64(out, result.value);
+    return 0;
+  }
   if (typeof result.value !== "number") return EIO;
   if (width === 4) memory.u32(out, result.value);
   else memory.u64(out, bigint(result.value));
@@ -188,24 +193,28 @@ function seek(
   whence: number,
   out: number,
 ): number {
-  if (offset < -9007199254740991n || offset > 9007199254740991n) return EINVAL;
   const selected = seekWhence(whence);
   if (!selected) return EINVAL;
+  const wireOffset =
+    offset >= -9007199254740991n && offset <= 9007199254740991n ? number(offset) : offset;
   return numeric(
     options,
     memory,
-    { kind: "seek", fd: fd >>> 0, offset: number(offset), whence: selected },
+    { kind: "seek", fd: fd >>> 0, offset: wireOffset, whence: selected },
     out,
     8,
   );
 }
 function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
-  memory.span(out, 64);
+  memory.span(out, FILESTAT_BYTES);
   const result = options.lane.call({ kind: "stat", fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
-  if (typeof result.value === "number" || "filetype" in result.value) return EIO;
-  writeStat(memory, out >>> 0, result.value);
+  const value = result.value;
+  if (typeof value !== "object" || value === null || "filetype" in value) return EIO;
+  memory.span(out, FILESTAT_BYTES);
+  if ("stream" in value) encodeFilestat(memory, out >>> 0, null, value.stream);
+  else encodeFilestat(memory, out >>> 0, value, 0);
   return 0;
 }
 function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
@@ -213,7 +222,8 @@ function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, ou
   const result = options.lane.call({ kind: "fdstat", fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
-  if (typeof result.value === "number" || !("filetype" in result.value)) return EIO;
+  if (typeof result.value !== "object" || result.value === null || !("filetype" in result.value))
+    return EIO;
   const target = memory.span(out, 24);
   typedArrayFill(target, 0);
   target[0] = result.value.filetype;
@@ -222,25 +232,6 @@ function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, ou
   memory.u64((out >>> 0) + 8, result.value.rightsBase);
   memory.u64((out >>> 0) + 16, result.value.rightsInheriting);
   return 0;
-}
-function statFiletype(kind: FileStat["kind"]): number {
-  if (kind === "file") return 4;
-  if (kind === "directory") return 3;
-  if (kind === "socket") return 6;
-  return 7;
-}
-function writeStat(memory: GuestMemory, out: number, value: FileStat): void {
-  const type = statFiletype(value.kind);
-  // The Preview 1 structure includes seven padding bytes after filetype.
-  typedArraySet(memory.span(out, 64), new Uint8ArrayConstructor(64));
-  memory.u64(out, 0n);
-  memory.u64(out + 8, bigint(value.ino));
-  memory.u32(out + 16, type);
-  memory.u64(out + 24, bigint(value.nlink));
-  memory.u64(out + 32, bigint(value.size));
-  memory.u64(out + 40, value.atime);
-  memory.u64(out + 48, value.mtime);
-  memory.u64(out + 56, value.ctime);
 }
 function clock(memory: GuestMemory, id: number, pointer: number): number {
   if (id !== 0 && id !== 1) return EINVAL;

@@ -1,0 +1,450 @@
+import type {
+  StageContextResult,
+  StageFileAction,
+  StagePreopenSpec,
+} from "../../vfs/kernel/process-table.js";
+import {
+  decodeStageContextReply,
+  encodeStageContextPayload,
+} from "../../vfs/transport/authority-lane.js";
+import {
+  AUTHORITY_INCARNATION_MAX,
+  AuthorityOpcode,
+  DoorbellState,
+  ERRNO_OWNER_LOST,
+  LANE_CONTROL_BYTES,
+  LANE_PAYLOAD_BYTES,
+  LaneState,
+  StageContextFlagBit,
+  WORD_ARG0_HI,
+  WORD_ARG0_LO,
+  WORD_ARG1_HI,
+  WORD_ARG1_LO,
+  WORD_ARG2_HI,
+  WORD_ARG2_LO,
+  WORD_AUX_LEN,
+  WORD_CANCEL,
+  WORD_DOORBELL_STATE,
+  WORD_ERRNO,
+  WORD_FLAGS,
+  WORD_FRAME_LEN,
+  WORD_GUEST_FRAME_SEQ,
+  WORD_OPCODE,
+  WORD_OWNER_EPOCH,
+  WORD_REPLY_INCARNATION,
+  WORD_REQUEST_INCARNATION,
+  WORD_RES_HI,
+  WORD_RES_LO,
+  WORD_STATE,
+  WORD_WAIT_SEQ,
+} from "../../vfs/transport/lane-layout.js";
+import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
+import {
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsNotify,
+  atomicsStore,
+  Int32ArrayConstructor,
+  PromiseConstructor,
+  Uint8ArrayConstructor,
+} from "../intrinsics.js";
+import { ProcessError } from "../types.js";
+import { SequenceWait, WakeTick } from "./wake.js";
+
+/** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
+const REPLY_RECHECK_MS = 250;
+/** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
+const PAYLOAD_WORD = LANE_CONTROL_BYTES / 4;
+/** The fds of every reply other than a successful clone, which no caller reads. */
+const NO_FDS: number[] = [];
+const NO_BYTES = new Uint8Array(0);
+
+/** Advance the strictly serial authority-lane sequence counter in positive 31-bit ints (`1..0x7fffffff`). */
+export function nextAuthorityIncarnation(current: number): number {
+  return current >= AUTHORITY_INCARNATION_MAX || current < 0 ? 1 : current + 1;
+}
+
+/**
+ * Test barriers; production passes none. `publishing` sits between the state read and the
+ * publication CAS, `waiting` before each reply park, and `held` marks an exit that waits for the
+ * kernel stop.
+ */
+export type KernelLaneStep = "publishing" | "waiting" | "held";
+
+/**
+ * The kernel was lost under a call. `published` says the kernel may have taken the request:
+ * a clone it took may own a pending record and its descriptions until the kernel stops.
+ */
+export class KernelLaneLost extends ProcessError {
+  constructor(readonly published: boolean) {
+    super(29, "filesystem kernel is lost");
+  }
+}
+
+export interface LaneStageContextOptions {
+  readonly parentPid?: number;
+  readonly parentContextKey?: bigint;
+  readonly childPid: number;
+  readonly taskPid?: number;
+  readonly sameTask?: boolean;
+  readonly dropCloexec?: boolean;
+  readonly actions?: readonly StageFileAction[];
+  readonly preopens?: readonly StagePreopenSpec[];
+}
+
+type ReplyReadMode = "none" | "ints" | "bytes";
+
+interface CallOptions {
+  readonly flags: number;
+  readonly arg0: bigint;
+  readonly arg1: bigint;
+  readonly arg2: bigint;
+  readonly fds?: readonly number[];
+  readonly payload?: Uint8Array;
+  readonly readReply: ReplyReadMode;
+}
+
+type Reply =
+  | {
+      readonly kind: "done";
+      readonly errno: number;
+      readonly res: bigint;
+      readonly fds: number[];
+      readonly bytes: Uint8Array;
+    }
+  | { readonly kind: "lost"; readonly published: boolean };
+
+/**
+ * The process owner's authority lane on the filesystem kernel: the guest client's framing,
+ * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
+ * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
+ * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
+ * kernel Worker and every record it owned are gone. `stopped` also drops the lane's view and
+ * resolves once no call still holds one, so the page can then let the lane and its charge go.
+ */
+export class LaneKernel {
+  /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
+  private ctrl: Int32Array | undefined;
+  private payloadBytes: Uint8Array | undefined;
+  private tail: Promise<void> = PromiseConstructor.resolve();
+  private incarnation = 0;
+  private lost = false;
+  private resolveStop!: () => void;
+  private readonly stop = new PromiseConstructor<void>((resolve) => {
+    this.resolveStop = resolve;
+  });
+  /** The reply sequence's untimed wait; dropped with the lane's view. */
+  private sequence: SequenceWait | undefined;
+  private wakeReply: (() => void) | undefined;
+
+  constructor(
+    sab: SharedArrayBuffer,
+    private readonly epoch: number,
+    private readonly barrier?: (step: KernelLaneStep) => Promise<void> | void,
+    /** The owner's shared backstop. Tests slow it past their hang cap, so no outcome needs it. */
+    private readonly tick = new WakeTick(REPLY_RECHECK_MS),
+  ) {
+    this.ctrl = new Int32ArrayConstructor(sab);
+    this.payloadBytes = new Uint8ArrayConstructor(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES);
+    this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
+  }
+
+  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+    return this.turn(async () => {
+      const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
+        flags: 0,
+        arg0: BigInt(parentPid),
+        arg1: BigInt(childPid),
+        arg2: 0n,
+        fds,
+        readReply: "ints",
+      });
+      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
+      return reply.fds;
+    });
+  }
+
+  /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
+  stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
+    return this.turn(async () => {
+      const byContextKey = options.parentContextKey !== undefined;
+      let flags = 0;
+      if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK;
+      if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC;
+      if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY;
+      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentPid ?? 0);
+      const taskPid = options.taskPid ?? 0;
+      const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);
+      const actions = options.actions ?? [];
+      const preopens = options.preopens ?? [];
+      let payload: Uint8Array | undefined;
+      if (actions.length > 0 || preopens.length > 0) {
+        const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+        const written = encodeStageContextPayload(actions, preopens, scratch);
+        payload = scratch.subarray(0, written);
+      }
+      const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
+        flags,
+        arg0,
+        arg1,
+        arg2: 0n,
+        payload,
+        readReply: "bytes",
+      });
+      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed");
+      const decoded = decodeStageContextReply(reply.bytes);
+      return {
+        childContextKey: reply.res,
+        preopenFds: decoded.preopenFds,
+        vfsEntries: decoded.vfsEntries,
+      };
+    });
+  }
+
+  /** Retire a context without releasing inherited `taskPid` POSIX locks (I5). */
+  async retireContext(
+    target: { readonly pid: number } | { readonly contextKey: bigint },
+  ): Promise<void> {
+    const arg0 = "pid" in target ? BigInt(target.pid) : 0n;
+    const arg1 = "contextKey" in target ? target.contextKey : 0n;
+    const reply = await this.turn(() =>
+      this.call(AuthorityOpcode.RETIRE_CONTEXT, {
+        flags: 0,
+        arg0,
+        arg1,
+        arg2: 0n,
+        readReply: "none",
+      }),
+    );
+    if (reply.kind !== "lost") {
+      if (reply.errno !== 0) throw kernelError(reply.errno, "RETIRE_CONTEXT failed");
+      return;
+    }
+    void this.barrier?.("held");
+    return this.stop;
+  }
+
+  /** Atomically enter Phase 1 fork child mode on `parentLaneId`, borrowing its `slotTableSab` in place (I7). */
+  forkEnterChild(parentLaneId: number, childPid: number, childTaskPid: number): Promise<bigint> {
+    return this.turn(async () => {
+      const reply = await this.call(AuthorityOpcode.FORK_ENTER_CHILD, {
+        flags: 0,
+        arg0: BigInt(parentLaneId),
+        arg1: BigInt(childPid),
+        arg2: BigInt(childTaskPid),
+        readReply: "none",
+      });
+      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed");
+      return reply.res;
+    });
+  }
+
+  /** Idempotently exit Phase 1 fork child mode by `childContextKey` and restore the parent context (I7). */
+  forkExitChild(
+    parentLaneId: number,
+    childContextKey: bigint,
+    mode: "exit" | "exec-commit",
+  ): Promise<void> {
+    return this.turn(async () => {
+      const reply = await this.call(AuthorityOpcode.FORK_EXIT_CHILD, {
+        flags: 0,
+        arg0: BigInt(parentLaneId),
+        arg1: childContextKey,
+        arg2: mode === "exec-commit" ? 1n : 0n,
+        readReply: "none",
+      });
+      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed");
+    });
+  }
+
+  /** Resolves once the record is gone: on the kernel's reply, or after loss only on `stopped`. */
+  async exitProcess(pid: number): Promise<void> {
+    const reply = await this.turn(() =>
+      this.call(AuthorityOpcode.EXIT_PROCESS, {
+        flags: 0,
+        arg0: BigInt(pid),
+        arg1: 0n,
+        arg2: 0n,
+        readReply: "none",
+      }),
+    );
+    if (reply.kind !== "lost") {
+      if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed");
+      return;
+    }
+    void this.barrier?.("held");
+    return this.stop;
+  }
+
+  /**
+   * The page stopped the kernel Worker: every record is gone, so held exits resolve. Resolves once
+   * every call has settled: each sees the loss at its next check and drops its view of the lane.
+   */
+  stopped(): Promise<void> {
+    this.lost = true;
+    // A call parked on the reply rechecks now, sees the loss and lets its view go.
+    this.sequence?.disarm();
+    this.wakeReply?.();
+    this.ctrl = undefined;
+    this.payloadBytes = undefined;
+    this.sequence = undefined;
+    this.resolveStop();
+    return this.tail;
+  }
+
+  /** Lane use is serial; a call that sees loss frees its turn before waiting for the stop. */
+  private turn<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(work);
+    this.tail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
+  private isLost(): boolean {
+    const ctrl = this.ctrl;
+    if (!ctrl || atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true;
+    return this.lost;
+  }
+
+  private async call(opcode: number, request: CallOptions): Promise<Reply> {
+    const ctrl = this.ctrl;
+    const payloadBytes = this.payloadBytes;
+    if (!ctrl || !payloadBytes || this.isLost()) return { kind: "lost", published: false };
+    const inc = (this.incarnation = nextAuthorityIncarnation(this.incarnation));
+    writeFrame(ctrl, payloadBytes, inc, opcode, request);
+    if (this.isLost()) return { kind: "lost", published: false };
+    const state = atomicsLoad(ctrl, WORD_STATE);
+    if (state !== LaneState.IDLE && state !== LaneState.DONE)
+      return { kind: "lost", published: false };
+    await this.barrier?.("publishing");
+    // Never a plain store: a loss after the read above already wrote OWNER_LOST, and the CAS
+    // cannot undo it.
+    if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
+      return { kind: "lost", published: false };
+    if (this.isLost()) return { kind: "lost", published: true };
+    if (
+      atomicsCompareExchange(
+        ctrl,
+        WORD_DOORBELL_STATE,
+        DoorbellState.IDLE,
+        DoorbellState.SCHEDULED,
+      ) === DoorbellState.IDLE
+    )
+      atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
+    return this.reply(ctrl, payloadBytes, inc, request.readReply);
+  }
+
+  /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
+  private async reply(
+    ctrl: Int32Array,
+    payloadBytes: Uint8Array,
+    inc: number,
+    readReply: ReplyReadMode,
+  ): Promise<Reply> {
+    while (true) {
+      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
+      const state = atomicsLoad(ctrl, WORD_STATE);
+      if (state === LaneState.DONE && atomicsLoad(ctrl, WORD_REPLY_INCARNATION) === inc) {
+        // A reply read under a cleared epoch belongs to a lost kernel.
+        const errno = atomicsLoad(ctrl, WORD_ERRNO);
+        if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
+        if (errno !== 0) return { kind: "done", errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
+        const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI);
+        if (readReply === "none") {
+          return { kind: "done", errno, res, fds: NO_FDS, bytes: NO_BYTES };
+        }
+        const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN);
+        if (readReply === "bytes") {
+          const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0;
+          return {
+            kind: "done",
+            errno,
+            res,
+            fds: NO_FDS,
+            bytes: len > 0 ? payloadBytes.slice(0, len) : NO_BYTES,
+          };
+        }
+        const count = frameLen >>> 2;
+        return {
+          kind: "done",
+          errno,
+          res,
+          fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
+          bytes: NO_BYTES,
+        };
+      }
+      if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };
+      await this.barrier?.("waiting");
+      const sequence = this.sequence;
+      if (!sequence) return { kind: "lost", published: true };
+      await this.waitReply(sequence, seq);
+    }
+  }
+
+  private waitReply(sequence: SequenceWait, seq: number): Promise<void> {
+    const unwatch = sequence.watch(seq, () => finish());
+    if (!unwatch) return PromiseConstructor.resolve();
+    const waiter = PromiseConstructor.withResolvers<void>();
+    let settled = false;
+    const untick = this.tick.subscribe(() => finish());
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeReply === finish) this.wakeReply = undefined;
+      unwatch();
+      untick();
+      waiter.resolve();
+    };
+    this.wakeReply = finish;
+    return waiter.promise;
+  }
+}
+
+function storeU64(ctrl: Int32Array, lo: number, hi: number, value: bigint): void {
+  atomicsStore(ctrl, lo, Number(value & 0xffff_ffffn) | 0);
+  atomicsStore(ctrl, hi, Number((value >> 32n) & 0xffff_ffffn) | 0);
+}
+
+function readU64(ctrl: Int32Array, lo: number, hi: number): bigint {
+  const loVal = BigInt(atomicsLoad(ctrl, lo) >>> 0);
+  const hiVal = BigInt(atomicsLoad(ctrl, hi) >>> 0);
+  return (hiVal << 32n) | loVal;
+}
+
+function writeFrame(
+  ctrl: Int32Array,
+  payloadBytes: Uint8Array,
+  inc: number,
+  opcode: number,
+  request: CallOptions,
+): void {
+  let frameLen = 0;
+  if (request.fds !== undefined && request.fds.length > 0) {
+    ctrl.set(request.fds, PAYLOAD_WORD);
+    frameLen = request.fds.length * 4;
+  } else if (request.payload !== undefined && request.payload.byteLength > 0) {
+    payloadBytes.set(request.payload, 0);
+    frameLen = request.payload.byteLength;
+  }
+  atomicsStore(ctrl, WORD_OPCODE, opcode);
+  atomicsStore(ctrl, WORD_FLAGS, request.flags);
+  storeU64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, request.arg0);
+  storeU64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, request.arg1);
+  storeU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, request.arg2);
+  atomicsStore(ctrl, WORD_FRAME_LEN, frameLen);
+  atomicsStore(ctrl, WORD_AUX_LEN, 0);
+  atomicsStore(ctrl, WORD_CANCEL, 0);
+  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+  atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
+}
+
+/** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
+function kernelError(errno: number, message: string): ProcessError {
+  return new ProcessError(posixToWasiErrno(errno), message);
+}

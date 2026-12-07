@@ -1,4 +1,13 @@
-import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -12,29 +21,106 @@ import {
   GroupErrno,
   GroupOp,
   PAGE_BYTES,
+  STARTUP_REVOKED,
+  WAIT_CLOSED,
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
 import { holdMemberLifetime } from "../group/member.js";
+import {
+  holdLifetimeArm,
+  LifetimeAnchors,
+  RECHECK_MS,
+  useLifetimeRecheckClock,
+  type LifetimeRecheckClock,
+} from "../core/lifetime.js";
 import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
 import { FakeLocks } from "./fixtures/fake-locks.js";
 
 // Plan group-futex-retirement, gap 1. Bun has no Web Locks, so these tests install an in-memory
 // lock manager and check the owner's bookkeeping and its exit proof; the browser regression
 // tests (tests/running-member-reuse-browser-runner.ts) check real threads and a real guest.
+class FakeRecheckClock implements LifetimeRecheckClock {
+  private readonly timers = new Set<() => Promise<void>>();
+  readonly delays: number[] = [];
+
+  get pending(): number {
+    return this.timers.size;
+  }
+
+  schedule(run: () => Promise<void>, ms: number): () => void {
+    this.delays.push(ms);
+    this.timers.add(run);
+    return () => {
+      this.timers.delete(run);
+    };
+  }
+
+  async tick(): Promise<void> {
+    const due = Array.from(this.timers);
+    this.timers.clear();
+    await Promise.all(due.map((run) => run()));
+  }
+}
+
 let locks: FakeLocks;
+let recheckClock: FakeRecheckClock;
+let restoreRecheckClock: (() => void) | undefined;
 beforeEach(() => {
   locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
+  recheckClock = new FakeRecheckClock();
+  restoreRecheckClock = useLifetimeRecheckClock(locks, recheckClock);
 });
-afterEach(() => {
+/**
+ * Exit waits the owner started in this case. Each one re-checks its proof every `RECHECK_MS` until
+ * it ends, proven or found unprovable, and its timer would otherwise outlive the case.
+ */
+const exitWaits = new Set<LifetimeAnchors>();
+// Installed in beforeAll, not at load: when a name filter skips every case, Bun skips afterAll
+// too, and a spy installed at load would leak into later files.
+let awaitExitSpy: ReturnType<typeof spyOn> | undefined;
+beforeAll(() => {
+  const awaitExit = LifetimeAnchors.prototype.awaitExit;
+  awaitExitSpy = spyOn(LifetimeAnchors.prototype, "awaitExit").mockImplementation(function (
+    this: LifetimeAnchors,
+    ...args: Parameters<LifetimeAnchors["awaitExit"]>
+  ) {
+    exitWaits.add(this);
+    return awaitExit.apply(this, args);
+  });
+});
+afterAll(() => awaitExitSpy?.mockRestore());
+
+/** Exit waits that have not ended. Private on purpose: the owner exposes no recheck state. */
+const pendingExitWaits = () => Array.from(exitWaits).filter((wait) => !Reflect.get(wait, "over"));
+
+/** Every other client exits, as at the end of a case, and each exit wait this case started ends. */
+async function settleExitWaits(): Promise<void> {
+  locks.exitOthers();
+  await until(async () => {
+    if (pendingExitWaits().length && recheckClock.pending) await recheckClock.tick();
+    return !pendingExitWaits().length;
+  }, "every exit wait in this case ends");
+  expect(recheckClock.pending).toBe(0);
+  exitWaits.clear();
+}
+
+afterEach(async () => {
+  await settleExitWaits();
+  restoreRecheckClock?.();
+  restoreRecheckClock = undefined;
   Reflect.deleteProperty(globalThis.navigator, "locks");
 });
 
 /** Settles microtasks and timers until `done`; the cap only catches a hang. */
-async function until(done: () => boolean, what: string, capMs = 8_000): Promise<void> {
+async function until(
+  done: () => boolean | Promise<boolean>,
+  what: string,
+  capMs = 8_000,
+): Promise<void> {
   const cap = Date.now() + capMs;
-  while (!done()) {
+  while (!(await done())) {
     if (Date.now() > cap) throw new Error(`timed out waiting until ${what}`);
     await Bun.sleep(1);
   }
@@ -42,20 +128,46 @@ async function until(done: () => boolean, what: string, capMs = 8_000): Promise<
 
 /** Lets the owner act on a hint. */
 const settle = () => Bun.sleep(50);
-/** Longer than the owner's backstop re-check (2 s), so it re-read the proof at least once. */
-const rechecks = () => Bun.sleep(2_200);
+/** Fires every scheduled backstop re-check and waits for each proof query to complete. */
+const rechecks = () => recheckClock.tick();
 // Several cases wait out the backstop; these are hang caps, not durations.
 setDefaultTimeout(20_000);
 
 let clients = 0;
 /**
  * The member's Worker takes its lifetime locks before guest code, as browser/worker.ts does,
- * and reports its lock client id on its port.
+ * reports its lock client id on its port and waits for the owner's acknowledgement. With
+ * `withheld` (see `withholdReports`) the owner never reads the report, so the agent waits
+ * forever; this then resolves once the report was sent.
  */
-async function startAgent(request: MemoryGroupMemberRequest): Promise<string> {
+async function startAgent(
+  request: MemoryGroupMemberRequest,
+  withheld?: readonly MessageEvent[],
+): Promise<string> {
   const client = `agent-${++clients}`;
-  await locks.as(client, () => holdMemberLifetime(request));
+  const running = locks.as(client, () => holdMemberLifetime(request));
+  if (!withheld) {
+    await running;
+    return client;
+  }
+  let failure: unknown;
+  running.catch((error: unknown) => (failure = error));
+  await until(() => failure !== undefined || withheld.length > 0, "the agent sent its report");
+  if (failure !== undefined) throw failure;
   return client;
+}
+
+/**
+ * Keeps every message the owner's end of a member's port receives from the owner, as a Firefox
+ * report can arrive only after the page stopped the Worker. Private on purpose: test-only.
+ */
+function withholdReports(owner: MemoryGroupOwner, lease: MemberLease) {
+  const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
+  const port = Reflect.get(member, "port") as MessagePort;
+  const deliver = port.onmessage!;
+  const held: MessageEvent[] = [];
+  port.onmessage = (event) => held.push(event);
+  return { held, deliver: (event: MessageEvent) => deliver.call(port, event) };
 }
 
 /** Private on purpose: whether the owner received the member's client id report. */
@@ -82,15 +194,15 @@ function group() {
   const owner = groups.owner(leader.group)!;
   let pid = 2;
   /**
-   * Admits and launches a member whose agent runs, so it holds its lifetime locks. `report`
-   * false closes the port first, so the owner never learns the agent's client id.
+   * Admits and launches a member whose agent holds its lifetime locks. `report` false keeps its
+   * report from the owner, so the owner never learns the agent's client id.
    */
   const join = async (report = true) => {
     const lease = groups.admit(pid++, "d", leader.group);
     const { request } = lease.launch();
-    if (!report) request.port.close();
-    const agent = await startAgent(request);
-    if (report) await until(() => identified(owner, lease), "the owner has the client id");
+    const withheld = report ? undefined : withholdReports(owner, lease).held;
+    const agent = await startAgent(request, withheld);
+    if (report) expect(identified(owner, lease)).toBe(true);
     request.port.close();
     return { lease, request, agent };
   };
@@ -269,6 +381,7 @@ test("a guest that steals the exit lock from a running member cannot free its pa
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   // The backstop proves the real exit, though no hint follows it.
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the busy member's real exit is proven");
   expect(op(keeper.lease, GroupOp.GROW, 2)[0]).toBe(page!);
   await retire(keeper);
@@ -293,10 +406,12 @@ test("a guest that keeps the exit lock delays a member's reuse but never causes 
   // The busy member's thread exits while the guest still holds its exit lock: no hint, but
   // the backstop re-reads the proof.
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 1, "the exited member is proven by the backstop");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(busyPage!);
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(alivePage);
   locks.exit(alive.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other member's real exit is proven");
   await retire(keeper);
   end();
@@ -316,6 +431,7 @@ test("one stolen anchor leaves the other to prove the exit", async () => {
   await settle();
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other anchor proves the exit");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
@@ -388,10 +504,195 @@ test("before the client id report, any queued request delays the proof", async (
   await Bun.sleep(150);
   expect(exiting(owner)).toBe(1);
   withdraw.abort();
+  await rechecks();
   await until(() => exiting(owner) === 0, "the exit is proven once the queues drain");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
   end();
+});
+
+test("a member's agent runs guest code only once the owner has its client id", async () => {
+  const { groups, owner, stop, end } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  const ran = locks.as("agent-acked", () => holdMemberLifetime(request));
+  expect(await ran.then(() => identified(owner, lease))).toBe(true);
+  request.port.close();
+  stop(lease);
+  locks.exit("agent-acked");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  end();
+});
+
+/** A member whose report the owner holds back; `start` runs its agent once its report is held. */
+function unacknowledged() {
+  const fixture = group();
+  const lease = fixture.groups.admit(10, "d", fixture.owner.handle);
+  const { request } = lease.launch();
+  const { held, deliver } = withholdReports(fixture.owner, lease);
+  const start = async (signal?: AbortSignal) => {
+    const running = locks.as("agent-late", () => holdMemberLifetime(request, signal));
+    // Observed at once, so the case's own rejection is never reported as unhandled.
+    const settled = running.then(
+      () => "ran",
+      (error: unknown) => error,
+    );
+    await until(() => held.length === 1, "the report reached the owner's port");
+    // Wrapped, or awaiting `start` would wait for the agent itself.
+    return { settled };
+  };
+  /** The agent's thread exits; its exit is proven and the group ends. */
+  const finish = async () => {
+    locks.exit("agent-late");
+    await until(() => exiting(fixture.owner) === 0, "the exit is proven");
+    fixture.end();
+  };
+  return { ...fixture, lease, request, held, deliver, start, finish };
+}
+
+test("an agent stopped before the owner read its client id never runs guest code", async () => {
+  const { lease, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // Release closes the cells and then the owner's end of the port, as a stopped Worker's is.
+  stop(lease);
+  deliver(held[0]!);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  await finish();
+});
+
+test("a cancelled startup stops waiting for the owner's acknowledgement", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const cancel = new AbortController();
+  const { settled } = await start(cancel.signal);
+  const reason = new Error("startup cancelled");
+  cancel.abort(reason);
+  expect(await settled).toBe(reason);
+  stop(lease);
+  await finish();
+});
+
+test("an acknowledgement sent before the incarnation was closed starts nothing", async () => {
+  const { owner, lease, request, held, deliver, stop, start, finish } = unacknowledged();
+  const { settled } = await start();
+  // The owner answers while WAIT_CLOSED is still 0, so the poll cannot win. The close lands as
+  // the ack handler runs, cancelling the poll and forcing the post-ack read to refuse the start.
+  const onAck = request.port.onmessage!;
+  let acked = false;
+  request.port.onmessage = (event) => {
+    acked = true;
+    lease.closeParked();
+    onAck.call(request.port, event);
+  };
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  expect(acked).toBe(true);
+  stop(lease);
+  await finish();
+});
+
+test("a member whose stop failed while a sibling lives stops waiting for its acknowledgement", async () => {
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  // The native stop failed while siblings stay live: the owner keeps the member retained,
+  // leaves WAIT_CLOSED at 0 (no futex cancellation wake), drops its delayed report, and still
+  // ends its acknowledgement wait without freeing its pages.
+  lease.stopRequested();
+  lease.failed();
+  deliver(held[0]!);
+  expect(Atomics.load(new Int32Array(request.reply), WAIT_CLOSED)).toBe(0);
+  expect(identified(owner, lease)).toBe(false);
+  expect(String(await settled)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  // A later stop that succeeds still waits for the exit proof before reusing the member's page.
+  lease.stopped();
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 0,
+    exiting: 1,
+    freeBytes: 0,
+  });
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
+});
+
+test("a member whose stop failed after its acknowledgement was queued still refuses to start", async () => {
+  const { owner, join, op, retire, end, lease, request, held, deliver, start } = unacknowledged();
+  const sibling = await join();
+  const [page] = op(lease, GroupOp.GROW, 1);
+  const { settled } = await start();
+  const received: unknown[] = [];
+  const onAck = request.port.onmessage!;
+  request.port.onmessage = (event) => {
+    received.push(event.data);
+    onAck.call(request.port, event);
+  };
+  // The owner accepts the lifetime report and queues `identified: true`, then `failed()` runs
+  // before the Worker receives it. WAIT_CLOSED stays 0 (no futex cancellation wake), while
+  // STARTUP_REVOKED makes the Worker reject the stale acknowledgement with SRCH.
+  deliver(held[0]!);
+  expect(identified(owner, lease)).toBe(true);
+  lease.stopRequested();
+  lease.failed();
+  const cells = new Int32Array(request.reply);
+  expect(Atomics.load(cells, WAIT_CLOSED)).toBe(0);
+  expect(Atomics.load(cells, STARTUP_REVOKED)).toBe(1);
+  const result = await settled;
+  expect(received[0]).toEqual({ identified: true });
+  expect(result).toMatchObject({ errno: GroupErrno.SRCH });
+  expect(String(result)).toContain("memory group member was already retired");
+  expect(owner.snapshot()).toMatchObject({
+    members: 2,
+    retained: 1,
+    memberPages: 1,
+    freeBytes: 0,
+    exiting: 0,
+    ended: false,
+  });
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  lease.stopped();
+  locks.exit("agent-late");
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(sibling.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(sibling);
+  end();
+});
+
+test("cancelling an acknowledgement wait ignores a tampered AbortSignal.prototype.reason getter", async () => {
+  const { lease, stop, start, finish } = unacknowledged();
+  const controller = new AbortController();
+  const { settled } = await start(controller.signal);
+  const originalReason = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "reason")!;
+  let tamperedCalls = 0;
+  Object.defineProperty(AbortSignal.prototype, "reason", {
+    configurable: true,
+    get() {
+      tamperedCalls++;
+      throw new Error("tampered reason getter");
+    },
+  });
+  try {
+    controller.abort(new Error("cancelled startup"));
+    expect(String(await settled)).toContain("cancelled startup");
+    expect(tamperedCalls).toBe(0);
+  } finally {
+    Object.defineProperty(AbortSignal.prototype, "reason", originalReason);
+    stop(lease);
+    await finish();
+  }
 });
 
 test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
@@ -434,6 +735,7 @@ test("a proof checks only anchors held both before and after its snapshot", asyn
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other anchor proves the real exit");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
@@ -446,9 +748,8 @@ test("anchors the owner could not take leave the member's pages withheld", async
   const lease = groups.admit(10, "d", owner.handle);
   const { request } = lease.launch();
   locks.refuse = () => false;
-  request.port.close();
   // The arm went out with the launch; the member still runs, but nothing can prove its exit.
-  const agent = await startAgent(request);
+  const agent = await startAgent(request, withholdReports(owner, lease).held);
   const [page] = op(lease, GroupOp.GROW, 1);
   stop(lease);
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 1 });
@@ -491,20 +792,24 @@ test("repeated forged hints keep the owner's lock state and checks bounded", asy
   await settle();
   // The owner holds or requests at most its two anchors and the exit lock per member.
   expect(locks.entries("page")).toBeLessThanOrEqual(page);
+  expect(recheckClock.pending).toBe(1);
+  expect(recheckClock.delays.every((ms) => ms === RECHECK_MS)).toBe(true);
   await rechecks();
   // One check for the first grant, which the owner then keeps until the next steal, and one
-  // backstop timer however many hints came. Each check is one query, and the window since the
-  // stop is longer than the backstop, so the backstop ran.
+  // backstop timer however many hints came. Each check is one query, and one backstop tick ran.
   expect(locks.queries - queries).toBeGreaterThanOrEqual(2);
   expect(locks.queries - queries).toBeLessThanOrEqual(3);
+  expect(recheckClock.pending).toBe(1);
   expect(exiting(owner)).toBe(1);
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the real exit is proven");
   await retire(keeper);
   end();
   // The leader never ran, so its own proof needs one query.
   await until(() => owner.snapshot().ended && exiting(owner) === 0, "the leader is proven");
   const done = locks.queries;
+  expect(recheckClock.pending).toBe(0);
   await rechecks();
   expect(locks.queries).toBe(done);
   expect(locks.entries("page")).toBe(0);
@@ -539,6 +844,10 @@ test("a rejected proof query is retried by the backstop", async () => {
   stop(busy.lease);
   locks.exit(busy.agent);
   locks.queryFailures = 1;
+  await rechecks();
+  expect(exiting(owner)).toBe(1);
+  expect(owner.snapshot().exitFailures).toBe(0);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the second backstop check proves the exit", 12_000);
   expect(owner.snapshot()).toMatchObject({ exitFailures: 0, quarantinedBytes: 0 });
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
@@ -558,13 +867,14 @@ test("proof queries that keep failing count the exit unprovable and keep its pag
   // Only the backstop checks, one query each; the exit counts on exactly the third rejection.
   const queries = locks.queries;
   for (const rejected of [1, 2]) {
-    await until(() => locks.queries - queries === rejected, `rejection ${rejected}`, 6_000);
-    await settle();
+    await rechecks();
+    expect(locks.queries - queries).toBe(rejected);
     expect(owner.snapshot().exitFailures).toBe(0);
   }
-  await until(() => locks.queries - queries === 3, "the third rejection", 6_000);
-  await settle();
+  await rechecks();
+  expect(locks.queries - queries).toBe(3);
   expect(owner.snapshot().exitFailures).toBe(1);
+  expect(recheckClock.pending).toBe(0);
   locks.queryFailures = 0;
   await rechecks();
   expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
@@ -613,8 +923,8 @@ const draining = {
 async function soleMember(groups: MemoryGroups) {
   const only = groups.admit(1, "d", "new");
   const { request } = only.launch();
-  request.port.close();
-  return { only, agent: await startAgent(request) };
+  const { held } = withholdReports(groups.owner(only.group)!, only);
+  return { only, agent: await startAgent(request, held) };
 }
 
 test("the last exit proof releases a drained group without any snapshot() call", async () => {
@@ -647,12 +957,36 @@ test("a group whose last member stops busy returns its fixed backing once the ex
 
 test("a group whose last member never proves its exit keeps reporting its held backing", async () => {
   const { groups, retired } = fixedSource();
-  const { only } = await soleMember(groups);
-  only.stopRequested();
-  only.stopped();
-  await rechecks();
-  expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
-  expect(retired).toEqual([]);
+  const { only, agent } = await soleMember(groups);
+  try {
+    only.stopRequested();
+    only.stopped();
+    await rechecks();
+    expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
+    expect(retired).toEqual([]);
+  } finally {
+    // The owner re-checks until the exit is proven, so the case ends only once it is.
+    locks.exit(agent);
+    await until(() => retired.length === 1, "the backing retires with the exit's proof");
+  }
+});
+
+test("teardown waits out an exit whose owner lost the exit lock it held", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join();
+  op(busy.lease, GroupOp.GROW, 1);
+  const { exit } = busy.request.lifetime!;
+  stop(busy.lease);
+  // A guest takes the exit lock from the agent and lets it go, so the owner is granted it.
+  steal(exit);
+  await until(() => locks.holder(exit) === "page", "the owner holds the exit lock");
+  // A second guest takes it from the owner, which then holds no exit lock but still waits.
+  steal(exit);
+  await until(() => locks.holder(exit) === undefined, "the owner lost the exit lock");
+  expect(exiting(owner)).toBe(1);
+  await settleExitWaits();
+  expect(pendingExitWaits()).toEqual([]);
+  expect(exiting(owner)).toBe(0);
 });
 
 test("a refused exit-lock request is counted and keeps its pages withheld", async () => {
@@ -847,4 +1181,75 @@ test("a growable group's pre-growth buffer keeps its charge after the grown one 
   expect(groupCharges()).toEqual(["awaiting-collection"]);
   collect(before);
   expect(groupCharges()).toEqual([]);
+});
+
+// The process owner and the filesystem kernel wait on their Worker's lifetime for its whole
+// life, with the backstop deferred until a stop is requested or a grant hints at an exit.
+async function longLived() {
+  const anchors = new LifetimeAnchors(locks, "waffle-test-worker");
+  const client = await locks.as("worker", () => holdLifetimeArm(anchors.arm, () => false));
+  if (!client) throw new Error("The Worker did not hold its lifetime");
+  anchors.identify(client);
+  const outcome: { exited?: boolean } = {};
+  anchors.awaitExit(
+    () => (outcome.exited = true),
+    () => (outcome.exited = false),
+    false,
+  );
+  return { anchors, outcome };
+}
+
+/** A same-origin script takes the exit lock and keeps it, so no grant reaches the page. */
+function keepExitLock(anchors: LifetimeAnchors): void {
+  void locks.as("guest", () =>
+    locks.request(anchors.arm.exit, { steal: true }, () => new Promise(() => {})),
+  );
+}
+
+test("a live Worker's wait reads no proof until its stop is requested", async () => {
+  const { anchors, outcome } = await longLived();
+  const queries = locks.queries;
+  expect(recheckClock.pending).toBe(0);
+  await rechecks();
+  expect(locks.queries).toBe(queries);
+
+  keepExitLock(anchors);
+  locks.exit("worker");
+  anchors.expectExit();
+  expect(recheckClock.pending).toBe(1);
+  await rechecks();
+  await until(() => outcome.exited !== undefined, "the backstop proves the exit");
+  expect(outcome.exited).toBe(true);
+  expect(recheckClock.pending).toBe(0);
+});
+
+test("a grant whose check finds the Worker still live keeps re-reading the proof", async () => {
+  const { anchors, outcome } = await longLived();
+  // A forged hint: the page is granted the exit lock while the Worker still queues on its anchors.
+  await locks.as("guest", () => locks.request(anchors.arm.exit, { steal: true }, () => {}));
+  await until(() => locks.holder(anchors.arm.exit) === "page", "the page holds the exit lock");
+  const queries = locks.queries;
+  expect(recheckClock.pending).toBe(1);
+  await rechecks();
+  expect(locks.queries).toBeGreaterThan(queries);
+  expect(outcome.exited).toBeUndefined();
+
+  // The page keeps the exit lock, so the Worker's later exit sends no grant.
+  locks.exit("worker");
+  await rechecks();
+  await until(() => outcome.exited !== undefined, "the backstop proves the exit");
+  expect(outcome.exited).toBe(true);
+  expect(recheckClock.pending).toBe(0);
+});
+
+test("the production RECHECK_MS backstop timer proves an exit without a grant", async () => {
+  restoreRecheckClock?.();
+  restoreRecheckClock = undefined;
+  expect(RECHECK_MS).toBe(2000);
+  const { anchors, outcome } = await longLived();
+  keepExitLock(anchors);
+  locks.exit("worker");
+  anchors.expectExit();
+  await until(() => outcome.exited !== undefined, "the real backstop timer proves the exit");
+  expect(outcome.exited).toBe(true);
 });

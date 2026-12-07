@@ -97,10 +97,6 @@ const substitutions = [
   ["await mode(config, selected, environment)", "await mode(config, selected)"],
   ["signal?.throwIfAborted();", ""],
   [
-    'await waitFor(() => sockets.size === 0 && (relay?.tcp?.active ?? 0) === 0, "relay and target disposal", signal)',
-    'await waitFor(() => sockets.size === 0 && (relay?.tcp?.active ?? 0) === 0, "relay and target disposal")',
-  ],
-  [
     "const isolatedNetwork: RuntimeNetwork = { ...network, lookup: network.lookup, createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace) };",
     "const isolatedNetwork: RuntimeNetwork = { lookup: network.lookup, createHelper: ({ ring, fetch, hooks }) => new NetHelper(ring, fetch, hooks, isolatedNamespace) };",
   ],
@@ -164,13 +160,13 @@ export function networkParity(text: string, adapted: boolean): Record<string, st
         field === "params"
           ? [
               [
-                "origin: string, native: boolean, signal?: AbortSignal",
-                "origin: string, native: boolean",
+                "origin: string, webtransport: boolean, signal?: AbortSignal",
+                "origin: string, webtransport: boolean",
               ],
               ["signal?: AbortSignal", ""],
               [
-                "ready: () => boolean, label: string, signal?: AbortSignal",
-                "ready: () => boolean, label: string",
+                "ready: () => Promise<boolean>, label: string, signal?: AbortSignal",
+                "ready: () => Promise<boolean>, label: string",
               ],
             ].find(([actual]) => canonical(child) === canonical(parameters(actual!)))
           : undefined;
@@ -220,7 +216,7 @@ function requireAdaptations(statements: Node[]): void {
     relay = names.includes("networkRelayBrowserCases");
   if (
     names.includes("createRelayBrowserFixture") &&
-    occurrences(statements, canonical(source("signal?.throwIfAborted();")[0])) !== 9
+    occurrences(statements, canonical(source("signal?.throwIfAborted();")[0])) !== 7
   )
     throw new Error("Original relay fixture lost a cancellation acquisition boundary");
   if (!network && !relay) return;

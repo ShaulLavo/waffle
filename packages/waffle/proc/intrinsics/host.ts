@@ -10,6 +10,7 @@ import {
   typedArrayLength,
 } from "./core.ts";
 export { MessageChannelConstructor } from "./channels.ts";
+export const objectGetOwnPropertyDescriptor = descriptor;
 
 const noArguments: readonly unknown[] = [];
 const hostRealm = globalThis;
@@ -30,20 +31,26 @@ export function closePort(receiver: MessagePort): void {
 }
 
 export const atomicsOr = Atomics.or;
+export type WaitAsyncResult =
+  | { async: false; value: string }
+  | { async: true; value: Promise<string> };
 export const atomicsWaitAsync = (
   Atomics as unknown as {
-    waitAsync(
-      array: Int32Array,
-      index: number,
-      value: number,
-      timeout?: number,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+    waitAsync(array: Int32Array, index: number, value: number, timeout?: number): WaitAsyncResult;
   }
 ).waitAsync;
+export const hasAtomicsWaitAsync = typeof atomicsWaitAsync === "function";
+export function tryAtomicsWaitAsync(
+  array: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number,
+): WaitAsyncResult | null {
+  return hasAtomicsWaitAsync ? atomicsWaitAsync(array, index, value, timeout) : null;
+}
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
-export const objectHasOwn = Object.hasOwn;
 export const objectCreate = Object.create;
 export const objectEntries = Object.entries;
 export const objectValues = Object.values;
@@ -73,6 +80,18 @@ export function encodeUtf8Prefix(text: string, capacity: number): Uint8Array {
 export function decodeUtf8(bytes: Uint8Array): string {
   return apply(utf8DecodeMethod, utf8Decoder, [bytes]);
 }
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** Throws a TypeError on ill-formed UTF-8 instead of substituting U+FFFD. */
+export function decodeUtf8Strict(bytes: Uint8Array): string {
+  return apply(utf8DecodeMethod, strictUtf8Decoder, [bytes]);
+}
+const stringIsWellFormedMethod = (String.prototype as unknown as { isWellFormed(): boolean })
+  .isWellFormed;
+/** False for a string holding a lone surrogate, which has no UTF-8 encoding. */
+export function stringIsWellFormed(value: string): boolean {
+  return apply(stringIsWellFormedMethod, value, noArguments);
+}
+export const arrayIsArray = Array.isArray;
 
 const prototype = objectGetPrototypeOf(Int32ArrayConstructor.prototype);
 type TypedArray = Parameters<typeof typedArrayBuffer>[0];
@@ -154,7 +173,6 @@ export function isBigInt64Array(value: unknown): value is BigInt64Array {
   return apply(tagGetter, value, noArguments) === "BigInt64Array";
 }
 
-export const BigIntConstructor = BigInt;
 const bigintToStringMethod = BigInt.prototype.toString;
 export function bigintToString(value: bigint, radix = 10): string {
   return apply(bigintToStringMethod, value, [radix]);
@@ -213,6 +231,19 @@ export function dataViewSetInt32(
   littleEndian = false,
 ): void {
   apply(setInt32, view, [offset, value, littleEndian]);
+}
+const getFloat64 = DataView.prototype.getFloat64;
+const setFloat64 = DataView.prototype.setFloat64;
+export function dataViewGetFloat64(view: DataView, offset: number, littleEndian = false): number {
+  return apply(getFloat64, view, [offset, littleEndian]);
+}
+export function dataViewSetFloat64(
+  view: DataView,
+  offset: number,
+  value: number,
+  littleEndian = false,
+): void {
+  apply(setFloat64, view, [offset, value, littleEndian]);
 }
 export function dataViewGetBigUint64(view: DataView, offset: number, littleEndian = false): bigint {
   return apply(getBigUint64, view, [offset, littleEndian]);
@@ -291,7 +322,6 @@ const arrayBufferByteLength = (buffer: ArrayBuffer): number =>
   apply(arrayBufferByteLengthGetter, buffer, noArguments);
 export const ArrayBufferConstructor = ArrayBuffer;
 export const RangeErrorConstructor = RangeError;
-export const symbolIterator: typeof Symbol.iterator = Symbol.iterator;
 /** The native byte length of a genuine non-shared ArrayBuffer, or undefined for anything else. */
 export function arrayBufferLength(value: unknown): number | undefined {
   try {
@@ -348,10 +378,19 @@ export const wasmModuleImports = WebAssembly.Module.imports;
 
 export const PromiseConstructor = Promise;
 const abortedGetter = descriptor(AbortSignal.prototype, "aborted")!.get!;
+const reasonGetter = descriptor(AbortSignal.prototype, "reason")!.get!;
+const messageEventDataGetter =
+  typeof MessageEvent === "function" ? descriptor(MessageEvent.prototype, "data")?.get : undefined;
 const eventAdd = EventTarget.prototype.addEventListener;
 const eventRemove = EventTarget.prototype.removeEventListener;
 export function abortSignalAborted(signal: AbortSignal): boolean {
   return apply(abortedGetter, signal, noArguments);
+}
+export function abortSignalReason(signal: AbortSignal): unknown {
+  return apply(reasonGetter, signal, noArguments);
+}
+export function messageEventData(event: MessageEvent): unknown {
+  return messageEventDataGetter ? apply(messageEventDataGetter, event, noArguments) : undefined;
 }
 export function listenAbort(signal: AbortSignal, listener: () => void): void {
   apply(eventAdd, signal, ["abort", listener]);
@@ -371,11 +410,11 @@ export const atomicsWaitAsyncBigInt = (
       array: BigInt64Array,
       index: number,
       value: bigint,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+      timeout?: number,
+    ): WaitAsyncResult;
   }
 ).waitAsync;
 
-type WaitAsyncResult = { async: false; value: string } | { async: true; value: Promise<string> };
 const LONGEST_TIMER_MS = 0x7fffffff;
 // The backstop fires just after the native deadline, so the native timeout normally wins.
 const BACKSTOP_GRACE_MS = 2;

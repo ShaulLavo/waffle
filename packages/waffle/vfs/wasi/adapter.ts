@@ -1,16 +1,12 @@
 import {
   FilesystemError,
-  LOCK_NB,
-  F_RDLCK,
-  F_WRLCK,
-  F_UNLCK,
   PROBE_PATH_LIMIT,
   permissionsFor,
   type CooperativePathLease,
   type CooperativeResolveOptions,
+  type DescriptorControl,
   type DirectoryEntry,
   type FileHandle,
-  type FileLockConflict,
   type FileLockSystem,
   type FilePermissions,
   type FileStat,
@@ -18,25 +14,21 @@ import {
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
+  type CreateIntent,
   type RetainIntent,
   type SocketBinding,
-  type WatchBatch,
-  type WatchDrainResult,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { validateMachineId } from "../../core/devices.js";
-import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
-import { Errno } from "../errno.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import type {
-  SerializedGuestWatchBatch,
-  SerializedGuestWatchEntry,
-} from "../transport/kernel-ops-wasi-ext.js";
 import {
-  FcntlLockCmd,
-  LaneState,
+  FcntlFdCmd,
+  FtruncateFlagBit,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
   ProbeStatus,
@@ -44,19 +36,17 @@ import {
   ReplyFlagBit,
   StatFlagBit,
   VfsOpcode,
-  WORD_OWNER_EPOCH,
-  WORD_STATE,
-  WORD_WATCH_CELLS_BASE,
 } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
 import {
   canonical,
   copyChunksPrefix,
   copySliceIntoChunks,
-  decodeFlockOp,
-  decodeRangeLockType,
+  createVfsDescriptorControl,
+  createVfsLockAdapter,
+  createVfsWatchAdapter,
+  encodeIntentOpenFlags,
   joinRel,
-  lockErrno,
   mapErrno,
   preopenPath,
   pushDirent,
@@ -81,6 +71,7 @@ const MAX_CACHED_FILE_BYTES = 64 * 1024;
 const MAX_FILE_CONTENT_CACHE_BYTES = 4 * 1024 * 1024;
 const MAX_READDIR_CACHE = 128;
 const MAX_PATH_STR_CACHE = 1024;
+const CWD_HANDLE: FileHandle = -1;
 const DOT = new Uint8Array([46]);
 const DOT_DOT = new Uint8Array([46, 46]);
 
@@ -88,6 +79,7 @@ type HandleRecord =
   | {
       kind: "open";
       fd: number;
+      slotIncarnation?: number;
       refCount: number;
       nodeKind: FileStat["kind"];
       cachedStat?: PathStat;
@@ -124,9 +116,19 @@ export interface VfsWasiFileSystemOptions {
  * batched `probe`, transient lookup handles (0 FDs opened for `stat`/`unlink`/`rename`), and
  * genuine kernel OFDs promoted on `retain()`/`create()`.
  */
+/**
+ * Preview 1 creation carries no mode, so it asks for a private file or directory. A stock-linked
+ * `mkstemp` or `mkdtemp` relies on this to get the 0600 or 0700 POSIX promises.
+ * `runtime_fs.path_open_mode` and `path_create_directory_mode` ask another mode (docs/host-abi.md).
+ */
+const PREVIEW1_FILE_MODE = 0o600;
+const PREVIEW1_DIRECTORY_MODE = 0o700;
+
 export class VfsWasiFileSystem implements FileSystem {
+  readonly cwdHandle: FileHandle = CWD_HANDLE;
   readonly locks: FileLockSystem;
   readonly watches: WatchFileSystem;
+  readonly descriptorControl: DescriptorControl;
   readonly machineId: string | undefined;
   private readonly handles = new Map<FileHandle, HandleRecord>();
   private readonly preopens = new Map<string, FileHandle>();
@@ -153,8 +155,76 @@ export class VfsWasiFileSystem implements FileSystem {
   ) {
     this.machineId =
       options.machineId === undefined ? undefined : validateMachineId(options.machineId);
-    this.locks = this.createLockAdapter();
-    this.watches = this.createWatchAdapter();
+    const lookupOpenFd = (handle: FileHandle): number | null => {
+      const rec = this.handles.get(handle);
+      return rec?.kind === "open" ? rec.fd : null;
+    };
+    this.locks = createVfsLockAdapter(
+      this.client,
+      (handle) => this.requireOpenFd(handle),
+      lookupOpenFd,
+    );
+    this.descriptorControl = createVfsDescriptorControl(this.client, {
+      inspectOpenHandle: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind !== "open") return undefined;
+        return {
+          fd: rec.fd,
+          nodeKind: rec.nodeKind,
+          refCount: rec.refCount,
+          slotIncarnation: rec.slotIncarnation,
+        };
+      },
+      retainOpenHandle: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind === "open") rec.refCount++;
+      },
+      releaseOpenHandle: (handle) => this.release(handle),
+      adoptDuplicatedFd: (fd, nodeKind) => this.registerOpen(this.adoptFd(fd), nodeKind, 1),
+      replaceAfterDup2: (dstHandle, newFd, nodeKind) => {
+        const prev = this.handles.get(dstHandle);
+        if (prev?.kind === "open") {
+          this.dropIncarnationCaches(prev.fd);
+          this.handles.delete(dstHandle);
+        }
+        return this.registerOpen(this.adoptFd(newFd), nodeKind, 1);
+      },
+    });
+    this.watches = createVfsWatchAdapter(this.client, (handle) => this.requireOpenFd(handle));
+    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++);
+  }
+
+  chdir(path: string): number {
+    if (!canonical(path)) return 28;
+    try {
+      this.client.chdirSync(encodePathBytes(path));
+    } catch (err) {
+      return mapErrno(err);
+    }
+    this.dropIncarnationCaches(CWD_HANDLE);
+    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++);
+    return 0;
+  }
+
+  fchdir(handle: FileHandle): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return 8;
+    try {
+      this.client.fchdirSync(fd);
+    } catch (err) {
+      return mapErrno(err);
+    }
+    this.dropIncarnationCaches(CWD_HANDLE);
+    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++);
+    return 0;
+  }
+
+  getcwd(): string | number {
+    try {
+      return decodePathBytes(this.client.getcwdSync());
+    } catch (err) {
+      return mapErrno(err);
+    }
   }
 
   preopen(path: string): FileHandle {
@@ -206,25 +276,41 @@ export class VfsWasiFileSystem implements FileSystem {
   async readAsync(
     handle: FileHandle,
     count: number,
-    offset: number,
+    offset?: number,
     client: VfsGuestClient = this.client,
   ): Promise<Uint8Array> {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
     const buf = new Uint8Array(Math.max(0, count));
-    const n = await client.readv(fd, [buf], BigInt(offset));
+    const n = await client.readv(fd, [buf], offset !== undefined ? BigInt(offset) : undefined);
     return n === buf.byteLength ? buf : buf.subarray(0, n);
   }
 
   async writeAsync(
     handle: FileHandle,
     bytes: Uint8Array,
-    offset: number,
+    offset?: number,
     client: VfsGuestClient = this.client,
   ): Promise<number> {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    return client.writev(fd, [bytes], BigInt(offset));
+    return client.writev(fd, [bytes], offset !== undefined ? BigInt(offset) : undefined);
+  }
+
+  async seekAsync(
+    handle: FileHandle,
+    offset: bigint,
+    whence: "set" | "current" | "end",
+    client: VfsGuestClient = this.client,
+  ): Promise<bigint> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    try {
+      return await client.seek(fd, offset, whence);
+    } catch (err) {
+      if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno));
+      throw err;
+    }
   }
 
   async appendAsync(
@@ -260,6 +346,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 1,
         nodeKind: "directory",
         cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -271,11 +358,25 @@ export class VfsWasiFileSystem implements FileSystem {
     this.handles.set(handle, {
       kind: "open",
       fd,
+      slotIncarnation: this.slotIncarnationFor(fd),
       refCount: 1,
       nodeKind: pathStatToFileStat(rec.stat).kind,
       cachedStat: rec.stat,
       cachedEpoch: rec.epoch,
     });
+  }
+
+  reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    const flags = OpenFlagBit.EMPTY_PATH | encodeIntentOpenFlags(intent?.access ?? "read", intent);
+    let reply = this.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(fd), 0n, 0n);
+    if (reply.errno === Errno.EACCES && intent?.access === undefined) {
+      const writeFlags = (flags & ~OpenFlagBit.READ) | OpenFlagBit.WRITE;
+      reply = this.client.invokeSync(VfsOpcode.OPENAT, writeFlags, BigInt(fd), 0n, 0n);
+    }
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return this.registerOpen(this.adoptFd(Number(reply.res)), "file");
   }
 
   release(handle: FileHandle): void {
@@ -288,7 +389,7 @@ export class VfsWasiFileSystem implements FileSystem {
     rec.refCount--;
     if (rec.refCount > 0) return;
     this.handles.delete(handle);
-    this.closeKernelFd(rec.fd);
+    this.closeKernelFd(rec.fd, rec.slotIncarnation);
   }
 
   resolve(
@@ -470,6 +571,12 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   stat(handle: FileHandle): FileStat {
+    if (handle === CWD_HANDLE) {
+      const res = this.statAtCached(CWD_HANDLE, ".", true, true);
+      if (typeof res === "number") throw new FilesystemError(res);
+      if (res.kind === "enoent") throw new FilesystemError(44);
+      return pathStatToFileStat(res.stat);
+    }
     const rec = this.handles.get(handle);
     if (!rec) throw new FilesystemError(8, "Invalid file handle");
     if (rec.kind === "transient") return pathStatToFileStat(this.refreshTransientStat(rec));
@@ -508,6 +615,23 @@ export class VfsWasiFileSystem implements FileSystem {
     return permissionsFor(st.kind, st.mode ?? 0o644);
   }
 
+  access(
+    directory: FileHandle,
+    path: string,
+    amode: number,
+    follow = true,
+    rooted = false,
+  ): { readonly errno: number; readonly isDirectory?: boolean } {
+    if (path.startsWith("/")) return { errno: 63 };
+    if (!canonical(path)) return { errno: 28 };
+    if (!Number.isInteger(amode) || (amode & ~7) !== 0) return { errno: 28 };
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) return { errno: 8 };
+    const result = this.client.accessAtSync(dirFd, encodePathBytes(path), amode, follow, rooted);
+    if (result.errno !== 0) return { errno: posixToWasiErrno(result.errno) };
+    return { errno: 0, isDirectory: result.isDirectory };
+  }
+
   setMode(handle: FileHandle, mode: number): number {
     if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) return 28;
     const rec = this.handles.get(handle);
@@ -536,6 +660,10 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
+  umask(mask: number): number {
+    return this.client.umaskSync(mask);
+  }
+
   private unsupportedMode(handle: FileHandle, mode: number): number {
     if ((mode & 0o6000) !== 0) return 58;
     if ((mode & 0o1000) === 0) return 0;
@@ -547,31 +675,44 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  read(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     const rec = this.handles.get(handle);
     if (!rec) return -8;
     const fd = rec.kind === "open" ? rec.fd : this.requireOpenFd(handle);
     if (fd === null) return -this.unopenedErrno(handle);
-    if (rec.kind === "open" && rec.nodeKind === "file" && rec.cachedStat) {
-      const epoch = this.syncCacheEpoch();
-      if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.cachedEpoch === epoch) {
-        const fileSize = Number(rec.cachedStat.size);
-        if (offset >= fileSize) return 0;
-        const contentKey = `${rec.cachedStat.dev}:${rec.cachedStat.ino}`;
-        const cached = this.fileContentCache.get(contentKey);
-        if (cached && this.client.currentNamespaceEpoch === epoch) {
-          return copySliceIntoChunks(cached, offset, chunks);
-        }
-        if (offset === 0 && fileSize > 0 && fileSize <= MAX_CACHED_FILE_BYTES) {
-          return this.readAndCacheSmallFile(fd, chunks, fileSize, contentKey, epoch);
-        }
-      }
+    // Bypass fileContentCache for sequential reads so the kernel OFD cursor advances.
+    if (offset !== undefined && rec.kind === "open" && rec.nodeKind === "file" && rec.cachedStat) {
+      const cached = this.tryCachedPositionedRead(rec, fd, chunks, offset);
+      if (cached !== undefined) return cached;
     }
     try {
-      return this.client.readvSync(fd, chunks, BigInt(offset));
+      return this.client.readvSync(fd, chunks, offset !== undefined ? BigInt(offset) : undefined);
     } catch (err) {
       return -mapErrno(err);
     }
+  }
+
+  private tryCachedPositionedRead(
+    rec: Extract<HandleRecord, { kind: "open" }>,
+    fd: number,
+    chunks: readonly Uint8Array[],
+    offset: number,
+  ): number | undefined {
+    const cachedStat = rec.cachedStat;
+    if (!cachedStat) return undefined;
+    const epoch = this.syncCacheEpoch();
+    if (epoch === NAMESPACE_EPOCH_DISABLED || rec.cachedEpoch !== epoch) return undefined;
+    const fileSize = Number(cachedStat.size);
+    if (offset >= fileSize) return 0;
+    const contentKey = `${cachedStat.dev}:${cachedStat.ino}`;
+    const cached = this.fileContentCache.get(contentKey);
+    if (cached && this.client.currentNamespaceEpoch === epoch) {
+      return copySliceIntoChunks(cached, offset, chunks);
+    }
+    if (offset === 0 && fileSize > 0 && fileSize <= MAX_CACHED_FILE_BYTES) {
+      return this.readAndCacheSmallFile(fd, chunks, fileSize, contentKey, epoch);
+    }
+    return undefined;
   }
 
   private readAndCacheSmallFile(
@@ -615,13 +756,55 @@ export class VfsWasiFileSystem implements FileSystem {
     this.fileContentCacheBytes += bytes.byteLength;
   }
 
-  write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     const fd = this.requireOpenFd(handle);
     if (fd === null) return -this.unopenedErrno(handle);
     try {
-      return this.client.writevSync(fd, chunks, BigInt(offset));
+      return this.client.writevSync(fd, chunks, offset !== undefined ? BigInt(offset) : undefined);
     } catch (err) {
       return -mapErrno(err);
+    }
+  }
+
+  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(this.unopenedErrno(handle));
+    try {
+      return this.client.seekSync(fd, offset, whence);
+    } catch (err) {
+      throw new FilesystemError(mapErrno(err));
+    }
+  }
+
+  getFileFlags(handle: FileHandle): number | undefined {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return undefined;
+    const slot = this.client.readSlot(fd);
+    if (slot !== undefined) {
+      return (slot.append ? FDFLAG_APPEND : 0) | (slot.nonBlock ? FDFLAG_NONBLOCK : 0);
+    }
+    try {
+      const raw = Number(this.client.fcntlFdSync(fd, FcntlFdCmd.F_GETFL, 0n));
+      return (
+        ((raw & STATUS_FLAG_APPEND) !== 0 ? FDFLAG_APPEND : 0) |
+        ((raw & STATUS_FLAG_NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0)
+      );
+    } catch (err) {
+      throw new FilesystemError(mapErrno(err));
+    }
+  }
+
+  setFileFlags(handle: FileHandle, flags: number): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return this.unopenedErrno(handle);
+    let statusFlags = 0;
+    if ((flags & FDFLAG_APPEND) !== 0) statusFlags |= STATUS_FLAG_APPEND;
+    if ((flags & FDFLAG_NONBLOCK) !== 0) statusFlags |= STATUS_FLAG_NONBLOCK;
+    try {
+      this.client.fcntlFdSync(fd, FcntlFdCmd.F_SETFL, BigInt(statusFlags));
+      return 0;
+    } catch (err) {
+      return mapErrno(err);
     }
   }
 
@@ -638,7 +821,7 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  tryWrite(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  tryWrite(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     return this.write(handle, chunks, offset);
   }
 
@@ -653,16 +836,12 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (this.unopenedErrno(handle) === 60) return 60;
-    const perms = this.permissions(handle);
-    if (perms && (perms.accessSupported & 2) !== 0 && (perms.access & 2) === 0) return 2;
-    if (!truncate) {
-      const current = this.stat(handle).size;
-      if (size <= current) return 0;
-    }
+    const growFlag = truncate ? 0 : FtruncateFlagBit.GROW_ONLY;
+    // An open description carries its own access: the kernel decides from it, not from the mode.
     if (rec.kind === "open") {
       const reply = this.client.invokeSync(
         VfsOpcode.FTRUNCATE,
-        0,
+        growFlag,
         BigInt(rec.fd),
         BigInt(size),
         0n,
@@ -672,7 +851,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
     const reply = this.client.invokeSync(
       VfsOpcode.TRUNCATE_AT,
-      rec.rooted ? StatFlagBit.ROOTED : 0,
+      (rec.rooted ? FtruncateFlagBit.ROOTED : 0) | growFlag,
       BigInt(rec.dirFd),
       BigInt(size),
       0n,
@@ -692,7 +871,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (rec.kind === "open") {
-      const flags = (atime !== null ? 1 : 0) | (mtime !== null ? 2 : 0);
+      const flags = (atime !== null ? 1 : 0) | (mtime !== null ? 2 : 0) | 4;
       const reply = this.client.invokeSync(
         VfsOpcode.FUTIMENS,
         flags,
@@ -707,7 +886,8 @@ export class VfsWasiFileSystem implements FileSystem {
       (rec.kind === "transient" && rec.follow ? StatFlagBit.FOLLOW : 0) |
       (rec.rooted ? StatFlagBit.ROOTED : 0) |
       (atime !== null ? 1 << 2 : 0) |
-      (mtime !== null ? 1 << 3 : 0);
+      (mtime !== null ? 1 << 3 : 0) |
+      (1 << 4);
     const reply = this.client.invokeSync(
       VfsOpcode.SET_TIMES_AT,
       flags,
@@ -783,7 +963,8 @@ export class VfsWasiFileSystem implements FileSystem {
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive = false,
-    intent?: RetainIntent,
+    intent?: CreateIntent,
+    mode?: number,
   ): FileHandle | { error: number } {
     if (!canonical(path.name)) return { error: 28 };
     // Like mknod(S_IFSOCK): only an exclusive create names a socket, and an existing entry is EEXIST.
@@ -795,7 +976,7 @@ export class VfsWasiFileSystem implements FileSystem {
         VfsOpcode.MKDIR_AT,
         loc.rooted ? StatFlagBit.ROOTED : 0,
         BigInt(loc.dirFd),
-        BigInt(0o700),
+        BigInt((mode ?? PREVIEW1_DIRECTORY_MODE) & 0o7777),
         0n,
         encodePathBytes(loc.relPath),
       );
@@ -844,20 +1025,18 @@ export class VfsWasiFileSystem implements FileSystem {
       });
     }
     // The later retain only counts a reference, so this open carries the caller's access and flags.
-    const access = intent?.access ?? "readwrite";
     const flags =
-      (access === "write" ? 0 : OpenFlagBit.READ) |
-      (access === "read" ? 0 : OpenFlagBit.WRITE) |
+      encodeIntentOpenFlags(intent?.access ?? "readwrite", intent) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
-      (loc.rooted ? OpenFlagBit.ROOTED : 0) |
-      (intent?.sync ? OpenFlagBit.SYNC : 0) |
-      (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);
+      (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
+      (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
+      (loc.rooted ? OpenFlagBit.ROOTED : 0);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       flags,
       BigInt(loc.dirFd),
-      BigInt(0o600),
+      BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777),
       0n,
       encodePathBytes(loc.relPath),
     );
@@ -1036,6 +1215,7 @@ export class VfsWasiFileSystem implements FileSystem {
     this.handles.set(handle, {
       kind: "open",
       fd,
+      slotIncarnation: this.slotIncarnationFor(fd),
       refCount,
       nodeKind,
       cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -1060,7 +1240,7 @@ export class VfsWasiFileSystem implements FileSystem {
         this.handles.delete(oldest);
       } else if (existing.refCount === 0) {
         this.handles.delete(oldest);
-        this.closeKernelFd(existing.fd);
+        this.closeKernelFd(existing.fd, existing.slotIncarnation);
       }
     }
   }
@@ -1084,6 +1264,7 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   private requireDirFd(handle: FileHandle): number | null {
+    if (handle === CWD_HANDLE) return CWD_HANDLE;
     const rec = this.handles.get(handle);
     if (!rec) return null;
     if (rec.kind === "open") return rec.fd;
@@ -1096,6 +1277,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 0,
         nodeKind: "directory",
         cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -1112,6 +1294,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.handles.set(handle, {
         kind: "open",
         fd,
+        slotIncarnation: this.slotIncarnationFor(fd),
         refCount: 0,
         nodeKind: "directory",
         cachedStat: rec.stat,
@@ -1174,6 +1357,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const options = {
       noFollow: !follow,
       rooted,
+      append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
     };
@@ -1193,6 +1377,7 @@ export class VfsWasiFileSystem implements FileSystem {
       readonly directory?: boolean;
       readonly noFollow?: boolean;
       readonly rooted?: boolean;
+      readonly append?: boolean;
       readonly sync?: boolean;
       readonly nonblock?: boolean;
     },
@@ -1204,6 +1389,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (options.directory) flags |= OpenFlagBit.DIRECTORY;
     if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
     if (options.rooted) flags |= OpenFlagBit.ROOTED;
+    if (options.append) flags |= OpenFlagBit.APPEND;
     if (options.sync) flags |= OpenFlagBit.SYNC;
     if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
     const reply = this.client.invokeSync(
@@ -1218,28 +1404,36 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.adoptFd(Number(reply.res));
   }
 
+  private slotIncarnationFor(fd: number): number | undefined {
+    const inc = this.client.readSlot(fd)?.slotIncarnation;
+    return inc !== undefined && inc !== 0 ? inc : undefined;
+  }
+
   /** A descriptor the kernel just handed out starts a new incarnation. */
   private adoptFd(fd: number): number {
     this.incarnations.set(fd, this.nextIncarnation++);
     return fd;
   }
 
-  /** Close a kernel descriptor and drop every cache entry its incarnation scoped. */
-  private closeKernelFd(fd: number): void {
+  private dropIncarnationCaches(fd: number): void {
     const scope = this.incarnations.get(fd);
     this.incarnations.delete(fd);
-    if (scope !== undefined) {
-      this.statCache.drop(scope);
-      this.probeCache.drop(scope);
-      this.realpathCache.drop(scope);
-      this.readlinkCache.drop(scope);
-      this.readdirCache.delete(scope);
-      this.dirCursors.delete(scope);
-    }
+    if (scope === undefined) return;
+    this.statCache.drop(scope);
+    this.probeCache.drop(scope);
+    this.realpathCache.drop(scope);
+    this.readlinkCache.drop(scope);
+    this.readdirCache.delete(scope);
+    this.dirCursors.delete(scope);
+  }
+
+  /** Close a kernel descriptor (guarded by its slot incarnation) and drop its scoped caches. */
+  private closeKernelFd(fd: number, expectedIncarnation?: number): void {
+    this.dropIncarnationCaches(fd);
     try {
-      this.client.closeFdSync(fd);
+      this.client.closeFdSync(fd, expectedIncarnation);
     } catch {
-      // Best-effort cleanup on close
+      // Best-effort cleanup on close (EBADF if already closed/replaced, or lane revoked).
     }
   }
 
@@ -1386,151 +1580,4 @@ export class VfsWasiFileSystem implements FileSystem {
     const hasMore = (reply.res & (1n << 32n)) !== 0n;
     return { entries: decodeDirectoryEntries(reply.payload), hasMore };
   }
-
-  private createLockAdapter(): FileLockSystem {
-    return {
-      flock: (handle, _ofdId, operation, control) => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const mode = decodeFlockOp(operation);
-        if (!mode) return 28;
-        try {
-          this.client.flockSync(fd, mode, (operation & LOCK_NB) !== 0, control);
-          return 0;
-        } catch (err) {
-          return lockErrno(err);
-        }
-      },
-      setRangeLock: (handle, ofdId, _pid, range, blocking, control) => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const type = decodeRangeLockType(range.type);
-        if (!type) return 28;
-        try {
-          this.client.fcntlLockSync(fd, {
-            style: ofdId ? "ofd" : "posix",
-            type,
-            start: BigInt(range.start),
-            length: BigInt(range.len),
-            wait: blocking,
-            ...(control ? { control } : {}),
-          });
-          return 0;
-        } catch (err) {
-          return lockErrno(err);
-        }
-      },
-      getRangeLock: (handle, ofdId, range): FileLockConflict | number => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const type = decodeRangeLockType(range.type);
-        if (!type || type === "unlock") return 28;
-        const cmd = ofdId ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
-        const modeCode = type === "exclusive" ? 2 : 1;
-        const reply = this.client.invokeSync(
-          VfsOpcode.FCNTL_LOCK,
-          cmd | (modeCode << 8),
-          BigInt(fd),
-          BigInt(range.start),
-          BigInt(range.len),
-        );
-        if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
-        if (reply.res === 0n || reply.payload.byteLength < 24) {
-          return { type: F_UNLCK, pid: 0, start: range.start, len: range.len };
-        }
-        const v = new DataView(reply.payload.buffer, reply.payload.byteOffset, 24);
-        return {
-          type: v.getInt32(0, true) === 2 ? F_WRLCK : F_RDLCK,
-          pid: v.getInt32(4, true),
-          start: Number(v.getBigInt64(8, true)),
-          len: Number(v.getBigInt64(16, true)),
-        };
-      },
-      releaseOfd: () => {},
-      // POSIX close semantics: closing any descriptor drops the process's record locks on the
-      // inode, even when a WASI dup keeps the shared kernel descriptor open.
-      releasePosix: (handle) => {
-        const rec = this.handles.get(handle);
-        if (rec?.kind !== "open") return;
-        try {
-          this.client.fcntlLockSync(rec.fd, { style: "posix", type: "unlock" });
-        } catch {
-          // A closed lane or exited process has already released them in the kernel.
-        }
-      },
-    };
-  }
-
-  private createWatchAdapter(): WatchFileSystem {
-    const cells = new Int32Array(this.client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4);
-    const ctrl = this.client.view.ctrl;
-    const ownerEpoch = this.client.ownerEpoch;
-    const decoder = new TextDecoder();
-    const read = (id: number): WatchBatch => {
-      const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
-      if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-      return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
-    };
-    // An event too large for a drain page alone is fetched with that watch's own WATCH_READ.
-    const drainEntry = (entry: SerializedGuestWatchEntry): WatchDrainResult["entries"][number] => {
-      if (entry.kind !== "read") return { id: entry.id, batch: decodeWatchBatch(entry) };
-      try {
-        return { id: entry.id, batch: read(entry.id) };
-      } catch (error) {
-        if (!(error instanceof FilesystemError)) throw error;
-        return { id: entry.id, errno: error.errno };
-      }
-    };
-    return {
-      cells,
-      // Readiness runs between guest code; captured intrinsics keep a guest that replaced
-      // `Atomics.load` from faking or breaking revocation.
-      get revoked() {
-        return (
-          atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== ownerEpoch ||
-          atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST
-        );
-      },
-      open: (handle, recursive, group) => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) throw new FilesystemError(8, "Invalid watch directory handle");
-        const reply = this.client.invokeSync(
-          VfsOpcode.WATCH_OPEN,
-          recursive ? 1 : 0,
-          BigInt(fd),
-          BigInt(group),
-          0n,
-        );
-        if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        return Number(reply.res);
-      },
-      read,
-      // One kernel call returns only the group's ready watches, however many are open.
-      drain: (group): WatchDrainResult => {
-        const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, BigInt(group), 0n, 0n);
-        if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
-        return {
-          more: reply.res === 1n,
-          entries: entries.map(drainEntry),
-        };
-      },
-      close: (id) => {
-        this.client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);
-      },
-    };
-  }
-}
-
-function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
-  if (raw.kind === "overflow") return { kind: "overflow", events: [] };
-  if (raw.kind === "closed") return { kind: "closed", events: [] };
-  return {
-    kind: "events",
-    events: raw.events.map((event) => ({
-      type: event.type,
-      id: BigInt(event.id),
-      name: event.name,
-    })),
-  };
 }

@@ -1,9 +1,12 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { admissionControl, releaseSection } from "./fixtures/thread-admission-control.js";
 import { awaitObservationBarrier } from "./fixtures/process-observation-controls.js";
 import { captureProcessObserver } from "../proc/observation.js";
 import { ProcessError, ProcessErrno } from "../proc/types.js";
 import { readOutcome } from "../proc/outcome.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore(afterEach);
 
 test("directory denial precedes Worker acquisition while an owned child retirement is incomplete", async () => {
   const f = await admissionControl(4);

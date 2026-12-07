@@ -1,8 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import type { ProcessContext, SpawnRequest } from "../proc/index.js";
 type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -10,19 +13,18 @@ const { controlLoad, controlStore, controlExchange } =
   isolated.load<typeof import("../proc/control.js")>("control");
 const {
   ExecutableRegistry,
-  FirstSpawnStub,
   createWorkerProcessTransport,
   workerProcessState,
   ProcessIdentityAllocator,
   ProcessSupervisor,
+  ProcessError,
+  ProcessErrno,
   Signal,
   SignalDisposition,
   SIGNAL_PENDING,
   createSignalState,
   signalDisposition,
   setSignalDisposition,
-  publishSignal,
-  requestSignal,
   takeSignal,
   outcomeWord,
   claimOutcome,
@@ -30,6 +32,14 @@ const {
 
 const { reserveDirectoryProcess } =
   isolated.load<typeof import("../proc/directory.js")>("directory");
+const {
+  SignalMaskHow,
+  changeSignalMask,
+  signalMask,
+  blockedPendingSignals,
+  publishSignal,
+  requestSignal,
+} = isolated.load<typeof import("../proc/signals.js")>("signals");
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 function deferred<T>() {
@@ -139,76 +149,6 @@ test("registry shares concurrent compilation by loader, not executable name or a
   expect((await a).module).toBe(module);
   expect((await b).adapter).toBe("other");
   expect(loads).toBe(1);
-});
-
-test("first-spawn returns and retains arbitrary descriptor references before activation", async () => {
-  const { supervisor, root, contexts } = fixture();
-  let closed = 0;
-  const descriptors = supervisor.get(root)!.image.descriptors;
-  const fd = descriptors.open({ kind: "directory", handle: 42 }, 7n, 3n, () => closed++);
-  const activation = deferred<ProcessSupervisor>();
-  let activations = 0;
-  const stub = new FirstSpawnStub({
-    reserve: (parent, spec) => supervisor.reserveSpawn(parent, spec),
-    activate: () => {
-      activations++;
-      return activation.promise;
-    },
-    fail: (pid, error) => supervisor.failStart(pid, error),
-  });
-  const pid = stub.spawn(root, request({ fds: [{ child: 9, parent: fd }] }));
-  descriptors.close(fd);
-  expect(supervisor.wait(root, pid)).toBeNull();
-  expect(closed).toBe(0);
-  expect(contexts.size).toBe(0);
-  let unrelatedTask = false;
-  await new Promise<void>((resolve) =>
-    setTimeout(() => {
-      unrelatedTask = true;
-      resolve();
-    }, 0),
-  );
-  expect(unrelatedTask).toBe(true);
-  expect(contexts.size).toBe(0);
-  const sibling = stub.spawn(root, request());
-  activation.resolve(supervisor);
-  await stub.activated();
-  await supervisor.start(pid);
-  await supervisor.start(sibling);
-  expect(activations).toBe(1);
-  expect(contexts.get(pid)!.descriptors.get(9)!.resource).toEqual({
-    kind: "directory",
-    handle: 42,
-  });
-  contexts.get(pid)!.exit(3);
-  contexts.get(sibling)!.exit(0);
-  expect(await supervisor.waitForExit(root, pid)).toEqual({ kind: "exited", code: 3, status: 3 });
-  expect(closed).toBe(1);
-});
-
-test("activation rejection records EIO for every reserved child and releases fds", async () => {
-  const { supervisor, root } = fixture();
-  const stub = new FirstSpawnStub({
-    reserve: (parent, spec) => supervisor.reserveSpawn(parent, spec),
-    activate: async () => {
-      throw new Error("chunk unavailable");
-    },
-    fail: (pid, error) => supervisor.failStart(pid, error),
-  });
-  const a = stub.spawn(root, request()),
-    b = stub.spawn(root, request());
-  expect(await supervisor.waitForExit(root, a)).toEqual({
-    kind: "start-failed",
-    code: 5,
-    error: "EIO",
-    status: null,
-  });
-  expect(await supervisor.waitForExit(root, b)).toEqual({
-    kind: "start-failed",
-    code: 5,
-    error: "EIO",
-    status: null,
-  });
 });
 
 test("missing and unrunnable executables retain distinct typed start failures", async () => {
@@ -996,6 +936,28 @@ test("adopted signal state is not reset and children start with independent defa
   supervisor.dispose();
 });
 
+test("ordinary reservation rejects supplied signal state with pending deliveries before mutating it", () => {
+  const { supervisor, root, contexts } = fixture();
+  const state = createSignalState();
+  const termBit = 1n << BigInt(Signal.SIGTERM - 1);
+  changeSignalMask(state, SignalMaskHow.BLOCK, termBit);
+  expect(publishSignal(state, Signal.SIGTERM)).toBe("blocked");
+  expect(blockedPendingSignals(state)).toBe(termBit);
+
+  let caught: unknown;
+  try {
+    supervisor.reserveSpawn(root, request(), { signalState: state });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessError);
+  expect((caught as InstanceType<typeof ProcessError>).errno).toBe(ProcessErrno.INVAL);
+  expect(signalMask(state)).toBe(termBit);
+  expect(blockedPendingSignals(state)).toBe(termBit);
+  expect(contexts.size).toBe(0);
+  supervisor.dispose();
+});
+
 test("shared request preclaims default before delayed host observation", async () => {
   const { supervisor, root, contexts } = fixture();
   const pid = supervisor.spawn(root, request());
@@ -1216,7 +1178,7 @@ test("shared signal helper imports directly under Node strip-only TypeScript", (
   `;
   const result = spawnSync("node", ["--input-type=module", "-e", script], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

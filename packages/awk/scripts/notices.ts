@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { packageRoot } from "./build-config.ts";
 import { sourceLock } from "./source-lock.ts";
 
@@ -30,4 +31,8 @@ export function generateNotices(): void {
     .join("\n");
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
   writeFileSync(resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"), notices);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  generateNotices();
 }

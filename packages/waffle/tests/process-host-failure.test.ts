@@ -1,7 +1,13 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { startFixtureChild } from "./fixtures/browser-process-child.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
-import { expect, test } from "bun:test";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+import { afterEach, expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
@@ -38,8 +44,9 @@ async function bounded<T>(pending: Promise<T>): Promise<T> {
   }
 }
 
+useGlobalWorkerRestore(afterEach);
+
 test("host callback failure confirms and physically closes a worker blocked in NetHost.call without an ACK", async () => {
-  const previousWorker = globalThis.Worker;
   const workers: Worker[] = [],
     ports: MessagePort[] = [];
   let closed!: () => void, received!: () => void;
@@ -52,7 +59,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
   let reaps = 0,
     cleanups = 0;
   let request: unknown;
-  class ObservedWorker extends previousWorker {
+  class ObservedWorker extends realGlobalWorker {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
       workers.push(this);
@@ -110,17 +117,20 @@ test("host callback failure confirms and physically closes a worker blocked in N
   root.data = { filesystem: createFilesystemIdentity() };
   const descriptors = new DescriptorTable(),
     messages: WorkerProcessMessage[] = [];
-  const host = new WorkerPipeHost({
-    transport: root,
-    postMessage: (message) => messages.push(message),
-  });
+  const host = new WorkerPipeHost({ transport: root });
   const client = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: host.codec(),
     postMessage: (message) => messages.push(message),
   });
-  globalThis.Worker = ObservedWorker;
+  const restoreWorker = swapGlobalWorker(ObservedWorker);
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    descriptors.dispose();
+    await Promise.all(workers.map((worker) => worker.terminate()));
+    for (const port of ports) port.close();
+  });
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
@@ -143,7 +153,8 @@ test("host callback failure confirms and physically closes a worker blocked in N
       await Promise.all(workers.map((worker) => worker.terminate()));
     } finally {
       for (const port of ports) port.close();
-      globalThis.Worker = previousWorker;
+      restoreWorker();
+      disarm();
     }
   }
 });

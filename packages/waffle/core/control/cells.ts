@@ -10,6 +10,10 @@ import {
   atomicsAdd,
   atomicsExchange,
   BigInt64ArrayConstructor,
+  BigIntConstructor,
+  bigIntAsIntN,
+  NumberConstructor,
+  numberIsInteger,
   typedArrayBuffer,
   typedArrayByteOffset,
   typedArrayLength,
@@ -19,7 +23,7 @@ import {
 // must keep using the host's monotonic clock, independently of guest time.
 const clock = performance.now.bind(performance);
 export function packedControl(id: number, value: number): bigint {
-  return (BigInt(id) << 32n) | BigInt(value >>> 0);
+  return (BigIntConstructor(id) << 32n) | BigIntConstructor(value >>> 0);
 }
 export interface CellValidity {
   buffer: SharedArrayBuffer;
@@ -49,7 +53,7 @@ export class TaggedCells {
   constructor(cells: BigInt64Array, id: number, validity?: CellValidity) {
     this.cells = cells;
     this.id = id;
-    this.idBits = BigInt(id);
+    this.idBits = BigIntConstructor(id);
     this.prefix = this.idBits << 32n;
     this.validity = validity;
     if (validity) {
@@ -77,7 +81,7 @@ export class TaggedCells {
     this.check();
     if (value >> 32n !== this.idBits)
       throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected");
-    return Number(BigInt.asIntN(32, value));
+    return NumberConstructor(bigIntAsIntN(32, value));
   }
   load(index = 0): number {
     this.check();
@@ -93,8 +97,8 @@ export class TaggedCells {
       atomicsCompareExchange(
         this.cells,
         index,
-        this.prefix | BigInt(expected >>> 0),
-        this.prefix | BigInt(replacement >>> 0),
+        this.prefix | BigIntConstructor(expected >>> 0),
+        this.prefix | BigIntConstructor(replacement >>> 0),
       ),
     );
   }
@@ -131,8 +135,8 @@ export function reviveTaggedCells(source: TaggedCellsTransfer): TaggedCells {
   requireBootstrapClaim(source);
   if (
     source.type !== "tagged-cells" ||
-    !Number.isInteger(source.byteOffset) ||
-    !Number.isInteger(source.length) ||
+    !numberIsInteger(source.byteOffset) ||
+    !numberIsInteger(source.length) ||
     source.length < 1
   ) {
     throw new TypeError("invalid tagged cells transfer");

@@ -3,7 +3,13 @@ import { join, resolve } from "node:path";
 import { chromium, firefox, webkit, type Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { boundWebKitError, observeWebKitPage } from "../testing/webkit-diagnostics.js";
+import { launchTracked } from "../testing/browser-processes.js";
+import {
+  stopBrowserResource,
+  type BrowserResourceOwner,
+} from "../testing/process-recycling-browser-runner-control.js";
 import { captureWebKitDiagnostics } from "./capture-webkit-diagnostics.js";
+import { LinkPageSteps } from "./link-page-steps.js";
 
 const root = process.env.PROCESS_SCRATCH_ROOT;
 if (!root) throw new Error("PROCESS_SCRATCH_ROOT must name an owned data-drive directory");
@@ -13,6 +19,7 @@ const names = requested.length ? requested : Object.keys(engines);
 const profiles: string[] = [];
 let server: ReturnType<typeof Bun.serve> | undefined;
 const interrupted = new AbortController();
+const pageSteps = new LinkPageSteps();
 
 async function cleanup() {
   const errors: unknown[] = [];
@@ -67,22 +74,29 @@ async function evaluateLink(
   }
 }
 
-async function runLink(engine: keyof typeof engines, url: string, scratch: string) {
+async function runLink(
+  engine: keyof typeof engines,
+  url: string,
+  scratch: string,
+  steps: ReturnType<LinkPageSteps["begin"]>,
+) {
   const signal = interrupted.signal;
   signal.throwIfAborted();
   const restore = engine === "webkit" ? captureWebKitDiagnostics() : undefined;
-  const startup = engines[engine].launch({
-    handleSIGINT: false,
-    handleSIGTERM: false,
-    env: { ...process.env, TMPDIR: process.env.TMPDIR ?? scratch },
-  });
+  const { creation: startup, processes } = launchTracked(
+    engine,
+    {
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      env: { ...process.env, TMPDIR: process.env.TMPDIR ?? scratch },
+    },
+    (options) => engines[engine].launch(options),
+  );
   let diagnostics: ReturnType<typeof observeWebKitPage> | undefined;
-  let closing: Promise<void> | undefined;
-  const close = () =>
-    (closing ??= startup.then(
-      (browser) => browser.close(),
-      () => {},
-    ));
+  // The shared teardown is memoized per owner, so a signal and the normal path close once.
+  const owner: BrowserResourceOwner = { creation: startup, processes, stopped: false };
+  const owners = new Set([owner]);
+  const close = () => stopBrowserResource(owners, owner);
   const stop = () => {
     diagnostics?.shutdown("signal shutdown");
     void close().catch(() => {});
@@ -94,6 +108,8 @@ async function runLink(engine: keyof typeof engines, url: string, scratch: strin
     const page = await browser.newPage();
     signal.throwIfAborted();
     if (engine === "webkit") diagnostics = observeWebKitPage(page, "link");
+    steps.opened();
+    page.on("console", (message) => steps.observe(message.text()));
     return await evaluateLink(page, url, signal, diagnostics);
   } finally {
     if (!signal.aborted) diagnostics?.shutdown("runner cleanup");
@@ -138,11 +154,12 @@ try {
     },
   });
   for (const name of names) {
+    const steps = pageSteps.begin(name);
     if (name !== "chromium" && name !== "firefox" && name !== "webkit")
       throw new Error(`unknown browser ${name}`);
     const scratch = await mkdtemp(join(root, "link-"));
     profiles.push(scratch);
-    const result = await runLink(name, `http://127.0.0.1:${server.port}/`, scratch).catch(
+    const result = await runLink(name, `http://127.0.0.1:${server.port}/`, scratch, steps).catch(
       (error: unknown) => {
         if (name === "webkit") boundWebKitError(error);
         throw error;
@@ -163,6 +180,6 @@ if (failure !== undefined) {
   process.exitCode = 1;
   // Use the same stream as live browser diagnostics so pending writes stay ahead of this report.
   await new Promise<void>((resolve) => {
-    process.stderr.write(`Link browser failed\n${failure}\n`, () => resolve());
+    process.stderr.write(`Link browser failed\n${failure}\n${pageSteps.report()}`, () => resolve());
   });
 }

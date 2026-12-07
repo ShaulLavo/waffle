@@ -5,6 +5,9 @@ import { PipeController } from "../proc/pipes.ts";
 import { VfsRuntimeClient, type VfsConnection } from "../vfs/runtime-bridge.ts";
 import { createTestIdentity } from "./fixtures/vfs-test-identity.ts";
 import type { HostCommand, HostEvent } from "./threads-service-host.ts";
+import { readOutcome, type OutcomeWord } from "../proc/outcome.ts";
+import { createThreadLaneOwner } from "../thread/lane.ts";
+import type { ThreadKey } from "../thread/protocol.ts";
 
 /** A thread service over a real kernel lane whose host can hold reads (`cold`) or a write. */
 export async function serviceFixture(
@@ -81,6 +84,7 @@ export async function serviceFixture(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
         port: lane.port1,
       },
       [lane.port1],
@@ -92,7 +96,7 @@ export async function serviceFixture(
       throw new Error(`thread fixture file is missing: ${String(resolved)}`);
     const handle = resolved.node;
     client.retain(handle);
-    const resource = { kind: "file" as const, handle, offset: 0, append: false };
+    const resource = { kind: "file" as const, handle, append: false };
     const fd = descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL, () => client.release(handle));
     const writer = pipe.retain(1, "write");
     const writerFd = descriptors.open(writer, RIGHTS_ALL, RIGHTS_ALL);
@@ -129,4 +133,36 @@ export async function serviceFixture(
     await dispose();
     throw error;
   }
+}
+
+/**
+ * A thread lane owner whose requests reach `fixture`'s thread service. A lane failure is recorded
+ * in `failures` and rejects `idle`.
+ */
+export function fixtureLaneOwner(
+  fixture: Awaited<ReturnType<typeof serviceFixture>>,
+  options: {
+    readonly thread: ThreadKey;
+    readonly port: MessagePort;
+    readonly reply: SharedArrayBuffer;
+    readonly outcome: OutcomeWord;
+    readonly idle: { reject(reason: unknown): void };
+    readonly failures: unknown[];
+  },
+) {
+  return createThreadLaneOwner({
+    thread: options.thread,
+    lane: { port: options.port, reply: options.reply },
+    terminal: () => readOutcome(options.outcome) !== null,
+    failed: (error) => {
+      options.failures.push(error);
+      options.idle.reject(error);
+    },
+    dispatcher: {
+      dispatch(key, request) {
+        if (request.kind === "spawn") throw new Error("unexpected spawn");
+        return fixture.service.submit(key, request);
+      },
+    },
+  });
 }

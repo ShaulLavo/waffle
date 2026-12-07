@@ -534,11 +534,27 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
   await withIndexLock(context, async () => {
     await preflight(context, commit);
     await createAndCheckout(context, name, commit, async () => {
-      // Upstream inserts each new key at the top of its section; this leaves native's order.
-      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
-      await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+      // Native `install_branch_config` sets `remote`, removes `merge` and adds it again, each a
+      // file rewrite, so an old `merge` goes and the new one follows `remote`.
+      const remote = `branch.${name}.remote`;
+      const merge = `branch.${name}.merge`;
+      if (await singleValue(context, remote))
+        await git.setConfig({ ...context, path: remote, value: tracking.remote });
+      if (await singleValue(context, merge))
+        await git.setConfig({ ...context, path: merge, value: undefined });
+      await git.setConfig({ ...context, path: merge, value: `refs/heads/${name}`, append: true });
     });
   });
+}
+
+/**
+ * Whether a single-value set or unset may change `path`. Native `repo_config_set_gently` leaves
+ * a variable with several values as it is, with a warning, and the caller carries on.
+ */
+async function singleValue(context: GitContext, path: string) {
+  if ((await git.getConfigAll({ ...context, path })).length < 2) return true;
+  await warn(context, `warning: ${path} has multiple values\n`);
+  return false;
 }
 
 /**
