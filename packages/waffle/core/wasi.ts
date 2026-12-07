@@ -96,6 +96,7 @@ import {
   wasiRooted,
   wasiWriteResult,
   type FinalLookup,
+  type TtyDeviceOpener,
   type WasiOptions,
   type WasiState,
 } from "./wasi/constants.js";
@@ -234,6 +235,7 @@ export class Wasi {
       opts,
       descriptors: this.descriptors,
       memory: undefined!,
+      openTtyDevice: opts.openTtyDevice,
       explicitMachineId,
     };
     // Preopens are contiguous from fd 3 in the absence of bindings, and fill only the
@@ -405,6 +407,11 @@ export class Wasi {
   /** Serve `runtime_fs` imports beyond core's, such as the libc profile (core/wasi/libc-profile.ts). */
   extendFilesystem(entries: FilesystemImports): void {
     this.extension = entries;
+  }
+
+  /** Attach or replace the checked devfs TTY device opener (backing `/dev/{ptmx,tty,pts/N}`). */
+  setTtyDeviceOpener(opener: TtyDeviceOpener | undefined): void {
+    this.state.openTtyDevice = opener;
   }
 
   /** Whether `module` imports a `runtime_fs` name that neither core nor an extension serves. */
@@ -631,10 +638,12 @@ export class Wasi {
     let streamType = FT_CHAR;
     if (resource.kind === "pipe") streamType = 0;
     else if (resource.kind === "socket") streamType = FT_SOCKET;
-    const node =
-      resource.kind === "file" || resource.kind === "directory"
-        ? this.opts.fs.stat(resource.handle)
-        : null;
+    let node: FileStat | null = null;
+    if (resource.kind === "file" || resource.kind === "directory") {
+      node = this.opts.fs.stat(resource.handle);
+    } else if (resource.kind === "terminal") {
+      node = resource.stat?.() ?? null;
+    }
     encode(this.filestatWriter(), ptr, node, streamType);
     return SUCCESS;
   }
@@ -853,6 +862,15 @@ export class Wasi {
             return SUCCESS;
           }
           if (resource.kind === "directory") return SUCCESS;
+          if (resource.kind === "terminal") {
+            if (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) return ENOTSUP;
+            if (flags && resource.fdflags === undefined) return ENOTSUP;
+            if ((flags & FDFLAG_NONBLOCK) !== 0 && (!resource.tryRead || !resource.tryWrite)) {
+              return ENOTSUP;
+            }
+            if (resource.fdflags !== undefined) resource.fdflags = flags;
+            return SUCCESS;
+          }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP;
           if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags);

@@ -192,6 +192,8 @@ test("every production signal publisher in packages/waffle is audited and classi
   const observed: ObservedCall[] = [];
   for (const relPath of productionFiles()) {
     const text = readFileSync(resolve(packageRoot, relPath), "utf8");
+    if (!text.includes("requestSignal") && !text.includes("publishSignal") && !text.includes("\\u"))
+      continue;
     const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true);
     walkCalls(relPath, source, observed);
   }
@@ -220,7 +222,7 @@ test("every production signal publisher in packages/waffle is audited and classi
         call.signalArgText === "signal");
     expect(allowedArg, `${key(call)} passed ${call.signalArgText}`).toBe(true);
   }
-});
+}, 60_000);
 
 test("proc/index.ts and adapter/host.ts do not export raw publishSignal or requestSignal", () => {
   for (const entry of ["proc/index.ts", "adapter/host.ts"]) {

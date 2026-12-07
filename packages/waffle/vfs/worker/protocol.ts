@@ -1,6 +1,13 @@
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
-import type { BytePath, CallerContext, FileIdentity, MountInfo, RootOptions } from "../types.js";
+import type {
+  BytePath,
+  CallerContext,
+  ExecutableCwdContext,
+  FileIdentity,
+  MountInfo,
+  RootOptions,
+} from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 
@@ -49,6 +56,8 @@ export interface KernelWorkerMountConfig {
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
+  /** Shared devfs mount boot timestamp (ns) so page-stamped TTY tables match devfs. */
+  readonly devfsBootTimeNs?: bigint;
   readonly onBusy?: "error" | "wait";
   /**
    * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
@@ -245,6 +254,7 @@ export type KernelWorkerRequest =
       readonly type: "readFile";
       readonly path: string;
       readonly maxBytes?: number;
+      readonly cwd?: ExecutableCwdContext;
     }
   | {
       readonly id: number;
@@ -279,7 +289,12 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "listFiles"; readonly path: string }
   | { readonly id: number; readonly type: "readlink"; readonly path: string }
   | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
-  | { readonly id: number; readonly type: "resolveExecutable"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "resolveExecutable";
+      readonly path: string;
+      readonly cwd?: ExecutableCwdContext;
+    }
   | {
       readonly id: number;
       readonly type: "matchFileContent";

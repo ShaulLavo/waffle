@@ -1,10 +1,23 @@
+import {
+  openRequestedWasiRights,
+  RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+  type AliasRightsPair,
+} from "../../core/rights.js";
 import { encodeBytePath } from "../bytes.js";
 import type { RetainedDirRef, VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
-import { ROOT_CALLER, type BytePath, type CallerContext, type OpenOptions } from "../types.js";
+import {
+  ROOT_CALLER,
+  type BytePath,
+  type CallerContext,
+  type ExecutableCwdContext,
+  type OpenOptions,
+} from "../types.js";
 import {
   CanonicalOfd,
+  FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
   openRightsForAccess,
@@ -12,8 +25,22 @@ import {
 } from "./ofd.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
+import {
+  applyGuestCloseFrom,
+  applyGuestDup2,
+  buildStageGuestMap,
+  collectStagedVfsEntries,
+  deleteKfdRightsFrom,
+  openInStagedNamespace,
+  StageGuestFdFlag,
+  type StageGuestFdSpec,
+  type StageVfsEntry,
+  type StagedVirtualOfdMeta,
+} from "./staged-open.js";
+export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ROOT_BYTES = new Uint8Array([0x2f]);
 const DOT_BYTES = new Uint8Array([0x2e]);
 
@@ -72,12 +99,28 @@ export type StageFileAction =
       readonly cloexec: boolean;
       readonly nonBlock: boolean;
       readonly rights?: bigint;
+      /** Requested WASI base rights for the opened descriptor (capped by root inheriting rights). */
+      readonly wasiRightsBase?: bigint;
+      /** Requested WASI inheriting rights for the opened descriptor. */
+      readonly wasiRightsInheriting?: bigint;
+      /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
+      readonly rootFd?: number;
+      /** Guest descriptor number receiving this open, tracked for later `/dev/fd/N` lookups. */
+      readonly guestFd?: number;
     }
   | { readonly kind: "close"; readonly fd: number }
   | { readonly kind: "dup2"; readonly oldFd: number; readonly newFd: number }
-  | { readonly kind: "chdir"; readonly path: string }
-  | { readonly kind: "fchdir"; readonly fd: number }
-  | { readonly kind: "closefrom"; readonly lowFd: number };
+  | { readonly kind: "chdir"; readonly path: string; readonly rootFd?: number }
+  | { readonly kind: "fchdir"; readonly fd: number; readonly rootFd?: number }
+  | { readonly kind: "closefrom"; readonly lowFd: number }
+  | { readonly kind: "guestClose"; readonly fd: number }
+  | {
+      readonly kind: "guestDup2";
+      readonly oldFd: number;
+      readonly newFd: number;
+      readonly kernelFd?: number;
+    }
+  | { readonly kind: "guestCloseFrom"; readonly lowFd: number };
 
 /** Implicit runtime-managed preopen installed after `FD_CLOEXEC` descriptors drop. */
 export interface StagePreopenSpec {
@@ -102,21 +145,24 @@ export interface StageContextRequest {
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
+  /** When set, clone ONLY these parent kernel fds at their original numbers (exact staging). */
+  readonly sourceFds?: readonly number[];
+  /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
+  readonly guestFds?: readonly StageGuestFdSpec[];
+  /** Whether the filesystem exposes virtual `/etc/machine-id`. */
+  readonly hasMachineId?: boolean;
+  /** Whether to reconstruct and return `stagedCwd` (defaults to `true`; omit when unused). */
+  readonly includeCwd?: boolean;
   readonly expectedGrants?: readonly StageExpectedGrant[];
   readonly port: number;
-}
-
-/** Final staged kernel descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
-export interface StageVfsEntry {
-  readonly fd: number;
-  readonly resource: "file" | "directory" | "socket";
-  readonly rights: bigint;
 }
 
 export interface StageContextResult {
   readonly childContextKey: bigint;
   readonly preopenFds: readonly number[];
   readonly vfsEntries: readonly StageVfsEntry[];
+  /** Canonical post-action child working directory, omitted when unlinked/unreconstructible. */
+  readonly stagedCwd?: string;
 }
 
 export interface EnterForkChildResult {
@@ -134,29 +180,11 @@ interface ForkChildRecord {
   readonly borrowedSlotTable: SharedSlotTableWriter | undefined;
 }
 
-async function collectStagedVfsEntries(staged: KernelProcessState): Promise<StageVfsEntry[]> {
-  const vfsEntries: StageVfsEntry[] = [];
-  const entries = staged.fds.listEntries();
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    if (entry.ofd.resource.kind === "socket-end") {
-      vfsEntries.push({
-        fd: entry.fd,
-        resource: "socket",
-        rights: entry.rights,
-      });
-      continue;
-    }
-    if (entry.ofd.resource.kind !== "vfs") continue;
-    const st = await entry.ofd.resource.file.stat();
-    vfsEntries.push({
-      fd: entry.fd,
-      resource: st.kind === "directory" ? "directory" : "file",
-      rights: entry.rights,
-    });
-  }
-  vfsEntries.sort((a, b) => a.fd - b.fd);
-  return vfsEntries;
+interface StageRunState {
+  readonly guestFds: Map<number, StageGuestFdSpec>;
+  readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>;
+  readonly wasiRightsByKfd: Map<number, AliasRightsPair>;
+  readonly hasMachineId: boolean;
 }
 
 function cloneCaller(caller: CallerContext, pid: number): CallerContext {
@@ -414,11 +442,15 @@ export class KernelProcessTable {
       }
     }
     const childTaskPid = req.sameTask ? parent.taskPid : (req.taskPid ?? req.childPid);
-    const childFds = parent.fds.cloneForFork(req.childPid, { lockOwnerPid: childTaskPid });
+    const childFds =
+      req.sourceFds !== undefined
+        ? parent.fds.cloneSelectedExact(req.childPid, req.sourceFds, { lockOwnerPid: childTaskPid })
+        : parent.fds.cloneForFork(req.childPid, { lockOwnerPid: childTaskPid });
     childFds.setStaged(true);
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
+    let childCwd: RetainedDirRef | undefined;
     let staged: KernelProcessState;
     try {
+      childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
       staged = this.createStaged(
         {
           pid: req.childPid,
@@ -439,22 +471,42 @@ export class KernelProcessTable {
       void childFds.retireContext().catch(() => {});
       throw err;
     }
+    const runState: StageRunState = {
+      guestFds: buildStageGuestMap(req.guestFds),
+      virtualOfds: new Map(),
+      wasiRightsByKfd: new Map(),
+      hasMachineId: req.hasMachineId === true,
+    };
     try {
       const actions = req.actions ?? [];
       for (let i = 0; i < actions.length; i++) {
-        await this.applyStageAction(staged, actions[i]!);
+        await this.applyStageAction(staged, actions[i]!, runState);
       }
       if (req.dropCloexec !== false) {
         const cloexec = staged.fds.detachCloexec();
+        for (let i = 0; i < cloexec.length; i++) {
+          runState.wasiRightsByKfd.delete(cloexec[i]!.fd);
+        }
         await staged.fds.releaseDetachedEntries(cloexec);
       }
       const preopenFds = await this.installStagePreopens(staged, req.preopens ?? []);
-      const vfsEntries = await collectStagedVfsEntries(staged);
+      const vfsEntries = await collectStagedVfsEntries(
+        staged.fds,
+        runState.virtualOfds,
+        runState.wasiRightsByKfd,
+      );
+      const stagedCwd =
+        req.includeCwd === false ? undefined : await this.reconstructStagedCwd(staged);
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during staging`);
       }
       if (!req.sameTask) staged.fds.setStaged(false);
-      return { childContextKey: staged.contextKey, preopenFds, vfsEntries };
+      return {
+        childContextKey: staged.contextKey,
+        preopenFds,
+        vfsEntries,
+        ...(stagedCwd === undefined ? {} : { stagedCwd }),
+      };
     } catch (err) {
       await this.retireContext(staged.pid).catch(() => {});
       throw err;
@@ -476,35 +528,104 @@ export class KernelProcessTable {
   private async applyStageAction(
     staged: KernelProcessState,
     action: StageFileAction,
+    runState: StageRunState,
   ): Promise<void> {
     if (!staged.alive) {
       throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} is not active`);
     }
     switch (action.kind) {
       case "open":
-        await this.applyStageOpen(staged, action);
+        await this.applyStageOpen(staged, action, runState);
         return;
       case "close":
         await staged.fds.close(action.fd);
+        runState.wasiRightsByKfd.delete(action.fd);
         return;
-      case "dup2":
+      case "dup2": {
         await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
+        if (action.oldFd === action.newFd) return;
+        const inherited = runState.wasiRightsByKfd.get(action.oldFd);
+        if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited);
+        else runState.wasiRightsByKfd.delete(action.newFd);
         return;
+      }
       case "chdir":
+        this.requireStageRootAuthority(staged, action.rootFd);
         await this.chdir(staged.pid, action.path);
         return;
       case "fchdir":
-        await this.fchdir(staged.pid, action.fd);
+        await this.applyStageFchdir(staged, action);
         return;
       case "closefrom":
         await staged.fds.closeFrom(action.lowFd);
+        deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
         return;
+      case "guestClose":
+        runState.guestFds.delete(action.fd);
+        return;
+      case "guestDup2":
+        applyGuestDup2(runState.guestFds, action.oldFd, action.newFd, action.kernelFd);
+        return;
+      case "guestCloseFrom":
+        applyGuestCloseFrom(runState.guestFds, action.lowFd);
+        return;
+    }
+  }
+
+  private requireStageRootAuthority(staged: KernelProcessState, rootFd: number | undefined): void {
+    if (rootFd === undefined) return;
+    const entry = staged.fds.get(rootFd);
+    if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EACCES, `Root preopen descriptor ${rootFd} is not open`);
+    }
+    if ((entry.rights & FD_RIGHT_STAT) === 0n) {
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen lacks stat authority");
+    }
+    const file = entry.ofd.resource.file;
+    if (!this.engine.isRootDirectory(file.mountId, file.inode)) {
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen does not name the filesystem root");
+    }
+  }
+
+  private async applyStageFchdir(
+    staged: KernelProcessState,
+    action: Extract<StageFileAction, { readonly kind: "fchdir" }>,
+  ): Promise<void> {
+    const entry = staged.fds.get(action.fd);
+    if (!entry || entry.ofd.isClosed) {
+      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${action.fd}`);
+    }
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${action.fd} is not a directory`);
+    }
+    this.requireStageRootAuthority(staged, action.rootFd);
+    await this.fchdir(staged.pid, action.fd);
+  }
+
+  /** Reconstruct `pid`'s live retained cwd, or return `null` when unlinked/unreconstructible. */
+  async reconstructCwd(pid: number): Promise<string | null> {
+    const proc = this.requireProcess(pid);
+    return (await this.reconstructStagedCwd(proc)) ?? null;
+  }
+
+  private async reconstructStagedCwd(staged: KernelProcessState): Promise<string | undefined> {
+    if (!staged.cwdRef) return "/";
+    try {
+      const bytes = await this.withCwdRef(staged.pid, async (cwd) => {
+        if (!cwd) return new Uint8Array(ROOT_BYTES);
+        return this.engine.reconstructRetainedDirPath(cwd, staged.caller);
+      });
+      return utf8Decoder.decode(bytes);
+    } catch (err) {
+      if (err instanceof VfsErrnoError || err instanceof TypeError) return undefined;
+      throw err;
     }
   }
 
   private async applyStageOpen(
     staged: KernelProcessState,
     action: Extract<StageFileAction, { readonly kind: "open" }>,
+    runState: StageRunState,
   ): Promise<void> {
     if (
       !Number.isInteger(action.targetFd) ||
@@ -513,29 +634,85 @@ export class KernelProcessTable {
     ) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`);
     }
-    const file = await this.withCwdRef(staged.pid, (cwd) =>
-      this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
+    this.requireStageRootAuthority(staged, action.rootFd);
+    const requestedRights = action.rights ?? openRightsForAccess(action.options.access);
+    const defaultWasi = openRequestedWasiRights(
+      action.options.access,
+      RIGHTS_ALL | RIGHTS_SET_MODE,
     );
-    const ofd = new CanonicalOfd(
-      { kind: "vfs", file },
-      {
-        label: action.path,
-        nonBlock: action.nonBlock,
-        pinRegistry: this.pinRegistry,
-        onLastFdClosed: this.onLastFdClosed,
-        onLastRef: this.onLastRef,
-      },
-    );
+    const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base;
+    const wasiRightsInheriting = action.wasiRightsInheriting ?? defaultWasi.inheriting;
+    let ofd: CanonicalOfd;
+    let rights = requestedRights;
+    let retain = false;
+    let finalWasiRights: AliasRightsPair | undefined;
+    if (action.rootFd !== undefined) {
+      const opened = await this.withCwdRef(staged.pid, (cwd) =>
+        openInStagedNamespace(
+          {
+            engine: this.engine,
+            caller: staged.caller,
+            cwd,
+            fds: staged.fds,
+            guestFds: runState.guestFds,
+            virtualOfds: runState.virtualOfds,
+            hasMachineId: runState.hasMachineId,
+            pinRegistry: this.pinRegistry,
+            onLastFdClosed: this.onLastFdClosed,
+            onLastRef: this.onLastRef,
+          },
+          {
+            path: action.path,
+            options: action.options,
+            nonBlock: action.nonBlock,
+            rights: requestedRights,
+            wasiRightsBase,
+            wasiRightsInheriting,
+          },
+        ),
+      );
+      ofd = opened.ofd;
+      rights = opened.rights;
+      retain = opened.retain;
+      finalWasiRights = { base: opened.wasiRightsBase, inheriting: opened.wasiRightsInheriting };
+    } else {
+      const file = await this.withCwdRef(staged.pid, (cwd) =>
+        this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
+      );
+      ofd = new CanonicalOfd(
+        { kind: "vfs", file },
+        {
+          label: action.path,
+          nonBlock: action.nonBlock,
+          pinRegistry: this.pinRegistry,
+          onLastFdClosed: this.onLastFdClosed,
+          onLastRef: this.onLastRef,
+        },
+      );
+    }
     try {
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during open`);
       }
       await staged.fds.installAt(action.targetFd, ofd, {
         cloexec: action.cloexec,
-        rights: action.rights ?? openRightsForAccess(action.options.access),
+        rights,
+        retain,
       });
+      if (finalWasiRights) runState.wasiRightsByKfd.set(action.targetFd, finalWasiRights);
+      else runState.wasiRightsByKfd.delete(action.targetFd);
+      if (action.guestFd !== undefined) {
+        const guestRights = finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n };
+        runState.guestFds.set(action.guestFd, {
+          guestFd: action.guestFd,
+          flags: StageGuestFdFlag.IS_VFS,
+          ref: action.targetFd,
+          rightsBase: guestRights.base,
+          rightsInheriting: guestRights.inheriting,
+        });
+      }
     } catch (err) {
-      await ofd.drop().catch(() => {});
+      if (!retain) await ofd.drop().catch(() => {});
       throw err;
     }
   }
@@ -794,6 +971,23 @@ export class KernelProcessTable {
     const previous = proc.caller.umask;
     proc.caller = { ...proc.caller, umask: mask & 0o777 };
     return previous;
+  }
+
+  /** Pin the live `cwdRef` for a process pid or staged context key across an async callback. */
+  withCwdRefForContext<T>(
+    cwdContext: ExecutableCwdContext,
+    fn: (cwd: RetainedDirRef | undefined) => Promise<T>,
+  ): Promise<T> {
+    if ("contextKey" in cwdContext) {
+      const proc = this.getByContextKey(cwdContext.contextKey);
+      if (!proc) {
+        return Promise.reject(
+          new VfsErrnoError(Errno.ESRCH, `Context ${cwdContext.contextKey} is not active`),
+        );
+      }
+      return this.withCwdRef(proc.pid, fn);
+    }
+    return this.withCwdRef(cwdContext.pid, fn);
   }
 
   /** Run an async VFS operation with a pinned reference to `pid`'s inode-bound `cwd`. */

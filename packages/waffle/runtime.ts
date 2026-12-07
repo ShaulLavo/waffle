@@ -170,6 +170,7 @@ export type RuntimeFilesystem = Omit<
   | "mounts"
   | "createViewPort"
   | "resolveExecutable"
+  | "readExecutable"
   | "matchFileContent"
   | "replaceFileIfMatches"
 >;
@@ -690,8 +691,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const getRegistry = (): Promise<ExecutableRegistry> => {
     registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
       registry = new ExecutableRegistry(
-        (path) => filesystem.resolveExecutable(path),
-        (path) => filesystem.readFile(path),
+        (path, cwd) => filesystem.resolveExecutable(path, cwd),
+        (path, cwd) => filesystem.readExecutable(path, cwd),
       );
       for (const [name, executable] of programs) registry.register(name, executable);
       return registry;

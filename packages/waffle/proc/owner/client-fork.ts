@@ -2,9 +2,7 @@ import { initializeCommandExec } from "../command-transfer.js";
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
-  OpenDescription,
   descriptorKernelFd,
-  descriptorSlotAccess,
   type Descriptor,
 } from "../../core/descriptors.js";
 import { allocateSharedControl } from "../../memory/control.ts";
@@ -19,15 +17,12 @@ import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../exec.js";
 import { ProcessIdentityAllocator } from "../identity.js";
 import {
   Int32ArrayConstructor,
-  MapConstructor,
   SetConstructor,
   arrayAppend,
   atomicsLoad,
   atomicsStore,
   atomicsWait,
   atomicsWaitAsync,
-  mapGet,
-  mapSet,
   setAdd,
   setHas,
 } from "../intrinsics.ts";
@@ -44,7 +39,6 @@ import {
 import type { OwnerSpawnTicket } from "../abi.js";
 import type {
   OwnerSpawnPlan,
-  WorkerDescriptorCodec,
   WorkerProcessMessage,
   WorkerProcessOwner,
   WorkerProcessTransport,
@@ -337,42 +331,6 @@ export function resolveSpawnSources(
     arrayAppend(sources, source);
   }
   return sources;
-}
-
-export function exportSpawnBindings(
-  transport: WorkerProcessTransport,
-  request: SpawnRequest,
-  sources: readonly Descriptor[],
-  references: Map<OpenDescription, Map<number | undefined, number>>,
-  codec: WorkerDescriptorCodec,
-): void {
-  for (let index = 0; index < sources.length; index++) {
-    const source = sources[index]!;
-    // Deduplicate by (OpenDescription, kernel slot access) so siblings with distinct kernel
-    // rights export their own kernel slot while siblings with identical rights share one clone.
-    const kfd = descriptorKernelFd(source);
-    const variant = kfd !== undefined ? (descriptorSlotAccess(source) ?? kfd) : undefined;
-    let byVariant = mapGet(references, source.description);
-    if (!byVariant) {
-      byVariant = new MapConstructor();
-      mapSet(references, source.description, byVariant);
-    }
-    let reference = mapGet(byVariant, variant);
-    if (reference === undefined) {
-      reference = transport.resources.length;
-      arrayAppend(transport.resources, codec.export(source, transport.pid));
-      mapSet(byVariant, variant, reference);
-    }
-    arrayAppend(transport.bindings, {
-      fd: request.fds[index]!.child,
-      reference,
-      rightsBase: source.rightsBase,
-      rightsInheriting: source.rightsInheriting,
-      ...(transport.generation > 1 && source.preopen !== undefined
-        ? { preopen: source.preopen }
-        : {}),
-    });
-  }
 }
 
 export function createInitialWorkerProcessTransport(

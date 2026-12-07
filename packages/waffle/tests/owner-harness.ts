@@ -391,8 +391,11 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
           ? undefined
           : await joins.payload(payload.sourceImage!, payload.id, payload.attachment);
       const committed = transport.resources as CommittedResource[];
-      transport.resources = joinSpawnResources(committed, attachment, (reservation, fdflags) =>
-        pipes.bind(reservation, fdflags),
+      transport.resources = joinSpawnResources(
+        committed,
+        attachment,
+        (reservation, fdflags) => pipes.bind(reservation, fdflags),
+        transport.bindings,
       );
       transport.data = { ...attachment?.data, ...(transport.data as object | undefined) };
       return transport;

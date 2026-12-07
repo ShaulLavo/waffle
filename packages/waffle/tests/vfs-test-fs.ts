@@ -123,7 +123,12 @@ export class TestVfs extends VfsWasiFileSystem {
   private readonly nodeCache = new Map<number, TestVfsNode>();
   private disposed = false;
 
-  constructor(options: VfsWasiFileSystemOptions & { readonly backend?: "tmpfs" | "diskfs" } = {}) {
+  constructor(
+    options: VfsWasiFileSystemOptions & {
+      readonly backend?: "tmpfs" | "diskfs";
+      readonly ttyTable?: SharedArrayBuffer;
+    } = {},
+  ) {
     const instanceId = nextInstanceId++;
     const laneId = instanceId;
     const pid = instanceId;
@@ -141,6 +146,7 @@ export class TestVfs extends VfsWasiFileSystem {
         pid,
         sab,
         slotTable,
+        ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
         port: channel.port1,
       },
       [channel.port1],
@@ -403,7 +409,7 @@ export async function stageTestVfsSuccessor(
   const instanceId = Atomics.load(new Int32Array(source.revocations[0]!), 1);
   const identity = createProcessVfsIdentity(source);
   const channel = new MessageChannel();
-  const answer = await ask<{ kernelFds?: number[]; error?: string }>(
+  const answer = await ask<{ kernelFds?: number[]; stagedCwd?: string | null; error?: string }>(
     {
       type: "stage-successor",
       instanceId,
@@ -440,6 +446,7 @@ export async function stageTestVfsSuccessor(
   const staged: StagedSuccessor = {
     identity,
     kernelFds: answer.kernelFds ?? [],
+    ...(answer.stagedCwd !== undefined ? { stagedCwd: answer.stagedCwd } : {}),
     publish: () =>
       getSharedWorker().postMessage({ type: "publish-process", instanceId, pid: identity.pid }),
     rollback: async () => {

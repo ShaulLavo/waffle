@@ -1,5 +1,6 @@
 import type { Stream, Wasi } from "../../core/index.js";
 import { SetConstructor, arrayAppend, setAdd, setHas } from "../../proc/intrinsics.ts";
+import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import { guardedStream } from "../guarded-stream.js";
 import {
   attachTerminalOutput,
@@ -31,11 +32,12 @@ export function initialStdio(
   ownedStdio: Partial<Record<0 | 1 | 2, Stream>> | undefined,
   checkIoActive: () => void,
   hostOutput: TerminalOutputWriter | undefined,
+  transport?: WorkerProcessTransport,
 ): {
   stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined;
   discarded: Stream[];
 } {
-  if (runtimeState && runtimeState.parentPid !== 0)
+  if (transport?.exactDescriptors === true || (runtimeState && runtimeState.parentPid !== 0))
     return {
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),
@@ -57,6 +59,12 @@ export function initialStdio(
     },
     discarded: [],
   };
+}
+
+export function initialPreopens(
+  transport: WorkerProcessTransport | undefined,
+): Record<string, string> {
+  return transport?.exactDescriptors === true ? {} : { "/": "/" };
 }
 
 function tableOwnedStdio(

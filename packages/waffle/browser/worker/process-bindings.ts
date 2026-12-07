@@ -1,8 +1,10 @@
 import type { Wasi, Stream } from "../../core/index.js";
+import type { TtyDeviceOpener } from "../../core/wasi/constants.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import type { VfsRuntimeClient as FilesystemClient } from "../../vfs/runtime-bridge.js";
 import {
   arrayAppend,
+  isInstance,
   listenAbort,
   objectEntries,
   reflectApply,
@@ -14,7 +16,9 @@ import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { controlWait } from "../../proc/control.js";
 import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
+import { ProcessError } from "../../proc/types.js";
 import type {
+  WorkerProcessClient,
   WorkerProcessClientOptions,
   WorkerProcessMessage,
   WorkerProcessOwner,
@@ -199,6 +203,21 @@ export function bindingTargets(
     arrayAppend(fds, fd);
   }
   return fds;
+}
+
+export function createWorkerTtyDeviceOpener(
+  runtimeProcess: WorkerProcessClient,
+  checkActive: () => void,
+): TtyDeviceOpener {
+  return (device, flags) => {
+    checkActive();
+    try {
+      return runtimeProcess.ttyOpenDevice(runtimeProcess.pid, device, flags);
+    } catch (error) {
+      if (isInstance(error, ProcessError)) return error.errno;
+      throw error;
+    }
+  };
 }
 
 export function installProcessImports(

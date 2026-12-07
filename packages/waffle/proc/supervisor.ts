@@ -23,8 +23,6 @@ import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
-  initializeSpawnSignals,
-  signalMask,
   resetImageSignals,
   registerLocalSignalScope,
   registerSupervisorFatalPruner,
@@ -36,12 +34,12 @@ import type { ResolvedExecutable } from "./registry.js";
 import {
   admitPresetRecordInto,
   adoptSharedJob,
-  checkInheritedDescriptor,
   inheritSpawnDescriptors,
   isMissingRecordError,
+  prepareReservedControls,
   signalWord,
   snapshot,
-  validFd,
+  validateSpawnFdBindings,
   type RootProcessOptions,
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
@@ -606,6 +604,8 @@ export class ProcessSupervisor {
     const processKind = checkedProcessKind(spec.processKind);
     if (!admitted && reservation.processIdentity !== undefined)
       throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity");
+    if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
+      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
     const capturedIdentity = admitted
       ? this.admittedIdentity(parentPid, spec, reservation)
       : undefined;
@@ -615,26 +615,17 @@ export class ProcessSupervisor {
     const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors;
     if (!Number.isInteger(selector) || selector < -1)
       throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
-    const bindings = new Set<number>();
-    for (const binding of spec.fds) {
-      if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
-        throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding");
-      }
-      checkInheritedDescriptor(parentDescriptors, binding.parent);
-      bindings.add(binding.child);
-    }
-    const interrupt = signalWord(reservation.interrupt),
-      requestedSignal = signalWord(reservation.requestedSignal),
-      outcome = outcomeWord(reservation.outcome),
-      signalState = createSignalState(reservation.signalState);
+    validateSpawnFdBindings(spec.fds, parentDescriptors);
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
-    // An admitted child's cells were initialized and published by its directory owner, and
-    // may already hold a delivery: adoption takes them unchanged.
-    if (!admitted)
-      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
+    const { interrupt, requestedSignal, outcome, signalState } = prepareReservedControls(
+      reservation,
+      spec,
+      admitted,
+      parent,
+    );
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -876,7 +867,7 @@ export class ProcessSupervisor {
         prepared ??
         (await this.options.registry.resolve(
           image.request!.executable,
-          image.request!.cwd,
+          image.request!.unresolvedCwd ? null : image.request!.cwd,
           () => {
             this.options.assertProgramsCoherent?.();
             if (record.result || record.revoked || readOutcome(record.outcome))
@@ -884,6 +875,8 @@ export class ProcessSupervisor {
           },
           image.request!.argv,
           this.options.commandPrograms?.(record.rootPid),
+          image.request!.searchPath,
+          image.request!.cwdContext,
         ));
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
@@ -1080,10 +1073,12 @@ export class ProcessSupervisor {
       active();
       const resolved = await this.options.registry.resolve(
         replacement.request.executable,
-        replacement.request.cwd,
+        replacement.request.unresolvedCwd ? null : replacement.request.cwd,
         active,
         replacement.request.argv,
         this.options.commandPrograms?.(record.rootPid),
+        undefined,
+        replacement.request.cwdContext,
       );
       active();
       if (record.processKind === "thread")

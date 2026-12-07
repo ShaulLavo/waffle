@@ -10,14 +10,17 @@ import { controlLoad, TaggedCells, type ControlCells } from "../control.js";
 import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
+import { outcomeWord } from "../outcome.js";
 import type { ProcessRetirementOptions } from "../process-retirement.js";
 import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import { createSignalState, initializeSpawnSignals, signalMask } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
@@ -74,7 +77,7 @@ export function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCe
   return word;
 }
 
-export function validFd(fd: number): boolean {
+function validFd(fd: number): boolean {
   return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR;
 }
 
@@ -82,6 +85,7 @@ export function snapshot(
   spec: SpawnRequest,
   selection: Pick<SpawnRequest, "job" | "jobLifetime">,
 ): Readonly<SpawnRequest> {
+  const searchPath = checkedSearchPath(spec.searchPath, spec.executable);
   // Own all mutable request data before returning to the guest's synchronous spawn call.
   return {
     executable: spec.executable,
@@ -92,6 +96,12 @@ export function snapshot(
     job: selection.job,
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
+    ...(spec.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
+    ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
+    ...(spec.cwdContext === undefined ? {} : { cwdContext: { ...spec.cwdContext } }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }
@@ -101,6 +111,47 @@ export function checkInheritedDescriptor(table: DescriptorTable, fd: number): vo
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
   if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
+}
+
+export function validateSpawnFdBindings(
+  fds: readonly DescriptorBinding[],
+  parentDescriptors: DescriptorTable,
+): void {
+  const bindings = new Set<number>();
+  for (const binding of fds) {
+    if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding");
+    }
+    checkInheritedDescriptor(parentDescriptors, binding.parent);
+    bindings.add(binding.child);
+  }
+}
+
+export function prepareReservedControls(
+  reservation: SpawnReservation,
+  spec: SpawnRequest,
+  admitted: boolean,
+  parent: ProcessRecord | undefined,
+) {
+  const interrupt = signalWord(reservation.interrupt);
+  const requestedSignal = signalWord(reservation.requestedSignal);
+  const outcome = outcomeWord(reservation.outcome);
+  const signalState = createSignalState(reservation.signalState);
+  // An admitted child's cells were initialized and published by its directory owner, and
+  // may already hold a delivery: adoption takes them unchanged.
+  if (!admitted) {
+    initializeSpawnSignals(
+      signalState,
+      parent ? signalMask(parent.signalState) : 0n,
+      {
+        inheritIgnored: spec.exactDescriptors === true,
+        signalMask: spec.signalMask,
+        signalDefault: spec.signalDefault,
+      },
+      parent?.signalState,
+    );
+  }
+  return { interrupt, requestedSignal, outcome, signalState };
 }
 
 function descriptorForProcess(

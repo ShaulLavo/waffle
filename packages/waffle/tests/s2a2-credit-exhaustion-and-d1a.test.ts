@@ -447,3 +447,133 @@ test("Gate 5: attachSpawned with retiresChildContextKey retires active child con
     await kenv.dispose();
   }
 });
+
+test("FORK_EXEC exactDescriptors unifies onto S1c exact-table staging, cwdContext, and deferred-tty viaCtty", async () => {
+  const kenv = await createS2a2KernelEnv();
+  try {
+    const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+    const parent = kenv.attachGuest(caller);
+    const auth = await kenv.attachAuthority();
+    await parent.client.mkdir("/sub", 0o755);
+    const createdCloexec = await parent.client.open("/cloexec.txt", {
+      access: "readwrite",
+      create: true,
+    });
+    await parent.client.closeFd(createdCloexec);
+    const createdKeep = await parent.client.open("/keep.txt", {
+      access: "readwrite",
+      create: true,
+    });
+    await parent.client.closeFd(createdKeep);
+    for (let i = 0; i < 3; i++) {
+      await parent.client.open(`/stdio-${i}.txt`, { access: "readwrite", create: true });
+    }
+
+    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const launched: OwnerLaunchPayload[] = [];
+    const host = {
+      kernel: auth.kernel,
+      launch: (payload: OwnerLaunchPayload) => launched.push(payload),
+      report: (error: unknown) => {
+        throw error;
+      },
+      fault: (error: unknown) => {
+        throw error;
+      },
+    };
+
+    const ttyCaller = {
+      imageKey: env.image.key,
+      pid: env.image.handle.pid,
+      logicalPid: env.image.handle.pid,
+      pgid: env.image.handle.pid,
+      sid: env.image.handle.pid,
+      uid: 0,
+      gid: 0,
+      groups: [],
+    };
+    const master = env.image.root.ttys.openPtmx(ttyCaller, 0);
+    const unlockPayload = new Uint8Array(4);
+    env.image.root.ttys.ioctl(ttyCaller, master.endpointId, 0x40045431, 0, unlockPayload);
+    const slave = env.image.root.ttys.openPeerByMaster(ttyCaller, master.endpointId, 0);
+
+    const childPid = await serveForkReserve(env.image, host);
+    expect(childPid).toBeGreaterThan(0);
+    const childCtx = env.image.activeChildContext!;
+
+    await parent.client.chdir("/sub");
+    const fdCloexec = await parent.client.open("/cloexec.txt", { access: "read", cloexec: true });
+    const fdKeep = await parent.client.open("/keep.txt", { access: "readwrite" });
+    const fdRoot = await parent.client.open("/", { access: "read", directory: true });
+    expect(fdCloexec).toBe(3);
+    expect(fdKeep).toBe(4);
+    expect(fdRoot).toBe(5);
+
+    const okExec = await serveForkExec(
+      env.image,
+      childPid,
+      EMPTY_FORK_SIGNALS,
+      {
+        ...makeSpawnReq("exact-fork-exec"),
+        exactDescriptors: true,
+        bindings: [
+          { fd: 3, reference: 0, rightsBase: 0x3_3fff_ffffn, rightsInheriting: 0n, cloexec: true },
+          { fd: 4, reference: 1, rightsBase: 0x3_3fff_ffffn, rightsInheriting: 0n },
+          {
+            fd: 5,
+            reference: 2,
+            rightsBase: 0x3_3fff_ffffn,
+            rightsInheriting: 0x3_3fff_ffffn,
+            preopen: "/",
+          },
+          { fd: 6, reference: 3, rightsBase: 0x3_3fff_ffffn, rightsInheriting: 0n },
+        ],
+        resources: [
+          { kind: "vfs", resource: "file", kernelFd: fdCloexec },
+          { kind: "vfs", resource: "file", kernelFd: fdKeep },
+          { kind: "vfs", resource: "directory", kernelFd: fdRoot },
+          {
+            kind: "tty",
+            role: "slave",
+            slot: slave.slot,
+            generation: slave.generation,
+            endpointId: slave.endpointId,
+            viaCtty: true,
+          },
+        ],
+      },
+      host,
+      { id: 2 },
+    );
+
+    expect(okExec).toBe(childPid);
+    expect(launched).toHaveLength(1);
+    const payload = launched[0] as OwnerSpawnLaunchPayload;
+    expect(payload.kind).toBe("spawn");
+    expect(payload.retiresChildContextKey).toBe(childCtx.childContextKey);
+    expect(payload.cwdStaged).toBe(true);
+    expect(payload.transport.exactDescriptors).toBe(true);
+    expect(payload.transport.cwd).toBe("/sub");
+    expect(payload.request.cwd).toBe("/sub");
+    expect(payload.request.cwdContext).toEqual({ pid: payload.vfsPid });
+    expect(payload.request.unresolvedCwd).toBeUndefined();
+    expect(payload.transport.bindings.map((b) => b.fd)).toEqual([3, 4, 6]);
+    expect(payload.transport.bindings.find((b) => b.fd === 3)?.preopen).toBe("/");
+    const ttyBinding = payload.transport.bindings.find((b) => b.fd === 6)!;
+    const ttyResource = payload.transport.resources[ttyBinding.reference] as {
+      readonly kind: string;
+      readonly viaCtty?: boolean;
+      readonly transferId?: number;
+    };
+    expect(ttyResource.kind).toBe("tty");
+    expect(ttyResource.viaCtty).toBe(true);
+    if (ttyResource.transferId !== undefined) {
+      env.image.root.ttys.releaseTransfer(ttyResource.transferId);
+    }
+    releaseDirectoryStampUnit(payload.stamp);
+    expect(env.image.activeChildContext).toBeUndefined();
+    expect(kenv.processTable.listForkChildrenByAuthority(auth.laneId)).toHaveLength(0);
+  } finally {
+    await kenv.dispose();
+  }
+});

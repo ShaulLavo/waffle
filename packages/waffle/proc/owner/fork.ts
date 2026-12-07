@@ -1,6 +1,4 @@
 import { ENOSYS } from "../../core/control/errno.js";
-import type { StageContextResult } from "../../vfs/kernel/process-table.js";
-import { initializeCommandExec } from "../command-transfer.js";
 import {
   activateDirectoryTerminalCredit,
   armDirectoryStampUnit,
@@ -26,23 +24,28 @@ import {
   ProcessErrno,
   ProcessError,
   type ProcessExit,
+  type SpawnRequest,
 } from "../types.js";
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import {
-  buildStagedBindingsAndResources,
+  buildOwnerLaunchTransport,
   checkedRequest,
   checkLiveParent,
   checkSource,
+  isCwdStaged,
   joinedJob,
   kernelMayHoldClone,
+  materializeStagedBindings,
   prepareSpawnResources,
   releasePreparedResources,
-  stageKernelContext,
+  resolveStagedCwd,
+  runStagePhase,
   type OwnerImage,
   type OwnerLaunchTransport,
   type OwnerRequestSource,
   type OwnerSpawnHost,
   type PreparedSpawn,
+  type PreparedStage,
 } from "./spawn.js";
 
 export interface OwnerForkHost extends OwnerSpawnHost {
@@ -315,17 +318,21 @@ export async function serveForkExec(
   }
 
   const active = image.activeChildContext;
-  let staged: StageContextResult | undefined;
+  const cwdStaged = isCwdStaged(prepared, active);
+  const stage: PreparedStage = {};
   try {
-    await host.barrier?.("prepared");
-    if (active && host.kernel) {
-      staged = await stageKernelContext(image, prepared, active, host.kernel);
-    }
-    await host.barrier?.("cloned");
+    await runStagePhase(image, prepared, active, cwdStaged, host, stage);
   } catch (error) {
-    const mayHold = staged !== undefined || kernelMayHoldClone(error);
+    const mayHold =
+      stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
     try {
-      await releasePreparedResources(prepared, mayHold, staged?.childContextKey, true, host);
+      await releasePreparedResources(
+        prepared,
+        mayHold,
+        stage.staged?.childContextKey,
+        active !== undefined,
+        host,
+      );
     } finally {
       releaseDirectoryStampUnit(witness);
     }
@@ -335,14 +342,18 @@ export async function serveForkExec(
 
   let transport: OwnerLaunchTransport;
   let publishedStamp: DirectoryStampUnit;
+  let publishedRequest: SpawnRequest;
   try {
+    const resolved = resolveStagedCwd(prepared, stage.staged, cwdStaged);
+    publishedRequest = resolved.publishedRequest;
     const committed = commitForkExec(
       image,
       reservation.slot,
       reservation.pid,
       signals,
       prepared,
-      staged,
+      resolved.effectiveCwd,
+      stage,
     );
     transport = committed.transport;
     publishedStamp = committed.stamp;
@@ -350,9 +361,9 @@ export async function serveForkExec(
     try {
       await releasePreparedResources(
         prepared,
-        staged !== undefined,
-        staged?.childContextKey,
-        true,
+        stage.cloned !== undefined || stage.staged !== undefined,
+        stage.staged?.childContextKey,
+        active !== undefined,
         host,
       );
     } finally {
@@ -372,14 +383,14 @@ export async function serveForkExec(
     id: source.id,
     attachment: prepared.needsAttachment,
     transport,
-    request: prepared.request,
+    request: publishedRequest,
     vfsPid: prepared.vfsPid,
-    cloned: staged !== undefined,
+    cloned: stage.cloned !== undefined || stage.staged !== undefined,
     parentVfsPid: image.vfsPid,
     parentCaller: image.caller,
     stamp: publishedStamp,
     ...(active ? { retiresChildContextKey: active.childContextKey } : {}),
-    ...(staged ? { cwdStaged: true } : {}),
+    ...(cwdStaged && stage.staged !== undefined ? { cwdStaged: true } : {}),
   });
 
   if (active && host.kernel) {
@@ -400,15 +411,12 @@ function commitForkExec(
   pid: number,
   signals: ForkExecSignalInit,
   prepared: PreparedSpawn,
-  staged: StageContextResult | undefined,
+  effectiveCwd: string,
+  stage: PreparedStage,
 ): { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit } {
   const parent = checkSource(image);
   joinedJob(image, parent.job);
-  const stagePreopens = prepared.stagePreopens;
-  if (staged && stagePreopens?.length && staged.preopenFds.length !== stagePreopens.length) {
-    throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
-  }
-  const builtStaged = staged ? buildStagedBindingsAndResources(prepared, staged) : undefined;
+  const { bindings, resources } = materializeStagedBindings(image, prepared, stage);
   const published = publishReservedDirectoryRow(
     image.handle,
     slot,
@@ -423,21 +431,14 @@ function commitForkExec(
     },
   );
   image.root.ttys.onSpawnProcess(parent.processIdentity.pid, pid, false);
-  const transport: OwnerLaunchTransport = {
-    kind: published.kind,
-    directory: published.directory,
-    slot: published.slot,
-    pid: published.pid,
-    generation: 1,
-    identity: image.root.identity,
-    bindings: builtStaged ? builtStaged.bindings : prepared.bindings,
-    resources: builtStaged ? builtStaged.resources : prepared.resources.slice(),
-    cwd: prepared.cwd,
-    ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
-    ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
-    data: { pipeRegistry: image.root.pipeRegistry, ttyTable: { buffer: image.root.ttyTable } },
-  };
-  initializeCommandExec(transport);
+  const transport = buildOwnerLaunchTransport(
+    image,
+    published,
+    prepared,
+    effectiveCwd,
+    bindings,
+    resources,
+  );
   return { transport, stamp: published.stamp };
 }
 

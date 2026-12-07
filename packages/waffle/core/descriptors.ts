@@ -1,5 +1,6 @@
 import {
   arrayAppend,
+  arraySort,
   createAggregateError,
   descriptor,
   ErrorConstructor,
@@ -16,6 +17,7 @@ import {
 import type {
   DescriptorControl,
   FileHandle,
+  FileStat,
   KernelBinding,
   SlotCacheSnapshot,
 } from "./filesystem.js";
@@ -55,6 +57,10 @@ export interface Stream {
   shutdown?(how: number): number;
   /** Listener-only operation. Returns a new owned socket or negative WASI errno. */
   accept?(flags: number): Stream | number;
+  /** Optional live metadata for character-device streams (matches devfs stat). */
+  stat?(): FileStat;
+  /** Optional best-effort controlling-terminal acquisition after descriptor install succeeds. */
+  acquireControllingTty?(): void;
   close?(): void;
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle;
@@ -310,8 +316,10 @@ export class DescriptorTable {
    * re-sync parent bindings against the re-hydrated slot table (I7).
    */
   exitForkChild(): void {
-    const parentSnapshot = this.#forkStack.pop();
-    if (!parentSnapshot) return;
+    const depth = this.#forkStack.length;
+    if (depth === 0) return;
+    const parentSnapshot = this.#forkStack[depth - 1]!;
+    this.#forkStack.length = depth - 1;
     const childEntries = this.entries;
     const control = this.#control;
     mapForEach(childEntries, (entry) => {
@@ -615,8 +623,34 @@ export class DescriptorTable {
       const live = this.#validate(fd);
       if (live && live.preopen === undefined) arrayAppend(fds, fd);
     }
-    fds.sort((left, right) => left - right);
+    arraySort(fds, (left, right) => left - right);
     return fds;
+  }
+  /** Live descriptor bindings in ascending fd order, including preopens and close-on-exec entries. */
+  snapshotAll(): {
+    readonly fd: number;
+    readonly descriptor: Descriptor;
+    readonly cloexec: boolean;
+  }[] {
+    const candidates: number[] = [];
+    mapForEach(this.entries, (_entry, fd) => {
+      arrayAppend(candidates, fd);
+    });
+    arraySort(candidates, (left, right) => left - right);
+    const snapshot: {
+      readonly fd: number;
+      readonly descriptor: Descriptor;
+      readonly cloexec: boolean;
+    }[] = [];
+    for (let index = 0; index < candidates.length; index++) {
+      const fd = candidates[index]!;
+      const cloexec = this.closeOnExec(fd);
+      if (cloexec === undefined) continue;
+      const live = mapGet(this.entries, fd);
+      if (!live) continue;
+      arrayAppend(snapshot, { fd, descriptor: live, cloexec });
+    }
+    return snapshot;
   }
   /** Non-consuming runtime_proc classification; independent of rights and preview1 filetype. */
   kind(fd: number): number {

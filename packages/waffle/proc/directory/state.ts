@@ -14,11 +14,13 @@ import {
   IMAGE_ADMISSION,
   PROCESS_PGID,
   PROCESS_EXEC_COMMITTED,
+  STAMP_WITNESS,
   PROCESS_WORDS,
   JOB_WORDS,
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
+  type DirectoryStampUnit,
 } from "./admission.js";
 import { OutcomeCell, readOutcome } from "../outcome.js";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
@@ -186,6 +188,18 @@ export function directorySlots(directory: SharedArrayBuffer): number[] {
 
 export function directoryJobs(directory: SharedArrayBuffer): number[] {
   return liveSlots(directory, true);
+}
+
+/** Published process rows whose row-backed `STAMP_WITNESS` is still armed (`1`). */
+export function armedDirectoryStampUnits(directory: SharedArrayBuffer): DirectoryStampUnit[] {
+  const table = slotTable(directory, false);
+  const units: DirectoryStampUnit[] = [];
+  for (let slot = 0; slot < table.used; slot++) {
+    const pid = identityOf(slotToken(table, slot));
+    if (!pid || slotWord(table, slot, STAMP_WITNESS, pid) !== 1) continue;
+    arrayAppend(units, { directory, slot, pid });
+  }
+  return units;
 }
 
 /** Slots whose row holds a live identity. */

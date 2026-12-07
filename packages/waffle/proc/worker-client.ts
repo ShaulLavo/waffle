@@ -10,6 +10,13 @@ import {
   type ProcessObservationTransfer,
 } from "./observation.js";
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
+import {
+  exportExactExecBindings,
+  exportExactSpawnBindings,
+  exportLegacyBindings,
+  prepareExactExec,
+  snapshotSpawnRequest,
+} from "./owner/exact-bindings.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import {
@@ -52,7 +59,6 @@ import {
   allocateForkCompletion,
   checkForkLaneImage,
   createInitialWorkerProcessTransport,
-  exportSpawnBindings,
   hasLiveDirectorySibling,
   resolveSpawnSources,
   runForkCancel,
@@ -97,11 +103,12 @@ import {
   type Descriptor,
   type Stream,
 } from "../core/descriptors.js";
+import type { TtyDeviceIdentity } from "../core/filesystem.js";
 import { installWorkerBindings } from "./filesystem-codec.js";
 export { installWorkerBindings } from "./filesystem-codec.js";
 import {
-  createWorkerTtyClientTransport,
-  workerProcessTtyTable,
+  bindWorkerTtyTransport,
+  openWorkerTtyDevice,
   type OwnerTtyClientTransport,
 } from "./tty/client.js";
 export { workerProcessTtyTable } from "./tty/client.js";
@@ -134,9 +141,7 @@ import {
   inheritedCgroup,
   checkedCgroup,
   ownCgroup,
-  type JobLifetime,
   checkedProcessCwd,
-  snapshotSpawnWorker,
   checkedProcessKind,
   checkedSpawnAttributes,
   type ProcessKind,
@@ -180,8 +185,10 @@ export interface WorkerProcessTransport {
   pid: number;
   bindings: WorkerDescriptorBinding[];
   resources: unknown[];
-  /** Immutable initial request metadata, copied with the existing process transport. */
-  readonly cwd: string;
+  /** Initial process working directory metadata, updated by exact exec staging from the live kernel cwd. */
+  cwd: string;
+  /** Exact-table descriptor policy: do not synthesize stdio or default preopens. */
+  readonly exactDescriptors?: boolean;
   /** Resolved process-tree label, kept across exec and inherited by children. */
   readonly cgroup?: string;
   /** Host adapter context, such as an independently reserved filesystem identity. */
@@ -362,36 +369,6 @@ export interface WorkerProcessClientOptions {
   allocateShared?(length: number): SharedArrayBuffer;
   onError?(error: unknown): void;
 }
-function snapshotSpawnRequest(
-  request: SpawnRequest,
-  job: number,
-  jobLifetime: JobLifetime | undefined,
-  cwd: string,
-  cgroup?: string,
-  validatedAttributes?: Pick<SpawnRequest, "pgroup" | "setsid">,
-): SpawnRequest {
-  const processKind = checkedProcessKind(request.processKind);
-  const attributes =
-    validatedAttributes ??
-    checkedSpawnAttributes({
-      processKind,
-      pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
-      setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
-    });
-  return {
-    executable: request.executable,
-    processKind,
-    argv: request.argv.slice(),
-    env: { ...request.env },
-    cwd,
-    job,
-    ...(jobLifetime === undefined ? {} : { jobLifetime }),
-    fds: request.fds.map((binding) => ({ ...binding })),
-    ...snapshotSpawnWorker(request.worker),
-    ...(cgroup === undefined ? {} : { cgroup }),
-    ...attributes,
-  };
-}
 function readEligibleMembershipWord(
   entry: ReturnType<typeof workerProcessState>,
   rootPid: number,
@@ -536,7 +513,7 @@ export class WorkerProcessClient {
   }
   installBindings(): void {
     installWorkerBindings(this.options.transport, this.options.descriptors, this.options.codec);
-    if (this.options.transport.generation > 1) {
+    if (this.options.transport.generation > 1 || this.options.transport.exactDescriptors) {
       const fds: number[] = [];
       for (let index = 0; index < this.options.transport.bindings.length; index++)
         arrayAppend(fds, this.options.transport.bindings[index]!.fd);
@@ -552,13 +529,18 @@ export class WorkerProcessClient {
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
     if (!this.options.prepareExec || !this.options.registerRevocation)
       throw new ProcessError(ProcessErrno.NOTSUP, "process does not support exec staging");
+    if (request.exactDescriptors && request.fds.length > 0)
+      throw new ProcessError(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
     const snapshot = snapshotSpawnRequest(
       { ...request, job: this.job },
       this.job,
       undefined,
       checkedProcessCwd(request.cwd),
     );
-    const sources = this.spawnSources(snapshot);
+    const exactExec = snapshot.exactDescriptors
+      ? prepareExactExec(this.options.descriptors)
+      : undefined;
+    const sources = exactExec ? undefined : this.spawnSources(snapshot);
     const completion = allocateSharedControl(EXEC_COMPLETION_BYTES);
     const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>();
     let transfer: WorkerExecTransfer | undefined;
@@ -567,20 +549,30 @@ export class WorkerProcessClient {
       ...this.options.transport,
       generation: this.options.transport.generation + 1,
       cwd: snapshot.cwd,
+      exactDescriptors: snapshot.exactDescriptors === true,
       bindings: [],
       resources: [],
     };
     const handoff = commandExecTransfer(staged);
     let published = false;
-    const keptFds: number[] = [];
-    for (let index = 0; index < snapshot.fds.length; index++) {
-      arrayAppend(keptFds, snapshot.fds[index]!.parent);
-    }
+    const keptFds = exactExec
+      ? exactExec.keptFds
+      : Array.from(snapshot.fds, (binding) => binding.parent);
     try {
       transfer = this.options.prepareExec(keptFds);
       codec = transfer.codec ?? codec;
       staged.data = transfer.data;
-      exportSpawnBindings(staged, snapshot, sources, references, codec);
+      if (exactExec) {
+        exportExactExecBindings(
+          exactExec.entries,
+          codec,
+          staged.pid,
+          staged.bindings,
+          staged.resources,
+        );
+      } else {
+        exportLegacyBindings(staged, snapshot, sources!, references, codec);
+      }
       this.admitTransfer();
       if (handoff && controlCas(handoff, 0, 0, staged.generation) !== 0)
         throw new ProcessError(ProcessErrno.NOTSUP, "an exec transfer is already pending");
@@ -595,6 +587,7 @@ export class WorkerProcessClient {
           env: snapshot.env,
           cwd: snapshot.cwd,
           fds: snapshot.fds,
+          ...(snapshot.exactDescriptors ? { exactDescriptors: true } : {}),
         },
         completion,
       });
@@ -837,12 +830,13 @@ export class WorkerProcessClient {
     checkedJobLifetime(request.job, request.jobLifetime);
     const cwd = checkedProcessCwd(request.cwd);
     inheritedCgroup(this.cgroup, request, processKind);
+    if (request.exactDescriptors && request.fds.length > 0)
+      throw new ProcessError(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
     const attributes = checkedSpawnAttributes({
       processKind,
       pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
       setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
     });
-    const sources = this.spawnSources(request);
     const snapshot = snapshotSpawnRequest(
       { ...request, processKind },
       request.job,
@@ -851,27 +845,45 @@ export class WorkerProcessClient {
       checkedCgroup(ownCgroup(request)),
       attributes,
     );
-    const described: WorkerProcessTransport = {
-      ...this.options.transport,
-      generation: 1,
-      bindings: [],
-      resources: [],
-    };
-    exportSpawnBindings(
-      described,
-      snapshot,
-      sources,
-      new MapConstructor<OpenDescription, Map<number | undefined, number>>(),
-      description?.codec ?? this.options.codec,
-    );
-    const split = splitSpawnResources(described.resources, description?.data);
+    const codec = description?.codec ?? this.options.codec;
+    let bindings: OwnerSpawnRequest["bindings"];
+    let exportedResources: unknown[];
+    if (snapshot.exactDescriptors) {
+      const exact = exportExactSpawnBindings(
+        this.options.descriptors,
+        snapshot.fileActions,
+        codec,
+        this.options.transport.pid,
+      );
+      bindings = exact.bindings;
+      exportedResources = exact.resources;
+    } else {
+      const sources = this.spawnSources(request);
+      const described: WorkerProcessTransport = {
+        ...this.options.transport,
+        generation: 1,
+        bindings: [],
+        resources: [],
+      };
+      exportLegacyBindings(
+        described,
+        snapshot,
+        sources,
+        new MapConstructor<OpenDescription, Map<number | undefined, number>>(),
+        codec,
+      );
+      bindings = described.bindings;
+      exportedResources = described.resources;
+    }
+    const split = splitSpawnResources(exportedResources, description?.data);
     return {
       request: {
         ...snapshot,
         processKind,
-        bindings: described.bindings,
+        bindings,
         resources: split.resources,
         launchData: split.launchData,
+        ...(snapshot.fileActions ? { stageActions: snapshot.fileActions } : {}),
       },
       ...(split.attachment ? { attachment: split.attachment } : {}),
     };
@@ -1463,37 +1475,31 @@ export class WorkerProcessClient {
   }
   ttyTransport(): OwnerTtyClientTransport {
     if (this.ttyTransportCache) return this.ttyTransportCache;
-    const tableBuffer = workerProcessTtyTable(this.options.transport);
-    this.ttyTransportCache = createWorkerTtyClientTransport(
-      tableBuffer,
-      () => {
-        const owner = this.options.processOwner;
-        const turns = this.ownerTurns();
-        if (!owner || !turns)
-          throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
-        return {
-          owner,
-          lane: turns.lane,
-          admission: workerProcessState(this.options.transport).imageAdmission,
-          generation: this.options.transport.generation,
-          wake: this.wake,
-          signals: this.signals,
-          checkAlive: () => this.checkAlive(),
-        };
-      },
+    this.ttyTransportCache = bindWorkerTtyTransport(
+      this.options.transport,
+      this.options.processOwner,
+      () => this.ownerTurns()?.lane,
+      workerProcessState(this.options.transport).imageAdmission,
+      this.wake,
+      this.signals,
+      () => this.checkAlive(),
       this.options.allocateShared,
     );
     return this.ttyTransportCache;
   }
-  ttyOpenpt(callerPid: number, flags: number): TtyEndpoint {
+  private admitTty(callerPid: number): OwnerTtyClientTransport {
     this.admit();
     if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
-    return this.ttyTransport().openpt(flags);
+    return this.ttyTransport();
+  }
+  ttyOpenpt(callerPid: number, flags: number): TtyEndpoint {
+    return this.admitTty(callerPid).openpt(flags);
   }
   ttyOpenPeer(callerPid: number, masterEndpointId: number, flags: number): TtyEndpoint {
-    this.admit();
-    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
-    return this.ttyTransport().openPeer(masterEndpointId, flags);
+    return this.admitTty(callerPid).openPeer(masterEndpointId, flags);
+  }
+  ttyOpenDevice(callerPid: number, device: TtyDeviceIdentity, flags: number): TtyEndpoint {
+    return openWorkerTtyDevice(this.admitTty(callerPid), device, flags);
   }
   private report(error: unknown): void {
     try {

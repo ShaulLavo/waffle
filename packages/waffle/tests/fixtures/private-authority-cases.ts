@@ -457,3 +457,12 @@ export function liveObservationIteration(
 ): void {
   observers.forEach((observer) => observer.read());
 }
+
+interface DescriptorSlotEntry {
+  readonly fd: number;
+  readonly descriptor: Descriptor;
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveDescriptorEntrySort(entries: DescriptorSlotEntry[]): void {
+  entries.sort((left, right) => left.fd - right.fd);
+}

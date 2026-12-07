@@ -138,6 +138,8 @@ export class ForkPrecommitCache {
         assertLive,
         message.argv,
         context.commandPrograms,
+        undefined,
+        undefined,
         { refuseHosted: true },
       );
       if (lookup.retired) return;

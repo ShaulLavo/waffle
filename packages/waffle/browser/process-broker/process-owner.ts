@@ -359,6 +359,7 @@ export class ProcessOwnerHost {
       pipeRegistry: registry,
       ...(data.ttyTable ? { ttyTable: data.ttyTable.buffer } : {}),
       vfsAllocator: filesystem.allocator,
+      ...(filesystem.machineId === undefined ? {} : { machineId: filesystem.machineId }),
       acknowledgeSignals: true,
     });
     return key;

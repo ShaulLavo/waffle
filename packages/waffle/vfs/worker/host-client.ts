@@ -19,6 +19,7 @@ import { VfsOwnerLostError } from "../transport/lane-layout.js";
 import type {
   BytePath,
   CallerContext,
+  ExecutableCwdContext,
   FileIdentity,
   MountInfo,
   PathStat,
@@ -581,7 +582,7 @@ export class VfsWorkerHostClient {
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
     cwd?: string,
-  ): Promise<void> {
+  ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
         type: "attachSpawnedLane",
@@ -598,7 +599,7 @@ export class VfsWorkerHostClient {
         ...(cwd !== undefined ? { cwd } : {}),
       },
       [doorbellPort],
-    ) as Promise<void>;
+    ) as Promise<{ readonly stagedCwd: string | null } | undefined>;
   }
 
   publishProcess(pid: number): Promise<void> {
@@ -625,11 +626,12 @@ export class VfsWorkerHostClient {
     return this.call({ type: "stat", path, follow }) as Promise<PathStat>;
   }
 
-  readFile(path: string, maxBytes?: number): Promise<Uint8Array> {
+  readFile(path: string, maxBytes?: number, cwd?: ExecutableCwdContext): Promise<Uint8Array> {
     return this.call({
       type: "readFile",
       path,
       ...(maxBytes !== undefined ? { maxBytes } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
     }) as Promise<Uint8Array>;
   }
 
@@ -709,10 +711,14 @@ export class VfsWorkerHostClient {
     return this.call({ type: "resolvePath", path }) as Promise<HostResolvedPath | undefined>;
   }
 
-  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
+  resolveExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostResolvedExecutable | undefined> {
     return this.call({
       type: "resolveExecutable",
       path,
+      ...(cwd !== undefined ? { cwd } : {}),
     }) as Promise<HostResolvedExecutable | undefined>;
   }
 

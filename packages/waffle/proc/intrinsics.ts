@@ -30,6 +30,7 @@ export {
   createAggregateError,
   isInstance,
   arrayAppend,
+  arraySort,
   objectHasOwn,
   BigIntConstructor,
   bigIntAsIntN,

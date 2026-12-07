@@ -242,14 +242,39 @@ function unblockedCell(signal: number, cell: number): number {
   const next = cell & ~SIGNAL_BLOCKED;
   return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_PENDING;
 }
-/** Give an unpublished child its parent's mask; its cells must have no pending deliveries.
- * Only the cells' creator calls this, once, before publication. */
-export function initializeSpawnSignals(child: ControlCells, parentMask: bigint): void {
+/** Optional POSIX spawn signal attributes applied before child publication. */
+export interface SpawnSignalInit {
+  /** Inherit parent's `SIG_IGN` dispositions unless reset by `signalDefault`. */
+  readonly inheritIgnored?: boolean;
+  /** `POSIX_SPAWN_SETSIGMASK`: replace the child's initial signal mask. */
+  readonly signalMask?: bigint;
+  /** `POSIX_SPAWN_SETSIGDEF`: force named signals back to `SIG_DFL`. */
+  readonly signalDefault?: bigint;
+}
+
+/** Give an unpublished child its initial dispositions and mask; its cells must have no pending
+ * deliveries. Only the cells' creator calls this, once, before publication. */
+export function initializeSpawnSignals(
+  child: ControlCells,
+  parentMask: bigint,
+  init?: SpawnSignalInit,
+  parentState?: ControlCells,
+): void {
   for (let signal = 1; signal <= 64; signal++) {
     if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_PENDING)
       throw new ProcessError(ProcessErrno.INVAL, "spawn signal state has pending deliveries");
   }
-  changeSignalMask(child, SignalMaskHow.SETMASK, parentMask);
+  if (init?.inheritIgnored && parentState) {
+    const defaults = init.signalDefault ?? 0n;
+    for (let signal = 1; signal <= 64; signal++) {
+      if (!signalCell(signal) || signal === Signal.SIGKILL || signal === Signal.SIGSTOP) continue;
+      if ((defaults & signalBit(signal)) !== 0n) continue;
+      if ((controlLoad(parentState, signal) & DISPOSITION_MASK) !== SignalDisposition.IGNORE)
+        continue;
+      updateCell(child, signal, (cell) => (cell & ~DISPOSITION_MASK) | SignalDisposition.IGNORE);
+    }
+  }
+  changeSignalMask(child, SignalMaskHow.SETMASK, init?.signalMask ?? parentMask);
 }
 
 /**

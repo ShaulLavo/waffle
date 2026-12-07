@@ -55,10 +55,18 @@ function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
+/** Checked devfs character-device identity routed through the unified TTY open boundary. */
+export type TtyDeviceIdentity =
+  | { readonly kind: "ptmx" }
+  | { readonly kind: "tty" }
+  | { readonly kind: "pts"; readonly slot: number; readonly generation: number };
+
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
   dev?: number;
   ino: number;
+  /** Exact 64-bit unsigned inode number when `ino` may exceed `Number.MAX_SAFE_INTEGER`. */
+  readonly ino64?: bigint;
   nlink: number;
   size: number;
   atime: FileTime;
@@ -73,6 +81,8 @@ export interface FileStat {
   readonly blocks?: bigint;
   /** True only for procfs's own `/proc/self` symlink, never a user symlink. */
   readonly procSelf?: true;
+  /** Checked devfs TTY device identity (`ptmx`, `tty`, or generation-bound `pts`). */
+  readonly ttyDevice?: TtyDeviceIdentity;
 }
 export interface RetainIntent {
   readonly access?: "read" | "write" | "readwrite";
@@ -114,10 +124,32 @@ export interface CooperativeResolveOptions {
 export type CooperativePath =
   | (ResolvedPath & { readonly kind: "inode" })
   | { readonly kind: "alias"; readonly logical: number }
-  | { readonly kind: "null" | "machine-id" };
+  | { readonly kind: "null" | "machine-id" }
+  | {
+      readonly kind: "tty-device";
+      readonly device: TtyDeviceIdentity;
+      readonly mode?: number;
+    };
 export interface CooperativePathLease {
   readonly result: CooperativePath;
   release(): void;
+}
+
+function isTtyDeviceIdentity(value: unknown): value is TtyDeviceIdentity {
+  if (typeof value !== "object" || value === null) return false;
+  const device = value as Record<string, unknown>;
+  if (device.kind === "ptmx" || device.kind === "tty") return true;
+  return (
+    device.kind === "pts" &&
+    typeof device.slot === "number" &&
+    Number.isInteger(device.slot) &&
+    device.slot >= 0 &&
+    device.slot < 64 &&
+    typeof device.generation === "number" &&
+    Number.isInteger(device.generation) &&
+    device.generation > 0 &&
+    device.generation <= 0xffff_ffff
+  );
 }
 
 export function isCooperativePath(value: unknown): value is CooperativePath {
@@ -131,6 +163,13 @@ export function isCooperativePath(value: unknown): value is CooperativePath {
       result.logical <= 0xffff_ffff
     );
   if (result.kind === "null" || result.kind === "machine-id") return true;
+  if (result.kind === "tty-device") {
+    return (
+      isTtyDeviceIdentity(result.device) &&
+      (result.mode === undefined ||
+        (typeof result.mode === "number" && Number.isInteger(result.mode) && result.mode >= 0))
+    );
+  }
   return (
     result.kind === "inode" &&
     typeof result.name === "string" &&
@@ -175,6 +214,8 @@ export function retainCooperativePath(
  */
 export interface FileSystem {
   preopen(path: string): FileHandle;
+  /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
+  isRootDirectory?(handle: FileHandle): boolean;
   /** One retain/release pair per open description; duplicates share that lifetime. */
   retain(handle: FileHandle, intent?: RetainIntent): void;
   /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */

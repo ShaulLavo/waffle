@@ -14,7 +14,7 @@ import {
   dataViewSetBigUint64,
   dataViewSetInt32,
   dataViewSetUint32,
-  objectValues,
+  objectFreeze,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -25,7 +25,6 @@ import {
   SetConstructor,
   setHas,
   setAdd,
-  objectHasOwn,
 } from "./intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion } from "./exec.js";
@@ -38,6 +37,7 @@ import {
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
+import { parseSpawnRequestJson } from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
@@ -72,19 +72,12 @@ import {
   ProcessErrno,
   ProcessError,
   Signal,
-  checkedJobLifetime,
   checkedKillSignal,
-  checkedProcessCwd,
-  checkedProcessKind,
-  checkedSpawnAttributes,
-  checkedCgroup,
-  ownCgroup,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
   type SpawnRequest,
   type ExecRequest,
-  type DescriptorBinding,
 } from "./types.js";
 
 /** One outstanding owner spawn. */
@@ -226,7 +219,6 @@ const FAULT = 21,
   ISDIR = 31,
   NOSYS = 52,
   NOTCAPABLE = 76;
-const decode = new TextDecoder("utf-8", { fatal: true });
 // A leading BOM is a filename character, not a byte-order marker to strip.
 const pathDecode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const clock = performance.now.bind(performance);
@@ -343,7 +335,7 @@ export class ProcessABI {
     };
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
     this.processIdentity = processIdentity;
-    this.imports = Object.freeze({
+    this.imports = objectFreeze({
       getpid: () => {
         this.assertNotLanding();
         return this.childMode ? this.childMode.childPid : options.pid;
@@ -659,69 +651,7 @@ export class ProcessABI {
   private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
     // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
     const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
-    let request: unknown;
-    try {
-      request = JSON.parse(decode.decode(bytes));
-    } catch {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
-    }
-    if (replacing && request && typeof request === "object") {
-      if (
-        objectHasOwn(request, "job") ||
-        objectHasOwn(request, "jobLifetime") ||
-        objectHasOwn(request, "worker") ||
-        objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup") ||
-        objectHasOwn(request, "pgroup") ||
-        objectHasOwn(request, "setsid")
-      )
-        throw new ProcessError(
-          ProcessErrno.INVAL,
-          "exec cannot select a job, worker, cgroup or process group",
-        );
-      request = { ...request, job: 0 };
-    }
-    const object = request as Partial<SpawnRequest> | null;
-    const fd = (value: unknown): value is number =>
-      typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_DESCRIPTOR;
-    if (
-      !object ||
-      typeof object !== "object" ||
-      typeof object.executable !== "string" ||
-      !object.executable ||
-      !Array.isArray(object.argv) ||
-      !object.argv.every((value) => typeof value === "string") ||
-      !object.env ||
-      typeof object.env !== "object" ||
-      Array.isArray(object.env) ||
-      !objectValues(object.env).every((value) => typeof value === "string") ||
-      typeof object.cwd !== "string" ||
-      !object.cwd ||
-      !Number.isInteger(object.job) ||
-      object.job! < -1 ||
-      !Array.isArray(object.fds) ||
-      !object.fds.every(
-        (binding) =>
-          binding && typeof binding === "object" && fd(binding.child) && fd(binding.parent),
-      )
-    ) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
-    }
-    checkedJobLifetime(object.job!, object.jobLifetime);
-    checkedProcessCwd(object.cwd);
-    checkedProcessKind(object.processKind);
-    checkedCgroup(ownCgroup(object));
-    checkedSpawnAttributes(object);
-    return { ...(object as SpawnRequest), fds: this.withoutCloseOnExec(object.fds) };
-  }
-  /** The transition drops every binding whose parent descriptor is close-on-exec. */
-  private withoutCloseOnExec(fds: readonly DescriptorBinding[]): DescriptorBinding[] {
-    const kept: DescriptorBinding[] = [];
-    for (let index = 0; index < fds.length; index++) {
-      const binding = fds[index]!;
-      if (this.options.descriptors.closeOnExec(binding.parent) !== true) arrayAppend(kept, binding);
-    }
-    return kept;
+    return parseSpawnRequestJson(bytes, this.options.descriptors, replacing);
   }
   private exec(ptr: number, length: number): number {
     this.signalView.spawnDiagnostic = "";
@@ -742,6 +672,9 @@ export class ProcessABI {
         env: parsed.env,
         cwd: parsed.cwd,
         fds: parsed.fds,
+        ...(parsed.exactDescriptors === undefined
+          ? {}
+          : { exactDescriptors: parsed.exactDescriptors }),
       };
       if (this.childMode) return this.childMode.exec(request);
       if (!this.options.service.exec)
@@ -888,9 +821,14 @@ export class ProcessABI {
     return err === 0 ? 0 : -err;
   }
   private installTtyDescriptor(endpoint: TtyEndpoint, flags: number): number {
+    let rightsBase = PTY_RIGHTS;
+    const rdonly = (flags & TtyOpenFlag.RDONLY) !== 0;
+    const wronly = (flags & TtyOpenFlag.WRONLY) !== 0;
+    if (rdonly && !wronly) rightsBase &= ~WRITE;
+    else if (wronly && !rdonly) rightsBase &= ~READ;
     try {
       return this.options.descriptors.add(describeResource(endpoint), {
-        rightsBase: PTY_RIGHTS,
+        rightsBase,
         rightsInheriting: 0n,
         cloexec: (flags & TtyOpenFlag.CLOEXEC) !== 0,
       });
