@@ -792,6 +792,9 @@ export class Wasi {
             live !== undefined
               ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
               : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+        } else if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+          const live = this.opts.fs.getFileFlags?.(resource.kernelHandle);
+          fdflags = live !== undefined ? live & FDFLAG_NONBLOCK : (resource.fdflags ?? 0);
         } else if (resource.kind !== "directory") {
           fdflags = resource.fdflags ?? 0;
         }
@@ -815,6 +818,12 @@ export class Wasi {
           }
           if (resource.kind === "directory") return SUCCESS;
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP;
+          if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+            const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags);
+            if (err) return err;
+            if (resource.fdflags !== undefined) resource.fdflags = flags;
+            return SUCCESS;
+          }
           if (flags && (resource.fdflags === undefined || !resource.tryRead || !resource.tryWrite))
             return ENOTSUP;
           if (resource.fdflags !== undefined) resource.fdflags = flags;

@@ -292,7 +292,10 @@ export interface SlotCacheSnapshot {
   readonly generation: number;
   readonly descId: number;
   readonly slotIncarnation: number;
+  readonly slotKind?: number;
+  readonly endpointId?: number;
   readonly cloexec: boolean;
+  readonly nonBlock?: boolean;
   readonly access: number;
   readonly writable: boolean;
   readonly initialRightsMask: bigint;
@@ -318,8 +321,19 @@ export interface DescriptorControl {
   retainHandle(handle: FileHandle): void;
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
   releaseHandle(handle: FileHandle): void;
-  /** Duplicate `srcHandle`'s kernel fd (`DUP` or `F_DUPFD_CLOEXEC`) into a new owned `FileHandle`. Negative = -WASI errno. */
-  dupHandle(srcHandle: FileHandle, cloexec: boolean): KernelBinding | number;
+  /** Duplicate `srcHandle`'s kernel fd into a new owned `FileHandle`. Negative = -WASI errno. */
+  dupHandle(
+    srcHandle: FileHandle,
+    cloexec: boolean,
+    options?: {
+      readonly expectedSrcIncarnation?: number;
+      readonly attenuateWasiRights?: bigint;
+    },
+  ): KernelBinding | number;
+  /** Adopt an already-installed kernel fd into a fresh owned `FileHandle` (e.g. fork child mode). */
+  adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;
+  /** Forget a `FileHandle` locally without closing its kernel fd (used after fork child exit). */
+  discardHandle?(handle: FileHandle): void;
   /** Atomically `DUP2` `srcHandle` onto `dstHandle`'s kernel fd (guarded by `dstHandle`'s slot incarnation). */
   dup2Handle(
     srcHandle: FileHandle,

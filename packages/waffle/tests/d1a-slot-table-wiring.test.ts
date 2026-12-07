@@ -13,6 +13,7 @@ import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
 import {
   CanonicalOfd,
   FD_RIGHT_READ,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
   KernelProcessTable,
@@ -154,7 +155,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
 
     const parentVfsFd = parent.install(vfsOfd, {
       cloexec: true,
-      rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_STAT,
+      rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_STAT | FD_RIGHT_SET_FLAGS,
     });
     const parentPipeFd = parent.install(pipeOfd, { rights: FD_RIGHT_WRITE });
     const parentTtyFd = parent.install(ttyOfd, { rights: FD_RIGHT_READ | FD_RIGHT_WRITE });

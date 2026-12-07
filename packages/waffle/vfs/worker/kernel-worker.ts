@@ -8,6 +8,7 @@ import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import type { LastRefDrop } from "../kernel/ofd.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -80,6 +81,7 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { RemoteObjectTable } from "./remote-objects.js";
+import { SocketReservationTracker } from "./socket-reservations.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import {
   WorkspaceTakeover,
@@ -161,6 +163,7 @@ export class VfsKernelWorkerHost {
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
+  private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -209,7 +212,25 @@ export class VfsKernelWorkerHost {
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
     this.pinRegistry = new PinWordRegistry();
-    this.processTable = new KernelProcessTable(this.engine, { pinRegistry: this.pinRegistry });
+    const onLastFdClosed = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-fd-closed", drop });
+    };
+    const onLastRef = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-ref-drop", drop });
+    };
+    this.processTable = new KernelProcessTable(this.engine, {
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+    });
+    this.socketReservations = new SocketReservationTracker({
+      processTable: this.processTable,
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+    });
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
@@ -326,7 +347,7 @@ export class VfsKernelWorkerHost {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
     }
-    const result = await this.dispatchSpecRequest(req);
+    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req);
     if (result) return result;
     return this.dispatchHostRequest(req);
   }
@@ -1630,6 +1651,7 @@ export class VfsKernelWorkerHost {
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());
+    this.socketReservations.dispose();
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
