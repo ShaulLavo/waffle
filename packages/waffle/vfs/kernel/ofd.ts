@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
-import { PollEvent, ReadinessNotifier } from "./readiness.js";
+import { PollEvent } from "./readiness.js";
 import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -57,8 +57,6 @@ const STATUS_FLAG_RDONLY = 0x0;
 const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
 
-export const PIPE_BUF = 4096;
-
 /** Structural interface implemented by canonical AF_UNIX socket resources (avoids cycles). */
 export interface KernelSocketResource {
   readonly socketId: bigint;
@@ -78,134 +76,8 @@ export interface KernelSocketResource {
   close(): Promise<void>;
 }
 
-const DEFAULT_PIPE_CAPACITY = 65_536;
-
-class SharedKernelPipe {
-  readonly buf = new Uint8Array(DEFAULT_PIPE_CAPACITY);
-  readonly readiness = new ReadinessNotifier();
-  head = 0;
-  len = 0;
-  readers = 1;
-  writers = 1;
-}
-
-/** Canonical kernel pipe endpoint with atomic `PIPE_BUF` writes, readiness, and EOF/EPIPE semantics. */
-export class KernelPipeEnd {
-  private closed = false;
-
-  constructor(
-    private readonly pipe: SharedKernelPipe,
-    readonly role: "read" | "write",
-  ) {}
-
-  readiness(): number {
-    if (this.closed) return PollEvent.POLLHUP;
-    if (this.role === "read") {
-      let mask = 0;
-      if (this.pipe.len > 0) mask |= PollEvent.POLLIN;
-      if (this.pipe.writers === 0) mask |= PollEvent.POLLHUP | PollEvent.POLLIN;
-      return mask;
-    }
-    if (this.pipe.readers === 0) return PollEvent.POLLERR | PollEvent.POLLHUP;
-    return this.pipe.len < DEFAULT_PIPE_CAPACITY ? PollEvent.POLLOUT : 0;
-  }
-
-  subscribeReadiness(listener: () => void): () => void {
-    return this.pipe.readiness.subscribe(listener);
-  }
-
-  async read(
-    into: Uint8Array,
-    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-  ): Promise<number> {
-    if (this.closed || this.role !== "read") {
-      throw new VfsErrnoError(Errno.EBADF, "Pipe endpoint not open for reading");
-    }
-    if (into.byteLength === 0) return 0;
-
-    const tryPop = (): number | undefined => {
-      if (this.closed) return 0;
-      if (this.pipe.len > 0) {
-        const take = Math.min(into.byteLength, this.pipe.len);
-        for (let i = 0; i < take; i++) {
-          into[i] = this.pipe.buf[this.pipe.head]!;
-          this.pipe.head = (this.pipe.head + 1) % DEFAULT_PIPE_CAPACITY;
-          this.pipe.len--;
-        }
-        this.pipe.readiness.notify();
-        return take;
-      }
-      if (this.pipe.writers === 0) return 0;
-      return undefined;
-    };
-
-    const immediate = tryPop();
-    if (immediate !== undefined) return immediate;
-    if (options?.nonBlock) throw new VfsErrnoError(Errno.EAGAIN, "Pipe read would block");
-
-    const waited = await this.pipe.readiness.waitUntil(
-      tryPop,
-      options?.signal ? { signal: options.signal } : undefined,
-    );
-    return waited ?? 0;
-  }
-
-  async write(
-    bytes: Uint8Array,
-    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-  ): Promise<number> {
-    if (this.closed || this.role !== "write") {
-      throw new VfsErrnoError(Errno.EBADF, "Pipe endpoint not open for writing");
-    }
-    if (bytes.byteLength === 0) return 0;
-    const atomic = bytes.byteLength <= PIPE_BUF;
-
-    const tryPush = (): number | undefined => {
-      if (this.closed) throw new VfsErrnoError(Errno.EBADF, "Pipe endpoint closed");
-      if (this.pipe.readers === 0) throw new VfsErrnoError(Errno.EPIPE, "Broken pipe");
-      const space = DEFAULT_PIPE_CAPACITY - this.pipe.len;
-      if (atomic ? space < bytes.byteLength : space <= 0) return undefined;
-      const take = Math.min(bytes.byteLength, space);
-      for (let i = 0; i < take; i++) {
-        this.pipe.buf[(this.pipe.head + this.pipe.len) % DEFAULT_PIPE_CAPACITY] = bytes[i]!;
-        this.pipe.len++;
-      }
-      this.pipe.readiness.notify();
-      return take;
-    };
-
-    const immediate = tryPush();
-    if (immediate !== undefined) return immediate;
-    if (options?.nonBlock) throw new VfsErrnoError(Errno.EAGAIN, "Pipe write would block");
-
-    const waited = await this.pipe.readiness.waitUntil(
-      tryPush,
-      options?.signal ? { signal: options.signal } : undefined,
-    );
-    if (waited === undefined) throw new VfsErrnoError(Errno.EAGAIN, "Pipe write timed out");
-    return waited;
-  }
-
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.role === "read") this.pipe.readers = Math.max(0, this.pipe.readers - 1);
-    else this.pipe.writers = Math.max(0, this.pipe.writers - 1);
-    this.pipe.readiness.notify();
-  }
-}
-
-export function createKernelPipe(): {
-  readonly read: KernelPipeEnd;
-  readonly write: KernelPipeEnd;
-} {
-  const shared = new SharedKernelPipe();
-  return { read: new KernelPipeEnd(shared, "read"), write: new KernelPipeEnd(shared, "write") };
-}
-
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
-  | { readonly kind: "pipe"; readonly end: KernelPipeEnd }
   | { readonly kind: "socket"; readonly socket: KernelSocketResource }
   | {
       readonly kind: "pipe-end";
@@ -301,15 +173,6 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: 0,
         append: resource.file.append,
         accessMask: accessMaskForVfs(resource.file.access),
-      };
-    case "pipe":
-      // Kernel-lane-only pipe end: keep out of direct-plane resolution so its immediate
-      // close-wakeup path cannot race with direct-plane hazard-pointer pins (I1/I3).
-      return {
-        kind: SlotKind.VFS,
-        endpointId: 0,
-        append: false,
-        accessMask: accessMaskForDirection(resource.end.role),
       };
     case "pipe-end":
       return {
@@ -480,7 +343,7 @@ export class CanonicalOfd {
     }
     this.dropped = true;
     // Blocking stream/listener endpoints must close immediately on last FD drop to wake parked waits.
-    if (this.resource.kind === "pipe" || this.resource.kind === "socket") {
+    if (this.resource.kind === "socket") {
       await this.closeResource();
       return;
     }
@@ -528,10 +391,6 @@ export class CanonicalOfd {
       await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
       return;
     }
-    if (this.resource.kind === "pipe") {
-      await this.resource.end.close().catch(() => {});
-      return;
-    }
     if (this.resource.kind === "socket") {
       await this.resource.socket.close().catch(() => {});
     }
@@ -544,7 +403,6 @@ export class CanonicalOfd {
       if (pty?.readiness) return pty.readiness();
       return PollEvent.POLLIN | PollEvent.POLLOUT;
     }
-    if (this.resource.kind === "pipe") return this.resource.end.readiness();
     if (this.resource.kind === "socket") return this.resource.socket.readiness();
     return PollEvent.POLLIN;
   }
@@ -556,7 +414,6 @@ export class CanonicalOfd {
       if (pty?.subscribeReadiness) return pty.subscribeReadiness(listener);
       return () => {};
     }
-    if (this.resource.kind === "pipe") return this.resource.end.subscribeReadiness(listener);
     if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
     return () => {};
   }
@@ -592,9 +449,6 @@ export interface FdSlotReservation {
 
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource;
-  if (res.kind === "pipe") {
-    return res.end.role === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
-  }
   if (res.kind === "pipe-end") {
     return res.direction === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }

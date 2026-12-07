@@ -60,17 +60,16 @@ async function waitForLaneState(sab: SharedArrayBuffer, expected: number): Promi
   }
 }
 
-/** Publish one blocking pipe read directly on the lane without a guest JS reply waiter. */
-function publishParkedPipeRead(
+/** Publish one blocking exclusive flock directly on the lane without a guest JS reply waiter. */
+function publishParkedFlock(
   sab: SharedArrayBuffer,
   port: MessagePort,
   incarnation: number,
   fd: number,
-  length: number,
 ): void {
   const ctrl = new Int32Array(sab, 0, 64);
   const words: readonly (readonly [number, number])[] = [
-    [WORD_OPCODE, VfsOpcode.READ],
+    [WORD_OPCODE, VfsOpcode.FLOCK],
     [WORD_FLAGS, 0],
     [WORD_FRAME_LEN, 0],
     [WORD_AUX_LEN, 0],
@@ -80,8 +79,8 @@ function publishParkedPipeRead(
   ];
   for (const [word, value] of words) Atomics.store(ctrl, word, value);
   storeI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, BigInt(fd));
-  storeI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, 0n);
-  storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, BigInt(length));
+  storeI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, 2n); // exclusive
+  storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, 0n);
   Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
   const prev = Atomics.compareExchange(
     ctrl,
@@ -203,18 +202,32 @@ test("reconnecting while the previous client has a read parked hands the lane to
     const identity = filesystem.createIdentity();
     const firstConn = filesystem.connect(identity);
     const first = guestOf(firstConn);
-    const [reader, writer] = await hangCap(first.pipe(), "first client's pipe");
-    // Park a blocking pipe read in the kernel without a live guest JS waiter, then close and reconnect.
-    publishParkedPipeRead(identity.sab, firstConn.port, 2, reader, 8);
-    await hangCap(waitForLaneState(identity.sab, LaneState.IN_PROGRESS), "parked read claimed");
+    const holder = await hangCap(
+      first.open("/parked-lock", { access: "readwrite", create: true }),
+      "first client's lock holder",
+    );
+    const waiter = await hangCap(
+      first.open("/parked-lock", { access: "readwrite" }),
+      "first client's lock waiter",
+    );
+    await hangCap(first.flock(holder, "exclusive"), "first client's flock");
+    const ctrl = new Int32Array(identity.sab, 0, 64);
+    // Park a blocking flock in the kernel without a live guest JS waiter, then close and reconnect.
+    publishParkedFlock(
+      identity.sab,
+      firstConn.port,
+      Atomics.load(ctrl, WORD_REQUEST_INCARNATION) + 1,
+      waiter,
+    );
+    await hangCap(waitForLaneState(identity.sab, LaneState.IN_PROGRESS), "parked flock claimed");
     first.close();
     const second = guestOf(filesystem.connect(identity));
     try {
       expect((await hangCap(second.stat("/"), "second client's stat")).kind).toBe("directory");
       const bytes = new TextEncoder().encode("xy");
-      expect(await hangCap(second.writev(writer, [bytes]), "second client's write")).toBe(2);
+      expect(await hangCap(second.writev(holder, [bytes]), "second client's write")).toBe(2);
       const buffer = new Uint8Array(8);
-      expect(await hangCap(second.readv(reader, [buffer]), "second client's read")).toBe(2);
+      expect(await hangCap(second.readv(waiter, [buffer], 0n), "second client's read")).toBe(2);
       expect(new TextDecoder().decode(buffer.subarray(0, 2))).toBe("xy");
       expect(isVfsIdentityRevoked(identity)).toBe(false);
     } finally {
@@ -275,15 +288,23 @@ test("already-attached async client cancels a read started in the same turn with
     const identity = filesystem.createIdentity();
     const guest = guestOf(filesystem.connect(identity));
     try {
-      const [reader] = await hangCap(guest.pipe(), "pipe setup");
-      const pendingRead = guest.readv(reader, [new Uint8Array(1)]);
+      const holder = await hangCap(
+        guest.open("/cancel-lock", { access: "readwrite", create: true }),
+        "lock holder setup",
+      );
+      const waiter = await hangCap(
+        guest.open("/cancel-lock", { access: "readwrite" }),
+        "lock waiter setup",
+      );
+      await hangCap(guest.flock(holder, "exclusive"), "acquire exclusive flock");
+      const pendingLock = guest.flock(waiter, "exclusive");
       guest.requestCancel();
       const error = await hangCap(
-        pendingRead.then(
+        pendingLock.then(
           () => undefined,
           (err: unknown) => err,
         ),
-        "same-turn cancelled read",
+        "same-turn cancelled flock",
       );
       expect(error).toBeInstanceOf(VfsErrnoError);
       expect((error as VfsErrnoError).errno).toBe(Errno.EINTR);
@@ -344,7 +365,15 @@ test("requestCancel queued between attach acknowledgement and first publication 
       const identity = filesystem.createIdentity();
       const ctrl = new Int32Array(identity.sab, 0, 64);
       const first = guestOf(filesystem.connect(identity));
-      const [reader, writer] = await hangCap(first.pipe(), "pipe setup");
+      const holder = await hangCap(
+        first.open("/mid-handoff-lock", { access: "readwrite", create: true }),
+        "lock holder setup",
+      );
+      const waiter = await hangCap(
+        first.open("/mid-handoff-lock", { access: "readwrite" }),
+        "lock waiter setup",
+      );
+      await hangCap(first.flock(holder, "exclusive"), "acquire exclusive flock");
       first.close();
 
       const attachHeld = held.holdNextAttach();
@@ -367,12 +396,12 @@ test("requestCancel queued between attach acknowledgement and first publication 
           return value;
         }) as typeof Atomics.load;
 
-        const pendingRead = second.readv(reader, [new Uint8Array(1)]).then(
-          (count) => ({ ok: true as const, count }),
+        const pendingLock = second.flock(waiter, "exclusive").then(
+          () => ({ ok: true as const }),
           (error: unknown) => ({ ok: false as const, error }),
         );
         held.releaseAttach();
-        const outcome = await hangCap(pendingRead, "cancel between attach ack and publish");
+        const outcome = await hangCap(pendingLock, "cancel between attach ack and publish");
         expect(cancelQueued).toBe(true);
         expect(outcome.ok).toBe(false);
         if (!outcome.ok) {
@@ -386,7 +415,7 @@ test("requestCancel queued between attach acknowledgement and first publication 
         );
         expect(
           await hangCap(
-            second.writev(writer, [new TextEncoder().encode("z")]),
+            second.writev(holder, [new TextEncoder().encode("z")]),
             "write after cancel",
           ),
         ).toBe(1);

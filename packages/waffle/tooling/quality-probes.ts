@@ -274,12 +274,12 @@ async function retiredImportProbes(): Promise<void> {
   await ownersMustPass("an existing exemption for one retired name", ownersOptions(exempted));
   await writeFile(
     kernelSeed,
-    'import { createKernelPipe, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = createKernelPipe;\n',
+    'import { UnixSocketEndpoint, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = UnixSocketEndpoint;\n',
   );
   await ownersMustFail(
     "another retired name from the same importer",
     ownersOptions(exempted),
-    `${seed}:1 loads createKernelPipe from vfs/kernel/index.ts`,
+    `${seed}:1 loads UnixSocketEndpoint from vfs/kernel/index.ts`,
   );
   await writeFile(
     kernelSeed,
