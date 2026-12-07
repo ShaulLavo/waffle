@@ -38,6 +38,7 @@ test("real fixture compilation follows browser selection on the dedicated browse
     "browser-webkit",
     "relay-server",
     "gate",
+    "publish-report",
   ]);
   const webkitJob = record(jobs["browser-webkit"]);
   if (!Array.isArray(webkitJob.steps)) throw new Error("expected browser-webkit steps");
