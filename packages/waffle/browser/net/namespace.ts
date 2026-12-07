@@ -5,7 +5,7 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { acceptedAddress, isIpv4MappedLoopback, tcpAddress } from "./address.js";
+import { acceptedAddress, tcpAddress } from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
@@ -128,7 +128,6 @@ function kind(local: Omit<PeerAddr, "port">): number {
 }
 function target(host: string | undefined, local: PeerAddr): number {
   if (host === undefined) return local.family === "IPv4" ? 4 : 6;
-  if (isIpv4MappedLoopback(host)) return 4;
   const address = tcpAddress(host);
   if (!address) return 0;
   return address.family === "IPv4" ? 4 : 6;

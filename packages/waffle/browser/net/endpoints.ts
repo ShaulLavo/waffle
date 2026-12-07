@@ -20,7 +20,7 @@ import {
   EPROTONOSUPPORT,
   ETIMEDOUT,
 } from "../../core/control/errno.js";
-import { isIpv4MappedAddress, isIpv4MappedLoopback, tcpAddress } from "./address.js";
+import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import {
   BACKLOG_FULL,
   BacklogWaitQueue,
@@ -235,10 +235,10 @@ function peerAddrToKernel(domain: NetDomainValue, addr: PeerAddr): KernelSocketA
 }
 
 function normalizeLoopbackConnectHost(domain: NetDomainValue, address: string): string | undefined {
-  if (domain === NetDomain.INET6 && isIpv4MappedLoopback(address)) return "127.0.0.1";
+  if (domain === NetDomain.INET4 && address.includes(":")) return undefined;
+  if (domain === NetDomain.INET6 && !address.includes(":")) return undefined;
   const parsed = tcpAddress(address);
   if (!parsed) return undefined;
-  if (domain === NetDomain.INET4 && parsed.family !== "IPv4") return undefined;
   if (parsed.address === "0.0.0.0") return "127.0.0.1";
   if (parsed.address === "::") return "::1";
   return parsed.address;
@@ -248,6 +248,7 @@ function normalizeBindHost(
   domain: NetDomainValue,
   address: string,
 ): Omit<PeerAddr, "port"> | undefined {
+  if (domain === NetDomain.INET4 && address.includes(":")) return undefined;
   const parsed = tcpAddress(address);
   if (!parsed) return undefined;
   if (domain === NetDomain.INET4 && parsed.family !== "IPv4") return undefined;

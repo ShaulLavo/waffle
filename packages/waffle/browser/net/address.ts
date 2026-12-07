@@ -122,12 +122,6 @@ export function isIpv4MappedAddress(host: string): boolean {
   return canonical !== undefined && IPV4_MAPPED_ANY.test(canonical);
 }
 
-/** True when `host` parses as an IPv4-mapped IPv6 loopback literal (compressed or expanded). */
-export function isIpv4MappedLoopback(host: string): boolean {
-  const canonical = canonicalIpv6Host(host);
-  return canonical !== undefined && IPV4_MAPPED_LOOPBACK.test(canonical);
-}
-
 /**
  * The one rule for hosts that name this machine: `localhost` and `localhost.`, 127.0.0.0/8, ::1,
  * IPv4-mapped 127.0.0.0/8, and the unspecified 0.0.0.0 and ::. IP literals are read as the URL
@@ -149,7 +143,7 @@ export function tcpAddress(host: string): TcpAddress | undefined {
     if (IPV4_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
     if (address === "[::]" || address === "[::1]")
       return { address: address.slice(1, -1), family: "IPv6" };
-    if (IPV4_MAPPED_LOOPBACK.test(address)) return { address: "::1", family: "IPv6" };
+    if (IPV4_MAPPED_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
   } catch {
     return undefined;
   }
