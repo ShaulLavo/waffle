@@ -820,19 +820,6 @@ export class VfsGuestClient {
     return res.payload.slice();
   }
 
-  async pipe(options?: {
-    readonly cloexec?: boolean;
-    readonly nonBlock?: boolean;
-  }): Promise<readonly [number, number]> {
-    const flags =
-      (options?.cloexec ? OpenFlagBit.CLOEXEC : 0) | (options?.nonBlock ? OpenFlagBit.NONBLOCK : 0);
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.PIPE, flags, 0n, 0n, 0n, EMPTY),
-    );
-    const v = new DataView(res.payload.buffer, res.payload.byteOffset, 8);
-    return [v.getInt32(0, true), v.getInt32(4, true)];
-  }
-
   async poll(
     fds: readonly { readonly fd: number; readonly events: number }[],
     timeoutMs = -1,

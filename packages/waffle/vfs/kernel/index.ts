@@ -11,12 +11,10 @@ export {
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
-  PIPE_BUF,
   ProcessFdTable,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_SYNC,
-  createKernelPipe,
   type LastRefDrop,
   type ProcessFdEntry,
 } from "./ofd.js";

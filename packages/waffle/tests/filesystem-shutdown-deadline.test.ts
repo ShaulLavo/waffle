@@ -535,7 +535,7 @@ test("a watch read again from a disposal hook ends, never failing on its release
 
 // A standalone filesystem has no runtime to suspend its guests, so the kernel's own shutdown must
 // end a guest wait that only another guest could end, as runtime suspension does.
-test("a standalone guest read parked on an empty pipe ends at disposal, never spending the deadline", async () => {
+test("a standalone guest flock parked on a held lock ends at disposal, never spending the deadline", async () => {
   const events: string[] = [];
   const recording = recordingKernel(events);
   let started: KernelWorkerFake | undefined;
@@ -553,13 +553,15 @@ test("a standalone guest read parked on an empty pipe ends at disposal, never sp
   await filesystem.ready();
   const guest = new VfsRuntimeClient(filesystem.fork());
   resourceRestores.push(() => guest.dispose());
-  // The write end stays open, so only a write or a close could end this read.
-  const [readFd] = await guest.client.pipe();
-  const read = outcome(guest.client.readv(readFd, [new Uint8Array(1)]));
+  // Holder keeps an exclusive flock so only unlock or shutdown interrupt can end the waiter.
+  const holderFd = await guest.client.open("/shutdown-lock", { access: "readwrite", create: true });
+  const waiterFd = await guest.client.open("/shutdown-lock", { access: "readwrite" });
+  await guest.client.flock(holderFd, "exclusive");
+  const blocked = outcome(guest.client.flock(waiterFd, "exclusive"));
   await guestRequestClaimed(started!);
   expect(await outcome(filesystem.dispose())).toBe("resolved");
-  // Interrupted, the read fails EINTR, or OWNER_LOST once disposal retired its lane first.
-  expect([Errno.EINTR, "OWNER_LOST"] as unknown[]).toContain(failureOf(await read));
+  // Interrupted, the lock fails EINTR, or OWNER_LOST once disposal retired its lane first.
+  expect([Errno.EINTR, "OWNER_LOST"] as unknown[]).toContain(failureOf(await blocked));
   expect(events).toEqual(["shutdown", "stop"]);
 });
 
@@ -568,7 +570,7 @@ function failureOf(error: unknown): unknown {
   return Reflect.get(error, "errno") ?? Reflect.get(error, "code");
 }
 
-/** Wait until the kernel has claimed a guest request; a pipe read with no data then parks. */
+/** Wait until the kernel has claimed a guest request; a flock on a held lock then parks. */
 async function guestRequestClaimed(worker: KernelWorkerFake): Promise<void> {
   const dispatcher = Reflect.get(worker.kernel, "dispatcher") as object;
   const inFlight = Reflect.get(dispatcher, "inFlightPromises") as ReadonlySet<unknown>;
