@@ -86,6 +86,10 @@ export interface OwnerRequestBody {
   readonly pgroup?: number;
   /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
   readonly setsid?: boolean;
+  /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
+  readonly hostTerminalMaster?: number;
+  /** Host-only: per-command program policy inherited by the child and its descendants. */
+  readonly hostPrograms?: "byte-backed" | "guest";
 }
 
 /** Wire frame version and request discriminator for an image's `OwnerRequestLane`. */
@@ -190,6 +194,8 @@ const FLAG_EXACT_DESCRIPTORS = 512;
 const FLAG_SIGNAL_MASK = 1024;
 const FLAG_SIGNAL_DEFAULT = 2048;
 const FLAG_SEARCH_PATH = 4096;
+const FLAG_HOST_TERMINAL_MASTER = 8192;
+const FLAG_HOST_PROGRAMS = 16384;
 const FLAGS =
   FLAG_PROCESS_KIND |
   FLAG_JOB_LIFETIME |
@@ -203,7 +209,9 @@ const FLAGS =
   FLAG_EXACT_DESCRIPTORS |
   FLAG_SIGNAL_MASK |
   FLAG_SIGNAL_DEFAULT |
-  FLAG_SEARCH_PATH;
+  FLAG_SEARCH_PATH |
+  FLAG_HOST_TERMINAL_MASTER |
+  FLAG_HOST_PROGRAMS;
 const FLAG_PREOPEN = 1;
 const FLAG_CLOEXEC = 2;
 const BINDING_FLAGS = FLAG_PREOPEN | FLAG_CLOEXEC;
@@ -798,7 +806,51 @@ interface SpawnOptionalFields {
   readonly signalMask: unknown;
   readonly signalDefault: unknown;
   readonly searchPath: string | undefined;
+  readonly hostTerminalMaster: number | undefined;
+  readonly hostPrograms: "byte-backed" | "guest" | undefined;
   readonly flags: number;
+}
+
+function readHostOptionalFields(request: OwnerRequestBody): {
+  readonly hostTerminalMaster: number | undefined;
+  readonly hostPrograms: "byte-backed" | "guest" | undefined;
+} {
+  const hostTerminalMaster = own(request, "hostTerminalMaster");
+  const hostPrograms = own(request, "hostPrograms");
+  if (
+    hostTerminalMaster !== undefined &&
+    (!isInteger(hostTerminalMaster) || hostTerminalMaster <= 0 || hostTerminalMaster > 0xffffffff)
+  )
+    throw malformed();
+  if (hostPrograms !== undefined && hostPrograms !== "byte-backed" && hostPrograms !== "guest")
+    throw malformed();
+  return {
+    hostTerminalMaster: hostTerminalMaster as number | undefined,
+    hostPrograms: hostPrograms as "byte-backed" | "guest" | undefined,
+  };
+}
+
+function optionalSpawnFlags(
+  fields: Omit<SpawnOptionalFields, "flags">,
+  setsid: unknown,
+  launchData: unknown,
+): number {
+  let flags = launchData === true ? FLAG_LAUNCH_DATA : 0;
+  if (fields.processKind !== undefined) flags |= FLAG_PROCESS_KIND;
+  if (fields.jobLifetime !== undefined) flags |= FLAG_JOB_LIFETIME;
+  if (fields.worker !== undefined) flags |= FLAG_WORKER;
+  if (fields.cgroup !== undefined) flags |= FLAG_CGROUP;
+  if (fields.stageActions !== undefined) flags |= FLAG_STAGE_ACTIONS;
+  if (fields.stagePreopens !== undefined) flags |= FLAG_STAGE_PREOPENS;
+  if (fields.pgroup !== undefined) flags |= FLAG_PGROUP;
+  if (setsid === true) flags |= FLAG_SETSID;
+  if (fields.exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
+  if (fields.signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
+  if (fields.signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
+  if (fields.searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
+  if (fields.hostTerminalMaster !== undefined) flags |= FLAG_HOST_TERMINAL_MASTER;
+  if (fields.hostPrograms !== undefined) flags |= FLAG_HOST_PROGRAMS;
+  return flags;
 }
 
 function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields {
@@ -821,20 +873,8 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
   if (setsid !== undefined && typeof setsid !== "boolean") throw malformed();
   if (exactDescriptors !== undefined && typeof exactDescriptors !== "boolean") throw malformed();
   if (searchPath !== undefined && typeof searchPath !== "string") throw malformed();
-  let flags = own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0;
-  if (processKind !== undefined) flags |= FLAG_PROCESS_KIND;
-  if (jobLifetime !== undefined) flags |= FLAG_JOB_LIFETIME;
-  if (worker !== undefined) flags |= FLAG_WORKER;
-  if (cgroup !== undefined) flags |= FLAG_CGROUP;
-  if (stageActions !== undefined) flags |= FLAG_STAGE_ACTIONS;
-  if (stagePreopens !== undefined) flags |= FLAG_STAGE_PREOPENS;
-  if (pgroup !== undefined) flags |= FLAG_PGROUP;
-  if (setsid === true) flags |= FLAG_SETSID;
-  if (exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
-  if (signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
-  if (signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
-  if (searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
-  return {
+  const host = readHostOptionalFields(request);
+  const fields: Omit<SpawnOptionalFields, "flags"> = {
     processKind,
     jobLifetime,
     worker,
@@ -846,8 +886,10 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
     signalMask,
     signalDefault,
     searchPath,
-    flags,
+    hostTerminalMaster: host.hostTerminalMaster,
+    hostPrograms: host.hostPrograms,
   };
+  return { ...fields, flags: optionalSpawnFlags(fields, setsid, own(request, "launchData")) };
 }
 
 function writeOwnerBinding(writer: Writer, binding: OwnerWireBinding): void {
@@ -887,6 +929,8 @@ function writeBindingsAndTail(
   if (optional.signalMask !== undefined) writeStageRights(writer, optional.signalMask);
   if (optional.signalDefault !== undefined) writeStageRights(writer, optional.signalDefault);
   if (optional.searchPath !== undefined) writer.string(optional.searchPath);
+  if (optional.hostTerminalMaster !== undefined) writer.u32(optional.hostTerminalMaster);
+  if (optional.hostPrograms !== undefined) writer.u8(optional.hostPrograms === "guest" ? 1 : 0);
 }
 
 export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
@@ -1097,6 +1141,8 @@ function readSpawnTail(
   | "searchPath"
   | "pgroup"
   | "setsid"
+  | "hostTerminalMaster"
+  | "hostPrograms"
 > {
   let stageActions: StageFileAction[] | undefined;
   if (flags & FLAG_STAGE_ACTIONS) {
@@ -1121,6 +1167,13 @@ function readSpawnTail(
   const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
   const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
   const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
+  let hostTerminalMaster: number | undefined;
+  if (flags & FLAG_HOST_TERMINAL_MASTER) {
+    hostTerminalMaster = reader.u32();
+    if (hostTerminalMaster === 0) throw malformed();
+  }
+  const hostPrograms =
+    flags & FLAG_HOST_PROGRAMS ? readEnum(reader, "byte-backed", "guest") : undefined;
   return {
     ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
     ...(signalMask === undefined ? {} : { signalMask }),
@@ -1130,6 +1183,8 @@ function readSpawnTail(
     ...(searchPath === undefined ? {} : { searchPath }),
     ...(pgroup === undefined ? {} : { pgroup }),
     ...(setsid ? { setsid } : {}),
+    ...(hostTerminalMaster === undefined ? {} : { hostTerminalMaster }),
+    ...(hostPrograms === undefined ? {} : { hostPrograms }),
   };
 }
 

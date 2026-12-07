@@ -1,5 +1,6 @@
 import {
   commandDisposals,
+  commandDisposalSignal,
   commandOwners,
   trustedLaunchers,
   interpreterLaunchers,
@@ -218,7 +219,6 @@ export type ProcessService = Omit<
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "checkCommandJobCleanup"
-  | "setCommandRootPrograms"
   | "stopCommandRoot"
   | "stopCommandJob"
   | "hostTtyOpen"
@@ -1080,6 +1080,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       const rows = validateTerminalDimension(options.rows ?? 24, "rows");
       return createRuntimeTerminalShell({
         runtime,
+        disposeSignal: commandDisposalSignal(runtime),
         cols,
         rows,
         loadBackend: (initialCols, initialRows, isClosed) =>

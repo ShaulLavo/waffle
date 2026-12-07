@@ -158,6 +158,7 @@ export type OwnerControlMessage =
       readonly vfsPid: number;
       readonly caller: CallerContext;
       readonly cgroup?: string;
+      readonly hostPrograms?: "byte-backed" | "guest";
       readonly commandTransfer?: SharedArrayBuffer;
       /** True only for a page-owned command root image (never a guest worker). */
       readonly hostCommand?: boolean;
@@ -533,6 +534,7 @@ export class ProcessOwnerService {
       vfsPid: message.vfsPid,
       caller: message.caller,
       ...(message.cgroup === undefined ? {} : { cgroup: message.cgroup }),
+      ...(message.hostPrograms === undefined ? {} : { hostPrograms: message.hostPrograms }),
       ...(message.commandTransfer ? { commandTransfer: message.commandTransfer } : {}),
       ...(message.hostCommand ? { hostCommand: true } : {}),
       lane,

@@ -2,6 +2,7 @@ import {
   EACCES,
   EAGAIN,
   EBADF,
+  EBUSY,
   EINVAL,
   EIO,
   ENOENT,
@@ -153,6 +154,7 @@ interface TtyPair {
   readonly discipline: TtyDiscipline;
   locked: boolean;
   openable: boolean;
+  pendingHostAttach: boolean;
   sid: number;
   foregroundPgid: number;
   masterHolds: number;
@@ -307,6 +309,7 @@ export class TtyController {
       discipline: new TtyDiscipline(),
       locked: true,
       openable: true,
+      pendingHostAttach: false,
       sid: 0,
       foregroundPgid: 0,
       masterHolds: 0,
@@ -370,23 +373,67 @@ export class TtyController {
     return record;
   }
 
-  /** Attach a freshly spawned session leader to a live PTY slot as its controlling terminal. */
-  attachSessionControllingTty(slot: number, generation: number, sessionId: number): void {
-    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
-    if (!pair || pair.generation !== generation || !pair.openable || !pair.discipline.masterOpen) {
-      return;
+  /** Reserve exclusive controlling-TTY attachment for a host command spawn (throws EBUSY if live). */
+  reserveHostSessionAttach(masterEndpointId: number): {
+    readonly slot: number;
+    readonly generation: number;
+  } {
+    const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
+    const pair = entry.pair;
+    if (entry.role !== "master" || !pair.openable || !pair.discipline.masterOpen) {
+      throw fail(EIO, "host terminal is closed");
     }
     if (pair.sid !== 0) {
       const stillLive =
         this.host.hasLiveGroupInSession(pair.sid, pair.sid) ||
         (pair.foregroundPgid > 0 && this.host.hasLiveGroupInSession(pair.sid, pair.foregroundPgid));
-      if (stillLive) return;
+      if (stillLive) throw fail(EBUSY, "terminal already has an active controlling session");
+      this.detachSessionFromPair(pair);
+    }
+    if (pair.pendingHostAttach) {
+      throw fail(EBUSY, "terminal already has an active controlling session");
+    }
+    pair.pendingHostAttach = true;
+    return { slot: pair.slot, generation: pair.generation };
+  }
+
+  /** Release an uncommitted host controlling-TTY reservation on spawn rollback. */
+  releaseHostSessionAttach(slot: number, generation: number): void {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    if (pair && pair.generation === generation) pair.pendingHostAttach = false;
+  }
+
+  /** Check whether a reserved host controlling-TTY attachment is still live before commit. */
+  isHostSessionAttachReady(slot: number, generation: number): boolean {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    return Boolean(
+      pair &&
+      pair.generation === generation &&
+      pair.openable &&
+      pair.discipline.masterOpen &&
+      pair.pendingHostAttach,
+    );
+  }
+
+  /** Attach a freshly spawned session leader to a live PTY slot as its controlling terminal. */
+  attachSessionControllingTty(slot: number, generation: number, sessionId: number): boolean {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    if (!pair || pair.generation !== generation || !pair.openable || !pair.discipline.masterOpen) {
+      return false;
+    }
+    pair.pendingHostAttach = false;
+    if (pair.sid !== 0) {
+      const stillLive =
+        this.host.hasLiveGroupInSession(pair.sid, pair.sid) ||
+        (pair.foregroundPgid > 0 && this.host.hasLiveGroupInSession(pair.sid, pair.foregroundPgid));
+      if (stillLive) return false;
       this.detachSessionFromPair(pair);
     }
     pair.sid = sessionId;
     pair.foregroundPgid = sessionId;
     this.processCtty.set(sessionId, pair.slot);
     this.publish(pair);
+    return true;
   }
 
   /** Open the slave peer of an already-held master endpoint (`tty_open_peer` / `TIOCGPTPEER`). */
@@ -1329,6 +1376,7 @@ export class TtyController {
 
   private handleMasterLastClose(pair: TtyPair): void {
     pair.openable = false;
+    pair.pendingHostAttach = false;
     pair.discipline.onMasterClose();
     const prevSid = pair.sid;
     const prevFg = pair.foregroundPgid;

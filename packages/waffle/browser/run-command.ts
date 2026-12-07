@@ -243,9 +243,7 @@ class Command {
     if (!handle || handle.runtime !== this.runtime)
       throw new TypeError("Terminal belongs to another runtime");
     if (handle.isClosed()) throw new Error("Terminal is closed");
-    const leasePromise = handle.acquireLease(
-      this.options.programs ?? "byte-backed",
-    ) as Promise<HostTerminalSpawnLease>;
+    const leasePromise = handle.acquireLease() as Promise<HostTerminalSpawnLease>;
     const lease = await Promise.race([leasePromise, this.abortSetup.promise]);
     if (this.runtime.disposed || !lease || this.stopped.aborted) {
       if (lease) {
@@ -395,7 +393,13 @@ class Command {
         cwd: this.options.cwd ?? "/",
         job: -1,
         jobLifetime: "caller-fatal" as const,
-        ...(terminalLease ? { setsid: true } : {}),
+        ...(terminalLease
+          ? {
+              setsid: true,
+              hostTerminalMaster: terminalLease.masterEndpointId,
+              hostPrograms: this.options.programs ?? ("byte-backed" as const),
+            }
+          : {}),
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
       };
       // The page is the command image's producer: it publishes on the image's own lane and

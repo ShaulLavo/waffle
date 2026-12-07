@@ -743,9 +743,6 @@ export class BrowserProcessBroker {
       this.revokeRuntimeProcess(pid, directory),
     );
   }
-  setCommandRootPrograms(root: WorkerProcessTransport, programs: CommandPrograms): void {
-    this.commands.setPrograms(root.pid, programs);
-  }
   checkCommandCleanup(root: WorkerProcessTransport, mayCollect: boolean): boolean {
     return this.commands.checkCleanup(
       root,

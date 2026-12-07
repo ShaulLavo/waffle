@@ -1304,10 +1304,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       const descriptors = clientOptions.descriptors;
       runtimeProcess = acquire(() => new runtime!.WorkerProcessClient(clientOptions));
       // Record original default-terminal destinations before the hook moves/closes any fd.
+      startStep(memorySampler, "installing-bindings");
       executor.beforeBindings?.(bindingsContext);
       if (done) return;
       adoptStdio(wasi.descriptors, discardedStdio);
-      startStep(memorySampler, "installing-bindings");
       runtimeProcess.installBindings();
       startStep(memorySampler, "bindings-installed");
       const { observedPoll, wait } = processPollWait(recording, {

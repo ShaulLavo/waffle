@@ -121,11 +121,6 @@ export class CommandScopes {
     return pid === undefined ? undefined : this.#roots?.get(pid)?.programs;
   }
 
-  setPrograms(pid: number, programs: CommandPrograms): void {
-    const scope = this.#roots?.get(pid);
-    if (scope) scope.programs = programs;
-  }
-
   contains(transport: WorkerProcessTransport): boolean {
     return this.commandScope(transport) !== undefined;
   }

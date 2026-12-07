@@ -940,6 +940,7 @@ export class ProcessOwnerHost {
       vfsPid: filesystem.pid,
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
+      ...(transport.hostPrograms === undefined ? {} : { hostPrograms: transport.hostPrograms }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
       ...(ttyTransfers.length ? { ttyTransfers } : {}),
     };

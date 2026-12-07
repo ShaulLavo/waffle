@@ -185,6 +185,7 @@ export interface WorkerProcessTransport {
   readonly exactDescriptors?: boolean;
   /** Resolved process-tree label, kept across exec and inherited by children. */
   readonly cgroup?: string;
+  readonly hostPrograms?: "byte-backed" | "guest";
   /** Host adapter context, such as an independently reserved filesystem identity. */
   data?: unknown;
 }
@@ -945,6 +946,10 @@ export class WorkerProcessClient {
         resources: split.resources,
         launchData: split.launchData,
         ...(snapshot.fileActions ? { stageActions: snapshot.fileActions } : {}),
+        ...(request.hostTerminalMaster === undefined
+          ? {}
+          : { hostTerminalMaster: request.hostTerminalMaster }),
+        ...(request.hostPrograms === undefined ? {} : { hostPrograms: request.hostPrograms }),
       },
       ...(split.attachment ? { attachment: split.attachment } : {}),
     };

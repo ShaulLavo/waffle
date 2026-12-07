@@ -174,6 +174,10 @@ export interface SpawnRequest {
   pgroup?: number;
   /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
   setsid?: boolean;
+  /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
+  hostTerminalMaster?: number;
+  /** Host-only: per-command program policy inherited by the child and its descendants. */
+  hostPrograms?: "byte-backed" | "guest";
 }
 export type ExecRequest = Omit<
   SpawnRequest,

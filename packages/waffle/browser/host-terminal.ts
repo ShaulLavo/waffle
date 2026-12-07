@@ -2,7 +2,6 @@ import { allocateSharedControl } from "../memory/control.js";
 import type { RuntimeTerminalBackend } from "../core/terminal-handle.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
-import type { CommandPrograms } from "../proc/registry.js";
 import { TtyTableView, TTY_MASTER_INGRESS_CAP } from "../proc/tty/table.js";
 import {
   createWorkerProcessTransport,
@@ -49,6 +48,8 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
   private inFlightWriteBytes = 0;
   private outputCancelled = false;
   private activeReadCancel?: () => void;
+  private readonly closedSignal = Promise.withResolvers<undefined>();
+  private readonly outputCancelSignal = Promise.withResolvers<undefined>();
   private readonly writableWaiters = new Set<() => void>();
   private readonly preOpenChunks: Uint8Array[] = [];
   private preOpenBytes = 0;
@@ -65,7 +66,12 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     this.pendingCols = initialCols;
     this.pendingRows = initialRows;
     this.disposeSignal = commandDisposalSignal(runtime);
-    this.disposeSignal.addEventListener("abort", this.onRuntimeDispose, { once: true });
+    if (this.disposeSignal.aborted) {
+      this.closed = true;
+      this.closedSignal.resolve(undefined);
+    } else {
+      this.disposeSignal.addEventListener("abort", this.onRuntimeDispose, { once: true });
+    }
     this.openPromise = this.open().catch((error) => {
       this.openError = error;
       this.disposeSignal.removeEventListener("abort", this.onRuntimeDispose);
@@ -77,6 +83,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
 
   private readonly onRuntimeDispose = (): void => {
     this.closed = true;
+    this.closedSignal.resolve(undefined);
     this.activeReadCancel?.();
     this.activeReadCancel = undefined;
     this.wakeWritableWaiters();
@@ -233,7 +240,9 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     if (!this.opened && !this.openError && this.preOpenBytes < TTY_MASTER_INGRESS_CAP) return;
-    const opened = await this.openPromise;
+    const opened = await Promise.race([this.openPromise, this.closedSignal.promise]);
+    if (this.runtime.disposed) throw new Error("Runtime is disposed");
+    if (!opened || this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     for (;;) {
       if (this.runtime.disposed) throw new Error("Runtime is disposed");
       if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
@@ -260,9 +269,13 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
       controller.close();
       return;
     }
-    let opened: OpenedHostTty;
+    let opened: OpenedHostTty | undefined;
     try {
-      opened = await this.openPromise;
+      opened = await Promise.race([
+        this.openPromise,
+        this.closedSignal.promise,
+        this.outputCancelSignal.promise,
+      ]);
     } catch {
       if (this.outputCancelled) return;
       if (this.isClosedOrDisposed()) {
@@ -272,7 +285,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
       throw this.openError ?? new Error("Terminal failed to open");
     }
     if (this.outputCancelled) return;
-    if (this.isClosedOrDisposed()) {
+    if (!opened || this.isClosedOrDisposed()) {
       controller.close();
       return;
     }
@@ -280,9 +293,13 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     const cancel = () => opened.broker.hostTtyReadCancel(opened.root.pid, read.id);
     this.activeReadCancel = cancel;
     try {
-      const reply = await read.promise;
+      const reply = await Promise.race([
+        read.promise,
+        this.closedSignal.promise,
+        this.outputCancelSignal.promise,
+      ]);
       if (this.outputCancelled) return;
-      if (reply.eof || this.isClosedOrDisposed()) {
+      if (!reply || reply.eof || this.isClosedOrDisposed()) {
         controller.close();
         return;
       }
@@ -295,12 +312,14 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
       }
       throw error;
     } finally {
+      void read.promise.catch(() => {});
       if (this.activeReadCancel === cancel) this.activeReadCancel = undefined;
     }
   }
 
   cancelOutput(): void {
     this.outputCancelled = true;
+    this.outputCancelSignal.resolve(undefined);
     this.activeReadCancel?.();
     this.activeReadCancel = undefined;
   }
@@ -322,6 +341,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     this.preOpenChunks.length = 0;
     this.preOpenBytes = 0;
     this.disposeSignal.removeEventListener("abort", this.onRuntimeDispose);
+    this.closedSignal.resolve(undefined);
     this.wakeWritableWaiters();
     if (!this.opened) return;
     if (!this.runtime.disposed) {
@@ -330,13 +350,12 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     this.maybeRetireRoot();
   }
 
-  async acquireLease(programs: CommandPrograms): Promise<HostTerminalSpawnLease> {
+  async acquireLease(): Promise<HostTerminalSpawnLease> {
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
-    const opened = await this.openPromise;
+    const opened = await Promise.race([this.openPromise, this.closedSignal.promise]);
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
-    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
-    if (programs === "guest") opened.broker.setCommandRootPrograms(opened.root, "guest");
+    if (!opened || this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     this.activeLeases++;
     let released = false;
     return {

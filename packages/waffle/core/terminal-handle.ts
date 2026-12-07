@@ -23,13 +23,13 @@ export interface RuntimeTerminalBackend {
   cancelOutput(): void;
   resize(cols: number, rows: number): void;
   close(): void;
-  acquireLease(programs: "byte-backed" | "guest"): Promise<unknown>;
+  acquireLease(): Promise<unknown>;
 }
 
 export interface RuntimeTerminalHandle {
   readonly runtime: object;
   isClosed(): boolean;
-  acquireLease(programs: "byte-backed" | "guest"): Promise<unknown>;
+  acquireLease(): Promise<unknown>;
 }
 
 const PRE_OPEN_INGRESS_CAP = 65_536;
@@ -52,6 +52,7 @@ export function isRuntimeTerminal(value: unknown): value is RuntimeTerminal {
 
 export interface RuntimeTerminalShellInit {
   readonly runtime: { readonly disposed: boolean };
+  readonly disposeSignal?: AbortSignal;
   readonly cols: number;
   readonly rows: number;
   readonly loadBackend: (
@@ -73,6 +74,14 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
   let backend: RuntimeTerminalBackend | undefined;
   let preOpenBytes = 0;
   const preOpenChunks: Uint8Array[] = [];
+  const closedSignal = Promise.withResolvers<undefined>();
+  const cancelSignal = Promise.withResolvers<undefined>();
+
+  const onDispose = (): void => {
+    closedSignal.resolve(undefined);
+  };
+  if (init.disposeSignal?.aborted) closedSignal.resolve(undefined);
+  else init.disposeSignal?.addEventListener("abort", onDispose, { once: true });
 
   const drainPreOpen = (): readonly Uint8Array[] => {
     const drained = preOpenChunks.splice(0, preOpenChunks.length);
@@ -115,9 +124,9 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
           controller.close();
           return;
         }
-        let loaded: RuntimeTerminalBackend;
+        let loaded: RuntimeTerminalBackend | undefined;
         try {
-          loaded = await backendPromise;
+          loaded = await Promise.race([backendPromise, closedSignal.promise, cancelSignal.promise]);
         } catch (error) {
           if (outputCancelled) return;
           if (closed || init.runtime.disposed) {
@@ -127,7 +136,7 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
           throw error;
         }
         if (outputCancelled) return;
-        if (closed || init.runtime.disposed) {
+        if (!loaded || closed || init.runtime.disposed) {
           controller.close();
           return;
         }
@@ -135,6 +144,7 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
       },
       cancel() {
         outputCancelled = true;
+        cancelSignal.resolve(undefined);
         backend?.cancelOutput();
       },
     },
@@ -159,9 +169,9 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
       assertOpen();
       if (backend) return backend.writable();
       if (preOpenBytes < PRE_OPEN_INGRESS_CAP) return;
-      const loaded = await backendPromise;
+      const loaded = await Promise.race([backendPromise, closedSignal.promise]);
       assertOpen();
-      return loaded.writable();
+      return loaded!.writable();
     },
     output,
     resize(nextCols: number, nextRows: number): void {
@@ -177,6 +187,8 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
       closed = true;
       preOpenChunks.length = 0;
       preOpenBytes = 0;
+      init.disposeSignal?.removeEventListener("abort", onDispose);
+      closedSignal.resolve(undefined);
       backend?.close();
     },
   };
@@ -184,11 +196,11 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
   handles.set(terminal, {
     runtime: init.runtime,
     isClosed: () => closed || init.runtime.disposed,
-    async acquireLease(programs) {
+    async acquireLease() {
       assertOpen();
-      const loaded = await backendPromise;
+      const loaded = await Promise.race([backendPromise, closedSignal.promise]);
       assertOpen();
-      return loaded.acquireLease(programs);
+      return loaded!.acquireLease();
     },
   });
 

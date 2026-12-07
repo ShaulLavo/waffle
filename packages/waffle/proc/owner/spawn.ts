@@ -1,3 +1,4 @@
+import { EIO } from "../../core/control/errno.ts";
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
@@ -68,7 +69,7 @@ import {
   type ExactStageResource,
 } from "./exact-stage.js";
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
-import type { OwnerWireBinding } from "./request-codec.js";
+import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
 import type { TtyController } from "../tty/controller.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
@@ -110,6 +111,7 @@ export interface OwnerImage {
   readonly vfsPid: number;
   readonly caller: CallerContext;
   readonly cgroup?: string;
+  readonly hostPrograms?: "byte-backed" | "guest";
   readonly commandTransfer?: SharedArrayBuffer;
   readonly hostCommand?: boolean;
   readonly lane: OwnerLaneView;
@@ -118,44 +120,7 @@ export interface OwnerImage {
 }
 
 /** The spawn as the requester describes it. Nothing in it holds a reference. */
-export interface OwnerSpawnRequest {
-  readonly executable: string;
-  readonly processKind?: ProcessKind;
-  readonly argv: string[];
-  readonly env: Record<string, string>;
-  readonly cwd: string;
-  readonly job: number;
-  readonly jobLifetime?: JobLifetime;
-  readonly fds: DescriptorBinding[];
-  readonly worker?: Readonly<Record<string, unknown>>;
-  readonly cgroup?: string;
-  /** One per child fd: which description it names and the guest-side rights to apply. */
-  readonly bindings: OwnerWireBinding[];
-  /**
-   * One description per distinct source, as plain data: a kernel fd, a pipe or PTY end named
-   * by id, or a description that shares nothing. Its shared cells and the executor's launch
-   * data travel in the request's launch attachment.
-   */
-  readonly resources: WireResource[];
-  /** The attachment carries the executor's launch data. */
-  readonly launchData: boolean;
-  /** Exact-table descriptor policy (POSIX spawn). */
-  readonly exactDescriptors?: boolean;
-  /** Child initial blocked signal mask (`POSIX_SPAWN_SETSIGMASK`). */
-  readonly signalMask?: bigint;
-  /** Child signals reset to default (`POSIX_SPAWN_SETSIGDEF`). */
-  readonly signalDefault?: bigint;
-  /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
-  readonly stageActions?: readonly StageFileAction[];
-  /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
-  readonly stagePreopens?: readonly StagePreopenSpec[];
-  /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
-  readonly searchPath?: string;
-  /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
-  readonly pgroup?: number;
-  /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
-  readonly setsid?: boolean;
-}
+export type OwnerSpawnRequest = OwnerRequestBody;
 
 /** Owner-built transport without a page-ticketed `lifetime` SAB (zero owner SAB allocation). */
 type OwnerLaunchTransport = Omit<WorkerProcessTransport, "lifetime">;
@@ -235,6 +200,7 @@ interface Prepared {
   readonly jobLifetime: JobLifetime;
   readonly cwd: string;
   readonly cgroup: string | undefined;
+  readonly hostPrograms: "byte-backed" | "guest" | undefined;
   readonly vfsPid: number;
   readonly bindings: OwnerWireBinding[];
   readonly resources: readonly ExactStageResource[];
@@ -506,6 +472,12 @@ async function rollback(
     for (const transferId of prepared.ttyTransfers) {
       releaseTtyTransferQuietly(prepared.ttys, transferId, host);
     }
+    if (prepared.hostTerminalCtty) {
+      prepared.ttys.releaseHostSessionAttach(
+        prepared.hostTerminalCtty.slot,
+        prepared.hostTerminalCtty.generation,
+      );
+    }
     try {
       // The prepare turn registered the pid, so collection releases exactly its enrollment.
       prepared.pipes.collectProcess(prepared.pid);
@@ -608,8 +580,9 @@ function prepare(image: OwnerImage, raw: unknown): Prepared {
   const jobLifetime = checkedJobLifetime(selector, request.jobLifetime);
   const cwd = checkedProcessCwd(request.cwd);
   const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind);
+  const hostPrograms = resolveHostPrograms(image, request);
   resolveSpawnMembership(image.root.directory, parent, 1, processKind, request);
-  const snapshot = snapshotRequest(request, processKind, cwd, cgroup);
+  const snapshot = snapshotRequest(request, processKind, cwd, cgroup, hostPrograms);
   joinedJob(image, selector);
   const root = image.root;
   const job = selector > 0 ? selector : root.identities.job();
@@ -638,6 +611,12 @@ function prepare(image: OwnerImage, raw: unknown): Prepared {
   } catch (error) {
     for (const held of retained.reservations) held.pipe.release(held.reservation);
     for (const transferId of retained.ttyTransfers) root.ttys.releaseTransfer(transferId);
+    if (retained.hostTerminalCtty) {
+      root.ttys.releaseHostSessionAttach(
+        retained.hostTerminalCtty.slot,
+        retained.hostTerminalCtty.generation,
+      );
+    }
     root.pipes.collectProcess(pid);
     throw error;
   }
@@ -652,6 +631,7 @@ function prepare(image: OwnerImage, raw: unknown): Prepared {
     jobLifetime,
     cwd,
     cgroup,
+    hostPrograms,
     vfsPid,
     bindings: request.bindings,
     ...retained,
@@ -684,6 +664,7 @@ function retainResource(
   resource: WireResource,
   deferExact: boolean,
   into: Retained,
+  request: OwnerSpawnRequest,
 ): void {
   if (resource.kind === "vfs" || resource.kind === "socket") {
     // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
@@ -715,10 +696,23 @@ function retainResource(
     return;
   }
   if (resource.kind === "tty") {
-    retainTtyResource(image, resource, deferExact, into);
+    retainTtyResource(image, resource, deferExact, into, request);
     return;
   }
   into.resources.push(resource);
+}
+
+function resolveHostPrograms(
+  image: OwnerImage,
+  request: OwnerSpawnRequest,
+): "byte-backed" | "guest" | undefined {
+  if (request.hostPrograms !== undefined) {
+    if (!image.hostCommand) {
+      throw fail(ProcessErrno.PERM, "only host command spawns may set command programs");
+    }
+    return request.hostPrograms;
+  }
+  return image.hostPrograms;
 }
 
 /** Take each child-side description, filling `into` so the caller can release a partial run. */
@@ -729,8 +723,17 @@ function retainResources(
   into: Retained,
 ): void {
   const deferExact = request.exactDescriptors === true;
+  if (request.hostTerminalMaster !== undefined) {
+    if (!image.hostCommand) {
+      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal");
+    }
+    if (!request.setsid || deferExact) {
+      throw fail(ProcessErrno.INVAL, "host terminal spawn requires setsid without exact staging");
+    }
+    into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(request.hostTerminalMaster);
+  }
   for (let index = 0; index < request.resources.length; index++) {
-    retainResource(image, pid, index, request.resources[index]!, deferExact, into);
+    retainResource(image, pid, index, request.resources[index]!, deferExact, into, request);
   }
 }
 
@@ -739,6 +742,7 @@ function retainTtyResource(
   resource: Extract<WireResource, { readonly kind: "tty" }>,
   deferExact: boolean,
   into: Retained,
+  request: OwnerSpawnRequest,
 ): void {
   if (resource.hostTerminalSlave) {
     if (!image.hostCommand) {
@@ -750,9 +754,17 @@ function retainTtyResource(
         "host terminal spawn does not support exact descriptor staging",
       );
     }
+    if (
+      request.hostTerminalMaster !== undefined &&
+      request.hostTerminalMaster !== resource.endpointId
+    ) {
+      throw fail(ProcessErrno.INVAL, "host terminal slave does not match hostTerminalMaster");
+    }
+    if (!into.hostTerminalCtty) {
+      into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(resource.endpointId);
+    }
     const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId);
     into.ttyTransfers.push(transfer.transferId);
-    into.hostTerminalCtty = { slot: transfer.slot, generation: transfer.generation };
     into.resources.push({ kind: "tty", ...transfer });
     return;
   }
@@ -1091,6 +1103,15 @@ function commit(
     : undefined;
   const builtStaged =
     !finalizedExact && staged ? buildStagedBindingsAndResources(prepared, staged) : undefined;
+  if (
+    prepared.hostTerminalCtty &&
+    !image.root.ttys.isHostSessionAttachReady(
+      prepared.hostTerminalCtty.slot,
+      prepared.hostTerminalCtty.generation,
+    )
+  ) {
+    throw fail(EIO, "host terminal is closed");
+  }
   const reserved = reserveDirectorySpawn(
     image.handle,
     prepared.pid,
@@ -1156,6 +1177,7 @@ function commit(
     cwd: effectiveCwd,
     ...(prepared.exactDescriptors ? { exactDescriptors: true } : {}),
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
+    ...(prepared.hostPrograms === undefined ? {} : { hostPrograms: prepared.hostPrograms }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
     data: { pipeRegistry: image.root.pipeRegistry, ttyTable: { buffer: image.root.ttyTable } },
   };
@@ -1168,6 +1190,7 @@ function snapshotRequest(
   processKind: ProcessKind,
   cwd: string,
   cgroup: string | undefined,
+  hostPrograms: "byte-backed" | "guest" | undefined,
 ): SpawnRequest {
   return {
     executable: request.executable,
@@ -1184,6 +1207,7 @@ function snapshotRequest(
     ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
+    ...(hostPrograms === undefined ? {} : { hostPrograms }),
     ...(request.pgroup === undefined ? {} : { pgroup: request.pgroup }),
     ...(request.setsid ? { setsid: true } : {}),
   };
@@ -1487,6 +1511,12 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     pgroup: request.pgroup,
     setsid: request.setsid,
   });
+  const hostTerminalMaster =
+    request.hostTerminalMaster === undefined
+      ? undefined
+      : checkedHostTerminalMaster(request.hostTerminalMaster);
+  const hostPrograms =
+    request.hostPrograms === undefined ? undefined : checkedHostPrograms(request.hostPrograms);
   return {
     executable: request.executable,
     ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
@@ -1507,6 +1537,19 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(stageActions === undefined ? {} : { stageActions }),
     ...(stagePreopens === undefined ? {} : { stagePreopens }),
     ...(searchPath === undefined ? {} : { searchPath }),
+    ...(hostTerminalMaster === undefined ? {} : { hostTerminalMaster }),
+    ...(hostPrograms === undefined ? {} : { hostPrograms }),
     ...attributes,
   };
+}
+
+function checkedHostTerminalMaster(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > 0xffff_ffff)
+    throw malformed();
+  return value;
+}
+
+function checkedHostPrograms(value: unknown): "byte-backed" | "guest" {
+  if (value !== "byte-backed" && value !== "guest") throw malformed();
+  return value;
 }
