@@ -1,3 +1,5 @@
+/** Default per-process descriptor limit and shared slot-table capacity. */
+export const MAX_OPEN_FDS_PER_PROCESS = 4096;
 /** Number of 32-bit words per descriptor slot in the shared slot table. */
 export const SLOT_WORDS = 4;
 /** Byte size of one descriptor slot (`SLOT_WORDS * 4`). */
@@ -174,6 +176,23 @@ export class SharedSlotTableWriter {
       throw new RangeError(`Descriptor ${fd} out of slot table bounds [0, ${this.capacity})`);
     }
   }
+}
+
+/**
+ * Determine whether two `SharedSlotTableWriter` instances reference the same underlying
+ * `SharedArrayBuffer` backing, including across `postMessage` structured clones.
+ * Only writes to `a` (owned by the single-writer fs kernel) and restores `SLOT_GEN` unchanged.
+ */
+export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTableWriter): boolean {
+  if (a.sab === b.sab) return true;
+  if (a.sab.byteLength !== b.sab.byteLength) return false;
+  const g = Atomics.load(a.cells, SLOT_GEN);
+  if (Atomics.load(b.cells, SLOT_GEN) !== g) return false;
+  const probe = (g + 1) | 0;
+  Atomics.store(a.cells, SLOT_GEN, probe);
+  const aliased = Atomics.load(b.cells, SLOT_GEN) === probe;
+  Atomics.store(a.cells, SLOT_GEN, g);
+  return aliased;
 }
 
 /** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */

@@ -11,6 +11,7 @@ import {
   WORD_ERRNO,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_STATE,
   createLaneView,
   wakeLaneWaiters,
@@ -91,6 +92,7 @@ export class LaneSupervisor {
     Atomics.store(view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
     Atomics.store(view.ctrl, WORD_OWNER_EPOCH, this.ownerEpoch);
     Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, this.namespaceEpoch);
+    Atomics.store(view.ctrl, WORD_PIN_DESC_ID, 0);
     this.lanes.set(laneId, view);
     return { view, ownerEpoch: this.ownerEpoch };
   }
@@ -144,6 +146,7 @@ export class LaneSupervisor {
     this.authorityLanes.delete(laneId);
     Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
     Atomics.store(view.ctrl, WORD_OWNER_EPOCH, 0);
+    Atomics.store(view.ctrl, WORD_PIN_DESC_ID, 0);
     Atomics.store(view.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
     Atomics.store(view.ctrl, WORD_STATE, LaneState.OWNER_LOST);
     wakeLaneWaiters(view.ctrl);
@@ -194,6 +197,7 @@ export class LaneSupervisor {
     for (const lane of this.lanes.values()) {
       Atomics.store(lane.ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
       Atomics.store(lane.ctrl, WORD_OWNER_EPOCH, 0);
+      Atomics.store(lane.ctrl, WORD_PIN_DESC_ID, 0);
       Atomics.store(lane.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
       Atomics.store(lane.ctrl, WORD_STATE, LaneState.OWNER_LOST);
       wakeLaneWaiters(lane.ctrl);

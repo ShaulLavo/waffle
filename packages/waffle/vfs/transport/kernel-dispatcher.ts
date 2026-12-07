@@ -15,6 +15,7 @@ import {
   KernelPtyEndpoint,
   type ProcessFdEntry,
 } from "../kernel/index.js";
+import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-table.js";
 import type { VfsOpenFile } from "../ofd.js";
 import { ROOT_CALLER, type CallerContext, type OpenOptions, type PathStat } from "../types.js";
 import { encodeEntryVersion, encodePathStat } from "./codec.js";
@@ -56,6 +57,7 @@ import {
   WORD_NAMESPACE_EPOCH,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
@@ -78,6 +80,7 @@ export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
   readonly processTable?: KernelProcessTable;
+  readonly pinRegistry?: PinWordRegistry;
   /** Use Atomics.waitAsync on WORD_DOORBELL_STATE for low-latency Worker wakeups (with MessagePort fallback). */
   readonly useWaitAsyncDoorbell?: boolean;
 }
@@ -87,6 +90,8 @@ export interface AttachLaneOptions {
   readonly caller?: CallerContext;
   /** Monotonic attachment generation acknowledged in `WORD_ATTACH_GENERATION` once active. */
   readonly generation?: number | undefined;
+  /** Context shared descriptor slot table to attach and hydrate before acknowledging attach. */
+  readonly slotTable?: SharedArrayBuffer | undefined;
 }
 
 /** No process record has this pid, so a process exit never retires an authority lane. */
@@ -127,6 +132,7 @@ interface AttachedLaneState {
   frameExpectedState: number;
   cancelController: AbortController | undefined;
   unsubCancel: (() => void) | undefined;
+  unsubPin: (() => void) | undefined;
   /** The request this lane is executing, joined before its detach is acknowledged. */
   activeTask: Promise<void> | undefined;
 }
@@ -238,6 +244,7 @@ function idleLane(
     frameExpectedState: LaneState.IDLE,
     cancelController: undefined,
     unsubCancel: undefined,
+    unsubPin: undefined,
     activeTask: undefined,
   };
 }
@@ -259,6 +266,7 @@ function resetLaneControlForAttach(ctrl: Int32Array): void {
   }
   Atomics.store(ctrl, WORD_CANCEL, 0);
   Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
 }
 
 /**
@@ -285,6 +293,7 @@ export class VfsKernelDispatcher {
   private readonly unsubLaneRelease: () => void;
   private readonly unsubProcessExit: () => void;
   private readonly wasiExt = new WasiExtRegistry();
+  private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly useWaitAsyncDoorbell: boolean;
   private closed = false;
   private terminated = false;
@@ -295,7 +304,13 @@ export class VfsKernelDispatcher {
     private readonly supervisor: LaneSupervisor,
     options: KernelDispatcherOptions = {},
   ) {
-    this.processTable = options.processTable ?? new KernelProcessTable(engine);
+    this.pinRegistry = options.pinRegistry;
+    this.processTable =
+      options.processTable ??
+      new KernelProcessTable(
+        engine,
+        this.pinRegistry ? { pinRegistry: this.pinRegistry } : undefined,
+      );
     this.useWaitAsyncDoorbell =
       Boolean(options.useWaitAsyncDoorbell) && atomicsWaitAsync !== undefined;
     this.maxFusedReadBytes = Math.max(
@@ -360,14 +375,16 @@ export class VfsKernelDispatcher {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
+    const slotWriter = options.slotTable ? new SharedSlotTableWriter(options.slotTable) : undefined;
+    const caller = cloneCaller(options.caller ?? ROOT_CALLER);
+    const proc = this.ensureProcess(caller);
+    if (slotWriter) proc.fds.attachSlotTable(slotWriter);
     const previous = this.attached.get(view.laneId);
     const pending = this.pendingAttach.get(view.laneId);
     const hadPrevious = previous !== undefined || pending !== undefined;
     // The guest keeps the lane: retire only the old port, waiter and thread-cancel hook.
     if (previous) this.retireLaneState(previous, false);
     if (pending) this.retireLaneState(pending, false);
-    const caller = cloneCaller(options.caller ?? ROOT_CALLER);
-    const proc = this.ensureProcess(caller);
     const attachGeneration =
       options.generation !== undefined
         ? options.generation | 0
@@ -401,19 +418,42 @@ export class VfsKernelDispatcher {
       this.retireLaneState(state, true);
       return false;
     }
-    this.activateLane(state, true);
+    try {
+      this.activateLane(state, true);
+    } catch (err) {
+      state.detached = true;
+      if (state.port) {
+        state.port.onmessage = null;
+        state.port.close();
+      }
+      throw err;
+    }
     return true;
   }
 
   private activateLane(state: AttachedLaneState, resetLane: boolean): void {
     const ctrl = state.view.ctrl;
     if (resetLane) resetLaneControlForAttach(ctrl);
-    state.unsubCancel = this.processTable.registerThreadCancel(state.pid, state.view.laneId, () => {
-      if (!state.active || state.cancelController === undefined) return;
-      if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-      Atomics.store(ctrl, WORD_CANCEL, 1);
-      interruptRequest(state);
-    });
+    let unsubPin: (() => void) | undefined;
+    if (state.authority === undefined && this.pinRegistry) {
+      unsubPin = this.pinRegistry.register(state.view.laneId, ctrl, WORD_PIN_DESC_ID);
+    }
+    try {
+      state.unsubCancel = this.processTable.registerThreadCancel(
+        state.pid,
+        state.view.laneId,
+        () => {
+          if (!state.active || state.cancelController === undefined) return;
+          if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+          Atomics.store(ctrl, WORD_CANCEL, 1);
+          interruptRequest(state);
+        },
+      );
+    } catch (err) {
+      unsubPin?.();
+      throw err;
+    }
+    state.unsubPin = unsubPin;
     this.attached.set(state.view.laneId, state);
     if (state.port) {
       state.port.onmessage = () => {
@@ -581,6 +621,8 @@ export class VfsKernelDispatcher {
     if (this.pendingAttach.get(state.view.laneId) === state) {
       this.pendingAttach.delete(state.view.laneId);
     }
+    state.unsubPin?.();
+    state.unsubPin = undefined;
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);

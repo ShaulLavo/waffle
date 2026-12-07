@@ -6,7 +6,26 @@ import {
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
+import {
+  pinSharedSlot,
+  unpinSharedSlot,
+  type SharedSlotSnapshot,
+  type SlotKindValue,
+} from "../kernel/slot-table.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
+import {
+  FLOCK_MODE_CODE,
+  SEEK_WHENCE_CODE,
+  bytesToHex,
+  clonePathStat,
+  createSlotTableCells,
+  encodeFcntlLockFlags,
+  encodeOpenFlags,
+  encodeSockFlags,
+  pollActive,
+  type SyncWaitControl,
+} from "./guest-client-encoding.js";
+export type { SyncWaitControl };
 import {
   decodeAppendReply,
   decodeDirectoryEntries,
@@ -58,6 +77,7 @@ import {
   WORD_NAMESPACE_EPOCH,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
@@ -84,14 +104,8 @@ export interface GuestClientOptions {
   readonly maxStatCacheEntries?: number;
   /** Monotonic attachment generation this client waits for before publishing on the lane. */
   readonly attachGeneration?: number | undefined;
-}
-
-/** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
-export interface SyncWaitControl {
-  /** Throws to unwind the caller on a fatal signal; the kernel call is cancelled first. */
-  checkActive?(): void;
-  /** True while a signal is pending: the kernel call is cancelled and fails with `EINTR`. */
-  interruptPending?(): boolean;
+  /** Per-context shared descriptor slot table for lock-free direct-plane validation and pinning. */
+  readonly slotTable?: SharedArrayBuffer | undefined;
 }
 
 export interface AppendResult {
@@ -117,59 +131,6 @@ interface TerminalReply {
   readonly replyEpoch: number;
 }
 
-function clonePathStat(stat: PathStat): PathStat {
-  return { ...stat, version: { ...stat.version } };
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-const FLOCK_MODE_CODE: Readonly<Record<"unlock" | "shared" | "exclusive", number>> = {
-  unlock: 0,
-  shared: 1,
-  exclusive: 2,
-};
-
-const SEEK_WHENCE_CODE: Readonly<Record<"set" | "current" | "end", number>> = {
-  set: 0,
-  current: 1,
-  end: 2,
-};
-
-function encodeOpenFlags(options: {
-  readonly access: "read" | "write" | "readwrite";
-  readonly create?: boolean;
-  readonly exclusive?: boolean;
-  readonly truncate?: boolean;
-  readonly append?: boolean;
-  readonly noFollow?: boolean;
-  readonly sync?: boolean;
-  readonly directory?: boolean;
-  readonly cloexec?: boolean;
-  readonly nonBlock?: boolean;
-  readonly noctty?: boolean;
-}): number {
-  let flags = 0;
-  if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-  if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-  if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
-  if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
-  if (options.noctty) flags |= OpenFlagBit.NOCTTY;
-  return flags;
-}
-
 /**
  * Guest-side VFS transport client (Spec Section 10 + frozen Phase 0 transport decision).
  * Enforces strictly one in-flight request per lane, matches request incarnations and frame
@@ -179,6 +140,8 @@ function encodeOpenFlags(options: {
 export class VfsGuestClient {
   readonly view: LaneView;
   readonly ownerEpoch: number;
+  readonly slotTableCells: Int32Array | undefined;
+  readonly pinCtrl: Int32Array;
 
   private readonly port: MessagePort;
   private readonly attachGeneration: number;
@@ -198,6 +161,8 @@ export class VfsGuestClient {
 
   constructor(options: GuestClientOptions) {
     this.view = createLaneView(options.laneId, options.sab);
+    this.pinCtrl = this.view.ctrl;
+    this.slotTableCells = createSlotTableCells(options.slotTable);
     this.port = options.doorbellPort;
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
@@ -241,7 +206,30 @@ export class VfsGuestClient {
     this.ringDoorbell();
   }
 
+  /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
+  pinSlot(
+    fd: number,
+    requiredKind?: SlotKindValue,
+    requiredAccess = 0,
+  ): SharedSlotSnapshot | undefined {
+    if (!this.slotTableCells) return undefined;
+    return pinSharedSlot(
+      this.slotTableCells,
+      fd,
+      this.pinCtrl,
+      WORD_PIN_DESC_ID,
+      requiredKind,
+      requiredAccess,
+    );
+  }
+
+  /** Clear this lane's direct-plane hazard-pointer pin in `WORD_PIN_DESC_ID`. */
+  unpinSlot(): void {
+    unpinSharedSlot(this.pinCtrl, WORD_PIN_DESC_ID);
+  }
+
   close(): void {
+    this.unpinSlot();
     this.statCache.clear();
     closePort(this.port);
   }
@@ -1649,38 +1637,3 @@ export class VfsGuestClient {
 }
 
 const EMPTY = new Uint8Array(0);
-
-function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {
-  try {
-    control.checkActive?.();
-    return undefined;
-  } catch (error) {
-    return { error };
-  }
-}
-
-function encodeFcntlLockFlags(
-  style: "posix" | "ofd",
-  type: "unlock" | "shared" | "exclusive",
-  wait: boolean,
-): number {
-  let cmd: number;
-  if (style === "ofd") {
-    cmd = wait ? FcntlLockCmd.OFD_SETLKW : FcntlLockCmd.OFD_SETLK;
-  } else {
-    cmd = wait ? FcntlLockCmd.POSIX_SETLKW : FcntlLockCmd.POSIX_SETLK;
-  }
-  return cmd | (FLOCK_MODE_CODE[type] << 8);
-}
-
-function encodeSockFlags(options?: {
-  readonly type?: "stream" | "dgram";
-  readonly cloexec?: boolean;
-  readonly nonBlock?: boolean;
-}): number {
-  return (
-    (options?.type === "dgram" ? SockFlagBit.DGRAM : 0) |
-    (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
-    (options?.nonBlock ? SockFlagBit.NONBLOCK : 0)
-  );
-}

@@ -127,6 +127,7 @@ export type KernelWorkerRequest =
       readonly doorbellPort: MessagePort;
       readonly caller?: CallerContext;
       readonly generation?: number;
+      readonly slotTable?: SharedArrayBuffer;
     }
   | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
@@ -150,6 +151,7 @@ export type KernelWorkerRequest =
       readonly parentPid: number;
       readonly parentCaller: CallerContext;
       readonly generation?: number;
+      readonly slotTable?: SharedArrayBuffer;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
   /** Admit the process owner's authority lane; its id tags the records it clones. */

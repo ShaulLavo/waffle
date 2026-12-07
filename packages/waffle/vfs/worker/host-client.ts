@@ -475,6 +475,7 @@ export class VfsWorkerHostClient {
     doorbellPort: MessagePort,
     caller?: CallerContext,
     generation?: number,
+    slotTable?: SharedArrayBuffer,
   ): Promise<void> {
     return this.call(
       {
@@ -485,6 +486,7 @@ export class VfsWorkerHostClient {
         doorbellPort,
         ...(caller ? { caller } : {}),
         ...(generation !== undefined ? { generation } : {}),
+        ...(slotTable ? { slotTable } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;
@@ -512,6 +514,7 @@ export class VfsWorkerHostClient {
     parentPid: number,
     parentCaller: CallerContext,
     generation?: number,
+    slotTable?: SharedArrayBuffer,
   ): Promise<void> {
     return this.call(
       {
@@ -524,6 +527,7 @@ export class VfsWorkerHostClient {
         parentPid,
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
+        ...(slotTable ? { slotTable } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;

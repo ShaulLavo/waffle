@@ -46,7 +46,7 @@ import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
-import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
+import { VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
@@ -632,8 +632,8 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     const reservations = withheldFinalization();
     const f = await fixture(async () => 0, reservations);
     const roots = chargedLanes(reservations);
-    // A rolled-back successor's lane stays as one spare, reused by every later rollback.
-    const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES;
+    // A rolled-back successor's lane and slot table stay as one spare, reused by every later rollback.
+    const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
     const baseline = reservations.snapshot().availableBytes! - spare;
     for (let cycle = 0; cycle < 6; cycle++) {
       expect(f.alive((await execOnce(f, outcome)).pid)).toBe(false);
@@ -655,11 +655,12 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
-  // Exactly one more lane fits the budget.
+  // Exactly one more successor lane + slot table fits the budget.
   const available = reservations.snapshot().availableBytes!;
+  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
   const filler = reservations.buffer("control", {
     kind: "fixed-buffer",
-    length: bytes(available - VFS_LANE_BYTES),
+    length: bytes(available - successorBytes),
   });
   async function attempt(): Promise<number> {
     const { completion, admitted } = f.exec(
@@ -687,7 +688,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   expect(f.lanes()).toBe(0);
   expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
-  expect(filler.byteLength).toBe(available - VFS_LANE_BYTES);
+  expect(filler.byteLength).toBe(available - successorBytes);
 });
 
 /** A fresh source keeping `/kept` at fd 5, as `execOnce` sets it up. */
@@ -1399,7 +1400,12 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
       .holders.filter((holder) => holder.state === "awaiting-collection")
       .map((holder) => holder.label),
   );
-  expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
+  expect(Array.from(kept).toSorted()).toEqual([
+    "control",
+    "filesystem-root",
+    "filesystem-slot-table",
+    "pipe-registry",
+  ]);
 });
 
 for (const kernel of ["answers late", "fails"] as const)

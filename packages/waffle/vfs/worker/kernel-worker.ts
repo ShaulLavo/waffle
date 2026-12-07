@@ -9,6 +9,7 @@ import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
+import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
@@ -156,6 +157,7 @@ function isConditionLost(err: unknown): boolean {
 export class VfsKernelWorkerHost {
   private readonly engine: VfsEngine;
   private readonly supervisor: LaneSupervisor;
+  private readonly pinRegistry: PinWordRegistry;
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
@@ -206,9 +208,11 @@ export class VfsKernelWorkerHost {
     this.emitEvent = emitEvent;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
-    this.processTable = new KernelProcessTable(this.engine);
+    this.pinRegistry = new PinWordRegistry();
+    this.processTable = new KernelProcessTable(this.engine, { pinRegistry: this.pinRegistry });
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
+      pinRegistry: this.pinRegistry,
       useWaitAsyncDoorbell: true,
     });
     this.spawns = new SpawnHost({
@@ -371,7 +375,11 @@ export class VfsKernelWorkerHost {
           const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
           registered = true;
           const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-          const opts = { caller, generation: req.generation };
+          const opts = {
+            caller,
+            generation: req.generation,
+            ...(req.slotTable ? { slotTable: req.slotTable } : {}),
+          };
           const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts);
           const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined;
           return ok(req.id, undefined, undo);
