@@ -1,10 +1,51 @@
-import { RIGHTS_ALL, RIGHTS_SET_MODE } from "../../core/rights.js";
+import {
+  RIGHTS_SET_MODE,
+  RIGHT_FD_ADVISE,
+  RIGHT_FD_ALLOCATE,
+  RIGHT_FD_DATASYNC,
+  RIGHT_FD_FDSTAT_SET_FLAGS,
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_FILESTAT_SET_SIZE,
+  RIGHT_FD_FILESTAT_SET_TIMES,
+  RIGHT_FD_READ,
+  RIGHT_FD_READDIR,
+  RIGHT_FD_SEEK,
+  RIGHT_FD_SYNC,
+  RIGHT_FD_TELL,
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_CREATE_DIRECTORY,
+  RIGHT_PATH_CREATE_FILE,
+  RIGHT_PATH_FILESTAT_GET,
+  RIGHT_PATH_FILESTAT_SET_SIZE,
+  RIGHT_PATH_FILESTAT_SET_TIMES,
+  RIGHT_PATH_LINK_SOURCE,
+  RIGHT_PATH_LINK_TARGET,
+  RIGHT_PATH_OPEN,
+  RIGHT_PATH_READLINK,
+  RIGHT_PATH_REMOVE_DIRECTORY,
+  RIGHT_PATH_RENAME_SOURCE,
+  RIGHT_PATH_RENAME_TARGET,
+  RIGHT_PATH_SYMLINK,
+  RIGHT_PATH_UNLINK_FILE,
+  RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_SHUTDOWN,
+} from "../../core/rights.js";
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
   StageFileAction,
   StagePreopenSpec,
+  StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
+import {
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
+} from "../../vfs/kernel/slot-table.js";
 import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js";
 import { controlLoad } from "../control.js";
 import {
@@ -513,8 +554,174 @@ function reserveChildEnd(
   return reservation;
 }
 
-/** WASI rights granted to implicit runtime-managed preopens (unless explicitly 0n). */
-const STAGED_PREOPEN_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE;
+const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
+const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
+
+/**
+ * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
+ * masks attenuate both `rightsBase` and `rightsInheriting` rather than granting full rights.
+ */
+function kernelRightsToWasiMask(rights: bigint): bigint {
+  let mask = 0n;
+  if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
+  if ((rights & FD_RIGHT_WRITE) !== 0n) {
+    mask |= RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE;
+  }
+  if ((rights & FD_RIGHT_SEEK) !== 0n) mask |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
+  if ((rights & FD_RIGHT_STAT) !== 0n) {
+    mask |=
+      RIGHT_FD_FILESTAT_GET |
+      RIGHT_PATH_FILESTAT_GET |
+      RIGHT_PATH_READLINK |
+      RIGHT_PATH_OPEN |
+      RIGHT_FD_FDSTAT_SET_FLAGS |
+      RIGHT_FD_ADVISE;
+  }
+  if ((rights & KERNEL_MUTATE_RIGHTS) === KERNEL_MUTATE_RIGHTS) {
+    mask |=
+      RIGHT_PATH_CREATE_DIRECTORY |
+      RIGHT_PATH_CREATE_FILE |
+      RIGHT_PATH_LINK_SOURCE |
+      RIGHT_PATH_LINK_TARGET |
+      RIGHT_PATH_RENAME_SOURCE |
+      RIGHT_PATH_RENAME_TARGET |
+      RIGHT_PATH_FILESTAT_SET_SIZE |
+      RIGHT_PATH_FILESTAT_SET_TIMES |
+      RIGHT_FD_FILESTAT_SET_TIMES |
+      RIGHT_PATH_SYMLINK |
+      RIGHT_PATH_REMOVE_DIRECTORY |
+      RIGHT_PATH_UNLINK_FILE |
+      RIGHTS_SET_MODE;
+  }
+  if ((rights & FD_RIGHT_SYNC) !== 0n) mask |= RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
+  if ((rights & KERNEL_POLL_RIGHTS) === KERNEL_POLL_RIGHTS) mask |= RIGHT_POLL_FD_READWRITE;
+  if ((rights & FD_RIGHT_SOCK) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
+  return mask;
+}
+
+function applyStageActionToBindings(
+  action: StageFileAction,
+  byFd: Map<number, WorkerDescriptorBinding>,
+  resources: readonly CommittedResource[],
+  replacedFds: Set<number>,
+): void {
+  if (action.kind === "open") {
+    byFd.delete(action.targetFd);
+    replacedFds.add(action.targetFd);
+    return;
+  }
+  if (action.kind === "close") {
+    byFd.delete(action.fd);
+    replacedFds.add(action.fd);
+    return;
+  }
+  if (action.kind === "closefrom") {
+    for (const fd of Array.from(byFd.keys())) {
+      if (fd < action.lowFd) continue;
+      byFd.delete(fd);
+      replacedFds.add(fd);
+    }
+    return;
+  }
+  if (action.kind !== "dup2" || action.oldFd === action.newFd) return;
+  replacedFds.add(action.newFd);
+  const source = byFd.get(action.oldFd);
+  const sourceRes = source ? resources[source.reference] : undefined;
+  if (source && sourceRes?.kind !== "vfs") {
+    byFd.set(action.newFd, { ...source, fd: action.newFd });
+  } else {
+    byFd.delete(action.newFd);
+  }
+}
+
+function applyActionsToInitialBindings(
+  actions: readonly StageFileAction[],
+  byFd: Map<number, WorkerDescriptorBinding>,
+  resources: readonly CommittedResource[],
+  replacedFds: Set<number>,
+): void {
+  for (let index = 0; index < actions.length; index++) {
+    applyStageActionToBindings(actions[index]!, byFd, resources, replacedFds);
+  }
+}
+
+function pruneStaleVfsBindings(
+  byFd: Map<number, WorkerDescriptorBinding>,
+  resources: readonly CommittedResource[],
+  vfsByFd: ReadonlyMap<number, StageVfsEntry>,
+  replacedFds: ReadonlySet<number>,
+): void {
+  for (const [fd, binding] of Array.from(byFd.entries())) {
+    const resource = resources[binding.reference];
+    if (resource?.kind !== "vfs") continue;
+    const live = vfsByFd.get(fd);
+    if (!live || resource.kernelFd !== fd || replacedFds.has(fd)) {
+      byFd.delete(fd);
+      continue;
+    }
+    const mask = kernelRightsToWasiMask(live.rights);
+    byFd.set(fd, {
+      ...binding,
+      rightsBase: binding.rightsBase & mask,
+      rightsInheriting: live.resource === "directory" ? binding.rightsInheriting & mask : 0n,
+    });
+  }
+}
+
+function buildStagedBindingsAndResources(
+  prepared: Prepared,
+  staged: StageContextResult,
+): { readonly bindings: WorkerDescriptorBinding[]; readonly resources: unknown[] } {
+  const originalResources = prepared.resources as CommittedResource[];
+  const resources: unknown[] = prepared.resources.slice();
+  const byFd = new Map<number, WorkerDescriptorBinding>();
+  for (let index = 0; index < prepared.bindings.length; index++) {
+    const binding = prepared.bindings[index]!;
+    byFd.set(binding.fd, binding);
+  }
+  const replacedFds = new Set<number>();
+  if (prepared.stageActions?.length) {
+    applyActionsToInitialBindings(prepared.stageActions, byFd, originalResources, replacedFds);
+  }
+  const vfsByFd = new Map<number, StageVfsEntry>();
+  for (let index = 0; index < staged.vfsEntries.length; index++) {
+    const entry = staged.vfsEntries[index]!;
+    vfsByFd.set(entry.fd, entry);
+  }
+  pruneStaleVfsBindings(byFd, originalResources, vfsByFd, replacedFds);
+
+  const preopenPathByFd = new Map<number, string>();
+  const stagePreopens = prepared.stagePreopens ?? [];
+  for (let index = 0; index < stagePreopens.length; index++) {
+    preopenPathByFd.set(staged.preopenFds[index]!, stagePreopens[index]!.path);
+  }
+
+  for (let index = 0; index < staged.vfsEntries.length; index++) {
+    const entry = staged.vfsEntries[index]!;
+    const preopen = preopenPathByFd.get(entry.fd);
+    const existing = byFd.get(entry.fd);
+    if (
+      existing &&
+      preopen === undefined &&
+      originalResources[existing.reference]?.kind === "vfs"
+    ) {
+      continue;
+    }
+    const reference = resources.length;
+    const mask = kernelRightsToWasiMask(entry.rights);
+    resources.push({ kind: "vfs-staged", resource: entry.resource, kernelFd: entry.fd });
+    byFd.set(entry.fd, {
+      fd: entry.fd,
+      reference,
+      rightsBase: mask,
+      rightsInheriting: entry.resource === "directory" ? mask : 0n,
+      ...(preopen === undefined ? {} : { preopen }),
+    });
+  }
+  const bindings = Array.from(byFd.values());
+  bindings.sort((a, b) => a.fd - b.fd);
+  return { bindings, resources };
+}
 
 /** Turn C: recheck, then publish. After the reservation nothing here can fail. */
 function commit(
@@ -539,29 +746,21 @@ function commit(
     prepared.jobLifetime,
     prepared.processKind,
   );
-  const resources: unknown[] = prepared.resources.slice();
-  const bindings: WorkerDescriptorBinding[] = prepared.bindings.slice();
-  if (cloned) {
-    for (let index = 0; index < prepared.kernelResources.length; index++) {
-      const at = prepared.kernelResources[index]!;
-      const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
-      resources[at] = { ...file, kernelFd: cloned[index]! };
-    }
-  }
-  if (staged && stagePreopens?.length) {
-    for (let index = 0; index < stagePreopens.length; index++) {
-      const spec = stagePreopens[index]!;
-      const fd = staged.preopenFds[index]!;
-      const reference = resources.length;
-      const rights = spec.rights === 0n ? 0n : STAGED_PREOPEN_RIGHTS;
-      resources.push({ kind: "vfs-staged", resource: "directory", kernelFd: fd });
-      bindings.push({
-        fd,
-        reference,
-        rightsBase: rights,
-        rightsInheriting: rights,
-        preopen: spec.path,
-      });
+  let resources: unknown[];
+  let bindings: WorkerDescriptorBinding[];
+  if (staged) {
+    const built = buildStagedBindingsAndResources(prepared, staged);
+    resources = built.resources;
+    bindings = built.bindings;
+  } else {
+    resources = prepared.resources.slice();
+    bindings = prepared.bindings;
+    if (cloned) {
+      for (let index = 0; index < prepared.kernelResources.length; index++) {
+        const at = prepared.kernelResources[index]!;
+        const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
+        resources[at] = { ...file, kernelFd: cloned[index]! };
+      }
     }
   }
   const transport: WorkerProcessTransport = {

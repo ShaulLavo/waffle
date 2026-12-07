@@ -3,6 +3,15 @@ import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import {
+  FD_RIGHT_IOCTL,
+  FD_RIGHT_LOCK,
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
@@ -15,18 +24,23 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-export { MAX_OPEN_FDS_PER_PROCESS, STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK, STATUS_FLAG_SYNC };
+export {
+  FD_RIGHT_IOCTL,
+  FD_RIGHT_LOCK,
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
+  MAX_OPEN_FDS_PER_PROCESS,
+  STATUS_FLAG_APPEND,
+  STATUS_FLAG_NONBLOCK,
+  STATUS_FLAG_SYNC,
+};
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
-export const FD_RIGHT_READ = 1n << 0n;
-export const FD_RIGHT_WRITE = 1n << 1n;
-export const FD_RIGHT_SEEK = 1n << 2n;
-export const FD_RIGHT_STAT = 1n << 3n;
-export const FD_RIGHT_SYNC = 1n << 4n;
-export const FD_RIGHT_LOCK = 1n << 5n;
-export const FD_RIGHT_IOCTL = 1n << 6n;
-export const FD_RIGHT_POLL = 1n << 7n;
-export const FD_RIGHT_SOCK = 1n << 8n;
 const FD_RIGHTS_ALL =
   FD_RIGHT_READ |
   FD_RIGHT_WRITE |

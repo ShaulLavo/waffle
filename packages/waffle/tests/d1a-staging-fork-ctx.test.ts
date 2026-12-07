@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { RIGHTS_ALL, RIGHTS_SET_MODE } from "../core/rights.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import {
+  RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+  RIGHT_FD_READ,
+  RIGHT_FD_SEEK,
+  RIGHT_FD_WRITE,
+} from "../core/rights.js";
+import { Wasi } from "../core/wasi.js";
+import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
 import {
@@ -13,7 +22,11 @@ import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/servic
 import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
-import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import {
+  createWorkerProcessTransport,
+  installWorkerBindings,
+  workerProcessState,
+} from "../proc/worker-client.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
@@ -28,6 +41,7 @@ import {
   readSharedSlot,
   slotTableByteLength,
 } from "../vfs/kernel/index.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import {
   AUTHORITY_INCARNATION_MAX,
@@ -55,6 +69,7 @@ import {
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
+import { guestModule } from "./fixtures/publication-wasm.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -829,7 +844,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       });
 
       const publishAndAwait = async (req: OwnerSpawnRequest): Promise<number> => {
-        const id = imageLane.publish(encodeOwnerRequest(req));
+        const id = imageLane.publish(encodeOwnerRequest(req), () => {});
         const deadline = performance.now() + 5_000;
         let reply: number | undefined;
         while ((reply = imageLane.result(id)) === undefined) {
@@ -872,28 +887,30 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(launches.length).toBe(1);
       const launch1 = launches[0]!;
       expect(launch1.cloned).toBe(true);
-      expect(launch1.transport.bindings).toEqual([
-        {
-          fd: 4,
-          reference: 0,
-          rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
-          rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
-          preopen: "/sub",
-        },
-        {
-          fd: 6,
-          reference: 1,
-          rightsBase: 0n,
-          rightsInheriting: 0n,
-          preopen: "/pre-ro",
-        },
-      ]);
+      expect(launch1.transport.bindings.map((b) => b.fd)).toEqual([0, 2, 4, 6]);
+      expect(launch1.transport.bindings[0]!.rightsBase & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+      expect(launch1.transport.bindings[0]!.rightsBase & RIGHT_FD_WRITE).toBe(0n);
+      expect(launch1.transport.bindings[1]!.rightsBase & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+      expect(launch1.transport.bindings[2]).toMatchObject({
+        fd: 4,
+        rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+        rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
+        preopen: "/sub",
+      });
+      expect(launch1.transport.bindings[3]).toMatchObject({
+        fd: 6,
+        rightsBase: 0n,
+        rightsInheriting: 0n,
+        preopen: "/pre-ro",
+      });
       const joined1 = joinSpawnResources(
         launch1.transport.resources as CommittedResource[],
         undefined,
         () => ({}) as never,
       );
       expect(joined1).toEqual([
+        { kind: "filesystem", resource: "file", kernelFd: 0 },
+        { kind: "filesystem", resource: "file", kernelFd: 2 },
         { kind: "filesystem", resource: "directory", kernelFd: 4 },
         { kind: "filesystem", resource: "directory", kernelFd: 6 },
       ]);
@@ -926,15 +943,13 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(launches.length).toBe(2);
       const launch2 = launches[1]!;
       expect(launch2.retiresChildContextKey).toBe(forkChildKey);
-      expect(launch2.transport.bindings).toEqual([
-        {
-          fd: 5,
-          reference: 0,
-          rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
-          rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
-          preopen: "/sub",
-        },
-      ]);
+      expect(launch2.transport.bindings.map((b) => b.fd)).toEqual([0, 1, 5]);
+      expect(launch2.transport.bindings[2]).toMatchObject({
+        fd: 5,
+        rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+        rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
+        preopen: "/sub",
+      });
       const staged2 = env.processTable.requireProcess(launch2.vfsPid);
       expect(staged2.taskPid).toBe(450);
       expect(dec.decode(await env.processTable.getcwd(launch2.vfsPid))).toBe("/sub");
@@ -1332,6 +1347,300 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(badErrno).toBe(Errno.EINVAL);
     } finally {
       await env.dispose();
+    }
+  });
+
+  test("R3: admitted WASI guest uses staged open/dup2/replace/close/closefrom bindings and enforces full, partial nonzero, and zero preopen rights", async () => {
+    const WASI_EBADF = 8;
+    const WASI_ENOTCAPABLE = 76;
+    const WASI_O_CREAT = 1;
+    const guestMod = guestModule("wasi_snapshot_preview1", [
+      { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
+      { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
+      { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
+      { name: "fd_filestat_get", parameters: ["i32", "i32"] },
+      {
+        name: "path_open",
+        parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
+      },
+    ]);
+
+    const sharedFs = new SharedFilesystem({ storage: "memory" });
+    await sharedFs.ready();
+    const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+    const launches: OwnerLaunchPayload[] = [];
+    const owner = new ProcessOwnerService({
+      postMessage(message) {
+        if (message.type === "launch") launches.push(message.payload);
+      },
+    });
+    let parentClient: VfsRuntimeClient | undefined;
+    let childClient: VfsRuntimeClient | undefined;
+    let spawnLaneId: number | undefined;
+    try {
+      const parentConn = sharedFs.fork();
+      parentClient = new VfsRuntimeClient(parentConn);
+      const pClient = parentClient.client;
+      await pClient.mkdir("/sub", 0o755);
+      await pClient.mkdir("/pre-full", 0o755);
+      await pClient.mkdir("/pre-ro", 0o755);
+      await pClient.mkdir("/pre-zero", 0o755);
+      await sharedFs.writeFile("/sub/hello.txt", enc.encode("from-owner-stage"));
+      await sharedFs.writeFile("/orig.txt", enc.encode("original-body"));
+      await sharedFs.writeFile("/replace.txt", enc.encode("replaced-body"));
+      await sharedFs.writeFile("/drop.txt", enc.encode("dropped"));
+      await sharedFs.writeFile("/cloexec-at-4.txt", enc.encode("clo"));
+      await sharedFs.writeFile("/closefrom-hi.txt", enc.encode("closed-by-from"));
+      await sharedFs.writeFile("/pre-full/data.txt", enc.encode("full-data"));
+      await sharedFs.writeFile("/pre-ro/secret.txt", enc.encode("ro-secret"));
+      await sharedFs.writeFile("/pre-zero/x.txt", enc.encode("zero-data"));
+      const p0 = pClient.openSync("/orig.txt", { access: "readwrite" });
+      const p1 = pClient.openSync("/orig.txt", { access: "readwrite" });
+      const p2 = pClient.openSync("/drop.txt", { access: "readwrite" });
+      const p3 = pClient.openSync("/drop.txt", { access: "readwrite" });
+      const p4 = pClient.openSync("/cloexec-at-4.txt", { access: "read", cloexec: true });
+      const p5 = pClient.openSync("/closefrom-hi.txt", { access: "read" });
+      const p7 = pClient.dup2Sync(p5, 7);
+      await pClient.closeFd(p5);
+      expect([p0, p1, p2, p3, p4, p7]).toEqual([0, 1, 2, 3, 4, 7]);
+
+      const spawnLane = sharedFs.openSpawnLane(() => {});
+      spawnLaneId = spawnLane.laneId;
+      owner.handle({ type: "doorbell", doorbell });
+      owner.handle({ type: "kernel", lane: spawnLane.sab, epoch: spawnLane.ownerEpoch });
+
+      const identities = new ProcessIdentityAllocator();
+      const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 8 });
+      const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 });
+      pipeRegistry.registerProcess(root.pid);
+      owner.handle({
+        type: "root",
+        key: 1,
+        directory: root.directory,
+        identity: identities.buffer,
+        pipeRegistry: pipeRegistry.handle(),
+        vfsAllocator: parentConn.allocator,
+      });
+
+      const area = allocateOwnerRequestArea();
+      const imageLane = new OwnerRequestLane(area, doorbell);
+      owner.handle({
+        type: "image",
+        key: 10,
+        root: 1,
+        directory: root.directory,
+        slot: workerProcessState(root).slot,
+        pid: root.pid,
+        generation: root.generation,
+        vfsPid: parentConn.pid,
+        caller: parentConn.caller,
+        lane: area.lane,
+        body: area.body,
+      });
+
+      const req: OwnerSpawnRequest = {
+        executable: "admitted-app",
+        argv: ["admitted-app"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [
+          { fd: 1, reference: 0, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+          { fd: 3, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+          { fd: 4, reference: 2, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+          { fd: 7, reference: 3, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+        ],
+        resources: [
+          { kind: "vfs", resource: "file", kernelFd: 1 },
+          { kind: "vfs", resource: "file", kernelFd: 3 },
+          { kind: "vfs", resource: "file", kernelFd: 4 },
+          { kind: "vfs", resource: "file", kernelFd: 7 },
+        ],
+        launchData: false,
+        stageActions: [
+          { kind: "chdir", path: "/sub" },
+          {
+            kind: "open",
+            targetFd: 0,
+            path: "hello.txt",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/replace.txt",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          { kind: "dup2", oldFd: 0, newFd: 2 },
+          { kind: "close", fd: 3 },
+          { kind: "closefrom", lowFd: 7 },
+        ],
+        stagePreopens: [
+          { path: "/pre-full", minFd: 4 },
+          { path: "/pre-ro", minFd: 5, rights: FD_RIGHT_READ | FD_RIGHT_STAT },
+          { path: "/pre-zero", minFd: 6, rights: 0n },
+        ],
+      };
+
+      const id = imageLane.publish(encodeOwnerRequest(req), () => {});
+      const deadline = performance.now() + 5_000;
+      let reply: number | undefined;
+      while ((reply = imageLane.result(id)) === undefined) {
+        if (performance.now() > deadline) throw new Error("owner reply timed out");
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      expect(reply).toBeGreaterThan(0);
+      expect(launches.length).toBe(1);
+      const launch = launches[0]!;
+
+      const bindingFds = launch.transport.bindings.map((b) => b.fd);
+      expect(bindingFds).toEqual([0, 1, 2, 4, 5, 6]);
+      expect(new Set(bindingFds).size).toBe(bindingFds.length);
+
+      const roBinding = launch.transport.bindings.find((b) => b.fd === 5)!;
+      expect(roBinding.rightsBase & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+      expect(roBinding.rightsBase & RIGHT_FD_WRITE).toBe(0n);
+      expect(roBinding.rightsInheriting & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+      expect(roBinding.rightsInheriting & RIGHT_FD_WRITE).toBe(0n);
+      expect(roBinding.rightsInheriting & RIGHT_FD_SEEK).toBe(0n);
+
+      const joinedResources = joinSpawnResources(
+        launch.transport.resources as CommittedResource[],
+        {
+          entries: [{ kind: "vfs" }, { kind: "vfs" }, { kind: "vfs" }, { kind: "vfs" }],
+        },
+        () => ({}) as never,
+      );
+
+      const staged = await sharedFs.attachSpawned(parentConn, {
+        pid: launch.vfsPid,
+        cloned: true,
+        parentPid: parentConn.pid,
+        parentCaller: parentConn.caller,
+      });
+      staged.publish();
+      childClient = new VfsRuntimeClient(sharedFs.connect(staged.identity));
+      const memory = new WebAssembly.Memory({ initial: 4 });
+      const wasi = new Wasi({
+        args: [],
+        env: {},
+        fs: childClient,
+        preopens: {},
+        namespaces: { env: { memory } },
+        stdout() {},
+        stderr() {},
+        sleep() {},
+      });
+      const admittedTransport = { ...launch.transport, resources: joinedResources };
+      installWorkerBindings(
+        admittedTransport,
+        wasi.descriptors,
+        createFilesystemDescriptorCodec(childClient),
+      );
+      const instance = new WebAssembly.Instance(guestMod, wasi.imports(guestMod));
+      wasi.start(instance);
+      const exports = instance.exports as {
+        fd_read(fd: number, iovs: number, len: number, nread: number): number;
+        fd_write(fd: number, iovs: number, len: number, nwritten: number): number;
+        fd_seek(fd: number, offset: bigint, whence: number, out: number): number;
+        fd_filestat_get(fd: number, buf: number): number;
+        path_open(
+          fd: number,
+          dirflags: number,
+          pathPtr: number,
+          pathLen: number,
+          oflags: number,
+          rightsBase: bigint,
+          rightsInheriting: bigint,
+          fdflags: number,
+          outFd: number,
+        ): number;
+      };
+      const view = new DataView(memory.buffer);
+      const mem = new Uint8Array(memory.buffer);
+
+      const readWasiFd = (fd: number, max = 64): { errno: number; text: string } => {
+        view.setUint32(0, 256, true);
+        view.setUint32(4, max, true);
+        const errno = exports.fd_read(fd, 0, 1, 16);
+        const n = view.getUint32(16, true);
+        return { errno, text: dec.decode(mem.subarray(256, 256 + n)) };
+      };
+      const writeWasiFd = (fd: number, text: string): number => {
+        const bytes = enc.encode(text);
+        mem.set(bytes, 512);
+        view.setUint32(0, 512, true);
+        view.setUint32(4, bytes.byteLength, true);
+        return exports.fd_write(fd, 0, 1, 16);
+      };
+      const pathOpenWasi = (
+        dirFd: number,
+        name: string,
+        oflags: number,
+        rightsBase: bigint,
+        rightsInheriting: bigint,
+      ): { errno: number; fd: number } => {
+        const bytes = enc.encode(name);
+        mem.set(bytes, 1024);
+        const errno = exports.path_open(
+          dirFd,
+          0,
+          1024,
+          bytes.byteLength,
+          oflags,
+          rightsBase,
+          rightsInheriting,
+          0,
+          20,
+        );
+        return { errno, fd: view.getUint32(20, true) };
+      };
+
+      expect(readWasiFd(0)).toEqual({ errno: 0, text: "from-owner-stage" });
+      expect(writeWasiFd(0, "x")).toBe(WASI_ENOTCAPABLE);
+      expect(exports.fd_seek(2, 0n, 0, 24)).toBe(0);
+      expect(readWasiFd(2)).toEqual({ errno: 0, text: "from-owner-stage" });
+
+      expect(readWasiFd(1)).toEqual({ errno: 0, text: "replaced-body" });
+      expect(writeWasiFd(1, "!")).toBe(0);
+
+      expect(readWasiFd(3).errno).toBe(WASI_EBADF);
+      expect(readWasiFd(7).errno).toBe(WASI_EBADF);
+
+      const fullOpen = pathOpenWasi(
+        4,
+        "created.txt",
+        WASI_O_CREAT,
+        RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SEEK,
+        0n,
+      );
+      expect(fullOpen.errno).toBe(0);
+      expect(writeWasiFd(fullOpen.fd, "ok")).toBe(0);
+
+      const roRead = pathOpenWasi(5, "secret.txt", 0, RIGHT_FD_READ, 0n);
+      expect(roRead.errno).toBe(0);
+      expect(readWasiFd(roRead.fd)).toEqual({ errno: 0, text: "ro-secret" });
+      expect(pathOpenWasi(5, "secret.txt", 0, RIGHT_FD_WRITE, 0n).errno).toBe(WASI_ENOTCAPABLE);
+      expect(pathOpenWasi(5, "nope.txt", WASI_O_CREAT, RIGHT_FD_READ, 0n).errno).toBe(
+        WASI_ENOTCAPABLE,
+      );
+      expect(pathOpenWasi(5, "secret.txt", 0, RIGHT_FD_READ | RIGHT_FD_SEEK, 0n).errno).toBe(
+        WASI_ENOTCAPABLE,
+      );
+
+      expect(pathOpenWasi(6, "x.txt", 0, RIGHT_FD_READ, 0n).errno).toBe(WASI_ENOTCAPABLE);
+      expect(exports.fd_filestat_get(6, 256)).toBe(WASI_ENOTCAPABLE);
+    } finally {
+      owner.handle({ type: "kernel-stopped" });
+      if (spawnLaneId !== undefined) await sharedFs.fenceSpawnLane(spawnLaneId).catch(() => {});
+      childClient?.dispose();
+      parentClient?.dispose();
+      await sharedFs.dispose();
     }
   });
 });

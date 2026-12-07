@@ -836,8 +836,8 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
   ): Promise<void> {
     const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset);
-    const { res, replyInts } = await serveAuthorityFrame(serve, req, reply);
-    this.finishOk(state, res, replyInts * 4);
+    const { res, replyBytes } = await serveAuthorityFrame(serve, req, reply, state.view.payload);
+    this.finishOk(state, res, replyBytes);
   }
 
   private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

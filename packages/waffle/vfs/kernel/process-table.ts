@@ -107,9 +107,17 @@ export interface StageContextRequest {
   readonly port: number;
 }
 
+/** Final staged kernel VFS descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
+export interface StageVfsEntry {
+  readonly fd: number;
+  readonly resource: "file" | "directory";
+  readonly rights: bigint;
+}
+
 export interface StageContextResult {
   readonly childContextKey: bigint;
   readonly preopenFds: readonly number[];
+  readonly vfsEntries: readonly StageVfsEntry[];
 }
 
 export interface EnterForkChildResult {
@@ -132,6 +140,23 @@ function openRightsForAccess(access: OpenOptions["access"]): bigint {
   if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
   if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
   return rights;
+}
+
+async function collectStagedVfsEntries(staged: KernelProcessState): Promise<StageVfsEntry[]> {
+  const vfsEntries: StageVfsEntry[] = [];
+  const entries = staged.fds.listEntries();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.ofd.resource.kind !== "vfs") continue;
+    const st = await entry.ofd.resource.file.stat();
+    vfsEntries.push({
+      fd: entry.fd,
+      resource: st.kind === "directory" ? "directory" : "file",
+      rights: entry.rights,
+    });
+  }
+  vfsEntries.sort((a, b) => a.fd - b.fd);
+  return vfsEntries;
 }
 
 function cloneCaller(caller: CallerContext, pid: number): CallerContext {
@@ -427,11 +452,12 @@ export class KernelProcessTable {
         await staged.fds.releaseDetachedEntries(cloexec);
       }
       const preopenFds = await this.installStagePreopens(staged, req.preopens ?? []);
+      const vfsEntries = await collectStagedVfsEntries(staged);
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during staging`);
       }
       if (!req.sameTask) staged.fds.setStaged(false);
-      return { childContextKey: staged.contextKey, preopenFds };
+      return { childContextKey: staged.contextKey, preopenFds, vfsEntries };
     } catch (err) {
       await this.retireContext(staged.pid).catch(() => {});
       throw err;

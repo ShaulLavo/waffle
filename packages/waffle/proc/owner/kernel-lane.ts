@@ -3,7 +3,10 @@ import type {
   StageFileAction,
   StagePreopenSpec,
 } from "../../vfs/kernel/process-table.js";
-import { encodeStageContextPayload } from "../../vfs/transport/authority-lane.js";
+import {
+  decodeStageContextReply,
+  encodeStageContextPayload,
+} from "../../vfs/transport/authority-lane.js";
 import {
   AUTHORITY_INCARNATION_MAX,
   AuthorityOpcode,
@@ -52,8 +55,9 @@ import { SequenceWait, WakeTick } from "./wake.js";
 const REPLY_RECHECK_MS = 250;
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
 const PAYLOAD_WORD = LANE_CONTROL_BYTES / 4;
-/** The fds of every reply other than a successful clone/stage, which no caller reads. */
+/** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = [];
+const NO_BYTES = new Uint8Array(0);
 
 /** Advance the strictly serial authority-lane sequence counter in positive 31-bit ints (`1..0x7fffffff`). */
 export function nextAuthorityIncarnation(current: number): number {
@@ -88,6 +92,8 @@ export interface LaneStageContextOptions {
   readonly preopens?: readonly StagePreopenSpec[];
 }
 
+type ReplyReadMode = "none" | "ints" | "bytes";
+
 interface CallOptions {
   readonly flags: number;
   readonly arg0: bigint;
@@ -95,11 +101,17 @@ interface CallOptions {
   readonly arg2: bigint;
   readonly fds?: readonly number[];
   readonly payload?: Uint8Array;
-  readonly readReplyInts: boolean;
+  readonly readReply: ReplyReadMode;
 }
 
 type Reply =
-  | { readonly kind: "done"; readonly errno: number; readonly res: bigint; readonly fds: number[] }
+  | {
+      readonly kind: "done";
+      readonly errno: number;
+      readonly res: bigint;
+      readonly fds: number[];
+      readonly bytes: Uint8Array;
+    }
   | { readonly kind: "lost"; readonly published: boolean };
 
 /**
@@ -145,7 +157,7 @@ export class LaneKernel {
         arg1: BigInt(childPid),
         arg2: 0n,
         fds,
-        readReplyInts: true,
+        readReply: "ints",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
@@ -178,11 +190,16 @@ export class LaneKernel {
         arg1,
         arg2: 0n,
         payload,
-        readReplyInts: true,
+        readReply: "bytes",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed");
-      return { childContextKey: reply.res, preopenFds: reply.fds };
+      const decoded = decodeStageContextReply(reply.bytes);
+      return {
+        childContextKey: reply.res,
+        preopenFds: decoded.preopenFds,
+        vfsEntries: decoded.vfsEntries,
+      };
     });
   }
 
@@ -198,7 +215,7 @@ export class LaneKernel {
         arg0,
         arg1,
         arg2: 0n,
-        readReplyInts: false,
+        readReply: "none",
       }),
     );
     if (reply.kind !== "lost") {
@@ -217,7 +234,7 @@ export class LaneKernel {
         arg0: BigInt(parentLaneId),
         arg1: BigInt(childPid),
         arg2: BigInt(childTaskPid),
-        readReplyInts: false,
+        readReply: "none",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed");
@@ -237,7 +254,7 @@ export class LaneKernel {
         arg0: BigInt(parentLaneId),
         arg1: childContextKey,
         arg2: mode === "exec-commit" ? 1n : 0n,
-        readReplyInts: false,
+        readReply: "none",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed");
@@ -252,7 +269,7 @@ export class LaneKernel {
         arg0: BigInt(pid),
         arg1: 0n,
         arg2: 0n,
-        readReplyInts: false,
+        readReply: "none",
       }),
     );
     if (reply.kind !== "lost") {
@@ -320,11 +337,16 @@ export class LaneKernel {
       ) === DoorbellState.IDLE
     )
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
-    return this.reply(ctrl, inc, request.readReplyInts);
+    return this.reply(ctrl, payloadBytes, inc, request.readReply);
   }
 
   /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
-  private async reply(ctrl: Int32Array, inc: number, readReplyInts: boolean): Promise<Reply> {
+  private async reply(
+    ctrl: Int32Array,
+    payloadBytes: Uint8Array,
+    inc: number,
+    readReply: ReplyReadMode,
+  ): Promise<Reply> {
     while (true) {
       const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
       const state = atomicsLoad(ctrl, WORD_STATE);
@@ -332,15 +354,29 @@ export class LaneKernel {
         // A reply read under a cleared epoch belongs to a lost kernel.
         const errno = atomicsLoad(ctrl, WORD_ERRNO);
         if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
-        if (errno !== 0) return { kind: "done", errno, res: 0n, fds: NO_FDS };
+        if (errno !== 0) return { kind: "done", errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
         const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI);
-        if (!readReplyInts) return { kind: "done", errno, res, fds: NO_FDS };
-        const count = atomicsLoad(ctrl, WORD_FRAME_LEN) >>> 2;
+        if (readReply === "none") {
+          return { kind: "done", errno, res, fds: NO_FDS, bytes: NO_BYTES };
+        }
+        const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN);
+        if (readReply === "bytes") {
+          const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0;
+          return {
+            kind: "done",
+            errno,
+            res,
+            fds: NO_FDS,
+            bytes: len > 0 ? payloadBytes.slice(0, len) : NO_BYTES,
+          };
+        }
+        const count = frameLen >>> 2;
         return {
           kind: "done",
           errno,
           res,
           fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
+          bytes: NO_BYTES,
         };
       }
       if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };

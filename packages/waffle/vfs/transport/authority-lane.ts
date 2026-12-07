@@ -3,6 +3,7 @@ import type {
   StageContextResult,
   StageFileAction,
   StagePreopenSpec,
+  StageVfsEntry,
 } from "../kernel/process-table.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
@@ -84,7 +85,8 @@ interface AuthorityFrame {
 
 export interface AuthorityFrameResult {
   readonly res: bigint;
-  readonly replyInts: number;
+  /** Number of reply bytes written into the lane payload buffer. */
+  readonly replyBytes: number;
 }
 
 function encodeOpenFlags(options: OpenOptions, cloexec: boolean, nonBlock: boolean): number {
@@ -357,6 +359,66 @@ function decodeStageContextPayload(payload: Uint8Array): {
   return { actions, preopens };
 }
 
+/** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries`) into `out`; returns byte length. */
+function encodeStageContextReply(
+  preopenFds: readonly number[],
+  vfsEntries: readonly StageVfsEntry[],
+  out: Uint8Array,
+): number {
+  if (preopenFds.length > MAX_SPAWN_FDS || vfsEntries.length > 0xffff) {
+    throw new VfsErrnoError(Errno.E2BIG, "STAGE_CONTEXT reply exceeds wire bounds");
+  }
+  const cursor = new BinaryCursor(out);
+  cursor.writeU16(preopenFds.length);
+  cursor.writeU16(vfsEntries.length);
+  for (let i = 0; i < preopenFds.length; i++) {
+    cursor.writeI32(preopenFds[i]!);
+  }
+  for (let i = 0; i < vfsEntries.length; i++) {
+    const entry = vfsEntries[i]!;
+    cursor.writeI32(entry.fd);
+    cursor.writeU8(entry.resource === "directory" ? 1 : 0);
+    cursor.writeU64(entry.rights);
+  }
+  return cursor.offset;
+}
+
+/** Decode `STAGE_CONTEXT` reply payload (`preopenFds` + final `vfsEntries`). */
+export function decodeStageContextReply(payload: Uint8Array): {
+  readonly preopenFds: number[];
+  readonly vfsEntries: StageVfsEntry[];
+} {
+  if (payload.byteLength === 0) return { preopenFds: [], vfsEntries: [] };
+  const cursor = new BinaryCursor(payload);
+  const preopenCount = cursor.readU16();
+  const vfsCount = cursor.readU16();
+  if (preopenCount > MAX_SPAWN_FDS) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid STAGE_CONTEXT reply preopen count");
+  }
+  const preopenFds: number[] = [];
+  for (let i = 0; i < preopenCount; i++) {
+    preopenFds.push(cursor.readI32());
+  }
+  const vfsEntries: StageVfsEntry[] = [];
+  for (let i = 0; i < vfsCount; i++) {
+    const fd = cursor.readI32();
+    const isDir = cursor.readU8();
+    if (isDir > 1) {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource flag ${isDir}`);
+    }
+    const rights = cursor.readU64();
+    vfsEntries.push({
+      fd,
+      resource: isDir === 1 ? "directory" : "file",
+      rights,
+    });
+  }
+  if (cursor.offset !== payload.byteLength) {
+    throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT reply");
+  }
+  return { preopenFds, vfsEntries };
+}
+
 /**
  * Decode and serve one authority-lane frame. Non-authority opcodes are refused with EBADF, and
  * malformed or oversized frames are refused before `serve` runs.
@@ -365,11 +427,12 @@ export async function serveAuthorityFrame(
   serve: AuthorityServer,
   frame: AuthorityFrame,
   reply: Int32Array,
+  replyPayload: Uint8Array,
 ): Promise<AuthorityFrameResult> {
   switch (frame.opcode) {
     case AuthorityOpcode.EXIT_PROCESS:
       await serve({ type: "exitProcess", pid: Number(frame.arg0) });
-      return { res: 0n, replyInts: 0 };
+      return { res: 0n, replyBytes: 0 };
     case AuthorityOpcode.SPAWN_FDS: {
       const count = frame.frameLen / 4;
       if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS");
@@ -381,7 +444,7 @@ export async function serveAuthorityFrame(
       const childPid = Number(frame.arg1);
       const cloned = (await serve({ type: "spawnFds", parentPid, childPid, fds })) as number[];
       reply.set(cloned);
-      return { res: BigInt(count), replyInts: count };
+      return { res: BigInt(count), replyBytes: count * 4 };
     }
     case AuthorityOpcode.STAGE_CONTEXT: {
       const { actions, preopens } = decodeStageContextPayload(frame.payload);
@@ -400,8 +463,12 @@ export async function serveAuthorityFrame(
         actions,
         preopens,
       })) as StageContextResult;
-      reply.set(staged.preopenFds);
-      return { res: staged.childContextKey, replyInts: staged.preopenFds.length };
+      const replyBytes = encodeStageContextReply(
+        staged.preopenFds,
+        staged.vfsEntries,
+        replyPayload,
+      );
+      return { res: staged.childContextKey, replyBytes };
     }
     case AuthorityOpcode.RETIRE_CONTEXT: {
       const pid = Number(frame.arg0);
@@ -410,7 +477,7 @@ export async function serveAuthorityFrame(
           ? { type: "retireContext", pid }
           : { type: "retireContext", contextKey: frame.arg1 },
       );
-      return { res: 0n, replyInts: 0 };
+      return { res: 0n, replyBytes: 0 };
     }
     case AuthorityOpcode.FORK_ENTER_CHILD: {
       const childContextKey = (await serve({
@@ -419,7 +486,7 @@ export async function serveAuthorityFrame(
         childPid: Number(frame.arg1),
         childTaskPid: Number(frame.arg2),
       })) as bigint;
-      return { res: childContextKey, replyInts: 0 };
+      return { res: childContextKey, replyBytes: 0 };
     }
     case AuthorityOpcode.FORK_EXIT_CHILD: {
       const modeVal = Number(frame.arg2);
@@ -432,7 +499,7 @@ export async function serveAuthorityFrame(
         childContextKey: frame.arg1,
         mode: modeVal === 1 ? "exec-commit" : "exit",
       });
-      return { res: 0n, replyInts: 0 };
+      return { res: 0n, replyBytes: 0 };
     }
     default:
       throw new VfsErrnoError(Errno.EBADF, "An authority lane may only run authority opcodes");
