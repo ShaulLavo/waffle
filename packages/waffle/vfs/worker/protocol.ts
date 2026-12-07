@@ -139,6 +139,13 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly type: "rollbackProcessCwd";
+      readonly pid: number;
+      readonly created: boolean;
+      readonly previousCwd?: string;
+    }
+  | {
+      readonly id: number;
       readonly type: "detachLane";
       readonly laneId: number;
       readonly releasePin?: boolean;

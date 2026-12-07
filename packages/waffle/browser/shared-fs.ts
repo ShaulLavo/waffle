@@ -924,20 +924,28 @@ export class SharedFilesystem {
 
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
-   * Subsequent lane connects and sibling attaches preserve the live kernel cwd.
+   * Returns a rollback callback that exits a newly created process record or restores a
+   * pre-existing process's cwd if root admission rejects.
    */
-  async initProcessCwd(identity: VfsIdentity, cwd: string): Promise<void> {
+  async initProcessCwd(identity: VfsIdentity, cwd: string): Promise<() => Promise<void>> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
+    let init: { readonly created: boolean; readonly previousCwd?: string };
     try {
-      await this.host.initProcessCwd(identity.pid, cwd, identity.caller);
+      init = await this.host.initProcessCwd(identity.pid, cwd, identity.caller);
     } catch (error) {
       if (isVfsErrnoError(error)) {
         throw new FilesystemError(fsErrno(error), error.message);
       }
       throw error;
     }
+    return async () => {
+      if (this.disposed) return;
+      await this.host
+        .rollbackProcessCwd(identity.pid, init.created, init.previousCwd)
+        .catch(() => {});
+    };
   }
 
   /**

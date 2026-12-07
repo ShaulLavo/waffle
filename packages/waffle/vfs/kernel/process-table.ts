@@ -1135,6 +1135,24 @@ export class KernelProcessTable {
   }
 
   /**
+   * Roll back a process record created speculatively (for example during `initProcessCwd` before
+   * root admission committed) without tombstoning `pid`, so a retry with the same identity works.
+   */
+  async discardUnattachedProcess(pid: number): Promise<void> {
+    const proc = this.processes.get(pid);
+    if (!proc || !proc.alive) return;
+    proc.alive = false;
+    this.processes.delete(pid);
+    this.contextsByKey.delete(proc.contextKey);
+    adjustCount(this.liveTaskCounts, proc.taskPid, -1);
+    this.decrementLiveGroupCounts(proc.sid, proc.pgid);
+    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
+    const cwdRef = proc.cwdRef;
+    proc.cwdRef = undefined;
+    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
+  }
+
+  /**
    * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs,
    * and release session controlling-terminal ownership when the last
    * published session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.

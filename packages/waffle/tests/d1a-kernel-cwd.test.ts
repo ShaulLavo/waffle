@@ -746,6 +746,141 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     expect(decoder.decode(await guest2.getcwd())).toBe("/after");
   });
 
+  test("R2-F1: failed adoptRuntimeRoot rolls back kernel cwd so retry with '/' starts at '/' and existing processes stay intact", async () => {
+    const KernelWorker = kernelWorkerClass();
+    const kernels: InstanceType<typeof KernelWorker>[] = [];
+    const restoreWorker = swapGlobalWorker(
+      class extends KernelWorker {
+        constructor() {
+          super();
+          kernels.push(this);
+        }
+      } as unknown as typeof Worker,
+    );
+    cleanups.push(restoreWorker);
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: "https://example.test/filesystem.js",
+        processOwner: inProcessOwner().source,
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+    await runtime.filesystem.mkdirp("/work");
+    await runtime.filesystem.mkdirp("/before");
+    const service = await runtime.processes();
+    const processTable = Reflect.get(kernels[0]!.kernel, "processTable") as KernelProcessTable;
+
+    // 1. Early failure (throwing `memory` getter): kernel never retains a process record,
+    //    and retrying with the same filesystem identity and cwd "/" starts at "/".
+    const id1 = runtime.filesystem.createIdentity();
+    const badMemTransport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/work",
+    });
+    badMemTransport.data = { filesystem: id1 };
+    await expect(
+      service.adoptRuntimeRoot(badMemTransport, {
+        get memory(): never {
+          throw new Error("memory getter failed");
+        },
+      }),
+    ).rejects.toThrow("memory getter failed");
+    expect(processTable.getProcess(id1.pid)).toBeUndefined();
+
+    const retry1 = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/",
+    });
+    retry1.data = { filesystem: id1 };
+    await service.adoptRuntimeRoot(retry1, { memory: [] });
+    const conn1 = runtime.filesystem.connect(id1);
+    const guest1 = new VfsGuestClient({
+      laneId: conn1.laneId,
+      sab: conn1.sab,
+      doorbellPort: conn1.port,
+      ownerEpoch: conn1.ownerEpoch,
+      caller: conn1.caller,
+    });
+    cleanups.push(() => guest1.close());
+    expect(decoder.decode(await guest1.getcwd())).toBe("/");
+
+    // 2. Late failure after initProcessCwd (throwing `stop` getter in reserveRoot):
+    //    rollback exits the newly-created kernel process so retry with "/" starts at "/".
+    const id2 = runtime.filesystem.createIdentity();
+    const badStopTransport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/work",
+    });
+    badStopTransport.data = { filesystem: id2 };
+    await expect(
+      service.adoptRuntimeRoot(badStopTransport, {
+        memory: [],
+        get stop(): never {
+          throw new Error("stop getter failed");
+        },
+      }),
+    ).rejects.toThrow("stop getter failed");
+    expect(processTable.getProcess(id2.pid)).toBeUndefined();
+
+    const retry2 = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/",
+    });
+    retry2.data = { filesystem: id2 };
+    await service.adoptRuntimeRoot(retry2, { memory: [] });
+    const conn2 = runtime.filesystem.connect(id2);
+    const guest2 = new VfsGuestClient({
+      laneId: conn2.laneId,
+      sab: conn2.sab,
+      doorbellPort: conn2.port,
+      ownerEpoch: conn2.ownerEpoch,
+      caller: conn2.caller,
+    });
+    cleanups.push(() => guest2.close());
+    expect(decoder.decode(await guest2.getcwd())).toBe("/");
+
+    // 3. Pre-existing connected process: late failure restores its previous cwd without killing it.
+    const id3 = runtime.filesystem.createIdentity();
+    const conn3 = runtime.filesystem.connect(id3);
+    const guest3 = new VfsGuestClient({
+      laneId: conn3.laneId,
+      sab: conn3.sab,
+      doorbellPort: conn3.port,
+      ownerEpoch: conn3.ownerEpoch,
+      caller: conn3.caller,
+    });
+    cleanups.push(() => guest3.close());
+    await guest3.chdir("/before");
+    expect(decoder.decode(await guest3.getcwd())).toBe("/before");
+
+    const existingFailTransport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/work",
+    });
+    existingFailTransport.data = { filesystem: id3 };
+    await expect(
+      service.adoptRuntimeRoot(existingFailTransport, {
+        memory: [],
+        get stop(): never {
+          throw new Error("late failure on existing process");
+        },
+      }),
+    ).rejects.toThrow("late failure on existing process");
+    expect(processTable.getProcess(id3.pid)).toBeDefined();
+    expect(decoder.decode(await guest3.getcwd())).toBe("/before");
+  });
+
   test("R1-F3: SpawnHost.attach rejects invalid explicit cwd and rolls back the lane", async () => {
     const { spawnHost, supervisor, attachGuest } = await createKernelHarness();
     const parent = attachGuest(1, 400);

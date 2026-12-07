@@ -362,16 +362,13 @@ export class RootDirectories {
     transport: WorkerProcessTransport,
     options: RuntimeRootOptions,
     owners: {
-      reserveArea(pid: number, fn: () => void): void;
+      reserveArea(pid: number, fn: () => Promise<void> | void): Promise<void>;
       registerRoot(transport: WorkerProcessTransport): void;
     },
     activation: Promise<ProcessSupervisor> | undefined,
   ): Promise<void> {
     const validated = this.validateAdopt(transport);
-    if (validated.cwd !== "/" && this.options.filesystem.initProcessCwd) {
-      await this.options.filesystem.initProcessCwd(validated.identity, validated.cwd);
-    }
-    owners.reserveArea(transport.pid, () => this.adopt(transport, options));
+    await owners.reserveArea(validated.state.pid, () => this.adopt(transport, options, validated));
     owners.registerRoot(transport);
     if (activation) {
       const supervisor = await activation;
@@ -380,11 +377,15 @@ export class RootDirectories {
     }
   }
 
-  adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
-    const { cwd, state, data } = this.validateAdopt(transport);
+  private async adopt(
+    transport: WorkerProcessTransport,
+    options: RuntimeRootOptions,
+    validated: ReturnType<RootDirectories["validateAdopt"]>,
+  ): Promise<void> {
+    const { cwd, identity, state, data } = validated;
     const guestControls = this.owners.commands.rootFor(state.pid) !== transport;
     const ticket = this.options.reservations.admit({
-      pid: workerProcessState(transport).pid,
+      pid: state.pid,
       executable: "adopted root",
       guest:
         options.memory === "group"
@@ -397,9 +398,10 @@ export class RootDirectories {
     const previousData = transport.data;
     let changedData = false;
     let registeredRegistry: PipePublicationRegistry | undefined;
+    let rollbackCwd: (() => Promise<void>) | undefined;
     try {
       const output = rootOutput(options);
-      // Capture fallible embedding getters before publishing this root.
+      // Capture fallible embedding getters before touching kernel state or publishing this root.
       const prepare = options.prepareDescendant;
       const descendant = prepare ? captureDescendantPreparation(prepare, transport) : undefined;
       const registry = data.pipeRegistry
@@ -413,6 +415,10 @@ export class RootDirectories {
                 maximum: bytes(maximum),
               }),
           });
+      if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
+        rollbackCwd = await this.options.filesystem.initProcessCwd(identity, cwd);
+      }
+      if (this.host.suspended()) throw new Error("Process broker is disposed");
       const bootstrap = { ...data, pipeRegistry: registry.handle() };
       // An embedder's root reads its registry through `workerProcessPipeRegistry`.
       if (guestControls) this.options.reservations.expose(bootstrap.pipeRegistry.buffer);
@@ -439,6 +445,7 @@ export class RootDirectories {
       if (changedData) transport.data = previousData;
       registeredRegistry?.collectProcess(state.pid);
       ticket.abort();
+      if (rollbackCwd) await rollbackCwd();
       throw error;
     }
   }

@@ -1,15 +1,25 @@
+import { decodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
+import { ROOT_CALLER, type CallerContext } from "../types.js";
 import type { KernelWorkerRequest } from "./protocol.js";
 
 type SpawnRequest =
   | AuthorityRequest
   | Extract<
       KernelWorkerRequest,
-      { type: "attachSpawnedLane" | "publishProcess" | "attachAuthorityLane" | "fenceSpawnLane" }
+      {
+        type:
+          | "attachSpawnedLane"
+          | "publishProcess"
+          | "attachAuthorityLane"
+          | "fenceSpawnLane"
+          | "initProcessCwd"
+          | "rollbackProcessCwd";
+      }
     >;
 
 interface SpawnKernel {
@@ -79,6 +89,56 @@ export class SpawnHost {
         return this.attachAuthority(req.laneId, req.sab);
       case "fenceSpawnLane":
         return this.fenceSpawnLane(req.laneId);
+      case "initProcessCwd":
+        return this.initProcessCwd(req);
+      case "rollbackProcessCwd":
+        return this.rollbackProcessCwd(req);
+    }
+  }
+
+  private async initProcessCwd(
+    req: Extract<SpawnRequest, { type: "initProcessCwd" }>,
+  ): Promise<{ readonly created: boolean; readonly previousCwd?: string }> {
+    const { processTable, dispatcher } = this.kernel;
+    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
+    const existing = processTable.getProcess(req.pid);
+    const created = !existing;
+    let previousCwd: string | undefined;
+    if (existing) {
+      previousCwd = await processTable
+        .getcwd(req.pid)
+        .then((bytes) => decodePathBytes(bytes))
+        .catch(() => undefined);
+    } else {
+      processTable.createProcess({ pid: req.pid, caller });
+    }
+    try {
+      if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
+      else await processTable.chdir(req.pid, req.cwd);
+    } catch (err) {
+      if (created && !dispatcher.hasAttachedLaneForPid(req.pid)) {
+        await processTable.discardUnattachedProcess(req.pid);
+      }
+      throw err;
+    }
+    return { created, ...(previousCwd !== undefined ? { previousCwd } : {}) };
+  }
+
+  private async rollbackProcessCwd(
+    req: Extract<SpawnRequest, { type: "rollbackProcessCwd" }>,
+  ): Promise<void> {
+    const { processTable, dispatcher } = this.kernel;
+    if (req.created) {
+      if (!dispatcher.hasAttachedLaneForPid(req.pid)) {
+        await processTable.discardUnattachedProcess(req.pid);
+      } else {
+        await processTable.resetCwdToRoot(req.pid);
+      }
+      return;
+    }
+    if (req.previousCwd !== undefined && processTable.getProcess(req.pid)) {
+      if (req.previousCwd === "/") await processTable.resetCwdToRoot(req.pid);
+      else await processTable.chdir(req.pid, req.previousCwd);
     }
   }
 

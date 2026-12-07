@@ -394,17 +394,10 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true } };
       case "initProcessCwd": {
         const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-        const created = !this.processTable.getProcess(req.pid);
-        if (created) this.processTable.createProcess({ pid: req.pid, caller });
-        try {
-          if (req.cwd === "/") await this.processTable.resetCwdToRoot(req.pid);
-          else await this.processTable.chdir(req.pid, req.cwd);
-        } catch (err) {
-          if (created) await this.processTable.exitProcess(req.pid);
-          throw err;
-        }
-        return { response: { id: req.id, ok: true } };
+        return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
       }
+      case "rollbackProcessCwd":
+        return ok(req.id, await this.spawns.handle(req, 0));
       case "spawnFds":
         return ok(req.id, await this.spawns.handle(req, 0), () =>
           this.processTable.exitProcess(req.childPid),

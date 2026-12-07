@@ -499,12 +499,25 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
-  initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<void> {
+  initProcessCwd(
+    pid: number,
+    cwd: string,
+    caller?: CallerContext,
+  ): Promise<{ readonly created: boolean; readonly previousCwd?: string }> {
     return this.call({
       type: "initProcessCwd",
       pid,
       cwd,
       ...(caller ? { caller } : {}),
+    }) as Promise<{ readonly created: boolean; readonly previousCwd?: string }>;
+  }
+
+  rollbackProcessCwd(pid: number, created: boolean, previousCwd?: string): Promise<void> {
+    return this.call({
+      type: "rollbackProcessCwd",
+      pid,
+      created,
+      ...(previousCwd !== undefined ? { previousCwd } : {}),
     }) as Promise<void>;
   }
 

@@ -187,6 +187,16 @@ export class VfsKernelDispatcher {
    * `WORD_ATTACH_GENERATION`. A lane carries one guest client at a time, and old and new
    * clients share its memory, so the previous client must be gone before re-attaching.
    */
+  hasAttachedLaneForPid(pid: number): boolean {
+    for (const state of this.attached.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
+    }
+    for (const state of this.pendingAttach.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
+    }
+    return false;
+  }
+
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     void this.beginAttachLane(view, port, options);
   }
