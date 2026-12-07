@@ -54,7 +54,14 @@ import {
   type VfsIdentity,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
-import type { BytePath, FileIdentity, RootOptions, SyncResult, VolumeId } from "../vfs/types.js";
+import type {
+  BytePath,
+  ExecutableCwdContext,
+  FileIdentity,
+  RootOptions,
+  SyncResult,
+  VolumeId,
+} from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
@@ -72,18 +79,19 @@ import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 import {
   FilesystemStartupStopError,
   abandonedStartupError,
-  absolutePath,
+  attachSocketScopeOnHost,
   attemptStop,
-  createSocketScopeClient,
   createWatchHandle,
   initProcessCwdOnHost,
   kernelMounts,
   listFilesOnHost,
+  lookupPathOnHost,
   machineIdFor,
   mkdirpOnHost,
   movePathOnHost,
   normalizeError,
   openDirectoryHandleOnHost,
+  readExecutableOnHost,
   readFileOnHost,
   removePathOnHost,
   reportFailure,
@@ -958,7 +966,7 @@ export class SharedFilesystem {
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);
       this.postingLane(identity);
-      await this.host.attachSpawnedLane(
+      const attached = await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
         identity.sab,
@@ -973,7 +981,13 @@ export class SharedFilesystem {
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
-      return { identity, kernelFds, publish, rollback };
+      return {
+        identity,
+        kernelFds,
+        ...(attached !== undefined ? { stagedCwd: attached.stagedCwd } : {}),
+        publish,
+        rollback,
+      };
     } catch (error) {
       // The exec caller sees the kernel's errno, converted at this boundary.
       const refusal = isVfsErrnoError(error)
@@ -1833,10 +1847,7 @@ export class SharedFilesystem {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.lookup(absolutePath(path));
-    });
+    return this.admit(() => lookupPathOnHost(this.host, this.readyPromise, path));
   }
 
   /** Walk the path in the kernel; lexical `..` cancellation is not resolution. */
@@ -1845,8 +1856,16 @@ export class SharedFilesystem {
   }
 
   /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
-  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
-    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path));
+  resolveExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostResolvedExecutable | undefined> {
+    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path, cwd));
+  }
+
+  /** Internal VFS-owned executable script/marker read for `ExecutableRegistry`. Never exposed publicly. */
+  readExecutable(path: string, cwd?: ExecutableCwdContext): Promise<Uint8Array | undefined> {
+    return this.admit(() => readExecutableOnHost(this.host, this.readyPromise, path, cwd));
   }
 
   /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
@@ -1919,7 +1938,7 @@ export class SharedFilesystem {
     return createWatchHandle(this.readyPromise, this.host, this.activeWatches, path, options);
   }
 
-  async attachSocketScope(
+  attachSocketScope(
     guest: VfsIdentity,
     directory: number,
   ): Promise<{
@@ -1927,23 +1946,14 @@ export class SharedFilesystem {
     readonly root: FileHandle;
     readonly rootIno: number;
   }> {
-    await this.readyPromise;
-    if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-    if (guest.allocator !== this.allocator) throw new FilesystemError(76);
-    let opened: { readonly scopeId: number; readonly rootIno: number };
-    try {
-      opened = await this.host.openSocketScope(guest.pid, directory, guest.caller);
-    } catch (err) {
-      if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-      if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
-      throw err;
-    }
-    return {
-      root: opened.scopeId,
-      rootIno: opened.rootIno,
-      client: createSocketScopeClient(this.host, opened.scopeId),
-    };
+    return attachSocketScopeOnHost(
+      this.host,
+      this.readyPromise,
+      this.allocator,
+      guest,
+      directory,
+      () => this.disposed,
+    );
   }
 
   /** Subscribe to immediate `refs: 1 -> 0` descriptor close notifications from the fs kernel. */

@@ -55,6 +55,7 @@ import {
   type EngineHostOpsBridge,
   type MatchedFileContent,
   type ResolvedExecutablePath,
+  type ResolveExecutableOptions,
 } from "./engine-host-ops.js";
 export type { MatchedFileContent, ResolvedExecutablePath } from "./engine-host-ops.js";
 import {
@@ -462,8 +463,7 @@ export class VfsEngine {
   private hostOpsBridge(): EngineHostOpsBridge {
     return {
       requireRootMount: () => this.requireRootMount(),
-      unconfinedPolicy: (root, caller, followFinal) =>
-        this.unconfinedPolicy(root, caller, followFinal),
+      unconfinedPolicy: (r, c, f, cwd) => this.unconfinedPolicy(r, c, f, cwd),
       resolveExisting: (rawPath, policy) => this.resolveExisting(rawPath, policy),
       readResolvedLink: (target, caller) => this.readResolvedLink(target, caller),
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
@@ -473,21 +473,16 @@ export class VfsEngine {
     };
   }
 
-  /**
-   * Resolve an absolute path for executable admission under `caller` (default guest `1000:1000`)
-   * without following a final symlink.
-   */
+  /** Resolve a path for executable admission under `caller` (default guest `1000:1000`). */
   resolveExecutablePath(
     path: BytePath,
-    caller: CallerContext = DEFAULT_EXEC_CALLER,
+    caller = DEFAULT_EXEC_CALLER,
+    options?: ResolveExecutableOptions,
   ): Promise<ResolvedExecutablePath | undefined> {
-    return resolveExecutablePathOp(this.hostOpsBridge(), path, caller);
+    return resolveExecutablePathOp(this.hostOpsBridge(), path, caller, options);
   }
 
-  /**
-   * Host `chmod`: resolves across the full page namespace as `ROOT_CALLER` (following symlinks)
-   * and mutates the target inode under a single serialized mutation lock.
-   */
+  /** Host `chmod` across the full page namespace under the serialized mutation lock. */
   chmodPath(path: BytePath, mode: number, caller: CallerContext = ROOT_CALLER): Promise<void> {
     return chmodPathOp(this.hostOpsBridge(), path, mode, caller);
   }
@@ -732,6 +727,11 @@ export class VfsEngine {
     if (!mount) return;
     mount.driver.releaseOpen(ref.dirIno);
     await this.releaseMountRef(ref.mountId);
+  }
+
+  /** True iff `(mountId, inode)` is the active root mount's root directory inode (`/`). */
+  isRootDirectory(mountId: MountId, inode: InodeId): boolean {
+    return this.rootMount?.id === mountId && this.rootMount.rootInode === inode;
   }
 
   /** Reconstruct the current canonical absolute path of a retained `cwd` directory (throws ENOENT if unlinked). */

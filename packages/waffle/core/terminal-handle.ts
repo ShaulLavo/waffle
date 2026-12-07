@@ -58,7 +58,6 @@ export interface RuntimeTerminalShellInit {
     cols: number,
     rows: number,
     isClosed: () => boolean,
-    drainPreOpen: () => readonly Uint8Array[],
   ) => Promise<RuntimeTerminalBackend>;
 }
 
@@ -81,18 +80,26 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
     return drained;
   };
 
-  const backendPromise = Promise.resolve()
-    .then(() => init.loadBackend(cols, rows, () => closed, drainPreOpen))
-    .then((loaded) => {
-      backend = loaded;
-      if (closed) {
-        loaded.close();
+  const backendPromise = Promise.resolve().then(() => {
+    const startedCols = cols;
+    const startedRows = rows;
+    return init
+      .loadBackend(startedCols, startedRows, () => closed)
+      .then((loaded) => {
+        backend = loaded;
+        if (closed || init.runtime.disposed) {
+          drainPreOpen();
+          loaded.close();
+          return loaded;
+        }
+        for (const chunk of drainPreOpen()) {
+          if (chunk.byteLength > 0) loaded.write(chunk);
+        }
+        if (cols !== startedCols || rows !== startedRows) loaded.resize(cols, rows);
+        if (outputCancelled) loaded.cancelOutput();
         return loaded;
-      }
-      if (cols !== init.cols || rows !== init.rows) loaded.resize(cols, rows);
-      if (outputCancelled) loaded.cancelOutput();
-      return loaded;
-    });
+      });
+  });
   void backendPromise.catch(() => {});
 
   const assertOpen = (): void => {
@@ -103,11 +110,23 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
   const output = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
+        if (outputCancelled) return;
         if (closed || init.runtime.disposed) {
           controller.close();
           return;
         }
-        const loaded = await backendPromise;
+        let loaded: RuntimeTerminalBackend;
+        try {
+          loaded = await backendPromise;
+        } catch (error) {
+          if (outputCancelled) return;
+          if (closed || init.runtime.disposed) {
+            controller.close();
+            return;
+          }
+          throw error;
+        }
+        if (outputCancelled) return;
         if (closed || init.runtime.disposed) {
           controller.close();
           return;

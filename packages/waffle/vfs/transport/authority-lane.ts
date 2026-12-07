@@ -3,6 +3,7 @@ import type {
   StageContextResult,
   StageExpectedGrant,
   StageFileAction,
+  StageGuestFdSpec,
   StagePreopenSpec,
   StageVfsEntry,
 } from "../kernel/process-table.js";
@@ -27,6 +28,18 @@ const StageActionTag = {
   CHDIR: 4,
   FCHDIR: 5,
   CLOSEFROM: 6,
+  GUEST_CLOSE: 7,
+  GUEST_DUP2: 8,
+  GUEST_CLOSEFROM: 9,
+} as const;
+
+const StageReplyResourceTag = {
+  FILE: 0,
+  DIRECTORY: 1,
+  SOCKET: 2,
+  NULL_DEVICE: 3,
+  MACHINE_ID: 4,
+  REOPEN_NON_VFS: 5,
 } as const;
 
 /** Requests an authority lane may make, as the kernel's spawn host serves them. */
@@ -53,6 +66,10 @@ export type AuthorityRequest =
       readonly dropCloexec: boolean;
       readonly actions: readonly StageFileAction[];
       readonly preopens: readonly StagePreopenSpec[];
+      readonly sourceFds?: readonly number[];
+      readonly guestFds?: readonly StageGuestFdSpec[];
+      readonly hasMachineId?: boolean;
+      readonly includeCwd?: boolean;
       readonly expectedGrants?: readonly StageExpectedGrant[];
     }
   | {
@@ -216,19 +233,31 @@ class BinaryCursor {
   }
 }
 
-/** Encode ordered `STAGE_CONTEXT` actions, implicit preopens, and optional expected grants into `out`. */
+/** Encode ordered `STAGE_CONTEXT` actions, preopens, exact fd lists, and expected grants into `out`. */
 export function encodeStageContextPayload(
   actions: readonly StageFileAction[],
   preopens: readonly StagePreopenSpec[],
   out: Uint8Array,
-  expectedGrants?: readonly StageExpectedGrant[],
+  extra?: {
+    readonly sourceFds?: readonly number[];
+    readonly guestFds?: readonly StageGuestFdSpec[];
+    readonly expectedGrants?: readonly StageExpectedGrant[];
+  },
 ): number {
+  const sourceFds = extra?.sourceFds;
+  const guestFds = extra?.guestFds;
+  const expectedGrants = extra?.expectedGrants;
   if (
     actions.length > 0xffff ||
     preopens.length > MAX_SPAWN_FDS ||
-    (expectedGrants !== undefined && expectedGrants.length > MAX_SPAWN_FDS)
+    (sourceFds !== undefined && sourceFds.length > 0xffff) ||
+    (guestFds !== undefined && guestFds.length > 0xffff) ||
+    (expectedGrants !== undefined && expectedGrants.length > 0xffff)
   ) {
-    throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT actions, preopens, or grants");
+    throw new VfsErrnoError(
+      Errno.E2BIG,
+      "Too many STAGE_CONTEXT actions, preopens, fds, or grants",
+    );
   }
   const cursor = new BinaryCursor(out);
   cursor.writeU16(actions.length);
@@ -244,6 +273,23 @@ export function encodeStageContextPayload(
     if (hasRights) cursor.writeU64(spec.rights);
     cursor.writeString(spec.path);
   }
+  if (sourceFds !== undefined) {
+    cursor.writeU16(sourceFds.length);
+    for (let i = 0; i < sourceFds.length; i++) {
+      cursor.writeI32(sourceFds[i]!);
+    }
+  }
+  if (guestFds !== undefined) {
+    cursor.writeU16(guestFds.length);
+    for (let i = 0; i < guestFds.length; i++) {
+      const entry = guestFds[i]!;
+      cursor.writeI32(entry.guestFd);
+      cursor.writeU8(entry.flags);
+      cursor.writeI32(entry.ref);
+      cursor.writeU64(entry.rightsBase);
+      cursor.writeU64(entry.rightsInheriting);
+    }
+  }
   if (expectedGrants && expectedGrants.length > 0) {
     cursor.writeU16(expectedGrants.length);
     for (let i = 0; i < expectedGrants.length; i++) {
@@ -253,6 +299,20 @@ export function encodeStageContextPayload(
     }
   }
   return cursor.offset;
+}
+
+function writeOptionalI32(cursor: BinaryCursor, value: number | undefined): void {
+  const present = value !== undefined;
+  cursor.writeU8(present ? 1 : 0);
+  if (present) cursor.writeI32(value);
+}
+
+function readOptionalI32(cursor: BinaryCursor, label: string): number | undefined {
+  const present = cursor.readU8();
+  if (present > 1) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT ${label} flag ${present}`);
+  }
+  return present === 1 ? cursor.readI32() : undefined;
 }
 
 function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
@@ -265,6 +325,15 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       const hasRights = action.rights !== undefined;
       cursor.writeU8(hasRights ? 1 : 0);
       if (hasRights) cursor.writeU64(action.rights);
+      const hasWasiRights =
+        action.wasiRightsBase !== undefined && action.wasiRightsInheriting !== undefined;
+      cursor.writeU8(hasWasiRights ? 1 : 0);
+      if (hasWasiRights) {
+        cursor.writeU64(action.wasiRightsBase);
+        cursor.writeU64(action.wasiRightsInheriting);
+      }
+      writeOptionalI32(cursor, action.rootFd);
+      writeOptionalI32(cursor, action.guestFd);
       cursor.writeString(action.path);
       return;
     }
@@ -279,14 +348,30 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       return;
     case "chdir":
       cursor.writeU8(StageActionTag.CHDIR);
+      writeOptionalI32(cursor, action.rootFd);
       cursor.writeString(action.path);
       return;
     case "fchdir":
       cursor.writeU8(StageActionTag.FCHDIR);
       cursor.writeI32(action.fd);
+      writeOptionalI32(cursor, action.rootFd);
       return;
     case "closefrom":
       cursor.writeU8(StageActionTag.CLOSEFROM);
+      cursor.writeI32(action.lowFd);
+      return;
+    case "guestClose":
+      cursor.writeU8(StageActionTag.GUEST_CLOSE);
+      cursor.writeI32(action.fd);
+      return;
+    case "guestDup2":
+      cursor.writeU8(StageActionTag.GUEST_DUP2);
+      cursor.writeI32(action.oldFd);
+      cursor.writeI32(action.newFd);
+      writeOptionalI32(cursor, action.kernelFd);
+      return;
+    case "guestCloseFrom":
+      cursor.writeU8(StageActionTag.GUEST_CLOSEFROM);
       cursor.writeI32(action.lowFd);
       return;
   }
@@ -307,6 +392,17 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         );
       }
       const rights = hasRights === 1 ? cursor.readU64() : undefined;
+      const hasWasiRights = cursor.readU8();
+      if (hasWasiRights > 1) {
+        throw new VfsErrnoError(
+          Errno.EINVAL,
+          `Invalid STAGE_CONTEXT open WASI rights flag ${hasWasiRights}`,
+        );
+      }
+      const wasiRightsBase = hasWasiRights === 1 ? cursor.readU64() : undefined;
+      const wasiRightsInheriting = hasWasiRights === 1 ? cursor.readU64() : undefined;
+      const rootFd = readOptionalI32(cursor, "rootFd");
+      const guestFd = readOptionalI32(cursor, "guestFd");
       const path = cursor.readString();
       const decoded = decodeOpenFlags(flags, mode);
       return {
@@ -317,18 +413,43 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         cloexec: decoded.cloexec,
         nonBlock: decoded.nonBlock,
         ...(rights !== undefined ? { rights } : {}),
+        ...(wasiRightsBase !== undefined ? { wasiRightsBase } : {}),
+        ...(wasiRightsInheriting !== undefined ? { wasiRightsInheriting } : {}),
+        ...(rootFd !== undefined ? { rootFd } : {}),
+        ...(guestFd !== undefined ? { guestFd } : {}),
       };
     }
     case StageActionTag.CLOSE:
       return { kind: "close", fd: cursor.readI32() };
     case StageActionTag.DUP2:
       return { kind: "dup2", oldFd: cursor.readI32(), newFd: cursor.readI32() };
-    case StageActionTag.CHDIR:
-      return { kind: "chdir", path: cursor.readString() };
-    case StageActionTag.FCHDIR:
-      return { kind: "fchdir", fd: cursor.readI32() };
+    case StageActionTag.CHDIR: {
+      const rootFd = readOptionalI32(cursor, "rootFd");
+      const path = cursor.readString();
+      return { kind: "chdir", path, ...(rootFd !== undefined ? { rootFd } : {}) };
+    }
+    case StageActionTag.FCHDIR: {
+      const fd = cursor.readI32();
+      const rootFd = readOptionalI32(cursor, "rootFd");
+      return { kind: "fchdir", fd, ...(rootFd !== undefined ? { rootFd } : {}) };
+    }
     case StageActionTag.CLOSEFROM:
       return { kind: "closefrom", lowFd: cursor.readI32() };
+    case StageActionTag.GUEST_CLOSE:
+      return { kind: "guestClose", fd: cursor.readI32() };
+    case StageActionTag.GUEST_DUP2: {
+      const oldFd = cursor.readI32();
+      const newFd = cursor.readI32();
+      const kernelFd = readOptionalI32(cursor, "kernelFd");
+      return {
+        kind: "guestDup2",
+        oldFd,
+        newFd,
+        ...(kernelFd !== undefined ? { kernelFd } : {}),
+      };
+    }
+    case StageActionTag.GUEST_CLOSEFROM:
+      return { kind: "guestCloseFrom", lowFd: cursor.readI32() };
     default:
       throw new VfsErrnoError(Errno.EINVAL, `Unknown STAGE_CONTEXT action tag ${tag}`);
   }
@@ -336,15 +457,19 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
 
 function decodeStageContextPayload(
   payload: Uint8Array,
+  hasSelectedFds: boolean,
+  hasGuestFds: boolean,
   withExpectedGrants: boolean,
 ): {
   readonly actions: StageFileAction[];
   readonly preopens: StagePreopenSpec[];
+  readonly sourceFds?: number[];
+  readonly guestFds?: StageGuestFdSpec[];
   readonly expectedGrants?: StageExpectedGrant[];
 } {
   if (payload.byteLength === 0) {
-    if (withExpectedGrants) {
-      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT expected grants payload");
+    if (hasSelectedFds || hasGuestFds || withExpectedGrants) {
+      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT exact fd or grants payload");
     }
     return { actions: [], preopens: [] };
   }
@@ -379,12 +504,30 @@ function decodeStageContextPayload(
       ...(rights !== undefined ? { rights } : {}),
     });
   }
+  let sourceFds: number[] | undefined;
+  if (hasSelectedFds) {
+    const count = cursor.readU16();
+    sourceFds = [];
+    for (let i = 0; i < count; i++) {
+      sourceFds.push(cursor.readI32());
+    }
+  }
+  let guestFds: StageGuestFdSpec[] | undefined;
+  if (hasGuestFds) {
+    const count = cursor.readU16();
+    guestFds = [];
+    for (let i = 0; i < count; i++) {
+      const guestFd = cursor.readI32();
+      const flags = cursor.readU8();
+      const ref = cursor.readI32();
+      const rightsBase = cursor.readU64();
+      const rightsInheriting = cursor.readU64();
+      guestFds.push({ guestFd, flags, ref, rightsBase, rightsInheriting });
+    }
+  }
   let expectedGrants: StageExpectedGrant[] | undefined;
   if (withExpectedGrants) {
     const grantCount = cursor.readU16();
-    if (grantCount > MAX_SPAWN_FDS) {
-      throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT expected grants");
-    }
     expectedGrants = [];
     for (let i = 0; i < grantCount; i++) {
       expectedGrants.push({ fd: cursor.readI32(), slotIncarnation: cursor.readU32() });
@@ -393,30 +536,141 @@ function decodeStageContextPayload(
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT payload");
   }
-  return { actions, preopens, ...(expectedGrants ? { expectedGrants } : {}) };
+  return {
+    actions,
+    preopens,
+    ...(sourceFds !== undefined ? { sourceFds } : {}),
+    ...(guestFds !== undefined ? { guestFds } : {}),
+    ...(expectedGrants !== undefined ? { expectedGrants } : {}),
+  };
 }
 
-const STAGE_RESOURCE_FILE = 0;
-const STAGE_RESOURCE_DIRECTORY = 1;
-const STAGE_RESOURCE_SOCKET = 2;
-
-function encodeStageResourceTag(resource: StageVfsEntry["resource"]): number {
-  if (resource === "directory") return STAGE_RESOURCE_DIRECTORY;
-  if (resource === "socket") return STAGE_RESOURCE_SOCKET;
-  return STAGE_RESOURCE_FILE;
+function writeOptionalWasiRights(
+  cursor: BinaryCursor,
+  base: bigint | undefined,
+  inheriting: bigint | undefined,
+): void {
+  const present = base !== undefined && inheriting !== undefined;
+  cursor.writeU8(present ? 1 : 0);
+  if (!present) return;
+  cursor.writeU64(base);
+  cursor.writeU64(inheriting);
 }
 
-function decodeStageResourceTag(tag: number): StageVfsEntry["resource"] {
-  if (tag === STAGE_RESOURCE_FILE) return "file";
-  if (tag === STAGE_RESOURCE_DIRECTORY) return "directory";
-  if (tag === STAGE_RESOURCE_SOCKET) return "socket";
-  throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource flag ${tag}`);
+function readOptionalWasiRights(cursor: BinaryCursor): {
+  readonly wasiRightsBase?: bigint;
+  readonly wasiRightsInheriting?: bigint;
+} {
+  const present = cursor.readU8();
+  if (present > 1) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      `Invalid STAGE_CONTEXT reply WASI rights flag ${present}`,
+    );
+  }
+  if (present === 0) return {};
+  return { wasiRightsBase: cursor.readU64(), wasiRightsInheriting: cursor.readU64() };
 }
 
-/** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries`) into `out`; returns byte length. */
+function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
+  cursor.writeI32(entry.fd);
+  switch (entry.resource) {
+    case "file":
+      cursor.writeU8(StageReplyResourceTag.FILE);
+      cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+    case "directory":
+      cursor.writeU8(StageReplyResourceTag.DIRECTORY);
+      cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+    case "socket":
+      cursor.writeU8(StageReplyResourceTag.SOCKET);
+      cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+    case "null-device":
+      cursor.writeU8(StageReplyResourceTag.NULL_DEVICE);
+      cursor.writeU64(entry.rights);
+      cursor.writeU32(entry.fdflags);
+      cursor.writeU32(entry.virtualGroup);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+    case "machine-id":
+      cursor.writeU8(StageReplyResourceTag.MACHINE_ID);
+      cursor.writeU64(entry.rights);
+      cursor.writeU32(entry.fdflags);
+      cursor.writeU32(entry.virtualGroup);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+    case "reopen-non-vfs":
+      cursor.writeU8(StageReplyResourceTag.REOPEN_NON_VFS);
+      cursor.writeU64(entry.rights);
+      cursor.writeU32(entry.fdflags);
+      cursor.writeI32(entry.sourceIndex);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
+  }
+}
+
+function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
+  const fd = cursor.readI32();
+  const tag = cursor.readU8();
+  const rights = cursor.readU64();
+  switch (tag) {
+    case StageReplyResourceTag.FILE:
+      return { fd, resource: "file", rights, ...readOptionalWasiRights(cursor) };
+    case StageReplyResourceTag.DIRECTORY:
+      return { fd, resource: "directory", rights, ...readOptionalWasiRights(cursor) };
+    case StageReplyResourceTag.SOCKET:
+      return { fd, resource: "socket", rights, ...readOptionalWasiRights(cursor) };
+    case StageReplyResourceTag.NULL_DEVICE: {
+      const fdflags = cursor.readU32();
+      const virtualGroup = cursor.readU32();
+      return {
+        fd,
+        resource: "null-device",
+        rights,
+        fdflags,
+        virtualGroup,
+        ...readOptionalWasiRights(cursor),
+      };
+    }
+    case StageReplyResourceTag.MACHINE_ID: {
+      const fdflags = cursor.readU32();
+      const virtualGroup = cursor.readU32();
+      return {
+        fd,
+        resource: "machine-id",
+        rights,
+        fdflags,
+        virtualGroup,
+        ...readOptionalWasiRights(cursor),
+      };
+    }
+    case StageReplyResourceTag.REOPEN_NON_VFS: {
+      const fdflags = cursor.readU32();
+      const sourceIndex = cursor.readI32();
+      return {
+        fd,
+        resource: "reopen-non-vfs",
+        rights,
+        fdflags,
+        sourceIndex,
+        ...readOptionalWasiRights(cursor),
+      };
+    }
+    default:
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource tag ${tag}`);
+  }
+}
+
+/** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries` + optional `stagedCwd`) into `out`. */
 function encodeStageContextReply(
   preopenFds: readonly number[],
   vfsEntries: readonly StageVfsEntry[],
+  stagedCwd: string | undefined,
   out: Uint8Array,
 ): number {
   if (preopenFds.length > MAX_SPAWN_FDS || vfsEntries.length > 0xffff) {
@@ -429,18 +683,19 @@ function encodeStageContextReply(
     cursor.writeI32(preopenFds[i]!);
   }
   for (let i = 0; i < vfsEntries.length; i++) {
-    const entry = vfsEntries[i]!;
-    cursor.writeI32(entry.fd);
-    cursor.writeU8(encodeStageResourceTag(entry.resource));
-    cursor.writeU64(entry.rights);
+    writeStageVfsEntry(cursor, vfsEntries[i]!);
   }
+  const hasCwd = stagedCwd !== undefined;
+  cursor.writeU8(hasCwd ? 1 : 0);
+  if (hasCwd) cursor.writeString(stagedCwd);
   return cursor.offset;
 }
 
-/** Decode `STAGE_CONTEXT` reply payload (`preopenFds` + final `vfsEntries`). */
+/** Decode `STAGE_CONTEXT` reply payload (`preopenFds` + final `vfsEntries` + optional `stagedCwd`). */
 export function decodeStageContextReply(payload: Uint8Array): {
   readonly preopenFds: number[];
   readonly vfsEntries: StageVfsEntry[];
+  readonly stagedCwd?: string;
 } {
   if (payload.byteLength === 0) return { preopenFds: [], vfsEntries: [] };
   const cursor = new BinaryCursor(payload);
@@ -455,19 +710,17 @@ export function decodeStageContextReply(payload: Uint8Array): {
   }
   const vfsEntries: StageVfsEntry[] = [];
   for (let i = 0; i < vfsCount; i++) {
-    const fd = cursor.readI32();
-    const resource = decodeStageResourceTag(cursor.readU8());
-    const rights = cursor.readU64();
-    vfsEntries.push({
-      fd,
-      resource,
-      rights,
-    });
+    vfsEntries.push(readStageVfsEntry(cursor));
   }
+  const hasCwd = cursor.readU8();
+  if (hasCwd > 1) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply cwd flag ${hasCwd}`);
+  }
+  const stagedCwd = hasCwd === 1 ? cursor.readString() : undefined;
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT reply");
   }
-  return { preopenFds, vfsEntries };
+  return { preopenFds, vfsEntries, ...(stagedCwd === undefined ? {} : { stagedCwd }) };
 }
 
 /**
@@ -518,14 +771,20 @@ export async function serveAuthorityFrame(
       return { res: BigInt(count), replyBytes: count * 4 };
     }
     case AuthorityOpcode.STAGE_CONTEXT: {
-      const withExpectedGrants = (frame.flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0;
-      const { actions, preopens, expectedGrants } = decodeStageContextPayload(
-        frame.payload,
-        withExpectedGrants,
-      );
       const byContextKey = (frame.flags & StageContextFlagBit.BY_CONTEXT_KEY) !== 0;
       const sameTask = (frame.flags & StageContextFlagBit.SAME_TASK) !== 0;
       const dropCloexec = (frame.flags & StageContextFlagBit.DROP_CLOEXEC) !== 0;
+      const withExpectedGrants = (frame.flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0;
+      const hasSelectedFds = (frame.flags & StageContextFlagBit.SELECTED_FDS) !== 0;
+      const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0;
+      const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0;
+      const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0;
+      const { actions, preopens, sourceFds, guestFds, expectedGrants } = decodeStageContextPayload(
+        frame.payload,
+        hasSelectedFds,
+        hasGuestFds,
+        withExpectedGrants,
+      );
       const childPid = Number(frame.arg1 & 0xffff_ffffn);
       const taskPid = Number((frame.arg1 >> 32n) & 0xffff_ffffn);
       const staged = (await serve({
@@ -537,14 +796,24 @@ export async function serveAuthorityFrame(
         dropCloexec,
         actions,
         preopens,
-        ...(expectedGrants ? { expectedGrants } : {}),
+        ...(sourceFds !== undefined ? { sourceFds } : {}),
+        ...(guestFds !== undefined ? { guestFds } : {}),
+        ...(hasMachineId ? { hasMachineId: true } : {}),
+        includeCwd,
+        ...(expectedGrants !== undefined ? { expectedGrants } : {}),
       })) as StageContextResult;
-      const replyBytes = encodeStageContextReply(
-        staged.preopenFds,
-        staged.vfsEntries,
-        replyPayload,
-      );
-      return { res: staged.childContextKey, replyBytes };
+      try {
+        const replyBytes = encodeStageContextReply(
+          staged.preopenFds,
+          staged.vfsEntries,
+          staged.stagedCwd,
+          replyPayload,
+        );
+        return { res: staged.childContextKey, replyBytes };
+      } catch (err) {
+        await serve({ type: "retireContext", contextKey: staged.childContextKey }).catch(() => {});
+        throw err;
+      }
     }
     case AuthorityOpcode.RETIRE_CONTEXT: {
       const pid = Number(frame.arg0);

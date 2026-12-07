@@ -62,6 +62,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/exact-stage.ts":
+    "Process-owner Worker exact-table spawn staging; guests never import it.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
@@ -190,6 +192,7 @@ export const enforcedModules = [
   "group/protocol.ts",
   "link/dylink.ts",
   "proc/abi.ts",
+  "proc/owner/spawn-action-parse.ts",
   "proc/supervisor/access.ts",
   "proc/admission.ts",
   "core/control/cells.ts",
@@ -218,6 +221,7 @@ export const enforcedModules = [
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
+  "proc/owner/exact-bindings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];
@@ -512,6 +516,55 @@ function memberDeclaration(
   return property?.valueDeclaration ?? property?.declarations?.[0];
 }
 
+function interfaceTypeNames(
+  context: InferenceContext,
+  declared: ast.InterfaceDeclaration,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  for (const heritage of declared.heritageClauses ?? []) {
+    for (const expr of heritage.types) {
+      mergeNames(result, typeNames(context, expr.expression, seen));
+    }
+  }
+  for (const memberNode of declared.members) {
+    if (!ast.isPropertySignature(memberNode)) continue;
+    if (typeNames(context, memberNode.type, new Set(seen)).has("#private")) {
+      result.add("#private");
+    }
+  }
+}
+
+function resolveDeclaredTypeNames(
+  context: InferenceContext,
+  node: ast.Identifier,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  const symbol = context.checker.getSymbolAtLocation(node);
+  const resolved =
+    symbol && symbol.flags & ast.SymbolFlags.Alias
+      ? context.checker.getAliasedSymbol(symbol)
+      : symbol;
+  const declared = resolved?.declarations?.find(
+    (declaration) =>
+      ast.isTypeAliasDeclaration(declaration) || ast.isInterfaceDeclaration(declaration),
+  );
+  if (
+    !declared ||
+    context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) ||
+    seen.has(declared)
+  ) {
+    return;
+  }
+  seen.add(declared);
+  if (ast.isTypeAliasDeclaration(declared)) {
+    mergeNames(result, typeNames(context, declared.type, seen));
+    return;
+  }
+  interfaceTypeNames(context, declared, result, seen);
+}
+
 function typeNames(
   context: InferenceContext,
   node: ast.Node | undefined,
@@ -530,20 +583,7 @@ function typeNames(
   if (ast.isIdentifier(node)) {
     result.add(node.text);
     if (authority.has(node.text) || views.has(node.text)) result.add("#private");
-    const symbol = context.checker.getSymbolAtLocation(node);
-    const resolved =
-      symbol && symbol.flags & ast.SymbolFlags.Alias
-        ? context.checker.getAliasedSymbol(symbol)
-        : symbol;
-    const declared = resolved?.declarations?.find(ast.isTypeAliasDeclaration);
-    if (
-      declared &&
-      !context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) &&
-      !seen.has(declared)
-    ) {
-      seen.add(declared);
-      mergeNames(result, typeNames(context, declared.type, seen));
-    }
+    resolveDeclaredTypeNames(context, node, result, seen);
     return result;
   }
   if (ast.isArrayTypeNode(node) || ast.isTupleTypeNode(node)) {

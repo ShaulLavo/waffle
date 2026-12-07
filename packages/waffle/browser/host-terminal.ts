@@ -61,19 +61,14 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     initialCols: number,
     initialRows: number,
     private readonly isShellClosed: () => boolean,
-    drainPreOpen: () => readonly Uint8Array[],
   ) {
     this.pendingCols = initialCols;
     this.pendingRows = initialRows;
-    for (const chunk of drainPreOpen()) {
-      if (chunk.byteLength === 0) continue;
-      this.preOpenChunks.push(chunk);
-      this.preOpenBytes += chunk.byteLength;
-    }
     this.disposeSignal = commandDisposalSignal(runtime);
     this.disposeSignal.addEventListener("abort", this.onRuntimeDispose, { once: true });
     this.openPromise = this.open().catch((error) => {
       this.openError = error;
+      this.disposeSignal.removeEventListener("abort", this.onRuntimeDispose);
       this.wakeWritableWaiters();
       throw error;
     });
@@ -120,14 +115,23 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     };
     const filesystem = identity();
     let adopted = false;
+    let openedEndpointId: number | undefined;
+    let rootRetired = false;
     try {
       await broker.adoptCommandRoot(root, { filesystem, memory: [] }, "byte-backed");
       adopted = true;
       if (this.isClosedOrDisposed()) {
+        this.closed = true;
+        this.retiring = true;
+        rootRetired = true;
         await this.retireRootNow(broker, root);
         throw new Error("Terminal is closed");
       }
-      const desc = await broker.hostTtyOpen(root.pid, this.pendingCols, this.pendingRows);
+      const openCols = this.pendingCols;
+      const openRows = this.pendingRows;
+      this.pendingResize = false;
+      const desc = await broker.hostTtyOpen(root.pid, openCols, openRows);
+      openedEndpointId = desc.endpointId;
       const data = root.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
       const ttyTable = data?.ttyTable?.buffer;
       if (!ttyTable) throw new Error("Terminal root is missing TTY table");
@@ -142,12 +146,15 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
         table,
         notify,
       };
-      this.opened = opened;
       if (this.isClosedOrDisposed()) {
-        broker.hostTtyClose(root.pid, desc.endpointId);
+        this.closed = true;
+        this.opened = opened;
+        if (!this.runtime.disposed) broker.hostTtyClose(root.pid, desc.endpointId);
+        rootRetired = true;
         this.maybeRetireRoot();
         throw new Error("Terminal is closed");
       }
+      this.opened = opened;
       if (this.pendingResize) {
         this.pendingResize = false;
         broker.hostTtyResize(root.pid, desc.endpointId, this.pendingCols, this.pendingRows);
@@ -161,6 +168,12 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
         this.runtime.filesystem.reap(filesystem);
         broker.commandRootFailed(root.pid, filesystem);
         releaseCommandRoot(root);
+      } else if (adopted && !rootRetired && !this.retiring) {
+        if (openedEndpointId !== undefined && !this.runtime.disposed) {
+          broker.hostTtyClose(root.pid, openedEndpointId);
+        }
+        this.retiring = true;
+        await this.retireRootNow(broker, root).catch(() => {});
       }
       throw error;
     }
@@ -251,6 +264,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     try {
       opened = await this.openPromise;
     } catch {
+      if (this.outputCancelled) return;
       if (this.isClosedOrDisposed()) {
         controller.close();
         return;
@@ -365,7 +379,6 @@ export function createHostTerminalBackend(
   cols: number,
   rows: number,
   isShellClosed: () => boolean,
-  drainPreOpen: () => readonly Uint8Array[],
 ): RuntimeTerminalBackend {
-  return new HostTerminalBackend(runtime, cols, rows, isShellClosed, drainPreOpen);
+  return new HostTerminalBackend(runtime, cols, rows, isShellClosed);
 }

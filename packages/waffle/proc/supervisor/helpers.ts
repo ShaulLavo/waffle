@@ -18,6 +18,7 @@ import {
   ProcessError,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
@@ -82,6 +83,7 @@ export function snapshot(
   spec: SpawnRequest,
   selection: Pick<SpawnRequest, "job" | "jobLifetime">,
 ): Readonly<SpawnRequest> {
+  const searchPath = checkedSearchPath(spec.searchPath, spec.executable);
   // Own all mutable request data before returning to the guest's synchronous spawn call.
   return {
     executable: spec.executable,
@@ -92,6 +94,12 @@ export function snapshot(
     job: selection.job,
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
+    ...(spec.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
+    ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
+    ...(spec.cwdContext === undefined ? {} : { cwdContext: { ...spec.cwdContext } }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }

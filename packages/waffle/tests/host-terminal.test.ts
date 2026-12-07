@@ -290,6 +290,42 @@ test("guest spawn forging hostTerminalSlave is rejected with EPERM", async () =>
   }
 });
 
+test("pre-open output cancel, immediate close, and early cmd.kill settle cleanly without leaking", async () => {
+  const runtime = makeRuntime();
+  try {
+    await runtime.filesystem.ready();
+    const guests = await compileTtyGuests();
+    await installProgram(runtime, TTY.hostCpuLoop, guests[TTY.hostCpuLoop]!);
+
+    // 1. Cancel output before PTY finishes opening, then close.
+    const ttyCancel = runtime.openTerminal({ cols: 80, rows: 24 });
+    const cancelReader = ttyCancel.output.getReader();
+    const pendingRead = cancelReader.read();
+    await cancelReader.cancel();
+    expect(await pendingRead).toEqual({ value: undefined, done: true });
+    ttyCancel.close();
+
+    // 2. Immediate close while a pull is pending before PTY finishes opening.
+    const ttyClose = runtime.openTerminal({ cols: 80, rows: 24 });
+    const closeReader = ttyClose.output.getReader();
+    const readOnClose = closeReader.read();
+    ttyClose.close();
+    expect(await readOnClose).toEqual({ value: undefined, done: true });
+
+    // 3. Kill spawned command before PTY finishes opening, then close terminal cleanly.
+    const ttyEarlyKill = runtime.openTerminal({ cols: 80, rows: 24 });
+    ttyEarlyKill.resize(100, 30);
+    ttyEarlyKill.resize(80, 24);
+    const cmd = runtime.spawn(TTY.hostCpuLoop, [], { terminal: ttyEarlyKill });
+    cmd.kill();
+    const result = await cmd.result;
+    expect(result.exit).toBeNull();
+    ttyEarlyKill.close();
+  } finally {
+    await runtime.dispose();
+  }
+});
+
 test("cutover symmetry: legacy page-side terminal exports and pty_* imports are gone", () => {
   const removedExports = [
     "TERMINAL_SESSION_LIMITS",

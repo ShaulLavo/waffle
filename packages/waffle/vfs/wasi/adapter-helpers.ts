@@ -74,6 +74,7 @@ import {
   FD_RIGHT_WRITE,
 } from "../kernel/ofd.js";
 import { SlotAccess, type SharedSlotSnapshot } from "../kernel/slot-table.js";
+import { socketWasiRightsToKernelMask } from "../kernel/socket-rights.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
@@ -391,18 +392,6 @@ const WASI_STAT_RIGHTS =
   RIGHT_PATH_UNLINK_FILE;
 const WASI_ALL_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE | RIGHT_SOCK_ACCEPT;
 const WASI_POLL_REQUIRED_ACCESS = SlotAccess.POLL | SlotAccess.STAT | SlotAccess.SEEK;
-
-function socketWasiRightsToKernelMask(wasiBase: bigint): bigint {
-  let mask = 0n;
-  if ((wasiBase & RIGHT_FD_READ) !== 0n) mask |= FD_RIGHT_READ;
-  if ((wasiBase & RIGHT_FD_WRITE) !== 0n) mask |= FD_RIGHT_WRITE;
-  if ((wasiBase & RIGHT_FD_FILESTAT_GET) !== 0n) mask |= FD_RIGHT_STAT;
-  if ((wasiBase & RIGHT_FD_FDSTAT_SET_FLAGS) !== 0n) mask |= FD_RIGHT_SET_FLAGS;
-  if ((wasiBase & RIGHT_POLL_FD_READWRITE) !== 0n) mask |= FD_RIGHT_POLL;
-  if ((wasiBase & RIGHT_SOCK_ACCEPT) !== 0n) mask |= FD_RIGHT_SOCK;
-  if ((wasiBase & RIGHT_SOCK_SHUTDOWN) !== 0n) mask |= FD_RIGHT_SOCK_SHUTDOWN;
-  return mask;
-}
 
 function wasiRightsToKernelMask(wasiBase: bigint, nodeKind: FileStat["kind"]): bigint {
   if (nodeKind === "socket") return socketWasiRightsToKernelMask(wasiBase);

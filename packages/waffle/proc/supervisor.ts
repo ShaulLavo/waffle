@@ -598,6 +598,8 @@ export class ProcessSupervisor {
     const processKind = checkedProcessKind(spec.processKind);
     if (!admitted && reservation.processIdentity !== undefined)
       throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity");
+    if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
+      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
     const capturedIdentity = admitted
       ? this.admittedIdentity(parentPid, spec, reservation)
       : undefined;
@@ -625,8 +627,18 @@ export class ProcessSupervisor {
     );
     // An admitted child's cells were initialized and published by its directory owner, and
     // may already hold a delivery: adoption takes them unchanged.
-    if (!admitted)
-      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
+    if (!admitted) {
+      initializeSpawnSignals(
+        signalState,
+        parent ? signalMask(parent.signalState) : 0n,
+        {
+          inheritIgnored: spec.exactDescriptors === true,
+          signalMask: spec.signalMask,
+          signalDefault: spec.signalDefault,
+        },
+        parent?.signalState,
+      );
+    }
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
@@ -861,7 +873,7 @@ export class ProcessSupervisor {
       this.options.assertProgramsCoherent?.();
       const executable = await this.options.registry.resolve(
         image.request!.executable,
-        image.request!.cwd,
+        image.request!.unresolvedCwd ? null : image.request!.cwd,
         () => {
           this.options.assertProgramsCoherent?.();
           if (record.result || record.revoked || readOutcome(record.outcome))
@@ -869,6 +881,8 @@ export class ProcessSupervisor {
         },
         image.request!.argv,
         this.options.commandPrograms?.(record.rootPid),
+        image.request!.searchPath,
+        image.request!.cwdContext,
       );
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
@@ -1065,10 +1079,12 @@ export class ProcessSupervisor {
       active();
       const resolved = await this.options.registry.resolve(
         replacement.request.executable,
-        replacement.request.cwd,
+        replacement.request.unresolvedCwd ? null : replacement.request.cwd,
         active,
         replacement.request.argv,
         this.options.commandPrograms?.(record.rootPid),
+        undefined,
+        replacement.request.cwdContext,
       );
       active();
       if (record.processKind === "thread")

@@ -272,6 +272,109 @@ describe("private process authority builtin boundary", () => {
     expect(Object.hasOwn(decoded, "cgroup")).toBe(false);
   });
 
+  test("exact exec never exposes Descriptor or OpenDescription to a guest-replaced Array.prototype.sort", async () => {
+    const built = await Bun.build({
+      entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
+      target: "browser",
+      format: "cjs",
+    });
+    expect(built.success).toBe(true);
+    const context: Record<string, unknown> = {
+      crypto,
+      performance,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MessageChannel,
+      MessagePort,
+      EventTarget,
+      Event,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+    };
+    const modules: Record<string, string> = {};
+    const names: Record<string, string> = {
+      "worker-client.js": "processAPI",
+      "descriptors.js": "descriptorAPI",
+    };
+    for (const output of built.outputs) {
+      const name = names[output.path.split("/").at(-1)!]!;
+      modules[name] =
+        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
+    }
+    const result: unknown = runInNewContext(
+      `
+      const processAPI = ${modules.processAPI};
+      const descriptorAPI = ${modules.descriptorAPI};
+      const nativeSort = Array.prototype.sort;
+      let sortCalls = 0;
+      let sawPrivate = false;
+      Array.prototype.sort = function (compare) {
+        sortCalls++;
+        for (let i = 0; i < this.length; i++) {
+          const item = this[i];
+          if (item && typeof item === "object" && ("descriptor" in item || "description" in item)) {
+            sawPrivate = true;
+          }
+        }
+        return nativeSort.call(this, compare);
+      };
+      // Positive canary proving the observer fires on live Array.prototype.sort.
+      [2, 1].sort((a, b) => a - b);
+      if (sortCalls !== 1) throw Error("missing Array.prototype.sort canary");
+      sortCalls = 0;
+
+      const table = new descriptorAPI.DescriptorTable();
+      const makeStream = (label) => ({
+        kind: "terminal",
+        label,
+        read() { return 0; },
+        write() { return 0; },
+        readiness() { return { readable: true, writable: true, hangup: false }; },
+      });
+      const s0 = makeStream("stdin");
+      const s4 = makeStream("ordinary");
+      const s5 = makeStream("preopen");
+      table.inherit(0, { resource: s0, description: new descriptorAPI.OpenDescription(s0), rightsBase: 7n, rightsInheriting: 0n });
+      table.inherit(4, { resource: s4, description: new descriptorAPI.OpenDescription(s4), rightsBase: 7n, rightsInheriting: 0n });
+      table.restore(5, { resource: s5, description: new descriptorAPI.OpenDescription(s5), rightsBase: 7n, rightsInheriting: 7n, preopen: "/" });
+      const posted = [];
+      const transport = processAPI.createWorkerProcessTransport({ capacity: 4, cwd: "/work" });
+      const client = new processAPI.WorkerProcessClient({
+        transport,
+        descriptors: table,
+        codec: {
+          export(d) { return { kind: "plain", token: d.resource.label }; },
+          import() { throw Error("unused"); },
+          discard() {},
+        },
+        postMessage(message) { posted.push(message); },
+        registerRevocation() { return () => {}; },
+        prepareExec() { return {}; },
+      });
+      client.exec(client.pid, {
+        executable: "/bin/next",
+        argv: ["next"],
+        env: {},
+        cwd: "/work",
+        fds: [],
+        exactDescriptors: true,
+      });
+      const bindings = posted[0].transport.bindings.map((b) => b.fd);
+      JSON.stringify({ sortCalls, sawPrivate, bindings });
+    `,
+      context,
+    );
+    expect(JSON.parse(result as string)).toEqual({
+      sortCalls: 0,
+      sawPrivate: false,
+      bindings: [0, 3, 4],
+    });
+  });
+
   test("descriptor collision rollback and error aggregation ignore replaced Error, AggregateError, iterator, and Math.min", async () => {
     const built = await Bun.build({
       entrypoints: [resolve(root, "core/descriptors.ts")],
@@ -496,6 +599,7 @@ describe("private process authority builtin boundary", () => {
       "typeAliasDoesNotShadow",
       "liveObservationToken",
       "liveObservationIteration",
+      "liveDescriptorEntrySort",
     ])
       expect(rejected.has(name), name).toBe(true);
     for (const name of [

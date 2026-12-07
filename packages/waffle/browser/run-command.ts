@@ -243,16 +243,20 @@ class Command {
     if (!handle || handle.runtime !== this.runtime)
       throw new TypeError("Terminal belongs to another runtime");
     if (handle.isClosed()) throw new Error("Terminal is closed");
-    const lease = (await Promise.race([
-      handle.acquireLease(this.options.programs ?? "byte-backed"),
-      this.abortSetup.promise,
-    ])) as HostTerminalSpawnLease | undefined;
-    if (this.runtime.disposed) {
-      lease?.release();
-      return this.disposed();
-    }
-    if (!lease || this.stopped.aborted) {
-      lease?.release();
+    const leasePromise = handle.acquireLease(
+      this.options.programs ?? "byte-backed",
+    ) as Promise<HostTerminalSpawnLease>;
+    const lease = await Promise.race([leasePromise, this.abortSetup.promise]);
+    if (this.runtime.disposed || !lease || this.stopped.aborted) {
+      if (lease) {
+        lease.release();
+      } else {
+        void leasePromise.then(
+          (late) => late.release(),
+          () => {},
+        );
+      }
+      if (this.runtime.disposed) return this.disposed();
       return null;
     }
     this.terminalLease = lease;
@@ -279,8 +283,11 @@ class Command {
       await this.rejectIfFaulted(lease.broker);
       return result;
     } finally {
-      await this.input?.stop();
-      lease.release();
+      try {
+        await this.input?.stop();
+      } finally {
+        lease.release();
+      }
     }
   }
 

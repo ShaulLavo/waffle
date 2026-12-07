@@ -5,6 +5,7 @@ import {
   type ExistingTarget,
   type MountNode,
   type ResolvePolicy,
+  type RetainedDirRef,
 } from "./engine-helpers.js";
 import { Errno, isVfsErrnoError, VfsErrnoError } from "./errno.js";
 import { readFromRevision } from "./ofd.js";
@@ -48,9 +49,20 @@ export const DEFAULT_EXEC_CALLER: CallerContext = Object.freeze({
   umask: 0,
 });
 
+export interface ResolveExecutableOptions {
+  readonly cwd?: RetainedDirRef;
+  readonly allowRelative?: boolean;
+  readonly followFinal?: boolean;
+}
+
 export interface EngineHostOpsBridge {
   requireRootMount(): MountNode;
-  unconfinedPolicy(root: MountNode, caller: CallerContext, followFinal: boolean): ResolvePolicy;
+  unconfinedPolicy(
+    root: MountNode,
+    caller: CallerContext,
+    followFinal: boolean,
+    cwd?: RetainedDirRef,
+  ): ResolvePolicy;
   resolveExisting(rawPath: Uint8Array, policy: ResolvePolicy): Promise<ExistingTarget>;
   readResolvedLink(target: ExistingTarget, caller: CallerContext): Promise<Uint8Array>;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
@@ -77,20 +89,27 @@ export function resolveExecutablePathOp(
   bridge: EngineHostOpsBridge,
   path: BytePath,
   caller: CallerContext = DEFAULT_EXEC_CALLER,
+  options?: ResolveExecutableOptions,
 ): Promise<ResolvedExecutablePath | undefined> {
   const raw = encodeBytePath(path);
-  if (raw.byteLength === 0 || raw[0] !== 0x2f) {
+  const allowRelative = options?.allowRelative === true || options?.cwd !== undefined;
+  if (raw.byteLength === 0 || (!allowRelative && raw[0] !== 0x2f)) {
     return Promise.reject(
       new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path"),
     );
   }
-  return retryVanishedInode(() => resolveExecutablePathOnce(bridge, raw, caller));
+  const followFinal = options?.followFinal === true;
+  return retryVanishedInode(() =>
+    resolveExecutablePathOnce(bridge, raw, caller, options?.cwd, followFinal),
+  );
 }
 
 async function resolveExecutablePathOnce(
   bridge: EngineHostOpsBridge,
   raw: Uint8Array,
   caller: CallerContext,
+  cwd: RetainedDirRef | undefined,
+  followFinal: boolean,
 ): Promise<ResolvedExecutablePath | undefined> {
   const root = bridge.requireRootMount();
   let finalParent:
@@ -99,7 +118,7 @@ async function resolveExecutablePathOnce(
   let target: ExistingTarget;
   try {
     target = await bridge.resolveExisting(raw, {
-      ...bridge.unconfinedPolicy(root, caller, false),
+      ...bridge.unconfinedPolicy(root, caller, followFinal, cwd),
       onFinalParent: (mount, ino, leaf) => {
         finalParent = { mount, ino, leaf };
       },
