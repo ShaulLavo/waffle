@@ -10,6 +10,7 @@ import {
   typedArrayLength,
 } from "./core.ts";
 export { MessageChannelConstructor } from "./channels.ts";
+export const objectGetOwnPropertyDescriptor = descriptor;
 
 const noArguments: readonly unknown[] = [];
 const hostRealm = globalThis;

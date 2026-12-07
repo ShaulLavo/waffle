@@ -168,3 +168,23 @@ test("releasing a violated join clears and disables a retained attachment sender
   expect(record.pipes.size).toBe(0);
   host.dispose();
 });
+
+test("replayed or withdrawn attachment ids fail immediately instead of parking", async () => {
+  const { host, image } = setup(false);
+  const port = image.channel.attachments;
+  port.postMessage({ type: "attach", id: 1, attachment: { entries: [] } });
+  const first = await host.joins.payload(image.key, 1, true);
+  expect(first).toEqual({ entries: [] });
+  await expect(host.joins.payload(image.key, 1, true)).rejects.toThrow(/attachment protocol/);
+  host.dispose();
+
+  const second = setup(false);
+  second.image.channel.attachments.postMessage({ type: "withdrawn", id: 1 });
+  await until(
+    () => Reflect.get(second.host.joins, "joins").get(second.image.key)?.portThrough === 1,
+  );
+  await expect(second.host.joins.payload(second.image.key, 1, true)).rejects.toThrow(
+    /attachment protocol/,
+  );
+  second.host.dispose();
+});

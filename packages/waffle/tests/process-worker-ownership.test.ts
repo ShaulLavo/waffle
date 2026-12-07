@@ -916,11 +916,14 @@ test("replayed and forged owner requests cannot replace the first child", async 
   // name an id it never published. Each is served as one more request from that guest, as a
   // fresh publication would be; neither may replace the first child or its descriptors.
   const state = new BigInt64Array(channel.lane, 0, 1);
+  const words = new Int32Array(channel.lane);
   const first = Number(Atomics.load(state, 0) >> 8n);
   for (const id of [first, 99]) {
+    Atomics.store(words, 3, id);
     Atomics.store(state, 0, (BigInt(id) << 8n) | 1n);
     Atomics.add(new Int32Array(channel.doorbell), 0, 1);
     Atomics.notify(new Int32Array(channel.doorbell), 0);
+    while ((Atomics.load(state, 0) & 0xffn) !== 3n) await new Promise((r) => setTimeout(r, 1));
     await f.flush();
   }
   expect(f.broker.get(pid)).toBeDefined();

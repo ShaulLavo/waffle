@@ -197,8 +197,8 @@ export class AttachmentJoins {
       return Promise.resolve(stored);
     }
     if (join.abandoned && id <= join.abandoned.attached) return Promise.reject(lost());
-    // The port delivered a later id first: this attachment was never sent.
-    if (join.portThrough > id) {
+    // The port delivered this id (or a later one) already: no attachment can still arrive for it.
+    if (join.portThrough >= id) {
       this.violate(join);
       return Promise.reject(violation(key));
     }
