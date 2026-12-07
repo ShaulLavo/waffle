@@ -8,7 +8,7 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { ownedDatabase } from "../../testing/page-runner/storage-policy.js";
-import { HostDrive } from "../../testing/page-runner/host-drive.js";
+import { HostDrive, type HostRun } from "../../testing/page-runner/host-drive.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
@@ -16,8 +16,10 @@ import type { Observation } from "../../testing/page-runner/ordered-reporter.js"
 import {
   probeDocument,
   runPageSuite,
+  runPageSuiteWith,
   type SuiteAdapter,
 } from "../../testing/page-runner/suite-host.js";
+import { SteppedHost } from "./stepped-host.js";
 import {
   record,
   formatHostError,
@@ -359,10 +361,19 @@ function unitDrive(limits: Budgets = budgets, now = () => performance.now()) {
   const d = new HostDriver(),
     consumers = new HostConsumers(),
     run = new AbortController();
-  const expireRun = () => {
-    if (run.signal.aborted) return;
-    c.fail("run-timeout", "Absolute run deadline");
-    run.abort("run-timeout");
+  const hostRun: HostRun = {
+    decide: () => {
+      if (c.terminal) return c.terminal.kind;
+      c.terminate("run-timeout", "run-timeout");
+      c.fail("run-timeout", "Absolute run deadline");
+      run.abort("run-timeout");
+      return "run-timeout";
+    },
+    conclude: (kind, reason = new Error(kind)) => c.terminate(kind, reason).kind,
+    every: (ms, tick) => {
+      const interval = setInterval(tick, ms);
+      return () => clearInterval(interval);
+    },
   };
   return {
     c,
@@ -381,7 +392,7 @@ function unitDrive(limits: Budgets = budgets, now = () => performance.now()) {
       undefined,
       undefined,
       undefined,
-      expireRun,
+      hostRun,
     ),
   };
 }
@@ -957,6 +968,224 @@ for (const deadline of ["body", "document", "heartbeat", "run"]) {
       expect(d.effects).toEqual([]);
     }));
 }
+/** Rejects with `signal`'s reason once it has aborted. */
+function aborted(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}
+/** Runs the case monitor the run's stepped host holds after its run watchdog. */
+function tickCaseMonitor(host: SteppedHost): void {
+  const [, monitor] = host.ticks;
+  if (!monitor) throw new Error("Missing host case monitor");
+  monitor();
+}
+/**
+ * The run deadline passes inside a host callback, and the callback's next command or the case
+ * monitor sees it first. The run records its own expiry and its abort reason ends the case: no
+ * host command failure, and the verdict delivery the deadline cuts short reports the run's reason.
+ */
+for (const first of ["host command", "case monitor"] as const)
+  test(`a run deadline the ${first} sees first ends the case with the run's reason`, () =>
+    fixture(async (root) => {
+      const clock = { now: 100 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const host = new SteppedHost(),
+        d = new HostDriver();
+      const a = adapter(async (hostCase) => {
+        clock.now += budgets.run + 1;
+        if (first === "host command") return hostCase.script("window.effects.push(1)");
+        tickCaseMonitor(host);
+        return aborted(hostCase.signal);
+      });
+      try {
+        const result = await runPageSuiteWith(a, () => d, options(root), host);
+        expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+          { category: "run-timeout", detail: "Absolute run deadline" },
+          { category: "host", detail: "run-timeout" },
+        ]);
+        expect(d.effects).toEqual([]);
+      } finally {
+        now.mockRestore();
+      }
+    }));
+/** The failures a run recorded, without their group fields. */
+function failureList(result: { failures: readonly { category: string; detail: string }[] }) {
+  return result.failures.map(({ category, detail }) => ({ category, detail }));
+}
+/**
+ * The run deadline passes inside a dispatched keypress. Both the dispatch and the press see the
+ * run's abort; neither is a command failure, and the run records only its own expiry.
+ */
+test("a run deadline that passes during a dispatched keypress records no command failure", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    d.press = async (_key, control) => {
+      await control.dispatch(async () => {
+        clock.now += budgets.run + 1;
+        host.tick();
+        control.signal.throwIfAborted();
+      });
+    };
+    const a = adapter(async (hostCase) => {
+      await hostCase.press("Enter");
+      return true;
+    });
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "run-timeout", detail: "Absolute run deadline" },
+        { category: "host", detail: "run-timeout" },
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  }));
+/**
+ * When a keypress timer capped by the absolute run deadline fires before the watchdog ticks, the
+ * run records only `run-timeout` with confirmed driver cleanup. A shorter operation deadline that
+ * fires before the run deadline still records a `host-command` timeout.
+ */
+function captureNextTimeout(expectedMs: number, controlled: AbortSignal) {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let captured = false;
+  const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+    if (!captured && ms === expectedMs) {
+      captured = true;
+      return controlled;
+    }
+    return realTimeout(ms);
+  });
+  return { spy, captured: () => captured };
+}
+for (const kind of ["run-capped", "operation-only"] as const)
+  test(`a keypress timer expiry (${kind}) attributes the deadline without misclassifying the run`, () =>
+    fixture(async (root) => {
+      const clock = { now: 100 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const expectedMs = kind === "run-capped" ? 5_000 : 1_000;
+      const controlled = new AbortController();
+      const timeoutError = new DOMException("The operation timed out.", "TimeoutError");
+      let capture: ReturnType<typeof captureNextTimeout> | undefined;
+      const host = new SteppedHost(),
+        d = new HostDriver();
+      let observed: { aborted: boolean; reason: unknown } | undefined;
+      d.press = async (_key, control) => {
+        await control.dispatch(async () => {
+          clock.now += expectedMs + 1;
+          controlled.abort(timeoutError);
+          observed = { aborted: control.signal.aborted, reason: control.signal.reason };
+          control.signal.throwIfAborted();
+        });
+      };
+      const a = adapter(async (hostCase) => {
+        // Arm immediately before `press` so `admit`'s own timeout is never captured instead.
+        capture = captureNextTimeout(expectedMs, controlled.signal);
+        await hostCase.press("Enter");
+        return true;
+      });
+      a.budgets = () => ({
+        ...budgets,
+        run: 5_000,
+        case: 10_000,
+        caseDocument: 10_000,
+        group: 10_000,
+        heartbeat: 10_000,
+        ...(kind === "operation-only" ? { operation: 1_000 } : {}),
+      });
+      try {
+        const result = await runPageSuiteWith(a, () => d, options(root), host);
+        expect(capture?.captured()).toBe(true);
+        expect(observed?.aborted).toBe(true);
+        expect(observed?.reason).toBe(timeoutError);
+        expect(result.cleanup.session.status).toBe("confirmed");
+        if (kind === "run-capped") {
+          expect(failureList(result)).toEqual([
+            { category: "run-timeout", detail: "Absolute run deadline" },
+            { category: "host", detail: "run-timeout" },
+          ]);
+          expect(d.uncertain).toBe(false);
+        } else {
+          expect(
+            result.failures.some(
+              (failure) =>
+                failure.category === "host-command" &&
+                failure.detail.includes("The operation timed out."),
+            ),
+          ).toBe(true);
+          expect(result.failures.some((failure) => failure.category === "run-timeout")).toBe(false);
+        }
+      } finally {
+        capture?.spy.mockRestore();
+        now.mockRestore();
+      }
+    }));
+/**
+ * A latched `result-timeout` on a hosted case still runs its read-only liveness probe through
+ * `HostDrive.transport` so a healthy driver records `result-timeout` rather than `driver-lost`.
+ */
+test("a latched result deadline still probes a healthy hosted document as responsive", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    const send = Reflect.get(d, "send").bind(d) as (body: Body) => Promise<void>;
+    Reflect.set(d, "send", async (body: Body) => {
+      if (body.kind === "case-end") {
+        clock.now += 101;
+        host.tick();
+      }
+      return send(body);
+    });
+    const a = adapter(async () => true);
+    a.resultWaitMs = 100;
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "result-timeout", detail: "result-timeout" },
+        { category: "host", detail: "Error: result-timeout" },
+      ]);
+      expect(d.uncertain).toBe(false);
+      expect(d.stopCalls).toBe(1);
+    } finally {
+      now.mockRestore();
+    }
+  }));
+/**
+ * The page's heartbeat expires inside a host callback and the case monitor sees it first; later
+ * the run deadline passes too and every poller ticks. The heartbeat is the run's one outcome: no
+ * run expiry follows, the liveness probe it starts records nothing more, and the case ends on it.
+ */
+test("a heartbeat expiry the case monitor sees is the run's only outcome", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    const a = adapter(async (hostCase) => {
+      clock.now = 1_101;
+      tickCaseMonitor(host);
+      clock.now = 5_101;
+      host.tick();
+      return aborted(hostCase.signal);
+    });
+    a.budgets = () => ({ ...budgets, case: 2_000 });
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "heartbeat-lost", detail: "Host case infrastructure deadline" },
+        { category: "host", detail: "Error: heartbeat-lost" },
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 test("allocation accepts the same 900-character prefix bound as ownedDatabase", () =>
   fixture(async (root) => {
     const prefix = "x".repeat(900),

@@ -487,7 +487,6 @@ async function parkedClose(k: Awaited<ReturnType<typeof kernel>>) {
   const slow = {
     mountId: "slow",
     inode: 1n,
-    ptyHandle: undefined,
     close: async () => {
       entered.resolve();
       await closing.promise;

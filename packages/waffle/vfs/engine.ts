@@ -8,7 +8,6 @@ import {
   validateEntryName,
   type ParsedBytePath,
 } from "./bytes.js";
-import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
   applySymlinkTarget,
   assertDirectoryCreatable,
@@ -1472,20 +1471,14 @@ export class VfsEngine {
       options,
       caller: policy.caller,
     });
-    const isDevice = target.inode.kind === "device";
-
-    // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
+    // Pin mount and inode refs BEFORE awaiting async getattr or serialized O_TRUNC.
     this.retainMountRef(target.mount.id);
-    let ptyHandle: DevfsPtyHandle | undefined;
     let inodeRetained = false;
     try {
       retainWalkedInode(target.mount.driver, target.inode.ino);
       inodeRetained = true;
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino));
-      }
-      if (isDevice && target.mount.driver instanceof DevfsDriver) {
-        ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
       }
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino);
@@ -1501,7 +1494,6 @@ export class VfsEngine {
       flags: target.mount.flags,
       inode: target.inode.ino,
       options,
-      ptyHandle,
     });
     const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
     const needsTruncate = Boolean(
@@ -1593,7 +1585,7 @@ export class VfsEngine {
       getMount: (mountId) => this.mounts.get(mountId) ?? this.detachedMounts.get(mountId),
       retainMountRef: (mountId) => this.retainMountRef(mountId),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
-      createOfd: (mount, inode, options, caller, ptyHandle) =>
+      createOfd: (mount, inode, options, caller) =>
         createOpenFileHandle(
           this.ofdHost(),
           buildSharedOfdState({
@@ -1604,7 +1596,6 @@ export class VfsEngine {
             flags: mount.flags,
             inode,
             options,
-            ptyHandle,
           }),
           caller,
         ),

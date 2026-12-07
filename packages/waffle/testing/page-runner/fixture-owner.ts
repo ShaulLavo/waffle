@@ -89,7 +89,7 @@ export class FixtureOwner {
   readonly closed = this.done.promise;
   constructor(
     readonly declaration: FixtureDeclaration,
-    private readonly fail: (detail: string) => void = () => {},
+    private readonly fail: (detail: string, cause?: unknown) => void = () => {},
     private readonly host: FixtureHost = processHost,
   ) {
     this.fixture = declaration.create();
@@ -115,7 +115,7 @@ export class FixtureOwner {
       },
       (error: unknown) => {
         this.startupSettled = true;
-        this.fail(formatHostError(error));
+        this.fail(formatHostError(error), error);
       },
     );
     return this.startup;
@@ -148,14 +148,14 @@ export class FixtureOwner {
     const settled = operation.then(
       () => {},
       (error: unknown) => {
-        this.fail(formatHostError(error));
+        this.fail(formatHostError(error), error);
       },
     );
     this.pending.set(settled, path);
     void settled.then(() => this.pending.delete(settled));
     return operation;
   }
-  revoke(reason: string): void {
+  revoke(reason: unknown): void {
     this.revoked = true;
     this.controller.abort(reason);
   }

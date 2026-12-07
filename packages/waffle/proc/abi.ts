@@ -19,6 +19,7 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
   typedArraySet,
+  typedArraySubarray,
   reflectApply,
   SetConstructor,
   setHas,
@@ -38,7 +39,14 @@ import {
 } from "../core/descriptors.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
-import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
+import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
+import {
+  TERMIOS_BYTES,
+  TTY_OPEN_FLAGS_MASK,
+  TtyIoctl,
+  TtyOpenFlag,
+  WINSIZE_BYTES,
+} from "./tty/table.js";
 import { readOutcome, waitStatus } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
@@ -126,6 +134,9 @@ export interface ProcessService {
   getpgid?(callerPid: number, pid: number): number;
   getsid?(callerPid: number, pid: number): number;
   killGroup?(callerPid: number, pgid: number, signal: number): number;
+  /** Owner-backed TTY open operations. */
+  ttyOpenpt?(callerPid: number, flags: number): TtyEndpoint;
+  ttyOpenPeer?(callerPid: number, masterEndpointId: number, flags: number): TtyEndpoint;
   accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
   accessTake?(pid: number, request: number): number;
   accessCancel?(pid: number, request: number): number;
@@ -166,8 +177,9 @@ export interface ProcessABIOptions {
   pipeCapacity?: number;
   /** Workers inject broker-owned endpoints; the default is an in-process controller. */
   createPipe?(): readonly [Stream, Stream];
-  /** Workers inject broker-owned PTY endpoints; the default uses in-process pipe controllers. */
-  createPty?(cols: number, rows: number): readonly [Stream, Stream];
+  /** Optional direct TTY open overrides (e.g. for in-process unit tests). */
+  ttyOpenpt?(flags: number): TtyEndpoint;
+  ttyOpenPeer?(master: TtyEndpoint, flags: number): TtyEndpoint;
   /** One shared readiness sequence. Publishers increment and notify after publishing state. */
   wake?: Int32Array;
   /** Synchronous wait hook, primarily for embedders and deterministic tests. poll and blocking wait_job call it. */
@@ -260,6 +272,36 @@ function validWakeWord(word: Int32Array | undefined): Int32Array | undefined {
     : undefined;
 }
 
+function ttyIoctlOutputLength(req: number): number {
+  if (req === TtyIoctl.TCGETS) return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCGWINSZ) return WINSIZE_BYTES;
+  if (
+    req === TtyIoctl.TIOCGPGRP ||
+    req === TtyIoctl.TIOCGSID ||
+    req === TtyIoctl.TIOCGPTN ||
+    req === TtyIoctl.FIONREAD
+  )
+    return 4;
+  return 0;
+}
+
+function ttyIoctlInputLength(req: number): number {
+  if (req === TtyIoctl.TCSETS || req === TtyIoctl.TCSETSW || req === TtyIoctl.TCSETSF)
+    return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCSWINSZ) return WINSIZE_BYTES;
+  return 0;
+}
+
+function isTtyIntArgIoctl(req: number): boolean {
+  return (
+    req === TtyIoctl.TIOCSCTTY ||
+    req === TtyIoctl.TIOCNOTTY ||
+    req === TtyIoctl.TCFLSH ||
+    req === TtyIoctl.TCSBRK ||
+    req === TtyIoctl.TCXONC
+  );
+}
+
 /** Guest adapter for the runtime_proc WASM namespace. Only poll, blocking wait_job, and
  * bounded regular-file RPCs on direct-disabled backends wait. FileSystem supplies immediate
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
@@ -295,9 +337,10 @@ export class ProcessABI {
       job_of: (pid) => this.result(() => options.service.jobOf(pid === 0 ? options.pid : pid!)),
       pipe: (ptr) => this.result(() => this.pipe(ptr!, 0)),
       pipe2: (ptr, flags) => this.result(() => this.pipe(ptr!, flags!)),
-      pty_open: (cols, rows, ptr) => this.result(() => this.ptyOpen(cols!, rows!, ptr!)),
-      pty_resize: (fd, cols, rows) => this.result(() => this.ptyResize(fd!, cols!, rows!)),
-      pty_size: (fd, ptr) => this.result(() => this.ptySize(fd!, ptr!)),
+      tty_openpt: (flags, outFd) => this.result(() => this.ttyOpenpt(flags!, outFd!)),
+      tty_open_peer: (masterFd, flags, outFd) =>
+        this.result(() => this.ttyOpenPeer(masterFd!, flags!, outFd!)),
+      tty_ioctl: (fd, request, argPtr) => this.result(() => this.ttyIoctl(fd!, request!, argPtr!)),
       dup: (fd) => options.descriptors.dup(fd! >>> 0),
       fd_dup: (fd, target, flags) => this.result(() => this.fdDup(fd!, target!, flags!)),
       fd_cloexec: (fd, mode) => this.result(() => this.fdCloexec(fd!, mode!)),
@@ -720,69 +763,104 @@ export class ProcessABI {
     const err = descriptors.setCloexec(fd >>> 0, mode === 1);
     return err === 0 ? 0 : -err;
   }
-  private ptyOpen(cols: number, rows: number, ptr: number): number {
-    validatePtyDimensions(cols, rows);
-    this.span(ptr, 8);
-    const endpoints = this.options.createPty?.(cols, rows) ?? this.localPty(cols, rows);
-    let master: number | undefined, slave: number | undefined;
+  private installTtyDescriptor(endpoint: TtyEndpoint, flags: number): number {
     try {
-      master = this.options.descriptors.open(endpoints[0], PTY_RIGHTS, 0n);
-      slave = this.options.descriptors.open(endpoints[1], PTY_RIGHTS, 0n);
-      const output = this.view(ptr, 8);
-      dataViewSetUint32(output, 0, master, true);
-      dataViewSetUint32(output, 4, slave, true);
+      return this.options.descriptors.add(describeResource(endpoint), {
+        rightsBase: PTY_RIGHTS,
+        rightsInheriting: 0n,
+        cloexec: (flags & TtyOpenFlag.CLOEXEC) !== 0,
+      });
+    } catch (error) {
+      endpoint.close();
+      throw error;
+    }
+  }
+  private ttyOpenpt(flags: number, outPtr: number): number {
+    if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
+    this.span(outPtr, 4);
+    const endpoint =
+      this.options.ttyOpenpt?.(flags) ?? this.options.service.ttyOpenpt?.(this.options.pid, flags);
+    if (!endpoint) return -NOSYS;
+    let fd: number | undefined;
+    try {
+      fd = this.installTtyDescriptor(endpoint, flags);
+      dataViewSetUint32(this.view(outPtr, 4), 0, fd, true);
       return 0;
     } catch (error) {
-      if (master !== undefined) this.options.descriptors.close(master);
-      else endpoints[0].close?.();
-      if (slave !== undefined) this.options.descriptors.close(slave);
-      else endpoints[1].close?.();
+      if (fd !== undefined) this.options.descriptors.close(fd);
       throw error;
     }
   }
-  private ptyEndpoint(fd: number): PtyEndpoint {
+  private ttyOpenPeer(masterFd: number, flags: number, outPtr: number): number {
+    if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
+    this.span(outPtr, 4);
+    const master = this.ttyEndpoint(masterFd);
+    // Defer controlling-terminal acquisition until descriptor installation succeeds.
+    const openFlags = flags | TtyOpenFlag.NOCTTY;
+    const peer =
+      this.options.ttyOpenPeer?.(master, openFlags) ??
+      this.options.service.ttyOpenPeer?.(this.options.pid, master.endpointId, openFlags);
+    if (!peer) return -NOSYS;
+    let fd: number | undefined;
+    try {
+      fd = this.installTtyDescriptor(peer, flags);
+      dataViewSetUint32(this.view(outPtr, 4), 0, fd, true);
+      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
+      return 0;
+    } catch (error) {
+      if (fd !== undefined) this.options.descriptors.close(fd);
+      throw error;
+    }
+  }
+  private ttyEndpoint(fd: number): TtyEndpoint {
     const entry = this.options.descriptors.get(fd >>> 0);
     if (!entry) throw new ProcessError(ProcessErrno.BADF, `missing descriptor ${fd}`);
-    if (!isInstance(entry.resource, PtyEndpoint))
-      throw new ProcessError(ProcessErrno.NOTTY, `descriptor ${fd} is not a pty`);
+    if (!isInstance(entry.resource, TtyEndpoint))
+      throw new ProcessError(ProcessErrno.NOTTY, `descriptor ${fd} is not a tty`);
     return entry.resource;
   }
-  private ptyResize(fd: number, cols: number, rows: number): number {
-    validatePtyDimensions(cols, rows);
-    this.ptyEndpoint(fd).resize(cols, rows);
-    return 0;
-  }
-  private ptySize(fd: number, ptr: number): number {
-    this.span(ptr, 12);
-    const size = this.ptyEndpoint(fd).size();
-    const output = this.view(ptr, 12);
-    dataViewSetUint32(output, 0, size.cols, true);
-    dataViewSetUint32(output, 4, size.rows, true);
-    dataViewSetUint32(output, 8, size.seq, true);
-    return 0;
-  }
-  private localPty(cols: number, rows: number): readonly [PtyEndpoint, PtyEndpoint] {
-    const geometry = allocatePtyGeometry(cols, rows);
-    const input = this.localPipeEndpoints();
-    const slaveIn = input[0];
-    const masterOut = input[1];
-    let masterIn: PipeEndpoint | undefined;
-    let slaveOut: PipeEndpoint | undefined;
-    try {
-      const output = this.localPipeEndpoints();
-      masterIn = output[0];
-      slaveOut = output[1];
-      return [
-        new PtyEndpoint("master", masterIn, masterOut, geometry),
-        new PtyEndpoint("slave", slaveIn, slaveOut, geometry),
-      ];
-    } catch (error) {
-      slaveIn.close();
-      masterOut.close();
-      masterIn?.close();
-      slaveOut?.close();
-      throw error;
+  private ttyIoctl(fd: number, request: number, argPtr: number): number {
+    const endpoint = this.ttyEndpoint(fd);
+    const req = request >>> 0;
+    const outLen = ttyIoctlOutputLength(req);
+    if (outLen !== 0) {
+      this.span(argPtr, outLen);
+      const reply = endpoint.ioctl(req, 0);
+      if (reply.result < 0) return reply.result;
+      if (typedArrayByteLength(reply.payload) < outLen) return -29;
+      typedArraySet(this.span(argPtr, outLen), typedArraySubarray(reply.payload, 0, outLen));
+      return 0;
     }
+    const inLen = ttyIoctlInputLength(req);
+    if (inLen !== 0) {
+      const payload = new Uint8ArrayConstructor(this.span(argPtr, inLen));
+      return endpoint.ioctl(req, 0, payload).result;
+    }
+    if (req === TtyIoctl.TIOCSPGRP || req === TtyIoctl.TIOCSPTLCK) {
+      const value = dataViewGetUint32(this.view(argPtr, 4), 0, true) | 0;
+      return endpoint.ioctl(req, value).result;
+    }
+    if (req === TtyIoctl.TIOCGPTPEER) {
+      const flags = argPtr | 0;
+      if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
+      const cell = endpoint.allocatePeerFdflags(flags);
+      // Defer controlling-terminal acquisition until descriptor installation succeeds.
+      const reply = endpoint.ioctl(req, flags | TtyOpenFlag.NOCTTY);
+      if (reply.result < 0) return reply.result;
+      const info = decodeTtyEndpointReply(reply.payload);
+      let peer: TtyEndpoint;
+      try {
+        peer = endpoint.wrapPeer(info, flags, cell);
+      } catch (error) {
+        endpoint.closePeer(info.endpointId);
+        throw error;
+      }
+      const fd = this.installTtyDescriptor(peer, flags);
+      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
+      return fd;
+    }
+    if (isTtyIntArgIoctl(req)) return endpoint.ioctl(req, argPtr | 0).result;
+    return -ProcessErrno.NOTTY;
   }
   private localPipeEndpoints(): readonly [PipeEndpoint, PipeEndpoint] {
     const controller = new PipeController({

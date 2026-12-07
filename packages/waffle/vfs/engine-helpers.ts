@@ -1,5 +1,4 @@
 import { joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
-import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
@@ -130,7 +129,6 @@ export interface WasiEngineHost {
     inode: InodeId,
     options: OpenOptions,
     caller: CallerContext,
-    ptyHandle?: DevfsPtyHandle,
   ): VfsOpenFile;
   emitMutation(event: MutationWatchEvent): void;
   runMutation<T>(fn: () => Promise<T>): Promise<T>;
@@ -344,7 +342,6 @@ export function buildSharedOfdState(params: {
   readonly flags: MountFlags;
   readonly inode: InodeId;
   readonly options: OpenOptions;
-  readonly ptyHandle: DevfsPtyHandle | undefined;
 }): SharedOfdState {
   return {
     id: params.id,
@@ -358,12 +355,10 @@ export function buildSharedOfdState(params: {
     access: params.options.access,
     append: Boolean(params.options.append),
     syncOnWrite: Boolean(params.options.sync),
-    ptyHandle: params.ptyHandle,
     offset: 0n,
     refs: 1,
     inFlightOps: 0,
     closingFinal: false,
-    ptyClosePromise: undefined,
     finalReleaseDone: false,
     cursorChain: Promise.resolve(),
   };
@@ -662,23 +657,15 @@ function accessMaskFor(access: OpenOptions["access"]): number {
 }
 
 /** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
-/** Retain the inode and optional devfs PTY resource when reopening an existing open file. */
+/** Retain the inode when reopening an existing open file. */
 export async function retainReopenResources(
   mount: MountNode,
   inode: InodeRecord,
-  caller: CallerContext,
   releaseMount: () => Promise<void>,
-): Promise<DevfsPtyHandle | undefined> {
-  let inodeRetained = false;
+): Promise<void> {
   try {
     mount.driver.retainOpen(inode.ino);
-    inodeRetained = true;
-    if (inode.kind === "device" && mount.driver instanceof DevfsDriver) {
-      return await mount.driver.openDeviceResource(caller, inode.ino);
-    }
-    return undefined;
   } catch (err) {
-    if (inodeRetained) mount.driver.releaseOpen(inode.ino);
     await releaseMount();
     throw err;
   }

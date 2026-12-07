@@ -1,6 +1,6 @@
 import { OpenDescription } from "../core/descriptors.js";
-import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
-import { isInstance } from "./intrinsics.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
+import { isInstance, isSharedArrayBuffer, sharedArrayBufferByteLength } from "./intrinsics.ts";
 import { allocatePipeBuffer } from "./pipe/control.js";
 import {
   PipeController,
@@ -16,12 +16,8 @@ import {
   type PipeReservation,
   type PipeSharedHandle,
 } from "./pipes.js";
-import {
-  PtyEndpoint,
-  allocatePtyGeometry,
-  attachPtyEndpoint,
-  type PtyEndpointHandle,
-} from "./pty.js";
+import { TtyEndpoint, type TtyEndpointTransport } from "./tty/endpoint.js";
+import type { TtyRole } from "./tty/table.js";
 import {
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -32,20 +28,30 @@ export interface WorkerPipeDescriptorToken {
   kind: "pipe";
   endpoint: PipeEndpointHandle;
 }
-export interface WorkerPtyDescriptorToken extends PtyEndpointHandle {
-  kind: "pty";
+export interface WorkerTtyDescriptorToken extends BootstrapClaimed {
+  kind: "tty";
+  slot: number;
+  generation: number;
+  endpointId: number;
+  role: TtyRole;
+  fdflags: SharedArrayBuffer;
+  transferId?: number;
 }
 export function isWorkerPipeDescriptorToken(token: unknown): token is WorkerPipeDescriptorToken {
   return typeof token === "object" && token !== null && "kind" in token && token.kind === "pipe";
 }
-export function isWorkerPtyDescriptorToken(token: unknown): token is WorkerPtyDescriptorToken {
-  return typeof token === "object" && token !== null && "kind" in token && token.kind === "pty";
+export function isWorkerTtyDescriptorToken(token: unknown): token is WorkerTtyDescriptorToken {
+  return typeof token === "object" && token !== null && "kind" in token && token.kind === "tty";
 }
 export interface WorkerPipeCodecOptions extends Pick<PipeOptions, "allocateShared"> {
   /** Filesystem and terminal resources remain owned by their own transfer adapters. */
   fallback?: WorkerDescriptorCodec;
   /** Controller imports register the shared pipe with their one responsive relay owner. */
   onPipe?(handle: PipeEndpointHandle): void;
+  /** Guest-side TTY transport used to wrap inherited TTY tokens into local `TtyEndpoint` proxies. */
+  ttyTransport?: TtyEndpointTransport | (() => TtyEndpointTransport);
+  /** Page-side rollback hook releasing an unadopted TTY transfer hold on discard. */
+  onReleaseTtyTransfer?(transferId: number): void;
 }
 
 /** An endpoint token transfers its retained lifetime, rather than cloning a new reference on
@@ -54,11 +60,16 @@ export interface WorkerPipeCodecOptions extends Pick<PipeOptions, "allocateShare
 export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): WorkerDescriptorCodec {
   return {
     export(descriptor, pid): unknown {
-      // Exec keeps its pid, so forProcess describes the source's own endpoint without a new
-      // reference; the page retains the successor's reference before the exec commits.
-      if (isInstance(descriptor.resource, PtyEndpoint)) {
-        const endpoint = descriptor.resource.forProcess(pid);
-        return { kind: "pty", ...endpoint.handle() } satisfies WorkerPtyDescriptorToken;
+      if (isInstance(descriptor.resource, TtyEndpoint)) {
+        const tty = descriptor.resource;
+        return {
+          kind: "tty",
+          slot: tty.slot,
+          generation: tty.generation,
+          endpointId: tty.endpointId,
+          role: tty.role,
+          fdflags: tty.fdflagsBuffer,
+        } satisfies WorkerTtyDescriptorToken;
       }
       if (!isInstance(descriptor.resource, PipeEndpoint)) {
         if (options.fallback) return options.fallback.export(descriptor, pid);
@@ -68,16 +79,45 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       return { kind: "pipe", endpoint: endpoint.handle() } satisfies WorkerPipeDescriptorToken;
     },
     import(token, pid): OpenDescription {
-      if (isWorkerPtyDescriptorToken(token)) {
-        if (token.read.pid !== pid || token.write.pid !== pid)
-          throw new TypeError("pty descriptor belongs to another process");
-        // A retired image's token reaches neither the relay owner nor the pipe.
+      if (isWorkerTtyDescriptorToken(token)) {
         requireBootstrapClaim(token);
-        requireBootstrapClaim(token.read);
-        requireBootstrapClaim(token.write);
-        options.onPipe?.(token.read);
-        options.onPipe?.(token.write);
-        const endpoint = attachPtyEndpoint(token, options);
+        if (
+          (token.role !== "master" && token.role !== "slave") ||
+          !isSharedArrayBuffer(token.fdflags) ||
+          sharedArrayBufferByteLength(token.fdflags) !== 4
+        ) {
+          throw new TypeError("invalid tty descriptor token");
+        }
+        if (!options.ttyTransport) {
+          let closed = false;
+          const release = () => {
+            if (closed) return;
+            closed = true;
+            if (token.transferId !== undefined) options.onReleaseTtyTransfer?.(token.transferId);
+          };
+          return new OpenDescription(
+            {
+              kind: "terminal",
+              read: () => 0,
+              write: () => 0,
+              readiness: () => ({ readable: false, writable: false, hangup: false }),
+              close: release,
+            },
+            release,
+          );
+        }
+        const transport =
+          typeof options.ttyTransport === "function"
+            ? options.ttyTransport()
+            : options.ttyTransport;
+        const endpoint = new TtyEndpoint(
+          token.slot,
+          token.generation,
+          token.endpointId,
+          token.role,
+          transport,
+          token.fdflags,
+        );
         return new OpenDescription(endpoint, () => endpoint.close());
       }
       if (!isWorkerPipeDescriptorToken(token)) {
@@ -92,12 +132,8 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       return new OpenDescription(endpoint, () => endpoint.close());
     },
     discard(token): void {
-      if (isWorkerPtyDescriptorToken(token)) {
-        try {
-          attachPipeEndpoint(token.read, options).close();
-        } finally {
-          attachPipeEndpoint(token.write, options).close();
-        }
+      if (isWorkerTtyDescriptorToken(token)) {
+        if (token.transferId !== undefined) options.onReleaseTtyTransfer?.(token.transferId);
         return;
       }
       if (isWorkerPipeDescriptorToken(token)) attachPipeEndpoint(token.endpoint, options).close();
@@ -109,25 +145,14 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
 
 /**
  * Exec admission, on the page: retain an independent successor reference to the source's pipe
- * or PTY end that `token` describes, so the source can dispose its table before the successor
- * starts. Returns the successor's token, or `undefined` for a non-pipe token.
+ * end that `token` describes, so the source can dispose its table before the successor starts.
+ * Returns the successor's token, or `undefined` for a non-pipe token.
  */
 export function retainSuccessorToken(
   token: unknown,
   pid: number,
   options: Pick<PipeOptions, "allocateShared">,
-): WorkerPipeDescriptorToken | WorkerPtyDescriptorToken | undefined {
-  if (isWorkerPtyDescriptorToken(token)) {
-    if (token.read.pid !== pid || token.write.pid !== pid)
-      throw new TypeError("pty descriptor belongs to another process");
-    if (token.role !== "master" && token.role !== "slave")
-      throw new TypeError("invalid pty endpoint role");
-    // Attaching borrows the source's references; only retainSuccessor takes new ones.
-    const read = attachPipeEndpoint(token.read, options);
-    const write = attachPipeEndpoint(token.write, options);
-    const source = new PtyEndpoint(token.role, read, write, token.geometry);
-    return { kind: "pty", ...source.retainSuccessor().handle() };
-  }
+): WorkerPipeDescriptorToken | undefined {
   if (!isWorkerPipeDescriptorToken(token)) return undefined;
   if (token.endpoint.pid !== pid) throw new TypeError("pipe descriptor belongs to another process");
   const endpoint = attachPipeEndpoint(token.endpoint, options).retainSuccessor();
@@ -174,8 +199,13 @@ export class WorkerPipeHost {
   }
   codec(
     fallback: WorkerDescriptorCodec | undefined = this.options.fallback,
+    ttyTransport?: TtyEndpointTransport | (() => TtyEndpointTransport),
   ): WorkerDescriptorCodec {
-    return createWorkerPipeCodec({ fallback, allocateShared: this.options.allocateShared });
+    return createWorkerPipeCodec({
+      fallback,
+      allocateShared: this.options.allocateShared,
+      ...(ttyTransport ? { ttyTransport } : {}),
+    });
   }
   createPipe(): readonly [PipeEndpoint, PipeEndpoint] {
     const controller = new PipeController({
@@ -197,29 +227,6 @@ export class WorkerPipeHost {
       reader?.close();
       writer?.close();
       controller.dispose();
-      throw error;
-    }
-  }
-  createPty(cols: number, rows: number): readonly [PtyEndpoint, PtyEndpoint] {
-    const geometry = allocatePtyGeometry(cols, rows, this.options.allocateShared);
-    const input = this.createPipe();
-    const slaveIn = input[0];
-    const masterOut = input[1];
-    let masterIn: PipeEndpoint | undefined;
-    let slaveOut: PipeEndpoint | undefined;
-    try {
-      const output = this.createPipe();
-      masterIn = output[0];
-      slaveOut = output[1];
-      return [
-        new PtyEndpoint("master", masterIn, masterOut, geometry),
-        new PtyEndpoint("slave", slaveIn, slaveOut, geometry),
-      ];
-    } catch (error) {
-      slaveIn.close();
-      masterOut.close();
-      masterIn?.close();
-      slaveOut?.close();
       throw error;
     }
   }
@@ -245,6 +252,8 @@ export interface WorkerPipeBrokerOptions extends Pick<
     register(root: number, pipe: PipeSharedHandle): void;
     retire(root: number, id: string): void;
   };
+  /** Releases an unadopted TTY transfer hold when a token is discarded or a page proxy closes. */
+  onReleaseTtyTransfer?(transferId: number): void;
 }
 interface AttachedPipe {
   readonly controller: PipeController;
@@ -320,6 +329,7 @@ export class WorkerPipeBroker {
       onPipe: (handle) => {
         this.attach(handle, root);
       },
+      onReleaseTtyTransfer: this.options.onReleaseTtyTransfer,
     });
   }
   pump(): void {

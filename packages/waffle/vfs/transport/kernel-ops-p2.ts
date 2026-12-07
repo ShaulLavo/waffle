@@ -2,20 +2,17 @@ import type { VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   CanonicalOfd,
-  FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SOCK,
   FD_RIGHT_WRITE,
-  KernelPtyEndpoint,
   PollEvent,
   SCM_MAX_FD,
   UnixSocketEndpoint,
   pollDescriptors,
   type KernelProcessTable,
   type PollTarget,
-  type TermiosState,
 } from "../kernel/index.js";
 import type { CallerContext } from "../types.js";
 import {
@@ -23,7 +20,6 @@ import {
   FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
   OpenFlagBit,
-  PtyIoctlCmd,
   SockFlagBit,
   VfsOpcode,
   type LaneView,
@@ -60,44 +56,7 @@ function requireSocketOfd(ofd: CanonicalOfd): UnixSocketEndpoint {
   return ofd.resource.socket;
 }
 
-function requirePtyEndpoint(ofd: CanonicalOfd): KernelPtyEndpoint {
-  if (ofd.resource.kind === "vfs" && ofd.resource.file.ptyHandle instanceof KernelPtyEndpoint) {
-    return ofd.resource.file.ptyHandle;
-  }
-  throw new VfsErrnoError(Errno.ENOTTY, "Descriptor is not a terminal");
-}
-
-function encodeTermios(t: TermiosState, dst: Uint8Array): number {
-  const view = new DataView(dst.buffer, dst.byteOffset, 24);
-  view.setUint32(0, t.iflag >>> 0, true);
-  view.setUint32(4, t.oflag >>> 0, true);
-  view.setUint32(8, t.cflag >>> 0, true);
-  view.setUint32(12, t.lflag >>> 0, true);
-  dst[16] = t.vintr & 0xff;
-  dst[17] = t.vquit & 0xff;
-  dst[18] = t.verase & 0xff;
-  dst[19] = t.veof & 0xff;
-  dst[20] = t.vsusp & 0xff;
-  return 21;
-}
-
-function decodeTermios(src: Uint8Array): TermiosState {
-  if (src.byteLength < 21) throw new VfsErrnoError(Errno.EINVAL, "Truncated termios payload");
-  const view = new DataView(src.buffer, src.byteOffset, 21);
-  return {
-    iflag: view.getUint32(0, true),
-    oflag: view.getUint32(4, true),
-    cflag: view.getUint32(8, true),
-    lflag: view.getUint32(12, true),
-    vintr: src[16]!,
-    vquit: src[17]!,
-    verase: src[18]!,
-    veof: src[19]!,
-    vsusp: src[20]!,
-  };
-}
-
-/** Dispatch Phase 2 canonical K5–K9 opcodes (`dup2`, `fcntl`, `chdir`/`getcwd`, `pipe`, `poll`, `AF_UNIX`, `pty ioctl`). */
+/** Dispatch Phase 2 canonical opcodes (`dup2`, `fcntl`, `chdir`/`getcwd`, `poll`, `AF_UNIX`). */
 export async function dispatchPhase2Op(
   host: Phase2DispatchHost,
   pid: number,
@@ -155,9 +114,6 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.SOCK_SHUTDOWN:
       await handleSockShutdown(host, pid, req);
-      return true;
-    case VfsOpcode.PTY_IOCTL:
-      handlePtyIoctl(host, pid, req);
       return true;
     default:
       return false;
@@ -627,67 +583,6 @@ async function handleSockShutdown(
   const sock = requireSocketOfd(entry.ofd);
   await sock.shutdown(Number(req.arg1));
   host.finishOk(0n, 0);
-}
-
-function handlePtyIoctl(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_IOCTL);
-  const pty = requirePtyEndpoint(entry.ofd);
-  const cmd = req.flags;
-  const dst = host.getPayloadView();
-
-  if (cmd === PtyIoctlCmd.TCGETS) {
-    const len = encodeTermios(pty.pair.getTermios(), dst);
-    host.finishOk(0n, len);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TCSETS) {
-    pty.pair.setTermios(decodeTermios(req.payload));
-    host.finishOk(0n, 0);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCGWINSZ) {
-    const view = new DataView(dst.buffer, dst.byteOffset, 8);
-    view.setUint32(0, pty.pair.winsize.rows, true);
-    view.setUint32(4, pty.pair.winsize.cols, true);
-    host.finishOk(0n, 8);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCSWINSZ) {
-    pty.pair.setWinsize({ rows: Number(req.arg1), cols: Number(req.arg2) });
-    host.finishOk(0n, 0);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCGPGRP) {
-    const ctty = host.processTable.getControllingPtyId(pid);
-    if (pty.pair.sessionId === 0 || (pty.role === "slave" && ctty !== pty.id)) {
-      throw new VfsErrnoError(Errno.ENOTTY, "Terminal is not controlling terminal");
-    }
-    host.finishOk(BigInt(pty.pair.foregroundPgid), 0);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCSPGRP) {
-    const ctty = host.processTable.getControllingPtyId(pid);
-    if (pty.role === "slave" && ctty !== pty.id) {
-      throw new VfsErrnoError(Errno.ENOTTY, "Descriptor is not process controlling terminal");
-    }
-    host.processTable.setForegroundProcessGroup(pid, pty.id, Number(req.arg1));
-    host.finishOk(0n, 0);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCGPTN) {
-    host.finishOk(BigInt(pty.id), 0);
-    return;
-  }
-  if (cmd === PtyIoctlCmd.TIOCSCTTY) {
-    if (pty.role !== "slave") {
-      throw new VfsErrnoError(Errno.EINVAL, "TIOCSCTTY requires a slave PTY descriptor");
-    }
-    host.processTable.setControllingTerminal(pid, pty.id);
-    host.finishOk(0n, 0);
-    return;
-  }
-  throw new VfsErrnoError(Errno.ENOTTY, `Unsupported PTY ioctl ${cmd}`);
 }
 
 export function createPhase2HostAdapter(

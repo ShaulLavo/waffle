@@ -1,7 +1,6 @@
 export {
   CanonicalOfd,
   FD_FLAG_CLOEXEC,
-  FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
@@ -23,7 +22,6 @@ export {
   type ProcessFdEntry,
 } from "./ofd.js";
 export { KernelProcessTable, type EnterForkChildResult } from "./process-table.js";
-export { KernelPtyEndpoint, TermiosLFlag, type TermiosState } from "./pty.js";
 export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
 export {
   PinWordRegistry,

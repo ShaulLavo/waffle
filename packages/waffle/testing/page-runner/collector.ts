@@ -109,6 +109,8 @@ export type FixtureAdmission = Readonly<{
   caseId: string;
   deadline: number;
 }>;
+/** How a run ended: its terminal kind and the reason its work stops with. */
+export type Terminal = { readonly kind: string; readonly reason: unknown };
 export class Collector {
   readonly diagnostics = new StallDiagnostics();
   private bootstrapArrivals = new WeakSet<DocumentState>();
@@ -379,6 +381,11 @@ export class Collector {
   active: DocumentState | undefined;
   runComplete = false;
   remaining: StorageEntry[] | null = null;
+  /**
+   * The run's terminal outcome: the first expiry or interruption that ended it, and the reason
+   * its work stops with. Set once; every failure recorder consults it.
+   */
+  terminal: Terminal | undefined;
   constructor(
     readonly run: string,
     readonly required: string[],
@@ -389,7 +396,17 @@ export class Collector {
     exactInventory(required, required);
     for (const id of required) this.outcomes[id] = { status: "pending" };
   }
-  fail(category: string, detail: string, state = this.active): void {
+  /** Latches the run's terminal outcome once and returns the first one latched. */
+  terminate(kind: string, reason: unknown): Terminal {
+    return (this.terminal ??= Object.freeze({ kind, reason }));
+  }
+  /** Whether `cause` is the run's terminal reason: a consequence of its end, not a new failure. */
+  consequence(cause: unknown): boolean {
+    return this.terminal !== undefined && cause === this.terminal.reason;
+  }
+  /** Records a failure, unless `cause` shows it is a consequence of the run's terminal outcome. */
+  fail(category: string, detail: string, state = this.active, cause?: unknown): void {
+    if (cause !== undefined && this.consequence(cause)) return;
     this.diagnostics.freeze("collector-failure");
     this.cancel();
     const document =

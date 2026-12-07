@@ -1,4 +1,4 @@
-import { expect, type afterEach } from "bun:test";
+import { expect, type afterEach, type beforeEach } from "bun:test";
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper.js";
 import { AGAIN } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
@@ -7,19 +7,61 @@ import type { FetchCommand, FetchMessage } from "./loopback-fetch-worker.js";
 export const encode = (text: string) => new TextEncoder().encode(text);
 export const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 /**
- * Loopback fetch pairs for one test file. Call once at the top of the file: every pair's Workers,
- * helpers and namespace close after each test. Bun loads this module once per process, so a hook
- * registered as it loads would run only in the first test file that imports it.
+ * Loopback fetch pairs for one test file. Call once at the top of the file, then call the returned
+ * scope binder inside each test so every pair's Workers, helpers and namespace belong to that
+ * test's scope and close after it. Bun loads this module once per process, so hooks registered as
+ * it loads would run only in the first test file that imports it.
  */
-export function loopbackFetchPairs(register: typeof afterEach) {
-  const teardown = new Set<() => void>();
-  register(() => {
-    for (const close of teardown) close();
+export function loopbackFetchPairs(before: typeof beforeEach, after: typeof afterEach) {
+  let active: TestScope | undefined;
+  before(() => {
+    const previous = active;
+    active = new TestScope();
+    previous?.close();
   });
-  return (fetchRequest?: NetFetch, host?: string) => pair(teardown, fetchRequest, host);
+  after(() => {
+    const scope = active;
+    active = undefined;
+    scope?.close();
+  });
+  return () => {
+    const scope = active;
+    return (fetchRequest?: NetFetch, host?: string) => {
+      if (!scope || scope.ended) return Promise.reject(Error(ENDED_BEFORE_START));
+      return pair(scope, fetchRequest, host);
+    };
+  };
 }
+function runAll(steps: readonly (() => void)[]): void {
+  let firstError: unknown;
+  let failed = false;
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) {
+        firstError = error;
+        failed = true;
+      }
+    }
+  }
+  if (failed) throw firstError;
+}
+/** What one test's pairs hold open. Setup still pending when its test ends opens nothing more. */
+class TestScope {
+  readonly teardown = new Set<() => void>();
+  ended = false;
+
+  close(): void {
+    this.ended = true;
+    const steps = Array.from(this.teardown).reverse();
+    this.teardown.clear();
+    runAll(steps);
+  }
+}
+const ENDED_BEFORE_START = "The test ended before its loopback pair started";
 function peer(
-  teardown: Set<() => void>,
+  { teardown }: TestScope,
   namespace: NetNamespace,
   fetchRequest: NetFetch = async () => {
     throw Error("Outbound denied");
@@ -27,10 +69,18 @@ function peer(
 ) {
   const ring = createRing();
   const helper = new NetHelper(ring, fetchRequest, {}, namespace);
-  const worker = new Worker(new URL("./loopback-fetch-worker.ts", import.meta.url), {
-    type: "module",
-  });
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL("./loopback-fetch-worker.ts", import.meta.url), {
+      type: "module",
+    });
+  } catch (error) {
+    helper.dispose();
+    throw error;
+  }
   const ready = Promise.withResolvers<void>();
+  // Observe rejections up front so teardown of a partially built pair cannot emit an unhandled rejection.
+  ready.promise.catch(() => {});
   const pending = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>();
   let next = 0;
   worker.onmessage = ({ data }: MessageEvent<FetchMessage>) => {
@@ -47,10 +97,16 @@ function peer(
     for (const call of pending.values()) call.reject(failure);
     pending.clear();
   };
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     teardown.delete(close);
-    worker.terminate();
-    helper.dispose();
+    const error = Error(ENDED_BEFORE_START);
+    ready.reject(error);
+    for (const call of pending.values()) call.reject(error);
+    pending.clear();
+    runAll([() => worker.terminate(), () => helper.dispose()]);
   };
   teardown.add(close);
   worker.postMessage({ ring });
@@ -121,17 +177,28 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch, host?: string) {
+async function pair(scope: TestScope, fetchRequest?: NetFetch, host?: string) {
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
   const namespace = await NetNamespace.create();
-  const server = peer(teardown, namespace);
-  const client = peer(teardown, namespace, fetchRequest);
+  if (scope.ended) {
+    namespace.dispose();
+    throw Error(ENDED_BEFORE_START);
+  }
+  const { teardown } = scope;
+  let disposed = false;
   const closeNamespace = () => {
+    if (disposed) return;
+    disposed = true;
     teardown.delete(closeNamespace);
     namespace.dispose();
   };
   teardown.add(closeNamespace);
+  const server = peer(scope, namespace);
+  const client = peer(scope, namespace, fetchRequest);
   await Promise.all([server.ready, client.ready]);
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
   const listener = await handle(server, { op: "listen", port: 32216, host });
+  if (scope.ended) throw Error(ENDED_BEFORE_START);
   expect(listener).toBeGreaterThan(0);
   return { server, client, listener, url: "http://localhost:32216" };
 }
