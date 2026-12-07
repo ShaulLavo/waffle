@@ -190,39 +190,60 @@ function isStagingLockFree(lockPath: string): boolean {
   return probe.status === 0;
 }
 
+function cleanStagingEntry(cacheDir: string, entry: string): void {
+  if (entry.endsWith(".lock")) {
+    const lockPath = resolve(cacheDir, entry);
+    const dirPath = lockPath.slice(0, -".lock".length);
+    if (!existsSync(dirPath) && isStagingLockFree(lockPath)) rmSync(lockPath, { force: true });
+    return;
+  }
+  const stagingPath = resolve(cacheDir, entry);
+  const lockPath = `${stagingPath}.lock`;
+  if (!isStagingLockFree(lockPath)) return;
+  rmSync(stagingPath, { recursive: true, force: true });
+  rmSync(lockPath, { force: true });
+}
+
 function cleanStaleStaging(cacheDir: string, prefix: string): void {
   if (!existsSync(cacheDir)) return;
   for (const entry of readdirSync(cacheDir)) {
     if (!entry.startsWith(prefix)) continue;
-    if (entry.endsWith(".lock")) {
-      const lockPath = resolve(cacheDir, entry);
-      const dirPath = lockPath.slice(0, -".lock".length);
-      if (!existsSync(dirPath) && isStagingLockFree(lockPath)) {
-        rmSync(lockPath, { force: true });
-      }
-      continue;
-    }
-    const stagingPath = resolve(cacheDir, entry);
-    const lockPath = `${stagingPath}.lock`;
-    if (!isStagingLockFree(lockPath)) continue;
-    rmSync(stagingPath, { recursive: true, force: true });
-    rmSync(lockPath, { force: true });
+    cleanStagingEntry(cacheDir, entry);
   }
+}
+
+function verifyAdjacentReceiptIfPresent(sysroot: string, identity: string): boolean {
+  const adjacentReceipt = resolve(dirname(sysroot), "recipe.sha256");
+  if (!existsSync(adjacentReceipt)) return false;
+  if (readFileSync(adjacentReceipt, "utf8") !== identity) {
+    throw new Error(`Incomplete patched libc cache: ${sysroot}`);
+  }
+  return true;
 }
 
 function verifyOverrideSysroot(sysroot: string, identity: string): void {
   const innerReceipt = resolve(sysroot, "recipe.sha256");
-  const adjacentReceipt = resolve(dirname(sysroot), "recipe.sha256");
   const hasInner = existsSync(innerReceipt);
-  const hasAdjacent = existsSync(adjacentReceipt);
+  const hasAdjacent = verifyAdjacentReceiptIfPresent(sysroot, identity);
   if (!hasInner && !hasAdjacent) {
     throw new Error(`Unverified patched libc output: ${sysroot}`);
   }
-  const innerValid = !hasInner || readFileSync(innerReceipt, "utf8") === identity;
-  const adjacentValid = !hasAdjacent || readFileSync(adjacentReceipt, "utf8") === identity;
-  if (!innerValid || !adjacentValid || !hasSysrootOutputs(sysroot)) {
+  if (hasInner && readFileSync(innerReceipt, "utf8") !== identity) {
     throw new Error(`Incomplete patched libc cache: ${sysroot}`);
   }
+  if (!hasSysrootOutputs(sysroot)) {
+    throw new Error(`Incomplete patched libc cache: ${sysroot}`);
+  }
+}
+
+function usesCanonicalLayout(recipe: WasiBuildRecipe): boolean {
+  if (recipe.sysroot === undefined) return true;
+  const canonical = wasiBuildConfiguration({
+    root: recipe.root,
+    waffle: recipe.waffle,
+    env: recipe.env,
+  }).sysroot;
+  return resolve(recipe.sysroot) === canonical;
 }
 
 function buildIntoStaging(
@@ -256,6 +277,8 @@ function prepareOverrideSysroot(
     cleanStaleStaging(parentDir, prefix);
     return;
   }
+  // Reject a mismatched adjacent receipt before building, matching the warm verification contract.
+  verifyAdjacentReceiptIfPresent(config.sysroot, config.identity);
   mkdirSync(parentDir, { recursive: true });
   cleanStaleStaging(parentDir, prefix);
   const stagingSysroot = resolve(parentDir, `${prefix}${process.pid}`);
@@ -281,8 +304,11 @@ function prepareOverrideSysroot(
 function prepareSysroot(recipe: WasiBuildRecipe) {
   const root = resolve(recipe.root);
   const env = recipeEnvironment(recipe);
-  const config = wasiBuildConfiguration(recipe);
-  if (recipe.sysroot !== undefined) {
+  const canonical = usesCanonicalLayout(recipe);
+  const config = wasiBuildConfiguration(
+    canonical ? { root: recipe.root, waffle: recipe.waffle, env: recipe.env } : recipe,
+  );
+  if (!canonical) {
     prepareOverrideSysroot(root, env, config);
     return;
   }
@@ -326,8 +352,8 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
 
 export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] {
   const root = resolve(recipe.root);
-  if (recipe.sysroot !== undefined) {
-    const sysroot = resolve(recipe.sysroot);
+  if (!usesCanonicalLayout(recipe)) {
+    const sysroot = resolve(recipe.sysroot!);
     const parent = dirname(sysroot);
     mkdirSync(parent, { recursive: true });
     return [

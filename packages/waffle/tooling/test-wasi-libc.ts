@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -107,14 +100,41 @@ export async function runLibcPhases(options: {
   readonly signal: AbortSignal;
   readonly setup: () => Promise<void>;
   readonly verify: () => Promise<void>;
-  readonly publishCache: () => void;
+  readonly publishCache: () => Promise<void>;
 }): Promise<void> {
   options.signal.throwIfAborted();
   await options.setup();
   options.signal.throwIfAborted();
   await options.verify();
   options.signal.throwIfAborted();
-  options.publishCache();
+  await options.publishCache();
+  options.signal.throwIfAborted();
+}
+
+export async function publishFixtureCacheStaged(options: {
+  readonly sourceDir: string;
+  readonly cacheDir: string;
+  readonly files: readonly string[];
+  readonly signal: AbortSignal;
+  readonly copyEntry?: (src: string, dst: string) => Promise<void>;
+}): Promise<void> {
+  options.signal.throwIfAborted();
+  const staging = `${options.cacheDir}.staging.${process.pid}`;
+  const copyFn = options.copyEntry ?? copyFile;
+  await rm(staging, { recursive: true, force: true });
+  await mkdir(staging, { recursive: true });
+  try {
+    for (const name of options.files) {
+      options.signal.throwIfAborted();
+      await copyFn(join(options.sourceDir, name), join(staging, name));
+    }
+    // Yield once so a queued SIGTERM/SIGINT delivered during the last copy is observed before rename.
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    options.signal.throwIfAborted();
+    await rename(staging, options.cacheDir);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
 }
 
 type ToolOp =
@@ -935,6 +955,144 @@ async function runCommandHarnessProof(
   );
 }
 
+const commandCwdGuests = [
+  "command-cwd-c.wasm",
+  "command-cwd-c-opt.wasm",
+  "command-cwd-rust.wasm",
+  "command-cwd-rust-opt.wasm",
+] as const;
+
+async function verifyCommandHarnessGuests(): Promise<void> {
+  for (const guest of commandCwdGuests) {
+    await runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
+    await runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
+  }
+}
+
+async function runHostVerification(): Promise<void> {
+  await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
+  const tasks: (() => Promise<void>)[] = [
+    () =>
+      run(
+        [
+          "bun",
+          "test",
+          "./tests/wasi-libc.test.ts",
+          "./tests/preview1-socket-libc.test.ts",
+          "./tests/signal-libc.test.ts",
+          "./tests/posix-modes-libc.test.ts",
+        ],
+        { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+      ),
+    () => runNativeSignalCases(),
+    () => runSteppedResetHandler(join(fixtures, "signal-guest.wasm")),
+    () => runAbortGuest(join(fixtures, "abort-guest.wasm")),
+    () =>
+      run([
+        process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+        "run",
+        "--dir",
+        `${root}::/`,
+        join(fixtures, "patched.wasm"),
+      ]),
+    () =>
+      // A second stock host proves that the patch adds no Waffle-only import requirement.
+      run([
+        "node",
+        "--disable-warning=ExperimentalWarning",
+        join(repo, "tests/fixtures/preopen-node-host.ts"),
+        join(fixtures, "patched.wasm"),
+        root,
+      ]),
+    () =>
+      run([
+        "node",
+        "--disable-warning=ExperimentalWarning",
+        join(repo, "tests/fixtures/wasi-command-host.ts"),
+        join(fixtures, "wasi-command-guest.wasm"),
+        root,
+      ]),
+    () => runProcessFixtures(),
+    () => verifySplitLtoSjljFixtures(),
+    () => runNativeComparedOracles(),
+    verifyCommandHarnessGuests,
+  ];
+  await runBounded(tasks, 4);
+}
+
+async function runVerificationPhase(): Promise<void> {
+  await runBounded(
+    [
+      runHostVerification,
+      () =>
+        run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
+          ...process.env,
+          WAFFLE_LIBC_FIXTURES: fixtures,
+          WASI_LIBC_SCRATCH_ROOT: scratch,
+        }),
+      () =>
+        run(
+          [
+            "bun",
+            join(repo, "tests/posix-modes-browser-runner.ts"),
+            "chromium",
+            "firefox",
+            "webkit",
+          ],
+          { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
+        ),
+      runLibcFixtureBrowserRunner,
+    ],
+    4,
+  );
+}
+
+async function runSetupPhase(): Promise<void> {
+  verifyWasiCommandStartupInventory(monorepoRoot);
+  if (fixtures === root) await buildFixtures();
+  else console.log(`Using cached wasi-libc fixtures: ${fixtures}`);
+  await runOwnedToolOp({
+    kind: "verify-inventory",
+    artifacts: [
+      { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c.wasm") },
+      { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c-opt.wasm") },
+      {
+        routeId: "waffle-proof-rust-command-cwd",
+        wasmPath: join(fixtures, "command-cwd-rust.wasm"),
+      },
+      {
+        routeId: "waffle-proof-rust-command-cwd",
+        wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
+      },
+      { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
+      { routeId: "waffle-proof-c-posix-modes", wasmPath: join(fixtures, "posix-modes.wasm") },
+      {
+        routeId: "waffle-libc-posix-wiring-fixture",
+        wasmPath: join(fixtures, "libc-posix-wiring.wasm"),
+      },
+      { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
+      {
+        routeId: "waffle-libc-cloexec-stock-control",
+        wasmPath: join(fixtures, "libc-cloexec-stock.wasm"),
+      },
+      { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
+      { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
+      { routeId: "waffle-command-abi-probe", wasmPath: join(fixtures, "wasi-command-guest.wasm") },
+      { routeId: "waffle-signal-guest", wasmPath: join(fixtures, "signal-guest.wasm") },
+      { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
+      { routeId: "waffle-abort-command", wasmPath: join(fixtures, "abort-command.wasm") },
+    ],
+    sdk,
+  });
+  // Populate shared scratch fixture files before starting parallel verification readers.
+  writeFileSync(join(root, "fixture"), "fixture");
+  writeFileSync(join(root, "rel.txt"), "root-decoy");
+  mkdirSync(join(root, "forged"), { recursive: true });
+  writeFileSync(join(root, "forged/rel.txt"), "forged-decoy");
+  mkdirSync(join(root, "workspace/深"), { recursive: true });
+  writeFileSync(join(root, "workspace/深/rel.txt"), "deep-node");
+}
+
 async function runMain(): Promise<void> {
   root = mkdtempSync(join(scratch, "waffle-preopen-test-"));
   temporary = join(root, "tmp");
@@ -980,168 +1138,16 @@ async function runMain(): Promise<void> {
   try {
     await runLibcPhases({
       signal: controller.signal,
-      setup: async () => {
-        verifyWasiCommandStartupInventory(monorepoRoot);
-        if (fixtures === root) await buildFixtures();
-        else console.log(`Using cached wasi-libc fixtures: ${fixtures}`);
-        await runOwnedToolOp({
-          kind: "verify-inventory",
-          artifacts: [
-            {
-              routeId: "waffle-proof-c-command-cwd",
-              wasmPath: join(fixtures, "command-cwd-c.wasm"),
-            },
-            {
-              routeId: "waffle-proof-c-command-cwd",
-              wasmPath: join(fixtures, "command-cwd-c-opt.wasm"),
-            },
-            {
-              routeId: "waffle-proof-rust-command-cwd",
-              wasmPath: join(fixtures, "command-cwd-rust.wasm"),
-            },
-            {
-              routeId: "waffle-proof-rust-command-cwd",
-              wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
-            },
-            { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
-            { routeId: "waffle-proof-c-posix-modes", wasmPath: join(fixtures, "posix-modes.wasm") },
-            {
-              routeId: "waffle-libc-posix-wiring-fixture",
-              wasmPath: join(fixtures, "libc-posix-wiring.wasm"),
-            },
-            { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
-            {
-              routeId: "waffle-libc-cloexec-stock-control",
-              wasmPath: join(fixtures, "libc-cloexec-stock.wasm"),
-            },
-            { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "patched.wasm") },
-            { routeId: "waffle-preopen-guest", wasmPath: join(fixtures, "stock.wasm") },
-            {
-              routeId: "waffle-command-abi-probe",
-              wasmPath: join(fixtures, "wasi-command-guest.wasm"),
-            },
-            { routeId: "waffle-signal-guest", wasmPath: join(fixtures, "signal-guest.wasm") },
-            { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
-            { routeId: "waffle-abort-command", wasmPath: join(fixtures, "abort-command.wasm") },
-          ],
-          sdk,
+      setup: runSetupPhase,
+      verify: runVerificationPhase,
+      publishCache: async () => {
+        if (!cache || fixtures !== root) return;
+        await publishFixtureCacheStaged({
+          sourceDir: root,
+          cacheDir: cache,
+          files: fixtureNames,
+          signal: controller.signal,
         });
-        // Populate shared scratch fixture files before starting parallel verification readers.
-        writeFileSync(join(root, "fixture"), "fixture");
-        writeFileSync(join(root, "rel.txt"), "root-decoy");
-        mkdirSync(join(root, "forged"), { recursive: true });
-        writeFileSync(join(root, "forged/rel.txt"), "forged-decoy");
-        mkdirSync(join(root, "workspace/深"), { recursive: true });
-        writeFileSync(join(root, "workspace/深/rel.txt"), "deep-node");
-      },
-      verify: async () => {
-        const hostVerification = async (): Promise<void> => {
-          await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
-          await runBounded(
-            [
-              () =>
-                run(
-                  [
-                    "bun",
-                    "test",
-                    "./tests/wasi-libc.test.ts",
-                    "./tests/preview1-socket-libc.test.ts",
-                    "./tests/signal-libc.test.ts",
-                    "./tests/posix-modes-libc.test.ts",
-                  ],
-                  {
-                    ...process.env,
-                    WAFFLE_LIBC_FIXTURES: fixtures,
-                    WASI_LIBC_SCRATCH_ROOT: scratch,
-                  },
-                ),
-              () => runNativeSignalCases(),
-              () => runSteppedResetHandler(join(fixtures, "signal-guest.wasm")),
-              () => runAbortGuest(join(fixtures, "abort-guest.wasm")),
-              () =>
-                run([
-                  process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
-                  "run",
-                  "--dir",
-                  `${root}::/`,
-                  join(fixtures, "patched.wasm"),
-                ]),
-              () =>
-                // A second stock host proves that the patch adds no Waffle-only import requirement.
-                run([
-                  "node",
-                  "--disable-warning=ExperimentalWarning",
-                  join(repo, "tests/fixtures/preopen-node-host.ts"),
-                  join(fixtures, "patched.wasm"),
-                  root,
-                ]),
-              () =>
-                run([
-                  "node",
-                  "--disable-warning=ExperimentalWarning",
-                  join(repo, "tests/fixtures/wasi-command-host.ts"),
-                  join(fixtures, "wasi-command-guest.wasm"),
-                  root,
-                ]),
-              () => runProcessFixtures(),
-              () => verifySplitLtoSjljFixtures(),
-              () => runNativeComparedOracles(),
-              async () => {
-                for (const guest of [
-                  "command-cwd-c.wasm",
-                  "command-cwd-c-opt.wasm",
-                  "command-cwd-rust.wasm",
-                  "command-cwd-rust-opt.wasm",
-                ]) {
-                  await runCommandHarnessProof(
-                    join(fixtures, guest),
-                    root,
-                    "/workspace/深",
-                    undefined,
-                  );
-                  await runCommandHarnessProof(
-                    join(fixtures, guest),
-                    root,
-                    "/workspace/深",
-                    "/forged",
-                  );
-                }
-              },
-            ],
-            4,
-          );
-        };
-
-        await runBounded(
-          [
-            hostVerification,
-            () =>
-              run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
-                ...process.env,
-                WAFFLE_LIBC_FIXTURES: fixtures,
-                WASI_LIBC_SCRATCH_ROOT: scratch,
-              }),
-            () =>
-              run(
-                [
-                  "bun",
-                  join(repo, "tests/posix-modes-browser-runner.ts"),
-                  "chromium",
-                  "firefox",
-                  "webkit",
-                ],
-                { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
-              ),
-            runLibcFixtureBrowserRunner,
-          ],
-          4,
-        );
-      },
-      publishCache: () => {
-        if (cache && fixtures === root) {
-          mkdirSync(cache);
-          for (const name of fixtureNames) copyFileSync(join(root, name), join(cache, name));
-        }
       },
     });
   } finally {

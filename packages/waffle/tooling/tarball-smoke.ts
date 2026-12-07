@@ -65,6 +65,50 @@ async function runPhaseTask(
   }
 }
 
+async function executeTarballPhase(
+  phase: readonly ((signal: AbortSignal) => Promise<void>)[],
+  controller: AbortController,
+): Promise<{ readonly cleanupFailed: boolean }> {
+  controller.signal.throwIfAborted();
+  let firstError: unknown;
+  let hasError = false;
+  const recordError = (error: unknown) => {
+    if (hasError) return;
+    hasError = true;
+    firstError = error;
+  };
+  const settled = await Promise.allSettled(
+    phase.map((task) => runPhaseTask(task, controller, recordError)),
+  );
+  const cleanupFailed = settled.some(
+    (result) => result.status === "rejected" && result.reason instanceof CommandCleanupError,
+  );
+  if (hasError) {
+    throw Object.assign(new Error("phase failed"), { cause: firstError, cleanupFailed });
+  }
+  controller.signal.throwIfAborted();
+  return { cleanupFailed };
+}
+
+async function finishTarballScratch(
+  scratch: string,
+  safeToRemove: boolean,
+  options: {
+    removeScratch?: (path: string) => Promise<void>;
+    onRetained?: (path: string) => void;
+  },
+): Promise<void> {
+  if (safeToRemove) {
+    const remove = options.removeScratch ?? ((path) => rm(path, { recursive: true, force: true }));
+    await remove(scratch);
+    return;
+  }
+  const report =
+    options.onRetained ??
+    ((path) => console.error(`Cleanup did not finish; retained scratch: ${path}`));
+  report(scratch);
+}
+
 export async function runTarballPhases(
   scratch: string,
   phases: readonly (readonly ((signal: AbortSignal) => Promise<void>)[])[],
@@ -81,44 +125,31 @@ export async function runTarballPhases(
   if (external?.aborted) controller.abort(external.reason);
   else external?.addEventListener("abort", onExternalAbort, { once: true });
   let safeToRemove = (options.retirementConfirmed ?? confirmsRetirement)();
+  let phaseError: unknown;
+  let hasPhaseError = false;
   try {
     for (const phase of phases) {
-      controller.signal.throwIfAborted();
-      let firstError: unknown;
-      let hasError = false;
-      const recordError = (error: unknown) => {
-        if (hasError) return;
-        hasError = true;
-        firstError = error;
-      };
-      const settled = await Promise.allSettled(
-        phase.map((task) => runPhaseTask(task, controller, recordError)),
-      );
-      if (
-        settled.some(
-          (result) => result.status === "rejected" && result.reason instanceof CommandCleanupError,
-        )
-      ) {
-        safeToRemove = false;
-      }
-      if (hasError) throw firstError;
-      controller.signal.throwIfAborted();
+      const outcome = await executeTarballPhase(phase, controller);
+      if (outcome.cleanupFailed) safeToRemove = false;
     }
     controller.signal.throwIfAborted();
-    return { removed: safeToRemove };
-  } finally {
-    external?.removeEventListener("abort", onExternalAbort);
-    if (safeToRemove) {
-      const remove =
-        options.removeScratch ?? ((path) => rm(path, { recursive: true, force: true }));
-      await remove(scratch);
+  } catch (error) {
+    hasPhaseError = true;
+    if (error instanceof Error && "cleanupFailed" in error) {
+      if ((error as { cleanupFailed?: boolean }).cleanupFailed) safeToRemove = false;
+      phaseError = error.cause;
     } else {
-      const report =
-        options.onRetained ??
-        ((path) => console.error(`Cleanup did not finish; retained scratch: ${path}`));
-      report(scratch);
+      phaseError = error;
     }
   }
+  try {
+    await finishTarballScratch(scratch, safeToRemove, options);
+  } finally {
+    external?.removeEventListener("abort", onExternalAbort);
+  }
+  if (hasPhaseError) throw phaseError;
+  controller.signal.throwIfAborted();
+  return { removed: safeToRemove };
 }
 
 async function packRuntime(archiveDirectory: string, signal: AbortSignal): Promise<string> {

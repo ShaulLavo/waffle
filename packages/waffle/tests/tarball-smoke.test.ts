@@ -204,6 +204,31 @@ test("runTarballPhases stops before and after phases when an external signal abo
   }
 });
 
+test("runTarballPhases rejects if an external signal aborts during final scratch removal", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-cleanup-abort-"));
+  const abortController = new AbortController();
+  const reason = new Error("SIGTERM during scratch cleanup");
+  let removed = false;
+  try {
+    const caught = await captureRejection(
+      runTarballPhases(scratch, [[async () => {}]], {
+        signal: abortController.signal,
+        retirementConfirmed: () => true,
+        removeScratch: async (path) => {
+          abortController.abort(reason);
+          await rm(path, { recursive: true, force: true });
+          removed = true;
+        },
+      }),
+    );
+    expect(caught).toBe(reason);
+    expect(removed).toBe(true);
+    expect(existsSync(scratch)).toBe(false);
+  } finally {
+    if (existsSync(scratch)) await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 test("runTarballPhases retains scratch under a real nested owner via default confirmsRetirement", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-nested-"));
   try {
