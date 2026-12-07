@@ -425,23 +425,25 @@ test("a launched child's pipe ring and receipt-bound lifetime are charged on the
   `);
 }, 30_000);
 
-test("a grandchild keeps the page charge after its parent is reaped", async () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  const worker = JSON.stringify(
-    new URL("./fixtures/inherited-backing-worker.ts", import.meta.url).href,
-  );
+async function compileInheritedBackingProgram(): Promise<string> {
   const compiler = await wabt();
   const module = compiler.parseWat(
     "inherited-backing.wat",
     '(module (memory (export "memory") 1 1) (func (export "_start")))',
   );
-  let program: string;
   try {
-    program = JSON.stringify(Array.from(module.toBinary({}).buffer));
+    return JSON.stringify(Array.from(module.toBinary({}).buffer));
   } finally {
     module.destroy();
   }
-  runScript(`
+}
+
+function inheritedBackingScript(program: string, body: string): string {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const worker = JSON.stringify(
+    new URL("./fixtures/inherited-backing-worker.ts", import.meta.url).href,
+  );
+  return `
     import assert from "node:assert/strict";
     import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
     import {DescriptorTable} from ${url("../core/descriptors.ts")};
@@ -491,6 +493,22 @@ test("a grandchild keeps the page charge after its parent is reaped", async () =
         return {id,pid};
       }
 
+      ${body}
+    } finally {
+      Atomics.store(markers,2,1);
+      Atomics.notify(markers,2);
+      descriptors.dispose();
+      await runtime.dispose();
+    }
+  `;
+}
+
+test("a grandchild keeps the page charge after its parent is reaped", async () => {
+  const program = await compileInheritedBackingProgram();
+  runScript(
+    inheritedBackingScript(
+      program,
+      `
       const child=await launchChild();
       await service.admitted(child.pid);
       assert.deepEqual(await supervisor.waitForExit(root.pid,child.pid),{kind:"exited",code:0,status:0});
@@ -512,13 +530,91 @@ test("a grandchild keeps the page charge after its parent is reaped", async () =
         await Bun.sleep(2);
       }
       assert.equal(Atomics.load(markers,3),42);
-    } finally {
-      Atomics.store(markers,2,1);
-      Atomics.notify(markers,2);
-      descriptors.dispose();
-      await runtime.dispose();
-    }
-  `);
+      `,
+    ),
+  );
+}, 30_000);
+
+test("a grandchild retains inherited page charges after its root image and parent settle until it stops", async () => {
+  const program = await compileInheritedBackingProgram();
+  runScript(
+    inheritedBackingScript(
+      program,
+      `
+      const ownerHost=Reflect.get(Reflect.get(broker,"owners"),"host");
+      const ownerBackings=Reflect.get(ownerHost,"ownerBackings");
+      const pageSent=Reflect.get(ownerHost,"pageSent");
+
+      function imageKeyFor(pid) {
+        for (const [key,backing] of ownerBackings) {
+          if ("registration" in backing && backing.registration.type==="image" && backing.registration.pid===pid)
+            return key;
+        }
+        return undefined;
+      }
+
+      async function waitFor(predicate,what) {
+        const deadline=performance.now()+10_000;
+        while (!predicate()) {
+          if (performance.now()>=deadline) throw new Error(what);
+          await Bun.sleep(2);
+        }
+      }
+
+      const child=await launchChild();
+      await service.admitted(child.pid);
+      const rootImageKey=imageKeyFor(root.pid);
+      assert.ok(rootImageKey!==undefined,"root image is registered");
+
+      await waitFor(
+        ()=>Atomics.load(markers,0)>child.pid&&Atomics.load(markers,1)===42,
+        "grandchild did not start and read probe",
+      );
+      const grandchildPid=Atomics.load(markers,0);
+      await waitFor(()=>imageKeyFor(grandchildPid)!==undefined,"grandchild image did not register");
+      const grandchildImageKey=imageKeyFor(grandchildPid);
+
+      // Retire the original parent image and wait for both parent and intermediate child to settle.
+      ownerHost.retireImage(rootImageKey);
+      assert.deepEqual(await supervisor.waitForExit(root.pid,child.pid),{kind:"exited",code:0,status:0});
+      supervisor.reap(root.pid,child.pid);
+      await waitFor(
+        ()=>!ownerBackings.has(rootImageKey)&&!pageSent.has(rootImageKey)&&imageKeyFor(child.pid)===undefined&&
+            !broker.transportFor(child.pid)&&!broker.workerMemory().some((entry)=>entry.pid===child.pid),
+        "root image and intermediate child did not settle",
+      );
+      assert.equal(ownerBackings.has(grandchildImageKey),true);
+
+      await collectGarbage();
+      assert.equal(holders.get(child.id)?.chargedBytes,256,"grandchild must keep inherited page charge");
+
+      const grandchildExit=Promise.withResolvers();
+      const stopObserving=supervisor.onChildExit((event)=>{
+        if (event.pid===grandchildPid) grandchildExit.resolve(event.result);
+      });
+      try {
+        Atomics.store(markers,2,1);
+        Atomics.notify(markers,2);
+        await waitFor(()=>Atomics.load(markers,3)===42,"grandchild did not read the inherited backing");
+        assert.deepEqual(await grandchildExit.promise,{kind:"exited",code:0,status:0});
+      } finally {
+        stopObserving();
+      }
+      await waitFor(
+        ()=>!ownerBackings.has(grandchildImageKey)&&!broker.transportFor(grandchildPid)&&
+            !broker.workerMemory().some((entry)=>entry.pid===grandchildPid),
+        "grandchild did not stop and settle",
+      );
+
+      // Once the grandchild stops and settles, the inherited charge releases before runtime disposal.
+      assert.ok(
+        await collectGarbage(()=>!holders.has(child.id)),
+        "inherited page charge stayed retained after grandchild stopped",
+      );
+      assert.equal(holders.has(child.id),false);
+      `,
+    ),
+  );
 }, 30_000);
 
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
