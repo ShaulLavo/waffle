@@ -475,50 +475,99 @@ test("parallel launcher under an outer owner retires a running SubprocessBudget 
   });
 });
 
-test("fixture harness retains scratch on failure when running under a nested owner", async () => {
-  const previousOwner = process.env.WAFFLE_OWNED_COMMAND;
+const NESTED_CHILD_REPORT_ENV = "WAFFLE_TEST_UNIT_NESTED_CHILD_REPORT";
+
+async function runNestedOwnerFailureChild(reportPath: string): Promise<void> {
   let capturedRoot: string | undefined;
   let workerPid: number | undefined;
-  process.env.WAFFLE_OWNED_COMMAND = "outer.owner.sentinel";
+  let caught: unknown;
   try {
-    let caught: unknown;
-    try {
-      await withFixtureRoot("waffle-test-unit-nested-", async ({ root, launch }) => {
-        capturedRoot = root;
-        const pidFile = join(root, "worker.pid");
-        mkdirSync(join(root, "tests"), { recursive: true });
-        writeFileSync(
-          join(root, "tests", "hang.test.ts"),
-          [
-            'import { test } from "bun:test";',
-            'import { writeFileSync } from "node:fs";',
-            'test("waits for abort", async () => {',
-            `  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-            "  await new Promise(() => {});",
-            "}, 60_000);",
-            "",
-          ].join("\n"),
-        );
-        launch(["./tests/hang.test.ts"]);
-        workerPid = Number(await waitForFile(pidFile, 15_000));
-        expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
-        throw new Error("simulated readiness failure");
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toBe("simulated readiness failure");
-    // Under an inherited owner, the nested harness cannot confirm group retirement and must keep scratch.
-    expect(capturedRoot).toBeDefined();
-    expect(existsSync(capturedRoot!)).toBe(true);
-    expect(workerPid).toBeDefined();
-    expect(await waitForPidExit(workerPid!, 5_000)).toBe(true);
+    await withFixtureRoot("waffle-test-unit-nested-", async ({ root, launch }) => {
+      capturedRoot = root;
+      const pidFile = join(root, "worker.pid");
+      mkdirSync(join(root, "tests"), { recursive: true });
+      writeFileSync(
+        join(root, "tests", "hang.test.ts"),
+        [
+          'import { test } from "bun:test";',
+          'import { writeFileSync } from "node:fs";',
+          'test("waits for abort", async () => {',
+          `  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          "  await new Promise(() => {});",
+          "}, 60_000);",
+          "",
+        ].join("\n"),
+      );
+      launch(["./tests/hang.test.ts"]);
+      workerPid = Number(await waitForFile(pidFile, 15_000));
+      expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
+      throw new Error("simulated readiness failure");
+    });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as Error).message).toBe("simulated readiness failure");
+  expect(capturedRoot).toBeDefined();
+  expect(existsSync(capturedRoot!)).toBe(true);
+  writeFileSync(reportPath, JSON.stringify({ capturedRoot, workerPid }));
+}
+
+test("fixture harness retains scratch on failure when running under a nested owner", async () => {
+  const childReportPath = process.env[NESTED_CHILD_REPORT_ENV];
+  if (childReportPath !== undefined) {
+    await runNestedOwnerFailureChild(childReportPath);
+    return;
+  }
+  const reportDir = mkdtempSync(join(tmpdir(), "waffle-test-unit-nested-parent-"));
+  const reportPath = join(reportDir, "report.json");
+  let capturedRoot: string | undefined;
+  let workerPid: number | undefined;
+  let cleanupError: CommandCleanupError | undefined;
+  const stop = new AbortController();
+  let owned: OwnedCommand | undefined;
+  try {
+    owned = startOwned(
+      [
+        process.execPath,
+        "test",
+        "./tests/test-unit-script.test.ts",
+        "-t",
+        "^fixture harness retains scratch on failure when running under a nested owner$",
+      ],
+      {
+        cwd: packageRoot,
+        env: cleanEnv({
+          WAFFLE_OWNED_COMMAND: "outer.owner.sentinel",
+          [NESTED_CHILD_REPORT_ENV]: reportPath,
+        }),
+        output: "pipe",
+        timeoutMs: CHILD_LIMIT_MS,
+        marker: FIXTURE_MARKER,
+        signal: stop.signal,
+      },
+    );
+    const result = await owned.result;
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as {
+      capturedRoot: string;
+      workerPid: number;
+    };
+    capturedRoot = report.capturedRoot;
+    workerPid = report.workerPid;
+    expect(existsSync(capturedRoot)).toBe(true);
+    expect(await waitForPidExit(workerPid, 5_000)).toBe(true);
   } finally {
-    if (previousOwner === undefined) delete process.env.WAFFLE_OWNED_COMMAND;
-    else process.env.WAFFLE_OWNED_COMMAND = previousOwner;
-    if (capturedRoot && confirmsRetirement() && (!workerPid || !pidAlive(workerPid))) {
-      rmSync(capturedRoot, { recursive: true, force: true });
+    if (owned !== undefined) {
+      cleanupError = await retireFixtureLaunches([{ stop, owned }]);
+    }
+    const safeToRemove = cleanupError === undefined && confirmsRetirement();
+    if (safeToRemove) {
+      if (capturedRoot && (!workerPid || !pidAlive(workerPid))) {
+        rmSync(capturedRoot, { recursive: true, force: true });
+      }
+      rmSync(reportDir, { recursive: true, force: true });
     }
   }
+  if (cleanupError) throw cleanupError;
 });
