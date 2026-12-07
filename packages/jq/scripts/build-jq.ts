@@ -272,6 +272,10 @@ export function stageJq(guest = guestBinary, distDirectory = resolve(packageRoot
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const guest = await buildJq();
-  console.log(JSON.stringify(stageJq(guest)));
+  if (process.argv.includes("--prepare")) {
+    await prepareJqSource();
+  } else {
+    const guest = await buildJq();
+    console.log(JSON.stringify(stageJq(guest)));
+  }
 }
