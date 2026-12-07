@@ -137,7 +137,7 @@ export class HostDrive {
           "host",
           signal,
           undefined,
-          this.signal.aborted && signal !== this.signal,
+          (this.signal.aborted || this.collector.terminal !== undefined) && signal !== this.signal,
           this.state,
           until,
         ),

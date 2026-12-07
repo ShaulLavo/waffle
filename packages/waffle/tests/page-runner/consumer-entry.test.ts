@@ -576,10 +576,12 @@ type ClockRow = {
   /** Pollers the test steps itself; the process's timers otherwise. */
   host?: SteppedHost;
   steps?: (clock: { now: number }) => ClockSteps;
+  /** Optional override for the hang cap in cap-path regression tests. */
+  capMs?: number;
 };
 /** Runs one clock row in `root` and checks the run it joins. */
 async function clockRow(root: string, row: ClockRow): Promise<void> {
-  const { navigation, resultDelay, deadline, hold, host, steps } = row;
+  const { navigation, resultDelay, deadline, hold, host, steps, capMs } = row;
   const clock = { now: 1_000_000 };
   const now = spyOn(performance, "now").mockImplementation(() => clock.now);
   const a = adapter();
@@ -598,7 +600,8 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
     capped = true;
     cancel.abort(new Error("Clock run hang cap"));
     d.halt();
-  }, clockRunCapMs);
+    host?.release();
+  }, capMs ?? clockRunCapMs);
   try {
     const runOptions = options(root, {
       cleanupTimeoutMs: clockCleanupTimeoutMs,
@@ -613,6 +616,7 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
   } finally {
     clearTimeout(cap);
     d.halt();
+    host?.release();
     await d.pending;
     now.mockRestore();
   }
@@ -706,6 +710,28 @@ test(
       clockRow(root, { ...row, hold: false, host, steps: cleanupSteps(host) }),
     );
   },
+  clockTestTimeoutMs,
+);
+test(
+  "the clock row hang cap releases a parked stepped poll so the run joins and fails the cap check",
+  () =>
+    fixture(async (root) => {
+      const host = new SteppedHost();
+      const parked = () => ({
+        ready: () => host.nextPoll(true),
+      });
+      await expect(
+        clockRow(root, {
+          navigation: 20_000,
+          resultDelay: 91_000,
+          deadline: "result-timeout",
+          hold: false,
+          host,
+          steps: parked,
+          capMs: 25,
+        }),
+      ).rejects.toThrow();
+    }),
   clockTestTimeoutMs,
 );
 /**

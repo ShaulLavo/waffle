@@ -48,9 +48,12 @@ export class SteppedHost implements SuiteHost {
   tick(): void {
     for (const tick of this.ticks.slice()) tick();
   }
-  /** Resumes every held document poll. */
+  /** Resumes every held document poll and any pending poll waiter. */
   release(): void {
     this.held = false;
+    const polled = this.polled;
+    this.polled = undefined;
+    polled?.();
     for (const resume of this.waiting.splice(0)) resume();
   }
 }

@@ -1051,32 +1051,41 @@ test("a run deadline that passes during a dispatched keypress records no command
  * run records only `run-timeout` with confirmed driver cleanup. A shorter operation deadline that
  * fires before the run deadline still records a `host-command` timeout.
  */
+function captureNextTimeout(expectedMs: number, controlled: AbortSignal) {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let captured = false;
+  const spy = spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+    if (!captured && ms === expectedMs) {
+      captured = true;
+      return controlled;
+    }
+    return realTimeout(ms);
+  });
+  return { spy, captured: () => captured };
+}
 for (const kind of ["run-capped", "operation-only"] as const)
   test(`a keypress timer expiry (${kind}) attributes the deadline without misclassifying the run`, () =>
     fixture(async (root) => {
       const clock = { now: 100 };
       const now = spyOn(performance, "now").mockImplementation(() => clock.now);
-      const realTimeout = AbortSignal.timeout.bind(AbortSignal);
       const expectedMs = kind === "run-capped" ? 5_000 : 1_000;
       const controlled = new AbortController();
-      let captured = false;
-      const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
-        if (!captured && ms === expectedMs) {
-          captured = true;
-          return controlled.signal;
-        }
-        return realTimeout(ms);
-      });
+      const timeoutError = new DOMException("The operation timed out.", "TimeoutError");
+      let capture: ReturnType<typeof captureNextTimeout> | undefined;
       const host = new SteppedHost(),
         d = new HostDriver();
       d.press = async (_key, control) => {
         await control.dispatch(async () => {
           clock.now += expectedMs + 1;
-          controlled.abort(new DOMException("The operation timed out.", "TimeoutError"));
+          controlled.abort(timeoutError);
+          expect(control.signal.aborted).toBe(true);
+          expect(control.signal.reason).toBe(timeoutError);
           control.signal.throwIfAborted();
         });
       };
       const a = adapter(async (hostCase) => {
+        // Arm immediately before `press` so `admit`'s own timeout is never captured instead.
+        capture = captureNextTimeout(expectedMs, controlled.signal);
         await hostCase.press("Enter");
         return true;
       });
@@ -1091,7 +1100,7 @@ for (const kind of ["run-capped", "operation-only"] as const)
       });
       try {
         const result = await runPageSuiteWith(a, () => d, options(root), host);
-        expect(captured).toBe(true);
+        expect(capture?.captured()).toBe(true);
         expect(result.cleanup.session.status).toBe("confirmed");
         if (kind === "run-capped") {
           expect(failureList(result)).toEqual([
@@ -1104,10 +1113,42 @@ for (const kind of ["run-capped", "operation-only"] as const)
           expect(result.failures.some((failure) => failure.category === "run-timeout")).toBe(false);
         }
       } finally {
-        timeoutSpy.mockRestore();
+        capture?.spy.mockRestore();
         now.mockRestore();
       }
     }));
+/**
+ * A latched `result-timeout` on a hosted case still runs its read-only liveness probe through
+ * `HostDrive.transport` so a healthy driver records `result-timeout` rather than `driver-lost`.
+ */
+test("a latched result deadline still probes a healthy hosted document as responsive", () =>
+  fixture(async (root) => {
+    const clock = { now: 100 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      d = new HostDriver();
+    const send = Reflect.get(d, "send").bind(d) as (body: Body) => Promise<void>;
+    Reflect.set(d, "send", async (body: Body) => {
+      if (body.kind === "case-end") {
+        clock.now += 101;
+        host.tick();
+      }
+      return send(body);
+    });
+    const a = adapter(async () => true);
+    a.resultWaitMs = 100;
+    try {
+      const result = await runPageSuiteWith(a, () => d, options(root), host);
+      expect(failureList(result)).toEqual([
+        { category: "result-timeout", detail: "result-timeout" },
+        { category: "host", detail: "Error: result-timeout" },
+      ]);
+      expect(d.uncertain).toBe(false);
+      expect(d.stopCalls).toBe(1);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 /**
  * The page's heartbeat expires inside a host callback and the case monitor sees it first; later
  * the run deadline passes too and every poller ticks. The heartbeat is the run's one outcome: no
