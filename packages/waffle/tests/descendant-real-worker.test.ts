@@ -1,5 +1,5 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   BrowserProcessBroker,
   type RuntimeDescendant,
@@ -44,7 +44,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 // Use the existing TypeScript Wasm encoder: _start marks actual guest entry; fd_read
 // has a real Wasm call body, so the input assertion goes through the production WASI ABI.

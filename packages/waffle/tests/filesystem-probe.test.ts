@@ -1,10 +1,12 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { FilesystemError, PROBE_PATH_LIMIT } from "../core/filesystem.js";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
-import { link, runtimeFsGuest } from "./fixtures/runtime-fs-guest.js";
+import { link, runtimeFsGuests } from "./fixtures/runtime-fs-guest.js";
+
+const runtimeFsGuest = runtimeFsGuests(afterEach);
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

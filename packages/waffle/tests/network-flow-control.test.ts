@@ -1,7 +1,9 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { NetNamespace } from "../browser/net/helper.js";
-import { networkPeer as peer } from "./network-worker-peer.js";
+import { networkPeers } from "./network-worker-peer.js";
 import { networkFlowCases } from "./network-flow-cases.js";
+
+const peer = networkPeers(afterEach);
 
 test("actual Worker failed publication rolls back its listener before a healthy retry", async () => {
   const namespace = await NetNamespace.create();

@@ -25,7 +25,7 @@ import {
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);

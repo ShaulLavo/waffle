@@ -1,9 +1,9 @@
 // Group 5 through the Waffle kernel path: guest network peer -> NetHost -> NetHelper ->
 // createRelayConnect (WebSocket, Node adapter) -> server. Guest close() uploads are asserted per
 // trial at the target, and the errno table is asserted, not logged.
-import { expect } from "bun:test";
+import { afterEach, expect } from "bun:test";
 import { NetNamespace } from "../../../waffle/browser/net/helper.js";
-import { networkPeer } from "../../../waffle/tests/network-worker-peer.js";
+import { networkPeers } from "../../../waffle/tests/network-worker-peer.js";
 import { createRelayConnect } from "../../src/tcp-client.ts";
 import { createNodeWebSocket } from "../../src/node-websocket.ts";
 import { launch, type RunningServer } from "../launcher.ts";
@@ -24,6 +24,8 @@ import {
   type Target,
 } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
+
+const networkPeer = networkPeers(afterEach);
 
 const HOST = "relay.conformance.test";
 const AGAIN = -2;
