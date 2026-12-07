@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
 import { runExecIntegration, type ExecIntegrationMode } from "./fixtures/exec-integration.js";
 import { installExecNodeWorkers } from "./fixtures/exec-node-host.js";
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+import { CommandCleanupError } from "../scripts/owned-command.ts";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
 
 useGlobalWorkerRestore();
@@ -39,6 +40,75 @@ for (const mode of modes)
     }
   }, 20000);
 
+function assertPreparedExecResult(
+  mode: ExecIntegrationMode,
+  result: { stdout: string; stderr: string; exitCode: number },
+): string {
+  expect(result.stderr).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout).result).toMatchObject({
+    kind: "exited",
+    code: expectedCode(mode),
+  });
+  return result.stdout.trim();
+}
+
+interface PreparedRunState {
+  readonly budget: SubprocessBudget;
+  readonly controlPath: string;
+  readonly workerHref: string;
+  readonly results: Map<ExecIntegrationMode, string>;
+  next: number;
+  failed: boolean;
+}
+
+async function runPreparedWorker(state: PreparedRunState): Promise<void> {
+  while (!state.failed && state.next < modes.length) {
+    const mode = modes[state.next++]!;
+    try {
+      const ran = await state.budget.run(["node", state.controlPath, mode, state.workerHref], {
+        limitMs: CHILD_LIMIT_MS,
+      });
+      state.results.set(mode, assertPreparedExecResult(mode, ran));
+    } catch (error) {
+      state.failed = true;
+      throw error;
+    }
+  }
+}
+
+async function runPreparedModes(
+  budget: SubprocessBudget,
+  controlPath: string,
+  workerHref: string,
+): Promise<Map<ExecIntegrationMode, string>> {
+  const state: PreparedRunState = {
+    budget,
+    controlPath,
+    workerHref,
+    results: new Map(),
+    next: 0,
+    failed: false,
+  };
+  const settled = await Promise.allSettled(
+    Array.from({ length: 5 }, () => runPreparedWorker(state)),
+  );
+  let cleanupError: CommandCleanupError | undefined;
+  let firstError: unknown;
+  let rejected = false;
+  for (const item of settled) {
+    if (item.status === "fulfilled") continue;
+    if (item.reason instanceof CommandCleanupError) cleanupError ??= item.reason;
+    if (!rejected) {
+      rejected = true;
+      firstError = item.reason;
+    }
+  }
+  if (cleanupError) throw cleanupError;
+  if (rejected) throw firstError;
+  return state.results;
+}
+
 test(
   "prepared Node consumers execute the same replacement and capacity controls",
   async () => {
@@ -46,6 +116,7 @@ test(
       join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-exec-node-"),
     );
     const root = resolve(import.meta.dir, "..");
+    const budget = new SubprocessBudget("exec-integration.test.ts", testCap(modes.length));
     try {
       const build = await Bun.build({
         entrypoints: [
@@ -77,26 +148,14 @@ test(
       });
       if (!build.success)
         throw new AggregateError(build.logs, "prepared exec fixture build failed");
+      const controlPath = join(scratch, "exec-node-control.mjs");
+      const workerHref = pathToFileURL(join(scratch, "exec-node-worker.mjs")).href;
+      const results = await runPreparedModes(budget, controlPath, workerHref);
       for (const mode of modes) {
-        const result = spawnSync(
-          "node",
-          [
-            join(scratch, "exec-node-control.mjs"),
-            mode,
-            pathToFileURL(join(scratch, "exec-node-worker.mjs")).href,
-          ],
-          { encoding: "utf8", timeout: CHILD_LIMIT_MS },
-        );
-        expect(result.stderr).toBe("");
-        expect(result.status).toBe(0);
-        console.log(result.stdout.trim());
-        expect(JSON.parse(result.stdout).result).toMatchObject({
-          kind: "exited",
-          code: expectedCode(mode),
-        });
+        console.log(results.get(mode)!);
       }
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      await budget.removeScratch(scratch);
     }
   },
   testCap(modes.length),

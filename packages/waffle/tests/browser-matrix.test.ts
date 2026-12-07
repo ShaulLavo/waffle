@@ -90,12 +90,57 @@ function expectedRunnerPath(entry: string, name: string | undefined): string {
   if (entry.startsWith(`${networkControls}:`)) return "tests/network-browser-runner.ts";
   return `${name === "storage" ? "testing" : "tests"}/${name}-browser-runner.ts`;
 }
-function expectedFailureMessage(entry: string): string {
+function expectedCommandArgv(entry: string): string[] {
   const [name, rawEngines = ""] = entry.split(":");
   const runner = expectedRunnerPath(entry, name);
-  const engines = rawEngines ? rawEngines.split(",").join(" ") : "";
-  return engines ? `${runner} ${engines} failed` : `${runner} failed`;
+  const engines = rawEngines ? rawEngines.split(",") : [];
+  return [runner].concat(engines);
 }
+function expectedCommandLabel(entry: string): string {
+  return expectedCommandArgv(entry).join(" ");
+}
+function expectedFailureMessage(entry: string): string {
+  return `${expectedCommandLabel(entry)} failed`;
+}
+function expectedFullMatrixCommands(): string[] {
+  const entries: string[] = [
+    `${nativeGpu}:chromium`,
+    `${asyncGpu}:chromium,firefox`,
+    `${asyncGpu}:webkit`,
+    `${bootstrapArrival}:webkit`,
+  ];
+  for (const runner of runners) {
+    for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
+      entries.push(`${runner}:${phase}`);
+    }
+  }
+  for (const runner of isolatedRunners) {
+    entries.push(`${runner}:${isolatedEngines(runner)}`);
+  }
+  return entries.map((entry) => JSON.stringify(expectedCommandArgv(entry))).toSorted();
+}
+const expectedFullCommands = expectedFullMatrixCommands();
+
+function createLimiter(limit: number): <T>(work: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiters: (() => void)[] = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    while (active >= limit) {
+      const waiter = Promise.withResolvers<void>();
+      waiters.push(waiter.resolve);
+      await waiter.promise;
+    }
+    active += 1;
+    try {
+      return await work();
+    } finally {
+      active -= 1;
+      waiters.shift()?.();
+    }
+  };
+}
+const realMatrixLimit = createLimiter(4);
+const discoveryLimit = createLimiter(8);
 const parallelFinishedHelper = `
 const split = ${JSON.stringify(splitEngineRunners)};
 const parallelFinished = (entry) =>
@@ -223,6 +268,10 @@ try {
 `;
 
 async function matrix(failing: readonly string[]): Promise<void> {
+  return realMatrixLimit(() => runMatrix(failing));
+}
+
+async function runMatrix(failing: readonly string[]): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "waffle-browser-matrix-"));
   let cleanupError: CommandCleanupError | undefined;
   try {
@@ -326,31 +375,44 @@ async function matrix(failing: readonly string[]): Promise<void> {
   }
 }
 
-test("browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone", async () => {
+test.concurrent("browser matrix overlaps Chromium and Firefox suites, isolates draw-heavy GPU and WebKit, and runs notification stock empty args", async () => {
   await matrix([]);
 });
 
-test("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
+test.concurrent("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
   await matrix([`${bootstrapArrival}:webkit`]);
+});
+
+test.concurrent("split-engine parallel storage failure remains blocking under real supervisor", async () => {
+  await matrix(["storage:chromium"]);
+});
+
+test.concurrent("WebKit network failure remains blocking under real supervisor", async () => {
+  await matrix(["network:webkit"]);
 });
 
 for (const runner of runners) {
   for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
-    test(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
-      await matrix([`${runner}:${phase}`]);
+    if (
+      (runner === "storage" && phase === "chromium") ||
+      (runner === "network" && phase === "webkit")
+    )
+      continue;
+    test.concurrent(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
+      await verifyMatrixBlocking([`${runner}:${phase}`]);
     });
   }
 }
 
-test("browser matrix reports ordered failures after every other suite finishes", async () => {
+test.concurrent("browser matrix reports ordered failures after every other suite finishes", async () => {
   await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
 });
 
-test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
+test.concurrent("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
   await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
 });
 
-test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
+test.concurrent("combined isolated Chromium failures retain supervised order and cleanup", async () => {
   await matrix([
     `${memoryGroup}:chromium`,
     "network:webkit",
@@ -360,11 +422,11 @@ test("combined isolated Chromium failures retain supervised order and cleanup", 
 });
 
 for (const runner of reporterControls)
-  test(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
+  test.concurrent(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
     await matrix([`${runner}:${isolatedEngines(runner)}`]);
   });
 
-test("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
+test.concurrent("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
   await matrix([`${nativeGpu}:chromium`]);
 });
 
@@ -429,6 +491,15 @@ export async function runBrowserSuite(command, options) {
   );
   await Bun.sleep(5);
   active--;
+  const exactFailures = process.env.MATRIX_FAIL_COMMANDS
+    ? JSON.parse(process.env.MATRIX_FAIL_COMMANDS)
+    : [];
+  const argv = command.slice(1);
+  const matchesExact = exactFailures.some(
+    (expected) =>
+      expected.length === argv.length && expected.every((token, index) => token === argv[index]),
+  );
+  if (matchesExact) throw Error("fixture failure");
   const failed = process.env.MATRIX_FAIL === "gpu-async-controls" ? "tests/page-runner/gpu-async-controls-runner.ts" : "tests/" + process.env.MATRIX_FAIL + "-browser-runner.ts";
   if (command[1] === failed) throw Error("GPU control failed");
 }
@@ -436,6 +507,7 @@ export async function runBrowserSuite(command, options) {
     );
     const entry = startOwned([process.execPath, "scripts/matrix-entry.ts"], {
       cwd: root,
+      output: "pipe",
       env: {
         ...process.env,
         STORAGE_TEST_PORT: undefined,
@@ -487,6 +559,23 @@ export async function runBrowserSuite(command, options) {
   }
 }
 
+async function verifyMatrixBlocking(failing: readonly string[]): Promise<void> {
+  const expectedArgvs = failing.map(expectedCommandArgv);
+  const result = await discoveryLimit(() =>
+    discoverCommands(undefined, undefined, {
+      MATRIX_FAIL_COMMANDS: JSON.stringify(expectedArgvs),
+    }),
+  );
+  expect(result.failed).toBe(true);
+  expect(result.commands.toSorted()).toEqual(expectedFullCommands);
+  for (const argv of expectedArgvs) {
+    expect(result.commands).toContain(JSON.stringify(argv));
+  }
+  expect((result.failures as string[]).toSorted()).toEqual(
+    failing.map(expectedFailureMessage).toSorted(),
+  );
+}
+
 async function nativeDiscovery(
   group: "parallel" | "serial",
   failingRunner?: string,
@@ -533,13 +622,13 @@ async function nativeDiscovery(
   expect(result.failures).toEqual(matching.map((command) => `${command.join(" ")} failed`));
 }
 
-test("CI shards dispatch each command in the full browser matrix exactly once within pool limits", async () => {
+test.concurrent("CI shards dispatch each command in the full browser matrix exactly once within pool limits", async () => {
   const [full, runtime, reporter, parallel, serial] = await Promise.all([
-    discoverCommands(undefined),
-    discoverCommands("runtime"),
-    discoverCommands("reporter"),
-    discoverCommands("parallel"),
-    discoverCommands("serial"),
+    discoveryLimit(() => discoverCommands(undefined)),
+    discoveryLimit(() => discoverCommands("runtime")),
+    discoveryLimit(() => discoverCommands("reporter")),
+    discoveryLimit(() => discoverCommands("parallel")),
+    discoveryLimit(() => discoverCommands("serial")),
   ]);
   for (const run of [full, runtime, reporter, parallel, serial]) {
     expect(run.failed).toBe(false);
@@ -566,8 +655,10 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
   expect(reporter.peakConcurrency).toBe(3);
 });
 
-test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired and stays scoped to storage", async () => {
-  const fixedPort = await discoverCommands(undefined, undefined, { STORAGE_TEST_PORT: "41234" });
+test.concurrent("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired and stays scoped to storage", async () => {
+  const fixedPort = await discoveryLimit(() =>
+    discoverCommands(undefined, undefined, { STORAGE_TEST_PORT: "41234" }),
+  );
   expect(fixedPort.failed).toBe(false);
   const commands: string[][] = fixedPort.commands.map((line) => JSON.parse(line));
   expect(commands.filter((command) => command[0] === "testing/storage-browser-runner.ts")).toEqual([
@@ -585,12 +676,12 @@ test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired a
   expect(nonStorageEntries.every((entry) => entry.port === null)).toBe(true);
 });
 
-test("the runtime shard preserves batch order after an early failure", async () => {
+test.concurrent("the runtime shard preserves batch order after an early failure", async () => {
   const [parallel, serial, reporter, runtime] = await Promise.all([
-    discoverCommands("parallel"),
-    discoverCommands("serial"),
-    discoverCommands("reporter"),
-    discoverCommands("runtime", "gpu-native"),
+    discoveryLimit(() => discoverCommands("parallel")),
+    discoveryLimit(() => discoverCommands("serial")),
+    discoveryLimit(() => discoverCommands("reporter")),
+    discoveryLimit(() => discoverCommands("runtime", "gpu-native")),
   ]);
   const reporterCommands = new Set(reporter.commands);
   expect(serial.commands.filter((command) => reporterCommands.has(command))).toEqual(
@@ -603,8 +694,8 @@ test("the runtime shard preserves batch order after an early failure", async () 
   );
 });
 
-test("an unknown CI shard fails before dispatch", async () => {
-  const result = await discoverCommands("unknown");
+test.concurrent("an unknown CI shard fails before dispatch", async () => {
+  const result = await discoveryLimit(() => discoverCommands("unknown"));
   expect(result.failed).toBe(true);
   expect(result.commands).toEqual([]);
   expect(result.failures).toEqual(["Error: Unknown WAFFLE_BROWSER_GROUP: unknown"]);
@@ -618,7 +709,7 @@ test("an unknown CI shard fails before dispatch", async () => {
 const STALL_AFTER_REPORT_MS = 2_000;
 const STALLED_START_DELAY_MS = 3_000;
 
-test("discovery rejects an entry that hangs after writing the expected failure report", async () => {
+test.concurrent("discovery rejects an entry that hangs after writing the expected failure report", async () => {
   const stalled = discoverCommands(
     "unknown",
     undefined,
@@ -637,70 +728,64 @@ test("discovery rejects an entry that hangs after writing the expected failure r
 });
 
 for (const group of ["parallel", "serial"] as const)
-  test(`native GPU executable discovery in CI ${group} group`, () =>
-    nativeDiscovery(group, undefined));
+  test.concurrent(`native GPU executable discovery in CI ${group} group`, () =>
+    discoveryLimit(() => nativeDiscovery(group, undefined)));
 
 for (const group of ["parallel", "serial"] as const)
-  test(`Runtime threads run their default full inventory once and block the ${group} CI group`, () =>
-    nativeDiscovery(group, "threads-runtime"));
+  test.concurrent(`Runtime threads run their default full inventory once and block the ${group} CI group`, () =>
+    discoveryLimit(() => nativeDiscovery(group, "threads-runtime")));
 
-test("native GPU error exits the designated CI group nonzero", () =>
-  nativeDiscovery("parallel", "gpu-native"));
-test("draw-heavy GPU work runs in its own batch without changing engine groups", async () => {
-  await matrix([]);
+test.concurrent("native GPU error exits the designated CI group nonzero", () =>
+  discoveryLimit(() => nativeDiscovery("parallel", "gpu-native")));
+
+test.concurrent("process page controls fail separately after reporter controls without repeating the original desktop campaign", async () => {
+  await verifyMatrixBlocking([`${processControls}:--page-controls,chromium`]);
 });
 
-test("process page controls fail separately after reporter controls without repeating the original desktop campaign", async () => {
-  await matrix([`${processControls}:--page-controls,chromium`]);
-});
-
-test("both process modes retain their independent failures in normal discovery order", async () => {
+test.concurrent("both process modes retain their independent failures in normal discovery order", async () => {
   await matrix(["process-recycling:chromium", `${processControls}:--page-controls,chromium`]);
 });
 
 for (const engines of ["chromium,firefox", "webkit"])
-  test(`compiled async ${engines} failure blocks without overlapping native controls`, () =>
-    matrix([`${asyncGpu}:${engines}`]));
+  test.concurrent(`compiled async ${engines} failure blocks without overlapping native controls`, () =>
+    verifyMatrixBlocking([`${asyncGpu}:${engines}`]));
 
 for (const group of ["parallel", "serial"] as const)
-  test(`compiled async error exits the ${group} CI group nonzero`, () =>
-    nativeDiscovery(group, "gpu-async"));
+  test.concurrent(`compiled async error exits the ${group} CI group nonzero`, () =>
+    discoveryLimit(() => nativeDiscovery(group, "gpu-async")));
 
-test("page-owned GPU async controls are a separate blocking supervised CI command", async () => {
-  await matrix([`${gpuAsyncControls}:--ci,chromium,webkit`]);
+test.concurrent("page-owned GPU async controls are a separate blocking supervised CI command", async () => {
+  await verifyMatrixBlocking([`${gpuAsyncControls}:--ci,chromium,webkit`]);
 });
 
-test("stock and page-owned GPU async failures remain independently blocking", async () => {
+test.concurrent("stock and page-owned GPU async failures remain independently blocking", async () => {
   await matrix([`${asyncGpu}:chromium,firefox`, `${gpuAsyncControls}:--ci,chromium,webkit`]);
 });
 
-test("page-owned GPU async controls fail the serial CI group", () =>
-  nativeDiscovery("serial", "gpu-async-controls"));
+test.concurrent("page-owned GPU async controls fail the serial CI group", () =>
+  discoveryLimit(() => nativeDiscovery("serial", "gpu-async-controls")));
 
-test("notification stock command runs once with its original empty engine arguments", async () => {
-  await matrix([]);
+test.concurrent("notification stock command failure remains blocking after the other commands", async () => {
+  await verifyMatrixBlocking([`${notification}:`]);
 });
 
-test("notification stock command failure remains blocking after the other commands", async () => {
-  await matrix([`${notification}:`]);
+test.concurrent("notification failure exits only its designated serial CI group nonzero", () =>
+  discoveryLimit(() => nativeDiscovery("serial", "notification")));
+
+test.concurrent("asset recovery failure remains blocking in its single serial invocation", async () => {
+  await verifyMatrixBlocking([`${assetRecovery}:`]);
 });
 
-test("notification failure exits only its designated serial CI group nonzero", () =>
-  nativeDiscovery("serial", "notification"));
+test.concurrent("asset recovery failure exits its designated serial CI group nonzero", () =>
+  discoveryLimit(() => nativeDiscovery("serial", "asset-load-recovery")));
 
-test("asset recovery failure remains blocking in its single serial invocation", async () => {
-  await matrix([`${assetRecovery}:`]);
+test.concurrent("notification fairness failure remains blocking in its single serial invocation", async () => {
+  await verifyMatrixBlocking([`${notificationFairness}:`]);
 });
 
-test("asset recovery failure exits its designated serial CI group nonzero", () =>
-  nativeDiscovery("serial", "asset-load-recovery"));
+test.concurrent("notification fairness failure exits its designated serial CI group nonzero", () =>
+  discoveryLimit(() => nativeDiscovery("serial", "notification-fairness")));
 
-test("notification fairness failure remains blocking in its single serial invocation", async () => {
-  await matrix([`${notificationFairness}:`]);
-});
-
-test("notification fairness failure exits its designated serial CI group nonzero", () =>
-  nativeDiscovery("serial", "notification-fairness"));
-test("network controls fail independently without repeating the complete positive matrix", async () => {
-  await matrix([`${networkControls}:--page-controls,chromium,webkit`]);
+test.concurrent("network controls fail independently without repeating the complete positive matrix", async () => {
+  await verifyMatrixBlocking([`${networkControls}:--page-controls,chromium,webkit`]);
 });

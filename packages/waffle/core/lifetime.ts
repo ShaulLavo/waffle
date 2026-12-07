@@ -23,6 +23,36 @@ export const RECHECK_MS = 2000;
 /** Consecutive `query()` rejections that end a wait as unprovable. Each retry is a later check. */
 const QUERY_ATTEMPTS = 3;
 
+export interface LifetimeRecheckClock {
+  schedule(run: () => Promise<void>, ms: number): () => void;
+}
+
+const defaultRecheckClock: LifetimeRecheckClock = {
+  schedule(run, ms) {
+    const timer = setTimeout(() => {
+      void run();
+    }, ms);
+    // A re-check alone never keeps a host process such as Node alive.
+    (timer as { unref?: () => void }).unref?.();
+    return () => clearTimeout(timer);
+  },
+};
+
+const recheckClocks = new WeakMap<LockManager, LifetimeRecheckClock>();
+
+/** Replaces the backstop timer clock for one `LockManager` in deterministic tests; returns a restore callback. */
+export function useLifetimeRecheckClock(
+  locks: LockManager,
+  clock: LifetimeRecheckClock,
+): () => void {
+  const previous = recheckClocks.get(locks);
+  recheckClocks.set(locks, clock);
+  return () => {
+    if (previous === undefined) recheckClocks.delete(locks);
+    else recheckClocks.set(locks, previous);
+  };
+}
+
 /**
  * Member side of {@link LifetimeAnchors}: queue on every anchor, then take the exit lock with
  * `ifAvailable`, and keep all of it until this thread exits. Resolves with this agent's lock client
@@ -148,7 +178,7 @@ export class LifetimeAnchors {
   private readonly withdraw = new AbortController();
   private agent: string | undefined;
   private exit: { readonly onExit: () => void; readonly onLost: () => void } | undefined;
-  private recheck: ReturnType<typeof setTimeout> | undefined;
+  private cancelRecheck: (() => void) | undefined;
   /** `query()` rejections in a row. */
   private failures = 0;
   private over = false;
@@ -179,7 +209,8 @@ export class LifetimeAnchors {
   release(): void {
     if (this.over) return;
     this.over = true;
-    clearTimeout(this.recheck);
+    this.cancelRecheck?.();
+    this.cancelRecheck = undefined;
     this.withdraw.abort();
     this.done.resolve();
   }
@@ -271,10 +302,11 @@ export class LifetimeAnchors {
 
   private scheduleRecheck(): void {
     if (this.over) return;
-    this.recheck = setTimeout(() => {
-      void this.check().then(() => this.scheduleRecheck());
+    const clock = recheckClocks.get(this.locks) ?? defaultRecheckClock;
+    this.cancelRecheck = clock.schedule(async () => {
+      this.cancelRecheck = undefined;
+      await this.check();
+      this.scheduleRecheck();
     }, RECHECK_MS);
-    // A re-check alone never keeps a host process such as Node alive.
-    (this.recheck as { unref?: () => void }).unref?.();
   }
 }
