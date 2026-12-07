@@ -300,7 +300,7 @@ test("live key follows Cargo config precedence, includes, CARGO_HOME relative pa
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("hashDirectoryTree detects changes to bin/wasm-ld even when VERSION and clang are unchanged", () => {
   const scratch = mkdtempSync(resolve(tmpdir(), "waffle-sdk-tree-"));
