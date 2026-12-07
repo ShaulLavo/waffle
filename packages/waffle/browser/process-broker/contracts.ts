@@ -47,10 +47,12 @@ export interface StagedSuccessor {
 export interface SpawnedFilesystem {
   /** The VFS pid the owner drew from the shared allocator. */
   readonly pid: number;
-  /** SPAWN_FDS created the record, so the attach adopts it. */
+  /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
   readonly cloned: boolean;
   readonly parentPid: number;
   readonly parentCaller: FilesystemIdentity["caller"];
+  /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
+  readonly retiresChildContextKey?: bigint;
 }
 /** The process owner's authority lane on the filesystem kernel. */
 export interface SpawnLane {
@@ -72,8 +74,8 @@ export interface ProcessFilesystem {
    * with `RollbackError` when that exit failed.
    */
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
-  /** Exit a spawned pid that never attached. */
-  exitSpawned?(pid: number): Promise<void>;
+  /** Exit a spawned pid that never attached (retiring any linked fork child context idempotently). */
+  exitSpawned?(pid: number, retiresChildContextKey?: bigint): Promise<void>;
   /**
    * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
    * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.

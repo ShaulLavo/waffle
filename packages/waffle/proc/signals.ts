@@ -229,14 +229,31 @@ export function initializeSpawnSignals(child: ControlCells, parentMask: bigint):
   changeSignalMask(child, SignalMaskHow.SETMASK, parentMask);
 }
 
-/** Exec keeps ignored signals and restores handled signals to their default action. */
-export function resetImageSignals(state: ControlCells, interrupt: ControlCells): number {
+/**
+ * Exec keeps ignored signals and restores handled signals to their default action in ascending
+ * signal order. When `transport` is provided, the lowest unblocked pending terminating signal
+ * claims its fatal outcome immediately before any later signal cell is reset.
+ */
+export function resetImageSignals(
+  state: ControlCells,
+  interrupt: ControlCells,
+  transport?: SignalTransport,
+): number {
   let terminating = 0;
   for (let signal = 1; signal <= 64; signal++) {
     if (signalDispositionUnchecked(state, signal) !== SignalDisposition.HANDLE) continue;
-    if (execDefaultSignal(state, signal, interrupt)) terminating ||= signal;
+    if (!execDefaultSignal(state, signal, interrupt)) continue;
+    if (terminating) continue;
+    terminating = signal;
+    if (transport) claimExecResetOutcome(transport, signal);
   }
   return terminating;
+}
+function claimExecResetOutcome(transport: SignalTransport, signal: number): void {
+  const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
+  const code = killed ? Signal.SIGKILL : signal;
+  const winner = claimOutcome(transport.outcome, { kind: "signaled", code });
+  if (winner.kind === "signaled") publishWake(transport, winner.code);
 }
 /**
  * Exec's step for one handled signal: its disposition becomes the default and its blocked bit

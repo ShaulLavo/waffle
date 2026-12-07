@@ -6,8 +6,6 @@ export {
   createSignalState,
   signalDisposition,
   setSignalDisposition,
-  publishSignal,
-  requestSignal,
   takeSignal,
 } from "./signals.js";
 export { ProcessIdentityAllocator } from "./identity.js";

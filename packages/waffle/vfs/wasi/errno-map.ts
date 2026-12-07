@@ -36,6 +36,7 @@ const POSIX_TO_WASI: Readonly<Record<number, number>> = {
   [Errno.EDEADLK]: 16,
   [Errno.ENAMETOOLONG]: 37,
   [Errno.ENOLCK]: 46,
+  [Errno.ENOSYS]: 52,
   [Errno.ENOTEMPTY]: 55,
   [Errno.ELOOP]: 32,
   [Errno.EOVERFLOW]: 61,

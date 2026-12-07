@@ -180,7 +180,40 @@ export const AuthorityOpcode = {
   SPAWN_FDS: 0x100,
   /** Authority lanes only: exit process `arg0` and release its descriptions. */
   EXIT_PROCESS: 0x101,
+  /**
+   * Authority lanes only: full context staging (snapshot all fds + ordered `posix_spawn` file
+   * actions + `FD_CLOEXEC` drop + implicit preopens). `arg0` is parent pid or contextKey
+   * (`StageContextFlagBit.BY_CONTEXT_KEY`), `arg1` packs `childPid | (taskPid << 32)`, `flags`
+   * holds `StageContextFlagBit`. Reply returns `childContextKey` in `res` and `preopenFds` in payload.
+   */
+  STAGE_CONTEXT: 0x102,
+  /**
+   * Authority lanes only: retire a context without releasing inherited `taskPid` POSIX locks (I5).
+   * When `arg0 !== 0`, retires by pid `arg0`; otherwise retires by monotonic `contextKey` in `arg1`.
+   */
+  RETIRE_CONTEXT: 0x103,
+  /**
+   * Authority lanes only: atomically enter Phase 1 fork child mode on guest lane `arg0`, creating
+   * child context `(pid = arg1, taskPid = arg2)` borrowing the parent's `slotTableSab` in place.
+   * Reply returns monotonic `childContextKey` in `res`.
+   */
+  FORK_ENTER_CHILD: 0x104,
+  /**
+   * Authority lanes only: idempotently exit Phase 1 fork child mode for `childContextKey = arg1`
+   * (`arg0 = parentLaneId`, `arg2 = 0` for exit or `1` for exec-commit), restoring the parent's
+   * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
+   */
+  FORK_EXIT_CHILD: 0x105,
 } as const;
+
+export const StageContextFlagBit = {
+  SAME_TASK: 1 << 0,
+  DROP_CLOEXEC: 1 << 1,
+  BY_CONTEXT_KEY: 1 << 2,
+} as const;
+
+/** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
+export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
 
 /** Most VFS descriptions one SPAWN_FDS may clone: 4 KiB each way inside the 64 KiB payload. */
 export const MAX_SPAWN_FDS = 1024;

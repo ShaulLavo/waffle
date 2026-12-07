@@ -24,6 +24,7 @@ export class CommandStdio {
     private readonly descriptors: DescriptorTable,
     private readonly abort: AbortSignal,
     connection: VfsConnection | undefined,
+    private readonly isCanceled?: () => boolean,
   ) {
     this.connection = connection;
     this.guest = connection
@@ -76,7 +77,7 @@ export class CommandStdio {
   }
 
   private check(): void {
-    if (this.abort.aborted) throw new CommandStdioError("CANCELED");
+    if (this.abort.aborted || this.isCanceled?.()) throw new CommandStdioError("CANCELED");
   }
 
   private resource(fd: number, right: bigint): Exclude<Resource, { kind: "directory" }> {
@@ -139,11 +140,13 @@ export class CommandStdio {
       section = this.section ??= new FilesystemSection(connection);
       section.enter();
     } catch (error) {
+      this.check();
       throw stdioError(-fsErrno(error));
     }
     try {
       return await this.runFileIoStep(guest, resource, bytes, writing);
     } catch (error) {
+      this.check();
       if (error instanceof CommandStdioError) throw error;
       throw stdioError(-fsErrno(error));
     } finally {
@@ -176,7 +179,7 @@ export class CommandStdio {
     this.abort.addEventListener("abort", cancel, { once: true });
     try {
       const waits = words.map((word, index) => atomicsWaitAsync(word, 0, observed[index]!).value);
-      if (this.abort.aborted) cancel();
+      if (this.abort.aborted || this.isCanceled?.()) cancel();
       await Promise.race(waits.concat([cancelled.promise]));
       for (const word of words) Atomics.notify(word, 0);
       this.check();

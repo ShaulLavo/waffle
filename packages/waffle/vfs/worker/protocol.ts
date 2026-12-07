@@ -128,6 +128,7 @@ export type KernelWorkerRequest =
       readonly caller?: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
+      readonly retiresChildContextKey?: bigint;
     }
   | {
       readonly id: number;
@@ -135,7 +136,12 @@ export type KernelWorkerRequest =
       readonly laneId: number;
       readonly releasePin?: boolean;
     }
-  | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
+  | {
+      readonly id: number;
+      readonly type: "exitProcess";
+      readonly pid: number;
+      readonly retiresChildContextKey?: bigint;
+    }
   /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
   | {
       readonly id: number;
@@ -157,6 +163,7 @@ export type KernelWorkerRequest =
       readonly parentCaller: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
+      readonly retiresChildContextKey?: bigint;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
