@@ -1178,9 +1178,6 @@ export class VfsEngine {
     let linkChainTag = "";
     let virtualDepth = 0;
     let missing: Extract<UnifiedResolveResult, { kind: "missing" }> | undefined;
-    let lastParent:
-      | { readonly mount: MountNode; readonly ino: InodeId; readonly leaf: Uint8Array }
-      | undefined;
 
     while (queue.length > 0) {
       const comp = queue.shift()!;
@@ -1274,8 +1271,6 @@ export class VfsEngine {
         continue;
       }
 
-      const parentMount = policy.captureParent && isLast ? curMount : undefined;
-      const parentInode = policy.captureParent && isLast ? curInode : undefined;
       const crossed = await traverseMountedChildren(
         curMount,
         found.inode,
@@ -1290,9 +1285,7 @@ export class VfsEngine {
       ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
-      if (parentMount !== undefined && parentInode !== undefined) {
-        lastParent = { mount: parentMount, ino: parentInode, leaf: comp };
-      }
+      if (isLast) policy.onFinalParent?.(curMount, curInode, comp);
       curMount = crossed.mount;
       curInode = crossed.inode.ino;
       curRecord = crossed.inode;
@@ -1310,9 +1303,6 @@ export class VfsEngine {
       entryVersion: `${curEntryVersion}${compactLinkChainTag(linkChainTag)}`,
       linkChainTag,
       trailingSlash: requireFinalDir,
-      ...(lastParent
-        ? { parentMount: lastParent.mount, parentIno: lastParent.ino, leafName: lastParent.leaf }
-        : {}),
     };
   }
 

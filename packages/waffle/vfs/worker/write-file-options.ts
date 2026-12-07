@@ -1,4 +1,12 @@
+import { FilesystemError } from "../../core/filesystem.js";
+import { Errno, isVfsErrnoError } from "../errno.js";
 import type { WriteFileOptions } from "../runtime-bridge.js";
+import type { FileIdentity } from "../types.js";
+import type { VfsWorkerHostClient } from "./host-client.js";
+import type { FileMatchResult } from "./protocol.js";
+import { absolutePath, parentDirOf } from "./shared-fs-helpers.js";
+
+const textEncoder = new TextEncoder();
 
 export interface ParsedWriteFileOptions {
   readonly durable: boolean;
@@ -46,5 +54,81 @@ function validateWriteFileMode(mode: unknown): void {
   }
   if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) {
     throw new RangeError(`writeFile mode must be an integer between 0 and 0o777, got ${mode}`);
+  }
+}
+
+export function validateChmodMode(mode: number): void {
+  if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+    throw new RangeError(`chmod mode must be an integer between 0 and 0o7777, got ${mode}`);
+  }
+}
+
+export async function writeParsedFileOnHost(
+  host: VfsWorkerHostClient,
+  path: string,
+  content: Uint8Array | string,
+  parsed: ParsedWriteFileOptions,
+): Promise<boolean> {
+  const norm = absolutePath(path);
+  const parent = parentDirOf(norm);
+  if (parsed.ifContent === undefined && parent !== "/") {
+    await host.mkdir(parent, { recursive: true, mode: 0o755 });
+  }
+  const bytes = typeof content === "string" ? textEncoder.encode(content) : content;
+  try {
+    const result = await host.writeFile(norm, bytes, {
+      durable: parsed.durable,
+      exclusive: parsed.exclusive,
+      ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+      ...(parsed.ifContent !== undefined ? { ifContent: parsed.ifContent } : {}),
+    });
+    return result.durable;
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
+      throw new FilesystemError(20, `File exists: ${norm}`);
+    }
+    throw err;
+  }
+}
+
+export async function matchFileContentOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  expected: Uint8Array,
+  ifIdentities?: readonly FileIdentity[],
+): Promise<FileMatchResult> {
+  if (!(expected instanceof Uint8Array)) {
+    throw new TypeError("matchFileContent expected must be a Uint8Array");
+  }
+  const copy = new Uint8Array(expected);
+  const identities = ifIdentities !== undefined ? Array.from(ifIdentities) : undefined;
+  await readyPromise;
+  return host.matchFileContent(absolutePath(path), copy, identities);
+}
+
+export async function replaceFileIfMatchesOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  bytes: Uint8Array,
+  ifContent: Uint8Array,
+  ifIdentity?: FileIdentity,
+): Promise<FileIdentity | undefined> {
+  if (!(bytes instanceof Uint8Array) || !(ifContent instanceof Uint8Array)) {
+    throw new TypeError("replaceFileIfMatches requires Uint8Array payloads");
+  }
+  const payloadCopy = new Uint8Array(bytes);
+  const expectedCopy = new Uint8Array(ifContent);
+  await readyPromise;
+  try {
+    const result = await host.writeFile(absolutePath(path), payloadCopy, {
+      ifContent: expectedCopy,
+      ...(ifIdentity !== undefined ? { ifIdentity } : {}),
+    });
+    return result.file;
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.EAGAIN) return undefined;
+    throw err;
   }
 }

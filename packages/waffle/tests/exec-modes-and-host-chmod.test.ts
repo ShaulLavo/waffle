@@ -568,7 +568,7 @@ test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs a
     exclusive: true,
     mode: 0o666,
   });
-  await seededTmp.write(encode("v1"), 0n);
+  await seededTmp.write(encode("v1"), { offset: 0n });
   await seededTmp.close();
   await tmpOwnerRoot.close();
   expect(await tmpfsEngine.statPath("/owned-dir/owned-tmp")).toMatchObject({
@@ -645,7 +645,7 @@ test("host writeFile, writeFileDurable, mode, and ifContent contracts on tmpfs a
     exclusive: true,
     mode: 0o666,
   });
-  await seededDisk.write(encode("dv1"), 0n);
+  await seededDisk.write(encode("dv1"), { offset: 0n });
   await seededDisk.close();
   await diskOwnerRoot.close();
   expect(await diskEngine1.statPath("/owned-dir/d-owned")).toMatchObject({

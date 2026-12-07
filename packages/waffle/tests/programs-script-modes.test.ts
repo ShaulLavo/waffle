@@ -514,7 +514,8 @@ test("disk-backed live borrowed script restores initialMarker preserving ino/mod
   const eng = new VfsEngine();
   await eng.mount({ at: "/", driver: reopened, type: "diskfs" });
   const diskStat = await eng.statPath("/usr/bin/dbscript");
-  expect(Number(diskStat.ino)).toBe(before?.ino);
+  expect(before).toBeDefined();
+  expect(Number(diskStat.ino)).toBe(before!.ino);
   expect(diskStat.mode).toBe(0o700);
   const root = await eng.openRoot("/");
   try {

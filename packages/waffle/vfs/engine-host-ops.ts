@@ -93,11 +93,16 @@ async function resolveExecutablePathOnce(
   caller: CallerContext,
 ): Promise<ResolvedExecutablePath | undefined> {
   const root = bridge.requireRootMount();
+  let finalParent:
+    | { readonly mount: MountNode; readonly ino: InodeId; readonly leaf: Uint8Array }
+    | undefined;
   let target: ExistingTarget;
   try {
     target = await bridge.resolveExisting(raw, {
       ...bridge.unconfinedPolicy(root, caller, false),
-      captureParent: true,
+      onFinalParent: (mount, ino, leaf) => {
+        finalParent = { mount, ino, leaf };
+      },
     });
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
@@ -107,7 +112,7 @@ async function resolveExecutablePathOnce(
     const canonical = await reconstructCanonicalDirPath(target.mount, target.inode.ino);
     return { path: decodePathBytes(canonical), kind: "dir" };
   }
-  const resolved = await formatResolvedLeafPath(target);
+  const resolved = await formatResolvedLeafPath(finalParent);
   if (target.inode.kind === "symlink") {
     const link = await bridge.readResolvedLink(target, caller);
     return { path: resolved, kind: "symlink", target: decodePathBytes(link) };
@@ -211,14 +216,16 @@ async function resolveNoFollowTarget(
   }
 }
 
-async function formatResolvedLeafPath(target: ExistingTarget): Promise<string> {
-  if (!target.parentMount || target.parentIno === undefined || !target.leafName) {
+async function formatResolvedLeafPath(
+  parent:
+    | { readonly mount: MountNode; readonly ino: InodeId; readonly leaf: Uint8Array }
+    | undefined,
+): Promise<string> {
+  if (!parent) {
     throw new VfsErrnoError(Errno.ENOENT, "Resolved non-directory entry has no parent");
   }
-  const parentDir = decodePathBytes(
-    await reconstructCanonicalDirPath(target.parentMount, target.parentIno),
-  );
-  const leaf = decodePathBytes(target.leafName);
+  const parentDir = decodePathBytes(await reconstructCanonicalDirPath(parent.mount, parent.ino));
+  const leaf = decodePathBytes(parent.leaf);
   return `${parentDir === "/" ? "" : parentDir}/${leaf}`;
 }
 

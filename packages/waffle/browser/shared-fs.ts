@@ -83,7 +83,11 @@ import {
   type StorageKind,
 } from "../vfs/worker/shared-fs-helpers.js";
 import {
+  matchFileContentOnHost,
   parseWriteFileOptions,
+  replaceFileIfMatchesOnHost,
+  validateChmodMode,
+  writeParsedFileOnHost,
   type ParsedWriteFileOptions,
 } from "../vfs/worker/write-file-options.js";
 
@@ -161,7 +165,6 @@ export interface RemoveCondition {
   readonly ifContent: Uint8Array;
 }
 
-const textEncoder = new TextEncoder();
 /** Rolled-back lanes kept for reuse; more would hold reservations nothing may ask for again. */
 const SPARE_LANES = 4;
 const textDecoder = new TextDecoder();
@@ -1605,49 +1608,9 @@ export class SharedFilesystem {
   }
 
   private async chmodOp(path: string, mode: number): Promise<void> {
-    if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
-      throw new RangeError(`chmod mode must be an integer between 0 and 0o7777, got ${mode}`);
-    }
+    validateChmodMode(mode);
     await this.readyPromise;
     await this.host.chmod(absolutePath(path), mode);
-  }
-
-  private async matchFileContentOp(
-    path: string,
-    expected: Uint8Array,
-    ifIdentities?: readonly FileIdentity[],
-  ): Promise<FileMatchResult> {
-    if (!(expected instanceof Uint8Array)) {
-      throw new TypeError("matchFileContent expected must be a Uint8Array");
-    }
-    const copy = new Uint8Array(expected);
-    const identities = ifIdentities !== undefined ? Array.from(ifIdentities) : undefined;
-    await this.readyPromise;
-    return this.host.matchFileContent(absolutePath(path), copy, identities);
-  }
-
-  private async replaceFileIfMatchesOp(
-    path: string,
-    bytes: Uint8Array,
-    ifContent: Uint8Array,
-    ifIdentity?: FileIdentity,
-  ): Promise<FileIdentity | undefined> {
-    if (!(bytes instanceof Uint8Array) || !(ifContent instanceof Uint8Array)) {
-      throw new TypeError("replaceFileIfMatches requires Uint8Array payloads");
-    }
-    const payloadCopy = new Uint8Array(bytes);
-    const expectedCopy = new Uint8Array(ifContent);
-    await this.readyPromise;
-    try {
-      const result = await this.host.writeFile(absolutePath(path), payloadCopy, {
-        ifContent: expectedCopy,
-        ...(ifIdentity !== undefined ? { ifIdentity } : {}),
-      });
-      return result.file;
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.EAGAIN) return undefined;
-      throw err;
-    }
   }
 
   private async readOp(path: string, options: ReadFileOptions): Promise<Uint8Array | undefined> {
@@ -1713,26 +1676,7 @@ export class SharedFilesystem {
     parsed: ParsedWriteFileOptions,
   ): Promise<boolean> {
     await this.readyPromise;
-    const norm = absolutePath(path);
-    const parent = parentDirOf(norm);
-    if (parsed.ifContent === undefined && parent !== "/") {
-      await this.host.mkdir(parent, { recursive: true, mode: 0o755 });
-    }
-    const bytes = typeof content === "string" ? textEncoder.encode(content) : content;
-    try {
-      const result = await this.host.writeFile(norm, bytes, {
-        durable: parsed.durable,
-        exclusive: parsed.exclusive,
-        ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
-        ...(parsed.ifContent !== undefined ? { ifContent: parsed.ifContent } : {}),
-      });
-      return result.durable;
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
-        throw new FilesystemError(20, `File exists: ${norm}`);
-      }
-      throw err;
-    }
+    return writeParsedFileOnHost(this.host, path, content, parsed);
   }
 
   /**
@@ -1892,7 +1836,9 @@ export class SharedFilesystem {
     expected: Uint8Array,
     options?: { readonly ifIdentities?: readonly FileIdentity[] },
   ): Promise<FileMatchResult> {
-    return this.admit(() => this.matchFileContentOp(path, expected, options?.ifIdentities));
+    return this.admit(() =>
+      matchFileContentOnHost(this.host, this.readyPromise, path, expected, options?.ifIdentities),
+    );
   }
 
   /** Internal identity-bound conditional replace-only write for `installPrograms`. */
@@ -1902,7 +1848,14 @@ export class SharedFilesystem {
     options: { readonly ifContent: Uint8Array; readonly ifIdentity?: FileIdentity },
   ): Promise<FileIdentity | undefined> {
     return this.admit(() =>
-      this.replaceFileIfMatchesOp(path, bytes, options.ifContent, options.ifIdentity),
+      replaceFileIfMatchesOnHost(
+        this.host,
+        this.readyPromise,
+        path,
+        bytes,
+        options.ifContent,
+        options.ifIdentity,
+      ),
     );
   }
 
