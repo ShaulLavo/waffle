@@ -5,10 +5,14 @@ import {
   arrayAppend,
   listenAbort,
   objectEntries,
+  reflectApply,
   SetConstructor,
   setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts";
+import type { PipeEndpointHandle } from "../../proc/pipes.js";
+import { controlWait } from "../../proc/control.js";
+import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import type {
   WorkerProcessClientOptions,
@@ -26,7 +30,12 @@ import type { Preview1NetworkConnection } from "../preview1-network-types.js";
 import type { createRuntimeTerminalCodec } from "../runtime-terminals.js";
 import type { observePipePoll } from "../operations/guest.js";
 import { deliveredTerminalOutput, type TerminalOutputWriter } from "../terminal-output.js";
-import type { WorkerExecutor } from "../worker.js";
+import type {
+  RuntimeWorkerHost,
+  RuntimeWorkerRequest,
+  WorkerBindingsContext,
+  WorkerExecutor,
+} from "../worker.js";
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -210,4 +219,70 @@ export function installProcessImports(
       return result;
     };
   }
+}
+
+export async function attachStartupStderr(handle: PipeEndpointHandle): Promise<() => void> {
+  const { attachPipeEndpoint } = await import("../../proc/pipes.js");
+  const endpoint = attachPipeEndpoint(handle);
+  return () => endpoint.close();
+}
+
+export async function attachWorkerSockets(
+  network: Preview1NetworkConnection | undefined,
+  wasi: Wasi,
+  checkActive: () => void,
+  checkIoActive: () => void,
+) {
+  if (!network?.sockets.length) return undefined;
+  const { attachPreview1Sockets } = await import("../preview1-socket.js");
+  checkActive();
+  const attached = attachPreview1Sockets(network, checkActive, (word, expected) => {
+    checkActive();
+    assertTerminalWaitAllowed();
+    controlWait(word, 0, expected, 10);
+    checkActive();
+  });
+  attached.install(wasi.descriptors, checkIoActive);
+  return attached;
+}
+
+export async function installWorkerLibcProfile(
+  wasi: Wasi,
+  module: WebAssembly.Module,
+  checkActive: () => void,
+): Promise<void> {
+  if (!wasi.needsFilesystemExtension(module)) return;
+  const { installLibcProfile } = await import("../../core/wasi/libc-profile.js");
+  checkActive();
+  installLibcProfile(wasi);
+}
+
+export async function instantiateGuestModule<R extends RuntimeWorkerRequest>(
+  module: WebAssembly.Module,
+  instanceImports: WebAssembly.Imports,
+  executor: WorkerExecutor<R>,
+  bindingsContext: WorkerBindingsContext<R>,
+  bindMemory: (memory: WebAssembly.Memory) => void,
+  startupCancelled: Promise<void>,
+  checkActive: () => void,
+): Promise<WebAssembly.Instance> {
+  if (!executor.instantiate) return new WebAssembly.Instance(module, instanceImports);
+  return Promise.race([
+    executor.instantiate(instanceImports, { ...bindingsContext, bindMemory }),
+    startupCancelled.then(() => {
+      checkActive();
+      throw new Error("startup cancelled");
+    }),
+  ]);
+}
+
+export function detachTerminalListeners(
+  removeListener: RuntimeWorkerHost["removeEventListener"],
+  host: RuntimeWorkerHost,
+  onError: (event: { error?: unknown; reason?: unknown; preventDefault(): void }) => void,
+  onRejection: (event: { error?: unknown; reason?: unknown; preventDefault(): void }) => void,
+): void {
+  if (!removeListener) return;
+  reflectApply(removeListener, host, ["error", onError]);
+  reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
 }

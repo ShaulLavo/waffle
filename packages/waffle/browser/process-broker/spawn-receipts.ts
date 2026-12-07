@@ -24,6 +24,7 @@ import {
   type PipeReservation,
 } from "../../proc/pipes.js";
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
+import type { ResolvedExecutable } from "../../proc/registry.js";
 import { describeStartError } from "../../proc/start-diagnostic.js";
 import { startFailure } from "../../proc/start-failure.js";
 import {
@@ -88,6 +89,14 @@ export interface SpawnReceiptsHost {
   trackTtyTransfers?(root: number, transferIds: readonly number[]): void;
   /** Drop an unbound TTY transfer hold if the receipt is refused before binding. */
   releaseTtyTransfer(root: number, transferId: number): void;
+  /** Consume a single-use precommit `FORK_EXEC` target for `(sourceImage, id, pid)`. */
+  consumePreparedExecutable?(
+    sourceImage: number,
+    id: number,
+    pid: number,
+  ): ResolvedExecutable | undefined;
+  /** Evict any stale precommit `FORK_EXEC` target for `sourceImage`. */
+  evictPreparedExecutable?(sourceImage: number): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
   /** True once `transportFor` handed `transport` out of the page. */
@@ -113,6 +122,7 @@ interface SpawnReceived {
   readonly kind: "spawn";
   readonly pid: number;
   readonly payload: OwnerSpawnLaunchPayload;
+  readonly preparedExecutable?: ResolvedExecutable;
   transport?: WorkerProcessTransport;
   /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
   readonly committed: readonly CommittedResource[];
@@ -208,6 +218,7 @@ export class SpawnReceipts {
   }
 
   private receivePreset(payload: OwnerPresetOutcomePayload): void {
+    this.host.evictPreparedExecutable?.(payload.sourceImage);
     this.host.advanceDisposed?.(payload.sourceImage, payload.id);
     const pid = payload.handle.pid;
     const entry: PresetReceived = {
@@ -233,12 +244,18 @@ export class SpawnReceipts {
     // for broker discard before `bind` runs.
     payload.transport.resources = plainTokens(committed);
     const pid = payload.transport.pid;
+    const preparedExecutable = this.host.consumePreparedExecutable?.(
+      payload.sourceImage,
+      payload.id,
+      pid,
+    );
     const ttyTransferIds = committedTtyTransfers(committed);
     if (ttyTransferIds.length) this.host.trackTtyTransfers?.(payload.root, ttyTransferIds);
     const entry: SpawnReceived = {
       kind: "spawn",
       pid,
       payload,
+      ...(preparedExecutable ? { preparedExecutable } : {}),
       committed,
       reservations: new Set(committedReservations(committed)),
       ttyTransfers: new Set(ttyTransferIds),
@@ -573,6 +590,7 @@ export class SpawnReceipts {
         attached: ready,
         open: () => this.host.open() && !entry.abandoned,
         rollback,
+        ...(entry.preparedExecutable ? { preparedExecutable: entry.preparedExecutable } : {}),
         registered: () => {
           registered = true;
           staged!.publish();

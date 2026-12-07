@@ -276,6 +276,10 @@ describe("owner request codec", () => {
       "TTY_WRITE",
       "TTY_IOCTL",
       "TTY_CLOSE",
+      "FORK_RESERVE",
+      "FORK_CANCEL",
+      "FORK_EXEC",
+      "FORK_EXIT",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

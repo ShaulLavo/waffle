@@ -6,6 +6,7 @@ import {
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { ResolvedExecutable } from "../../proc/registry.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
   PipeEndpointHandle,
@@ -64,6 +65,16 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
+  /** Consume a single-use precommit `FORK_EXEC` target for `(sourceImage, id, pid)`. */
+  consumePreparedExecutable?(
+    sourceImage: number,
+    id: number,
+    pid: number,
+  ): ResolvedExecutable | undefined;
+  /** Evict cached precommit target on owner refusal or advance past `id`. */
+  evictPreparedRequest?(sourceImage: number, id: number): void;
+  /** Evict cached precommit target on image retirement, stop, or preset exit. */
+  evictPreparedExecutable?(sourceImage: number): void;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
   /** See `SpawnReceiptsHost.handedOut`. */
@@ -176,6 +187,9 @@ export class OwnerRoots {
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),
+      consumePreparedExecutable: (sourceImage, id, pid) =>
+        broker.consumePreparedExecutable?.(sourceImage, id, pid),
+      evictPreparedExecutable: (sourceImage) => broker.evictPreparedExecutable?.(sourceImage),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -217,6 +231,8 @@ export class OwnerRoots {
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
+      onRefused: (key, id) => broker.evictPreparedRequest?.(key, id),
+      onImageSettled: (key) => broker.evictPreparedExecutable?.(key),
       report: (error) => broker.report(error),
       fault: (error) => this.enterFault(error),
     });

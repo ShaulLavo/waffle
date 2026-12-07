@@ -558,7 +558,11 @@ export class ProcessSupervisor {
     reservation: AdmittedSpawnReservation,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     this.options.assertProgramsCoherent?.();
     return this.reserveProcess(
@@ -589,7 +593,11 @@ export class ProcessSupervisor {
     admitted: boolean,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     const selector = spec.job;
@@ -649,6 +657,9 @@ export class ProcessSupervisor {
     try {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
+      const image = createProcessImage(1, request.cwd, descriptors, request, revocations);
+      if (finalization?.preparedExecutable)
+        image.preparedExecutable = finalization.preparedExecutable;
       this.table.insert(
         {
           pid,
@@ -657,7 +668,7 @@ export class ProcessSupervisor {
           processIdentity,
           job,
           cgroup,
-          image: createProcessImage(1, request.cwd, descriptors, request, revocations),
+          image,
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
           interrupt,
@@ -857,19 +868,23 @@ export class ProcessSupervisor {
   }
   private async launch(record: ProcessRecord): Promise<void> {
     const image = record.image;
+    const prepared = image.preparedExecutable;
+    image.preparedExecutable = undefined;
     try {
       this.options.assertProgramsCoherent?.();
-      const executable = await this.options.registry.resolve(
-        image.request!.executable,
-        image.request!.cwd,
-        () => {
-          this.options.assertProgramsCoherent?.();
-          if (record.result || record.revoked || readOutcome(record.outcome))
-            throw new Error("process exited before executable admission completed");
-        },
-        image.request!.argv,
-        this.options.commandPrograms?.(record.rootPid),
-      );
+      const executable =
+        prepared ??
+        (await this.options.registry.resolve(
+          image.request!.executable,
+          image.request!.cwd,
+          () => {
+            this.options.assertProgramsCoherent?.();
+            if (record.result || record.revoked || readOutcome(record.outcome))
+              throw new Error("process exited before executable admission completed");
+          },
+          image.request!.argv,
+          this.options.commandPrograms?.(record.rootPid),
+        ));
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
       if (settled) {

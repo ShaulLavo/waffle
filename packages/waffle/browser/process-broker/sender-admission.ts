@@ -18,6 +18,7 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import type { CommandScopes } from "./command-scopes.js";
+import { rejectForkExecResolve } from "./fork-precommit.js";
 
 export function senderRevoked(
   result: ReturnType<typeof readOutcome>,
@@ -90,7 +91,7 @@ export class SenderAdmission {
     return message.transport.pid === senderPid;
   }
   private commandMessageStopped(message: WorkerProcessMessage): boolean {
-    if (message.operation !== "exec") return false;
+    if (message.operation !== "exec" && message.operation !== "fork-exec-resolve") return false;
     try {
       return this.commands.admissionClosed(message.transport);
     } catch (error) {
@@ -142,6 +143,10 @@ export class SenderAdmission {
     }
     if (message.operation === "access" || message.operation === "access-cancel") {
       rejectWorkerAccess(message);
+      return;
+    }
+    if (message.operation === "fork-exec-resolve") {
+      rejectForkExecResolve(message);
       return;
     }
     if (message.operation === "reap-job") {

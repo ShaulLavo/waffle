@@ -204,8 +204,9 @@ export class ExecutableRegistry {
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
+    options?: { readonly refuseHosted?: boolean },
   ): Promise<ResolvedExecutable> {
-    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms);
+    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms, options);
     if (
       resolved.kind === "module" &&
       resolved.execution?.threads === "refuse" &&
@@ -223,11 +224,16 @@ export class ExecutableRegistry {
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
+    options?: { readonly refuseHosted?: boolean },
   ): Promise<ResolvedExecutable> {
     const admitted = await this.admit(name, cwd, assertActive, argv, commandPrograms ?? "execute");
     const entry = admitted.entry;
     assertActive();
-    if ("command" in entry) return this.resolveCommand(entry, admitted.argv, assertActive);
+    if ("command" in entry) {
+      if (options?.refuseHosted)
+        throw new ExecutableFormatError(`${name} is a hosted command; unsupported in fork exec`);
+      return this.resolveCommand(entry, admitted.argv, assertActive);
+    }
     let pending = this.modules.get(entry.module);
     if (!pending) {
       let complete!: (module: WebAssembly.Module | PromiseLike<WebAssembly.Module>) => void;

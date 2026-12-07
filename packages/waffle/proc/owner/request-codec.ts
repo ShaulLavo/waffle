@@ -94,7 +94,22 @@ export const OwnerRequestKind = objectFreeze({
   TTY_WRITE: TtyOwnerRequestKind.TTY_WRITE,
   TTY_IOCTL: TtyOwnerRequestKind.TTY_IOCTL,
   TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
+  // 13..15 reserved for future TTY request kinds.
+  FORK_RESERVE: 16,
+  FORK_CANCEL: 17,
+  FORK_EXEC: 18,
+  FORK_EXIT: 19,
 } as const);
+
+/** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
+export interface OwnerForkSignalMasks {
+  readonly signalMask: bigint;
+  readonly signalIgnore: bigint;
+  readonly signalPending: bigint;
+}
+
+/** Wire outcome kind for fixed-frame `FORK_EXIT`. */
+const ForkExitOutcomeKind = objectFreeze({ EXITED: 0, SIGNALED: 1 } as const);
 
 /** Decoded request frame from an image's `OwnerRequestLane`. */
 export type DecodedOwnerRequest =
@@ -151,6 +166,23 @@ export type DecodedOwnerRequest =
   | {
       readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
       readonly endpointId: number;
+    }
+  | { readonly kind: typeof OwnerRequestKind.FORK_RESERVE }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_CANCEL;
+      readonly reservationPid: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_EXIT;
+      readonly reservationPid: number;
+      readonly outcomeKind: "exited" | "signaled";
+      readonly outcomeCode: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_EXEC;
+      readonly reservationPid: number;
+      readonly signals: OwnerForkSignalMasks;
+      readonly body: OwnerRequestBody;
     };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -311,9 +343,13 @@ class Reader {
   private readonly byteOffset: number;
   private readonly byteLength: number;
   private at = 0;
-  constructor(private readonly bytes: Uint8Array) {
+  constructor(
+    private readonly bytes: Uint8Array,
+    length = typedArrayByteLength(bytes),
+  ) {
     this.byteOffset = typedArrayByteOffset(bytes);
-    this.byteLength = typedArrayByteLength(bytes);
+    if (!isInteger(length) || length < 0 || length > typedArrayByteLength(bytes)) throw malformed();
+    this.byteLength = length;
     this.view = new DataViewConstructor(typedArrayBuffer(bytes), this.byteOffset, this.byteLength);
   }
   private take(count: number): number {
@@ -820,10 +856,7 @@ function writeBindingsAndTail(
   if (optional.pgroup !== undefined) writer.i32(optional.pgroup);
 }
 
-export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
-  const writer = new Writer();
-  writer.u8(REQUEST_VERSION);
-  writer.u8(OwnerRequestKind.SPAWN);
+function writeSpawnPayload(writer: Writer, request: OwnerRequestBody): void {
   const optional = readSpawnOptionalFields(request);
   writer.u32(optional.flags);
   writer.string(request.executable);
@@ -848,6 +881,77 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   if (optional.worker !== undefined) writeValue(writer, optional.worker, 0);
   if (optional.cgroup !== undefined) writer.string(optional.cgroup);
   writeBindingsAndTail(writer, request, optional);
+}
+
+export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SPAWN);
+  writeSpawnPayload(writer, request);
+  return writer.finish();
+}
+
+/** Write fixed-frame `FORK_RESERVE` (2 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkReserveFixed(scratch: Uint8Array): number {
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_RESERVE;
+  return 2;
+}
+
+/** Write fixed-frame `FORK_CANCEL` (6 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkCancelFixed(
+  scratch: Uint8Array,
+  view: DataView,
+  reservationPid: number,
+): number {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_CANCEL;
+  dataViewSetUint32(view, 2, reservationPid >>> 0, true);
+  return 6;
+}
+
+/** Write fixed-frame `FORK_EXIT` (14 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkExitFixed(
+  scratch: Uint8Array,
+  view: DataView,
+  reservationPid: number,
+  outcomeKind: "exited" | "signaled",
+  outcomeCode: number,
+): number {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  if (!isInteger(outcomeCode) || outcomeCode < 0 || outcomeCode > 0x7fffffff) throw malformed();
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_EXIT;
+  dataViewSetUint32(view, 2, reservationPid >>> 0, true);
+  dataViewSetUint32(
+    view,
+    6,
+    outcomeKind === "signaled" ? ForkExitOutcomeKind.SIGNALED : ForkExitOutcomeKind.EXITED,
+    true,
+  );
+  dataViewSetUint32(view, 10, outcomeCode >>> 0, true);
+  return 14;
+}
+
+/** Encode a `FORK_EXEC` request carrying `reservationPid`, 24-byte signal masks, and spawn body. */
+export function encodeOwnerForkExec(
+  reservationPid: number,
+  signals: OwnerForkSignalMasks,
+  request: OwnerRequestBody,
+): Uint8Array {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.FORK_EXEC);
+  writer.u32(reservationPid);
+  writer.u64(signals.signalMask & MAX_U64);
+  writer.u64(signals.signalIgnore & MAX_U64);
+  writer.u64(signals.signalPending & MAX_U64);
+  writeSpawnPayload(writer, request);
   return writer.finish();
 }
 
@@ -904,9 +1008,10 @@ export {
 } from "../tty/endpoint.ts";
 
 /** Decode any versioned request frame from the owner's private copy. */
-export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest {
-  if (typedArrayByteLength(bytes) > OWNER_BODY_MAX_BYTES) throw tooBig();
-  const reader = new Reader(bytes);
+export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): DecodedOwnerRequest {
+  const frameLength = length ?? typedArrayByteLength(bytes);
+  if (frameLength > OWNER_BODY_MAX_BYTES) throw tooBig();
+  const reader = new Reader(bytes, frameLength);
   if (reader.u8() !== REQUEST_VERSION) throw malformed();
   const kind = reader.u8();
   switch (kind) {
@@ -988,6 +1093,46 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
       const endpointId = reader.u32();
       reader.end();
       return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
+    }
+    case OwnerRequestKind.FORK_RESERVE:
+      reader.end();
+      return { kind: OwnerRequestKind.FORK_RESERVE };
+    case OwnerRequestKind.FORK_CANCEL: {
+      const reservationPid = reader.i32();
+      if (reservationPid <= 0) throw malformed();
+      reader.end();
+      return { kind: OwnerRequestKind.FORK_CANCEL, reservationPid };
+    }
+    case OwnerRequestKind.FORK_EXIT: {
+      const reservationPid = reader.i32();
+      const outcomeKindWord = reader.u32();
+      const outcomeCode = reader.i32();
+      if (reservationPid <= 0 || outcomeCode < 0) throw malformed();
+      if (
+        outcomeKindWord !== ForkExitOutcomeKind.EXITED &&
+        outcomeKindWord !== ForkExitOutcomeKind.SIGNALED
+      )
+        throw malformed();
+      reader.end();
+      return {
+        kind: OwnerRequestKind.FORK_EXIT,
+        reservationPid,
+        outcomeKind: outcomeKindWord === ForkExitOutcomeKind.SIGNALED ? "signaled" : "exited",
+        outcomeCode,
+      };
+    }
+    case OwnerRequestKind.FORK_EXEC: {
+      const reservationPid = reader.i32();
+      if (reservationPid <= 0) throw malformed();
+      const signalMask = reader.u64();
+      const signalIgnore = reader.u64();
+      const signalPending = reader.u64();
+      return {
+        kind: OwnerRequestKind.FORK_EXEC,
+        reservationPid,
+        signals: { signalMask, signalIgnore, signalPending },
+        body: readSpawnBody(reader),
+      };
     }
     default:
       throw malformed();

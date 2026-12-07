@@ -47,6 +47,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/gpu/codec.ts": "Service-only schema decoder and encoder.",
   "browser/command-owner.ts":
     "Page-only runtime-keyed command-owner channel and trusted Preview 1 launchers.",
+  "browser/process-broker/fork-precommit.ts":
+    "Page-only precommit FORK_EXEC target resolution and prepared-target cache.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
   "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
@@ -62,6 +64,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/fork.ts":
+    "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
@@ -181,6 +185,7 @@ export const enforcedModules = [
   "browser/worker/preview1.ts",
   "browser/worker/preview1-terminal.ts",
   "browser/worker/memory.ts",
+  "browser/worker/fork-controller.ts",
   "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",
   "browser/guarded-stream.ts",
@@ -223,6 +228,7 @@ export const enforcedModules = [
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
+  "proc/owner/client-fork.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",

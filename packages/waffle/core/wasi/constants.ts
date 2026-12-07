@@ -33,6 +33,7 @@ export {
   ELOOP,
   ENOBUFS,
   ENOENT,
+  ENOLCK,
   ENOSYS,
   ENOTCAPABLE,
   ENOTDIR,
@@ -110,6 +111,8 @@ export interface WasiOptions {
   sleep(ms: number): void;
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void;
+  /** Checked before every WASI / runtime_fs import (e.g. post-landing restore-only trap). */
+  guardImport?(name: string): void;
   /** Wake word; without interruptPending, a nonzero value is ready. Poll never consumes it. */
   interrupt?: ControlCells;
   /** Nonconsuming readiness when interrupt is advisory (for example handled process signals). */

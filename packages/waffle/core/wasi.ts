@@ -257,7 +257,33 @@ export class Wasi {
     }
     const state = this.state;
     this.filesystem = Object.freeze({
-      path_open_cooperative: pathOpenCooperative.bind(null, state),
+      path_open_cooperative: (
+        dirfd: number,
+        dirflags: number,
+        pathPtr: number,
+        pathLen: number,
+        oflags: number,
+        rightsBase: bigint,
+        rightsInheriting: bigint,
+        fdflags: number,
+        expectedAlias: bigint,
+        outPtr: number,
+      ) =>
+        state.descriptors.inForkChild
+          ? ENOSYS
+          : pathOpenCooperative(
+              state,
+              dirfd,
+              dirflags,
+              pathPtr,
+              pathLen,
+              oflags,
+              rightsBase,
+              rightsInheriting,
+              fdflags,
+              expectedAlias,
+              outPtr,
+            ),
       fd_reopen_alias: reopenAlias.bind(null, state),
       path_permissions_get: pathPermissions.bind(null, state),
       path_filestat_set_mode: pathSetMode.bind(null, state),
@@ -271,10 +297,16 @@ export class Wasi {
       path_realpath: pathRealpath.bind(null, state),
       path_probe: pathProbe.bind(null, state),
       watch_open: watchOpen.bind(null, state),
-      watch_ready: () => (state.watches?.ready() ? 1 : 0),
-      watch_read: watchRead.bind(null, state),
-      watch_next: watchNext.bind(null, state),
-      watch_close: (id: number) => state.watches?.close(id >>> 0) ?? EBADF,
+      watch_ready: () => {
+        if (state.descriptors.inForkChild) return ENOSYS;
+        return state.watches?.ready() ? 1 : 0;
+      },
+      watch_read: (id: number, ptr: number, len: number, out: number) =>
+        state.descriptors.inForkChild ? ENOSYS : watchRead(state, id, ptr, len, out),
+      watch_next: (id: number, ptr: number, len: number, out: number) =>
+        state.descriptors.inForkChild ? ENOSYS : watchNext(state, id, ptr, len, out),
+      watch_close: (id: number) =>
+        state.descriptors.inForkChild ? ENOSYS : (state.watches?.close(id >>> 0) ?? EBADF),
       fd_flock: fdFlock.bind(null, state),
       fd_lock: fdLock.bind(null, state),
     });
@@ -451,6 +483,10 @@ export class Wasi {
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace;
     return (...args: never[]) => {
+      if (this.opts.guardImport) this.opts.guardImport(name);
+      if (name === "proc_exit" && this.descriptors.inForkChild) {
+        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode");
+      }
       try {
         const result = fn(...args);
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`);

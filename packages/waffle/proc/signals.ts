@@ -1,6 +1,8 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
+  ArrayBufferConstructor,
   atomicsLoad,
+  BigInt64ArrayConstructor,
   BigIntConstructor,
   isInstance,
   isSharedArrayBuffer,
@@ -20,6 +22,7 @@ import {
   controlCas,
   controlExchange,
   controlNotify,
+  controlStore,
 } from "./control.ts";
 import { type OutcomeWord, claimOutcome, readOutcome } from "./outcome.ts";
 
@@ -295,6 +298,83 @@ export function terminateSignal(transport: SignalTransport, signal: number): boo
   publishWake(transport, winner.code);
   return true;
 }
+/** 24-byte signal snapshot transferred from a fork child into owner turn C of `FORK_EXEC`. */
+export interface ForkExecSignalInit {
+  readonly signalMask: bigint;
+  readonly signalIgnore: bigint;
+  readonly signalPending: bigint;
+}
+
+/**
+ * Shared per-cell exec transition rule used by both same-PID `resetImageSignals` and owner
+ * `initializeForkExecSignals`: `IGNORE` stays `IGNORE`, `HANDLE` resets to `DEFAULT`, blocked
+ * state stays (except unblockable `SIGKILL`/`SIGSTOP`), blocked pending signals survive, and
+ * unblocked pending signals survive only when `keepsPending` allows them (authorizing a fatal
+ * claim via `claimsDefaultAction`).
+ */
+function execTransitionUpdatedCell(signal: number, cell: number): number {
+  const prevDisposition = cell & DISPOSITION_MASK;
+  const newDisposition =
+    prevDisposition === SignalDisposition.IGNORE && signal !== Signal.SIGKILL
+      ? SignalDisposition.IGNORE
+      : SignalDisposition.DEFAULT;
+  const unblockable = signal === Signal.SIGKILL || signal === Signal.SIGSTOP;
+  const blocked = !unblockable && (cell & SIGNAL_BLOCKED) !== 0 ? SIGNAL_BLOCKED : 0;
+  if ((cell & SIGNAL_PENDING) === 0) return newDisposition | blocked;
+  if (blocked !== 0) return newDisposition | blocked | SIGNAL_PENDING;
+  return keepsPending(signal, newDisposition) ? newDisposition | SIGNAL_PENDING : newDisposition;
+}
+
+/** Copy parent dispositions and mask into a fresh fork-child signal table with empty pending bits. */
+export function copyForkChildSignals(parentState: ControlCells, childState: ControlCells): void {
+  const inherited = DISPOSITION_MASK | SIGNAL_BLOCKED;
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal) || signal === Signal.SIGKILL) continue;
+    const cell = controlLoad(parentState, signal) & inherited;
+    if (cell !== 0) controlStore(childState, signal, cell);
+  }
+}
+
+/** Snapshot a child's local signal cells into the 24-byte `FORK_EXEC` bitmask representation. */
+export function snapshotForkExecSignals(state: ControlCells): ForkExecSignalInit {
+  let mask = 0n;
+  let ignore = 0n;
+  let pending = 0n;
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal) || signal === Signal.SIGKILL) continue;
+    const cell = controlLoad(state, signal);
+    const bit = signalBit(signal);
+    if (signal !== Signal.SIGSTOP && (cell & SIGNAL_BLOCKED) !== 0) mask |= bit;
+    if ((cell & DISPOSITION_MASK) === SignalDisposition.IGNORE) ignore |= bit;
+    if ((cell & SIGNAL_PENDING) !== 0) pending |= bit;
+  }
+  return { signalMask: mask, signalIgnore: ignore, signalPending: pending };
+}
+
+/**
+ * Initialize an unpublished phase-2 `FORK_EXEC` row's signal cells inside owner turn C using the
+ * shared exec transition and `claimsDefaultAction` rule. Returns the lowest unblocked pending
+ * terminating signal that claimed the row before publication, or `0` if none claimed.
+ */
+export function initializeForkExecSignals(cells: ControlCells, init: ForkExecSignalInit): number {
+  let terminating = 0;
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal) || signal === Signal.SIGKILL) continue;
+    const bit = signalBit(signal);
+    const disp =
+      (init.signalIgnore & bit) !== 0n ? SignalDisposition.IGNORE : SignalDisposition.DEFAULT;
+    const blocked =
+      signal !== Signal.SIGSTOP && (init.signalMask & bit) !== 0n ? SIGNAL_BLOCKED : 0;
+    const pending = (init.signalPending & bit) !== 0n ? SIGNAL_PENDING : 0;
+    const updated = execTransitionUpdatedCell(signal, disp | blocked | pending);
+    const fatal = claimsDefaultAction(signal, updated);
+    const next = fatal ? updated & ~SIGNAL_PENDING : updated;
+    if (next !== 0) controlStore(cells, signal, next);
+    if (fatal && terminating === 0) terminating = signal;
+  }
+  return terminating;
+}
+
 /**
  * Exec's step for one handled signal: its disposition becomes the default and its blocked bit
  * stays. A pending delivery stays while it is blocked, as on Linux, and otherwise only when the
@@ -304,11 +384,7 @@ export function terminateSignal(transport: SignalTransport, signal: number): boo
 function execDefaultSignal(state: ControlCells, signal: number, interrupt: ControlCells): boolean {
   const { fatal } = updateCell(state, signal, (cell) => {
     if ((cell & DISPOSITION_MASK) !== SignalDisposition.HANDLE) return cell;
-    const kept =
-      cell & SIGNAL_BLOCKED || terminatesByDefault(signal)
-        ? SIGNAL_PENDING | SIGNAL_BLOCKED
-        : SIGNAL_BLOCKED;
-    return SignalDisposition.DEFAULT | (cell & kept);
+    return execTransitionUpdatedCell(signal, cell);
   });
   releaseHint(state, signal, interrupt);
   return fatal;
@@ -404,6 +480,36 @@ export interface SignalTransport {
   readonly requestedSignal: ControlCells;
   readonly outcome: OutcomeWord;
 }
+
+/**
+ * Per-image signal view splitting physical cancellation and shared wake words from local
+ * signal readiness and child-mode terminal landing triggers.
+ */
+export interface SignalView {
+  readonly physicalOutcome: OutcomeWord;
+  readonly physicalInterrupt: ControlCells;
+  signals: SignalTransport;
+  spawnDiagnostic: string;
+  onTerminalSignal?: (signal: number) => number;
+}
+
+/** Byte size of the naturally aligned worker-private non-shared child `SignalTransport`. */
+export const LOCAL_SIGNAL_TRANSPORT_BYTES = 276;
+
+/**
+ * Allocate a worker-private 276-byte non-shared `SignalTransport` for Phase 1 fork child mode:
+ * `outcome` at `0..7`, `signalState` at `8..267`, `interrupt` at `268..271`, `requestedSignal` at
+ * `272..275`. Consumes zero SharedArrayBuffer quota or Safari reservation budget.
+ */
+export function createLocalSignalTransport(): SignalTransport {
+  const buffer = new ArrayBufferConstructor(LOCAL_SIGNAL_TRANSPORT_BYTES);
+  return {
+    outcome: new BigInt64ArrayConstructor(buffer, 0, 1),
+    signalState: new Int32ArrayConstructor(buffer, 8, 65),
+    interrupt: new Int32ArrayConstructor(buffer, 268, 1),
+    requestedSignal: new Int32ArrayConstructor(buffer, 272, 1),
+  };
+}
 export interface SignalRequestResult {
   readonly action: "default" | "ignore" | "handled" | "blocked" | "settled";
   readonly outcome: ProcessExit | null;
@@ -432,7 +538,10 @@ function publishWake(transport: SignalTransport, signal: number, localSignal = f
     publishWord(transport.requestedSignal, Signal.SIGKILL);
     publishWord(transport.interrupt, Signal.SIGKILL);
   }
-  controlNotify(transport.interrupt, 0);
+  const interruptBuffer = isInstance(transport.interrupt, TaggedCells)
+    ? transport.interrupt.buffer
+    : typedArrayBuffer(transport.interrupt);
+  if (isSharedArrayBuffer(interruptBuffer)) controlNotify(transport.interrupt, 0);
 }
 function reconcileHandledWake(transport: SignalTransport, signal: number): void {
   if (deliverable(transport.signalState, signal)) return;

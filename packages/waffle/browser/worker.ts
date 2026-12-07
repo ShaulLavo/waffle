@@ -22,14 +22,24 @@ import {
 } from "../memory/control.js";
 import {
   adoptStdio,
+  attachStartupStderr,
+  attachWorkerSockets,
   bindingTargets,
+  detachTerminalListeners,
   installProcessImports,
+  installWorkerLibcProfile,
+  instantiateGuestModule,
   processBindingOptions,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
 import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
+import {
+  WorkerForkController,
+  createWorkerSignalView,
+  hasNonEmptyRecord,
+} from "./worker/fork-controller.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
@@ -59,8 +69,8 @@ import {
   waitStatus,
 } from "../proc/outcome.js";
 // Process bootstrap shared by preview1 commands and injected guest executors.
-import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js";
-import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
+import { checkedSignal, type ProcessExit } from "../proc/types.js";
+import { defaultSignalTerminates, signalPending, type SignalView } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
   fsErrno,
@@ -584,6 +594,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let hasSpawnedThread = false;
   let execHandoff: ExecDescriptorHandoff | undefined;
   let process: ProcessABI | undefined;
+  let forkController: WorkerForkController | undefined;
   let processSignalExit: typeof import("../proc/abi.js").ProcessSignalExit | undefined;
   let discardedStdio: Stream[] = [];
   const sleepCell = createSleepCell(host);
@@ -893,6 +904,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     if (winner?.kind !== "start-failed") attempt(() => releaseStartupStderr?.());
     attempt(() => executor.beforeFinish?.());
+    attempt(() => forkController?.dispose());
     attempt(() => memorySampler?.sample());
     // Legacy transports must buffer diagnostics before publishing logical completion.
     if (
@@ -1078,20 +1090,14 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     initializeObservation();
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive);
     const processModules = loadProcessModules(req.runtimeProcess);
-    if (req.startupStderr) {
-      const { attachPipeEndpoint } = await import("../proc/pipes.js");
-      const endpoint = attachPipeEndpoint(req.startupStderr);
-      releaseStartupStderr = () => endpoint.close();
-    }
+    if (req.startupStderr) releaseStartupStderr = await attachStartupStderr(req.startupStderr);
     const runtime = processModules ? await processModules.client : null;
     startStep(memorySampler, "runtime-loaded");
     const { runtimeState, interrupt } = adoptRuntimeState(runtime);
+    const signalView = createWorkerSignalView(runtimeState?.signals);
     hostOutput = hostOutputWriter(req.terminalOutput, {
       checkActive: checkIoActive,
-      interrupted: () =>
-        runtimeState
-          ? signalPending(runtimeState.signals)
-          : (executor.interruptPending?.() ?? false),
+      interrupted: workerSignalProbe(signalView, executor) ?? (() => false),
       doorbell: () => postToHost({ type: "terminal-output" }),
     });
     const initial = initialStdio(runtimeState, ownedStdio, checkIoActive, hostOutput);
@@ -1158,50 +1164,40 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const { env, namespaces } = settings;
     groupMember = await attachGroupMember(req, checkActive, cancellation.signal, runtime);
     startStep(memorySampler, "group-joined");
+    forkController = new WorkerForkController({
+      module: req.module,
+      hasProcessOwner: req.processOwner !== undefined,
+      hasMemoryGroup: req.memoryGroup !== undefined,
+      hasLinkPlan: "linkPlan" in req,
+      hasGraphics: req.graphics !== undefined,
+      hasCustomInstantiate: executor.instantiate !== undefined,
+      hasExecutorNamespaces: hasNonEmptyRecord(namespaces),
+      isThreadMember: () => isThreadMember,
+      hasSpawnedThread: () => hasSpawnedThread,
+      memory: () => boundMemory,
+      wasi: () => wasi ?? undefined,
+      rebindMemory: (memory) => wasi!.bindMemory(memory),
+      process: () => process,
+      runtimeProcess: () => runtimeProcess ?? undefined,
+      forkExec: (reservationPid, signals, request, onDiagnostic) =>
+        runtimeProcess!.forkExec(reservationPid, signals, request, { onDiagnostic }),
+      signalView: () => signalView,
+      checkActive,
+      setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
+    });
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
-    const processImports: Record<string, (...args: number[]) => number | void> = {
-      fd_reopen: (
-        fd: number,
-        oflags: number,
-        fdflags: number,
-        base: number | bigint,
-        out: number,
-      ) => {
-        checkActive();
-        return wasi!.fdReopen(fd, oflags, fdflags, BigInt(base), out);
-      },
-      fd_kind: (fd) => {
-        checkActive();
-        return wasi!.descriptors.kind(fd! >>> 0);
-      },
-      inherited_fd: (index) => {
-        checkActive();
-        return inherited[index! >>> 0] ?? -44; // WASI ENOENT ends the list
-      },
-      signal: (signal, mode) => executor.signal?.(signal!, mode!) ?? -52,
-      // The mask calls need the kernel's signal cells; without a runtime process they report
-      // ENOSYS like `signal`, and a runtime process replaces them below.
-      signal_mask: () => -52,
-      signal_pending: () => -52,
-      // Guest-owned runtime_proc.interrupted remains the cooperative handled-signal probe.
-      // Instrumented source checkpoints use the private fatal import below so a pre-existing
-      // interrupted import is never rebound to immutable supervisor-outcome semantics.
-      interrupted: () => executor.signal?.(0, 0) ?? 0,
-      __waffle_fatal: () => {
+    const processImports = forkController.buildProcessImports({
+      wasi: () => wasi ?? undefined,
+      inherited: () => inherited,
+      signal: executor.signal ? (sig, mode) => executor.signal!(sig, mode) : undefined,
+      fatal: () => {
         if (!observer) return fatalInterrupt(outcome);
         return observedOutcome()?.kind === "signaled" ? localOutcome!.code : 0;
       },
-      default_signal: (signal) => {
-        try {
-          defaultSignal(signal!);
-          return 0;
-        } catch (error) {
-          if (error instanceof ProcessError) return -error.errno;
-          throw error;
-        }
-      },
-    };
+      defaultSignal,
+      checkActive,
+    });
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     wasi = new Wasi({
@@ -1222,23 +1218,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       diagnostic: (data) => {
         post("stderr", data);
       },
-      sleep: (ms) => {
-        checkActive();
-        if (ms > 0) {
-          assertTerminalWaitAllowed();
-          if (sleepCell) atomicsWait(sleepCell, 0, 0, ms);
-          else {
-            const end = perfNow() + ms;
-            while (perfNow() < end) {
-              /* worker-local spin */
-            }
-          }
-        }
-        checkActive();
-      },
+      sleep: createWasiSleep(sleepCell, checkActive),
       checkActive,
+      guardImport: () => forkController?.assertNotLanding(),
       interrupt,
-      interruptPending: workerSignalProbe(runtimeState, executor),
+      interruptPending: workerSignalProbe(signalView, executor),
       wait: (word, expected, ms) => {
         checkActive();
         assertTerminalWaitAllowed();
@@ -1330,6 +1314,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         processIdentity: runtimeProcess.processIdentity,
         service: runtimeProcess,
         signals: runtimeProcess.signals,
+        ...(signalView ? { signalView } : {}),
         wake: runtimeProcess.wake,
         futexReady: groupMember.watchReady,
         threadMember: isThreadMember,
@@ -1341,12 +1326,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       executor.beforeBindings?.(bindingsContext);
       if (done) return;
     }
-    if (req.network?.sockets.length) {
-      const { attachPreview1Sockets } = await import("./preview1-socket.js");
-      checkActive();
-      socketNetwork = attachPreview1Sockets(req.network, checkActive, socketWait(checkActive));
-      socketNetwork.install(wasi.descriptors, checkIoActive);
-    }
+    socketNetwork = await attachWorkerSockets(req.network, wasi, checkActive, checkIoActive);
     const enter = () => {
       checkActive();
       let committed = true;
@@ -1362,24 +1342,20 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       finish({ code: await executor.run(hostProgramContext(bindingsContext, bindMemory, enter)) });
       return;
     }
-    if (wasi.needsFilesystemExtension(req.module)) {
-      const { installLibcProfile } = await import("../core/wasi/libc-profile.js");
-      checkActive();
-      installLibcProfile(wasi);
-    }
+    await installWorkerLibcProfile(wasi, req.module, checkActive);
     inherited = wasi.descriptors.inheritable();
     const instantiating = perfNow();
     const instanceImports = prepareGuestImports(executor, bindingsContext, bindMemory);
     if (instanceImports === undefined) return;
-    const instance = executor.instantiate
-      ? await Promise.race([
-          executor.instantiate(instanceImports, { ...bindingsContext, bindMemory }),
-          startupCancelled.then(() => {
-            checkActive();
-            throw new Error("startup cancelled");
-          }),
-        ])
-      : new WebAssembly.Instance(req.module, instanceImports);
+    const instance = await instantiateGuestModule(
+      req.module,
+      instanceImports,
+      executor,
+      bindingsContext,
+      bindMemory,
+      startupCancelled,
+      checkActive,
+    );
     if (done) return;
     const executionContext = bindGuestInstance(instance, context, bindMemory, instantiating);
     await Promise.race([executor.instantiated?.(executionContext), startupCancelled]);
@@ -1395,17 +1371,36 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     try {
       await pendingFinish;
     } finally {
-      if (removeListener) reflectApply(removeListener, host, ["error", onError]);
-      if (removeListener) reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
+      detachTerminalListeners(removeListener, host, onError, onRejection);
     }
   }
 }
 
+function createWasiSleep(
+  sleepCell: Int32Array | null,
+  checkActive: () => void,
+): (ms: number) => void {
+  return (ms) => {
+    checkActive();
+    if (ms > 0) {
+      assertTerminalWaitAllowed();
+      if (sleepCell) atomicsWait(sleepCell, 0, 0, ms);
+      else {
+        const end = perfNow() + ms;
+        while (perfNow() < end) {
+          /* worker-local spin */
+        }
+      }
+    }
+    checkActive();
+  };
+}
+
 function workerSignalProbe(
-  runtimeState: RuntimeWorkerState | null,
+  signalView: SignalView | undefined,
   executor: Pick<WorkerExecutor, "interruptPending">,
 ): (() => boolean) | undefined {
-  if (runtimeState) return () => signalPending(runtimeState.signals);
+  if (signalView) return () => signalPending(signalView.signals);
   if (executor.interruptPending) return () => executor.interruptPending!();
   return undefined;
 }
@@ -1458,15 +1453,6 @@ function setupPipeObservation(
   } catch {
     return;
   }
-}
-
-function socketWait(checkActive: () => void): (word: Int32Array, expected: number) => void {
-  return (word, expected) => {
-    checkActive();
-    assertTerminalWaitAllowed();
-    controlWait(word, 0, expected, 10);
-    checkActive();
-  };
 }
 
 function captureNetworkPort(connection: { readonly port: MessagePort } | undefined): () => void {

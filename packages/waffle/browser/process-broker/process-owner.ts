@@ -88,6 +88,10 @@ export interface ProcessOwnerHostOptions {
   rootLive(rootPid: number): boolean;
   /** The image's `settlePorts` step, before its attachment port's page end closes. */
   settlePorts?(key: number): void;
+  /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
+  onRefused?(key: number, id: number): void;
+  /** The owner settled retirement of image `key` (evicts cached precommit targets). */
+  onImageSettled?(key: number): void;
   report(error: unknown): void;
   /** Runs once, after every internal request promise has already been rejected. */
   fault(error: unknown, fence: Promise<boolean>): void;
@@ -873,6 +877,7 @@ export class ProcessOwnerHost {
       pid: transport.pid,
       generation: transport.generation,
       vfsPid: filesystem.pid,
+      vfsLaneId: filesystem.laneId,
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
@@ -1172,9 +1177,11 @@ export class ProcessOwnerHost {
         return;
       case "refused":
         this.joins.refused(message.key, message.id);
+        this.options.onRefused?.(message.key, message.id);
         return;
       case "image-settled":
         this.dropImageBacking(message.key);
+        this.options.onImageSettled?.(message.key);
         return;
       case "launch":
         if (this.faulted || this.disposed) return;
