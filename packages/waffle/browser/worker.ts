@@ -69,6 +69,7 @@ import {
   closeDiscardedStdio,
   disposeProcessDescriptors,
   hostOutputWriter,
+  initialPreopens,
   initialStdio,
   ownedStreams,
   type PosixTeardownMode,
@@ -428,10 +429,6 @@ function captureWorkerHost(host: RuntimeWorkerHost) {
     reflectApply(postMethod, host, transfer ? [message, transfer] : [message]);
   };
   return { postToHost, addListener, removeListener };
-}
-
-function residentPreopens(_filesystem: FilesystemConnection): Record<string, string> {
-  return { "/": "/" };
 }
 
 function startupControl(connection: NotificationConnection | undefined, fs: FilesystemClient) {
@@ -1089,7 +1086,13 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           : (executor.interruptPending?.() ?? false),
       doorbell: () => postToHost({ type: "terminal-output" }),
     });
-    const initial = initialStdio(runtimeState, ownedStdio, checkIoActive, hostOutput);
+    const initial = initialStdio(
+      runtimeState,
+      ownedStdio,
+      checkIoActive,
+      hostOutput,
+      req.runtimeProcess,
+    );
     const stdio = initial.stdio;
     discardedStdio = initial.discarded;
     // Default terminal descriptions must post directly: routing their callbacks back through
@@ -1205,7 +1208,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       args: req.args,
       env,
       fs,
-      preopens: residentPreopens(req.filesystem),
+      preopens: initialPreopens(req.runtimeProcess),
       reservedFds,
       stdio,
       stdout: (data) => {

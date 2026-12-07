@@ -36,6 +36,8 @@ import {
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
+import type { StageFileAction } from "../vfs/kernel/process-table.js";
+import type { OpenOptions } from "../vfs/types.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
@@ -196,6 +198,174 @@ const FAULT = 21,
   ISDIR = 31,
   NOSYS = 52,
   NOTCAPABLE = 76;
+const POSIX_O_APPEND = 0x0001;
+const POSIX_O_DSYNC = 0x0002;
+const POSIX_O_NONBLOCK = 0x0004;
+const POSIX_O_RSYNC = 0x0008;
+const POSIX_O_SYNC = 0x0010;
+const POSIX_O_CREAT = 0x1000;
+const POSIX_O_DIRECTORY = 0x2000;
+const POSIX_O_EXCL = 0x4000;
+const POSIX_O_TRUNC = 0x8000;
+const POSIX_O_NOFOLLOW = 0x01000000;
+const POSIX_O_EXEC = 0x02000000;
+const POSIX_O_RDONLY = 0x04000000;
+const POSIX_O_SEARCH = 0x08000000;
+const POSIX_O_WRONLY = 0x10000000;
+const POSIX_O_CLOEXEC = 0x20000000;
+const POSIX_O_RDWR = POSIX_O_RDONLY | POSIX_O_WRONLY;
+const POSIX_O_ACCMODE = POSIX_O_EXEC | POSIX_O_RDWR | POSIX_O_SEARCH;
+const POSIX_O_KNOWN =
+  POSIX_O_APPEND |
+  POSIX_O_DSYNC |
+  POSIX_O_NONBLOCK |
+  POSIX_O_RSYNC |
+  POSIX_O_SYNC |
+  POSIX_O_CREAT |
+  POSIX_O_DIRECTORY |
+  POSIX_O_EXCL |
+  POSIX_O_TRUNC |
+  POSIX_O_NOFOLLOW |
+  POSIX_O_ACCMODE |
+  POSIX_O_CLOEXEC;
+const SIGNAL_SET_PATTERN = /^(?:0|[1-9][0-9]*)$/;
+const MAX_SIGNAL_SET = 0xffff_ffff_ffff_ffffn;
+
+function isValidFd(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_DESCRIPTOR
+  );
+}
+
+function isValidActionPath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0");
+}
+
+function parsePosixAccess(oflags: number): OpenOptions["access"] {
+  const acc = oflags & POSIX_O_ACCMODE;
+  if (acc === 0 || acc === POSIX_O_RDONLY) return "read";
+  if (acc === POSIX_O_WRONLY) return "write";
+  if (acc === POSIX_O_RDWR) return "readwrite";
+  if (acc === POSIX_O_SEARCH || acc === POSIX_O_EXEC) return "search";
+  throw new ProcessError(ProcessErrno.INVAL, "invalid open access flags");
+}
+
+function parseOpenFileAction(raw: Record<string, unknown>): StageFileAction {
+  const fd = objectHasOwn(raw, "fd") ? raw.fd : undefined;
+  const path = objectHasOwn(raw, "path") ? raw.path : undefined;
+  const oflags = objectHasOwn(raw, "oflags") ? raw.oflags : undefined;
+  const mode = objectHasOwn(raw, "mode") ? raw.mode : undefined;
+  if (!isValidFd(fd) || !isValidActionPath(path))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid open file action");
+  if (
+    typeof oflags !== "number" ||
+    !Number.isInteger(oflags) ||
+    oflags < 0 ||
+    oflags > 0xffffffff ||
+    (oflags & ~POSIX_O_KNOWN) !== 0
+  )
+    throw new ProcessError(ProcessErrno.INVAL, "invalid open file action flags");
+  if ((oflags & (POSIX_O_DSYNC | POSIX_O_RSYNC)) !== 0)
+    throw new ProcessError(ProcessErrno.NOTSUP, "unsupported synchronous open flag");
+  if (
+    mode !== undefined &&
+    (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0xffff)
+  )
+    throw new ProcessError(ProcessErrno.INVAL, "invalid open file action mode");
+  const options: OpenOptions = {
+    access: parsePosixAccess(oflags),
+    ...(oflags & POSIX_O_CREAT ? { create: true } : {}),
+    ...(oflags & POSIX_O_EXCL ? { exclusive: true } : {}),
+    ...(oflags & POSIX_O_TRUNC ? { truncate: true } : {}),
+    ...(oflags & POSIX_O_APPEND ? { append: true } : {}),
+    ...(oflags & POSIX_O_SYNC ? { sync: true } : {}),
+    ...(oflags & POSIX_O_NOFOLLOW ? { noFollow: true } : {}),
+    ...(oflags & POSIX_O_DIRECTORY ? { directory: true } : {}),
+    ...(mode === undefined ? {} : { mode }),
+  };
+  return {
+    kind: "open",
+    targetFd: fd,
+    path,
+    options,
+    cloexec: (oflags & POSIX_O_CLOEXEC) !== 0,
+    nonBlock: (oflags & POSIX_O_NONBLOCK) !== 0,
+  };
+}
+
+function parseFileAction(raw: unknown): StageFileAction {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid file action");
+  const action = raw as Record<string, unknown>;
+  const kind = objectHasOwn(action, "kind") ? action.kind : undefined;
+  if (kind === "open") return parseOpenFileAction(action);
+  if (kind === "close") {
+    const fd = objectHasOwn(action, "fd") ? action.fd : undefined;
+    if (!isValidFd(fd)) throw new ProcessError(ProcessErrno.INVAL, "invalid close file action");
+    return { kind: "close", fd };
+  }
+  if (kind === "dup2") {
+    const oldFd = objectHasOwn(action, "oldFd") ? action.oldFd : undefined;
+    const newFd = objectHasOwn(action, "newFd") ? action.newFd : undefined;
+    if (!isValidFd(oldFd) || !isValidFd(newFd))
+      throw new ProcessError(ProcessErrno.INVAL, "invalid dup2 file action");
+    return { kind: "dup2", oldFd, newFd };
+  }
+  if (kind === "chdir") {
+    const path = objectHasOwn(action, "path") ? action.path : undefined;
+    if (!isValidActionPath(path))
+      throw new ProcessError(ProcessErrno.INVAL, "invalid chdir file action");
+    return { kind: "chdir", path };
+  }
+  if (kind === "fchdir") {
+    const fd = objectHasOwn(action, "fd") ? action.fd : undefined;
+    if (!isValidFd(fd)) throw new ProcessError(ProcessErrno.INVAL, "invalid fchdir file action");
+    return { kind: "fchdir", fd };
+  }
+  if (kind === "closefrom") {
+    const lowFd = objectHasOwn(action, "lowFd") ? action.lowFd : undefined;
+    if (!isValidFd(lowFd))
+      throw new ProcessError(ProcessErrno.INVAL, "invalid closefrom file action");
+    return { kind: "closefrom", lowFd };
+  }
+  throw new ProcessError(ProcessErrno.INVAL, "unknown file action kind");
+}
+
+function parseSignalSetField(object: object, key: string): bigint | undefined {
+  if (!objectHasOwn(object, key)) return undefined;
+  const value = (object as Record<string, unknown>)[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !SIGNAL_SET_PATTERN.test(value))
+    throw new ProcessError(ProcessErrno.INVAL, `invalid ${key}`);
+  const bits = BigInt(value);
+  if (bits > MAX_SIGNAL_SET) throw new ProcessError(ProcessErrno.INVAL, `${key} out of range`);
+  return bits;
+}
+
+function parseOptionalExactDescriptors(object: object): boolean | undefined {
+  if (!objectHasOwn(object, "exactDescriptors")) return undefined;
+  const value = (object as Record<string, unknown>).exactDescriptors;
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean")
+    throw new ProcessError(ProcessErrno.INVAL, "invalid exactDescriptors flag");
+  return value;
+}
+
+function parseOptionalFileActions(
+  object: object,
+  exactDescriptors: boolean | undefined,
+): StageFileAction[] | undefined {
+  if (!objectHasOwn(object, "fileActions")) return undefined;
+  const raw = (object as Record<string, unknown>).fileActions;
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new ProcessError(ProcessErrno.INVAL, "invalid fileActions");
+  if (exactDescriptors !== true)
+    throw new ProcessError(ProcessErrno.INVAL, "fileActions requires exactDescriptors");
+  const actions: StageFileAction[] = [];
+  for (let index = 0; index < raw.length; index++)
+    arrayAppend(actions, parseFileAction(raw[index]));
+  return actions;
+}
 const decode = new TextDecoder("utf-8", { fatal: true });
 // A leading BOM is a filename character, not a byte-order marker to strip.
 const pathDecode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -472,29 +642,27 @@ export class ProcessABI {
       this.options.service.accessStart?.(this.options.pid, path, cwd, this.options.wake) ?? -NOSYS
     );
   }
-  private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
-    // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
-    const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
-    let request: unknown;
-    try {
-      request = JSON.parse(decode.decode(bytes));
-    } catch {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
+  private rejectExecOnlyFields(request: object): void {
+    const disallowed = [
+      "job",
+      "jobLifetime",
+      "worker",
+      "processKind",
+      "cgroup",
+      "fileActions",
+      "signalMask",
+      "signalDefault",
+    ];
+    for (let index = 0; index < disallowed.length; index++) {
+      if (objectHasOwn(request, disallowed[index]!)) {
+        throw new ProcessError(
+          ProcessErrno.INVAL,
+          "exec cannot select a job, worker, cgroup, fileActions or signal attributes",
+        );
+      }
     }
-    if (replacing && request && typeof request === "object") {
-      if (
-        objectHasOwn(request, "job") ||
-        objectHasOwn(request, "jobLifetime") ||
-        objectHasOwn(request, "worker") ||
-        objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup")
-      )
-        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
-      request = { ...request, job: 0 };
-    }
-    const object = request as Partial<SpawnRequest> | null;
-    const fd = (value: unknown): value is number =>
-      typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_DESCRIPTOR;
+  }
+  private checkedBaseSpawnFields(object: Partial<SpawnRequest> | null): void {
     if (
       !object ||
       typeof object !== "object" ||
@@ -509,20 +677,71 @@ export class ProcessABI {
       typeof object.cwd !== "string" ||
       !object.cwd ||
       !Number.isInteger(object.job) ||
-      object.job! < -1 ||
-      !Array.isArray(object.fds) ||
-      !object.fds.every(
+      object.job! < -1
+    ) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+    }
+  }
+  private parseSpawnFds(
+    object: Partial<SpawnRequest>,
+    exactDescriptors: boolean | undefined,
+  ): DescriptorBinding[] {
+    const rawFds = objectHasOwn(object, "fds") ? object.fds : undefined;
+    if (exactDescriptors === true) {
+      if (rawFds !== undefined && (!Array.isArray(rawFds) || rawFds.length > 0)) {
+        throw new ProcessError(
+          ProcessErrno.INVAL,
+          "exactDescriptors cannot be combined with explicit fds",
+        );
+      }
+      return [];
+    }
+    if (
+      !Array.isArray(rawFds) ||
+      !rawFds.every(
         (binding) =>
-          binding && typeof binding === "object" && fd(binding.child) && fd(binding.parent),
+          binding &&
+          typeof binding === "object" &&
+          isValidFd(binding.child) &&
+          isValidFd(binding.parent),
       )
     ) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
     }
-    checkedJobLifetime(object.job!, object.jobLifetime);
-    checkedProcessCwd(object.cwd);
-    checkedProcessKind(object.processKind);
-    checkedCgroup(ownCgroup(object));
-    return { ...(object as SpawnRequest), fds: this.withoutCloseOnExec(object.fds) };
+    return this.withoutCloseOnExec(rawFds as DescriptorBinding[]);
+  }
+  private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
+    // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
+    const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
+    let request: unknown;
+    try {
+      request = JSON.parse(decode.decode(bytes));
+    } catch {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
+    }
+    if (replacing && request && typeof request === "object") {
+      this.rejectExecOnlyFields(request);
+      request = { ...request, job: 0 };
+    }
+    const object = request as Partial<SpawnRequest> | null;
+    this.checkedBaseSpawnFields(object);
+    const exactDescriptors = parseOptionalExactDescriptors(object!);
+    const fds = this.parseSpawnFds(object!, exactDescriptors);
+    const fileActions = parseOptionalFileActions(object!, exactDescriptors);
+    const signalMask = parseSignalSetField(object!, "signalMask");
+    const signalDefault = parseSignalSetField(object!, "signalDefault");
+    checkedJobLifetime(object!.job!, object!.jobLifetime);
+    checkedProcessCwd(object!.cwd!);
+    checkedProcessKind(object!.processKind);
+    checkedCgroup(ownCgroup(object!));
+    return {
+      ...(object as SpawnRequest),
+      fds,
+      ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
+      ...(fileActions === undefined ? {} : { fileActions }),
+      ...(signalMask === undefined ? {} : { signalMask }),
+      ...(signalDefault === undefined ? {} : { signalDefault }),
+    };
   }
   /** The transition drops every binding whose parent descriptor is close-on-exec. */
   private withoutCloseOnExec(fds: readonly DescriptorBinding[]): DescriptorBinding[] {
@@ -552,6 +771,9 @@ export class ProcessABI {
         env: parsed.env,
         cwd: parsed.cwd,
         fds: parsed.fds,
+        ...(parsed.exactDescriptors === undefined
+          ? {}
+          : { exactDescriptors: parsed.exactDescriptors }),
       };
       if (!this.options.service.exec)
         throw new ProcessError(NOSYS, "process service has no exec capability");

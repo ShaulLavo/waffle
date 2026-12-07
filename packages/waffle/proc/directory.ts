@@ -24,6 +24,7 @@ import {
   requestSignal,
   signalMask,
   type SignalTransport,
+  type SpawnSignalInit,
 } from "./signals.js";
 import {
   arrayAppend,
@@ -812,6 +813,7 @@ export function reserveDirectorySpawn(
   foreground: boolean,
   jobLifetime: JobLifetime,
   processKind: ProcessKind,
+  signalInit?: SpawnSignalInit,
 ): ReturnType<typeof reserveDirectoryProcessIntent> {
   return reserveDirectoryProcessIntent(
     parent,
@@ -823,6 +825,7 @@ export function reserveDirectorySpawn(
     foreground,
     jobLifetime,
     processKind,
+    signalInit,
   );
 }
 
@@ -836,6 +839,7 @@ function reserveDirectoryProcessIntent(
   foreground = true,
   jobLifetime: JobLifetime = "independent",
   processKind: ProcessKind = "process",
+  signalInit?: SpawnSignalInit,
 ): DirectoryHandle & { readonly kind: "directory"; readonly lifetime: SharedArrayBuffer } {
   const kind = checkedProcessKind(processKind);
   const parent = parentPid === 0 ? undefined : directoryState(handle);
@@ -887,6 +891,8 @@ function reserveDirectoryProcessIntent(
     initializeSpawnSignals(
       cells(raw, pid, 6, 65),
       parent ? signalMask(parent.signals.signalState) : 0n,
+      signalInit,
+      parent?.signals.signalState,
     );
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, parent);

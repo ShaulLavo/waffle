@@ -39,7 +39,11 @@ export class ExecStaging {
         throw new ProcessError(ProcessErrno.INVAL, "exec filesystem descriptor is malformed");
     }
     const staged = await this.filesystem
-      .stageSuccessor(filesystemIdentity(source), kept, transport.cwd)
+      .stageSuccessor(
+        filesystemIdentity(source),
+        kept,
+        transport.exactDescriptors ? undefined : transport.cwd,
+      )
       .catch((error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;
         this.failedRollbacks.set(transport, error.cleanup);

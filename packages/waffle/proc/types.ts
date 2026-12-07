@@ -7,6 +7,7 @@ import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
 import type { ResolvedCommand } from "./registry.js";
 import type { DescriptorTable } from "../core/descriptors.js";
+import type { StageFileAction } from "../vfs/kernel/process-table.js";
 
 export const Signal = objectFreeze({
   SIGHUP: 1,
@@ -138,6 +139,14 @@ export interface SpawnRequest {
   /** New jobs only; omission preserves independent foreground/background jobs. */
   jobLifetime?: JobLifetime;
   fds: DescriptorBinding[];
+  /** Snapshot all live parent descriptors in exact-table mode (POSIX spawn / exec). */
+  exactDescriptors?: boolean;
+  /** Ordered `posix_spawn` file actions staged in the filesystem kernel. */
+  fileActions?: readonly StageFileAction[];
+  /** Optional `POSIX_SPAWN_SETSIGMASK` override (64-bit unsigned signal set). */
+  signalMask?: bigint;
+  /** Optional `POSIX_SPAWN_SETSIGDEF` reset mask (64-bit unsigned signal set). */
+  signalDefault?: bigint;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
@@ -145,7 +154,14 @@ export interface SpawnRequest {
 }
 export type ExecRequest = Omit<
   SpawnRequest,
-  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup"
+  | "job"
+  | "jobLifetime"
+  | "worker"
+  | "processKind"
+  | "cgroup"
+  | "fileActions"
+  | "signalMask"
+  | "signalDefault"
 >;
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {

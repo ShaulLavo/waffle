@@ -438,6 +438,32 @@ export class DescriptorTable {
     fds.sort((left, right) => left - right);
     return fds;
   }
+  /** Live descriptor bindings in ascending fd order, including preopens and close-on-exec entries. */
+  snapshotAll(): {
+    readonly fd: number;
+    readonly descriptor: Descriptor;
+    readonly cloexec: boolean;
+  }[] {
+    const candidates: number[] = [];
+    mapForEach(this.entries, (_entry, fd) => {
+      arrayAppend(candidates, fd);
+    });
+    candidates.sort((left, right) => left - right);
+    const snapshot: {
+      readonly fd: number;
+      readonly descriptor: Descriptor;
+      readonly cloexec: boolean;
+    }[] = [];
+    for (let index = 0; index < candidates.length; index++) {
+      const fd = candidates[index]!;
+      const cloexec = this.closeOnExec(fd);
+      if (cloexec === undefined) continue;
+      const live = mapGet(this.entries, fd);
+      if (!live) continue;
+      arrayAppend(snapshot, { fd, descriptor: live, cloexec });
+    }
+    return snapshot;
+  }
   /** Non-consuming runtime_proc classification; independent of rights and preview1 filetype. */
   kind(fd: number): number {
     const entry = this.#validate(fd);

@@ -62,7 +62,9 @@ export type CommittedResource =
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "plain"; readonly token: unknown }
-  | { readonly kind: "plain-attached" };
+  | { readonly kind: "plain-attached" }
+  /** Original resource slot dropped by close-on-exec or file actions; consumes its attachment entry. */
+  | { readonly kind: "dropped" };
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
@@ -370,6 +372,7 @@ export function joinSpawnResources(
   committed: readonly CommittedResource[],
   attachment: SpawnAttachment | undefined,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
+  bindings?: { reference: number }[],
 ): unknown[] {
   const entries = attachment?.entries;
   let attachedCount = 0;
@@ -379,9 +382,24 @@ export function joinSpawnResources(
   if (entries !== undefined && (!Array.isArray(entries) || entries.length !== attachedCount))
     throw malformed("malformed launch attachment: entry count");
   const tokens: unknown[] = [];
+  let hasDropped = false;
+  for (let index = 0; index < committed.length; index++) {
+    if (committed[index]!.kind === "dropped") {
+      hasDropped = true;
+      break;
+    }
+  }
+  const remap: number[] | undefined = hasDropped && bindings ? [] : undefined;
   let entryIndex = 0;
   for (let index = 0; index < committed.length; index++) {
     const resource = committed[index]!;
+    if (resource.kind === "dropped") {
+      if (remap) remap[index] = -1;
+      entryIndex++;
+      continue;
+    }
+    const nextIndex = tokens.length;
+    if (remap) remap[index] = nextIndex;
     if (resource.kind === "vfs-staged") {
       tokens.push({
         kind: "filesystem",
@@ -391,6 +409,16 @@ export function joinSpawnResources(
       continue;
     }
     tokens.push(joinResource(resource, entries?.[entryIndex++] ?? null, bind));
+  }
+  if (bindings && remap) {
+    for (let index = 0; index < bindings.length; index++) {
+      const binding = bindings[index]!;
+      if (binding.reference < 0 || binding.reference >= remap.length) continue;
+      const mapped = remap[binding.reference]!;
+      if (mapped < 0)
+        throw malformed("malformed launch attachment: binding references dropped resource");
+      binding.reference = mapped;
+    }
   }
   return tokens;
 }
@@ -405,7 +433,7 @@ function requireEntry<K extends AttachmentEntry["kind"]>(
 }
 
 function joinResource(
-  resource: Exclude<CommittedResource, { readonly kind: "vfs-staged" }>,
+  resource: Exclude<CommittedResource, { readonly kind: "vfs-staged" | "dropped" }>,
   entry: AttachmentEntry | null,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown {

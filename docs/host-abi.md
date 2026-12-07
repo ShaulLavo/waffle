@@ -401,11 +401,31 @@ Cancellation and process death do not publish a late completion.
 ## Process image replacement
 
 `runtime_proc.exec(ptr: i32, len: i32) -> i32` replaces the calling process's
-executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
+executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds?, exactDescriptors? }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
-`-EINVAL`.
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `cgroup`,
+`fileActions`, `signalMask`, or `signalDefault` returns `-EINVAL`.
+
+Both `runtime_proc.spawn` and `runtime_proc.exec` accept `exactDescriptors: true` with `fds`
+omitted or `[]` (combining `exactDescriptors: true` with non-empty `fds` returns `-EINVAL`).
+Under `exactDescriptors: true`, the runtime snapshots every live descriptor, preserves exact
+numbers for non-`FD_CLOEXEC` descriptors, drops `FD_CLOEXEC` descriptors, suppresses default
+stdio and root preopen synthesis, and compacts surviving implicit preopens into the lowest free
+slot `>= 3` in ascending fd order while keeping their names and attenuated rights.
+
+`runtime_proc.spawn` also accepts:
+
+- `fileActions` (requires `exactDescriptors: true`): ordered `posix_spawn` actions (`open` with
+  wasi-libc POSIX `O_*` flags and optional `mode`, rejecting `O_DSYNC`/`O_RSYNC` as `-ENOTSUP`,
+  `close`, `dup2` clearing `FD_CLOEXEC` even when `oldFd === newFd`, `chdir`, `fchdir`, and
+  `closefrom`). Actions run on a reversible staged successor context; any failure leaves the
+  parent's working directory, descriptors, and advisory locks untouched. Leaving a named preopen
+  behind an empty slot `>= 3` returns `-EINVAL`.
+- `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
+  (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
+  named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the
+  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned

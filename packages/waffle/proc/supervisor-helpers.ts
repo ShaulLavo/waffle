@@ -86,6 +86,9 @@ export function snapshot(
     job: selection.job,
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
+    ...(spec.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
+    ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }

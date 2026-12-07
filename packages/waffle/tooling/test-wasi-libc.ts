@@ -497,6 +497,16 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   );
   await run(
     wasm.concat([
+      join(repo, "tests/fixtures/libc-posix-spawn-exec.c"),
+      commandCwdObject,
+      processObject,
+      locksObject,
+      "-o",
+      join(root, "libc-posix-spawn-exec.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-cloexec-stock.c"),
       "-o",
       join(root, "libc-cloexec-stock.wasm"),
@@ -510,6 +520,15 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
     join(repo, "tests/fixtures/libc-process.c"),
     "-o",
     join(root, "libc-process-native"),
+  ]);
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    join(repo, "tests/fixtures/libc-posix-spawn-exec.c"),
+    "-o",
+    join(root, "libc-posix-spawn-exec-native"),
   ]);
   await verifySysWaitHeaderAndKillLinks(sysroot, processObject, commandCwdObject);
 }
@@ -606,6 +625,14 @@ async function runProcessFixtures(): Promise<void> {
   const native = await capture([join(fixtures, "libc-process-native")]);
   assertCompleted(native);
   assert.equal(native.stdout, expected);
+  const spawnExpected = readFileSync(
+    join(repo, "tests/fixtures/libc-posix-spawn-exec.expected"),
+    "utf8",
+  );
+  const spawnNative = await capture([join(fixtures, "libc-posix-spawn-exec-native")]);
+  assertCompleted(spawnNative);
+  assert.equal(spawnNative.stderr, "");
+  assert.equal(spawnNative.stdout, spawnExpected);
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
     WebAssembly.Module.imports(stock).filter(
@@ -779,7 +806,7 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
   const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
-      ["--fixture", "libc-process"],
+      ["--fixture", "libc-process", "--fixture", "libc-posix-spawn-exec"],
       compared.flatMap((name) => ["--fixture", name]),
       ["chromium", "firefox", "webkit"],
     ),
@@ -1125,6 +1152,8 @@ async function runMain(): Promise<void> {
     "abort-command.wasm",
     "libc-process.wasm",
     "libc-process-native",
+    "libc-posix-spawn-exec.wasm",
+    "libc-posix-spawn-exec-native",
     "libc-cloexec-stock.wasm",
     "kill-only.wasm",
     "kill-only-reordered.wasm",

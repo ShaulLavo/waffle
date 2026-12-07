@@ -312,6 +312,7 @@ export class SpawnReceipts {
           bound.push(handle);
           return handle;
         },
+        transport.bindings,
       );
     } catch (error) {
       for (const handle of bound) this.closeBound(handle);

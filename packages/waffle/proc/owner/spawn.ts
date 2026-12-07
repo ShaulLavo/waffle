@@ -1,35 +1,3 @@
-import {
-  RIGHTS_SET_MODE,
-  RIGHT_FD_ADVISE,
-  RIGHT_FD_ALLOCATE,
-  RIGHT_FD_DATASYNC,
-  RIGHT_FD_FDSTAT_SET_FLAGS,
-  RIGHT_FD_FILESTAT_GET,
-  RIGHT_FD_FILESTAT_SET_SIZE,
-  RIGHT_FD_FILESTAT_SET_TIMES,
-  RIGHT_FD_READ,
-  RIGHT_FD_READDIR,
-  RIGHT_FD_SEEK,
-  RIGHT_FD_SYNC,
-  RIGHT_FD_TELL,
-  RIGHT_FD_WRITE,
-  RIGHT_PATH_CREATE_DIRECTORY,
-  RIGHT_PATH_CREATE_FILE,
-  RIGHT_PATH_FILESTAT_GET,
-  RIGHT_PATH_FILESTAT_SET_SIZE,
-  RIGHT_PATH_FILESTAT_SET_TIMES,
-  RIGHT_PATH_LINK_SOURCE,
-  RIGHT_PATH_LINK_TARGET,
-  RIGHT_PATH_OPEN,
-  RIGHT_PATH_READLINK,
-  RIGHT_PATH_REMOVE_DIRECTORY,
-  RIGHT_PATH_RENAME_SOURCE,
-  RIGHT_PATH_RENAME_TARGET,
-  RIGHT_PATH_SYMLINK,
-  RIGHT_PATH_UNLINK_FILE,
-  RIGHT_POLL_FD_READWRITE,
-  RIGHT_SOCK_SHUTDOWN,
-} from "../../core/rights.js";
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
@@ -37,15 +5,6 @@ import type {
   StagePreopenSpec,
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
-import {
-  FD_RIGHT_POLL,
-  FD_RIGHT_READ,
-  FD_RIGHT_SEEK,
-  FD_RIGHT_SOCK,
-  FD_RIGHT_STAT,
-  FD_RIGHT_SYNC,
-  FD_RIGHT_WRITE,
-} from "../../vfs/kernel/slot-table.js";
 import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js";
 import { controlLoad } from "../control.js";
 import {
@@ -66,8 +25,8 @@ import type {
   PipePublicationRegistry,
   PipePublicationRegistryHandle,
   PipeReservation,
-  SharedPipe,
 } from "../pipes.js";
+import type { SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
   checkedCgroup,
@@ -93,7 +52,15 @@ import {
   type WirePipe,
   type WireResource,
 } from "./attachment.js";
+import {
+  finalizeExactStage,
+  kernelRightsToWasiMask,
+  planExactStage,
+  type ExactStagePlan,
+  type HeldPipeReservation,
+} from "./exact-stage.js";
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
+import type { OwnerWireBinding } from "./request-codec.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -147,7 +114,7 @@ export interface OwnerSpawnRequest {
   readonly worker?: Readonly<Record<string, unknown>>;
   readonly cgroup?: string;
   /** One per child fd: which description it names and the guest-side rights to apply. */
-  readonly bindings: WorkerDescriptorBinding[];
+  readonly bindings: OwnerWireBinding[];
   /**
    * One description per distinct source, as plain data: a kernel fd, a pipe or PTY end named
    * by id, or a description that shares nothing. Its shared cells and the executor's launch
@@ -156,6 +123,12 @@ export interface OwnerSpawnRequest {
   readonly resources: WireResource[];
   /** The attachment carries the executor's launch data. */
   readonly launchData: boolean;
+  /** Exact-table descriptor policy (POSIX spawn). */
+  readonly exactDescriptors?: boolean;
+  /** Child initial blocked signal mask (`POSIX_SPAWN_SETSIGMASK`). */
+  readonly signalMask?: bigint;
+  /** Child signals reset to default (`POSIX_SPAWN_SETSIGDEF`). */
+  readonly signalDefault?: bigint;
   /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
   readonly stageActions?: readonly StageFileAction[];
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
@@ -216,24 +189,82 @@ interface Prepared {
   readonly cwd: string;
   readonly cgroup: string | undefined;
   readonly vfsPid: number;
-  readonly bindings: WorkerDescriptorBinding[];
+  readonly bindings: OwnerWireBinding[];
   readonly resources: unknown[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
-  readonly reservations: HeldReservation[];
+  readonly reservations: HeldPipeReservation[];
   /** Parent kernel fds to clone, with the resource index each clone replaces. */
   readonly kernelFds: number[];
   readonly kernelResources: number[];
   readonly needsAttachment: boolean;
+  readonly exactDescriptors?: boolean;
+  readonly signalMask?: bigint;
+  readonly signalDefault?: bigint;
   readonly stageActions?: readonly StageFileAction[];
   readonly stagePreopens?: readonly StagePreopenSpec[];
 }
 
-interface HeldReservation {
-  readonly pipe: SharedPipe;
-  readonly reservation: PipeReservation;
+const fail = (errno: number, message: string) => new ProcessError(errno, message);
+
+interface PreparedStage {
+  cloned?: number[];
+  staged?: StageContextResult;
+  exactPlan?: ExactStagePlan;
 }
 
-const fail = (errno: number, message: string) => new ProcessError(errno, message);
+function hasStageActionCwd(actions: readonly StageFileAction[] | undefined): boolean {
+  return actions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ?? false;
+}
+
+function usesLegacyStageContext(
+  prepared: Prepared,
+  forkChild: ActiveForkChild | undefined,
+): boolean {
+  return (
+    forkChild !== undefined ||
+    (prepared.stageActions !== undefined && prepared.stageActions.length > 0) ||
+    (prepared.stagePreopens !== undefined && prepared.stagePreopens.length > 0)
+  );
+}
+
+async function runStagePhase(
+  image: OwnerImage,
+  prepared: Prepared,
+  forkChild: ActiveForkChild | undefined,
+  host: OwnerSpawnHost,
+  out: PreparedStage,
+): Promise<void> {
+  await host.barrier?.("prepared");
+  if (prepared.exactDescriptors) {
+    const exactPlan = planExactStage(
+      prepared.bindings,
+      prepared.resources as CommittedResource[],
+      prepared.stageActions,
+    );
+    out.exactPlan = exactPlan;
+    if (forkChild !== undefined || exactPlan.needsKernelStage) {
+      out.staged = await stageKernelContext(
+        image,
+        prepared,
+        forkChild,
+        host.kernel,
+        exactPlan.kernelActions,
+      );
+    }
+    if (exactPlan.deferredError) throw exactPlan.deferredError;
+  } else if (usesLegacyStageContext(prepared, forkChild)) {
+    out.staged = await stageKernelContext(
+      image,
+      prepared,
+      forkChild,
+      host.kernel,
+      prepared.stageActions,
+    );
+  } else if (prepared.kernelFds.length) {
+    out.cloned = await cloneKernelFds(image, prepared, host.kernel);
+  }
+  await host.barrier?.("cloned");
+}
 
 /**
  * The owner's spawn: a prepare turn that nothing outside the owner can observe, at most one
@@ -260,29 +291,20 @@ export async function serveSpawn(
     releaseDirectoryStampUnit(stamp);
     return failure(error);
   }
-  let cloned: number[] | undefined;
-  let staged: StageContextResult | undefined;
   const forkChild = image.activeForkChild;
-  const usesStageContext =
-    forkChild !== undefined ||
-    (prepared.stageActions !== undefined && prepared.stageActions.length > 0) ||
-    (prepared.stagePreopens !== undefined && prepared.stagePreopens.length > 0);
+  const stage: PreparedStage = {};
   try {
-    await host.barrier?.("prepared");
-    if (usesStageContext) {
-      staged = await stageKernelContext(image, prepared, forkChild, host.kernel);
-    } else if (prepared.kernelFds.length) {
-      cloned = await cloneKernelFds(image, prepared, host.kernel);
-    }
-    await host.barrier?.("cloned");
+    await runStagePhase(image, prepared, forkChild, host, stage);
   } catch (error) {
-    const mayHold = cloned !== undefined || staged !== undefined || kernelMayHoldClone(error);
-    await rollback(prepared, mayHold, staged?.childContextKey, forkChild !== undefined, host);
+    const mayHold =
+      stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
+    await rollback(prepared, mayHold, stage.staged?.childContextKey, forkChild !== undefined, host);
     return failure(error);
   }
+  const { cloned, staged, exactPlan } = stage;
   let transport: WorkerProcessTransport;
   try {
-    transport = commit(image, prepared, cloned, staged);
+    transport = commit(image, prepared, cloned, staged, exactPlan, host);
   } catch (error) {
     await rollback(
       prepared,
@@ -295,8 +317,7 @@ export async function serveSpawn(
   }
   const cwdStaged =
     forkChild !== undefined ||
-    (prepared.stageActions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ??
-      false);
+    (exactPlan ? exactPlan.cwdStaged : hasStageActionCwd(prepared.stageActions));
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,
@@ -328,6 +349,7 @@ function stageKernelContext(
   prepared: Prepared,
   forkChild: ActiveForkChild | undefined,
   kernel: LaneKernel | undefined,
+  actions: readonly StageFileAction[] | undefined,
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   return kernel.stageContext({
@@ -335,7 +357,7 @@ function stageKernelContext(
     childPid: prepared.vfsPid,
     sameTask: forkChild !== undefined,
     dropCloexec: true,
-    actions: prepared.stageActions,
+    actions,
     preopens: prepared.stagePreopens,
   });
 }
@@ -393,7 +415,7 @@ async function rollback(
   }
 }
 
-function releaseQuietly(held: HeldReservation, host: OwnerSpawnHost): void {
+function releaseQuietly(held: HeldPipeReservation, host: OwnerSpawnHost): void {
   try {
     held.pipe.release(held.reservation);
   } catch (error) {
@@ -480,6 +502,9 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     bindings: request.bindings,
     ...retained,
     needsAttachment: requestNeedsAttachment(request),
+    ...(request.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
+    ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...(request.stageActions ? { stageActions: request.stageActions } : {}),
     ...(request.stagePreopens ? { stagePreopens: request.stagePreopens } : {}),
   };
@@ -489,7 +514,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
 const MAX_WIRE_FD = 0x7fff_ffff;
 
 interface Retained {
-  readonly reservations: HeldReservation[];
+  readonly reservations: HeldPipeReservation[];
   readonly kernelFds: number[];
   readonly kernelResources: number[];
   readonly resources: CommittedResource[];
@@ -561,51 +586,6 @@ function reserveChildEnd(
   }
   into.reservations.push({ pipe, reservation });
   return reservation;
-}
-
-const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
-const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
-
-/**
- * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
- * masks attenuate both `rightsBase` and `rightsInheriting` rather than granting full rights.
- */
-function kernelRightsToWasiMask(rights: bigint): bigint {
-  let mask = 0n;
-  if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
-  if ((rights & FD_RIGHT_WRITE) !== 0n) {
-    mask |= RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE;
-  }
-  if ((rights & FD_RIGHT_SEEK) !== 0n) mask |= RIGHT_FD_SEEK | RIGHT_FD_TELL;
-  if ((rights & FD_RIGHT_STAT) !== 0n) {
-    mask |=
-      RIGHT_FD_FILESTAT_GET |
-      RIGHT_PATH_FILESTAT_GET |
-      RIGHT_PATH_READLINK |
-      RIGHT_PATH_OPEN |
-      RIGHT_FD_FDSTAT_SET_FLAGS |
-      RIGHT_FD_ADVISE;
-  }
-  if ((rights & KERNEL_MUTATE_RIGHTS) === KERNEL_MUTATE_RIGHTS) {
-    mask |=
-      RIGHT_PATH_CREATE_DIRECTORY |
-      RIGHT_PATH_CREATE_FILE |
-      RIGHT_PATH_LINK_SOURCE |
-      RIGHT_PATH_LINK_TARGET |
-      RIGHT_PATH_RENAME_SOURCE |
-      RIGHT_PATH_RENAME_TARGET |
-      RIGHT_PATH_FILESTAT_SET_SIZE |
-      RIGHT_PATH_FILESTAT_SET_TIMES |
-      RIGHT_FD_FILESTAT_SET_TIMES |
-      RIGHT_PATH_SYMLINK |
-      RIGHT_PATH_REMOVE_DIRECTORY |
-      RIGHT_PATH_UNLINK_FILE |
-      RIGHTS_SET_MODE;
-  }
-  if ((rights & FD_RIGHT_SYNC) !== 0n) mask |= RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
-  if ((rights & KERNEL_POLL_RIGHTS) === KERNEL_POLL_RIGHTS) mask |= RIGHT_POLL_FD_READWRITE;
-  if ((rights & FD_RIGHT_SOCK) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
-  return mask;
 }
 
 interface InheritedWasiRights {
@@ -808,12 +788,29 @@ function buildStagedBindingsAndResources(
   return { bindings, resources };
 }
 
+function spawnSignalInit(prepared: Prepared): SpawnSignalInit | undefined {
+  if (
+    !prepared.exactDescriptors &&
+    prepared.signalMask === undefined &&
+    prepared.signalDefault === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    inheritIgnored: prepared.exactDescriptors === true,
+    ...(prepared.signalMask === undefined ? {} : { signalMask: prepared.signalMask }),
+    ...(prepared.signalDefault === undefined ? {} : { signalDefault: prepared.signalDefault }),
+  };
+}
+
 /** Turn C: recheck, then publish. After the reservation nothing here can fail. */
 function commit(
   image: OwnerImage,
   prepared: Prepared,
   cloned: number[] | undefined,
   staged: StageContextResult | undefined,
+  exactPlan: ExactStagePlan | undefined,
+  host: OwnerSpawnHost,
 ): WorkerProcessTransport {
   checkSource(image);
   const existing = joinedJob(image, prepared.request.job);
@@ -821,7 +818,16 @@ function commit(
   if (staged && stagePreopens?.length && staged.preopenFds.length !== stagePreopens.length) {
     throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
   }
-  const builtStaged = staged ? buildStagedBindingsAndResources(prepared, staged) : undefined;
+  const finalizedExact = exactPlan
+    ? finalizeExactStage(
+        exactPlan,
+        prepared.resources as CommittedResource[],
+        prepared.reservations,
+        staged,
+      )
+    : undefined;
+  const builtStaged =
+    !finalizedExact && staged ? buildStagedBindingsAndResources(prepared, staged) : undefined;
   const reserved = reserveDirectorySpawn(
     image.handle,
     prepared.pid,
@@ -831,10 +837,17 @@ function commit(
     prepared.request.job === 0,
     prepared.jobLifetime,
     prepared.processKind,
+    spawnSignalInit(prepared),
   );
+  if (finalizedExact) {
+    for (const held of finalizedExact.unusedReservations) releaseQuietly(held, host);
+  }
   let resources: unknown[];
   let bindings: WorkerDescriptorBinding[];
-  if (builtStaged) {
+  if (finalizedExact) {
+    resources = finalizedExact.resources;
+    bindings = finalizedExact.bindings;
+  } else if (builtStaged) {
     resources = builtStaged.resources;
     bindings = builtStaged.bindings;
   } else {
@@ -855,6 +868,7 @@ function commit(
     bindings,
     resources,
     cwd: prepared.cwd,
+    ...(prepared.exactDescriptors ? { exactDescriptors: true } : {}),
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
     data: { pipeRegistry: image.root.pipeRegistry },
@@ -878,6 +892,9 @@ function snapshotRequest(
     job: request.job,
     ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
+    ...(request.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
+    ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
   };
@@ -969,8 +986,8 @@ function checkedFd(value: unknown): DescriptorBinding {
   return { child: binding.child, parent: binding.parent };
 }
 
-function checkedBinding(value: unknown, resources: number): WorkerDescriptorBinding {
-  const binding = value as WorkerDescriptorBinding;
+function checkedBinding(value: unknown, resources: number): OwnerWireBinding {
+  const binding = value as OwnerWireBinding;
   if (
     !binding ||
     !Number.isInteger(binding.fd) ||
@@ -980,7 +997,8 @@ function checkedBinding(value: unknown, resources: number): WorkerDescriptorBind
     binding.reference >= resources ||
     typeof binding.rightsBase !== "bigint" ||
     typeof binding.rightsInheriting !== "bigint" ||
-    (binding.preopen !== undefined && typeof binding.preopen !== "string")
+    (binding.preopen !== undefined && typeof binding.preopen !== "string") ||
+    (binding.cloexec !== undefined && typeof binding.cloexec !== "boolean")
   )
     throw fail(ProcessErrno.INVAL, "malformed spawn descriptor binding");
   return {
@@ -989,6 +1007,7 @@ function checkedBinding(value: unknown, resources: number): WorkerDescriptorBind
     rightsBase: binding.rightsBase,
     rightsInheriting: binding.rightsInheriting,
     ...(binding.preopen === undefined ? {} : { preopen: binding.preopen }),
+    ...(binding.cloexec ? { cloexec: true } : {}),
   };
 }
 
@@ -1107,6 +1126,12 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const request = raw as OwnerSpawnRequest;
   if (!request || typeof request !== "object" || typeof request.executable !== "string")
     throw malformed();
+  const exactDescriptors = checkedOptionalBool(request.exactDescriptors);
+  const fds = copiedArray(request.fds, checkedFd);
+  if (exactDescriptors && fds.length > 0)
+    throw fail(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
+  const signalMask = checkedOptionalStageRights(request.signalMask);
+  const signalDefault = checkedOptionalStageRights(request.signalDefault);
   const resources = copiedArray(request.resources, checkedResource);
   const stageActions =
     request.stageActions === undefined
@@ -1124,12 +1149,15 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     cwd: request.cwd,
     job: request.job,
     ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
-    fds: copiedArray(request.fds, checkedFd),
+    fds,
     ...snapshotSpawnWorker(request.worker),
     ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
     launchData: request.launchData === true,
+    ...(exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(signalMask === undefined ? {} : { signalMask }),
+    ...(signalDefault === undefined ? {} : { signalDefault }),
     ...(stageActions === undefined ? {} : { stageActions }),
     ...(stagePreopens === undefined ? {} : { stagePreopens }),
   };

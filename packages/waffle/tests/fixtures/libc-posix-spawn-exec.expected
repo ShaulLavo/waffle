@@ -1,0 +1,18 @@
+basic: argc=3 arg2=hello"world env=val1 quote=a"b\c
+basic-wait: 42
+actions-out: cwd=sub1 closed=1,1,1
+fchdir: cwd=sub2
+selfdup: AB
+late-action-fail: ENOENT
+missing-exec: ENOENT
+signals: hup=1 usr2=0 int_ign=1 usr1_dfl=1 term_dfl=1
+setpgroup: ok
+spawnp-eacces: EACCES
+spawnp: ok found
+exec-fail: ENOENT
+execle: ok
+execl: ok
+execv: cwd=sub2
+execvp: ok
+execlp: ok
+exec-chain: done
