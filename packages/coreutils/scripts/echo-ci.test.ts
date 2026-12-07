@@ -53,6 +53,7 @@ test("echo-only changes select a same-run xargs producer without repeating its u
       path,
     );
   const xargsBuild = gateSteps.find((step) => String(step.run ?? "").includes("build:xargs"));
+  const xargsQualify = gateSteps.find((step) => String(step.run ?? "").includes("xargs-artifact.ts"));
   const xargsSuite = gateSteps.find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
@@ -60,21 +61,26 @@ test("echo-only changes select a same-run xargs producer without repeating its u
   const echoQualify = gateSteps.find((step) =>
     String(step.run ?? "").includes("echo-artifact.ts"),
   );
-  assert.ok(xargsBuild && xargsSuite && echoBuild && echoQualify);
-  assert.equal(xargsBuild.if, "needs.artifacts.outputs.xargs_or_echo == 'true'");
+  assert.ok(xargsBuild && xargsQualify && xargsSuite && echoBuild && echoQualify);
+  assert.equal(
+    xargsBuild.if,
+    "needs.artifacts.outputs.xargs_or_echo == 'true' && steps.findutils-staged.outputs.cache-hit != 'true'",
+  );
+  assert.equal(xargsQualify.if, "needs.artifacts.outputs.xargs_or_echo == 'true'");
   assert.equal(xargsSuite.if, "needs.artifacts.outputs.findutils == 'true'");
   assert.equal(
     echoBuild.if,
     "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
   );
   assert.equal(echoQualify.if, "needs.artifacts.outputs.coreutils == 'true'");
-  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(echoBuild));
+  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(xargsQualify));
+  assert.ok(gateSteps.indexOf(xargsQualify) < gateSteps.indexOf(echoBuild));
   assert.ok(gateSteps.indexOf(echoBuild) < gateSteps.indexOf(echoQualify));
   assert.equal(
     record(echoQualify.env).ECHO_XARGS_ARTIFACT,
     "${{ github.workspace }}/.build/xargs-process-input",
   );
-  assert.ok(String(xargsBuild.run).includes("xargs-artifact.ts .build/xargs-process-input"));
+  assert.ok(String(xargsQualify.run).includes("xargs-artifact.ts .build/xargs-process-input"));
   const echoUpload = gateSteps.find(
     (step) =>
       step.uses === "actions/upload-artifact@v4" &&

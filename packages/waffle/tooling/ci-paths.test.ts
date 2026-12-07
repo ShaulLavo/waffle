@@ -1265,9 +1265,9 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(fetchCargo).toBeGreaterThan(optimizer);
   for (const command of [
     "bun run programs:tools",
-    "bun run programs:awk",
-    "bun run programs:diffutils",
-    "bun run programs:jq",
+    "bun run --cwd packages/awk prepare:package",
+    "bun run --cwd packages/diffutils prepare:package",
+    "bun run --cwd packages/jq prepare:package",
     "bun run --cwd packages/findutils build:find",
     "bun run --cwd packages/findutils build:xargs",
     "bun run --cwd packages/coreutils build:echo",
@@ -1318,11 +1318,14 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   );
   expect(String(jqStep?.run)).toContain('test "$(command -v jq)" = "$JQ_NATIVE_DIR/jq"');
   expect(String(jqStep?.run)).toContain('test "$(jq --version)" = "jq-1.8.2"');
-  expect(String(jqStep?.run)).toContain("bun run programs:jq");
+  expect(String(jqStep?.run)).toContain("bun run --cwd packages/jq test:upstream");
+  expect(String(jqStep?.run)).toContain("bun run --cwd packages/jq pack");
   expect(String(jqStep?.run)).not.toContain("apt-get");
 
-  const awkStep = programsSteps.find((step) => step.run === "bun run programs:awk");
+  const awkStep = programsSteps.find((step) => step.name === "Build and qualify only awk");
   expect(record(awkStep?.env).AWK_SCRATCH_ROOT).toBe("${{ runner.temp }}");
+  expect(String(awkStep?.run)).toContain("bun run --cwd packages/awk test:oracle");
+  expect(String(awkStep?.run)).toContain("bun run --cwd packages/awk test:wasi");
 
   const tarScratch = programsSteps.findIndex(
     (step) => step.name === "Set run-owned tar scratch root",
@@ -1465,33 +1468,64 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(step?.if).toBe("needs.artifacts.outputs.search == 'true'");
   expect(String(step?.run).trim().split("\n")).toEqual([
     "bun run programs:grep",
-    "bun run --cwd packages/ripgrep build",
+    "node packages/ripgrep/scripts/build-rg.ts --notices",
     "bun run --cwd packages/ripgrep test:wasi",
     "pack_output=$(bun run --cwd packages/ripgrep pack)",
     "printf '%s\\n' \"$pack_output\"",
     'RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts',
     "bun test tools/search-wasi.test.ts",
   ]);
+  const ripgrepBuild = programsSteps.find((item) => item.name === "Build ripgrep");
+  expect(ripgrepBuild?.if).toBe(
+    "needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit != 'true'",
+  );
+  expect(String(ripgrepBuild?.run)).toContain("bun run --cwd packages/ripgrep build");
 
   const sedStep = programsSteps.find((item) => item.name === "Build and qualify sed");
   expect(sedStep?.if).toBe("needs.artifacts.outputs.sed == 'true'");
   expect(String(sedStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/sed prepare:package",
+    "bun run --cwd packages/sed notices",
     "pack_output=$(bun run --cwd packages/sed pack)",
     "printf '%s\\n' \"$pack_output\"",
     'SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi',
   ]);
+  const sedBuild = programsSteps.find((item) => item.name === "Build sed");
+  expect(sedBuild?.if).toBe(
+    "needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'",
+  );
+  expect(String(sedBuild?.run)).toContain("bun run --cwd packages/sed build");
 
   const findutilsPackedStep = programsSteps.find(
     (item) => item.name === "Stage, pack and test findutils packed worker cwd",
   );
   expect(findutilsPackedStep?.if).toBe("needs.artifacts.outputs.findutils == 'true'");
   expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/findutils prepare:package",
+    "bun run --cwd packages/findutils notices",
     "pack_output=$(bun run --cwd packages/findutils pack)",
     "printf '%s\\n' \"$pack_output\"",
     'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts',
   ]);
+  for (const [family, flag] of [
+    ["ripgrep", "search"],
+    ["sed", "sed"],
+    ["awk", "awk"],
+    ["diffutils", "diffutils"],
+    ["jq", "jq"],
+    ["tar", "tar"],
+    ["findutils", "findutils"],
+  ] as const) {
+    const restore = programsSteps.find((item) => item.id === `${family}-staged`);
+    expect(restore?.uses, family).toBe("actions/cache/restore@v4");
+    expect(record(restore?.with)["restore-keys"], family).toBeUndefined();
+    const save = programsSteps.find(
+      (item) =>
+        item.uses === "actions/cache/save@v4" &&
+        record(item.with).path === `\${{ runner.temp }}/program-staged/${family}`,
+    );
+    expect(save?.if, family).toBe(
+      `success() && needs.artifacts.outputs.${flag} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+  }
 });
 
 test("coreutils builds remaining guests once, packs once, and qualifies packed worker cwd in PR CI", () => {
@@ -1566,7 +1600,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   ).toHaveLength(1);
 
   const restoreIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("staged-cache.ts restore"),
+    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts restore"),
   );
   const echoIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
@@ -1585,7 +1619,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   );
   const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils");
   const populateIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("staged-cache.ts populate"),
+    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts populate"),
   );
   const packStep = programsSteps[packIndex];
 
@@ -1629,6 +1663,106 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
       String(step.run ?? "").includes("bun run --cwd packages/coreutils test:clear:wasi"),
     ),
   ).toHaveLength(1);
+});
+
+test("all seven non-Coreutils WASI program families use exact-input staged caches with post-gate saves", () => {
+  const families = [
+    {
+      family: "ripgrep",
+      restoreGate: "search",
+      saveGate: "search",
+      noticeNeedle: "packages/ripgrep/scripts/build-rg.ts --notices",
+    },
+    {
+      family: "sed",
+      restoreGate: "sed",
+      saveGate: "sed",
+      noticeNeedle: "bun run --cwd packages/sed notices",
+    },
+    {
+      family: "diffutils",
+      restoreGate: "diffutils",
+      saveGate: "diffutils",
+      noticeNeedle: "bun run --cwd packages/diffutils notices",
+    },
+    {
+      family: "jq",
+      restoreGate: "jq",
+      saveGate: "jq",
+      noticeNeedle: "packages/jq/scripts/notices.ts",
+    },
+    {
+      family: "awk",
+      restoreGate: "awk",
+      saveGate: "awk",
+      noticeNeedle: "packages/awk/scripts/notices.ts",
+    },
+    {
+      family: "tar",
+      restoreGate: "tar",
+      saveGate: "tar",
+      noticeNeedle: "packages/tar/scripts/notices.ts",
+    },
+    {
+      family: "findutils",
+      restoreGate: "xargs_or_echo",
+      saveGate: "findutils",
+      noticeNeedle: "bun run --cwd packages/findutils notices",
+    },
+  ] as const;
+
+  const awkBisonIndex = programsSteps.findIndex((step) => step.name === "Install awk build tools");
+  expect(awkBisonIndex).toBeGreaterThan(0);
+  expect(programsSteps[awkBisonIndex]?.if).toBe(
+    "needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'",
+  );
+
+  for (const { family, restoreGate, saveGate, noticeNeedle } of families) {
+    const keyIndex = programsSteps.findIndex((step) => step.id === `${family}-staged-key`);
+    const cacheIndex = programsSteps.findIndex((step) => step.id === `${family}-staged`);
+    const restoreIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+    );
+    const populateIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts populate ${family}`),
+    );
+    const noticeIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(noticeNeedle),
+    );
+    const saveIndex = programsSteps.findIndex(
+      (step) =>
+        step.uses === "actions/cache/save@v4" &&
+        record(step.with).path === `\${{ runner.temp }}/program-staged/${family}`,
+    );
+
+    expect(keyIndex, `${family} key`).toBeGreaterThan(0);
+    if (["awk", "diffutils", "jq", "tar"].includes(family)) {
+      expect(awkBisonIndex, `${family} build tools before key`).toBeLessThan(keyIndex);
+    }
+    expect(cacheIndex, `${family} cache`).toBeGreaterThan(keyIndex);
+    expect(restoreIndex, `${family} restore`).toBeGreaterThan(cacheIndex);
+    expect(populateIndex, `${family} populate`).toBeGreaterThan(restoreIndex);
+    expect(noticeIndex, `${family} notice`).toBeGreaterThan(populateIndex);
+    expect(saveIndex, `${family} save`).toBeGreaterThan(noticeIndex);
+
+    const cacheStep = programsSteps[cacheIndex];
+    const cacheWith = record(cacheStep?.with);
+    expect(cacheStep?.uses).toBe("actions/cache/restore@v4");
+    expect(cacheWith.path).toBe(`\${{ runner.temp }}/program-staged/${family}`);
+    expect(cacheWith.key).toBe(`\${{ steps.${family}-staged-key.outputs.key }}`);
+    expect(cacheWith["restore-keys"]).toBeUndefined();
+
+    expect(programsSteps[restoreIndex]?.if).toBe(
+      `needs.artifacts.outputs.${restoreGate} == 'true' && steps.${family}-staged.outputs.cache-hit == 'true'`,
+    );
+    expect(programsSteps[populateIndex]?.if).toBe(
+      `needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+    expect(programsSteps[noticeIndex]?.if).toBe(`needs.artifacts.outputs.${saveGate} == 'true'`);
+    expect(programsSteps[saveIndex]?.if).toBe(
+      `success() && needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+  }
 });
 
 import "../../../tools/ci-release-coverage.test.ts";

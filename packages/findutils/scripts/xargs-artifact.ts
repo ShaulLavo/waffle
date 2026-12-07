@@ -9,6 +9,7 @@ import {
   verifyWasiGuest,
   wasiBuildConfiguration,
   wasiLibcBuildInputs,
+  wasiSysrootCommand,
 } from "../../../tools/program-build-tools.ts";
 
 export const workspaceRoot = resolve(import.meta.dirname, "../../..");
@@ -61,7 +62,23 @@ export function sourceInputs(paths: string[]) {
   }));
 }
 
+export function ensureXargsSysroot(
+  execute: (
+    command: string,
+    args: readonly string[],
+    options: { cwd: string; stdio: "inherit" },
+  ) => unknown = execFileSync,
+  root = workspaceRoot,
+): void {
+  const [command, args] = wasiSysrootCommand({
+    root,
+    waffle: resolve(root, "packages/waffle"),
+  });
+  execute(command, args, { cwd: root, stdio: "inherit" });
+}
+
 function environment() {
+  ensureXargsSysroot();
   const config = wasiBuildConfiguration(
     {
       root: workspaceRoot,

@@ -5,6 +5,7 @@
     "dist/tar.wasm.gz",
     "dist/tar.wasm.br",
     "dist/tar.sizes.json",
+    "dist/tar.source.json",
     "dist/THIRD_PARTY_NOTICES.txt"
   ]
 }
