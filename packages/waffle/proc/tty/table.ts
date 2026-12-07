@@ -317,8 +317,9 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
-// Slot 0 words 12..14 hold the devfs-owned 64-bit mount boot timestamp (ns) under a seqlock.
-// Sole writer: devfs (`setTtyTableBootTime`); `TtyTableWriter` never touches these words.
+// Slot 0 words 12..14 hold the devfs mount boot timestamp (ns) under a seqlock.
+// Stamped once by the filesystem owner (`SharedFilesystem.setTtyTable`, `VfsKernelWorkerHost`,
+// or `DevfsDriver`) before the table is published to workers; `TtyTableWriter` never touches them.
 const W_TABLE_BOOT_LO = 12;
 const W_TABLE_BOOT_HI = 13;
 const W_TABLE_BOOT_SEQ = 14;

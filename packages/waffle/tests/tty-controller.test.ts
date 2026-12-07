@@ -73,6 +73,10 @@ import {
 import { DevfsDriver } from "../vfs/devfs.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { createRuntime } from "../runtime.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { inProcessOwner } from "./owner-page-helpers.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
@@ -2265,6 +2269,201 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       ctrlBefore.dispose();
     } finally {
       await host.dispose();
+    }
+  });
+
+  test("root registration stamps TTY boot time synchronously before owner or guest sees the table, even while VFS setTtyTable is held", async () => {
+    const KernelWorker = kernelWorkerClass();
+    let fakeFsWorker: InstanceType<typeof KernelWorker> | undefined;
+    let releaseSetTtyTable!: () => void;
+    const setTtyTableGate = new Promise<void>((resolve) => {
+      releaseSetTtyTable = resolve;
+    });
+    const heldSetTtyPids: number[] = [];
+    let markSetTtySeen!: () => void;
+    const firstSetTtySeen = new Promise<void>((resolve) => {
+      markSetTtySeen = resolve;
+    });
+    let markRootSetTtyDone!: () => void;
+    const rootSetTtyDone = new Promise<void>((resolve) => {
+      markRootSetTtyDone = resolve;
+    });
+
+    const ownerHelper = inProcessOwner();
+    let ownerSeenBootNs: bigint | undefined;
+    let ownerSeenSeq: number | undefined;
+    let rootPidForDone: number | undefined;
+
+    const recordRootPost = (msg: unknown): void => {
+      if (!msg || typeof msg !== "object") return;
+      if ((msg as { type?: string }).type !== "root") return;
+      const buf = (msg as { ttyTable?: SharedArrayBuffer }).ttyTable;
+      if (!buf) return;
+      ownerSeenBootNs = new TtyTableView(buf).bootTimeNs;
+      ownerSeenSeq = Atomics.load(new Int32Array(buf), 14);
+    };
+
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: () => {
+          fakeFsWorker = new KernelWorker();
+          const kernel = fakeFsWorker.kernel;
+          const origHandle = kernel.handleRequest.bind(kernel);
+          kernel.handleRequest = async (req, deliver) => {
+            if (req.type !== "setTtyTable") return origHandle(req, deliver);
+            heldSetTtyPids.push(req.pid);
+            if (heldSetTtyPids.length === 1) markSetTtySeen();
+            await setTtyTableGate;
+            const res = await origHandle(req, deliver);
+            if (req.pid === rootPidForDone) markRootSetTtyDone();
+            return res;
+          };
+          return fakeFsWorker as unknown as Worker;
+        },
+        processOwner: () => {
+          const worker = ownerHelper.source();
+          const origPost = worker.postMessage.bind(worker);
+          worker.postMessage = ((msg: unknown, transfer?: StructuredSerializeOptions) => {
+            recordRootPost(msg);
+            origPost(msg, transfer as Transferable[]);
+          }) as Worker["postMessage"];
+          return worker;
+        },
+      },
+    });
+
+    const controllerToDispose: TtyController[] = [];
+    try {
+      await runtime.filesystem.ready;
+      const service = await runtime.processes();
+      const rootIdentity = runtime.filesystem.createIdentity();
+      rootPidForDone = rootIdentity.pid;
+      const transport = createWorkerProcessTransport({
+        pid: runtime.identities.pid(),
+        job: runtime.identities.job(),
+        identity: runtime.identities.buffer,
+        cwd: "/",
+      });
+      transport.data = { filesystem: rootIdentity };
+      await service.adoptRuntimeRoot(transport, { memory: [] });
+      await firstSetTtySeen;
+      // Starting the owner channel flushes `{ type: "root", ttyTable }` to the process-owner worker
+      // while the VFS worker's `setTtyTable` request is still blocked on `setTtyTableGate`.
+      service.processOwner(transport.pid);
+
+      const tableBuf = (
+        transport.data as { readonly ttyTable: { readonly buffer: SharedArrayBuffer } }
+      ).ttyTable.buffer;
+      const tableWords = new Int32Array(tableBuf);
+      const tableView = new TtyTableView(tableBuf);
+
+      // Process owner already observed the final devfs mount timestamp on `{ type: "root" }`
+      // while the VFS worker's `setTtyTable` request is still blocked on `setTtyTableGate`.
+      expect(ownerSeenBootNs).toBeDefined();
+      expect(ownerSeenBootNs!).toBeGreaterThan(0n);
+      expect(ownerSeenSeq).toBe(2);
+      expect(tableView.bootTimeNs).toBe(ownerSeenBootNs!);
+      expect(heldSetTtyPids).toContain(rootIdentity.pid);
+
+      const internals = fakeFsWorker!.kernel as unknown as {
+        engine: {
+          statPath(
+            path: Uint8Array,
+            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+        };
+      };
+      const caller = { pid: rootIdentity.pid, uid: 1000, gid: 1000, umask: 0o022 };
+      const ptmxStat = await internals.engine.statPath(enc.encode("/dev/ptmx"), { caller });
+      const ttyStat = await internals.engine.statPath(enc.encode("/dev/tty"), { caller });
+      expect(ptmxStat.mtimeNs).toBe(tableView.bootTimeNs);
+      expect(ttyStat.mtimeNs).toBe(tableView.bootTimeNs);
+
+      // Drive PTY opens and endpoint stats BEFORE the VFS worker processes `setTtyTable`:
+      // master, peer-opened slave, and inherited /dev/tty endpoints all report the mount timestamp.
+      const ctrl = new TtyController(tableBuf);
+      controllerToDispose.push(ctrl);
+      const ttyCaller = makeCaller({ pid: rootIdentity.pid, sid: rootIdentity.pid });
+      const master = ctrl.openPtmx(ttyCaller, 0);
+      ctrl.ioctl(ttyCaller, master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+      const slave = ctrl.openPeerByMaster(ttyCaller, master.endpointId, 0);
+      const endpointTransport = createOwnerTtyTransport(tableView, () => {
+        throw new Error("unused");
+      });
+      const masterEp = endpointTransport.wrapEndpoint(
+        {
+          slot: master.slot,
+          generation: master.generation,
+          endpointId: master.endpointId,
+          role: "master",
+        },
+        0,
+      );
+      const slaveEp = endpointTransport.wrapEndpoint(
+        {
+          slot: slave.slot,
+          generation: slave.generation,
+          endpointId: slave.endpointId,
+          role: "slave",
+        },
+        0,
+      );
+      const inheritedCttyEp = endpointTransport.wrapEndpoint(
+        {
+          slot: slave.slot,
+          generation: slave.generation,
+          endpointId: slave.endpointId,
+          role: "slave",
+          viaCtty: true,
+        },
+        0,
+      );
+
+      for (const ep of [masterEp, slaveEp, inheritedCttyEp]) {
+        const st = ep.stat();
+        expect(st.atime).toBe(ptmxStat.mtimeNs);
+        expect(st.mtime).toBe(ptmxStat.mtimeNs);
+        expect(st.ctime).toBe(ptmxStat.mtimeNs);
+      }
+
+      // Release VFS `setTtyTable` and wait for it to finish; VFS skips rewriting because the timestamp matches.
+      releaseSetTtyTable();
+      await rootSetTtyDone;
+      expect(Atomics.load(tableWords, 14)).toBe(2);
+      expect(tableView.bootTimeNs).toBe(ptmxStat.mtimeNs);
+
+      const ptsStat = await internals.engine.statPath(enc.encode(`/dev/pts/${master.slot}`), {
+        caller,
+      });
+      expect(ptsStat.mtimeNs).toBe(ptmxStat.mtimeNs);
+      expect(masterEp.stat().mtime).toBe(ptsStat.mtimeNs);
+      expect(slaveEp.stat().mtime).toBe(ptsStat.mtimeNs);
+      expect(inheritedCttyEp.stat().mtime).toBe(ptsStat.mtimeNs);
+
+      // Direct SharedFilesystem.setTtyTable stamps synchronously once per buffer even across child PIDs.
+      const directFs = new SharedFilesystem({
+        storage: "memory",
+        worker: () => new KernelWorker() as unknown as Worker,
+      });
+      try {
+        await directFs.ready;
+        const sharedBuf = allocateTtyTable();
+        const sharedWords = new Int32Array(sharedBuf);
+        directFs.setTtyTable(10, sharedBuf);
+        const stamped = new TtyTableView(sharedBuf).bootTimeNs;
+        expect(stamped).toBeGreaterThan(0n);
+        expect(Atomics.load(sharedWords, 14)).toBe(2);
+        directFs.setTtyTable(11, sharedBuf);
+        expect(Atomics.load(sharedWords, 14)).toBe(2);
+        expect(new TtyTableView(sharedBuf).bootTimeNs).toBe(stamped);
+      } finally {
+        await directFs.dispose();
+      }
+    } finally {
+      releaseSetTtyTable();
+      for (const ctrl of controllerToDispose) ctrl.dispose();
+      await runtime.dispose();
     }
   });
 });

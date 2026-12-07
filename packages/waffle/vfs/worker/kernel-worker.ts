@@ -156,7 +156,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
-  private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
@@ -431,8 +431,11 @@ export class VfsKernelWorkerHost {
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
         if (req.buffer && !this.processTable.isRetired(req.pid)) {
-          setTtyTableBootTime(req.buffer, this.devfsBootTimeNs);
-          this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
+          const view = new TtyTableView(req.buffer);
+          if (view.bootTimeNs !== this.devfsBootTimeNs) {
+            setTtyTableBootTime(req.buffer, this.devfsBootTimeNs);
+          }
+          this.ttyTables.set(req.pid, view);
         } else {
           this.ttyTables.delete(req.pid);
         }
@@ -719,6 +722,7 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
     }
     this.config = config;
+    if (config.devfsBootTimeNs !== undefined) this.devfsBootTimeNs = config.devfsBootTimeNs;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts;
     for (const spec of mounts) {
