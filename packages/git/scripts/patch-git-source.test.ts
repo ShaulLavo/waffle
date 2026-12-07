@@ -657,7 +657,10 @@ function contendingBuild(root: string, busy: string) {
           outcome = error.message;
         }
         probe.close();
-        require("node:fs").writeFileSync(${JSON.stringify(busy)}, outcome);
+        const fs = require("node:fs");
+        const tmp = ${JSON.stringify(`${busy}.tmp`)};
+        fs.writeFileSync(tmp, outcome);
+        fs.renameSync(tmp, ${JSON.stringify(busy)});
         patchGitSource(${JSON.stringify(root)});
       },
     );`,
