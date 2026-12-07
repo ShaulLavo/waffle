@@ -16,12 +16,14 @@ import { createRing, RingReader } from "../browser/net/ring.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   EADDRINUSE,
+  EADDRNOTAVAIL,
   ECONNREFUSED,
   EINVAL,
   ENETUNREACH,
   ENOPROTOOPT,
   EPIPE,
 } from "../core/control/errno.js";
+import { encodeBytePath } from "../vfs/bytes.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
@@ -196,6 +198,38 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
     expect(table.connectTcp(v6Ok, { domain: 2, address: "::1", port: v6Port, scopeId: 0 })).toEqual(
       { kind: "connected" },
     );
+
+    // IPV6_V6ONLY = 1 on the connecting CLIENT rejects compressed & expanded IPv4-mapped destinations
+    // with ENETUNREACH before either loopback or outbound routing, while allowing ::1.
+    const v4Listener = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(v4Listener, { domain: 1, address: "127.0.0.1", port: 0 })).toBe(0);
+    const v4Port = v4Listener.localAddr?.domain === 1 ? v4Listener.localAddr.port : 0;
+    expect(table.listen(v4Listener, 4)).toBe(0);
+    let outboundCalls = 0;
+    const spyConnect: NetConnect = async () => {
+      outboundCalls++;
+      throw new Error("should not be called");
+    };
+    const v6OnlyClient = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
+    expect(v6OnlyClient.setV6Only(true)).toBe(0);
+    for (const mapped of ["::ffff:127.0.0.1", "0:0:0:0:0:ffff:7f00:1"]) {
+      expect(
+        table.connectTcp(v6OnlyClient, { domain: 2, address: mapped, port: v4Port, scopeId: 0 }),
+      ).toEqual({ kind: "error", errno: ENETUNREACH });
+    }
+    for (const extMapped of ["::ffff:93.184.216.34", "0:0:0:0:0:ffff:5db8:d822"]) {
+      expect(
+        table.connectTcp(
+          v6OnlyClient,
+          { domain: 2, address: extMapped, port: 443, scopeId: 0 },
+          spyConnect,
+        ),
+      ).toEqual({ kind: "error", errno: ENETUNREACH });
+    }
+    expect(outboundCalls).toBe(0);
+    expect(
+      table.connectTcp(v6OnlyClient, { domain: 2, address: "::1", port: v6Port, scopeId: 0 }),
+    ).toEqual({ kind: "connected" });
 
     // Dual-stack `::` (IPV6_V6ONLY = 0) accepts expanded IPv4-mapped IPv6 connects.
     const v6Dual = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
@@ -699,15 +733,16 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
   });
 });
 
-test("bound TCP sockets preserve source address and port reservation across loopback/outbound connect, failure, and close", async () => {
-  await withSocketTable(async (table) => {
+test("bound TCP sockets reserve one port on loopback connect and reject unhonorable bound outbound connects", async () => {
+  await withSocketTable((table) => {
     const server = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
-    expect(table.bindTcp(server, { domain: 1, address: "127.0.0.1", port: 0 })).toBe(0);
-    const serverPort = server.localAddr?.domain === 1 ? server.localAddr.port : 0;
+    // Bind server on an explicit non-ephemeral port so 49152 stays untouched.
+    expect(table.bindTcp(server, { domain: 1, address: "127.0.0.1", port: 49002 })).toBe(0);
     expect(table.listen(server, 4)).toBe(0);
 
-    // 1. Loopback: bind explicit port 49155, fail connect -> still bound & reserved; connect -> both peers see 49155.
-    const boundPort = 49155;
+    // 1. Loopback: bind explicit port 49001, fail connect -> still bound & reserved; connect -> both peers see 49001
+    //    AND VirtualNet does NOT allocate a second ephemeral port (49152 stays bindable!).
+    const boundPort = 49001;
     const client = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
     expect(table.bindTcp(client, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(0);
     expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: 49999 })).toEqual({
@@ -721,10 +756,11 @@ test("bound TCP sockets preserve source address and port reservation across loop
       EADDRINUSE,
     );
 
-    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: serverPort })).toEqual(
-      { kind: "connected" },
-    );
+    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: 49002 })).toEqual({
+      kind: "connected",
+    });
     expect(client.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort });
+    expect(client.peerAddr).toEqual({ domain: 1, address: "127.0.0.1", port: 49002 });
     const accepted = server.claimNextAccept(1)!;
     expect(accepted.peerAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort });
     expect(server.commitClaimedAccept(1)).toBe(true);
@@ -732,45 +768,44 @@ test("bound TCP sockets preserve source address and port reservation across loop
       EADDRINUSE,
     );
 
-    // Closing connected client releases port 49155 for reuse.
+    // First ephemeral port 49152 must still be free (no hidden second port allocation)!
+    const unrelated = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(unrelated, { domain: 1, address: "127.0.0.1", port: 49152 })).toBe(0);
+
+    // Data flows cleanly over the bound-source loopback pair and closing frees 49001.
+    expect(client.writeBytes(enc.encode("bound-ok"))).toEqual({ kind: "sent", count: 8 });
+    expect(dec.decode(accepted.consumeBytes(32))).toBe("bound-ok");
     table.onLastFdClosed(client.id);
     expect(table.bindTcp(contender, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(0);
 
-    // 2. Outbound: bound port 49157 survives failed outbound connect and stays reserved through open until close.
-    const outPort = 49157;
-    const outClient = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
-    expect(table.bindTcp(outClient, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(0);
-    const failConnect: NetConnect = async () => {
-      const err = new Error("refused") as Error & { code: string };
-      err.code = "ECONNREFUSED";
-      throw err;
+    // 2. Outbound: bound sockets (loopback-bound or wildcard-bound) cannot be honored by NetConnect -> EADDRNOTAVAIL,
+    //    never invoking the connector and keeping the socket bound until close.
+    let connectorCalls = 0;
+    const spyConnect: NetConnect = async (target) => {
+      connectorCalls++;
+      return {
+        remote: { address: target.host, family: "IPv4", port: target.port },
+        readable: new ReadableStream<Uint8Array>({ start() {} }),
+        writable: new WritableStream<Uint8Array>({ write() {} }),
+      };
     };
-    expect(
-      table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 80 }, failConnect),
-    ).toEqual({ kind: "pending" });
-    await waitUntil(() => outClient.state === "bound");
-    expect(outClient.takeSoError()).toBe(ECONNREFUSED);
-    expect(outClient.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: outPort });
-    const outContender = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
-    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(
-      EADDRINUSE,
-    );
-
-    const okConnect: NetConnect = async (target) => ({
-      remote: { address: target.host, family: "IPv4", port: target.port },
-      readable: new ReadableStream<Uint8Array>({ start() {} }),
-      writable: new WritableStream<Uint8Array>({ write() {} }),
-    });
-    expect(
-      table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 443 }, okConnect),
-    ).toEqual({ kind: "pending" });
-    await waitUntil(() => outClient.state === "connected");
-    expect(outClient.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: outPort });
-    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(
-      EADDRINUSE,
-    );
-    table.onLastFdClosed(outClient.id);
-    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(0);
+    for (const [address, outPort] of [
+      ["127.0.0.1", 49157],
+      ["0.0.0.0", 49158],
+    ] as const) {
+      const outClient = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+      expect(table.bindTcp(outClient, { domain: 1, address, port: outPort })).toBe(0);
+      expect(
+        table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 443 }, spyConnect),
+      ).toEqual({ kind: "error", errno: EADDRNOTAVAIL });
+      expect(outClient.state).toBe("bound");
+      expect(outClient.localAddr).toEqual({ domain: 1, address, port: outPort });
+      const outContender = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+      expect(table.bindTcp(outContender, { domain: 1, address, port: outPort })).toBe(EADDRINUSE);
+      table.onLastFdClosed(outClient.id);
+      expect(table.bindTcp(outContender, { domain: 1, address, port: outPort })).toBe(0);
+    }
+    expect(connectorCalls).toBe(0);
   });
 });
 
@@ -907,6 +942,110 @@ test("connectProcessSocketPath rejects with ESRCH when context retires while pat
     }
     expect(caught).toBeInstanceOf(VfsErrnoError);
     expect((caught as VfsErrnoError).errno).toBe(Errno.ESRCH);
+  } finally {
+    await scopes.closeAll();
+  }
+});
+
+test("bindProcessSocketPath and connectProcessSocketPath revalidate AFTER suspended cwd cleanup and roll back bind", async () => {
+  const engine = new VfsEngine();
+  const processTable = new KernelProcessTable(engine);
+  const scopes = new SocketScopeRegistry(engine, processTable);
+  await engine.mount({ at: "/", driver: new TmpfsDriver(), type: "tmpfs" });
+
+  let pauseRelease: { readonly entered: () => void; readonly gate: Promise<void> } | undefined;
+  const origRelease = engine.releaseRetainedDirectory.bind(engine);
+  engine.releaseRetainedDirectory = async (ref) => {
+    const hook = pauseRelease;
+    if (hook) {
+      pauseRelease = undefined;
+      hook.entered();
+      await hook.gate;
+    }
+    return origRelease(ref);
+  };
+
+  async function spawnRootedWithCwd(pid: number) {
+    const cwdRef = await engine.retainDirectory(encodeBytePath("/"), ROOT_CALLER);
+    const proc = processTable.createProcess({ pid, caller: ROOT_CALLER, cwdRef });
+    const rootOfd = await engine.openPath("/", { access: "read", directory: true }, ROOT_CALLER);
+    await proc.fds.installAt(3, new CanonicalOfd({ kind: "vfs", file: rootOfd }), {
+      rights: FD_RIGHT_READ,
+    });
+    return proc;
+  }
+
+  try {
+    // 1. Bind: context retires while `releaseRetainedDirectory(pinnedCwd)` is suspended -> ESRCH + unlinked!
+    const bindProc = await spawnRootedWithCwd(10);
+    let bindCleanupEntered!: () => void;
+    const bindCleanupReady = new Promise<void>((r) => {
+      bindCleanupEntered = r;
+    });
+    let releaseBindCleanup!: () => void;
+    pauseRelease = {
+      entered: bindCleanupEntered,
+      gate: new Promise<void>((r) => {
+        releaseBindCleanup = r;
+      }),
+    };
+    const pendingBind = scopes.bindProcessSocketPath(
+      bindProc.contextKey,
+      bindProc.incarnation,
+      "/cleanup-race.sock",
+    );
+    await bindCleanupReady;
+    await processTable.retireContext(bindProc.pid);
+    releaseBindCleanup();
+    let bindErr: unknown;
+    try {
+      await pendingBind;
+    } catch (err) {
+      bindErr = err;
+    }
+    expect(bindErr).toBeInstanceOf(VfsErrnoError);
+    expect((bindErr as VfsErrnoError).errno).toBe(Errno.ESRCH);
+    expect(
+      await engine.statPath("/cleanup-race.sock", { caller: ROOT_CALLER }).catch(() => undefined),
+    ).toBeUndefined();
+
+    // 2. Connect: context retires while `releaseRetainedDirectory(pinnedCwd)` is suspended -> ESRCH!
+    const seedProc = await spawnRootedWithCwd(11);
+    const seeded = await scopes.bindProcessSocketPath(
+      seedProc.contextKey,
+      seedProc.incarnation,
+      "/existing.sock",
+    );
+    await scopes.commitProcessSocketPath(seeded.rollbackId);
+
+    const connProc = await spawnRootedWithCwd(12);
+    let connCleanupEntered!: () => void;
+    const connCleanupReady = new Promise<void>((r) => {
+      connCleanupEntered = r;
+    });
+    let releaseConnCleanup!: () => void;
+    pauseRelease = {
+      entered: connCleanupEntered,
+      gate: new Promise<void>((r) => {
+        releaseConnCleanup = r;
+      }),
+    };
+    const pendingConn = scopes.connectProcessSocketPath(
+      connProc.contextKey,
+      connProc.incarnation,
+      "/existing.sock",
+    );
+    await connCleanupReady;
+    await processTable.retireContext(connProc.pid);
+    releaseConnCleanup();
+    let connErr: unknown;
+    try {
+      await pendingConn;
+    } catch (err) {
+      connErr = err;
+    }
+    expect(connErr).toBeInstanceOf(VfsErrnoError);
+    expect((connErr as VfsErrnoError).errno).toBe(Errno.ESRCH);
   } finally {
     await scopes.closeAll();
   }

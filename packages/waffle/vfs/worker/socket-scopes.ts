@@ -1,7 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
-import type { RetainedDirRef } from "../engine-helpers.js";
+import type { RetainedDirRef, SocketNodeIdentity } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { KernelProcessState, KernelProcessTable } from "../kernel/process-table.js";
 import { ACCESS_WRITE } from "../permissions.js";
@@ -285,46 +285,56 @@ export class SocketScopeRegistry {
     contextIncarnation: bigint,
     rawPath: string,
   ): Promise<PosixBoundSocketPath> {
-    const { proc, rootIno } = this.requireRootedContext(contextKey, contextIncarnation);
+    const { proc } = this.requireRootedContext(contextKey, contextIncarnation);
     const bytes = validatePosixSocketPath(rawPath);
-    const pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
     let parentRoot: VfsRootedFilesystem | undefined;
+    let leaf: Uint8Array;
+    let created: SocketNodeIdentity;
     try {
       const parent = await this.engine.openParentRootForPath(bytes, proc.caller, pinnedCwd);
       parentRoot = parent.parentRoot;
+      leaf = parent.leaf;
       if (parent.trailingSlash) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Socket path cannot end with a slash");
       }
-      const created = await this.engine.createSocketNode(
-        parent.leaf,
+      created = await this.engine.createSocketNode(
+        leaf,
         proc.caller,
         { mountId: parentRoot.mountId, dirIno: parentRoot.rootInode },
         true,
         0o777,
       );
-      try {
-        this.requireRootedContext(contextKey, contextIncarnation);
-      } catch (err) {
-        await unlinkSocketEntry(parentRoot, parent.leaf, created.ino).catch(() => {});
-        throw err;
-      }
-      const rollbackId = this.nextRollbackId++;
-      this.posixBindings.set(rollbackId, {
-        parentRoot,
-        leaf: parent.leaf,
-        ino: created.ino,
-      });
-      parentRoot = undefined;
-      return {
-        rootIno,
-        mountKey: created.mountKey,
-        ino: Number(created.ino),
-        rollbackId,
-      };
-    } finally {
+    } catch (err) {
       if (parentRoot) await parentRoot.close().catch(() => {});
-      if (pinnedCwd) await this.engine.releaseRetainedDirectory(pinnedCwd).catch(() => {});
+      throw err;
+    } finally {
+      if (pinnedCwd) {
+        const ref = pinnedCwd;
+        pinnedCwd = undefined;
+        await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+      }
     }
+    let live: { readonly proc: KernelProcessState; readonly rootIno: number };
+    try {
+      live = this.requireRootedContext(contextKey, contextIncarnation);
+    } catch (err) {
+      await unlinkSocketEntry(parentRoot, leaf, created.ino).catch(() => {});
+      await parentRoot.close().catch(() => {});
+      throw err;
+    }
+    const rollbackId = this.nextRollbackId++;
+    this.posixBindings.set(rollbackId, {
+      parentRoot,
+      leaf,
+      ino: created.ino,
+    });
+    return {
+      rootIno: live.rootIno,
+      mountKey: created.mountKey,
+      ino: Number(created.ino),
+      rollbackId,
+    };
   }
 
   async commitProcessSocketPath(rollbackId: number): Promise<void> {
@@ -352,20 +362,25 @@ export class SocketScopeRegistry {
   ): Promise<PosixSocketKey> {
     const { proc } = this.requireRootedContext(contextKey, contextIncarnation);
     const bytes = validatePosixSocketPath(rawPath);
-    const pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
+    let resolved: SocketNodeIdentity;
     try {
-      const resolved = await this.engine.resolveSocketNode(
+      resolved = await this.engine.resolveSocketNode(
         bytes,
         proc.caller,
         pinnedCwd,
         false,
         ACCESS_WRITE,
       );
-      const live = this.requireRootedContext(contextKey, contextIncarnation);
-      return { rootIno: live.rootIno, mountKey: resolved.mountKey, ino: Number(resolved.ino) };
     } finally {
-      if (pinnedCwd) await this.engine.releaseRetainedDirectory(pinnedCwd).catch(() => {});
+      if (pinnedCwd) {
+        const ref = pinnedCwd;
+        pinnedCwd = undefined;
+        await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+      }
     }
+    const live = this.requireRootedContext(contextKey, contextIncarnation);
+    return { rootIno: live.rootIno, mountKey: resolved.mountKey, ino: Number(resolved.ino) };
   }
 
   async unbind(scopeId: number, bindingId: number, unlink: boolean): Promise<number> {

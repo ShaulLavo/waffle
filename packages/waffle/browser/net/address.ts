@@ -101,19 +101,31 @@ export function isPeerAddr(value: unknown, allowZeroPort = false): value is Peer
 
 /** The URL parser's serialization of an IPv4 host in 127.0.0.0/8. Domains never match. */
 const IPV4_LOOPBACK = /^127(?:\.\d{1,3}){3}$/;
+const IPV4_MAPPED_ANY = /^\[::ffff:[\da-f]{1,4}:[\da-f]{1,4}\]$/;
 const IPV4_MAPPED_LOOPBACK = /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/;
 
-/** True when `host` parses as an IPv4-mapped IPv6 loopback literal (compressed or expanded). */
-export function isIpv4MappedLoopback(host: string): boolean {
+function canonicalIpv6Host(host: string): string | undefined {
   const normalized = host.toLowerCase();
   const literal =
     normalized.startsWith("[") && normalized.endsWith("]") ? normalized.slice(1, -1) : normalized;
-  if (!literal.includes(":") || !/^[\da-fx:.]+$/.test(literal)) return false;
+  if (!literal.includes(":") || !/^[\da-fx:.]+$/.test(literal)) return undefined;
   try {
-    return IPV4_MAPPED_LOOPBACK.test(new URL(`http://[${literal}]/`).hostname);
+    return new URL(`http://[${literal}]/`).hostname;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** True when `host` parses as any IPv4-mapped IPv6 literal (`::ffff:0:0/96`, compressed or expanded). */
+export function isIpv4MappedAddress(host: string): boolean {
+  const canonical = canonicalIpv6Host(host);
+  return canonical !== undefined && IPV4_MAPPED_ANY.test(canonical);
+}
+
+/** True when `host` parses as an IPv4-mapped IPv6 loopback literal (compressed or expanded). */
+export function isIpv4MappedLoopback(host: string): boolean {
+  const canonical = canonicalIpv6Host(host);
+  return canonical !== undefined && IPV4_MAPPED_LOOPBACK.test(canonical);
 }
 
 /**

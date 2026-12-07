@@ -20,7 +20,7 @@ import {
   EPROTONOSUPPORT,
   ETIMEDOUT,
 } from "../../core/control/errno.js";
-import { isIpv4MappedLoopback, tcpAddress } from "./address.js";
+import { isIpv4MappedAddress, isIpv4MappedLoopback, tcpAddress } from "./address.js";
 import {
   BACKLOG_FULL,
   BacklogWaitQueue,
@@ -227,7 +227,8 @@ function mapTcpConnectStatus(status: number): number {
 
 function peerAddrToKernel(domain: NetDomainValue, addr: PeerAddr): KernelSocketAddr {
   if (domain === NetDomain.INET4) {
-    return { domain: 1, address: addr.address, port: addr.port };
+    const v4Address = addr.address.startsWith("::ffff:") ? addr.address.slice(7) : addr.address;
+    return { domain: 1, address: v4Address, port: addr.port };
   }
   const v6Address = addr.family === "IPv4" ? `::ffff:${addr.address}` : addr.address;
   return { domain: 2, address: v6Address, port: addr.port, scopeId: 0 };
@@ -933,6 +934,13 @@ export class KernelSocketTable {
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
       return { kind: "error", errno: ECONNREFUSED };
     }
+    if (
+      endpoint.domain === NetDomain.INET6 &&
+      endpoint.v6only &&
+      isIpv4MappedAddress(addr.address)
+    ) {
+      return { kind: "error", errno: ENETUNREACH };
+    }
     const boundReg = endpoint.getRegistration();
     const sourceLocal = boundReg?.kind === "tcp" ? boundReg.local : undefined;
     const loopbackHost = normalizeLoopbackConnectHost(endpoint.domain, addr.address);
@@ -948,7 +956,7 @@ export class KernelSocketTable {
         addr.port,
         endpoint.createLoopbackSink(),
         loopbackHost,
-        sourceLocal?.port,
+        sourceLocal,
       );
       if (typeof connected === "number") {
         return { kind: "error", errno: mapTcpConnectStatus(connected) };
@@ -961,6 +969,9 @@ export class KernelSocketTable {
       return { kind: "connected" };
     }
     if (!outboundConnect) return { kind: "error", errno: ENETUNREACH };
+    // External NetConnect has no source-bind contract; refuse bound outbound connects honestly
+    // instead of reporting a local address/port the connector cannot honor.
+    if (sourceLocal) return { kind: "error", errno: EADDRNOTAVAIL };
     const outbound = new OutboundSocket(
       { host: addr.address, port: addr.port },
       endpoint.createOutboundSink(),

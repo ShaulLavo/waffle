@@ -5,7 +5,7 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { isIpv4MappedLoopback, tcpAddress } from "./address.js";
+import { acceptedAddress, isIpv4MappedLoopback, tcpAddress } from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
@@ -524,11 +524,44 @@ export class NetNamespace {
   address(port: number): PeerAddr | undefined {
     return this.listeners.get(port)?.local;
   }
+  private openBoundLoopbackPair(
+    listener: ListenerBinding,
+    targetKind: number,
+    port: number,
+    sourceLocal: PeerAddr,
+  ):
+    | {
+        readonly ids: [number, number];
+        readonly local: PeerAddr;
+        readonly remote: PeerAddr;
+        readonly accepted: PeerAddr;
+        readonly peer: PeerAddr;
+      }
+    | number {
+    if (this.listeners.get(sourceLocal.port)?.local !== sourceLocal) return TCP_INVALID;
+    if (targetKind !== 4 && targetKind !== 6) return TCP_REFUSED;
+    const targetAddr =
+      targetKind === 4
+        ? ({ address: "127.0.0.1", family: "IPv4" } as const)
+        : ({ address: "::1", family: "IPv6" } as const);
+    const acceptedIp = acceptedAddress(listener.local, targetAddr);
+    if (!acceptedIp) return TCP_REFUSED;
+    const ids = this.guard(() => this.open(() => this.module.call("net_pair")), TCP_REFUSED);
+    if (typeof ids === "number") return ids;
+    return {
+      ids,
+      local: { ...targetAddr, port: sourceLocal.port },
+      remote: { ...acceptedIp, port: sourceLocal.port },
+      accepted: { ...acceptedIp, port },
+      peer: { ...targetAddr, port },
+    };
+  }
+
   connect(
     port: number,
     sink: SocketSink,
     host?: string,
-    sourcePort?: number,
+    sourceLocal?: PeerAddr,
   ): { socket: LoopbackSocket; port: number; local: PeerAddr; peer: PeerAddr } | number {
     const listener = this.listeners.get(port);
     if (!listener || listener.generation === undefined) return TCP_REFUSED;
@@ -543,27 +576,26 @@ export class NetNamespace {
     ) {
       return BACKLOG_FULL;
     }
-    // One guarded step creates the pair and reads its addresses, before any socket exists.
-    const opened = this.guard(() => {
-      const ids = this.open(() => this.module.call("net_connect", targetKind, port));
-      if (typeof ids === "number") return ids;
-      const [id, peer] = ids;
-      return {
-        ids,
-        local: address(this.module.address(id)),
-        remote: address(this.module.address(peer, true)),
-        accepted: address(this.module.address(peer)),
-      };
-    }, TCP_REFUSED);
+    const opened = sourceLocal
+      ? this.openBoundLoopbackPair(listener, targetKind, port, sourceLocal)
+      : this.guard(() => {
+          const ids = this.open(() => this.module.call("net_connect", targetKind, port));
+          if (typeof ids === "number") return ids;
+          const [id, peer] = ids;
+          const accepted = address(this.module.address(peer));
+          return {
+            ids,
+            local: address(this.module.address(id)),
+            remote: address(this.module.address(peer, true)),
+            accepted,
+            peer: accepted,
+          };
+        }, TCP_REFUSED);
     if (typeof opened === "number") return opened;
-    const clientLocal =
-      sourcePort !== undefined ? { ...opened.local, port: sourcePort } : opened.local;
-    const serverRemote =
-      sourcePort !== undefined ? { ...opened.remote, port: sourcePort } : opened.remote;
     const [client, server] = this.pair(opened.ids, () => {});
     client.receive(sink);
-    listener.accept(serverRemote, opened.accepted, server);
-    return { socket: client, port: clientLocal.port, local: clientLocal, peer: opened.accepted };
+    listener.accept(opened.remote, opened.accepted, server);
+    return { socket: client, port: opened.local.port, local: opened.local, peer: opened.peer };
   }
   dispose(): void {
     try {
