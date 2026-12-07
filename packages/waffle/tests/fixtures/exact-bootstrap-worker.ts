@@ -61,6 +61,9 @@ self.onmessage = (ev: MessageEvent) => {
     env: {},
     preopens: initialPreopens(data.transport),
     stdio: { 0: null, 1: null, 2: null },
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
   });
   installLibcProfile(wasi);
   const vfsCodec: WorkerDescriptorCodec = {
@@ -70,7 +73,11 @@ self.onmessage = (ev: MessageEvent) => {
     import: (token) => {
       const t = token as { resource: "file" | "directory"; kernelFd: number };
       const handle = adapter.adoptKernelFd(t.kernelFd, t.resource);
-      return new OpenDescription({ kind: t.resource, handle }, () => adapter.release(handle));
+      const resource =
+        t.resource === "directory"
+          ? ({ kind: "directory", handle } as const)
+          : ({ kind: "file", handle, append: false } as const);
+      return new OpenDescription(resource, () => adapter.release(handle));
     },
     discard: () => {},
   };

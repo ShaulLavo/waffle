@@ -11,13 +11,13 @@ setpgroup: ok
 spawnp-eacces: EACCES
 spawnp: ok found
 spawnp: ok trailing-slash
-script: sub1
-script: sub1
-script: sub1
-script: relbin-sub1
+rel-run: sub1/chdir
+rel-run: sub1/spawnp-slash
+rel-run: sub1/empty-path
+rel-run: sub1/relbin
 rel-spawnp-eacces: EACCES
-script: sub2
-script: sub2
+rel-run: sub2/fchdir
+rel-run: sub2/lead-empty
 empty-path: ENOENT,ENOENT,EBADF
 exec-fail: ENOENT
 execle: ok

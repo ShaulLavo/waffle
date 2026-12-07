@@ -40,8 +40,12 @@ static int run_child(int argc, char **argv) {
     return 0;
   }
 
-  if (strncmp(mode, "script-", 7) == 0) {
-    say("script: %s\n", mode + 7);
+  if (strcmp(mode, "rel-run") == 0) {
+    char cwd[256];
+    check(getcwd(cwd, sizeof cwd) != NULL, "rel-run getcwd");
+    const char *slash = strrchr(cwd, '/');
+    const char *base = slash ? slash + 1 : cwd;
+    say("rel-run: %s/%s\n", base, argc > 2 ? argv[2] : "");
     return 0;
   }
 
@@ -203,15 +207,11 @@ static int run_child(int argc, char **argv) {
   return 1;
 }
 
-static void write_script(const char *path, const char *self, const char *tag) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-  check(fd >= 0, "open script");
-  char content[512];
-  int len = snprintf(content, sizeof content, "#!%s script-%s\n", self, tag);
-  check(len > 0 && (size_t)len < sizeof content, "format script");
-  check(write(fd, content, (size_t)len) == len, "write script");
-  check(close(fd) == 0, "close script");
-  check(chmod(path, 0755) == 0, "chmod script");
+static void write_nonexec(const char *path) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  check(fd >= 0, "open nonexec");
+  check(close(fd) == 0, "close nonexec");
+  check(chmod(path, 0644) == 0, "chmod nonexec");
 }
 
 static void split_self(const char *self, char *dir_out, size_t dir_cap,
@@ -528,10 +528,12 @@ int main(int argc, char **argv) {
   }
 
   // 9b. Relative executable lookup & PATH search after addchdir_np / addfchdir_np,
-  //     with distinct programs sharing the same relative name in parent vs child cwd.
+  //     with distinct entries sharing the same relative name in parent vs child cwd
+  //     (parent has non-executable traps for same_prog and relbin/tool and an executable
+  //     symlink for relnoexec/blocked_rel; child cwd has the opposite).
   char p_prog[192], s1_prog[192], s2_prog[192];
   char p_relbin[192], p_tool[224], s1_relbin[192], s1_tool[224];
-  char s1_noexec[192], s1_blocked[224];
+  char p_noexec[192], p_blocked[224], s1_noexec[192], s1_blocked[224];
   snprintf(p_prog, sizeof p_prog, "%s/same_prog", work);
   snprintf(s1_prog, sizeof s1_prog, "%s/same_prog", sub1);
   snprintf(s2_prog, sizeof s2_prog, "%s/same_prog", sub2);
@@ -539,32 +541,37 @@ int main(int argc, char **argv) {
   snprintf(p_tool, sizeof p_tool, "%s/tool", p_relbin);
   snprintf(s1_relbin, sizeof s1_relbin, "%s/relbin", sub1);
   snprintf(s1_tool, sizeof s1_tool, "%s/tool", s1_relbin);
+  snprintf(p_noexec, sizeof p_noexec, "%s/relnoexec", work);
+  snprintf(p_blocked, sizeof p_blocked, "%s/blocked_rel", p_noexec);
   snprintf(s1_noexec, sizeof s1_noexec, "%s/relnoexec", sub1);
   snprintf(s1_blocked, sizeof s1_blocked, "%s/blocked_rel", s1_noexec);
   check(mkdir(p_relbin, 0755) == 0, "mkdir p_relbin");
   check(mkdir(s1_relbin, 0755) == 0, "mkdir s1_relbin");
+  check(mkdir(p_noexec, 0755) == 0, "mkdir p_noexec");
   check(mkdir(s1_noexec, 0755) == 0, "mkdir s1_noexec");
-  write_script(p_prog, self, "parent");
-  write_script(s1_prog, self, "sub1");
-  write_script(s2_prog, self, "sub2");
-  write_script(p_tool, self, "relbin-parent");
-  write_script(s1_tool, self, "relbin-sub1");
-  {
-    int bf = open(s1_blocked, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    check(bf >= 0, "create blocked_rel");
-    close(bf);
-  }
+  write_nonexec(p_prog);
+  write_nonexec(p_tool);
+  write_nonexec(s1_blocked);
+  check(symlink(self, s1_prog) == 0, "symlink s1_prog");
+  check(symlink(self, s2_prog) == 0, "symlink s2_prog");
+  check(symlink(self, s1_tool) == 0, "symlink s1_tool");
+  check(symlink(self, p_blocked) == 0, "symlink p_blocked");
   {
     char *cenv[] = {NULL};
-    char *rargv[] = {"./same_prog", NULL};
+    char *rargv1[] = {"./same_prog", "rel-run", "chdir", NULL};
+    char *rargv2[] = {"./same_prog", "rel-run", "spawnp-slash", NULL};
+    char *bare_argv1[] = {"same_prog", "rel-run", "empty-path", NULL};
+    char *tool_argv[] = {"tool", "rel-run", "relbin", NULL};
+    char *fargv1[] = {"./same_prog", "rel-run", "fchdir", NULL};
+    char *fargv2[] = {"same_prog", "rel-run", "lead-empty", NULL};
     int status = 0;
 
-    // Relative posix_spawn after addchdir_np selects sub1/same_prog (not work/same_prog).
+    // Relative posix_spawn after addchdir_np selects sub1/same_prog (parent's is 0644).
     posix_spawn_file_actions_t fa1;
     check(posix_spawn_file_actions_init(&fa1) == 0, "fa rel chdir");
     check(posix_spawn_file_actions_addchdir_np(&fa1, sub1) == 0, "addchdir rel");
     pid_t child = -1;
-    check(posix_spawn(&child, "./same_prog", &fa1, NULL, rargv, cenv) == 0,
+    check(posix_spawn(&child, "./same_prog", &fa1, NULL, rargv1, cenv) == 0,
           "rel posix_spawn chdir");
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
@@ -572,7 +579,7 @@ int main(int argc, char **argv) {
 
     // Relative slash-containing posix_spawnp after addchdir_np selects sub1/same_prog.
     child = -1;
-    check(posix_spawnp(&child, "./same_prog", &fa1, NULL, rargv, cenv) == 0,
+    check(posix_spawnp(&child, "./same_prog", &fa1, NULL, rargv2, cenv) == 0,
           "rel posix_spawnp slash chdir");
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
@@ -580,9 +587,8 @@ int main(int argc, char **argv) {
 
     // Bare posix_spawnp with empty PATH ("") after addchdir_np selects sub1/same_prog.
     check(setenv("PATH", "", 1) == 0, "setenv empty PATH");
-    char *bare_argv[] = {"same_prog", NULL};
     child = -1;
-    check(posix_spawnp(&child, "same_prog", &fa1, NULL, bare_argv, cenv) == 0,
+    check(posix_spawnp(&child, "same_prog", &fa1, NULL, bare_argv1, cenv) == 0,
           "rel posix_spawnp empty PATH");
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
@@ -590,7 +596,6 @@ int main(int argc, char **argv) {
 
     // Bare posix_spawnp with relative PATH ("relbin") after addchdir_np selects sub1/relbin/tool.
     check(setenv("PATH", "relbin", 1) == 0, "setenv relbin PATH");
-    char *tool_argv[] = {"tool", NULL};
     child = -1;
     check(posix_spawnp(&child, "tool", &fa1, NULL, tool_argv, cenv) == 0,
           "rel posix_spawnp relbin");
@@ -598,9 +603,10 @@ int main(int argc, char **argv) {
               WEXITSTATUS(status) == 0,
           "wait rel spawnp relbin");
 
-    // Bare posix_spawnp with relative PATH preserves EACCES over trailing ENOENT.
+    // Bare posix_spawnp with relative PATH preserves EACCES over trailing ENOENT
+    // (parent's relnoexec/blocked_rel is executable, child's is 0644).
     check(setenv("PATH", "relnoexec:missing", 1) == 0, "setenv relnoexec PATH");
-    char *blk_argv[] = {"blocked_rel", NULL};
+    char *blk_argv[] = {"blocked_rel", "rel-run", "blocked", NULL};
     child = 66666;
     int rc_blk = posix_spawnp(&child, "blocked_rel", &fa1, NULL, blk_argv, cenv);
     check(rc_blk == EACCES && child == 66666, "rel posix_spawnp EACCES");
@@ -615,7 +621,7 @@ int main(int argc, char **argv) {
     check(posix_spawn_file_actions_addfchdir_np(&fa2, sub2_fd) == 0,
           "addfchdir rel");
     child = -1;
-    check(posix_spawn(&child, "./same_prog", &fa2, NULL, rargv, cenv) == 0,
+    check(posix_spawn(&child, "./same_prog", &fa2, NULL, fargv1, cenv) == 0,
           "rel posix_spawn fchdir");
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
@@ -623,7 +629,7 @@ int main(int argc, char **argv) {
 
     check(setenv("PATH", ":/nonexistent", 1) == 0, "setenv leading-empty PATH");
     child = -1;
-    check(posix_spawnp(&child, "same_prog", &fa2, NULL, bare_argv, cenv) == 0,
+    check(posix_spawnp(&child, "same_prog", &fa2, NULL, fargv2, cenv) == 0,
           "rel posix_spawnp leading-empty fchdir");
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,

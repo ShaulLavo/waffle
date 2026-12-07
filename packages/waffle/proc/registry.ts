@@ -365,7 +365,16 @@ export class ExecutableRegistry {
     | { readonly kind: "missing" }
   > {
     try {
-      const value = await this.admitScript(candidate, cwd, assertActive, argv, mode, 0, new Set(), 0);
+      const value = await this.admitScript(
+        candidate,
+        cwd,
+        assertActive,
+        argv,
+        mode,
+        0,
+        new Set(),
+        0,
+      );
       return { kind: "admitted", value };
     } catch (error) {
       assertActive();

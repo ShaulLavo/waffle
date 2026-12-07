@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
-import { EACCES, EIO, ENOENT, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
+import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import {
   RIGHTS_ALL,
@@ -13,10 +13,7 @@ import {
 } from "../core/rights.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { directoryState } from "../proc/directory.js";
-import {
-  exportExactSpawnBindings,
-  prepareExactExec,
-} from "../proc/owner/exact-bindings.js";
+import { exportExactSpawnBindings, prepareExactExec } from "../proc/owner/exact-bindings.js";
 import { finalizeExactStage, planExactStage } from "../proc/owner/exact-stage.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import {
@@ -59,11 +56,7 @@ import {
   slotTableByteLength,
 } from "../vfs/kernel/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
-import {
-  LANE_TOTAL_BYTES,
-  MAX_SPAWN_FDS,
-  WORD_OWNER_EPOCH,
-} from "../vfs/transport/lane-layout.js";
+import { LANE_TOTAL_BYTES, MAX_SPAWN_FDS, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
@@ -728,74 +721,53 @@ describe("S1c exact-table staging, preopen compaction, signals, and rollback", (
         length: 8n,
       });
 
+      const submitWithActions = (stageActions: OwnerSpawnRequest["stageActions"]) =>
+        h.submitSpawn({
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [],
+          exactDescriptors: true,
+          bindings: [
+            {
+              fd: 3,
+              reference: 0,
+              rightsBase: RIGHTS_ALL,
+              rightsInheriting: RIGHTS_ALL,
+              preopen: "/",
+            },
+            { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+          ],
+          resources: [
+            { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+            { kind: "vfs", resource: "file", kernelFd: fileKfd },
+          ],
+          stageActions,
+          launchData: false,
+        });
+
       // Earlier failing open("/nope") must beat late close(99) -> ENOENT (44)
-      const err1 = await h.submitSpawn({
-        executable: "/bin/child",
-        argv: ["child"],
-        env: {},
-        cwd: "/",
-        job: 20,
-        fds: [],
-        exactDescriptors: true,
-        bindings: [
-          {
-            fd: 3,
-            reference: 0,
-            rightsBase: RIGHTS_ALL,
-            rightsInheriting: RIGHTS_ALL,
-            preopen: "/",
-          },
-          { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
-        ],
-        resources: [
-          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-          { kind: "vfs", resource: "file", kernelFd: fileKfd },
-        ],
-        stageActions: [
-          { kind: "chdir", path: "/dir" },
-          {
-            kind: "open",
-            targetFd: 5,
-            path: "/nope",
-            options: { access: "read" },
-            cloexec: false,
-            nonBlock: false,
-          },
-          { kind: "close", fd: 99 },
-        ],
-        launchData: false,
-      });
+      const err1 = await submitWithActions([
+        { kind: "chdir", path: "/dir" },
+        {
+          kind: "open",
+          targetFd: 5,
+          path: "/nope",
+          options: { access: "read" },
+          cloexec: false,
+          nonBlock: false,
+        },
+        { kind: "close", fd: 99 },
+      ]);
       expect(err1).toBe(-44); // ENOENT
 
       // Valid chdir followed by failing close(99) -> EBADF (8), parent cwd still "/"
-      const err2 = await h.submitSpawn({
-        executable: "/bin/child",
-        argv: ["child"],
-        env: {},
-        cwd: "/",
-        job: 20,
-        fds: [],
-        exactDescriptors: true,
-        bindings: [
-          {
-            fd: 3,
-            reference: 0,
-            rightsBase: RIGHTS_ALL,
-            rightsInheriting: RIGHTS_ALL,
-            preopen: "/",
-          },
-          { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
-        ],
-        resources: [
-          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-          { kind: "vfs", resource: "file", kernelFd: fileKfd },
-        ],
-        stageActions: [
-          { kind: "chdir", path: "/dir" },
-          { kind: "close", fd: 99 },
-        ],
-        launchData: false,
-      });
+      const err2 = await submitWithActions([
+        { kind: "chdir", path: "/dir" },
+        { kind: "close", fd: 99 },
+      ]);
       expect(err2).toBe(-ProcessErrno.BADF);
       expect(dec.decode(await h.parentVfs.getcwd())).toBe("/");
       expect(h.payloads.length).toBe(0);
@@ -1027,7 +999,7 @@ describe("S1c exact-table exec descriptor compaction", () => {
     const seenCwds: (string | undefined)[] = [];
     const staging = new ExecStaging(
       {
-        stageSuccessor: async (_id, _kept, cwd) => {
+        stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
           seenCwds.push(cwd);
           return {
             identity: { pid: 99, laneId: 1 } as never,
@@ -1154,8 +1126,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       expect(spoofed).toBe(-EACCES);
 
       // 4. Attenuated read-only root rejects write, create, and truncate actions.
-      const roRights =
-        RIGHT_PATH_OPEN | RIGHT_PATH_FILESTAT_GET | RIGHT_FD_READ | RIGHT_FD_READDIR;
+      const roRights = RIGHT_PATH_OPEN | RIGHT_PATH_FILESTAT_GET | RIGHT_FD_READ | RIGHT_FD_READDIR;
       for (const deniedOptions of [
         { access: "write" as const },
         { access: "readwrite" as const },
@@ -1241,12 +1212,8 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
   });
 
   test("P1 #2: ExecutableRegistry.resolve with searchPath resolves relative/empty PATH at stagedCwd and preserves EACCES over ENOENT", async () => {
-    const modParent = new WebAssembly.Module(
-      Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]),
-    );
-    const modChild = new WebAssembly.Module(
-      Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]),
-    );
+    const modParent = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+    const modChild = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
     const files = new Map<string, { kind: "file"; executable: boolean }>([
       ["/parent/same", { kind: "file", executable: true }],
       ["/child/same", { kind: "file", executable: true }],
@@ -1702,12 +1669,11 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
     );
     let reconcileErr: unknown;
     try {
-      finalizeExactStage(
-        plan,
-        [{ kind: "vfs", resource: "file", kernelFd: 7 }],
-        [],
-        { childContextKey: 1n, preopenFds: [], vfsEntries: [] },
-      );
+      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], [], {
+        childContextKey: 1n,
+        preopenFds: [],
+        vfsEntries: [],
+      });
     } catch (caught) {
       reconcileErr = caught;
     }

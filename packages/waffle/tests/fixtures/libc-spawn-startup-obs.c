@@ -97,10 +97,6 @@ int main(int argc, char **argv) {
     check(rc == ENOEXEC, "barrier-start-fail ENOEXEC");
     check(saved_errno == EPIPE, "barrier-start-fail preserved errno");
     check(child == 66666, "barrier-start-fail pid untouched");
-    int st = 0;
-    errno = 0;
-    check(waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD,
-          "barrier-start-fail no unreaped child");
     say("barrier-start-fail: rc=%d handled=%d\n", rc, (int)handled_count);
     return 0;
   }

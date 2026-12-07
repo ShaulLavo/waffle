@@ -498,7 +498,9 @@ function applyExactAction(
   }
 }
 
-function survivingUntransferableError(table: ReadonlyMap<number, ExactSlot>): ProcessError | undefined {
+function survivingUntransferableError(
+  table: ReadonlyMap<number, ExactSlot>,
+): ProcessError | undefined {
   for (const slot of table.values()) {
     if (slot.kind !== "untransferable") continue;
     if (slot.reason === "socket") {

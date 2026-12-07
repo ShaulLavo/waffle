@@ -398,8 +398,7 @@ describe("owner request codec", () => {
         ],
       }),
     );
-    const bindingCountOffset =
-      withCloexec.byteLength - (4 + 1 + 1 + 8) - (4 + 4 + 4 + 16 + 5) - 4;
+    const bindingCountOffset = withCloexec.byteLength - (4 + 1 + 1 + 8) - (4 + 4 + 4 + 16 + 5) - 4;
     const bindingFlagsOffset = bindingCountOffset + 4;
     const checkView = new DataView(
       withCloexec.buffer,

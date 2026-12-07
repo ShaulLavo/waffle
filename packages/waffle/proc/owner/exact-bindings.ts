@@ -89,10 +89,7 @@ interface SimulatedSlot {
   cloexec: boolean;
 }
 
-function applySimulatedAction(
-  table: Map<number, SimulatedSlot>,
-  action: StageFileAction,
-): boolean {
+function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFileAction): boolean {
   if (action.kind === "open") {
     mapSet(table, action.targetFd, {
       sourceIndex: undefined,

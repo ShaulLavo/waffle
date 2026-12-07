@@ -904,6 +904,55 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   return frame.body;
 }
 
+function readSpawnTail(
+  reader: Reader,
+  flags: number,
+): Pick<
+  OwnerRequestBody,
+  | "exactDescriptors"
+  | "signalMask"
+  | "signalDefault"
+  | "stageActions"
+  | "stagePreopens"
+  | "searchPath"
+  | "pgroup"
+  | "setsid"
+> {
+  let stageActions: StageFileAction[] | undefined;
+  if (flags & FLAG_STAGE_ACTIONS) {
+    stageActions = [];
+    const actionCount = reader.count(5);
+    for (let index = 0; index < actionCount; index++)
+      arrayAppend(stageActions, readStageAction(reader));
+  }
+  let stagePreopens: StagePreopenSpec[] | undefined;
+  if (flags & FLAG_STAGE_PREOPENS) {
+    stagePreopens = [];
+    const preopenCount = reader.count(5);
+    for (let index = 0; index < preopenCount; index++)
+      arrayAppend(stagePreopens, readStagePreopen(reader));
+  }
+  let pgroup: number | undefined;
+  if (flags & FLAG_PGROUP) {
+    pgroup = reader.i32();
+    if (pgroup < 0) throw malformed();
+  }
+  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
+  const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
+  const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
+  const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
+  return {
+    ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
+    ...(signalMask === undefined ? {} : { signalMask }),
+    ...(signalDefault === undefined ? {} : { signalDefault }),
+    ...(stageActions === undefined ? {} : { stageActions }),
+    ...(stagePreopens === undefined ? {} : { stagePreopens }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(pgroup === undefined ? {} : { pgroup }),
+    ...(setsid ? { setsid } : {}),
+  };
+}
+
 function readSpawnBody(reader: Reader): OwnerRequestBody {
   const flags = reader.u32();
   if (flags & ~FLAGS) throw malformed();
@@ -936,29 +985,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
   // A `plain-attached` resource encodes to one tag byte; inline `plain` scalars encode to two.
   const resourceCount = reader.count(1);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
-  let stageActions: StageFileAction[] | undefined;
-  if (flags & FLAG_STAGE_ACTIONS) {
-    stageActions = [];
-    const actionCount = reader.count(5);
-    for (let index = 0; index < actionCount; index++)
-      arrayAppend(stageActions, readStageAction(reader));
-  }
-  let stagePreopens: StagePreopenSpec[] | undefined;
-  if (flags & FLAG_STAGE_PREOPENS) {
-    stagePreopens = [];
-    const preopenCount = reader.count(5);
-    for (let index = 0; index < preopenCount; index++)
-      arrayAppend(stagePreopens, readStagePreopen(reader));
-  }
-  let pgroup: number | undefined;
-  if (flags & FLAG_PGROUP) {
-    pgroup = reader.i32();
-    if (pgroup < 0) throw malformed();
-  }
-  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
-  const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
-  const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
-  const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
+  const tail = readSpawnTail(reader, flags);
   reader.end();
   return {
     executable,
@@ -974,14 +1001,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
     bindings,
     resources,
     launchData: (flags & FLAG_LAUNCH_DATA) !== 0,
-    ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
-    ...(signalMask === undefined ? {} : { signalMask }),
-    ...(signalDefault === undefined ? {} : { signalDefault }),
-    ...(stageActions === undefined ? {} : { stageActions }),
-    ...(stagePreopens === undefined ? {} : { stagePreopens }),
-    ...(searchPath === undefined ? {} : { searchPath }),
-    ...(pgroup === undefined ? {} : { pgroup }),
-    ...(setsid ? { setsid } : {}),
+    ...tail,
   };
 }
 
