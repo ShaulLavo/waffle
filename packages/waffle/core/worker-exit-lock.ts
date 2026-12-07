@@ -17,10 +17,29 @@ export interface WorkerLifetimeReply {
 export function reportWorkerLifetime(
   { arm }: HoldWorkerLifetime,
   send: (reply: WorkerLifetimeReply) => void,
-): void {
+): Promise<void> {
   const answer = (client?: string) =>
     send({ type: "worker-lifetime", name: arm.exit, ...(client ? { client } : {}) });
-  void holdLifetimeArm(arm, () => false).then(answer, () => answer());
+  return holdLifetimeArm(arm, () => false).then(answer, () => answer());
+}
+
+/** Start holding a guest Worker's lifetime arm, returning a promise that resolves when reported. */
+export function startWorkerLifetime(
+  arm: LifetimeArm | undefined,
+  send: (reply: WorkerLifetimeReply) => void,
+): Promise<void> | undefined {
+  if (!arm) return undefined;
+  const ready = reportWorkerLifetime({ type: "holdLifetime", arm }, send);
+  ready.catch(() => {});
+  return ready;
+}
+
+/** Wait for a started lifetime handshake unless startup is cancelled first. */
+export function awaitWorkerLifetime(
+  ready: Promise<void> | undefined,
+  cancelled: Promise<void>,
+): Promise<void> | undefined {
+  return ready && Promise.race([ready, cancelled]);
 }
 
 /** Loss notification for caller-owned VFS clients. This lock does not prove exit. */

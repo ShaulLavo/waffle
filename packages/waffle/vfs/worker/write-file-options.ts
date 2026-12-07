@@ -1,6 +1,10 @@
 import { FilesystemError } from "../../core/filesystem.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
-import type { WriteFileOptions } from "../runtime-bridge.js";
+import {
+  DurableWriteError,
+  type DurableWriteReceipt,
+  type WriteFileOptions,
+} from "../runtime-bridge.js";
 import type { FileIdentity } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
 import type { FileMatchResult } from "./protocol.js";
@@ -8,14 +12,14 @@ import { absolutePath, parentDirOf } from "./shared-fs-helpers.js";
 
 const textEncoder = new TextEncoder();
 
-export interface ParsedWriteFileOptions {
+interface ParsedWriteFileOptions {
   readonly durable: boolean;
   readonly exclusive: boolean;
   readonly mode: number | undefined;
   readonly ifContent: Uint8Array | undefined;
 }
 
-export function parseWriteFileOptions(options: unknown): ParsedWriteFileOptions {
+function parseWriteFileOptions(options: unknown): ParsedWriteFileOptions {
   if (options === undefined) {
     return { durable: false, exclusive: false, mode: undefined, ifContent: undefined };
   }
@@ -57,13 +61,13 @@ function validateWriteFileMode(mode: unknown): void {
   }
 }
 
-export function validateChmodMode(mode: number): void {
+function validateChmodMode(mode: number): void {
   if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
     throw new RangeError(`chmod mode must be an integer between 0 and 0o7777, got ${mode}`);
   }
 }
 
-export async function writeParsedFileOnHost(
+async function writeParsedFileOnHost(
   host: VfsWorkerHostClient,
   path: string,
   content: Uint8Array | string,
@@ -131,4 +135,51 @@ export async function replaceFileIfMatchesOnHost(
     if (isVfsErrnoError(err) && err.errno === Errno.EAGAIN) return undefined;
     throw err;
   }
+}
+
+export async function chmodOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  mode: number,
+): Promise<void> {
+  validateChmodMode(mode);
+  await readyPromise;
+  await host.chmod(absolutePath(path), mode);
+}
+
+export async function writeFileOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  content: Uint8Array | string,
+  options?: WriteFileOptions,
+): Promise<boolean> {
+  const parsed = parseWriteFileOptions(options);
+  await readyPromise;
+  return writeParsedFileOnHost(host, path, content, parsed);
+}
+
+export async function writeFileDurableOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  content: Uint8Array | string,
+  options?: WriteFileOptions,
+): Promise<DurableWriteReceipt> {
+  const norm = absolutePath(path);
+  let durable: boolean;
+  try {
+    const parsed = parseWriteFileOptions(options);
+    await readyPromise;
+    durable = await writeParsedFileOnHost(host, norm, content, { ...parsed, durable: true });
+  } catch (err) {
+    throw new DurableWriteError(norm, err instanceof Error ? err.message : String(err), {
+      cause: err,
+    });
+  }
+  if (!durable) {
+    throw new DurableWriteError(norm, "The write committed without a durable receipt");
+  }
+  return { path: norm, durable: true };
 }

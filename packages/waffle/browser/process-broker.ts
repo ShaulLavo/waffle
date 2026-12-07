@@ -308,6 +308,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
         processOwnerImageDrain: (key, fenced) => this.owners.host.imageDrain(key, fenced),
         launchState: (context) => this.launchState(context),
@@ -1220,7 +1221,7 @@ export class BrowserProcessBroker {
     };
   }
   private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
-    await this.images.stopReplacing(pid, generation);
+    await this.images.stopReplacing(pid, generation, active);
     if (!active()) return;
     const terminal = this.terminalLifetimes.get(pid);
     if (terminal && !(await terminal.handoff(active)) && active())
@@ -1374,6 +1375,7 @@ export class BrowserProcessBroker {
   suspend(): void {
     if (this.suspended) return this.owners.retryStop();
     this.suspended = true;
+    this.images.cancelExecWaits();
     this.owners.host.dispose();
     this.preparations.cancel();
     this.workers.dispose();

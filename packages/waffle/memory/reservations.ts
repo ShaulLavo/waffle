@@ -8,6 +8,40 @@ import {
 import { ProcessError, ProcessErrno } from "../core/control/errors.js";
 import type { ProcessExit } from "../proc/types.js";
 import type { MemoryDeclaration } from "./declarations.js";
+import {
+  backingOwner,
+  sameBackingOwner,
+  type BackingContinuation,
+  type BackingOwner,
+  type SharedGuestAlias,
+  type SharedGuestAliasRole,
+  type SharedGuestBacking,
+  type SharedGuestCallKey,
+  type SharedGuestFence,
+  type SharedGuestMemoryPlan,
+  type SharedGuestMemoryShape,
+  type SharedGuestSafetyReceipt,
+  type SharedGuestSnapshot,
+  type SharedGuestSource,
+  type SharedGuestStop,
+  type SharedGuestStopReceipt,
+} from "./shared-guest.js";
+export type {
+  BackingContinuation,
+  BackingOwner,
+  SharedGuestAlias,
+  SharedGuestAliasRole,
+  SharedGuestBacking,
+  SharedGuestCallKey,
+  SharedGuestFence,
+  SharedGuestMemoryPlan,
+  SharedGuestSafetyReceipt,
+  SharedGuestSnapshot,
+  SharedGuestSource,
+  SharedGuestStop,
+  SharedGuestStopReceipt,
+  SharedGuestThreadKey,
+} from "./shared-guest.js";
 
 import {
   bytes,
@@ -36,12 +70,6 @@ export type BufferShape =
 export type GroupMemoryShape =
   | { readonly kind: "growable"; readonly maximumPages: WasmPages }
   | { readonly kind: "fixed"; readonly pages: WasmPages };
-export interface SharedGuestMemoryPlan {
-  readonly initialPages: WasmPages;
-  readonly actualMaximumPages: WasmPages;
-  readonly sourceMaximumPages: WasmPages;
-}
-type SharedGuestMemoryShape = SharedGuestMemoryPlan & { readonly kind: "shared-guest" };
 type AllocationShape = BufferShape | GroupMemoryShape | SharedGuestMemoryShape;
 /** Admission for backing that does not exist yet. It is not a native reservation: nothing is
  * constructed for it, and it reports no grown bytes. */
@@ -83,9 +111,8 @@ interface Holder {
   readonly memory?: WeakRef<WebAssembly.Memory>;
   receipts: number;
   state: HolderState;
-  /** Handed out beyond the runtime: only its own proof returns it, never disposal. */
   exposed: boolean;
-  /** A group backing some member's Worker may still map: never refunded at disposal. */
+  deferred: boolean;
   unproven: boolean;
 }
 export interface SharedMemorySnapshot {
@@ -106,70 +133,6 @@ export interface SharedMemorySnapshot {
     readonly declaredBytes: number;
     readonly grownBytes: number | null;
   }[];
-}
-export type BackingOwner = Readonly<{ directory: string; pid: number; generation: number }>;
-export type SharedGuestThreadKey = BackingOwner & Readonly<{ tid: number }>;
-export type SharedGuestCallKey = Readonly<{ thread: SharedGuestThreadKey; sequence: number }>;
-export type SharedGuestAliasRole =
-  | Readonly<{ kind: "service"; incarnation: number }>
-  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>;
-export interface SharedGuestSnapshot extends SharedGuestMemoryPlan {
-  readonly id: symbol;
-  readonly owner: BackingOwner;
-  readonly phase: "live" | "draining" | "awaiting-collection" | "debt";
-  readonly aliases: Readonly<{ reserved: number; transferred: number; retained: number }>;
-  readonly continuations: Readonly<{ active: number; retained: number }>;
-  readonly fence: "pending" | "passed" | "failed";
-  readonly chargedBytes: number;
-}
-/** Trusted page hooks, bound to the actual Worker before invoking stop. */
-export interface SharedGuestStop {
-  idle(): void | Promise<void>;
-  terminate(): unknown;
-  cleanup(): void | Promise<void>;
-}
-export interface SharedGuestStopReceipt {
-  readonly alias: symbol;
-}
-export type SharedGuestFence =
-  | Readonly<{ kind: "no-agent" }>
-  | Readonly<{
-      kind: "service";
-      alias: SharedGuestAlias;
-      drain(): void | Promise<void>;
-      filesystem(): void | Promise<void>;
-      dispose(): void | Promise<void>;
-    }>;
-export interface SharedGuestSafetyReceipt {
-  readonly backing: symbol;
-  readonly kind: "fenced" | "no-agent";
-}
-export interface SharedGuestSource {
-  create(input: SharedGuestMemoryPlan & Readonly<{ owner: BackingOwner }>): SharedGuestBacking;
-}
-export interface SharedGuestBacking {
-  readonly id: symbol;
-  readonly owner: BackingOwner;
-  alias(role: SharedGuestAliasRole): SharedGuestAlias;
-  continuation(call: SharedGuestCallKey): BackingContinuation;
-  seal(winner: ProcessExit): void;
-  fence(input: SharedGuestFence): Promise<SharedGuestSafetyReceipt>;
-  fail(cause: unknown): void;
-  retire(): Readonly<{ kind: "pending" | "awaiting-collection" | "debt" }>;
-}
-export interface SharedGuestAlias {
-  readonly id: symbol;
-  transfer(): Readonly<{ memory: WebAssembly.Memory; alias: symbol }>;
-  abortBeforeTransfer(): void;
-  stop(lifecycle: SharedGuestStop): Promise<SharedGuestStopReceipt>;
-  failed(cause: unknown): void;
-}
-export interface BackingContinuation {
-  readonly id: symbol;
-  /** Retain captured wait SABs and queued control deliveries under this admitted call. */
-  retain(buffer: SharedArrayBuffer): () => void;
-  settle(close: () => void | Promise<void>): Promise<void>;
-  failed(cause: unknown): void;
 }
 interface SharedGuestRecord {
   readonly id: symbol;
@@ -201,25 +164,6 @@ interface SharedGuestContinuationRecord {
   readonly retained: Map<symbol, SharedArrayBuffer>;
   settlement: Promise<void> | undefined;
 }
-function backingOwner(owner: BackingOwner): BackingOwner {
-  if (
-    typeof owner.directory !== "string" ||
-    !owner.directory ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    !Number.isSafeInteger(owner.generation) ||
-    owner.generation < 1
-  )
-    throw new TypeError("Invalid shared guest owner");
-  return Object.freeze({
-    directory: owner.directory,
-    pid: owner.pid,
-    generation: owner.generation,
-  });
-}
-function sameBackingOwner(a: BackingOwner, b: BackingOwner): boolean {
-  return a.directory === b.directory && a.pid === b.pid && a.generation === b.generation;
-}
 function nativeSharedGuestMemory(plan: SharedGuestMemoryPlan): WebAssembly.Memory {
   return new WebAssembly.Memory({
     initial: plan.initialPages,
@@ -227,6 +171,7 @@ function nativeSharedGuestMemory(plan: SharedGuestMemoryPlan): WebAssembly.Memor
     shared: true,
   });
 }
+
 interface SharedMemoryContradiction {
   readonly label: string;
   readonly requestedBytes: number;
@@ -329,7 +274,7 @@ export interface Ticket {
 }
 export interface LaunchedTicket {
   controlAllocated(buffer: SharedArrayBuffer): void;
-  stopped(): void;
+  stopped(unmapped?: boolean): void;
   failed(errors: readonly unknown[]): void;
 }
 export interface BufferCharge {
@@ -337,6 +282,12 @@ export interface BufferCharge {
   readonly charged: boolean;
   /** Mark the buffer handed out beyond this runtime without holding it strongly. */
   expose(): void;
+  /** Hold the buffer across runtime disposal and page wrapper collection until exit proof. */
+  defer(): void;
+  /** End a guest-mapping hold once exit is proven, letting collection or immediate refund retire it. */
+  undefer(): void;
+  /** Keep the buffer charged as debt permanently once its holder's exit cannot be proven. */
+  unproven(): void;
   /** Return the buffer's charge if still live and unexposed, even after collection. */
   release(): void;
 }
@@ -446,18 +397,15 @@ function shapeKey(shape: GroupMemoryShape): string {
  * the shared allocator included, may be reachable from a public bootstrap object, so it waits
  * for its receipt.
  */
-function refundable(holder: Holder, unproven: boolean): boolean {
+function refundable(holder: Holder, unprovenGroup: boolean, unprovenWorker: boolean): boolean {
   if (!holder.value && !holder.memory) return true;
-  if (holder.exposed || holder.unproven) return false;
+  if (holder.exposed || holder.deferred || holder.unproven) return false;
   if (holder.label === "memory-group")
     return holder.state === "idle" || holder.state === "awaiting-collection";
-  if (
-    holder.label !== "filesystem-root" &&
-    holder.label !== "filesystem-slot-table" &&
-    holder.label !== "request-arena"
-  )
-    return false;
-  return !unproven;
+  if (holder.label === "filesystem-root" || holder.label === "filesystem-slot-table")
+    return !unprovenGroup;
+  if (holder.label === "request-arena") return !unprovenGroup && !unprovenWorker;
+  return false;
 }
 
 export class SharedMemoryLedger {
@@ -499,7 +447,7 @@ export class SharedMemoryLedger {
       if (!holder.receipts) this.uncollected.delete(holder);
       return;
     }
-    if (holder.receipts || holder.state === "debt") return;
+    if (holder.receipts || holder.state === "debt" || holder.deferred || holder.unproven) return;
     if (holder.scope === "shared-guest" && holder.state !== "awaiting-collection") return;
     this.holders.delete(holder.id);
     for (const record of this.sharedGuests.values())
@@ -659,6 +607,7 @@ export class SharedMemoryLedger {
       state,
       receipts: 0,
       exposed: false,
+      deferred: false,
       unproven: false,
       ...(memory ? { memory: new WeakRef(memory) } : {}),
       ...(value ? { value: new WeakRef(value) } : {}),
@@ -884,9 +833,10 @@ export class SharedMemoryLedger {
       ? this.headroom(runtime, { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes })
       : null;
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
+    const stopUnmaps = plan.group === "none";
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
-      control = this.controlGrant(runtime, plan.controls, plan.group === "none");
+      control = this.controlGrant(runtime, plan.controls, stopUnmaps);
     } catch (error) {
       this.release(arena);
       this.release(group);
@@ -901,20 +851,27 @@ export class SharedMemoryLedger {
     };
     const launched: LaunchedTicket = {
       controlAllocated: (buffer) => control.receipt(buffer),
-      stopped: () => {
+      stopped: (unmapped = true) => {
         if (phase !== "launched") return;
         if (alias && !alias.physicalStop) throw new Error("Shared alias requires physical stop");
         phase = "settled";
         release();
-        if (guest) this.holders.delete(guest.id);
-        control.stopped();
+        if (guest && (!stopUnmaps || unmapped)) this.holders.delete(guest.id);
+        else if (guest) {
+          guest.unproven = true;
+          guest.state = "debt";
+        }
+        control.stopped(unmapped);
       },
       failed: () => {
         if (phase !== "launched") return;
         phase = "settled";
         release();
         if (alias) this.failSharedGuest(alias.backing);
-        if (guest) guest.state = "debt";
+        if (guest) {
+          guest.unproven = true;
+          guest.state = "debt";
+        }
         control.failed();
       },
     };
@@ -933,7 +890,7 @@ export class SharedMemoryLedger {
         phase = "settled";
         release();
         if (guest) this.holders.delete(guest.id);
-        control.stopped();
+        control.stopped(true);
         if (alias) {
           alias.admission = "settled";
           alias.phase = "aborted";
@@ -1040,13 +997,19 @@ export class SharedMemoryLedger {
         if (received > consumedControlBytes(grant))
           throw new TypeError("Control receipt exceeds charged allocations");
       },
-      stopped: () => {
+      stopped: (unmapped: boolean) => {
         if (settled) return;
         settled = true;
+        if (stopUnmaps && !unmapped) {
+          // An unproven non-group Worker may still draw from its control grant and map its state.
+          holder.unproven = true;
+          holder.state = "debt";
+          return;
+        }
         this.holders.delete(holder.id);
-        // The grant's state word went only to the stopped Worker. A memory group member's stop
-        // is no exit proof, so its Worker may still map the word: it waits for its receipt.
-        if (stopUnmaps) this.releaseProven(state);
+        // The grant's state word went only to the stopped Worker. Without exit proof (a memory
+        // group member), its Worker may still map the word.
+        if (stopUnmaps && unmapped) this.releaseProven(state, runtime, "control");
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1061,6 +1024,7 @@ export class SharedMemoryLedger {
       },
       failed: () => {
         settled = true;
+        holder.unproven = true;
         holder.state = "debt";
       },
     };
@@ -1517,15 +1481,18 @@ export class SharedMemoryLedger {
     // A group not retired, or one whose stop failed, may still have a member whose native exit
     // is unproven (WebKit can keep a terminated Worker parked). That Worker may still map
     // anything the runtime posted to it.
-    const unproven = owned.some(
+    const unprovenGroup = owned.some(
       (holder) =>
         holder.label === "memory-group" &&
         (holder.state === "live" || holder.state === "debt" || holder.unproven),
     );
+    const unprovenWorker = owned.some(
+      (holder) => holder.scope === "worker" && (holder.state === "live" || holder.unproven),
+    );
     for (const holder of owned) {
       if (holder.state === "debt") continue;
       if (holder.scope === "worker") holder.state = "debt";
-      else if (refundable(holder, unproven)) this.releaseOwned(holder);
+      else if (refundable(holder, unprovenGroup, unprovenWorker)) this.releaseOwned(holder);
       else holder.state = "awaiting-collection";
     }
   }
@@ -1546,8 +1513,20 @@ export class SharedMemoryLedger {
       get charged() {
         return holders.get(holder.id) === holder;
       },
-      expose: () => {
+      expose: () => void (holder.exposed = true),
+      defer: () => void (holder.deferred = true),
+      undefer: () => {
+        if (holders.get(holder.id) !== holder) return;
+        holder.deferred = false;
+        if (!holder.receipts && holder.state !== "debt" && !holder.unproven)
+          holders.delete(holder.id);
+      },
+      unproven: () => {
+        if (holders.get(holder.id) !== holder) return;
+        holder.unproven = true;
         holder.exposed = true;
+        holder.deferred = false;
+        holder.state = "debt";
       },
       release: () => this.releaseHolder(holder, runtime, label),
     };
@@ -1558,6 +1537,7 @@ export class SharedMemoryLedger {
     if (label !== undefined && holder.label !== label) return;
     const awaitingProof = runtime !== undefined && holder.state === "awaiting-collection";
     if (holder.state !== "live" && !awaitingProof) return;
+    holder.deferred = false;
     this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {

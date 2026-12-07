@@ -5,13 +5,14 @@ import {
   FileSizeLimitError,
   UnsupportedFormatError,
   VfsError,
+  fsErrno,
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
   type ReadFileOptions,
 } from "../runtime-bridge.js";
 import type { PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { HostWatchNotification } from "./protocol.js";
+import type { HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -339,4 +340,89 @@ export async function openDirectoryHandleOnHost(
       void host.closeDirHandle(opened.handle).catch(() => {});
     },
   };
+}
+
+/**
+ * Filesystem startup failed, and a Worker it had started could not be proven stopped. That
+ * Worker may still map the runtime's lanes, so the runtime keeps their charges and the page.
+ */
+export class FilesystemStartupStopError extends AggregateError {
+  constructor(failure: unknown, stop: unknown) {
+    super([failure, stop], "filesystem startup failed and its Workers could not be stopped", {
+      cause: failure,
+    });
+  }
+}
+
+/**
+ * A stop from an event or a settled startup, where nothing can report a throw. One that fails
+ * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
+ * reports that failure.
+ */
+export function attemptStop(stop: () => void | Promise<void>): void {
+  try {
+    void stop()?.catch(() => {});
+  } catch {
+    // Retried, and reported, by disposal.
+  }
+}
+
+/** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
+export function stopAfterFailure(failure: unknown, stop: () => void | Promise<void>): void {
+  try {
+    void stop()?.catch(() => {});
+  } catch (error) {
+    throw new FilesystemStartupStopError(failure, error);
+  }
+}
+
+export async function resolvePathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+) {
+  await readyPromise;
+  try {
+    return await host.resolvePath(path);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function resolveExecutableOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<HostResolvedExecutable | undefined> {
+  await readyPromise;
+  try {
+    return await host.resolveExecutable(path);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function listFilesOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<string[]> {
+  await readyPromise;
+  try {
+    return Array.from(await host.listFiles(absolutePath(path)));
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return [];
+    throw err;
+  }
+}
+
+export async function mkdirpOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<void> {
+  await readyPromise;
+  await host.mkdir(absolutePath(path), { recursive: true, mode: 0o755 });
 }

@@ -1170,9 +1170,14 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   await Promise.resolve();
   await Promise.resolve();
   expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBeUndefined();
-  expect(
-    await collectGarbage(() => siblingRef.deref() === undefined && rootLanes() === baseline),
-  ).toBe(true);
+  // Kernel refusal drops the page pin so the wrapper collects, while keeping the guest hold
+  // until the sibling or process proves exit.
+  expect(await collectGarbage(() => siblingRef.deref() === undefined)).toBe(true);
+  expect(rootLanes()).toBe(baseline + 1);
+  await fs.reapProcess(retiredParent);
+  fs.releaseLanes(retiredParent, true);
+  await Promise.resolve();
+  expect(rootLanes()).toBe(baseline - 1);
 
   // Case 2: connect() whose attachLane fails in dispatcher.attachLane also rolls back supervisor registration and unpins.
   const directBaseline = rootLanes();
@@ -1221,9 +1226,19 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   await Promise.resolve();
   expect(lanesMap.has(directLaneId)).toBe(false);
   expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
-  expect(
-    await collectGarbage(() => directRef.deref() === undefined && rootLanes() === directBaseline),
-  ).toBe(true);
+  expect(await collectGarbage(() => directRef.deref() === undefined)).toBe(true);
+  expect(rootLanes()).toBe(directBaseline + 1);
+  // Guest exit proof then returns the refused attach's lane charge.
+  await fs.reapProcess({
+    pid: directPid,
+    laneId: directLaneId,
+    sab: new SharedArrayBuffer(fs.rootIdentity.sab.byteLength),
+    sections: new SharedArrayBuffer(4),
+    revocations: [],
+  } as unknown as Parameters<SharedFilesystem["reapProcess"]>[0]);
+  fs.releaseLanes({ pid: directPid }, true);
+  await Promise.resolve();
+  expect(rootLanes()).toBe(directBaseline);
 });
 
 test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {
@@ -4050,3 +4065,169 @@ for (const request of ["admission", "fence"] as const)
     await until(() => retired, "the filesystem's retirement");
     expect(authorityLaneCount(fs)).toBe(0);
   });
+
+test("OPFS I/O Worker retirement waits for exit proof before posting retired", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  let terminateCalls = 0;
+  let attachedPort: MessagePort | undefined;
+  const fakeWorker = {
+    addEventListener(type: string, listener: (event: Event) => void) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      listeners.get(type)?.delete(listener);
+    },
+    postMessage(message: { readonly type?: string; readonly port?: MessagePort }) {
+      if (message.type === "attach-port") attachedPort = message.port;
+    },
+    terminate() {
+      terminateCalls++;
+    },
+  };
+  const io = createPageOpfsIo(fakeWorker as unknown as Worker);
+  let retired = false;
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    if (event.data === "retired") retired = true;
+  };
+  try {
+    expect(attachedPort).toBeDefined();
+    io.mount.opfsControl.postMessage("retire");
+    await until(() => terminateCalls === 1, "OPFS I/O Worker terminate call");
+    // Untrusted close event cannot prove exit.
+    for (const listener of Array.from(listeners.get("close") ?? []))
+      listener({ isTrusted: false } as Event);
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(retired).toBe(false);
+    // Repeated stop() returns a pending proof promise until trusted close arrives.
+    const stopping = io.stop();
+    expect(stopping).toBeInstanceOf(Promise);
+    let stopResolved = false;
+    void Promise.resolve(stopping).then(() => (stopResolved = true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stopResolved).toBe(false);
+    for (const listener of Array.from(listeners.get("close") ?? []))
+      listener({ isTrusted: true } as Event);
+    await until(() => retired && stopResolved, "OPFS retirement after trusted close");
+    expect(retired).toBe(true);
+    expect(stopResolved).toBe(true);
+  } finally {
+    attachedPort?.close();
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});
+
+function fakeOpfsLifetimeWorker(onAttachPort?: () => void) {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const posted: string[] = [];
+  let holdArmExit: string | undefined;
+  let terminateCalls = 0;
+  const worker = {
+    addEventListener(type: string, listener: (event: Event) => void) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      listeners.get(type)?.delete(listener);
+    },
+    postMessage(message: { readonly type?: string; readonly arm?: { readonly exit: string } }) {
+      if (message.type) posted.push(message.type);
+      if (message.type === "holdLifetime" && message.arm) holdArmExit = message.arm.exit;
+      if (message.type === "attach-port") onAttachPort?.();
+    },
+    terminate() {
+      terminateCalls++;
+    },
+  };
+  const replyLifetime = (client: string) => {
+    for (const listener of Array.from(listeners.get("message") ?? [])) {
+      listener(
+        new MessageEvent("message", {
+          data: { type: "worker-lifetime", name: holdArmExit, client },
+        }),
+      );
+    }
+  };
+  return {
+    worker: worker as unknown as Worker,
+    posted,
+    holdArmExit: () => holdArmExit,
+    terminateCalls: () => terminateCalls,
+    replyLifetime,
+  };
+}
+
+test("OPFS I/O Worker that loses lifetime proof before attach still posts retired without attaching the port", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  // LockManager that refuses every anchor request so LifetimeAnchors.awaitExit() reports loss synchronously.
+  const refusingLocks: LockManager = {
+    request: (_name: string, optionsOrCb: unknown, maybeCb?: unknown) => {
+      const cb = (
+        typeof optionsOrCb === "function" ? optionsOrCb : maybeCb
+      ) as LockGrantedCallback<unknown>;
+      return Promise.resolve(cb(null));
+    },
+    query: async () => ({ held: [], pending: [] }),
+  };
+  const fake = fakeOpfsLifetimeWorker();
+  const io = createPageOpfsIo(fake.worker, refusingLocks);
+  const controlMessages: unknown[] = [];
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    controlMessages.push(event.data);
+  };
+  try {
+    expect(fake.posted).toEqual(["holdLifetime"]);
+    expect(fake.holdArmExit()).toBeDefined();
+    // Let the refused anchor requests drop so live.size reaches 0 before the reply arrives.
+    await Bun.sleep(0);
+    fake.replyLifetime("worker-1");
+    await until(
+      () => controlMessages.includes("lost") && controlMessages.includes("retired"),
+      "control peer receives lost and retired",
+    );
+    expect(fake.posted).toEqual(["holdLifetime"]);
+    expect(fake.terminateCalls()).toBe(1);
+    expect(controlMessages).toEqual(["lost", "retired"]);
+    // Repeated stop() settles immediately since the I/O port was never attached.
+    expect(io.stop()).toBeUndefined();
+  } finally {
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});
+
+test("OPFS I/O Worker whose attach-port transfer throws retires without stranding the kernel", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  let attachAttempts = 0;
+  const fake = fakeOpfsLifetimeWorker(() => {
+    attachAttempts++;
+    throw new DOMException("Port transfer failed", "DataCloneError");
+  });
+  const io = createPageOpfsIo(fake.worker, storage.locks as unknown as LockManager);
+  const controlMessages: unknown[] = [];
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    controlMessages.push(event.data);
+  };
+  try {
+    expect(fake.holdArmExit()).toBeDefined();
+    await Bun.sleep(0);
+    fake.replyLifetime("worker-2");
+    await until(
+      () => controlMessages.includes("lost") && controlMessages.includes("retired"),
+      "control peer receives lost and retired after attach-port throw",
+    );
+    expect(attachAttempts).toBe(1);
+    expect(fake.terminateCalls()).toBe(1);
+    expect(controlMessages).toEqual(["lost", "retired"]);
+    expect(io.stop()).toBeUndefined();
+  } finally {
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});

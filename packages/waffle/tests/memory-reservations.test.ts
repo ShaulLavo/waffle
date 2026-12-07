@@ -1050,3 +1050,132 @@ test("charge handles return a collected buffer's charge with finalization withhe
   deliver(receiptIds[1]!);
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
+
+for (const disposeFirst of [false, true])
+  test(`an unproven non-group stop keeps declared guest memory and control quota charged ${disposeFirst ? "when settled after disposal" : "before and after disposal"}`, () => {
+    const guestPages = 32; // 2 MiB
+    const guestMemoryBytes = guestPages * PAGE_BYTES;
+    const platform = bounded(
+      guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES + BOUNDED_ARENA_BYTES,
+    );
+    const { ledger, collect } = withheldFinalization(platform);
+    const runtime = ledger.openRuntime(platform);
+    const arena = runtime.arenas.create(null);
+    const ticket = runtime.admit({ ...plan(guestPages), controls: true });
+    const launched = ticket.launched();
+    const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
+      launched.controlAllocated(buffer),
+    );
+    allocate(32);
+    const expectedWorkerCharge = guestMemoryBytes + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES;
+    if (disposeFirst) {
+      runtime.dispose();
+      // Disposal marked guest memory and control quota as debt while proof is still pending.
+      expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+      launched.stopped(false);
+    } else {
+      launched.stopped(false);
+      // Before disposal, neither declared guest memory nor unused control quota is refunded.
+      expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+      expect(runtime.snapshot().reservedBytes).toBe(expectedWorkerCharge + BOUNDED_ARENA_BYTES);
+      runtime.dispose();
+    }
+    const afterDispose = runtime.snapshot();
+    expect(afterDispose.debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+    expect(afterDispose.holders.filter((holder) => holder.label === "guest-memory")).toHaveLength(
+      1,
+    );
+    expect(
+      afterDispose.holders
+        .filter((holder) => holder.label === "guest-control")
+        .map((holder) => holder.declaredBytes),
+    ).toEqual([CONTROL_GRANT_BYTES]);
+    expect(afterDispose.holders.filter((holder) => holder.label === "control")).toHaveLength(1);
+    expect(afterDispose.holders.filter((holder) => holder.label === "request-arena")).toHaveLength(
+      1,
+    );
+    // Finalizing the arena and control state still leaves the unproven guest memory and quota debt.
+    collect(arena);
+    if (ticket.control.kind === "bounded") collect(ticket.control.state);
+    expect(runtime.snapshot().reservedBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+  });
+
+test("a late positive exit proof refunds declared guest memory and unused control quota after disposal", () => {
+  const guestPages = 32; // 2 MiB
+  const guestMemoryBytes = guestPages * PAGE_BYTES;
+  const platform = bounded(guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES);
+  const { ledger } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const ticket = runtime.admit({ ...plan(guestPages), controls: true });
+  const launched = ticket.launched();
+  const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
+    launched.controlAllocated(buffer),
+  );
+  allocate(32);
+  // Disposal runs while exit proof is still pending: guest memory and control quota stay charged.
+  runtime.dispose();
+  expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
+  expect(runtime.snapshot().reservedBytes).toBe(
+    guestMemoryBytes + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES,
+  );
+  // Late positive exit proof refunds guest memory, unused control quota, and grant state.
+  launched.stopped(true);
+  const afterProof = runtime.snapshot();
+  expect(afterProof.holders.filter((holder) => holder.label === "guest-memory")).toEqual([]);
+  expect(afterProof.holders.filter((holder) => holder.label === "control")).toEqual([]);
+  expect(afterProof.debtBytes).toBe(32);
+  expect(afterProof.reservedBytes).toBe(32);
+});
+
+test("deferred buffer charges survive page wrapper collection until exit proof or unproven debt", () => {
+  const platform = bounded(4 * 1024 * 1024);
+  const { ledger, collect } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const lane = runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(4096) });
+  const slot = runtime.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(4096),
+  });
+  const exposed = runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(4096) });
+  const unproven = runtime.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(4096),
+  });
+  const laneCharge = runtime.charge("filesystem-root", lane)!;
+  const slotCharge = runtime.charge("filesystem-slot-table", slot)!;
+  const exposedCharge = runtime.charge("filesystem-root", exposed)!;
+  const unprovenCharge = runtime.charge("filesystem-slot-table", unproven)!;
+  laneCharge.defer();
+  slotCharge.defer();
+  exposedCharge.defer();
+  exposedCharge.expose();
+  unprovenCharge.defer();
+
+  // Page wrapper collection and runtime disposal must not refund any guest-mapped backing.
+  collect(lane);
+  collect(slot);
+  collect(exposed);
+  collect(unproven);
+  runtime.dispose();
+  expect(laneCharge.charged).toBe(true);
+  expect(slotCharge.charged).toBe(true);
+  expect(exposedCharge.charged).toBe(true);
+  expect(unprovenCharge.charged).toBe(true);
+  expect(runtime.snapshot().reservedBytes).toBe(4 * 4096);
+
+  // Unproven exit converts the backing into permanent debt even after collection.
+  unprovenCharge.unproven();
+  unprovenCharge.release();
+  expect(unprovenCharge.charged).toBe(true);
+  expect(runtime.snapshot().debtBytes).toBe(4096);
+
+  // Positive exit proof refunds private lanes/slot tables and retires an already-collected exposed lane.
+  laneCharge.release();
+  slotCharge.release();
+  exposedCharge.undefer();
+  expect(laneCharge.charged).toBe(false);
+  expect(slotCharge.charged).toBe(false);
+  expect(exposedCharge.charged).toBe(false);
+  expect(runtime.snapshot().reservedBytes).toBe(4096);
+  expect(runtime.snapshot().debtBytes).toBe(4096);
+});

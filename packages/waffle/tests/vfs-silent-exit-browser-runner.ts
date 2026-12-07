@@ -83,6 +83,10 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
       await fixture.kernelExit({ embedder: true }),
       await fixture.kernelStartupWithoutHandshake(),
       await fixture.refusedStartupDisposal(),
+      await fixture.guestExit(),
+      await fixture.guestExit({ forgedHint: true }),
+      await fixture.guestExit({ lateRefund: true }),
+      await fixture.opfsRetireExit(),
       fixture.kernelStartupWithoutExitProof(),
     ];
   });
@@ -99,6 +103,10 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "embedder kernel keeps its lanes",
     "cancel kernel admission",
     "refused startup disposal",
+    "busy non-group guest stop",
+    "forged guest exit hint",
+    "guest refunds after runtime disposal",
+    "OPFS I/O worker retire exit proof",
     "kernel startup without exit proof",
     "kernel exit proof deadline",
     "shutdown deadline waits for exit proof",
@@ -146,8 +154,11 @@ await runIsolatedPages({
     "/silent-exit-fs-worker.js": "fixtures/silent-exit-fs-worker.ts",
     "/worker-exit.js": "process-owner-exit-browser.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
+    "/notification-worker.js": "../browser/notification-worker.ts",
     "/process-owner-worker.ts": "fixtures/process-owner-exit-worker.ts",
     "/busy-exit-fs-worker.js": "fixtures/busy-exit-fs-worker.ts",
+    "/busy-exit-guest-worker.js": "fixtures/busy-exit-guest-worker.ts",
+    "/busy-exit-opfs-worker.js": "fixtures/busy-exit-opfs-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {

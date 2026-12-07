@@ -103,11 +103,11 @@ export interface ProcessFilesystem {
   quiesce(identity: FilesystemIdentity): Promise<void>;
   /**
    * Every Worker that held the process's lanes has physically stopped. Called once per process,
-   * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
-   * member, whose stop is no exit proof) the lanes are only forgotten, and keep their charges
-   * until disposal or their receipts.
+   * after its fence and its ticket's physical stop. With `unmapped` false (an unproven exit, or a
+   * memory group member whose stop is no exit proof) the lanes are only forgotten, and keep their
+   * charges until their receipts.
    */
-  releaseLanes?(identity: FilesystemIdentity, unmapped: boolean): void;
+  releaseLanes?(identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void;
   sweep?(): void;
 }
 export interface ProcessController {

@@ -6,7 +6,9 @@ import {
 } from "../browser/process-broker/process-owner.js";
 import type { ProcessImages } from "../browser/process-broker/process-images.js";
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
+import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
+import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
@@ -20,7 +22,9 @@ import {
   workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { createRuntime } from "../runtime.js";
+import { createPageOpfsIo } from "../vfs/worker/opfs-io-host.js";
 
 async function until(check: () => boolean, outcome: string): Promise<void> {
   const deadline = performance.now() + 15_000;
@@ -160,7 +164,10 @@ export async function ownerExit({
 } = {}) {
   const { platform, charged } = boundedLedger();
   const hint = forgedHint ? observeExitHint("waffle-process-owner-exit-") : undefined;
-  const runtime = createRuntime({ sharedMemory: platform, workers: { fs: "/fs-worker.js" } });
+  const runtime = createRuntime({
+    sharedMemory: platform,
+    workers: { fs: "/fs-worker.js", notification: "/notification-worker.js" },
+  });
   const command = await commandOwners.get(runtime)!();
   const host = (Reflect.get(command.broker, "owners") as OwnerRoots).host;
   const images = Reflect.get(command.broker, "images") as ProcessImages;
@@ -827,5 +834,215 @@ export async function brokerPreHandshakeDisposal() {
     };
   } finally {
     await runtime.dispose().catch(() => {});
+  }
+}
+
+// Minimal valid Wasm module: 1-page memory + empty `_start`.
+const minimalGuestWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+  0x01, 0x00, 0x05, 0x04, 0x01, 0x01, 0x01, 0x01, 0x07, 0x13, 0x02, 0x06, 0x6d, 0x65, 0x6d, 0x6f,
+  0x72, 0x79, 0x02, 0x00, 0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00, 0x0a, 0x04, 0x01,
+  0x02, 0x00, 0x0b,
+]);
+
+interface CapturedGuest {
+  worker?: Worker;
+  stop?: () => void;
+  request?: RuntimeWorkerRequest;
+  terminated: boolean;
+}
+
+function captureBusyGuest(holdNativeStop: boolean): {
+  readonly state: CapturedGuest;
+  restore(): void;
+} {
+  const state: CapturedGuest = { terminated: false };
+  const take = ReadyWorkerPool.prototype.take;
+  ReadyWorkerPool.prototype.take = function () {
+    const worker = new Worker("/busy-exit-guest-worker.js", { type: "module" });
+    const post = worker.postMessage;
+    const stop = worker.terminate.bind(worker);
+    worker.postMessage = (...args: [message: unknown, transfer?: unknown]) => {
+      const [message] = args;
+      state.request = (Array.isArray(message) ? message[0] : message) as RuntimeWorkerRequest;
+      Reflect.apply(post, worker, args);
+    };
+    worker.terminate = () => {
+      state.terminated = true;
+      if (!holdNativeStop) stop();
+    };
+    state.worker = worker;
+    state.stop = stop;
+    return worker;
+  };
+  return {
+    state,
+    restore() {
+      ReadyWorkerPool.prototype.take = take;
+    },
+  };
+}
+
+/**
+ * @browserEntry Observe filesystem lane, command root, owner lane and control grant state charges
+ * while a busy non-group guest Worker continues executing after `terminate()` returns.
+ */
+export async function guestExit({ forgedHint = false, lateRefund = false } = {}) {
+  const { platform, charged } = boundedLedger();
+  const hint = forgedHint ? observeExitHint("waffle-guest-exit-") : undefined;
+  const capture = captureBusyGuest(forgedHint || lateRefund);
+  const filesystems: SharedFilesystem[] = [];
+  const ready = SharedFilesystem.prototype.ready;
+  SharedFilesystem.prototype.ready = function (...args) {
+    filesystems.push(this);
+    return ready.apply(this, args);
+  };
+  const runtime = createRuntime({
+    sharedMemory: platform,
+    workers: { fs: "/fs-worker.js", notification: "/notification-worker.js" },
+  });
+  let words: Int32Array | undefined;
+  try {
+    await runtime.filesystem.ready();
+    SharedFilesystem.prototype.ready = ready;
+    // The runtime marks every `workers.fs` Worker as the embedder's; `/fs-worker.js` is our kernel.
+    Reflect.set(filesystems[0]!, "embedderKernel", false);
+    await installPrograms(runtime, [
+      defineProgramPackage({
+        name: "busy",
+        programs: [
+          {
+            path: "/usr/bin/busy",
+            source: async () => minimalGuestWasm,
+          },
+        ],
+      }),
+    ]);
+    const command = await commandOwners.get(runtime)!();
+    let adoptedRoot: WorkerProcessTransport | undefined;
+    const adopt = command.broker.adoptCommandRoot.bind(command.broker);
+    command.broker.adoptCommandRoot = (root, ...rest) => {
+      adoptedRoot = root;
+      return adopt(root, ...rest);
+    };
+    const running = runtime.spawn("/usr/bin/busy", []);
+    void running.result.catch(() => {});
+    await until(() => capture.state.request !== undefined, "The busy guest did not receive start");
+    const req = capture.state.request!;
+    if (!adoptedRoot) throw new Error("Expected an adopted command root");
+    const rootBuffers = [
+      adoptedRoot.directory,
+      adoptedRoot.commandTransfer!,
+      (adoptedRoot.data as { pipeRegistry: { buffer: SharedArrayBuffer } }).pipeRegistry.buffer,
+    ];
+    const directory = req.runtimeProcess!.directory;
+    words = new Int32Array(directory, directory.byteLength - 8);
+    await until(() => Atomics.load(words!, 0) !== 0, "The busy guest did not start writing");
+    const fsLane = req.filesystem.sab;
+    const ownerLane = req.processOwner!.lane;
+    const ownerBody = req.processOwner!.body;
+    const controlState = req.controlGrant.kind === "bounded" ? req.controlGrant.state : undefined;
+    if (!controlState) throw new Error("Expected a bounded control grant state buffer");
+    void running.kill();
+    await running.result;
+    if (!capture.state.terminated) throw new Error("The busy guest was not asked to terminate");
+    if (lateRefund) await runtime.dispose();
+    if (hint) await hint.steal();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const atReturn = Atomics.load(words, 0);
+    await until(
+      () => Atomics.load(words!, 0) !== atReturn,
+      "No busy guest write after terminate returned",
+    );
+    const observed = {
+      fsLaneCharged: charged(fsLane),
+      ownerLaneCharged: charged(ownerLane),
+      ownerBodyCharged: charged(ownerBody),
+      controlStateCharged: charged(controlState),
+      rootCharged: rootBuffers.every(charged),
+    };
+    if (forgedHint || lateRefund) capture.state.stop?.();
+    Atomics.store(words, 1, 1);
+    const tracked: readonly SharedArrayBuffer[] = [
+      fsLane,
+      ownerLane,
+      ownerBody,
+      controlState,
+    ].concat(rootBuffers);
+    await until(
+      () => tracked.every((buffer) => !charged(buffer)),
+      "Proven guest exit did not return all charges",
+    );
+    return {
+      ...observed,
+      fsLaneRefunded: !charged(fsLane),
+      ownerLaneRefunded: !charged(ownerLane),
+      ownerBodyRefunded: !charged(ownerBody),
+      controlStateRefunded: !charged(controlState),
+      rootRefunded: rootBuffers.every((buffer) => !charged(buffer)),
+    };
+  } finally {
+    SharedFilesystem.prototype.ready = ready;
+    capture.restore();
+    hint?.restore();
+    if (words) Atomics.store(words, 1, 1);
+    capture.state.stop?.();
+    await runtime.dispose().catch(() => {});
+    Reflect.deleteProperty(globalThis, Symbol.for("waffle.shared-memory.ledger"));
+  }
+}
+
+/**
+ * @browserEntry Verify that an OPFS I/O Worker whose `terminate()` returned mid-turn withholds its
+ * `"retired"` receipt (even across a forged exit-lock steal) until its anchors prove exit.
+ */
+export async function opfsRetireExit() {
+  const hint = observeExitHint("waffle-opfs-io-exit-");
+  const worker = new Worker("/busy-exit-opfs-worker.js", { type: "module" });
+  const stop = worker.terminate.bind(worker);
+  const send = worker.postMessage;
+  let attached = false;
+  let terminateRequested = false;
+  worker.postMessage = (...args: [message: { readonly type?: string }, transfer?: unknown]) => {
+    const [message] = args;
+    if (message?.type === "attach-port") attached = true;
+    Reflect.apply(send, worker, args);
+  };
+  worker.terminate = () => {
+    terminateRequested = true;
+  };
+  const io = createPageOpfsIo(worker);
+  const buffer = new SharedArrayBuffer(8);
+  const words = new Int32Array(buffer);
+  let retired = false;
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    if (event.data === "retired") retired = true;
+  };
+  try {
+    await until(() => attached, "OPFS I/O Worker never finished its lifetime handshake");
+    Reflect.apply(send, worker, [{ type: "spin", buffer }]);
+    await until(() => Atomics.load(words, 0) !== 0, "OPFS I/O Worker did not start writing");
+    io.mount.opfsControl.postMessage("retire");
+    await until(() => terminateRequested, "OPFS I/O Worker was not asked to terminate");
+    await hint.steal();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const atReturn = Atomics.load(words, 0);
+    await until(
+      () => Atomics.load(words, 0) !== atReturn,
+      "No OPFS I/O Worker write after terminate returned",
+    );
+    const withheldWhileBusy = !retired;
+    const stopPromise = io.stop();
+    stop();
+    Atomics.store(words, 1, 1);
+    await until(() => retired, "Proven OPFS I/O Worker exit did not post retired");
+    await stopPromise;
+    return { withheldWhileBusy, retiredAfterProof: retired };
+  } finally {
+    hint.restore();
+    Atomics.store(words, 1, 1);
+    stop();
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
   }
 }

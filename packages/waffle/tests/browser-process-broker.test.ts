@@ -3549,15 +3549,37 @@ for (const bounded of [false, true])
         request?: import("../browser/worker.js").RuntimeWorkerRequest;
         onmessage: ((event: MessageEvent) => void) | null = null;
         onerror: ((event: ErrorEvent) => void) | null = null;
+        private readonly closeListeners = new Set<(event: Event) => void>();
         constructor() {
           super();
           workers.push(this);
+        }
+        override addEventListener(
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | AddEventListenerOptions,
+        ) {
+          if (type === "close" && typeof listener === "function")
+            this.closeListeners.add(listener as (event: Event) => void);
+          super.addEventListener(type, listener, options);
+        }
+        override removeEventListener(
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | EventListenerOptions,
+        ) {
+          if (type === "close" && typeof listener === "function")
+            this.closeListeners.delete(listener as (event: Event) => void);
+          super.removeEventListener(type, listener, options);
         }
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           this.request = request;
           claimBootstrap(request.runtimeProcess);
         }
-        terminate() {}
+        terminate() {
+          for (const listener of Array.from(this.closeListeners))
+            listener({ isTrusted: true } as Event);
+        }
         emit(data: unknown) {
           const event = new MessageEvent("message", { data });
           this.dispatchEvent(event);
