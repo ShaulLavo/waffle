@@ -9,6 +9,7 @@ import type { Headroom, RuntimeReservations } from "../../memory/reservations.js
 import type { CommandCapabilities } from "../../proc/command-runner.js";
 import type { ProcessIdentityAllocator } from "../../proc/identity.js";
 import type { ProcessAdmissionObserver } from "../../proc/admission.js";
+import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type {
@@ -25,6 +26,7 @@ import type { GraphicsGrant } from "../display/protocol.js";
 import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
+import type { ProcessStartRecord } from "../process-start.js";
 import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
 
@@ -234,4 +236,17 @@ export interface WorkerMemoryObservation {
   readonly directory: string;
   /** null until actual memory becomes visible; may be stale between host boundaries. */
   readonly bytes: number | null;
+}
+
+export interface PendingLaunch {
+  readonly observation: ProcessObservationTransfer;
+  readonly start: ProcessStartRecord;
+  acquiring: boolean;
+  readonly acquired: Promise<void>;
+  readonly settled: Promise<void>;
+}
+
+export interface RuntimeLaunch {
+  active: boolean;
+  pending?: PendingLaunch;
 }

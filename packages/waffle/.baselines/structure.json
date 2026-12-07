@@ -1,9 +1,0 @@
-{
-  "entries": [
-    {
-      "key": "long-file browser/process-broker.ts",
-      "allowance": 1504,
-      "reason": "Pre-existing process broker implementation at 1504 lines pending modular split"
-    }
-  ]
-}
