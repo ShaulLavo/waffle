@@ -934,6 +934,69 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     expect(rootStat.mtimeNs).toBe(666_000n);
   });
 
+  test("R4-F1: cwd rollback uses atomic swap generation so same-dir and interleaved concurrent chdir survive", async () => {
+    const { engine, spawnHost, attachGuest } = await createKernelHarness();
+    const client = attachGuest(1, 620);
+    await client.mkdir("/before", 0o755);
+    await client.mkdir("/work", 0o755);
+    await client.mkdir("/other", 0o755);
+    await client.chdir("/before");
+
+    // 1. Same-directory chdir("/work") after initProcessCwd("/work"): rollback must keep "/work".
+    const txSameDir = (await spawnHost.handle(
+      {
+        id: 10,
+        type: "initProcessCwd",
+        pid: 620,
+        cwd: "/work",
+        caller: { ...ROOT_CALLER, pid: 620 },
+      },
+      0,
+    )) as number;
+    await client.chdir("/work");
+    await spawnHost.handle({ id: 11, type: "rollbackProcessCwd", txId: txSameDir }, 0);
+    expect(decoder.decode(await client.getcwd())).toBe("/work");
+
+    // 2. Concurrent chdir("/other") while initProcessCwd("/work") is resolving:
+    //    swapCwd atomically captures "/other" as the displaced ref, so rollback restores "/other"
+    //    rather than stale "/before".
+    await client.chdir("/before");
+    const origRetain = engine.retainDirectory.bind(engine);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let paused = false;
+    engine.retainDirectory = async (path, caller, cwd) => {
+      if (!paused && decoder.decode(path) === "/work") {
+        paused = true;
+        entered.resolve();
+        await resume.promise;
+      }
+      return origRetain(path, caller, cwd);
+    };
+    let txInterleaved: number;
+    try {
+      const pendingInit = spawnHost.handle(
+        {
+          id: 12,
+          type: "initProcessCwd",
+          pid: 620,
+          cwd: "/work",
+          caller: { ...ROOT_CALLER, pid: 620 },
+        },
+        0,
+      ) as Promise<number>;
+      await entered.promise;
+      await client.chdir("/other");
+      resume.resolve();
+      txInterleaved = await pendingInit;
+    } finally {
+      engine.retainDirectory = origRetain;
+    }
+    expect(decoder.decode(await client.getcwd())).toBe("/work");
+    await spawnHost.handle({ id: 13, type: "rollbackProcessCwd", txId: txInterleaved }, 0);
+    expect(decoder.decode(await client.getcwd())).toBe("/other");
+  });
+
   test("R1-F3: SpawnHost.attach rejects invalid explicit cwd and rolls back the lane", async () => {
     const { spawnHost, supervisor, attachGuest } = await createKernelHarness();
     const parent = attachGuest(1, 400);

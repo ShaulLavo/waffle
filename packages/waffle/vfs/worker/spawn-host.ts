@@ -27,7 +27,7 @@ interface PendingCwdTx {
   readonly pid: number;
   readonly created: boolean;
   readonly prevRef: RetainedDirRef | undefined;
-  readonly appliedRef: RetainedDirRef | undefined;
+  readonly appliedGeneration: number;
 }
 
 interface SpawnKernel {
@@ -122,17 +122,17 @@ export class SpawnHost {
   ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
     const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
-    const existing = processTable.getProcess(req.pid);
-    const created = !existing;
-    const prevRef = existing ? processTable.snapshotCwdRef(req.pid) : undefined;
-    if (!existing) processTable.createProcess({ pid: req.pid, caller });
+    const created = !processTable.getProcess(req.pid);
+    if (created) processTable.createProcess({ pid: req.pid, caller });
+    let swapped: {
+      readonly previousRef: RetainedDirRef | undefined;
+      readonly appliedGeneration: number;
+    };
     try {
-      if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
-      else await processTable.chdir(req.pid, req.cwd);
+      swapped = await processTable.swapCwd(req.pid, req.cwd);
     } catch (err) {
-      await processTable.releaseCwdSnapshot(prevRef);
       if (created && !dispatcher.hasAttachedLaneForPid(req.pid)) {
-        await processTable.discardUnattachedProcess(req.pid);
+        await processTable.discardUnattachedProcess(req.pid, 0);
       }
       throw err;
     }
@@ -140,8 +140,8 @@ export class SpawnHost {
     this.pendingCwdTx.set(txId, {
       pid: req.pid,
       created,
-      prevRef,
-      appliedRef: processTable.peekCwdRef(req.pid),
+      prevRef: swapped.previousRef,
+      appliedGeneration: swapped.appliedGeneration,
     });
     return txId;
   }
@@ -161,17 +161,13 @@ export class SpawnHost {
     if (tx.created) {
       await processTable.releaseCwdSnapshot(tx.prevRef);
       if (!dispatcher.hasAttachedLaneForPid(tx.pid)) {
-        await processTable.discardUnattachedProcess(tx.pid);
-      } else if (processTable.cwdMatches(tx.pid, tx.appliedRef)) {
-        await processTable.resetCwdToRoot(tx.pid);
+        await processTable.discardUnattachedProcess(tx.pid, tx.appliedGeneration);
+      } else {
+        await processTable.restoreCwdRefIfGeneration(tx.pid, tx.appliedGeneration, undefined);
       }
       return;
     }
-    if (processTable.cwdMatches(tx.pid, tx.appliedRef)) {
-      await processTable.restoreCwdRef(tx.pid, tx.prevRef);
-      return;
-    }
-    await processTable.releaseCwdSnapshot(tx.prevRef);
+    await processTable.restoreCwdRefIfGeneration(tx.pid, tx.appliedGeneration, tx.prevRef);
   }
 
   private count(tag: number): void {

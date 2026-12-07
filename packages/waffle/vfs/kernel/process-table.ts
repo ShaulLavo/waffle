@@ -38,6 +38,7 @@ export interface KernelProcessState {
   exePath: Uint8Array;
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
+  cwdGeneration: number;
   cttyPtyId: number | undefined;
   readonly fds: ProcessFdTable;
   readonly threadCancels: Map<number, Set<() => void>>;
@@ -302,6 +303,7 @@ export class KernelProcessTable {
       exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
       caller,
       cwdRef: options.cwdRef,
+      cwdGeneration: 0,
       cttyPtyId: options.cttyPtyId,
       fds:
         fds ??
@@ -903,7 +905,28 @@ export class KernelProcessTable {
 
   /** Change process current working directory by retaining the verified directory `(mountId, ino)`. */
   async chdir(pid: number, path: BytePath): Promise<void> {
+    const { previousRef } = await this.swapCwd(pid, path);
+    await this.releaseCwdSnapshot(previousRef);
+  }
+
+  /**
+   * Atomically swap `pid`'s cwd to `path`, transferring ownership of the displaced `previousRef`
+   * and returning the exact `appliedGeneration` assigned at the swap point with no await window.
+   */
+  async swapCwd(
+    pid: number,
+    path: BytePath,
+  ): Promise<{
+    readonly previousRef: RetainedDirRef | undefined;
+    readonly appliedGeneration: number;
+  }> {
     const proc = this.requireProcess(pid);
+    if (path === "/") {
+      const previousRef = proc.cwdRef;
+      proc.cwdRef = undefined;
+      const appliedGeneration = ++proc.cwdGeneration;
+      return { previousRef, appliedGeneration };
+    }
     const raw = encodeBytePath(path);
     const nextRef = await this.withCwdRef(pid, (cwd) =>
       this.engine.retainDirectory(raw, proc.caller, cwd),
@@ -912,11 +935,10 @@ export class KernelProcessTable {
       await this.engine.releaseRetainedDirectory(nextRef);
       throw new VfsErrnoError(Errno.ESRCH, `Process ${pid} exited during chdir`);
     }
-    const prevRef = proc.cwdRef;
+    const previousRef = proc.cwdRef;
     proc.cwdRef = nextRef;
-    if (prevRef) {
-      await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
-    }
+    const appliedGeneration = ++proc.cwdGeneration;
+    return { previousRef, appliedGeneration };
   }
 
   /** Change process current working directory to the directory referenced by `dirFd`. */
@@ -946,18 +968,14 @@ export class KernelProcessTable {
     }
     const prevRef = proc.cwdRef;
     proc.cwdRef = nextRef;
-    if (prevRef) {
-      await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
-    }
+    proc.cwdGeneration++;
+    await this.releaseCwdSnapshot(prevRef);
   }
 
   /** Reset process working directory back to the namespace root (`/`), releasing any retained dir. */
   async resetCwdToRoot(pid: number): Promise<void> {
-    const proc = this.requireProcess(pid);
-    const prevRef = proc.cwdRef;
-    if (!prevRef) return;
-    proc.cwdRef = undefined;
-    await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
+    const { previousRef } = await this.swapCwd(pid, "/");
+    await this.releaseCwdSnapshot(previousRef);
   }
 
   /** Reconstruct the current canonical absolute pathname of `pid`'s retained working directory. */
@@ -1037,6 +1055,7 @@ export class KernelProcessTable {
         exePath: new Uint8Array(parent.exePath),
         caller: childCaller,
         cwdRef: childCwd,
+        cwdGeneration: 0,
         cttyPtyId: parent.cttyPtyId,
         fds: childFds,
         threadCancels: new Map(),
@@ -1134,59 +1153,43 @@ export class KernelProcessTable {
     await proc.fds.releaseDetachedEntries(detached);
   }
 
-  /** Clone `pid`'s retained cwd directory ref (including unlinked/renamed directories) for transactional rollback. */
-  snapshotCwdRef(pid: number): RetainedDirRef | undefined {
-    const proc = this.processes.get(pid);
-    if (!proc || !proc.alive || !proc.cwdRef) return undefined;
-    return this.engine.cloneRetainedDirectory(proc.cwdRef);
-  }
-
-  /** Read `pid`'s current cwd identity `(mountId, dirIno)` without cloning a reference. */
-  peekCwdRef(pid: number): RetainedDirRef | undefined {
-    const proc = this.processes.get(pid);
-    if (!proc || !proc.alive || !proc.cwdRef) return undefined;
-    return { mountId: proc.cwdRef.mountId, dirIno: proc.cwdRef.dirIno };
-  }
-
-  /** Check whether `pid`'s live cwd still points at `expected` (undefined = root default). */
-  cwdMatches(pid: number, expected: RetainedDirRef | undefined): boolean {
-    const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return false;
-    if (!expected) return proc.cwdRef === undefined;
-    return (
-      proc.cwdRef !== undefined &&
-      proc.cwdRef.mountId === expected.mountId &&
-      proc.cwdRef.dirIno === expected.dirIno
-    );
-  }
-
-  /** Release a cloned cwd snapshot returned by `snapshotCwdRef`. */
+  /** Release a retained cwd ref returned by `swapCwd`. */
   async releaseCwdSnapshot(ref: RetainedDirRef | undefined): Promise<void> {
     if (ref) await this.engine.releaseRetainedDirectory(ref).catch(() => {});
   }
 
   /**
-   * Atomically restore `pid`'s `cwdRef` to an already-retained `nextRef` (taking ownership of
-   * `nextRef` and releasing the replaced ref). If `pid` is no longer alive, releases `nextRef`.
+   * Restore `pid`'s `cwdRef` to `nextRef` only if `pid`'s cwd generation still matches
+   * `expectedGeneration` (proving no later `chdir`/`fchdir`/`resetCwdToRoot` occurred).
+   * Always releases whichever ref is not installed.
    */
-  async restoreCwdRef(pid: number, nextRef: RetainedDirRef | undefined): Promise<void> {
+  async restoreCwdRefIfGeneration(
+    pid: number,
+    expectedGeneration: number,
+    nextRef: RetainedDirRef | undefined,
+  ): Promise<boolean> {
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) {
+    if (!proc || !proc.alive || proc.cwdGeneration !== expectedGeneration) {
       await this.releaseCwdSnapshot(nextRef);
-      return;
+      return false;
     }
     const prevRef = proc.cwdRef;
     proc.cwdRef = nextRef;
+    proc.cwdGeneration++;
     await this.releaseCwdSnapshot(prevRef);
+    return true;
   }
 
   /**
    * Roll back a process record created speculatively (for example during `initProcessCwd` before
    * root admission committed) without tombstoning `pid`, so a retry with the same identity works.
    */
-  async discardUnattachedProcess(pid: number): Promise<void> {
+  async discardUnattachedProcess(pid: number, expectedGeneration?: number): Promise<boolean> {
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return;
+    if (!proc || !proc.alive) return false;
+    if (expectedGeneration !== undefined && proc.cwdGeneration !== expectedGeneration) {
+      return false;
+    }
     proc.alive = false;
     this.processes.delete(pid);
     this.contextsByKey.delete(proc.contextKey);
@@ -1195,7 +1198,8 @@ export class KernelProcessTable {
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const cwdRef = proc.cwdRef;
     proc.cwdRef = undefined;
-    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
+    await this.releaseCwdSnapshot(cwdRef);
+    return true;
   }
 
   /**
