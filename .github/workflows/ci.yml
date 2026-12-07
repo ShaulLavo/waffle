@@ -1672,19 +1672,19 @@ jobs:
           path: ${{ runner.temp }}/program-staged/tar
           key: ${{ steps.tar-staged-key.outputs.key }}
       - uses: actions/cache@v4
-        if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.tar == 'true'
         id: tar-cache
         with:
-          path: |
-            packages/tar/.build
-            packages/tar/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-
+          path: packages/tar/.sources
+          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-
       - name: Verify and restore staged tar snapshot
         if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-        run: node tools/program-staged-cache.ts restore tar "$RUNNER_TEMP/program-staged/tar"
+        run: |
+          node tools/program-staged-cache.ts restore tar "$RUNNER_TEMP/program-staged/tar"
+          node packages/tar/scripts/build-tar.ts --prepare
       - name: Build tar
         if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit != 'true'
         env:

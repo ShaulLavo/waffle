@@ -1763,6 +1763,21 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
       `success() && needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
     );
   }
+
+  for (const { family, prepareCmd } of [
+    { family: "jq", prepareCmd: "node packages/jq/scripts/build-jq.ts --prepare" },
+    { family: "tar", prepareCmd: "node packages/tar/scripts/build-tar.ts --prepare" },
+  ]) {
+    const sourceCache = programsSteps.find((step) => step.id === `${family}-cache`);
+    const restoreStep = programsSteps.find((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+    );
+    expect(sourceCache?.if, `${family}-cache`).toBe(`needs.artifacts.outputs.${family} == 'true'`);
+    expect(record(sourceCache?.with).path, `${family}-cache path`).toBe(
+      `packages/${family}/.sources`,
+    );
+    expect(String(restoreStep?.run ?? ""), `${family} warm prepare`).toContain(prepareCmd);
+  }
 });
 
 import "../../../tools/ci-release-coverage.test.ts";
