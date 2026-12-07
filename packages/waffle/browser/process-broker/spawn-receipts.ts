@@ -100,10 +100,12 @@ interface Waiter {
   reject(error: unknown): void;
 }
 
+type ExitResult = { readonly exited: true } | { readonly exited: false; readonly error: unknown };
+
 interface FailedFallback {
-  readonly outcome: ProcessExit;
+  readonly outcome?: ProcessExit;
   exited: boolean;
-  exiting?: Promise<boolean>;
+  exiting?: Promise<ExitResult>;
   admitting?: Promise<void>;
 }
 
@@ -144,6 +146,11 @@ function plainTokens(committed: readonly CommittedResource[]): unknown[] {
   const tokens: unknown[] = [];
   for (const resource of committed) if (resource.kind === "plain") tokens.push(resource.token);
   return tokens;
+}
+
+function throwFallbackFailures(failures: readonly unknown[]): never {
+  if (failures.length === 1) throw failures[0];
+  throw new AggregateError(failures, "No-lifetime fallback cleanup failed");
 }
 
 function safeParentPid(handle: DirectoryHandle): number {
@@ -248,7 +255,7 @@ export class SpawnReceipts {
   }
 
   private startSpawn(entry: SpawnReceived): Promise<void> {
-    if (!this.host.open()) return this.dropSpawn(entry);
+    if (!this.host.open()) return this.dropSpawn(entry).catch(() => {});
     let lifetime: SharedArrayBuffer;
     try {
       lifetime = this.host.allocateLifetime(entry.payload.transport.directory, entry.pid);
@@ -329,7 +336,7 @@ export class SpawnReceipts {
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     for (const pid of Array.from(this.waiters.keys()))
       for (const waiter of this.takeWaiters(pid)) waiter.reject(closed);
-    if (!abandon) this.throwFenceFailures(results);
+    this.throwFenceFailures(results);
   }
 
   private throwFenceFailures(results: readonly PromiseSettledResult<void>[]): void {
@@ -351,30 +358,32 @@ export class SpawnReceipts {
     return this.dropSpawn(entry);
   }
 
-  private async ensureFallbackExited(entry: SpawnReceived, failed: FailedFallback): Promise<void> {
-    if (failed.exited) return;
-    failed.exiting ??= this.exitFallback(entry).finally(() => {
+  private async ensureFallbackExited(
+    entry: SpawnReceived,
+    failed: FailedFallback,
+  ): Promise<ExitResult> {
+    if (failed.exited) return { exited: true };
+    failed.exiting ??= this.exitFallback(entry, entry.abandoned).finally(() => {
       failed.exiting = undefined;
     });
-    if (await failed.exiting) failed.exited = true;
+    const result = await failed.exiting;
+    if (result.exited) failed.exited = true;
+    return result;
   }
 
   private async retryFailedFallback(entry: SpawnReceived, abandon: boolean): Promise<void> {
     const failed = entry.failedFallback!;
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
-    await this.ensureFallbackExited(entry, failed);
-    if (abandon || entry.abandoned) {
-      if (failed.admitting) await failed.admitting.catch(() => {});
-      this.release(entry);
-      return;
+    const exit = await this.ensureFallbackExited(entry, failed);
+    const failures = exit.exited ? cleanupErrors : cleanupErrors.concat(exit.error);
+    if (failures.length > 0) {
+      if (abandon || entry.abandoned) await failed.admitting?.catch(() => {});
+      throwFallbackFailures(failures);
     }
-    if (cleanupErrors.length === 1) throw cleanupErrors[0];
-    if (cleanupErrors.length > 1)
-      throw new AggregateError(cleanupErrors, "No-lifetime fallback cleanup failed");
-    if (!failed.exited) throw new Error("No-lifetime fallback filesystem exit failed");
-    if (!this.host.open()) {
-      // Admission closed (e.g. suspend() during teardown): explicitly abandon without publishing
-      // a directory-only confirmation that lacks matching page child/job bookkeeping.
+    if (abandon || entry.abandoned || !this.host.open() || !failed.outcome) {
+      // Abandonment or closed admission suppresses publication once every cleanup step succeeded.
+      if (failed.admitting) await failed.admitting.catch(() => {});
+      this.releaseDroppedLifetime(entry);
       this.release(entry);
       return;
     }
@@ -418,9 +427,9 @@ export class SpawnReceipts {
       finalOutcome = readOutcome(state.signals.outcome) ?? startFailure(ticketError);
     } catch (error) {
       const cleanupErrors = this.cleanupNoLifetimeResources(entry);
-      const exited = await this.exitFallback(entry);
+      const exit = await this.exitFallback(entry);
       if (cleanupErrors.length > 0)
-        entry.failedFallback = { outcome: startFailure(ticketError), exited };
+        entry.failedFallback = { outcome: startFailure(ticketError), exited: exit.exited };
       else this.release(entry);
       if (isCollectedProcess(error)) return;
       throw error;
@@ -432,13 +441,13 @@ export class SpawnReceipts {
       this.collectPlainTokens(entry, attachment);
     }
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
-    const exited = await this.exitFallback(entry);
+    const exit = await this.exitFallback(entry);
     if (cleanupErrors.length > 0) {
       // Keep failed cleanup reachable for disposal or abandonment retry; never confirm yet.
-      entry.failedFallback = { outcome: finalOutcome, exited };
+      entry.failedFallback = { outcome: finalOutcome, exited: exit.exited };
       return;
     }
-    if (entry.abandoned || !exited || !this.host.open()) {
+    if (entry.abandoned || !exit.exited || !this.host.open()) {
       this.release(entry);
       return;
     }
@@ -471,17 +480,17 @@ export class SpawnReceipts {
     }
   }
 
-  private async exitFallback(entry: SpawnReceived): Promise<boolean> {
+  private async exitFallback(entry: SpawnReceived, reportOnly = false): Promise<ExitResult> {
     try {
       await this.host.filesystem.exitSpawned?.(
         entry.payload.vfsPid,
         entry.payload.retiresChildContextKey,
       );
-      return true;
+      return { exited: true };
     } catch (error) {
-      if (this.host.kernelLost) this.host.kernelLost(error);
+      if (!reportOnly && this.host.kernelLost) this.host.kernelLost(error);
       else this.host.report(error);
-      return false;
+      return { exited: false, error };
     }
   }
 
@@ -728,22 +737,23 @@ export class SpawnReceipts {
   /** A payload the page never admits: drop its pipe holds and its kernel record. */
   private async dropSpawn(entry: SpawnReceived): Promise<void> {
     if (entry.released) return;
+    entry.abandoned = true;
     // A dropped payload was never bound: its pipe ends are still raw reservations.
-    this.cleanupNoLifetimeResources(entry);
-    try {
-      await this.exit(entry.payload.vfsPid, entry.payload.retiresChildContextKey);
-    } finally {
-      if (entry.transport) this.host.releaseLifetime?.(entry.transport.lifetime);
-      this.release(entry);
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+    const exit = await this.exitFallback(entry, true);
+    const failures = exit.exited ? cleanupErrors : cleanupErrors.concat(exit.error);
+    if (failures.length > 0) {
+      entry.failedFallback = { exited: exit.exited };
+      throwFallbackFailures(failures);
     }
+    this.releaseDroppedLifetime(entry);
+    this.release(entry);
   }
 
-  private async exit(pid: number, retiresChildContextKey?: bigint): Promise<void> {
-    try {
-      await this.host.filesystem.exitSpawned?.(pid, retiresChildContextKey);
-    } catch (error) {
-      this.host.report(error);
-    }
+  private releaseDroppedLifetime(entry: SpawnReceived): void {
+    if (!entry.transport) return;
+    this.host.releaseLifetime?.(entry.transport.lifetime);
+    entry.transport = undefined;
   }
 
   private settleStamp(entry: Received): void {

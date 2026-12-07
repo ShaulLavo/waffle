@@ -1103,6 +1103,212 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
   supervisor.dispose();
 });
 
+function expectReleasedUnconfirmed(
+  receipts: SpawnReceipts,
+  broker: WorkerProcessBroker,
+  supervisor: ProcessSupervisor,
+  root: ReturnType<typeof createWorkerProcessTransport>,
+  staged: ReturnType<typeof stageNoLifetimeSpawn>,
+): void {
+  expect(receipts.knows(staged.pid)).toBe(false);
+  expect(receipts.size).toBe(0);
+  expect(broker.hasBinding(staged.pid)).toBe(false);
+  expect(supervisor.get(staged.pid)).toBeUndefined();
+  expect(Atomics.load(staged.raw, STAMP_WITNESS)).toBe(packedControl(staged.pid, 0));
+  expect(admissionActive(root.directory)).toBe(0n);
+  expect(Atomics.load(staged.raw, 78)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 71)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 72)).toBe(packedControl(staged.pid, 0));
+}
+
+test("Gate 4 (P2): closed-at-receive dropSpawn retains failed cleanup for fence retry and never confirms words 78/71/72", async () => {
+  const { identities, root, rootState, supervisor, broker } = createPresetBrokerFixture(
+    6,
+    "closed-at-receive dropSpawn must never launch a Worker",
+  );
+  const reports: unknown[] = [];
+  const releasedPipes: PipeReservation[] = [];
+  const releasedTtys: number[] = [];
+  const collectedPids: number[] = [];
+  const exitedPids: number[] = [];
+  const pipeError = new Error("dropSpawn pipe release failed");
+  const ttyError = new Error("dropSpawn tty release failed");
+  const collectError = new Error("dropSpawn process collection failed");
+  const exitError = new Error("dropSpawn exitSpawned failed");
+  let failPipe = true;
+  let failTty = true;
+  let failCollect = true;
+  let failExit = true;
+
+  const receipts = createNoLifetimeReceipts(broker, {
+    open: () => false,
+    exitSpawned: async () => {
+      if (failExit) throw exitError;
+      exitedPids.push(620);
+    },
+    discard() {},
+    releasePipe: (reservation) => {
+      if (failPipe) throw pipeError;
+      releasedPipes.push(reservation);
+    },
+    releaseTtyTransfer: (_root, transferId) => {
+      if (failTty) throw ttyError;
+      releasedTtys.push(transferId);
+    },
+    collectProcess: (pid) => {
+      if (failCollect) throw collectError;
+      collectedPids.push(pid);
+    },
+    report: (error) => void reports.push(error),
+  });
+
+  const pipeRes: PipeReservation = {
+    pipeId: "drop-pipe",
+    pid: 0,
+    mode: "read",
+    slot: 0,
+    incarnation: 1,
+  };
+  const staged = stageNoLifetimeSpawn(root, identities, {
+    job: rootState.job,
+    jobSlot: rootState.jobSlot,
+    id: 1,
+    vfsPid: 620,
+    resources: [
+      { kind: "pipe" as const, reservation: pipeRes },
+      {
+        kind: "tty" as const,
+        slot: 0,
+        generation: 1,
+        endpointId: 1,
+        role: "slave",
+        transferId: 91,
+      },
+    ],
+  });
+  receipts.receive(staged.payload);
+  await receipts.admitted(staged.pid);
+
+  expect(reports).toContain(pipeError);
+  expect(reports).toContain(ttyError);
+  expect(reports).toContain(collectError);
+  expect(reports).toContain(exitError);
+  expect(receipts.knows(staged.pid)).toBe(true);
+  expect(receipts.size).toBe(1);
+  expect(Atomics.load(staged.raw, STAMP_WITNESS)).toBe(packedControl(staged.pid, 1));
+  expect(admissionActive(root.directory)).toBe(1n);
+
+  // While cleanup keeps failing, fence() retries, surfaces the failures, and keeps the receipt tracked.
+  failPipe = false;
+  failTty = false;
+  let fenceError: unknown;
+  try {
+    await receipts.fence(false);
+  } catch (error) {
+    fenceError = error;
+  }
+  expect(fenceError).toBeInstanceOf(AggregateError);
+  expect((fenceError as AggregateError).errors).toContain(collectError);
+  expect((fenceError as AggregateError).errors).toContain(exitError);
+  expect(releasedPipes).toEqual([pipeRes]);
+  expect(releasedTtys).toEqual([91]);
+  expect(receipts.knows(staged.pid)).toBe(true);
+  expect(Atomics.load(staged.raw, 78)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 71)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 72)).toBe(packedControl(staged.pid, 0));
+
+  // Once collection and exitSpawned succeed, fence() releases cleanly without confirming.
+  failCollect = false;
+  failExit = false;
+  await receipts.fence(false);
+  expect(collectedPids).toEqual([staged.pid]);
+  expect(exitedPids).toEqual([620]);
+  expectReleasedUnconfirmed(receipts, broker, supervisor, root, staged);
+
+  broker.dispose();
+  supervisor.dispose();
+});
+
+test("Gate 4 (P2): abandonment fence(true) retains and surfaces still-failing cleanup until a later retry succeeds", async () => {
+  const { identities, root, rootState, supervisor, broker } = createPresetBrokerFixture(
+    6,
+    "abandoned no-lifetime fallback must never launch a Worker",
+  );
+  const reports: unknown[] = [];
+  const releasedTtys: number[] = [];
+  const collectedPids: number[] = [];
+  const ttyError = new Error("abandonment tty transfer release still failing");
+  const collectError = new Error("abandonment process collection still failing");
+  let failTty = true;
+  let failCollect = true;
+
+  const receipts = createNoLifetimeReceipts(broker, {
+    discard() {},
+    releasePipe() {},
+    releaseTtyTransfer: (_root, transferId) => {
+      if (failTty) throw ttyError;
+      releasedTtys.push(transferId);
+    },
+    collectProcess: (pid) => {
+      if (failCollect) throw collectError;
+      collectedPids.push(pid);
+    },
+    report: (error) => void reports.push(error),
+  });
+
+  const staged = stageNoLifetimeSpawn(root, identities, {
+    job: rootState.job,
+    jobSlot: rootState.jobSlot,
+    id: 1,
+    vfsPid: 621,
+    resources: [
+      {
+        kind: "tty" as const,
+        slot: 0,
+        generation: 1,
+        endpointId: 2,
+        role: "slave",
+        transferId: 92,
+      },
+    ],
+  });
+  receipts.receive(staged.payload);
+  await receipts.admitted(staged.pid);
+  expect(receipts.knows(staged.pid)).toBe(true);
+
+  // Abandonment retry while TTY release & collection still fail MUST reject and keep receipt tracked.
+  let abandonError: unknown;
+  try {
+    await receipts.fence(true);
+  } catch (error) {
+    abandonError = error;
+  }
+  expect(abandonError).toBeInstanceOf(AggregateError);
+  expect((abandonError as AggregateError).errors).toContain(ttyError);
+  expect((abandonError as AggregateError).errors).toContain(collectError);
+  expect(receipts.knows(staged.pid)).toBe(true);
+  expect(receipts.size).toBe(1);
+  expect(Atomics.load(staged.raw, STAMP_WITNESS)).toBe(packedControl(staged.pid, 1));
+  expect(Atomics.load(staged.raw, 78)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 71)).toBe(packedControl(staged.pid, 0));
+  expect(Atomics.load(staged.raw, 72)).toBe(packedControl(staged.pid, 0));
+
+  // Clearing TTY release while collection still fails keeps rejecting with the remaining single error.
+  failTty = false;
+  await expect(receipts.fence(true)).rejects.toBe(collectError);
+  expect(releasedTtys).toEqual([92]);
+  expect(receipts.knows(staged.pid)).toBe(true);
+
+  // Clearing collection allows the next abandonment retry to release cleanly without confirming.
+  failCollect = false;
+  await receipts.fence(true);
+  expect(collectedPids).toEqual([staged.pid]);
+  expectReleasedUnconfirmed(receipts, broker, supervisor, root, staged);
+
+  broker.dispose();
+  supervisor.dispose();
+});
+
 for (const scenario of [
   "binding-failure",
   "preselected-signal",

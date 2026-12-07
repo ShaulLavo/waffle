@@ -15,6 +15,7 @@ import {
 import type { CommandPrograms } from "./registry.js";
 import { requestSignal, terminateSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
+import { appendDistinctErrors } from "./supervisor/spawn-finalizer.js";
 import {
   retainReplacementCleanup,
   type ProcessJob,
@@ -104,6 +105,17 @@ function readRecordLocalSignal(record: ProcessRecord): boolean {
     if (isCollectedProcess(error)) return false;
     throw error;
   }
+}
+
+async function joinQuiescence(pending: readonly Promise<void>[]): Promise<void> {
+  const results = await Promise.allSettled(pending);
+  const errors: unknown[] = [];
+  for (const result of results) {
+    if (result.status !== "rejected") continue;
+    appendDistinctErrors(errors, result.reason);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "Process retirement quiescence failed");
 }
 
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
@@ -256,7 +268,7 @@ export class ProcessRetirement {
   }
   registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
     const existing = this.processQuiescence.get(pid);
-    const combined = existing ? Promise.all([existing, dependency]).then(() => {}) : dependency;
+    const combined = existing ? joinQuiescence([existing, dependency]) : dependency;
     void combined.catch(() => {});
     this.processQuiescence.set(pid, combined);
   }
@@ -595,6 +607,17 @@ export class ProcessRetirement {
       }
     }
   }
+  private collectHostQuiescence(pid: number, hasOther: boolean, pending: Promise<void>[]): void {
+    let hostQuiesce: void | Promise<void>;
+    try {
+      hostQuiesce = this.options.quiesce?.(pid);
+    } catch (error) {
+      if (!hasOther) throw error;
+      pending.push(Promise.reject(error));
+      return;
+    }
+    if (hostQuiesce) pending.push(hostQuiesce);
+  }
   private quiescenceFence(
     record: ProcessRecord,
     winner: ProcessExit,
@@ -603,12 +626,11 @@ export class ProcessRetirement {
     const processQuiesce = this.processQuiescence.get(record.pid);
     this.processQuiescence.delete(record.pid);
     const pending: Promise<void>[] = [];
-    const hostQuiesce = this.options.quiesce?.(record.pid);
-    if (hostQuiesce) pending.push(hostQuiesce);
+    this.collectHostQuiescence(record.pid, Boolean(processQuiesce || owned), pending);
     if (processQuiesce) pending.push(processQuiesce);
     if (owned) pending.push(owned);
     if (pending.length === 0) return undefined;
-    const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
+    const base = pending.length === 1 ? pending[0]! : joinQuiescence(pending);
     return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
   }
   private hasLiveProcessLeader(

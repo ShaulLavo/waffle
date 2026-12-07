@@ -16,6 +16,16 @@ export interface SpawnFinalizerHooks {
   onSettled?: (finalizer: SpawnFinalizer) => void;
 }
 
+/** Flatten non-empty AggregateErrors into `target` without duplicating entries. */
+export function appendDistinctErrors(target: unknown[], error: unknown): void {
+  if (error === undefined) return;
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    for (const item of error.errors) appendDistinctErrors(target, item);
+    return;
+  }
+  if (!target.includes(error)) target.push(error);
+}
+
 /**
  * Universal one-shot finalizer state machine for owner-published directory rows.
  * Guarantees that at most one selected finalizer executes the synchronous 3-step turn
@@ -124,7 +134,7 @@ export class SpawnFinalizer {
   /** Record a cleanup error while another owner still holds abandonment settlement. */
   recordAbandonedError(error: unknown): void {
     if (this.#state !== "abandoned" || this.#settled || error === undefined) return;
-    if (!this.#abandonedErrors.includes(error)) this.#abandonedErrors.push(error);
+    appendDistinctErrors(this.#abandonedErrors, error);
   }
 
   /** Settle `done` once an abandoned continuation finishes discarding resources and abandoning observation. */
@@ -133,10 +143,12 @@ export class SpawnFinalizer {
     this.#settled = true;
     this.hooks.abandonObservation?.();
     this.hooks.untrack();
-    const errors =
-      error !== undefined && !this.#abandonedErrors.includes(error)
-        ? this.#abandonedErrors.concat(error)
-        : this.#abandonedErrors;
+    if (this.#abandonedErrors.length === 0 && error !== undefined) {
+      this.#done.reject(error);
+      return;
+    }
+    const errors = Array.from(this.#abandonedErrors);
+    appendDistinctErrors(errors, error);
     if (errors.length > 0) {
       const failure =
         errors.length === 1

@@ -1122,7 +1122,7 @@ export class WorkerProcessBroker {
     this.supervisor!.failStart(state.pid, error);
     if (finalizer.state === "abandoned") {
       if (this.supervisor?.hasPendingRetirement(state.pid)) {
-        if (cleanupError !== undefined) finalizer.recordAbandonedError(cleanupError);
+        for (const err of errors) finalizer.recordAbandonedError(err);
         return;
       }
       finalizer.settleAbandoned(cleanupError);

@@ -1234,6 +1234,25 @@ for (const mode of ["non-command", "command-transfer", "disposal-during-stop"] a
   });
 }
 
+async function expectUnconfirmedAbandonedDisposal(
+  owners: OwnerRoots,
+  childPid: number,
+  raw: BigInt64Array,
+  disposalPromise: Promise<void>,
+): Promise<void> {
+  expect(owners.receipts.knows(childPid)).toBe(false);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  let disposalError: unknown;
+  try {
+    await disposalPromise;
+  } catch (error) {
+    disposalError = error;
+  }
+  expect(disposalError).toBeDefined();
+}
+
 for (const mode of ["fence-only", "fence-plus-discard", "discard-only-fence-ok"] as const) {
   test(`Gate 4 (P2): admitted no-Worker disposal leaves abandoned finalizer with ProcessRetirement until async quiescence fence settles (${mode})`, async () => {
     const fenceEntered = Promise.withResolvers<void>();
@@ -1324,18 +1343,93 @@ for (const mode of ["fence-only", "fence-plus-discard", "discard-only-fence-ok"]
       expect((doneError as AggregateError).errors).toContain(discardError);
       expect((doneError as AggregateError).errors).toContain(fenceError);
     }
-    expect(owners.receipts.knows(childPid)).toBe(false);
-    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
-    expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
-    expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
-
-    let disposalError: unknown;
-    try {
-      await disposalPromise;
-    } catch (error) {
-      disposalError = error;
-    }
-    expect(disposalError).toBeDefined();
+    await expectUnconfirmedAbandonedDisposal(owners, childPid, raw, disposalPromise);
     f.reservations.dispose();
   });
 }
+
+test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard before settling abandonment when host fence rejects first", async () => {
+  const fenceEntered = Promise.withResolvers<void>();
+  const fenceGate = Promise.withResolvers<void>();
+  const fenceError = new Error("host fence rejected while rollback was still held");
+  const discardError = new Error("late discard failed after host fence rejection");
+  const targetVfsPid = 285;
+  const {
+    filesystem: rollbackFs,
+    entered: rollbackEntered,
+    gate: rollbackGate,
+  } = createHeldRollbackFilesystem();
+  const filesystem: ProcessFilesystem = {
+    ...rollbackFs,
+    async quiesce(identity) {
+      if (identity.pid !== targetVfsPid) return;
+      fenceEntered.resolve();
+      await fenceGate.promise;
+      throw fenceError;
+    },
+  };
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  mockImportFailure(f.broker, "force admitted binding failure", (token) => {
+    if (typeof token === "object" && token && "lateDiscardFail" in token) throw discardError;
+  });
+
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: targetVfsPid,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "plain", token: { lateDiscardFail: true } }],
+  });
+
+  // Pause inside rejectAdmitted() -> rollbackAttach() while receipt admission is still in flight.
+  await rollbackEntered.promise;
+  const noWorkerFinalizers = Reflect.get(f.broker, "noWorkerFinalizers") as Set<SpawnFinalizer>;
+  const finalizer = Array.from(noWorkerFinalizers)[0];
+  expect(finalizer).toBeDefined();
+  expect(owners.receipts.knows(childPid)).toBe(true);
+
+  // Claim abandonment while rollbackAttach() is held; STAMP_WITNESS settles synchronously without confirming.
+  const fencing = owners.receipts.fence(true);
+  expect(finalizer!.state).toBe("abandoned");
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+  expect(admissionActive(root.directory)).toBe(0n);
+
+  let doneSettled = false;
+  let doneError: unknown;
+  const observingDone = finalizer!.done.then(
+    () => {
+      doneSettled = true;
+    },
+    (error) => {
+      doneSettled = true;
+      doneError = error;
+    },
+  );
+
+  // Broker disposal starts ProcessRetirement -> quiescenceFence() joining host fence + admitted cleanup.
+  const disposalPromise = f.broker.dispose();
+  await fenceEntered.promise;
+
+  // Reject the host fence FIRST while rollbackAttach() is still held: finalizer.done MUST stay pending!
+  fenceGate.resolve();
+  await flushMicrotasks();
+  expect(doneSettled).toBe(false);
+  expect(owners.receipts.knows(childPid)).toBe(true);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+
+  // Resume rollbackAttach() so rejectAdmitted() runs discard (which fails): finalizer.done settles
+  // with BOTH original errors, removes the receipt, and never writes words 78/71/72.
+  rollbackGate.resolve();
+  await observingDone;
+  await fencing;
+
+  expect(doneSettled).toBe(true);
+  expect(doneError).toBeInstanceOf(AggregateError);
+  expect((doneError as AggregateError).errors).toContain(fenceError);
+  expect((doneError as AggregateError).errors).toContain(discardError);
+  await expectUnconfirmedAbandonedDisposal(owners, childPid, raw, disposalPromise);
+  f.reservations.dispose();
+});

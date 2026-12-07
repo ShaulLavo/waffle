@@ -672,7 +672,7 @@ export class OwnerRoots {
     this.failure = error;
     void (async () => {
       await this.fenceAndSweep();
-      await this.receipts.fence(true);
+      await this.receipts.fence(true).catch((failure: unknown) => this.broker.report(failure));
       this.disposalFenced = true;
       this.broker.retryGroupSeals();
       const teardown = this.broker.dispose();
