@@ -155,7 +155,7 @@ async function runBoundedCaseWorker(state: BoundedCasesState): Promise<void> {
   }
 }
 
-async function runBoundedCases(
+export async function runBoundedCases(
   tasks: readonly (() => Promise<string[]>)[],
   concurrency: number,
   signal: AbortSignal,
@@ -168,11 +168,11 @@ async function runBoundedCases(
     failed: false,
   };
   const limit = Math.max(1, Math.min(concurrency, tasks.length));
-  const settled = await Promise.allSettled(
-    Array.from({ length: limit }, () => runBoundedCaseWorker(state)),
-  );
-  const rejection = settled.find((entry) => entry.status === "rejected");
-  if (rejection?.status === "rejected") throw rejection.reason;
+  const workers = Array.from({ length: limit }, () => runBoundedCaseWorker(state));
+  for (const worker of workers) {
+    worker.catch(() => {});
+  }
+  await Promise.all(workers);
   return state.results.flat();
 }
 
@@ -186,27 +186,31 @@ const attacks: readonly Attack[] = [
   "steal-one-anchor",
 ];
 
-await runIsolatedPages({
-  label: "running-member-reuse-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wrunning-member-",
-  port: 0,
-  sources: {
-    "/tests.js": "running-member-reuse-browser.ts",
-    "/worker.js": "fixtures/running-member-worker.ts",
-    "/attacker.js": "fixtures/lock-attacker-worker.ts",
-  },
-  names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
-  async evaluate(page, context) {
-    page.on("crash", () => console.error(JSON.stringify({ engine: engineOf(page), crash: true })));
-    let found: string[] = [];
-    for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
-    const nestedConcurrency = context.engine === "webkit" ? 1 : 2;
-    const nestedTasks: (() => Promise<string[]>)[] = attacks
-      .map((attack) => () => attackCase(page, context, attack))
-      .concat(pageSizes.map((pages) => () => busyCase(page, context, pages)));
-    found = found.concat(await runBoundedCases(nestedTasks, nestedConcurrency, context.signal));
-    if (found.length) throw new Error(found.join("; "));
-    return pageSizes.map((pages) => ({ pages, repetitions }));
-  },
-});
+if (import.meta.main) {
+  await runIsolatedPages({
+    label: "running-member-reuse-browser",
+    scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+    scratchPrefix: "wrunning-member-",
+    port: 0,
+    sources: {
+      "/tests.js": "running-member-reuse-browser.ts",
+      "/worker.js": "fixtures/running-member-worker.ts",
+      "/attacker.js": "fixtures/lock-attacker-worker.ts",
+    },
+    names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
+    async evaluate(page, context) {
+      page.on("crash", () =>
+        console.error(JSON.stringify({ engine: engineOf(page), crash: true })),
+      );
+      let found: string[] = [];
+      for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
+      const nestedConcurrency = context.engine === "webkit" ? 1 : 2;
+      const nestedTasks: (() => Promise<string[]>)[] = attacks
+        .map((attack) => () => attackCase(page, context, attack))
+        .concat(pageSizes.map((pages) => () => busyCase(page, context, pages)));
+      found = found.concat(await runBoundedCases(nestedTasks, nestedConcurrency, context.signal));
+      if (found.length) throw new Error(found.join("; "));
+      return pageSizes.map((pages) => ({ pages, repetitions }));
+    },
+  });
+}

@@ -102,12 +102,12 @@ async function runEngines(
   scratch: string,
   lifecycle: IsolatedPageLifecycle,
   controller: AbortController,
-  startCleanup: () => void,
+  onFailure: (error: unknown) => void,
 ): Promise<void> {
   if (!run.parallelEngines || names.length <= 1) {
     for (const name of names) {
       controller.signal.throwIfAborted();
-      await inPage(run, name, url, scratch, lifecycle, controller.signal);
+      await inPage(run, name, url, scratch, lifecycle, controller.signal, onFailure);
     }
     controller.signal.throwIfAborted();
     return;
@@ -119,9 +119,7 @@ async function runEngines(
       hasError = true;
       firstError = error;
     }
-    lifecycle.stopAdmission();
-    controller.abort(error);
-    startCleanup();
+    onFailure(error);
   };
   await Promise.allSettled(
     names.map(async (name) => {
@@ -186,23 +184,25 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   const stop = () => {
     void exitAfterBrowserCleanup(run.label, cleanup);
   };
-  let externalAbortError: unknown;
-  let externallyAborted = false;
-  const onExternalAbort = () => {
-    if (externallyAborted) return;
-    externallyAborted = true;
-    externalAbortError = run.signal?.reason ?? new Error(`${run.label} aborted`);
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  const recordPrimaryFailure = (error: unknown): void => {
+    if (!hasPrimaryError) {
+      hasPrimaryError = true;
+      primaryError = error;
+    }
     lifecycle.stopAdmission();
-    controller.abort(externalAbortError);
+    controller.abort(primaryError);
     void cleanup().catch(() => {});
+  };
+  const onExternalAbort = () => {
+    recordPrimaryFailure(run.signal?.reason ?? new Error(`${run.label} aborted`));
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   if (run.signal?.aborted) onExternalAbort();
   else run.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const deadline = setTimeout(stop, 600_000);
-  let runError: unknown;
-  let hasRunError = false;
   try {
     controller.signal.throwIfAborted();
     const scratch = await lifecycle.directory(run.scratchRoot, run.scratchPrefix);
@@ -236,14 +236,18 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       },
     });
     console.log(JSON.stringify({ serving: run.label, port: server.port }));
-    const startCleanup = () => {
-      void cleanup().catch(() => {});
-    };
-    await runEngines(run, validated, server.url.href, scratch, lifecycle, controller, startCleanup);
+    await runEngines(
+      run,
+      validated,
+      server.url.href,
+      scratch,
+      lifecycle,
+      controller,
+      recordPrimaryFailure,
+    );
     controller.signal.throwIfAborted();
   } catch (error) {
-    hasRunError = true;
-    runError = externallyAborted ? externalAbortError : error;
+    recordPrimaryFailure(error);
   } finally {
     clearTimeout(deadline);
     process.removeListener("SIGINT", stop);
@@ -259,16 +263,14 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   } finally {
     run.signal?.removeEventListener("abort", onExternalAbort);
   }
-  if (!hasRunError && externallyAborted) {
-    hasRunError = true;
-    runError = externalAbortError;
+  if (hasPrimaryError && hasCleanupError) {
+    throw new AggregateError(
+      [primaryError, cleanupError],
+      `${run.label} failed and cleanup failed`,
+      { cause: primaryError },
+    );
   }
-  if (hasRunError && hasCleanupError) {
-    throw new AggregateError([runError, cleanupError], `${run.label} failed and cleanup failed`, {
-      cause: runError,
-    });
-  }
-  if (hasRunError) throw runError;
+  if (hasPrimaryError) throw primaryError;
   if (hasCleanupError) throw cleanupError;
 }
 
@@ -293,6 +295,7 @@ async function openTrackedPage(
   url: string,
   scratch: string,
   lifecycle: IsolatedPageLifecycle,
+  onFailure?: (error: unknown) => void,
 ): Promise<{ browser: Browser; context: BrowserContext; page: Page }> {
   const browser = await lifecycle.launch(name, { TMPDIR: scratch });
   let context: BrowserContext | undefined;
@@ -303,10 +306,30 @@ async function openTrackedPage(
     await navigateTestPage(page, url);
     return { browser, context, page };
   } catch (error) {
+    onFailure?.(error);
     if (context) await lifecycle.closeContext(context).catch(() => {});
     await lifecycle.closeBrowser(browser).catch(() => {});
     throw error;
   }
+}
+
+async function closeTrackedPage(
+  lifecycle: IsolatedPageLifecycle,
+  context: BrowserContext,
+  browser: Browser,
+): Promise<unknown> {
+  let closeError: unknown;
+  try {
+    await lifecycle.closeContext(context);
+  } catch (error) {
+    closeError = error;
+  }
+  try {
+    await lifecycle.closeBrowser(browser);
+  } catch (error) {
+    closeError ??= error;
+  }
+  return closeError;
 }
 
 async function inPage(
@@ -324,6 +347,7 @@ async function inPage(
     url,
     scratch,
     lifecycle,
+    onFailure,
   );
   const pageContext: IsolatedPageContext = {
     engine: name,
@@ -331,19 +355,25 @@ async function inPage(
     signal,
     inFreshBrowser: async <T>(callback: (fresh: Page) => Promise<T>): Promise<T> => {
       signal.throwIfAborted();
-      const nested = await openTrackedPage(run.label, name, url, scratch, lifecycle);
+      const nested = await openTrackedPage(run.label, name, url, scratch, lifecycle, onFailure);
+      let result: T | undefined;
+      let nestedError: unknown;
+      let hasNestedError = false;
       try {
-        return await callback(nested.page);
-      } finally {
-        await lifecycle.closeContext(nested.context);
-        await lifecycle.closeBrowser(nested.browser);
+        result = await raceAbort(callback(nested.page), signal);
+      } catch (error) {
+        hasNestedError = true;
+        nestedError = error;
       }
+      const nestedCloseError = await closeTrackedPage(lifecycle, nested.context, nested.browser);
+      if (hasNestedError) throw nestedError;
+      if (nestedCloseError !== undefined) throw nestedCloseError;
+      return result as T;
     },
   };
   let passed: unknown;
   let evalError: unknown;
   let hasEvalError = false;
-  let closeError: unknown;
   try {
     passed = await raceAbort(run.evaluate(page, pageContext), signal);
   } catch (error) {
@@ -351,12 +381,7 @@ async function inPage(
     evalError = error;
     onFailure?.(error);
   }
-  try {
-    await lifecycle.closeContext(context);
-    await lifecycle.closeBrowser(browser);
-  } catch (error) {
-    closeError = error;
-  }
+  const closeError = await closeTrackedPage(lifecycle, context, browser);
   if (hasEvalError) throw evalError;
   if (closeError !== undefined) throw closeError;
   signal.throwIfAborted();

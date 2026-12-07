@@ -9,6 +9,7 @@ import {
   type Engine,
   type IsolatedPageLifecycle,
 } from "./isolated-page-runner.ts";
+import { runBoundedCases } from "./running-member-reuse-browser-runner.ts";
 
 interface FakeBrowserRecord {
   readonly engine: Engine;
@@ -22,7 +23,10 @@ function createFakeLifecycle(
   options: {
     holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
     holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+    holdSharedClose?: PromiseWithResolvers<void>;
     onContextCloseStart?: (engine: Engine) => void;
+    onSharedCloseStart?: () => void;
+    failGoto?: Partial<Record<Engine, Error>>;
     failClose?: Partial<Record<Engine, Error>>;
   } = {},
 ): {
@@ -30,6 +34,7 @@ function createFakeLifecycle(
   records: FakeBrowserRecord[];
   createdScratch: () => string | undefined;
   admissionStopped: () => boolean;
+  sharedCloseStarted: () => boolean;
 } {
   const records: FakeBrowserRecord[] = [];
   const activeBrowsers = new Set<FakeBrowserRecord>();
@@ -39,12 +44,17 @@ function createFakeLifecycle(
   const directories = new Set<string>();
   let createdDir: string | undefined;
   let stopped = false;
+  let sharedCloseBegan = false;
 
   const makePage = (record: FakeBrowserRecord): Page =>
     ({
       on: () => {},
       off: () => {},
-      goto: async () => ({ ok: () => true, status: () => 200 }),
+      goto: async () => {
+        const gotoError = options.failGoto?.[record.engine];
+        if (gotoError) throw gotoError;
+        return { ok: () => true, status: () => 200 };
+      },
       url: () => "http://127.0.0.1/",
       context: () => ({
         browser: () => ({ browserType: () => ({ name: () => record.engine }) }),
@@ -130,6 +140,9 @@ function createFakeLifecycle(
     },
     async close() {
       stopped = true;
+      sharedCloseBegan = true;
+      options.onSharedCloseStart?.();
+      if (options.holdSharedClose) await options.holdSharedClose.promise;
       const errors: Error[] = [];
       for (const record of Array.from(activeBrowsers)) {
         if (record.closeError) {
@@ -155,6 +168,7 @@ function createFakeLifecycle(
     records,
     createdScratch: () => createdDir,
     admissionStopped: () => stopped,
+    sharedCloseStarted: () => sharedCloseBegan,
   };
 }
 
@@ -308,33 +322,45 @@ test("sibling failure stops admission before awaiting failing engine teardown so
   }
 });
 
-test("sibling failure starts shared cleanup immediately even when another engine is stuck in evaluation", async () => {
+test("sibling failure starts shared cleanup before local close finishes even when another engine is stuck in evaluation", async () => {
   const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-active-sibling-"));
   const firefoxEntered = Promise.withResolvers<void>();
-  const { lifecycle, records, createdScratch } = createFakeLifecycle();
+  const holdChromiumClose = Promise.withResolvers<void>();
+  const chromiumCloseStarted = Promise.withResolvers<void>();
+  const { lifecycle, records, createdScratch, sharedCloseStarted } = createFakeLifecycle({
+    holdContextClose: { chromium: holdChromiumClose },
+    onContextCloseStart: (engine) => {
+      if (engine === "chromium") chromiumCloseStarted.resolve();
+    },
+  });
   let caught: unknown;
 
   try {
+    const running = runIsolatedPages({
+      label: "isolated-active-sibling-failure",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium", "firefox"],
+      parallelEngines: true,
+      lifecycle,
+      async evaluate(_page, context) {
+        if (context.engine === "firefox") {
+          firefoxEntered.resolve();
+          // Simulate a stalled evaluation that never resolves on its own.
+          return await new Promise(() => {});
+        }
+        await firefoxEntered.promise;
+        throw new Error("chromium active sibling boom");
+      },
+    });
+    await chromiumCloseStarted.promise;
+    // Shared cleanup must already have started BEFORE Chromium's local context close finishes.
+    expect(sharedCloseStarted()).toBe(true);
+    holdChromiumClose.resolve();
     try {
-      await runIsolatedPages({
-        label: "isolated-active-sibling-failure",
-        scratchRoot,
-        scratchPrefix: "wiso-",
-        port: 0,
-        sources: {},
-        names: ["chromium", "firefox"],
-        parallelEngines: true,
-        lifecycle,
-        async evaluate(_page, context) {
-          if (context.engine === "firefox") {
-            firefoxEntered.resolve();
-            // Simulate a stalled evaluation that never resolves on its own.
-            return await new Promise(() => {});
-          }
-          await firefoxEntered.promise;
-          throw new Error("chromium active sibling boom");
-        },
-      });
+      await running;
     } catch (error) {
       caught = error;
     }
@@ -344,6 +370,113 @@ test("sibling failure starts shared cleanup immediately even when another engine
     expect(existsSync(createdScratch()!)).toBe(false);
   } finally {
     firefoxEntered.resolve();
+    holdChromiumClose.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("page setup failure stops admission and starts shared cleanup before awaiting local teardown", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-setup-fail-"));
+  const holdFirefox = Promise.withResolvers<void>();
+  const holdChromiumClose = Promise.withResolvers<void>();
+  const chromiumCloseStarted = Promise.withResolvers<void>();
+  const gotoError = new Error("chromium navigation failed");
+  const { lifecycle, records, createdScratch, admissionStopped, sharedCloseStarted } =
+    createFakeLifecycle({
+      holdLaunch: { firefox: holdFirefox },
+      holdContextClose: { chromium: holdChromiumClose },
+      failGoto: { chromium: gotoError },
+      onContextCloseStart: (engine) => {
+        if (engine === "chromium") chromiumCloseStarted.resolve();
+      },
+    });
+
+  try {
+    const running = runIsolatedPages({
+      label: "isolated-setup-failure",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium", "firefox"],
+      parallelEngines: true,
+      lifecycle,
+      async evaluate() {
+        return "unreachable";
+      },
+    });
+    await chromiumCloseStarted.promise;
+    expect(admissionStopped()).toBe(true);
+    expect(sharedCloseStarted()).toBe(true);
+    holdFirefox.resolve();
+    await Bun.sleep(20);
+    expect(records.find((entry) => entry.engine === "firefox")?.contextsCreated).toBe(0);
+    holdChromiumClose.resolve();
+
+    let caught: unknown;
+    try {
+      await running;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(gotoError);
+    expect(records.every((entry) => entry.closed)).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    holdFirefox.resolve();
+    holdChromiumClose.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("runBoundedCases reports rejection immediately and retires a stalled nested browser via shared lifecycle", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"));
+  const stalledEntered = Promise.withResolvers<void>();
+  const { lifecycle, records, createdScratch } = createFakeLifecycle();
+  const caseFailure = new Error("nested case boom");
+
+  try {
+    let caught: unknown;
+    try {
+      await runIsolatedPages({
+        label: "isolated-bounded-cases",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        lifecycle,
+        async evaluate(_page, context) {
+          await runBoundedCases(
+            [
+              async () => {
+                await context.inFreshBrowser(async () => {
+                  stalledEntered.resolve();
+                  await new Promise(() => {});
+                });
+                return [];
+              },
+              async () => {
+                await stalledEntered.promise;
+                throw caseFailure;
+              },
+            ],
+            2,
+            context.signal,
+          );
+          return "unreachable";
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(caseFailure);
+    // Both the outer browser and the stalled nested browser must be retired cleanly.
+    expect(records.length).toBe(2);
+    expect(records.every((entry) => entry.closed)).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    stalledEntered.resolve();
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });
@@ -483,6 +616,48 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
     expect((caught2 as AggregateError).errors[0]).toBe(abortReason);
     // Unconfirmed browser close still retains scratch even when a primary abort is preserved.
     expect(existsSync(fake2.createdScratch()!)).toBe(true);
+
+    // Late external abort arriving during retirement must NOT overwrite Chromium's original failure.
+    const lateAbort = new AbortController();
+    const holdClose = Promise.withResolvers<void>();
+    const closeStarted = Promise.withResolvers<void>();
+    const primaryFailure = new Error("chromium failed before late abort");
+    const lateDisposeFailure = new Error("late dispose failed");
+    const fake3 = createFakeLifecycle({
+      holdSharedClose: holdClose,
+      onSharedCloseStart: () => closeStarted.resolve(),
+    });
+    const lateRun = runIsolatedPages({
+      label: "isolated-late-abort-keeps-primary",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium"],
+      signal: lateAbort.signal,
+      lifecycle: fake3.lifecycle,
+      async evaluate() {
+        throw primaryFailure;
+      },
+      async dispose() {
+        throw lateDisposeFailure;
+      },
+    });
+    await closeStarted.promise;
+    lateAbort.abort(new Error("late external abort during retirement"));
+    holdClose.resolve();
+    let caught3: unknown;
+    try {
+      await lateRun;
+    } catch (error) {
+      caught3 = error;
+    }
+    expect(caught3).toBeInstanceOf(AggregateError);
+    expect((caught3 as AggregateError).cause).toBe(primaryFailure);
+    expect((caught3 as AggregateError).errors[0]).toBe(primaryFailure);
+    expect(((caught3 as AggregateError).errors[1] as AggregateError).errors).toContain(
+      lateDisposeFailure,
+    );
   } finally {
     await rm(scratchRoot, { recursive: true, force: true });
   }
