@@ -19,6 +19,7 @@ interface SignalHost {
   suspended(): boolean;
   ready(): Promise<ProcessSupervisor>;
   supervisor(): ProcessSupervisor | undefined;
+  holdJobObservation(job: number): () => void;
   revoke(pid: number, directoryId?: string): void;
   wake(): void;
   pumpAndWatch(): void;
@@ -134,20 +135,27 @@ export class SignalDispatch {
     const roots = this.ownerRootsForJob(job);
     const ownerResults: { readonly rootPid: number; readonly result: OwnerSignalResult }[] = [];
     const published = new Set<number>();
-    for (const rootPid of roots) {
-      const result = await this.signalOwnerJob(rootPid, job, sig);
-      if (!result) return;
-      ownerResults.push({ rootPid, result });
-      for (const pid of result.pids) published.add(pid);
-    }
-    if (this.host.suspended()) return;
-    const direct = this.directJobTargets(job, published, reserved);
-    for (const target of direct) {
-      this.publishDirectJobTarget(target.signals, sig);
-      published.add(target.pid);
+    const releaseHold = roots.length > 0 ? this.host.holdJobObservation(job) : undefined;
+    let shouldWake = false;
+    try {
+      for (const rootPid of roots) {
+        const result = await this.signalOwnerJob(rootPid, job, sig);
+        if (!result) return;
+        ownerResults.push({ rootPid, result });
+        for (const pid of result.pids) published.add(pid);
+      }
+      if (this.host.suspended()) return;
+      const direct = this.directJobTargets(job, published, reserved);
+      for (const target of direct) {
+        this.publishDirectJobTarget(target.signals, sig);
+        published.add(target.pid);
+      }
+      shouldWake = roots.length > 0 || direct.length > 0;
+    } finally {
+      releaseHold?.();
+      if (releaseHold && !this.host.suspended()) this.runOptional(() => this.host.pumpAndWatch());
     }
     for (const { rootPid, result } of ownerResults) this.revokeOwnerResult(result, rootPid);
-    const shouldWake = roots.length > 0 || direct.length > 0;
     if (!requireSupervisor) return this.finishManagedJob(published, sig, shouldWake);
     if (shouldWake) this.runOptional(() => this.host.wake());
     const supervisor = await this.host.ready();
@@ -261,10 +269,9 @@ export class SignalDispatch {
     signal: number,
     failures: unknown[],
   ): void {
+    const recordFailure = (error: unknown) => failures.push(error);
     for (const pid of pids) {
-      this.runRequired(() => {
-        if (supervisor.get(pid)) supervisor.observeSignal(pid, signal);
-      }, failures);
+      this.runRequired(() => supervisor.observeSignal(pid, signal, recordFailure), failures);
     }
   }
   private runRequired(step: () => void, failures: unknown[]): void {

@@ -188,6 +188,7 @@ export class WorkerProcessBroker {
   private admission: Promise<void> = Promise.resolve();
   /** Owner-committed spawns from receipt to settlement, including their rejection cleanup. */
   private readonly spawning = new Set<Promise<void>>();
+  private readonly heldJobs = new Map<number, number>();
   private readonly accesses = new WorkerExecutableAccess({
     active: (sender) => !this.disposed && this.get(sender.pid) !== undefined,
     check: async (sender, path, cwd, active, onCancel) => {
@@ -896,6 +897,18 @@ export class WorkerProcessBroker {
         supervisor.registerCurrentImageRevocation(pid, () => resource.revoke!());
     }
   }
+  /** Defers pump observation for `job` while a mixed-target job signal is being published. */
+  holdJobObservation(job: number): () => void {
+    this.heldJobs.set(job, (this.heldJobs.get(job) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.heldJobs.get(job) ?? 0) - 1;
+      if (next > 0) this.heldJobs.set(job, next);
+      else this.heldJobs.delete(job);
+    };
+  }
   /** Deterministic host pump, also useful when the embedding owns a single relay loop. */
   pump(): void {
     this.options.pumpPipes?.();
@@ -910,13 +923,15 @@ export class WorkerProcessBroker {
         if (local && lifetime !== undefined) local.lifetimeState = sharedLifetimeState(lifetime);
       }
     }
-    for (const job of Array.from(supervisor.table.jobValues()))
+    for (const job of Array.from(supervisor.table.jobValues())) {
+      if (this.heldJobs.has(job.id)) continue;
       supervisor.reconcileCollectedJob(job.id);
+    }
     for (const [pid, transport] of this.transports) {
       const record = supervisor.get(pid);
       try {
         const state = workerProcessState(transport);
-        if (!record || record.result) continue;
+        if (!record || record.result || this.heldJobs.has(record.job)) continue;
         observeSharedOutcome(supervisor, pid, state.signals);
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;
@@ -1141,6 +1156,7 @@ export class WorkerProcessBroker {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.heldJobs.clear();
     this.accesses.dispose();
     const cleanup = new Map<number, { complete: boolean }>();
     for (const [pid, transport] of this.transports) {

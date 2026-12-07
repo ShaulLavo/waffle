@@ -255,6 +255,7 @@ export class BrowserProcessBroker {
       suspended: () => this.suspended,
       ready: () => this.ready(),
       supervisor: () => this.supervisor,
+      holdJobObservation: (job) => this.transport.holdJobObservation(job),
       revoke: (pid, directoryId) => this.revokeRuntimeProcess(pid, directoryId),
       wake: () => this.wake(),
       pumpAndWatch: () => this.retireAndWatch(),

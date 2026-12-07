@@ -7,7 +7,6 @@ import {
   probeDirectoryLogicalPid,
   probeDirectoryProcess,
 } from "./directory.js";
-import { allocateSharedControl } from "../memory/control.ts";
 import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
   ExecutableFormatError,
@@ -15,9 +14,9 @@ import {
   startFailure,
   startFailureErrno,
 } from "./start-failure.js";
-import { ProcessRetirement, type ProcessRetirementOptions } from "./process-retirement.js";
+import { ProcessRetirement } from "./process-retirement.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
-import { TaggedCells, type ControlCells, controlLoad } from "./control.js";
+import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
   defaultSignalTerminates,
@@ -27,13 +26,18 @@ import {
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import type { ResolvedExecutable } from "./registry.js";
 import {
-  DescriptorTable,
-  MAX_DESCRIPTOR,
-  OpenDescription,
-  type Descriptor,
-} from "../core/descriptors.js";
-import { ExecutableRegistry, type ResolvedExecutable } from "./registry.js";
+  checkInheritedDescriptor,
+  inheritSpawnDescriptors,
+  isMissingRecordError,
+  signalWord,
+  snapshot,
+  validFd,
+  type RootProcessOptions,
+  type SupervisorOptions,
+} from "./supervisor-helpers.js";
 import {
   ProcessTable,
   type ProcessJob,
@@ -62,7 +66,6 @@ import {
   checkedCgroup,
   ownCgroup,
   checkedProcessCwd,
-  snapshotSpawnWorker,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
@@ -70,17 +73,16 @@ import {
   type ProcessKind,
   type LogicalProcessIdentity,
   type ChildExitEvent,
-  type ProcessContext,
   type ProcessLifecycle,
-  type CommandProcessContext,
   type ProcessExit,
-  type DescriptorBinding,
   type ProcessHandle,
   type SpawnRequest,
   type ExecRequest,
   type SpawnReservation,
   type SharedJobIdentity,
 } from "./types.js";
+
+export type { RootProcessOptions, SupervisorOptions };
 
 interface AccessRequest {
   result?: number;
@@ -89,119 +91,6 @@ interface AccessRequest {
 interface ProcessAccesses {
   next: number;
   requests: Map<number, AccessRequest>;
-}
-
-export interface SupervisorOptions extends ProcessRetirementOptions {
-  registry: ExecutableRegistry;
-  launch(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  launchCommand?(context: CommandProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  table?: ProcessTable;
-  /** The image owner joins its exact accepted adapter handle and native resources before release. */
-  stopImage?(pid: number, generation: number, active: () => boolean): Promise<void>;
-  /** Synchronous owner transition after full resolution, before irreversible signal reset. */
-  commitReplacement?(
-    pid: number,
-    generation: number,
-    resolved: ResolvedExecutable,
-  ): { rollback(): void } | undefined;
-  /** Owner-serialized exec-commit for a fenced generation; resolves to fatal signal or 0. */
-  commitExec?(pid: number, generation: number): Promise<number>;
-  /** Owner-serialized catchable signal delivery for a managed directory-backed process. */
-  deliverSignal?(pid: number, signal: number): void;
-  /** Owner-serialized job-wide signal delivery (including SIGKILL) for a directory-backed job. */
-  deliverJobSignal?(jobId: number, signal: number): void;
-  replacementFailed?(pid: number, error: unknown): void;
-  staleImage?(pid: number, generation: number): void;
-  /** Cleanup failures are diagnostics, never a reason to leave peers blocked or skip teardown. */
-  onError?(error: unknown): void;
-  /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */
-  assertProgramsCoherent?(): void;
-}
-export interface RootProcessOptions extends SpawnReservation {
-  /** Initial root cwd; omitted roots explicitly start at /. */
-  cwd?: string;
-  descriptors?: DescriptorTable;
-  foreground?: boolean;
-}
-function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
-  const word =
-    source instanceof TaggedCells || isInt32Array(source)
-      ? source
-      : new Int32Array(source ?? allocateSharedControl(4));
-  if (!isSharedArrayBuffer(word.buffer) || word.length !== 1)
-    throw new TypeError("signal word must be one shared int32");
-  return word;
-}
-function validFd(fd: number): boolean {
-  return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR;
-}
-function snapshot(
-  spec: SpawnRequest,
-  selection: Pick<SpawnRequest, "job" | "jobLifetime">,
-): Readonly<SpawnRequest> {
-  // Own all mutable request data before returning to the guest's synchronous spawn call.
-  return {
-    executable: spec.executable,
-    processKind: checkedProcessKind(spec.processKind),
-    argv: spec.argv.slice(),
-    env: { ...spec.env },
-    cwd: checkedProcessCwd(spec.cwd),
-    job: selection.job,
-    ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
-    fds: spec.fds.map((binding) => ({ ...binding })),
-    ...snapshotSpawnWorker(spec.worker),
-  };
-}
-
-function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
-  const source = table.get(fd);
-  if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === "socket")
-    throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
-}
-
-function descriptorForProcess(
-  source: Descriptor,
-  pid: number,
-  revocations: Set<() => void>,
-): Descriptor {
-  const resource = source.resource;
-  if ((resource.kind !== "pipe" && resource.kind !== "terminal") || !resource.forProcess)
-    return source;
-  const owned = resource.forProcess(pid);
-  const target =
-    owned === resource
-      ? source
-      : {
-          ...source,
-          resource: owned,
-          description: new OpenDescription(owned, () => owned.close?.()),
-        };
-  if (owned.revoke) revocations.add(() => owned.revoke!());
-  return target;
-}
-
-function inheritSpawnDescriptors(
-  pid: number,
-  bindings: readonly DescriptorBinding[],
-  parentDescriptors: DescriptorTable,
-  descriptors: DescriptorTable,
-  revocations: Set<() => void>,
-): void {
-  const inherited = new Map<OpenDescription, Descriptor>();
-  for (const binding of bindings) {
-    const source = parentDescriptors.get(binding.parent)!;
-    let target = inherited.get(source.description);
-    if (!target) {
-      target = descriptorForProcess(source, pid, revocations);
-      inherited.set(source.description, target);
-    }
-    descriptors.inherit(binding.child, {
-      ...target,
-      rightsBase: source.rightsBase,
-      rightsInheriting: source.rightsInheriting,
-    });
-  }
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
@@ -214,6 +103,7 @@ export class ProcessSupervisor {
   private readonly jobReapClaims = new Set<(job: number) => boolean>();
   private readonly retirement: ProcessRetirement;
   private disposed = false;
+  private syncErrorObserver?: (error: unknown) => void;
   private readonly accesses = new WeakMap<ProcessImage, ProcessAccesses>();
   constructor(options: SupervisorOptions) {
     this.options = options;
@@ -222,7 +112,9 @@ export class ProcessSupervisor {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
-        this.revokeImage(record.image);
+        this.revokeImage(record.image, (error) =>
+          this.retirement.recordRevocationFailure(record.pid, error),
+        );
         this.disposeDescriptors(record.image.descriptors, onError);
       },
       jobIsEmpty: (job) => this.jobIsEmpty(job, true),
@@ -1250,10 +1142,10 @@ export class ProcessSupervisor {
       image.revocations.delete(hook);
     };
   }
-  private revokeImage(image: ProcessImage): void {
+  private revokeImage(image: ProcessImage, onError?: (error: unknown) => void): void {
     const hooks = Array.from(image.revocations);
     image.revocations.clear();
-    for (const hook of hooks) this.safely(hook);
+    for (const hook of hooks) this.safely(hook, onError);
   }
   private launchExecutable(
     context: ProcessLifecycle,
@@ -1343,15 +1235,40 @@ export class ProcessSupervisor {
   /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
    */
-  observeSignal(pid: number, signal: number): void {
+  observeSignal(pid: number, signal: number, onError?: (error: unknown) => void): void {
     checkedSignalNumber(signal);
-    const record = this.table.require(pid);
-    if (record.result) return;
+    const record = this.table.get(pid);
+    if (!record) {
+      if (!onError) this.table.require(pid);
+      const prior = this.retirement.revocationFailure(pid);
+      if (prior !== undefined) onError?.(prior);
+      return;
+    }
+    if (record.result) {
+      const prior = this.retirement.revocationFailure(pid);
+      if (prior !== undefined) onError?.(prior);
+      return;
+    }
     const requested = controlLoad(record.requestedSignal, 0);
     if (requested === Signal.SIGKILL) this.recordKill(record);
     else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
-    if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
+    if (record.signal !== Signal.SIGKILL && !readOutcome(record.outcome)) return;
+    if (!onError) return this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+    let observed = false;
+    const previous = this.syncErrorObserver;
+    this.syncErrorObserver = (error) => {
+      observed = true;
+      onError(error);
+    };
+    try {
       this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+    } finally {
+      this.syncErrorObserver = previous;
+    }
+    if (!observed) {
+      const prior = this.retirement.revocationFailure(pid);
+      if (prior !== undefined) onError(prior);
+    }
   }
   private recordKill(record: ProcessRecord): void {
     this.recordSignal(record, Signal.SIGKILL);
@@ -1559,25 +1476,23 @@ export class ProcessSupervisor {
       else this.report(error);
     }
   }
-  private safely(operation: () => void): void {
+  private safely(operation: () => void, onError?: (error: unknown) => void): void {
     try {
       operation();
     } catch (error) {
+      onError?.(error);
       this.report(error);
     }
   }
   private report(error: unknown): void {
+    if (this.syncErrorObserver) {
+      this.syncErrorObserver(error);
+      return;
+    }
     try {
       this.options.onError?.(error);
     } catch {
       /* diagnostics must not break teardown */
     }
   }
-}
-
-function isMissingRecordError(error: unknown): boolean {
-  return (
-    error instanceof ProcessError &&
-    (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
-  );
 }
