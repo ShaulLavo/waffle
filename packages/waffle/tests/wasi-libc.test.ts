@@ -1,5 +1,5 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { Wasi } from "../core/wasi.ts";
 import { installLibcProfile } from "../core/wasi/libc-profile.ts";
@@ -21,7 +21,7 @@ import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
 import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

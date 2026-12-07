@@ -4,7 +4,7 @@ import {
   CONTROL_GRANT_BYTES,
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import {
   realGlobalWorker,
@@ -34,7 +34,7 @@ import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
 /** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
 function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {

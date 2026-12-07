@@ -1,14 +1,16 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   body,
   decode,
   encode,
   handle,
   head,
-  pair,
+  loopbackFetchPairs,
   type Peer,
   response,
 } from "./loopback-fetch-fixture.js";
+
+const pair = loopbackFetchPairs(afterEach);
 
 /** The error record the guest reads for a failed fetch handle. */
 async function guestError(client: Peer, id: number): Promise<unknown> {

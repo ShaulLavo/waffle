@@ -1,4 +1,4 @@
-import { expect, test, spyOn } from "bun:test";
+import { afterEach, expect, test, spyOn } from "bun:test";
 import {
   onAbandonedTest,
   realGlobalWorker,
@@ -114,7 +114,7 @@ const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
 function deferred() {
   return Promise.withResolvers<void>();
 }
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 async function until(check: () => boolean): Promise<void> {
   const deadline = performance.now() + 2000;

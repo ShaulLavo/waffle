@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { gzipSync, deflateSync, brotliCompressSync, zstdCompressSync } from "node:zlib";
 import {
   body,
@@ -6,10 +6,12 @@ import {
   encode,
   handle,
   head,
-  pair,
+  loopbackFetchPairs,
   settled,
   response,
 } from "./loopback-fetch-fixture.js";
+
+const pair = loopbackFetchPairs(afterEach);
 
 function compressedResponse(encoding: string, bytes: Uint8Array) {
   const headers = encode(

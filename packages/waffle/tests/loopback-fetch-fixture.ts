@@ -1,16 +1,25 @@
-import { afterEach, expect } from "bun:test";
+import { expect, type afterEach } from "bun:test";
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper.js";
 import { AGAIN } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
 import type { FetchCommand, FetchMessage } from "./loopback-fetch-worker.js";
 
-const teardown = new Set<() => void>();
-afterEach(() => {
-  for (const close of teardown) close();
-});
 export const encode = (text: string) => new TextEncoder().encode(text);
 export const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+/**
+ * Loopback fetch pairs for one test file. Call once at the top of the file: every pair's Workers,
+ * helpers and namespace close after each test. Bun loads this module once per process, so a hook
+ * registered as it loads would run only in the first test file that imports it.
+ */
+export function loopbackFetchPairs(register: typeof afterEach) {
+  const teardown = new Set<() => void>();
+  register(() => {
+    for (const close of teardown) close();
+  });
+  return (fetchRequest?: NetFetch, host?: string) => pair(teardown, fetchRequest, host);
+}
 function peer(
+  teardown: Set<() => void>,
   namespace: NetNamespace,
   fetchRequest: NetFetch = async () => {
     throw Error("Outbound denied");
@@ -112,10 +121,10 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-export async function pair(fetchRequest?: NetFetch, host?: string) {
+async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch, host?: string) {
   const namespace = await NetNamespace.create();
-  const server = peer(namespace);
-  const client = peer(namespace, fetchRequest);
+  const server = peer(teardown, namespace);
+  const client = peer(teardown, namespace, fetchRequest);
   const closeNamespace = () => {
     teardown.delete(closeNamespace);
     namespace.dispose();

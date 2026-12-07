@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   onAbandonedTest,
   realGlobalWorker,
@@ -7,7 +7,7 @@ import {
 } from "./helpers/test-worker.js";
 import { browserStaleCellClone } from "./process-cell-clone-browser.ts";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 const workers: Worker[] = [];
 class CellCloneWorker extends realGlobalWorker {
   constructor(url: string | URL, options?: WorkerOptions) {

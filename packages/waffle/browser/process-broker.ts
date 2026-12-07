@@ -10,6 +10,7 @@ import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
+import { reportWithCauses } from "../core/control/error-causes.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
@@ -1582,7 +1583,7 @@ export class BrowserProcessBroker {
   private report(error: unknown): void {
     try {
       if (this.options.onError) this.options.onError(error);
-      else console.error("runtime: process controller failed", error);
+      else reportWithCauses("runtime: process controller failed", error);
     } catch {
       /* Diagnostics must not interrupt consumer fencing or cleanup. */
     }

@@ -47,7 +47,7 @@ import { inProcessOwner } from "./owner-page-helpers.js";
 import { guestRequest, ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {

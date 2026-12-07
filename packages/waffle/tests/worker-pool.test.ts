@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 let workers: FakeWorker[];
 let pool: ReadyWorkerPool;
 let rejectConstruction = false;

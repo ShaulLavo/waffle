@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +14,7 @@ import {
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const testWorkerHelperUrl = new URL("./helpers/test-worker.ts", import.meta.url).href;
 const globalWorkerHelperUrl = new URL("./helpers/global-worker.ts", import.meta.url).href;
@@ -77,7 +77,7 @@ async function runBunEval(script: string): Promise<{
 
 test("after an abandoned swap on timeout, the next test gets the real Worker and stale restore is a no-op", async () => {
   const result = await runTempBunTest(`
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   onAbandonedTest,
   realGlobalWorker,
@@ -85,7 +85,7 @@ import {
   useGlobalWorkerRestore,
 } from ${JSON.stringify(testWorkerHelperUrl)};
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 class FakeA {}
 class FakeB {}
@@ -131,14 +131,14 @@ test("recovers real Worker and ignores stale restore", () => {
 
 test("after an abandoned defineProperty swap, the next test gets the real writable Worker", async () => {
   const result = await runTempBunTest(`
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   realGlobalWorker,
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from ${JSON.stringify(testWorkerHelperUrl)};
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 class FakeDefined {}
 
@@ -280,7 +280,7 @@ test("hung cleanup hits step cap without skipping older callbacks or Worker rest
 
 test("four hung cleanups still finish inside Bun's afterEach timeout and run the oldest cleanup", async () => {
   const result = await runTempBunTest(`
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   onAbandonedTest,
   realGlobalWorker,
@@ -288,7 +288,7 @@ import {
   useGlobalWorkerRestore,
 } from ${JSON.stringify(testWorkerHelperUrl)};
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 class FakeFourHung {}
 let oldestRan = false;
