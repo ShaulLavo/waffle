@@ -120,6 +120,7 @@ type Read = { text: string } | { error: unknown };
 async function drainToCallback(
   stream: ReadableStream<Uint8Array>,
   onChunk: (chunk: Uint8Array) => void,
+  onError?: () => void,
 ): Promise<Read> {
   const reader = stream.getReader();
   try {
@@ -129,6 +130,8 @@ async function drainToCallback(
       if (value.byteLength > 0) onChunk(value);
     }
   } catch (error) {
+    onError?.();
+    await reader.cancel().catch(() => undefined);
     return { error };
   } finally {
     reader.releaseLock();
@@ -139,9 +142,10 @@ async function drainToCallback(
 function read(
   stream: ReadableStream<Uint8Array> | undefined,
   onChunk?: (chunk: Uint8Array) => void,
+  onError?: () => void,
 ): Promise<Read> {
   if (!stream) return Promise.resolve({ text: "" });
-  if (onChunk) return drainToCallback(stream, onChunk);
+  if (onChunk) return drainToCallback(stream, onChunk, onError);
   return new Response(stream).text().then(
     (text) => ({ text }),
     (error: unknown) => ({ error }),
@@ -215,18 +219,10 @@ export function startOwned(command: readonly string[], options: OwnedOptions): O
     stdout: pipe ? "pipe" : "inherit",
     stderr: pipe ? "pipe" : "inherit",
   });
-  const stdout = read(
-    pipe ? (child.stdout as ReadableStream<Uint8Array>) : undefined,
-    options.onStdout,
-  );
-  const stderr = read(
-    pipe ? (child.stderr as ReadableStream<Uint8Array>) : undefined,
-    options.onStderr,
-  );
   return {
     pid: child.pid,
     exited: child.exited,
-    result: settle(child, { pid: child.pid, token, variable, group }, options, stdout, stderr),
+    result: settle(child, { pid: child.pid, token, variable, group }, options, pipe),
   };
 }
 
@@ -234,8 +230,7 @@ async function settle(
   child: Bun.Subprocess,
   owned: Owned,
   options: OwnedOptions,
-  stdout: Promise<Read>,
-  stderr: Promise<Read>,
+  pipe: boolean,
 ): Promise<OwnedResult> {
   let stopped = false;
   let timedOut = false;
@@ -258,6 +253,16 @@ async function settle(
       escalation = setTimeout(lost.resolve, RETIRE_MS, undefined);
     }, TERM_GRACE_MS);
   };
+  const stdout = read(
+    pipe ? (child.stdout as ReadableStream<Uint8Array>) : undefined,
+    options.onStdout,
+    stop,
+  );
+  const stderr = read(
+    pipe ? (child.stderr as ReadableStream<Uint8Array>) : undefined,
+    options.onStderr,
+    stop,
+  );
   const expire = () => {
     if (stopped || finished) return;
     timedOut = true;

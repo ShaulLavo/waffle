@@ -22,6 +22,9 @@ export interface QualityStep {
 }
 
 type WritableLike = Pick<NodeJS.WriteStream, "write"> & {
+  readonly destroyed?: boolean;
+  readonly writableEnded?: boolean;
+  readonly errored?: unknown;
   once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
@@ -282,19 +285,37 @@ function removeListener(
   else target.removeListener?.(event, listener);
 }
 
-async function writeWithBackpressure(target: WritableLike, chunk: Uint8Array): Promise<void> {
-  if (target.write(chunk) || typeof target.once !== "function") return;
-  const ready = Promise.withResolvers<void>();
-  const finish = (): void => {
-    removeListener(target, "drain", finish);
-    removeListener(target, "close", finish);
-    removeListener(target, "error", finish);
-    ready.resolve();
+function isTerminalStream(target: WritableLike): boolean {
+  return Boolean(target.destroyed || target.writableEnded || target.errored);
+}
+
+async function writeWithBackpressure(
+  target: WritableLike,
+  chunk: Uint8Array,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted || isTerminalStream(target)) return false;
+  if (target.write(chunk)) return true;
+  if (isTerminalStream(target)) return false;
+  if (typeof target.once !== "function") return true;
+  const ready = Promise.withResolvers<boolean>();
+  const finish = (canContinue: boolean): void => {
+    removeListener(target, "drain", onDrain);
+    removeListener(target, "close", onStop);
+    removeListener(target, "error", onStop);
+    signal.removeEventListener("abort", onStop);
+    ready.resolve(canContinue);
   };
-  target.once("drain", finish);
-  target.once("close", finish);
-  target.once("error", finish);
-  await ready.promise;
+  const onDrain = (): void => finish(true);
+  const onStop = (): void => finish(false);
+  target.once("drain", onDrain);
+  target.once("close", onStop);
+  target.once("error", onStop);
+  signal.addEventListener("abort", onStop, { once: true });
+  if (signal.aborted || isTerminalStream(target)) {
+    finish(false);
+  }
+  return ready.promise;
 }
 
 async function pumpFrame(
@@ -302,13 +323,14 @@ async function pumpFrame(
   target: WritableLike,
   length: number,
   scratch: Uint8Array,
+  signal: AbortSignal,
 ): Promise<boolean> {
   let remaining = length;
   while (remaining > 0) {
     const slice = scratch.subarray(0, Math.min(remaining, scratch.byteLength));
     const readBytes = readExact(readFd, slice);
     if (readBytes === 0) return false;
-    await writeWithBackpressure(target, slice.slice(0, readBytes));
+    if (!(await writeWithBackpressure(target, slice.slice(0, readBytes), signal))) return false;
     remaining -= readBytes;
   }
   return true;
@@ -353,7 +375,7 @@ class SpoolOutput {
     this.fd = undefined;
   }
 
-  async flushTo(stdout: WritableLike, stderr: WritableLike): Promise<void> {
+  async flushTo(stdout: WritableLike, stderr: WritableLike, signal: AbortSignal): Promise<void> {
     this.close();
     if (!this.hasData) return;
     const readFd = openSync(this.path, "r");
@@ -362,10 +384,11 @@ class SpoolOutput {
     const scratch = new Uint8Array(SPOOL_READ_CHUNK_BYTES);
     try {
       for (;;) {
+        if (signal.aborted) break;
         const readHeader = readExact(readFd, header);
         if (readHeader < 5) break;
         const target = header[0] === STREAM_STDOUT ? stdout : stderr;
-        if (!(await pumpFrame(readFd, target, view.getUint32(1, false), scratch))) break;
+        if (!(await pumpFrame(readFd, target, view.getUint32(1, false), scratch, signal))) break;
       }
     } finally {
       closeSync(readFd);
@@ -400,8 +423,9 @@ async function spawnStep(
     return 1;
   }
   if (signal.aborted) return 1;
+  let owned;
   try {
-    const owned = startOwned(step.command, {
+    owned = startOwned(step.command, {
       cwd: options.cwd,
       env: stepEnv(step, options.env),
       output: "pipe",
@@ -416,21 +440,8 @@ async function spawnStep(
         capture?.pushStderr(chunk);
       },
     });
-    // Close Phase 1 admission as soon as the leader exits nonzero, even while descendants retire.
-    void owned.exited.then(
-      (code) => {
-        if (code !== 0) onFailure();
-      },
-      () => onFailure(),
-    );
-    const result = await owned.result;
-    capture?.flush();
-    const exitCode = result.stopped ? 1 : result.exitCode;
-    if (exitCode !== 0) onFailure();
-    return exitCode;
   } catch (error) {
     onFailure();
-    if (error instanceof CommandCleanupError) throw error;
     if (signal.aborted) {
       capture?.flush();
       return 1;
@@ -441,6 +452,23 @@ async function spawnStep(
     capture?.pushError(detail);
     capture?.flush();
     return 1;
+  }
+  // Close Phase 1 admission as soon as the leader exits nonzero, even while descendants retire.
+  void owned.exited.then(
+    (code) => {
+      if (code !== 0) onFailure();
+    },
+    () => onFailure(),
+  );
+  try {
+    const result = await owned.result;
+    capture?.flush();
+    const exitCode = result.stopped ? 1 : result.exitCode;
+    if (exitCode !== 0) onFailure();
+    return exitCode;
+  } catch (error) {
+    onFailure();
+    throw error;
   }
 }
 
@@ -635,15 +663,24 @@ async function runPhase(
   let failed = false;
 
   let flushChain: Promise<void> = Promise.resolve();
+  let flushError: unknown;
+  let hasFlushError = false;
+  const recordFlushError = (error: unknown): void => {
+    if (!hasFlushError) {
+      hasFlushError = true;
+      flushError = error;
+    }
+    failed = true;
+  };
   const drainReady = async (): Promise<void> => {
-    while (nextFlush < outcomes.length && outcomes[nextFlush] !== undefined) {
+    while (!hasFlushError && nextFlush < outcomes.length && outcomes[nextFlush] !== undefined) {
       const target = outcomes[nextFlush]!;
       nextFlush += 1;
-      await target.spool?.flushTo(options.stdout, options.stderr);
+      await target.spool?.flushTo(options.stdout, options.stderr, signal);
     }
   };
   const scheduleFlush = (): Promise<void> => {
-    flushChain = flushChain.then(drainReady);
+    flushChain = flushChain.then(drainReady).catch(recordFlushError);
     return flushChain;
   };
 
@@ -664,11 +701,14 @@ async function runPhase(
   try {
     const settled = await Promise.allSettled(Array.from({ length: limit }, () => worker()));
     await flushChain;
-    for (let index = nextFlush; index < outcomes.length; index += 1) {
-      await outcomes[index]?.spool?.flushTo(options.stdout, options.stderr);
+    for (let index = nextFlush; !hasFlushError && index < outcomes.length; index += 1) {
+      await outcomes[index]?.spool
+        ?.flushTo(options.stdout, options.stderr, signal)
+        .catch(recordFlushError);
     }
     const workerError = firstWorkerError(settled);
     if (workerError !== undefined) throw workerError;
+    if (hasFlushError) throw flushError;
     const firstFailure = outcomes.find(
       (outcome) => outcome !== undefined && outcome.exitCode !== 0,
     );

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -833,23 +834,20 @@ test("phase 1 closes admission on nonzero leader exit even while a descendant is
   }
 }, 20_000);
 
-test("spool replay respects destination backpressure without queuing the full transcript in memory", async () => {
+test("spool replay respects destination backpressure, verifies exact digest, and handles closed/throwing sinks and callback errors", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-backpressure-"));
   const tempRoot = join(scratch, "tmp");
   try {
     mkdirSync(tempRoot, { recursive: true });
     let maxBuffered = 0;
     let totalBytes = 0;
-    let sawB = false;
-    let orderValid = true;
+    const digest = createHash("sha256");
     const slowOut = new Writable({
       highWaterMark: 8 * 1024,
       write(chunk: Uint8Array, _encoding, callback) {
         maxBuffered = Math.max(maxBuffered, slowOut.writableLength);
         totalBytes += chunk.byteLength;
-        const first = chunk[0];
-        if (first === 66) sawB = true;
-        if (first === 65 && sawB) orderValid = false;
+        digest.update(chunk);
         setTimeout(callback, 1);
       },
     });
@@ -883,12 +881,113 @@ test("spool replay respects destination backpressure without queuing the full tr
     slowOut.end(() => ended.resolve());
     await ended.promise;
 
+    const expectedHash = createHash("sha256")
+      .update("A".repeat(16 * 65536))
+      .update("B".repeat(16 * 65536))
+      .digest("hex");
     expect(exitCode).toBe(0);
     expect(totalBytes).toBe(2 * 16 * 65536);
-    expect(orderValid).toBe(true);
+    expect(digest.digest("hex")).toBe(expectedHash);
     // Replay pauses on `write() === false`, so queued bytes stay near one 64 KiB read chunk instead of 2 MiB.
     expect(maxBuffered).toBeLessThan(256 * 1024);
     expect(readdirSync(tempRoot)).toEqual([]);
+
+    // Destroying the destination Writable on its first write must settle promptly and remove spools.
+    const destroyedOut = new Writable({
+      highWaterMark: 1024,
+      write(_chunk, _encoding, callback) {
+        this.destroy();
+        callback();
+      },
+    });
+    const closedExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+      concurrency: 2,
+      stdout: destroyedOut,
+      stderr: sink().stream,
+      steps: [
+        {
+          gate: "emit-c",
+          command: [process.execPath, "-e", emitBlock("C")],
+          standardsNative: true,
+        },
+        {
+          gate: "emit-d",
+          command: [process.execPath, "-e", emitBlock("D")],
+          standardsNative: true,
+        },
+      ],
+    });
+    expect(closedExit).toBe(0);
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    // A throwing replay writer must NOT trigger an unhandledRejection while a peer gate is running.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const writeFailure = new Error("destination write failed");
+    const peerDone = join(scratch, "peer-done.txt");
+    let caughtReplay: unknown;
+    try {
+      caughtReplay = await captureError(
+        runQualitySteps({
+          cwd: packageRoot,
+          env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+          concurrency: 2,
+          stdout: {
+            write() {
+              throw writeFailure;
+            },
+          },
+          stderr: sink().stream,
+          steps: [
+            {
+              gate: "fast-writer",
+              command: [process.execPath, "-e", 'console.log("trigger-replay");'],
+              standardsNative: true,
+            },
+            {
+              gate: "slower-peer",
+              command: [
+                process.execPath,
+                "-e",
+                `import { writeFileSync } from "node:fs"; await Bun.sleep(120); writeFileSync(${JSON.stringify(peerDone)}, "done");`,
+              ],
+              standardsNative: true,
+            },
+          ],
+        }),
+      );
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+    expect(caughtReplay).toBe(writeFailure);
+    expect(unhandled).toEqual([]);
+    expect(existsSync(peerDone)).toBe(true);
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    // A stream callback exception (e.g. ENOSPC writing to spool) must stop and retire a noisy child promptly.
+    const callbackError = new Error("simulated ENOSPC");
+    const noisyChild = startOwned(
+      [
+        process.execPath,
+        "-e",
+        'const b = "X".repeat(65536); for (let i = 0; i < 64; i += 1) process.stdout.write(b);',
+      ],
+      {
+        cwd: packageRoot,
+        output: "pipe",
+        timeoutMs: 15_000,
+        onStdout: () => {
+          throw callbackError;
+        },
+      },
+    );
+    const caughtCallback = await captureError(noisyChild.result);
+    expect(caughtCallback).toBe(callbackError);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
