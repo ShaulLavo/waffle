@@ -65,9 +65,8 @@ The current request, cwd, descriptors and handle live on `ProcessRecord.image`; 
 
 `reserveSpawn` synchronously snapshots argv/env/cwd and retains descriptor bindings (including
 nonstandard fds); `start` asynchronously resolves the module and launches the worker. `spawn`
-combines them without waiting. `FirstSpawnStub` from `./proc/stub` reserves before returning and
-shares a single delayed activation promise. `ProcessIdentityAllocator` supplies monotonic ids in
-shared memory so a blocked guest can reserve its pid before the page imports the service.
+combines them without waiting. `ProcessIdentityAllocator` supplies monotonic ids in shared
+memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with
 `ENOENT` or `EACCES`, separate from ordinary exits. Process outcomes preserve typed startup

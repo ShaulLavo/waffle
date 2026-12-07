@@ -35,8 +35,6 @@ export { ProcessTable } from "./table.js";
 export type { ProcessRecord, ProcessJob } from "./table.js";
 export { ProcessSupervisor } from "./supervisor.js";
 export type { SupervisorOptions, RootProcessOptions } from "./supervisor.js";
-export { FirstSpawnStub } from "./stub.js";
-export type { FirstSpawnOptions, ProcessStarter } from "./stub.js";
 export { Signal, ProcessError, ProcessErrno } from "./types.js";
 export type {
   ProcessSignal,
