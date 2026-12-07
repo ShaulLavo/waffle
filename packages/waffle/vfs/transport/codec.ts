@@ -1,6 +1,27 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { DirectoryEntry, EntryVersion, NodeKind, PathStat } from "../types.js";
-import { LANE_PAYLOAD_BYTES } from "./lane-layout.js";
+
+export interface GuestWatchEvent {
+  readonly type: "change" | "rename";
+  readonly id: string;
+  readonly name: string | null;
+}
+
+/** One watch's batch: a WATCH_READ reply, and the body of a WATCH_DRAIN entry. */
+export type SerializedGuestWatchBatch =
+  | { readonly kind: "events"; readonly events: readonly GuestWatchEvent[] }
+  | { readonly kind: "overflow"; readonly events: readonly [] }
+  | { readonly kind: "closed"; readonly events: readonly [] };
+
+/**
+ * One watch's batch in a WATCH_DRAIN reply, a JSON array of entries. Kind "read" carries no
+ * events: the watch's next event fits only a WATCH_READ reply of its own, so the caller reads that
+ * watch by id. A drain never discards an event that WATCH_READ can deliver.
+ */
+export type SerializedGuestWatchEntry = { readonly id: number } & (
+  | SerializedGuestWatchBatch
+  | { readonly kind: "read"; readonly events: readonly [] }
+);
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -202,20 +223,6 @@ export function decodeDirectoryEntries(src: Uint8Array): DirectoryEntry[] {
     out.push({ name, ino, kind });
   }
   return out;
-}
-
-/** Pack one or two raw byte paths into the 64 KiB lane payload. */
-export function packTwoPaths(
-  first: Uint8Array,
-  second: Uint8Array,
-  dst: Uint8Array,
-): { readonly primaryLen: number; readonly auxLen: number } {
-  if (first.byteLength + second.byteLength > LANE_PAYLOAD_BYTES) {
-    throw new VfsErrnoError(Errno.ENAMETOOLONG, "Combined paths exceed lane payload");
-  }
-  dst.set(first, 0);
-  dst.set(second, first.byteLength);
-  return { primaryLen: first.byteLength, auxLen: second.byteLength };
 }
 
 /**

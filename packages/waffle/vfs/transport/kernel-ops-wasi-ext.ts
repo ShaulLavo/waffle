@@ -4,18 +4,17 @@ import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { openNodeWatch } from "../node-watch.js";
 import type { InodeId, MountId, WatchBatch } from "../types.js";
+import type {
+  GuestWatchEvent,
+  SerializedGuestWatchBatch,
+  SerializedGuestWatchEntry,
+} from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { LANE_PAYLOAD_BYTES, StatFlagBit, VfsOpcode, wakeWatchWaiters } from "./lane-layout.js";
 
 const utf8Encoder = new TextEncoder();
 /** Unread events one guest watch holds before it reports overflow (the guest then ends it). */
 const MAX_QUEUED_WATCH_EVENTS = 128;
-
-interface GuestWatchEvent {
-  readonly type: "change" | "rename";
-  readonly id: string;
-  readonly name: string | null;
-}
 
 /**
  * The watches one consumer opened on one lane. Several watch tables can share a lane (two WASI
@@ -48,22 +47,6 @@ interface GuestWatchSub {
   /** A kernel-side end has been returned to the guest at least once. */
   endReported: boolean;
 }
-
-/** One watch's batch: a WATCH_READ reply, and the body of a WATCH_DRAIN entry. */
-export type SerializedGuestWatchBatch =
-  | { readonly kind: "events"; readonly events: readonly GuestWatchEvent[] }
-  | { readonly kind: "overflow"; readonly events: readonly [] }
-  | { readonly kind: "closed"; readonly events: readonly [] };
-
-/**
- * One watch's batch in a WATCH_DRAIN reply, a JSON array of entries. Kind "read" carries no
- * events: the watch's next event fits only a WATCH_READ reply of its own, so the caller reads that
- * watch by id. A drain never discards an event that WATCH_READ can deliver.
- */
-export type SerializedGuestWatchEntry = { readonly id: number } & (
-  | SerializedGuestWatchBatch
-  | { readonly kind: "read"; readonly events: readonly [] }
-);
 
 interface SerializedGuestWatchDrain {
   /** Ready watches remain that did not fit this reply. */
@@ -415,23 +398,15 @@ export async function dispatchWasiExtOp(
       return true;
     }
     case VfsOpcode.BIND_SOCKET_AT: {
-      const dirFd = Number(req.arg0);
-      const proc = host.processTable.requireProcess(pid);
-      const cwd =
-        dirFd >= 0 ? extractVfsDirRef(proc.fds.require(dirFd, FD_RIGHT_READ).ofd) : undefined;
-      const created = await host.engine.createSocketNode(req.payload, req.caller, cwd);
+      const created = await withSocketDirFd(host, pid, Number(req.arg0), (cwd) =>
+        host.engine.createSocketNode(req.payload, req.caller, cwd),
+      );
       host.finishOk(created.ino, 0);
       return true;
     }
     case VfsOpcode.CONNECT_SOCKET_AT: {
-      const dirFd = Number(req.arg0);
-      const proc = host.processTable.requireProcess(pid);
-      const cwd =
-        dirFd >= 0 ? extractVfsDirRef(proc.fds.require(dirFd, FD_RIGHT_READ).ofd) : undefined;
-      const resolved = await host.engine.resolveSocketNode(
-        encodeBytePath(req.payload),
-        req.caller,
-        cwd,
+      const resolved = await withSocketDirFd(host, pid, Number(req.arg0), (cwd) =>
+        host.engine.resolveSocketNode(encodeBytePath(req.payload), req.caller, cwd),
       );
       void (req.flags & StatFlagBit.ROOTED);
       host.finishOk(resolved.ino, 0);
@@ -439,6 +414,24 @@ export async function dispatchWasiExtOp(
     }
     default:
       return false;
+  }
+}
+
+async function withSocketDirFd<T>(
+  host: Phase2DispatchHost,
+  pid: number,
+  dirFd: number,
+  fn: (cwd: { readonly mountId: string; readonly dirIno: bigint } | undefined) => Promise<T>,
+): Promise<T> {
+  if (dirFd < 0) return host.processTable.withCwdRef(pid, fn);
+  const proc = host.processTable.requireProcess(pid);
+  const ofd = proc.fds.require(dirFd, FD_RIGHT_READ).ofd;
+  const dirRef = extractVfsDirRef(ofd);
+  ofd.pinIo();
+  try {
+    return await fn(dirRef);
+  } finally {
+    await ofd.unpinIo();
   }
 }
 

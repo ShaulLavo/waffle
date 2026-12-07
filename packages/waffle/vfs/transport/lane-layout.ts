@@ -77,9 +77,8 @@ export const DoorbellState = {
 } as const;
 
 export const VfsOpcode = {
-  STAT: 1,
+  // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
   FSTAT: 2,
-  OPEN: 3,
   CLOSE: 4,
   DUP: 5,
   READ: 6,
@@ -87,21 +86,11 @@ export const VfsOpcode = {
   WRITE: 8,
   PWRITE: 9,
   SEEK: 10,
-  TRUNCATE: 11,
+  // 11 (TRUNCATE) and 13–21 (MKDIR..SET_TIMES) and 25 (READDIR) were retired in favor of *_AT / READDIR_FD.
   FTRUNCATE: 12,
-  MKDIR: 13,
-  UNLINK: 14,
-  RMDIR: 15,
-  RENAME: 16,
-  LINK: 17,
-  SYMLINK: 18,
-  READLINK: 19,
-  CHMOD: 20,
-  SET_TIMES: 21,
   SYNC: 22,
   FLOCK: 23,
   FCNTL_LOCK: 24,
-  READDIR: 25,
   READ_FILE_FUSED: 26,
   // Phase 2 canonical semantics (K5-K9)
   DUP2: 27,
@@ -165,6 +154,11 @@ export const VfsOpcode = {
    * On success (`errno === 0`), `res` is `1n` when the resolved target is a directory, else `0n`.
    */
   ACCESS_AT: 71,
+  /**
+   * POSIX `fchdir`: change the active context's retained working directory to open directory
+   * descriptor `arg0`.
+   */
+  FCHDIR: 72,
 } as const;
 
 /**

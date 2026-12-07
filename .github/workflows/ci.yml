@@ -2400,7 +2400,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/libc-sysroot
-          key: ${{ runner.os }}-libc-sysroot-sdk34-${{ hashFiles('packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-libc-sysroot-receipted-v1-sdk34-${{ hashFiles('tools/program-build-tools.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
       - name: Test the wasm32 source sentinel with the pinned SDK
         if: needs.artifacts.outputs.libc_or_browser == 'true'
         env:
@@ -2761,6 +2761,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+      id-token: write
     steps:
       - name: Install verified standards publisher
         id: install-standards
@@ -2768,8 +2769,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.4"
-          STANDARDS_INTEGRITY: "sha512-9W6+ePuh17qWnT7QeQynInFicm/eycE0M0ZPmEcUwg7YG5gi05QwGW3yVRVYzCdBpLp1knx0oIaOJsZjF2+Lxg=="
+          STANDARDS_VERSION: "0.2.5"
+          STANDARDS_INTEGRITY: "sha512-z0BWOPKkVBPi97r1sgGY4aKWGEqJycXsHe3eDxJpX91UMalIVd2o7VTVEkt8JxatE4slKbxf6u/VFEjsmEqxfg=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"
@@ -2827,11 +2828,12 @@ jobs:
               skipped) return 0 ;;
               *) status="failed"; exit_code=1 ;;
             esac
-            timeout 15 node "$STANDARDS_CLI" report record \
+            timeout 15 env -u GITHUB_JOB -u GITHUB_RUN_ATTEMPT node "$STANDARDS_CLI" report record \
               --gate "$gate" \
               --status "$status" \
               --summary "$result" \
               --exit-code "$exit_code" \
+              --producer-job "$gate" \
               || echo "::warning::failed to record $gate ($result) in standards report"
           }
           record_job "artifacts" "$ARTIFACTS_RESULT"
@@ -2857,6 +2859,8 @@ jobs:
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          STANDARDS_INGEST_URL: ${{ vars.STANDARDS_INGEST_URL }}
+          STANDARDS_REPORT_SOURCE: workflow-rollup
         run: |
           set -euo pipefail
           any_cancelled=false

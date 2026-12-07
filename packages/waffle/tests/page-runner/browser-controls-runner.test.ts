@@ -91,7 +91,7 @@ async function temporary(run: (root: string) => Promise<void>) {
   }
 }
 
-test("browser controls retain default results after removing owned scratch", async () => {
+test.concurrent("browser controls retain default results after removing owned scratch", async () => {
   await temporary(async (root) => {
     const { code } = await invoke(root, ["chromium"]);
     expect(code).toBe(1);
@@ -104,7 +104,7 @@ test("browser controls retain default results after removing owned scratch", asy
   });
 });
 
-test("browser controls retain the process failure and original top-level exception", async () => {
+test.concurrent("browser controls retain the process failure and original top-level exception", async () => {
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const { code, stderr } = await invoke(root, ["unsupported", "--result", resultPath]);
@@ -119,7 +119,7 @@ test("browser controls retain the process failure and original top-level excepti
   });
 });
 
-test.skipIf(process.platform !== "linux")(
+test.concurrent.skipIf(process.platform !== "linux")(
   "CI results survive the outer browser supervisor's scratch teardown",
   async () => {
     await temporary(async (root) => {
@@ -177,7 +177,7 @@ async function synthetic(root: string, mode: string, stall?: Stall) {
   }
 }
 
-test("native capture bounds browser output and keeps launcher and control diagnostics", async () => {
+test.concurrent("native capture bounds browser output and keeps launcher and control diagnostics", async () => {
   await temporary(async (root) => {
     const { code, stderr } = await synthetic(root, "native-diagnostics");
     expect(code).toBe(0);
@@ -226,7 +226,7 @@ for (const [mode, expected] of [
   ["signal", 143],
   ["forwarded-signal", 1],
 ] as const) {
-  test(`passing control verdicts do not hide ${mode} process outcome`, () =>
+  test.concurrent(`passing control verdicts do not hide ${mode} process outcome`, () =>
     assertProcessOutcome(mode, expected));
 }
 
@@ -303,7 +303,7 @@ test.skipIf(process.platform !== "linux")(
   testCap(1, nestedFixtureCapMs),
 );
 
-test("failed control verdict and its original error remain blocking", async () => {
+test.concurrent("failed control verdict and its original error remain blocking", async () => {
   await temporary(async (root) => {
     const { code, summary } = await synthetic(root, "verdict-failure");
     expect(code).toBe(1);
@@ -339,7 +339,7 @@ async function superviseOnce(mode: string, resultPath: string) {
   }
 }
 
-test("a process spawn exception retains its original identity and a final report", async () => {
+test.concurrent("a process spawn exception retains its original identity and a final report", async () => {
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const { code, stdout, stderr } = await superviseOnce("spawn-failure", resultPath);
@@ -415,7 +415,7 @@ function orphanStderr(stall?: Stall): Promise<void> {
   });
 }
 
-test.skipIf(process.platform !== "linux")(
+test.concurrent.skipIf(process.platform !== "linux")(
   "a descendant-held stderr pipe cannot block final results and outer cleanup",
   () => orphanStderr(),
   supervisedCap(orphanSupervisorGraceMs),
@@ -486,7 +486,7 @@ test(
 );
 
 for (const signal of ["SIGINT", "SIGTERM"])
-  test(`retained control results cannot turn forwarded ${signal} into a negative pass`, async () => {
+  test.concurrent(`retained control results cannot turn forwarded ${signal} into a negative pass`, async () => {
     await temporary(async (root) => {
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;

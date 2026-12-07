@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
 ## Host filesystem writes
@@ -1639,6 +1639,9 @@ runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_l
   buf_ptr: u32, buf_len: u32) -> errno
 runtime_fs.path_access(dirfd: u32, path_ptr: u32, path_len: u32, amode: u32,
   lookupflags: u32) -> errno
+runtime_fs.chdir(path_ptr: u32, path_len: u32) -> errno
+runtime_fs.fchdir(fd: u32) -> errno
+runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
 ```
 
 The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
@@ -1696,6 +1699,17 @@ inheriting rights are checked (`RIGHT_FD_READDIR` for directories and `RIGHT_FD_
 non-directories on `R_OK`, `RIGHT_FD_WRITE` on `W_OK`, returning `EACCES` when absent). Because
 VFS runs before inheriting-rights attenuation, a read-only mount still reports `EROFS` even when
 `RIGHT_FD_WRITE` is absent.
+
+`chdir`, `fchdir` and `getcwd` manage the filesystem kernel's inode-pinned current working
+directory. `chdir` and `fchdir` require an open root (`/`) preopen carrying
+`RIGHT_PATH_FILESTAT_GET` (returning `ENOTCAPABLE` otherwise); `fchdir` also validates that `fd`
+is an open directory descriptor (`EBADF` / `ENOTDIR`). `getcwd` writes the reconstructed canonical
+UTF-8 path length into `used_ptr` (a little-endian u32), copies the path into `[buf_ptr, buf_ptr +
+length)` when `length <= capacity`, and returns `ERANGE` without writing buffer bytes when
+`capacity < length` (or `ENOENT` if the working directory has been unlinked). Relative Preview 1 and
+`runtime_fs` path calls carrying the reserved `dirfd = 0xfffffffe` (`AT_FDCWD`) resolve from the
+kernel working directory under the root (`/`) preopen's attenuated rights, failing with `EBADF`
+when no root preopen is open.
 
 ## Threaded program imports
 

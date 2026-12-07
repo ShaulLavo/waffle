@@ -111,7 +111,7 @@ diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/un
 index 3dee06b..2a2a94d 100644
 --- i/libc-top-half/musl/include/unistd.h
 +++ w/libc-top-half/musl/include/unistd.h
-@@ -145,17 +145,15 @@ int fexecve(int, char *const [], char *const []);
+@@ -143,17 +143,15 @@ int fexecve(int, char *const [], char *const []);
  #endif
  _Noreturn void _exit(int);
  

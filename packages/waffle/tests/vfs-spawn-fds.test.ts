@@ -403,7 +403,7 @@ test("an authority lane may only spawn and exit, and serves nothing after its fe
   const k = await kernel();
   const fd = await k.open("/f");
   const lane = await authorityLane(k);
-  expect(await rawRequest(lane.owner, VfsOpcode.STAT)).toMatchObject({ errno: Errno.EBADF });
+  expect(await rawRequest(lane.owner, VfsOpcode.STAT_AT)).toMatchObject({ errno: Errno.EBADF });
   await k.call({ type: "fenceSpawnLane", laneId: lane.tag });
   // The fence released the lane: the owner sees the loss before it publishes.
   await expect(lane.owner.spawnFds(PARENT, CHILD, [fd])).rejects.toMatchObject({

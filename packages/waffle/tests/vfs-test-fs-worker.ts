@@ -24,6 +24,7 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
+      readonly cwd?: string;
       readonly port: MessagePort;
     }
   | {
@@ -33,6 +34,7 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
+      readonly cwd?: string;
       readonly port: MessagePort;
     }
   | {
@@ -44,6 +46,7 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
+      readonly cwd?: string;
       readonly port: MessagePort;
       readonly reply: MessagePort;
     }
@@ -123,6 +126,10 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
       : [];
     const mode = msg.keptFds.length ? "adopt" : "create";
     const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
+    if (msg.cwd !== undefined) {
+      if (msg.cwd === "/") await processTable.resetCwdToRoot(msg.pid);
+      else await processTable.chdir(msg.pid, msg.cwd);
+    }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: proc.caller,
@@ -152,9 +159,17 @@ async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Pro
   const existing = instances.get(msg.instanceId);
   if (!existing) return;
   await existing.ready;
+  const caller = { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 };
+  if (msg.cwd !== undefined) {
+    if (!existing.processTable.getProcess(msg.pid)) {
+      existing.processTable.createProcess({ pid: msg.pid, caller });
+    }
+    if (msg.cwd === "/") await existing.processTable.resetCwdToRoot(msg.pid);
+    else await existing.processTable.chdir(msg.pid, msg.cwd);
+  }
   const admitted = existing.supervisor.registerExternalLane(msg.laneId, msg.sab);
   existing.dispatcher.attachLane(admitted.view, msg.port, {
-    caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
+    caller,
     ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
   });
 }

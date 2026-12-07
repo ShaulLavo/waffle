@@ -106,7 +106,7 @@ test("the dedicated compiler job owns its pinned target and scratch without chan
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
   );
-  expect(record(manifest.scripts).test).toBe("bun test ./tests");
+  expect(record(manifest.scripts).test).toBe("bun scripts/test-unit.ts");
   expect(compile).toContain("/scripts/");
   expect(record(steps.find((step) => step.run === compile)?.env).THREAD_FIXTURE_EXPORT_DIR).toBe(
     "${{ runner.temp }}/threads-fixture",

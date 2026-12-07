@@ -92,7 +92,7 @@ export class RootDirectories {
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "reservations" | "table" | "identities" | "assertProgramsCoherent"
+      "reservations" | "table" | "identities" | "assertProgramsCoherent" | "filesystem"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -315,7 +315,15 @@ export class RootDirectories {
     return pid;
   }
 
-  adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
+  validateAdopt(transport: WorkerProcessTransport): {
+    readonly cwd: string;
+    readonly identity: FilesystemIdentity;
+    readonly state: ReturnType<typeof workerProcessState>;
+    readonly data: {
+      filesystem: FilesystemIdentity;
+      pipeRegistry?: PipePublicationRegistryHandle;
+    };
+  } {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
     this.options.assertProgramsCoherent?.();
     const cwd = checkedProcessCwd(transport.cwd);
@@ -337,7 +345,7 @@ export class RootDirectories {
       throw new TypeError("process identity is already registered");
     if (transport.identity !== this.options.identities.buffer)
       throw new TypeError("root must borrow the runtime identity allocator");
-    filesystemIdentity(transport);
+    const identity = filesystemIdentity(transport);
     const data = transport.data as {
       filesystem: FilesystemIdentity;
       pipeRegistry?: PipePublicationRegistryHandle;
@@ -347,9 +355,37 @@ export class RootDirectories {
       !this.options.reservations.ownsBuffer("pipe-registry", data.pipeRegistry.buffer)
     )
       throw new TypeError("Root bootstrap requires a ledger-charged registry");
+    return { cwd, identity, state, data };
+  }
+
+  async adoptRuntime(
+    transport: WorkerProcessTransport,
+    options: RuntimeRootOptions,
+    owners: {
+      reserveArea(pid: number, fn: () => Promise<void> | void): Promise<void>;
+      registerRoot(transport: WorkerProcessTransport): void;
+    },
+    activation: Promise<ProcessSupervisor> | undefined,
+  ): Promise<void> {
+    const validated = this.validateAdopt(transport);
+    await owners.reserveArea(validated.state.pid, () => this.adopt(transport, options, validated));
+    owners.registerRoot(transport);
+    if (activation) {
+      const supervisor = await activation;
+      if (this.host.suspended()) throw new Error("Process broker is disposed");
+      this.activateRuntime(supervisor, transport);
+    }
+  }
+
+  private async adopt(
+    transport: WorkerProcessTransport,
+    options: RuntimeRootOptions,
+    validated: ReturnType<RootDirectories["validateAdopt"]>,
+  ): Promise<void> {
+    const { cwd, identity, state, data } = validated;
     const guestControls = this.owners.commands.rootFor(state.pid) !== transport;
     const ticket = this.options.reservations.admit({
-      pid: workerProcessState(transport).pid,
+      pid: state.pid,
       executable: "adopted root",
       guest:
         options.memory === "group"
@@ -362,9 +398,12 @@ export class RootDirectories {
     const previousData = transport.data;
     let changedData = false;
     let registeredRegistry: PipePublicationRegistry | undefined;
+    let cwdTx:
+      | { readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }
+      | undefined;
     try {
       const output = rootOutput(options);
-      // Capture fallible embedding getters before publishing this root.
+      // Capture fallible embedding getters before touching kernel state or publishing this root.
       const prepare = options.prepareDescendant;
       const descendant = prepare ? captureDescendantPreparation(prepare, transport) : undefined;
       const registry = data.pipeRegistry
@@ -378,6 +417,10 @@ export class RootDirectories {
                 maximum: bytes(maximum),
               }),
           });
+      if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
+        cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd);
+      }
+      if (this.host.suspended()) throw new Error("Process broker is disposed");
       const bootstrap = { ...data, pipeRegistry: registry.handle() };
       // An embedder's root reads its registry through `workerProcessPipeRegistry`.
       if (guestControls) this.options.reservations.expose(bootstrap.pipeRegistry.buffer);
@@ -400,10 +443,12 @@ export class RootDirectories {
       this.#rootAdmissions.set(state.pid, ticket);
       this.#rootTickets.set(state.pid, ticket.launched());
       if (guestControls) this.#rootGrants.set(state.pid, ticket.control);
+      if (cwdTx) await cwdTx.commit();
     } catch (error) {
       if (changedData) transport.data = previousData;
       registeredRegistry?.collectProcess(state.pid);
       ticket.abort();
+      if (cwdTx) await cwdTx.rollback();
       throw error;
     }
   }

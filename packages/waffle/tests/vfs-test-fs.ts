@@ -289,6 +289,7 @@ export function createTestVfsIdentity(parent?: VfsIdentity): VfsIdentity {
 export function connectTestVfsIdentity(
   identity: VfsIdentity,
   backend: "tmpfs" | "diskfs" = "tmpfs",
+  cwd?: string,
 ): { readonly client: VfsConnection; dispose(): void } {
   const rootRev = identity.revocations[0]!;
   let instanceId = rootRev.byteLength >= 8 ? Atomics.load(new Int32Array(rootRev), 1) : 0;
@@ -322,6 +323,7 @@ export function connectTestVfsIdentity(
         pid: identity.pid,
         sab: identity.sab,
         slotTable: identity.slotTable,
+        ...(cwd !== undefined ? { cwd } : {}),
         port: channel.port1,
       },
       [channel.port1],
@@ -393,6 +395,7 @@ function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Pro
 export async function stageTestVfsSuccessor(
   source: VfsIdentity,
   keptFds: readonly number[],
+  cwd?: string,
 ): Promise<{
   readonly staged: StagedSuccessor;
   readonly connection: { readonly client: VfsConnection; dispose(): void };
@@ -410,6 +413,7 @@ export async function stageTestVfsSuccessor(
       pid: identity.pid,
       sab: identity.sab,
       slotTable: identity.slotTable,
+      ...(cwd !== undefined ? { cwd } : {}),
       port: channel.port1,
     },
     [channel.port1],

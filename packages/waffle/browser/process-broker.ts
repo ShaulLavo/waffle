@@ -661,17 +661,8 @@ export class BrowserProcessBroker {
     if (this.suspended) throw new Error("Process broker is disposed");
     return pid;
   }
-  async adoptRuntimeRoot(
-    transport: WorkerProcessTransport,
-    options: RuntimeRootOptions,
-  ): Promise<void> {
-    this.owners.reserveArea(transport.pid, () => this.rootDirectories.adopt(transport, options));
-    this.owners.registerRoot(transport);
-    if (this.activation) {
-      const supervisor = await this.activation;
-      if (this.suspended) throw new Error("Process broker is disposed");
-      this.rootDirectories.activateRuntime(supervisor, transport);
-    }
+  adoptRuntimeRoot(transport: WorkerProcessTransport, options: RuntimeRootOptions): Promise<void> {
+    return this.rootDirectories.adoptRuntime(transport, options, this.owners, this.activation);
   }
   async adoptCommandRoot(
     transport: WorkerProcessTransport,

@@ -499,6 +499,23 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
+  initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<number> {
+    return this.call({
+      type: "initProcessCwd",
+      pid,
+      cwd,
+      ...(caller ? { caller } : {}),
+    }) as Promise<number>;
+  }
+
+  commitProcessCwd(txId: number): Promise<void> {
+    return this.call({ type: "commitProcessCwd", txId }) as Promise<void>;
+  }
+
+  rollbackProcessCwd(txId: number): Promise<void> {
+    return this.call({ type: "rollbackProcessCwd", txId }) as Promise<void>;
+  }
+
   exitProcess(pid: number, retiresChildContextKey?: bigint): Promise<void> {
     return this.call({
       type: "exitProcess",
@@ -523,6 +540,7 @@ export class VfsWorkerHostClient {
     generation?: number,
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
+    cwd?: string,
   ): Promise<void> {
     return this.call(
       {
@@ -537,6 +555,7 @@ export class VfsWorkerHostClient {
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
         ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;

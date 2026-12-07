@@ -64,6 +64,7 @@ import {
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
+  StatFlagBit,
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js";
@@ -215,25 +216,31 @@ async function flushPortTurn(): Promise<void> {
 
 /** Pause `statPathWithCacheability` after its real lookup when the requested path matches `match`. */
 function pauseStatLookup(engine: VfsEngine, match: string) {
-  const original = engine.statPathWithCacheability.bind(engine);
+  const original = engine.wasiOpsHost.bind(engine);
   const paused = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let armed = true;
-  engine.statPathWithCacheability = (async (path, options) => {
-    const result = await original(path, options);
-    const text = typeof path === "string" ? path : dec.decode(path);
-    if (armed && text === match) {
-      armed = false;
-      paused.resolve();
-      await release.promise;
-    }
-    return result;
-  }) as typeof engine.statPathWithCacheability;
+  engine.wasiOpsHost = (() => {
+    const host = original();
+    const resolve = host.resolve.bind(host);
+    return {
+      ...host,
+      async resolve(rawPath, policy) {
+        const result = await resolve(rawPath, policy);
+        if (armed && dec.decode(rawPath) === match) {
+          armed = false;
+          paused.resolve();
+          await release.promise;
+        }
+        return result;
+      },
+    };
+  }) as typeof engine.wasiOpsHost;
   return {
     paused: paused.promise,
     release: () => release.resolve(),
     restore: () => {
-      engine.statPathWithCacheability = original;
+      engine.wasiOpsHost = original;
     },
   };
 }
@@ -280,12 +287,13 @@ for (const useWaitAsyncDoorbell of [true, false]) {
       expect((await hangCap(next.stat("/second"), "new client's second stat")).kind).toBe(
         "directory",
       );
-      // Publish a claimable STAT request without ringing the new doorbell: posting to the retired
+      // Publish a claimable STAT_AT request without ringing the new doorbell: posting to the retired
       // port must NOT wake the dispatcher, while ringing the new port claims and completes it.
       const pathBytes = enc.encode("/first");
       lane.view.payload.set(pathBytes, 0);
-      Atomics.store(lane.view.ctrl, WORD_OPCODE, VfsOpcode.STAT);
-      Atomics.store(lane.view.ctrl, WORD_FLAGS, 1);
+      Atomics.store(lane.view.ctrl, WORD_OPCODE, VfsOpcode.STAT_AT);
+      Atomics.store(lane.view.ctrl, WORD_FLAGS, StatFlagBit.FOLLOW | StatFlagBit.ROOTED);
+      storeI64(lane.view.ctrl, WORD_ARG0_LO, WORD_ARG0_HI, -1n);
       Atomics.store(lane.view.ctrl, WORD_FRAME_LEN, pathBytes.byteLength);
       Atomics.store(lane.view.ctrl, WORD_AUX_LEN, 0);
       Atomics.store(lane.view.ctrl, WORD_CANCEL, 0);

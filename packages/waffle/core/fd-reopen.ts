@@ -528,9 +528,10 @@ export function resolveDescriptorPath(
   finalLink: FinalLinkPolicy,
   rooted = false,
   hasMachineId = fs.machineId !== undefined,
+  startHandle?: number,
 ): DescriptorPath | number | undefined {
   if (directory.resource.kind !== "directory") return undefined;
-  const handle = directory.resource.handle;
+  const handle = startHandle ?? directory.resource.handle;
   if (!rooted && directory.preopen !== "/" && !sameInode(fs, handle, fs.preopen("/"))) {
     if (!hasMachineId || !path.includes("machine-id")) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);

@@ -241,7 +241,7 @@
   "scripts": {
     "build": "bun build.ts",
     "prepare": "bun prepare.ts",
-    "test": "bun test ./tests",
+    "test": "bun scripts/test-unit.ts",
     "test:ci": "bun test ./tooling/ci-paths.test.ts",
     "test:libc": "bun tooling/test-wasi-libc.ts",
     "test:browser": "bun scripts/test-browser.ts",
