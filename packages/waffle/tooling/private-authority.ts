@@ -64,6 +64,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
+  "proc/owner/groups.ts":
+    "Process-owner Worker process-group and session turns; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor-helpers.ts":

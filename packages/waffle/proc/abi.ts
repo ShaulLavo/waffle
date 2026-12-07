@@ -65,6 +65,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSpawnAttributes,
   checkedCgroup,
   ownCgroup,
   snapshotLogicalProcessIdentity,
@@ -118,6 +119,12 @@ export interface ProcessService {
   canSignalJob?(callerPid: number, job: number): boolean;
   canProbeJob?(callerPid: number, job: number): boolean;
   canSignalProcess?(callerPid: number, processId: number): boolean;
+  /** POSIX groups and sessions; mutations are serialized on the process owner. */
+  setpgid?(callerPid: number, pid: number, pgid: number): number;
+  setsid?(callerPid: number): number;
+  getpgid?(callerPid: number, pid: number): number;
+  getsid?(callerPid: number, pid: number): number;
+  killGroup?(callerPid: number, pgid: number, signal: number): number;
   accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
   accessTake?(pid: number, request: number): number;
   accessCancel?(pid: number, request: number): number;
@@ -332,6 +339,16 @@ export class ProcessABI {
           options.service.killJob(job!, sig);
           return 0;
         }),
+      setpgid: (pid, pgid) =>
+        this.result(() => options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
+      setsid: () => this.result(() => options.service.setsid?.(options.pid) ?? -NOSYS),
+      getpgid: (pid) => this.result(() => options.service.getpgid?.(options.pid, pid!) ?? -NOSYS),
+      getsid: (pid) => this.result(() => options.service.getsid?.(options.pid, pid!) ?? -NOSYS),
+      kill_group: (pgid, signal) =>
+        this.result(
+          () =>
+            options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ?? -NOSYS,
+        ),
       probe_process: (pid) =>
         this.result(() => {
           if (!options.service.canSignalProcess) return -NOSYS;
@@ -487,9 +504,14 @@ export class ProcessABI {
         objectHasOwn(request, "jobLifetime") ||
         objectHasOwn(request, "worker") ||
         objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup")
+        objectHasOwn(request, "cgroup") ||
+        objectHasOwn(request, "pgroup") ||
+        objectHasOwn(request, "setsid")
       )
-        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
+        throw new ProcessError(
+          ProcessErrno.INVAL,
+          "exec cannot select a job, worker, cgroup or process group",
+        );
       request = { ...request, job: 0 };
     }
     const object = request as Partial<SpawnRequest> | null;
@@ -522,6 +544,7 @@ export class ProcessABI {
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
     checkedCgroup(ownCgroup(object));
+    checkedSpawnAttributes(object);
     return { ...(object as SpawnRequest), fds: this.withoutCloseOnExec(object.fds) };
   }
   /** The transition drops every binding whose parent descriptor is close-on-exec. */

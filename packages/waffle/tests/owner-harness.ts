@@ -73,6 +73,8 @@ export interface OwnerHarnessOptions {
   readonly pipes?: WorkerPipeBroker;
   /** Optional observer for owner-emitted signal notices (e.g. pipe/host revocation checks). */
   readonly onSignalNotice?: (notice: Extract<OwnerPageMessage, { type: "signal-notice" }>) => void;
+  /** Require `signal-ack` reconciliation on fatal guest signals, as the page broker does. */
+  readonly acknowledgeSignals?: boolean;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -223,6 +225,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     identity: root.identity,
     pipeRegistry,
     vfsAllocator,
+    ...(options.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
   });
 
   const bound = new WeakSet<WorkerProcessTransport>();

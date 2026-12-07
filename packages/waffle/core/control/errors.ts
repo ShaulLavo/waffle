@@ -22,6 +22,7 @@ export class ExitCompletionError extends AggregateError {
 }
 export const ProcessErrno = objectFreeze({
   TOOBIG: 1,
+  ACCES: 2,
   AGAIN: 6,
   BADF: 8,
   CANCELED: 11,

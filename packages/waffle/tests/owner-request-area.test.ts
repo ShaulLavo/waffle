@@ -268,7 +268,14 @@ describe("owner request codec", () => {
   test("frame header carries REQUEST_VERSION and OwnerRequestKind for SPAWN, KILL_PID, and KILL_JOB", () => {
     expect(REQUEST_VERSION).toBe(1);
     expect(Object.isFrozen(OwnerRequestKind)).toBe(true);
-    expect(Object.keys(OwnerRequestKind)).toEqual(["SPAWN", "KILL_PID", "KILL_JOB"]);
+    expect(Object.keys(OwnerRequestKind)).toEqual([
+      "SPAWN",
+      "KILL_PID",
+      "KILL_JOB",
+      "SETPGID",
+      "SETSID",
+      "KILL_GROUP",
+    ]);
 
     const spawnBytes = encodeOwnerRequest(body());
     expect(spawnBytes[0]).toBe(REQUEST_VERSION);

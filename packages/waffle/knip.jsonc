@@ -148,6 +148,8 @@
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",
+        // Process groups and sessions browser scenarios (scripts/test-browser.ts).
+        "tests/process-groups-browser-runner.ts",
         // The packed operation controls bundle a page and two Worker entries by path.
         "tests/operation-diagnostics-browser.ts",
         "tests/fixtures/operation-{observer-worker,page}.ts",

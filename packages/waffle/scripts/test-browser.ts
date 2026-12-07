@@ -30,6 +30,7 @@ const runners = [
   "tests/attachment-delivery-browser-runner.ts",
   "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
+  "tests/process-groups-browser-runner.ts",
   gpuRunner,
 ];
 const splitEngines = new Set([

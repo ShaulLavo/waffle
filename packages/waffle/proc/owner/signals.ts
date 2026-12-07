@@ -53,7 +53,7 @@ function sweepRoot(root: OwnerRoot): number[] {
 }
 
 /** Verify the requesting image is still current and alive after sweeping closing jobs. */
-function checkCaller(image: OwnerImage): number[] {
+export function checkSignalCaller(image: OwnerImage): number[] {
   if (image.retired) throw fail(ProcessErrno.SRCH, "signaling image has retired");
   const state = directoryState(image.handle);
   if (controlLoad(state.imageAdmission) !== image.generation)
@@ -123,7 +123,7 @@ function isFatalTarget(target: DirectoryProcess, collective: boolean): boolean {
   }
 }
 
-function deliverTargets(
+export function deliverOwnerTargets(
   root: OwnerRoot,
   targets: readonly DirectoryProcess[],
   signal: number,
@@ -153,7 +153,7 @@ export function serveGuestKillPid(
   pid: number,
   signal: number,
 ): GuestSignalOutcome {
-  const preSwept = checkCaller(image);
+  const preSwept = checkSignalCaller(image);
   const sig = checkedSignalNumber(signal);
   const target = findLiveTarget(image.handle, pid);
   const allowed = directoryControls(
@@ -165,7 +165,7 @@ export function serveGuestKillPid(
     image.handle.pid,
   );
   if (!allowed) throw fail(ProcessErrno.PERM, "process is outside the caller's ancestry");
-  return deliverTargets(image.root, [target], sig, false, preSwept);
+  return deliverOwnerTargets(image.root, [target], sig, false, preSwept);
 }
 
 /** Guest `killJob(job, sig)` (including SIGKILL) serialized on the process owner. */
@@ -174,7 +174,7 @@ export function serveGuestKillJob(
   job: number,
   signal: number,
 ): GuestSignalOutcome {
-  const preSwept = checkCaller(image);
+  const preSwept = checkSignalCaller(image);
   const sig = checkedSignalNumber(signal);
   const group = findDirectoryJob(image.root.directory, job);
   if (!group)
@@ -186,7 +186,7 @@ export function serveGuestKillJob(
   const targets: DirectoryProcess[] = [];
   for (const state of directoryProcesses(image.root.directory))
     if (state.job === job) targets.push(state);
-  return deliverTargets(image.root, targets, sig, true, preSwept);
+  return deliverOwnerTargets(image.root, targets, sig, true, preSwept);
 }
 
 function assertJobControl(
@@ -223,7 +223,7 @@ export function servePageSignalPid(
     if (preSwept.length) wakeDirectory(root.directory);
     return { found: false, delivered: false, pids: preSwept, fatalPids: preSwept };
   }
-  const outcome = deliverTargets(root, [target], sig, false, preSwept);
+  const outcome = deliverOwnerTargets(root, [target], sig, false, preSwept);
   return {
     found: true,
     delivered: outcome.delivered,
@@ -243,7 +243,7 @@ export function servePageSignalJob(
   const targets: DirectoryProcess[] = [];
   for (const state of directoryProcesses(root.directory))
     if (state.job === job) targets.push(state);
-  const outcome = deliverTargets(root, targets, sig, true, preSwept);
+  const outcome = deliverOwnerTargets(root, targets, sig, true, preSwept);
   return {
     found: targets.length > 0,
     delivered: outcome.delivered,
@@ -261,7 +261,7 @@ export function servePageSignalTargets(
   const sig = checkedSignalNumber(signal);
   const preSwept = sweepRoot(root);
   const resolved = resolveCapturedTargets(root, targets);
-  const outcome = deliverTargets(root, resolved, sig, true, preSwept);
+  const outcome = deliverOwnerTargets(root, resolved, sig, true, preSwept);
   return {
     found: resolved.length > 0,
     delivered: outcome.delivered,
@@ -299,6 +299,7 @@ export function serveExecCommit(
     state.signals.interrupt,
     state.signals,
   );
+  if (generation === 1) root.execCommitted.add(pid);
   if (fatal) {
     root.pipes.revoke(pid);
     sweepRoot(root);

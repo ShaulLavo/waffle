@@ -1,0 +1,133 @@
+diff --git i/libc-bottom-half/sources/waffle-process.c w/libc-bottom-half/sources/waffle-process.c
+index a69ae41..acb4b3d 100644
+--- i/libc-bottom-half/sources/waffle-process.c
++++ w/libc-bottom-half/sources/waffle-process.c
+@@ -7,6 +7,7 @@
+ #endif
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <signal.h>
+ #include <stdint.h>
+ #include <sys/wait.h>
+@@ -27,6 +28,13 @@ RUNTIME_PROC("parent_process_id") extern int32_t
+     __waffle_rp_parent_process_id(void);
+ RUNTIME_PROC("kill") extern int32_t __waffle_rp_kill(int32_t pid,
+                                                      int32_t signal);
++RUNTIME_PROC("kill_group") extern int32_t __waffle_rp_kill_group(int32_t pgid,
++                                                                 int32_t signal);
++RUNTIME_PROC("setsid") extern int32_t __waffle_rp_setsid(void);
++RUNTIME_PROC("setpgid") extern int32_t __waffle_rp_setpgid(int32_t pid,
++                                                           int32_t pgid);
++RUNTIME_PROC("getpgid") extern int32_t __waffle_rp_getpgid(int32_t pid);
++RUNTIME_PROC("getsid") extern int32_t __waffle_rp_getsid(int32_t pid);
+ RUNTIME_PROC("probe_process") extern int32_t
+     __waffle_rp_probe_process(int32_t pid);
+ RUNTIME_PROC("signal") extern int32_t __waffle_rp_signal(int32_t signal,
+@@ -141,12 +149,33 @@ pid_t getpid(void) { return __waffle_rp_process_id(); }
+ 
+ pid_t getppid(void) { return __waffle_rp_parent_process_id(); }
+ 
++static int kill_group_dispatch(int32_t pgid, int sig) {
++  int32_t result = __waffle_rp_kill_group(pgid, sig);
++  if (result < 0)
++    return fail(result);
++  // A fatal or handled group signal reaching the caller takes effect before
++  // returning, matching Linux.
++  if (sig != 0) {
++    __waffle_rp_signal(0, RP_SIGNAL_CHECK_FATAL);
++    __waffle_signal_dispatch();
++  }
++  return 0;
++}
++
+ int kill(pid_t pid, int sig) {
+-  // Process groups and broadcast are not part of the kernel yet.
+-  if (pid <= 0) {
+-    errno = ENOTSUP;
++  if (pid == 0)
++    return kill_group_dispatch(0, sig);
++  // Signalling every process the caller may signal has no Waffle route yet.
++  if (pid == -1) {
++    errno = ENOSYS;
+     return -1;
+   }
++  if (pid == INT_MIN) {
++    errno = ESRCH;
++    return -1;
++  }
++  if (pid < -1)
++    return kill_group_dispatch(-pid, sig);
+   int32_t result =
+       sig == 0 ? __waffle_rp_probe_process(pid) : __waffle_rp_kill(pid, sig);
+   if (result < 0)
+@@ -160,6 +189,26 @@ int kill(pid_t pid, int sig) {
+   return 0;
+ }
+ 
++int killpg(pid_t pgrp, int sig) {
++  if (pgrp < 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  return kill_group_dispatch(pgrp, sig);
++}
++
++pid_t setsid(void) { return descriptor_result(__waffle_rp_setsid()); }
++
++int setpgid(pid_t pid, pid_t pgid) {
++  return descriptor_result(__waffle_rp_setpgid(pid, pgid));
++}
++
++pid_t getpgid(pid_t pid) { return descriptor_result(__waffle_rp_getpgid(pid)); }
++
++pid_t getsid(pid_t pid) { return descriptor_result(__waffle_rp_getsid(pid)); }
++
++pid_t getpgrp(void) { return descriptor_result(__waffle_rp_getpgid(0)); }
++
+ struct wait_result {
+   uint32_t kind;
+   int32_t value;
+diff --git i/libc-top-half/musl/include/signal.h w/libc-top-half/musl/include/signal.h
+index a3951f0..65bed1d 100644
+--- i/libc-top-half/musl/include/signal.h
++++ w/libc-top-half/musl/include/signal.h
+@@ -267,9 +267,13 @@ void psignal(int, const char *);
+ 
+ #endif
+ 
++#if defined(_XOPEN_SOURCE) || defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
++/* Waffle's waffle-process.o provides killpg over runtime_proc.kill_group. */
++int killpg(pid_t, int);
++#endif
++
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
+ #if defined(_XOPEN_SOURCE) || defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
+-int killpg(pid_t, int);
+ int sigaltstack(const stack_t *__restrict, stack_t *__restrict);
+ int sighold(int);
+ int sigignore(int);
+diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
+index 3dee06b..2a2a94d 100644
+--- i/libc-top-half/musl/include/unistd.h
++++ w/libc-top-half/musl/include/unistd.h
+@@ -145,17 +145,15 @@ int fexecve(int, char *const [], char *const []);
+ #endif
+ _Noreturn void _exit(int);
+ 
+-/* Waffle's waffle-process.o provides getpid and getppid; stock WASI builds
+-   link -lwasi-emulated-getpid for a placeholder getpid. */
++/* Waffle's waffle-process.o provides getpid, getppid and process-group/session
++   calls; stock WASI builds link -lwasi-emulated-getpid for a placeholder getpid. */
+ pid_t getpid(void);
+ pid_t getppid(void);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no getpid etc. */
+ pid_t getpgrp(void);
+ pid_t getpgid(pid_t);
+ int setpgid(pid_t, pid_t);
+ pid_t setsid(void);
+ pid_t getsid(pid_t);
+-#endif
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no ttyname */
+ char *ttyname(int);
+ int ttyname_r(int, char *, size_t);
