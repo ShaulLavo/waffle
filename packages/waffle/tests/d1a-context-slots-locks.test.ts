@@ -641,13 +641,11 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     const unregister = pinRegistry.register(70, pinWords, 0);
     try {
       const slots = makeSlotTable(16);
-      const parent = env.processTable.createProcess({ pid: 70, taskPid: 700 });
+      env.processTable.createProcess({ pid: 70, taskPid: 700 });
       const child = env.processTable.createProcess({
         pid: 71,
         taskPid: 701,
         ppid: 70,
-        pgid: parent.pgid,
-        sid: parent.sid,
         slotTable: slots,
       });
       const pipeOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 303, direction: "write" });

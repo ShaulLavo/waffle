@@ -17,7 +17,9 @@ import type {
   WorkerProcessTransport,
   ownerAttachmentPort,
   workerProcessPipeRegistry,
+  workerProcessTtyTable,
 } from "../../proc/worker-client.js";
+import type { TtyEndpointTransport } from "../../proc/tty/endpoint.js";
 import type { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import type { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
 import type { Preview1NetworkConnection } from "../preview1-network-types.js";
@@ -46,6 +48,7 @@ interface ProcessBindingOptions {
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
   processOwner?: WorkerProcessOwner;
+  ttyTransport?(): TtyEndpointTransport;
 }
 
 interface ProcessBindingModules {
@@ -53,6 +56,7 @@ interface ProcessBindingModules {
   createFilesystemDescriptorCodec: typeof createFilesystemDescriptorCodec;
   createRuntimeTerminalCodec: typeof createRuntimeTerminalCodec;
   workerProcessPipeRegistry: typeof workerProcessPipeRegistry;
+  workerProcessTtyTable: typeof workerProcessTtyTable;
   ownerAttachmentPort: typeof ownerAttachmentPort;
 }
 
@@ -91,7 +95,11 @@ export function processBindingOptions(
     for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!);
     return {
       commit: () => options.onExecCommit({ keptFds: keptSet }),
-      data: { ...data, pipeRegistry: pipes.registry.handle() },
+      data: {
+        ...data,
+        pipeRegistry: pipes.registry.handle(),
+        ttyTable: { buffer: modules.workerProcessTtyTable(transport) },
+      },
       codec: createRuntimeTerminalCodec({
         fallback: pipes.codec(createFilesystemDescriptorCodec(fs)),
       }),
@@ -118,7 +126,7 @@ export function processBindingOptions(
     descriptors,
     // Terminal provenance takes priority even when its resolved stream is a PipeEndpoint.
     codec: createRuntimeTerminalCodec({
-      fallback: pipes.codec(),
+      fallback: pipes.codec(undefined, options.ttyTransport),
       descriptors,
       resolveTerminal: executor.resolveTerminal
         ? (target) => transferStdio(executor.resolveTerminal!(target), options.discardedStdio)
@@ -131,13 +139,10 @@ export function processBindingOptions(
       checkActive: checkIoActive,
     }),
     postMessage,
+    allocateShared: options.allocateShared,
     createPipe: () => {
       checkActive();
       return pipes.createPipe();
-    },
-    createPty: (cols, rows) => {
-      checkActive();
-      return pipes.createPty(cols, rows);
     },
     revokeProcess: (pid) => pipes.revokeProcess(pid),
     registerRevocation: (hook) => {

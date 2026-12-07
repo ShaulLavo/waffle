@@ -1,6 +1,8 @@
 import { validateMachineId } from "../../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
+import { decodePathBytes } from "../../core/path-bytes.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
+import type { MountSpec } from "../public/types.js";
 import {
   FileSizeLimitError,
   UnsupportedFormatError,
@@ -14,7 +16,13 @@ import {
 } from "../runtime-bridge.js";
 import type { ExecutableCwdContext, PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { Entry, HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
+import type { PageOpfsIo } from "./opfs-io-host.js";
+import type {
+  Entry,
+  HostResolvedExecutable,
+  HostWatchNotification,
+  KernelWorkerMountConfig,
+} from "./protocol.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -31,6 +39,44 @@ export interface PathStat {
 
 /** @public Storage engine selector for the runtime filesystem root. */
 export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto";
+
+/** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
+const TMP_MOUNT: KernelWorkerMountConfig = {
+  at: "/tmp",
+  type: "tmpfs",
+  rootMode: 0o1777,
+  createMountPoint: true,
+};
+
+const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
+  TMP_MOUNT,
+  { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
+  { at: "/proc", type: "procfs", createMountPoint: true },
+  { at: "/dev", type: "devfs", createMountPoint: true },
+];
+
+function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
+  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
+  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
+}
+
+/**
+ * The kernel mount list: the named storage root plus the default layout, or the caller's
+ * explicit Spec §12 mount list, whose diskfs volumes are catalog-issued workspace ids.
+ */
+export function kernelMounts(
+  mounts: readonly MountSpec[] | undefined,
+  storage: "opfs" | "indexeddb" | "memory",
+  workspace: string,
+  opfsIo: PageOpfsIo["mount"] | undefined,
+): readonly KernelWorkerMountConfig[] {
+  if (mounts) return mounts.map(kernelMount);
+  const root: KernelWorkerMountConfig =
+    storage === "memory"
+      ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
+      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
+  return [root].concat(DEFAULT_SUPPORT_MOUNTS);
+}
 
 export function resolveStorageKind(
   requested: StorageKind | undefined,

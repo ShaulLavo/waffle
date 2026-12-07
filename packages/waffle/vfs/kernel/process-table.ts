@@ -23,7 +23,6 @@ import {
   openRightsForAccess,
   type LastRefDrop,
 } from "./ofd.js";
-import { KernelPtyEndpoint, KernelPtyManager } from "./pty.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 import {
@@ -51,8 +50,6 @@ export interface KernelProcessState {
   readonly taskPid: number;
   readonly ppid: number;
   readonly incarnation: bigint;
-  readonly pgid: number;
-  readonly sid: number;
   generation: bigint;
   comm: string;
   cmdline: Uint8Array;
@@ -60,7 +57,6 @@ export interface KernelProcessState {
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
   cwdGeneration: number;
-  cttyPtyId: number | undefined;
   readonly fds: ProcessFdTable;
   readonly threadCancels: Map<number, Set<() => void>>;
   alive: boolean;
@@ -74,13 +70,10 @@ export interface CreateProcessOptions {
   readonly pid: number;
   readonly taskPid?: number;
   readonly ppid?: number;
-  readonly pgid?: number;
-  readonly sid?: number;
   readonly caller?: CallerContext;
   readonly comm?: string;
   readonly cmdline?: readonly string[];
   readonly exePath?: BytePath;
-  readonly cttyPtyId?: number;
   readonly cwdRef?: RetainedDirRef;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
@@ -92,6 +85,8 @@ export interface KernelProcessTableOptions {
   readonly pinRegistry?: PinWordRegistry;
   readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
+  readonly onContextInherited?: (sourcePid: number, childPid: number) => void;
+  readonly onContextRetired?: (pid: number) => void;
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -218,23 +213,13 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
 }
 
 /**
- * A staged spawn or exec successor carries its parent's group and session but joins neither
- * until it is published: turn C may still refuse it.
- */
-function groupVisible(proc: KernelProcessState): boolean {
-  return proc.alive && !proc.staged;
-}
-
-/**
- * Authoritative canonical kernel process table uniting K5–K9 semantics (Spec §14 Phase 2):
- * - K5: multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, `caller`, and `ctty`
- * - K6: signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
- * - K7: `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; `execProcess` applies `FD_CLOEXEC`
- * - K8: session-owned controlling terminal `cttyPtyId` wired into `KernelPtyManager` (`/dev/tty`), `ISIG` session-scoped signals, and master hangup detach
- * - K9: shared `UnixSocketRegistry` for `AF_UNIX` bind/connect/`SCM_RIGHTS` with cycle collection
+ * Authoritative canonical kernel process table for VFS contexts:
+ * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
+ * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
+ * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; `execProcess` applies `FD_CLOEXEC`
+ * - shared `UnixSocketRegistry` for `AF_UNIX` bind/connect/`SCM_RIGHTS` with cycle collection
  */
 export class KernelProcessTable {
-  readonly ptyManager: KernelPtyManager;
   readonly sockets = new UnixSocketRegistry();
 
   private readonly processes = new Map<number, KernelProcessState>();
@@ -255,11 +240,6 @@ export class KernelProcessTable {
   private readonly retiringByKey = new Map<bigint, Promise<void>>();
   /** Active Phase 1 fork child contexts borrowing their parent's `slotTableSab` in place (I7). */
   private readonly forkChildren = new Map<bigint, ForkChildRecord>();
-  private readonly sessionCtty = new Map<number, number>();
-  private readonly liveSidCounts = new Map<number, number>();
-  /** Published members per session: only these hold the session's controlling terminal. */
-  private readonly publishedSidCounts = new Map<number, number>();
-  private readonly livePgidCounts = new Map<number, number>();
   /** Live contexts per POSIX `taskPid`: releasing the last live context drops all task locks. */
   private readonly liveTaskCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
@@ -268,6 +248,8 @@ export class KernelProcessTable {
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
+  private readonly onContextInherited: ((sourcePid: number, childPid: number) => void) | undefined;
+  private readonly onContextRetired: ((pid: number) => void) | undefined;
   private nextContextKey = 1n;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
@@ -279,14 +261,8 @@ export class KernelProcessTable {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
-    this.ptyManager = new KernelPtyManager(
-      (sid, pgid, sig) => {
-        this.deliverSignalToGroup(pgid, sig, sid);
-      },
-      (ptyId, sid) => {
-        this.clearControllingTerminalForSession(ptyId, sid);
-      },
-    );
+    this.onContextInherited = options?.onContextInherited;
+    this.onContextRetired = options?.onContextRetired;
   }
 
   onSignalDelivered(listener: (pid: number, signal: number) => void): () => void {
@@ -315,10 +291,14 @@ export class KernelProcessTable {
   }
 
   /** A spawn or exec successor's record: it reserves its ids but joins nothing until published. */
-  private createStaged(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+  private createStaged(
+    options: CreateProcessOptions,
+    fds?: ProcessFdTable,
+    sourcePid?: number,
+  ): KernelProcessState {
     const proc = this.buildProcess(options, fds);
     proc.staged = true;
-    return this.commitChild(proc);
+    return this.commitChild(proc, sourcePid);
   }
 
   private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
@@ -337,8 +317,6 @@ export class KernelProcessTable {
       taskPid,
       ppid: options.ppid ?? 0,
       incarnation: this.nextIncarnation++,
-      pgid: options.pgid ?? options.pid,
-      sid: options.sid ?? options.pid,
       generation: this.nextGeneration++,
       comm: options.comm ?? "waffle-proc",
       cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
@@ -346,7 +324,6 @@ export class KernelProcessTable {
       caller,
       cwdRef: options.cwdRef,
       cwdGeneration: 0,
-      cttyPtyId: options.cttyPtyId,
       fds:
         fds ??
         new ProcessFdTable(options.pid, this.engine.locks, {
@@ -392,9 +369,9 @@ export class KernelProcessTable {
           ppid: parentPid,
           caller: parent.caller,
           cwdRef: childCwd,
-          ...this.membership(parent),
         },
         table,
+        parentPid,
       );
       child.pendingPort = port;
       return Array.from(fds, (_fd, index) => index);
@@ -427,31 +404,21 @@ export class KernelProcessTable {
     const umask = parent?.caller.umask ?? caller.umask;
     const childCwd = parent?.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
-      return this.createStaged({
-        pid,
-        taskPid,
+      return this.createStaged(
+        {
+          pid,
+          taskPid,
+          ppid,
+          caller: { ...caller, umask },
+          cwdRef: childCwd,
+        },
+        undefined,
         ppid,
-        caller: { ...caller, umask },
-        cwdRef: childCwd,
-        ...this.membership(parent),
-      });
+      );
     } catch (err) {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
     }
-  }
-
-  /**
-   * A spawned child joins its parent's process group and session, as a fork child does. The
-   * spawn linearized while the parent was a member, so an exited parent's record still names
-   * them; the terminal is whichever one the session holds now.
-   */
-  private membership(
-    parent: KernelProcessState | undefined,
-  ): Pick<CreateProcessOptions, "pgid" | "sid" | "cttyPtyId"> {
-    if (!parent) return {};
-    const cttyPtyId = parent.alive ? parent.cttyPtyId : this.sessionCtty.get(parent.sid);
-    return { pgid: parent.pgid, sid: parent.sid, cttyPtyId };
   }
 
   /**
@@ -493,9 +460,9 @@ export class KernelProcessTable {
           comm: parent.comm,
           exePath: parent.exePath,
           cwdRef: childCwd,
-          ...this.membership(parent),
         },
         childFds,
+        parent.pid,
       );
       staged.cmdline = new Uint8Array(parent.cmdline);
       staged.pendingPort = req.port;
@@ -823,9 +790,9 @@ export class KernelProcessTable {
           comm: parent.comm,
           exePath: parent.exePath,
           cwdRef: childCwd,
-          ...this.membership(parent),
         },
         childFds,
+        parentPid,
       );
       child.cmdline = new Uint8Array(parent.cmdline);
       child.pendingPort = authorityTag;
@@ -888,6 +855,7 @@ export class KernelProcessTable {
     }
     beforeRetire?.(record.parentContextKey);
     if (!child) {
+      this.onContextRetired?.(record.childPid);
       return this.retiringByKey.get(childContextKey) ?? Promise.resolve();
     }
     if (mode === "exec-commit") {
@@ -916,17 +884,12 @@ export class KernelProcessTable {
     return keys;
   }
 
-  /**
-   * Make a live staged record visible. A record that already exited stays gone. If its session
-   * lost the terminal while it was staged, it joins without one.
-   */
+  /** Make a live staged record visible. A record that already exited stays gone. */
   publishProcess(pid: number): void {
     const proc = this.processes.get(pid);
     if (!proc?.alive || !proc.staged) return;
     proc.staged = false;
     proc.fds.commitStaged();
-    adjustCount(this.publishedSidCounts, proc.sid, 1);
-    if (this.sessionCtty.get(proc.sid) !== proc.cttyPtyId) proc.cttyPtyId = undefined;
   }
 
   /**
@@ -972,6 +935,13 @@ export class KernelProcessTable {
     return proc !== undefined && proc.alive && proc.incarnation === incarnation;
   }
 
+  /** True once `pid` has been exited or context-retired (excludes discarded unattached records). */
+  isRetired(pid: number): boolean {
+    if (this.retired.has(pid) || this.retiredContexts.has(pid)) return true;
+    const proc = this.processes.get(pid);
+    return proc !== undefined && !proc.alive;
+  }
+
   requireProcess(pid: number, expectedIncarnation?: bigint): KernelProcessState {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) {
@@ -1001,90 +971,6 @@ export class KernelProcessTable {
     const previous = proc.caller.umask;
     proc.caller = { ...proc.caller, umask: mask & 0o777 };
     return previous;
-  }
-
-  /**
-   * Attach a controlling terminal to a session leader (POSIX `TIOCSCTTY` / open slave without `O_NOCTTY`).
-   * Enforces session-leader identity, exclusive session ownership, and active master state.
-   */
-  setControllingTerminal(pid: number, ptyId: number | undefined): void {
-    const proc = this.requireProcess(pid);
-    if (ptyId === undefined) {
-      if (proc.pid === proc.sid) this.sessionCtty.delete(proc.sid);
-      proc.cttyPtyId = undefined;
-      return;
-    }
-    if (proc.pid !== proc.sid) {
-      throw new VfsErrnoError(
-        Errno.EPERM,
-        "Only a session leader can acquire a controlling terminal",
-      );
-    }
-    const existingCtty = this.getControllingPtyId(pid);
-    if (existingCtty !== undefined && existingCtty !== ptyId) {
-      throw new VfsErrnoError(Errno.EPERM, "Process already has a controlling terminal");
-    }
-    const pair = this.ptyManager.getPair(ptyId);
-    if (!pair || !pair.masterOpen) {
-      throw new VfsErrnoError(Errno.ENXIO, "PTY pair is not active");
-    }
-    if (pair.sessionId !== 0 && pair.sessionId !== proc.sid) {
-      throw new VfsErrnoError(Errno.EPERM, "Terminal is already owned by another session");
-    }
-    pair.attachSession(proc.sid, proc.pgid);
-    this.sessionCtty.set(proc.sid, ptyId);
-    for (const member of this.processes.values()) {
-      if (member.alive && member.sid === proc.sid) {
-        member.cttyPtyId = ptyId;
-      }
-    }
-  }
-
-  /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & published group membership. */
-  setForegroundProcessGroup(pid: number, ptyId: number, pgid: number): void {
-    const proc = this.requireProcess(pid);
-    if (!Number.isInteger(pgid) || pgid <= 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Invalid process group id");
-    }
-    const pair = this.ptyManager.getPair(ptyId);
-    if (!pair || !pair.masterOpen || pair.sessionId === 0) {
-      throw new VfsErrnoError(Errno.ENOTTY, "Terminal has no controlling session");
-    }
-    if (proc.sid !== pair.sessionId) {
-      throw new VfsErrnoError(Errno.EPERM, "Process is not in the terminal's session");
-    }
-    let hasMember = false;
-    for (const candidate of this.processes.values()) {
-      if (groupVisible(candidate) && candidate.sid === pair.sessionId && candidate.pgid === pgid) {
-        hasMember = true;
-        break;
-      }
-    }
-    if (!hasMember) {
-      throw new VfsErrnoError(Errno.EPERM, `Process group ${pgid} is not in terminal's session`);
-    }
-    pair.setForegroundPgid(pgid);
-  }
-
-  getControllingPtyId(pid: number): number | undefined {
-    const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return undefined;
-    return this.sessionCtty.get(proc.sid) ?? proc.cttyPtyId;
-  }
-
-  /** Acquire `ptyHandle` as `pid`'s controlling terminal on slave open unless `noCtty` is set. */
-  maybeAcquireControllingTerminal(pid: number, ptyHandle: unknown, noCtty: boolean): void {
-    if (noCtty) return;
-    if (!(ptyHandle instanceof KernelPtyEndpoint) || ptyHandle.role !== "slave") return;
-    const proc = this.getProcess(pid);
-    if (
-      proc &&
-      proc.cttyPtyId === undefined &&
-      proc.pid === proc.sid &&
-      ptyHandle.pair.sessionId === 0
-    ) {
-      this.setControllingTerminal(pid, ptyHandle.id);
-    }
   }
 
   /** Pin the live `cwdRef` for a process pid or staged context key across an async callback. */
@@ -1243,7 +1129,7 @@ export class KernelProcessTable {
     };
   }
 
-  /** Deliver a signal to `pid`, waking any parked blocking syscalls/locks/PTY/socket waits with `EINTR`. */
+  /** Deliver a signal to `pid`, waking any parked blocking syscalls/locks/socket waits with `EINTR`. */
   deliverSignal(pid: number, signal: number): void {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) throw new VfsErrnoError(Errno.ESRCH, `No such process ${pid}`);
@@ -1251,18 +1137,6 @@ export class KernelProcessTable {
     for (const set of Array.from(proc.threadCancels.values())) {
       for (const cancel of Array.from(set)) cancel();
     }
-  }
-
-  /** Deliver a signal (e.g. PTY `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH`) to published members of `pgid` (optionally scoped to `requiredSid`). */
-  deliverSignalToGroup(pgid: number, signal: number, requiredSid?: number): number {
-    let delivered = 0;
-    for (const proc of this.processes.values()) {
-      if (!groupVisible(proc) || proc.pgid !== pgid) continue;
-      if (requiredSid !== undefined && proc.sid !== requiredSid) continue;
-      this.deliverSignal(proc.pid, signal);
-      delivered++;
-    }
-    return delivered;
   }
 
   /**
@@ -1287,8 +1161,6 @@ export class KernelProcessTable {
         taskPid: childTaskPid,
         ppid: parentPid,
         incarnation: this.nextIncarnation++,
-        pgid: parent.pgid,
-        sid: parent.sid,
         generation: this.nextGeneration++,
         comm: parent.comm,
         cmdline: new Uint8Array(parent.cmdline),
@@ -1296,12 +1168,11 @@ export class KernelProcessTable {
         caller: childCaller,
         cwdRef: childCwd,
         cwdGeneration: 0,
-        cttyPtyId: parent.cttyPtyId,
         fds: childFds,
         threadCancels: new Map(),
         alive: true,
       };
-      return this.commitChild(child);
+      return this.commitChild(child, parentPid);
     } catch (err) {
       if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
@@ -1328,16 +1199,14 @@ export class KernelProcessTable {
           pid: newPid,
           taskPid: prev.taskPid,
           ppid: prev.ppid,
-          pgid: prev.pgid,
-          sid: prev.sid,
           caller: prev.caller,
           comm: prev.comm,
           exePath: prev.exePath,
-          cttyPtyId: prev.cttyPtyId,
           cwdRef: nextCwd,
           slotTable: opts?.slotTable,
         },
         nextFds,
+        prev.pid,
       );
       successor.cmdline = new Uint8Array(prev.cmdline);
       return successor;
@@ -1358,7 +1227,10 @@ export class KernelProcessTable {
     this.retired.add(pid);
     this.retiredContexts.add(pid);
     const proc = this.processes.get(pid);
-    if (!proc) return Promise.resolve();
+    if (!proc) {
+      this.onContextRetired?.(pid);
+      return Promise.resolve();
+    }
     return this.startRelease(proc, "retire");
   }
 
@@ -1448,12 +1320,11 @@ export class KernelProcessTable {
     proc.alive = false;
     this.processes.delete(pid);
     this.contextsByKey.delete(proc.contextKey);
+    this.onContextRetired?.(pid);
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey);
     }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
-    this.decrementLiveGroupCounts(proc.sid, proc.pgid);
-    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const cwdRef = proc.cwdRef;
     proc.cwdRef = undefined;
     await this.releaseCwdSnapshot(cwdRef);
@@ -1469,6 +1340,7 @@ export class KernelProcessTable {
     const proc = this.processes.get(pid);
     if (!proc) {
       this.retired.add(pid);
+      this.onContextRetired?.(pid);
       return Promise.resolve();
     }
     return this.startRelease(proc, "exit");
@@ -1508,14 +1380,12 @@ export class KernelProcessTable {
     }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
     const isLastLiveForTask = !this.liveTaskCounts.has(proc.taskPid);
-    this.decrementLiveGroupCounts(proc.sid, proc.pgid);
-    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged;
     const detachedFds =
       mode === "exit" || isLastLiveForTask
         ? proc.fds.detachAllForExit({ releaseTaskLocks: isLastLiveForTask })
         : proc.fds.detachAllForContextRetire({ releaseCloexecLocks });
-    this.cleanupEmptySessionCtty(proc.sid);
+    this.onContextRetired?.(pid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
     }
@@ -1538,11 +1408,6 @@ export class KernelProcessTable {
   async exitAll(): Promise<void> {
     const exits = Array.from(this.processes.keys(), (pid) => this.exitProcess(pid));
     await Promise.all(exits.concat(Array.from(this.exiting.values())));
-  }
-
-  /** Wire `DevfsDriver` hooks for `/dev/ptmx`, `/dev/pts/<n>`, and `/dev/tty`. */
-  createDevfsHooks() {
-    return this.ptyManager.createDevfsHooks((pid) => this.getControllingPtyId(pid));
   }
 
   /** Wire `ProcfsDriver` hooks exposing live `/proc/<pid>/{status,cmdline,exe,fd/<n>}`. */
@@ -1578,12 +1443,11 @@ export class KernelProcessTable {
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
-  private commitChild(proc: KernelProcessState): KernelProcessState {
+  private commitChild(proc: KernelProcessState, sourcePid?: number): KernelProcessState {
     this.processes.set(proc.pid, proc);
     this.contextsByKey.set(proc.contextKey, proc);
     adjustCount(this.liveTaskCounts, proc.taskPid, 1);
-    this.incrementLiveGroupCounts(proc.sid, proc.pgid);
-    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, 1);
+    if (sourcePid !== undefined) this.onContextInherited?.(sourcePid, proc.pid);
     return proc;
   }
 
@@ -1593,7 +1457,7 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
   }
 
-  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while live, referenced, or context-retired. */
+  /** Enforce O(1) PID reservation: a PID cannot be reused while live or context-retired. */
   private assertPidAvailable(pid: number): void {
     if (this.retiredContexts.has(pid)) {
       throw new VfsErrnoError(Errno.EEXIST, `Context PID ${pid} has been retired`);
@@ -1601,47 +1465,6 @@ export class KernelProcessTable {
     const existing = this.processes.get(pid);
     if (existing?.alive) {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
-    }
-    if (this.liveSidCounts.has(pid) || this.livePgidCounts.has(pid)) {
-      throw new VfsErrnoError(
-        Errno.EEXIST,
-        `PID ${pid} is reserved while active session or process group members remain`,
-      );
-    }
-  }
-
-  private incrementLiveGroupCounts(sid: number, pgid: number): void {
-    this.liveSidCounts.set(sid, (this.liveSidCounts.get(sid) ?? 0) + 1);
-    this.livePgidCounts.set(pgid, (this.livePgidCounts.get(pgid) ?? 0) + 1);
-  }
-
-  private decrementLiveGroupCounts(sid: number, pgid: number): void {
-    const nextSid = (this.liveSidCounts.get(sid) ?? 1) - 1;
-    if (nextSid <= 0) this.liveSidCounts.delete(sid);
-    else this.liveSidCounts.set(sid, nextSid);
-    const nextPgid = (this.livePgidCounts.get(pgid) ?? 1) - 1;
-    if (nextPgid <= 0) this.livePgidCounts.delete(pgid);
-    else this.livePgidCounts.set(pgid, nextPgid);
-  }
-
-  private cleanupEmptySessionCtty(sid: number): void {
-    const ptyId = this.sessionCtty.get(sid);
-    if (ptyId === undefined || this.publishedSidCounts.has(sid)) return;
-    // Only staged members can remain, and they still cache the terminal: drop it as master
-    // hangup does. With no live member left, no record caches it.
-    if (this.liveSidCounts.has(sid)) this.clearControllingTerminalForSession(ptyId, sid);
-    else this.sessionCtty.delete(sid);
-    this.ptyManager.getPair(ptyId)?.detachSession(sid);
-  }
-
-  private clearControllingTerminalForSession(ptyId: number, sid: number): void {
-    if (this.sessionCtty.get(sid) === ptyId) {
-      this.sessionCtty.delete(sid);
-    }
-    for (const proc of this.processes.values()) {
-      if (proc.alive && proc.sid === sid && proc.cttyPtyId === ptyId) {
-        proc.cttyPtyId = undefined;
-      }
     }
   }
 }

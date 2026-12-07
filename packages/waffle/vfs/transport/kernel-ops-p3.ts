@@ -50,19 +50,6 @@ function requiredEmptyPathRights(options: OpenOptions): bigint {
   return required;
 }
 
-function maybeAcquireControllingTerminal(
-  host: Phase2DispatchHost,
-  pid: number,
-  flags: number,
-  file: Extract<CanonicalOfd["resource"], { readonly kind: "vfs" }>["file"],
-): void {
-  host.processTable.maybeAcquireControllingTerminal(
-    pid,
-    file.ptyHandle,
-    (flags & OpenFlagBit.NOCTTY) !== 0,
-  );
-}
-
 async function handleOpenAt(
   host: Phase2DispatchHost,
   pid: number,
@@ -85,7 +72,7 @@ async function handleOpenAt(
       `Descriptor ${dirFd} is not a VFS handle`,
     );
   }
-  await handleOpenAtVfsDir(host, pid, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
+  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
 }
 
 async function handleOpenAtCwd(
@@ -119,7 +106,6 @@ async function handleOpenAtCwd(
     }
     const fd = slot.commit(openedOfd, { cloexec, rights: openRightsFor(options.access) });
     committed = true;
-    maybeAcquireControllingTerminal(host, pid, req.flags, file);
     host.finishOk(BigInt(fd), 0);
   } catch (err) {
     slot.release();
@@ -154,7 +140,6 @@ async function openAtTargetFile(
 
 async function handleOpenAtVfsDir(
   host: Phase2DispatchHost,
-  pid: number,
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
   dirOfd: CanonicalOfd,
   dirRights: bigint,
@@ -190,7 +175,6 @@ async function handleOpenAtVfsDir(
     const rights = emptyPath ? baseRights & dirRights : baseRights;
     const fd = slot.commit(openedOfd, { cloexec, rights });
     committed = true;
-    maybeAcquireControllingTerminal(host, pid, req.flags, file);
     host.finishOk(BigInt(fd), 0);
   } catch (err) {
     slot.release();

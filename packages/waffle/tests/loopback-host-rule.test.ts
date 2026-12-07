@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { AGAIN } from "../browser/net/protocol.js";
 import {
   body,
@@ -10,7 +10,7 @@ import {
   response,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs(afterEach);
+const openPairs = loopbackFetchPairs(beforeEach, afterEach);
 
 const PORT = 32216;
 /** Status of the stand-in for the real network, so a fetch that left the guest is visible. */
@@ -79,6 +79,7 @@ async function connectReaches(server: Peer, client: Peer, listener: number, host
 test.each(["::", "localhost"])(
   "fetch and connect agree on which hosts reach a server bound to %s",
   async (bind) => {
+    const pair = openPairs();
     const { server, client, listener } = await pair(outside, bind);
     const reached = [];
     for (const host of HOSTS) {
@@ -96,6 +97,7 @@ test.each(["::", "localhost"])(
 );
 
 test("fetch reaches a guest server at 127.0.0.2", async () => {
+  const pair = openPairs();
   const { server, client, listener } = await pair(outside);
   const served = server.call({ op: "respond", listener, bytes: response(200, "", "inside") });
   const id = await handle(client, { op: "fetch", url: `http://127.0.0.2:${PORT}/` });

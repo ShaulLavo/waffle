@@ -68,6 +68,9 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
     "Process-owner Worker process-group and session turns; guests never import it.",
+  "proc/tty/discipline.ts": "Process-owner Worker TTY line discipline; guests never import it.",
+  "proc/tty/controller.ts":
+    "Process-owner Worker TTY controller and slot authority; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor-helpers.ts":
@@ -162,7 +165,9 @@ export const enforcedModules = [
   "proc/intrinsics/core.ts",
   "proc/intrinsics/host.ts",
   "core/control/errors.ts",
-  "proc/pty.ts",
+  "proc/tty/table.ts",
+  "proc/tty/endpoint.ts",
+  "proc/tty/client.ts",
   "thread/guest-bootstrap.ts",
   "thread/guest-worker.ts",
   "thread/guest-imports.ts",
@@ -189,6 +194,7 @@ export const enforcedModules = [
   "group/protocol.ts",
   "link/dylink.ts",
   "proc/abi.ts",
+  "proc/owner/spawn-action-parse.ts",
   "proc/access.ts",
   "proc/admission.ts",
   "core/control/cells.ts",

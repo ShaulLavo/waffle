@@ -179,6 +179,7 @@ export class BrowserProcessBroker {
         register: (rootPid, pipe) => this.owners.pipeRegistered(rootPid, pipe),
         retire: (rootPid, id) => this.owners.pipeRetired(rootPid, id),
       },
+      onReleaseTtyTransfer: (transferId) => this.owners.releaseTtyTransfer(transferId),
     });
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
@@ -206,7 +207,12 @@ export class BrowserProcessBroker {
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });
-    const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
+    const staging = new ExecStaging(
+      options.filesystem,
+      this.pipes,
+      this.descriptors,
+      this.owners.execTtyHooks(() => this.images),
+    );
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
       onTransportChanged: (pid) => this.images.transportChanged(pid),
@@ -1088,6 +1094,7 @@ export class BrowserProcessBroker {
       const root = this.options.table.get(pid)?.rootPid;
       if (root !== undefined && root !== rootPid) continue;
       this.rootDirectories.registryFor(rootPid)?.collectProcess(pid);
+      this.owners.notifyProcessExit(rootPid, pid, transport);
     }
   }
   private quiesceProcess(pid: number): void | Promise<void> {

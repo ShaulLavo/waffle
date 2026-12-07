@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import { ROOT_CALLER } from "../../vfs/index.js";
 import { PollEvent, STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../../vfs/kernel/index.js";
-import { FcntlFdCmd, PtyIoctlCmd, VfsGuestClient } from "../../vfs/transport/index.js";
+import { FcntlFdCmd, VfsGuestClient } from "../../vfs/transport/index.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -39,20 +39,7 @@ self.onmessage = (ev: MessageEvent) => {
   client.closeFdSync(dupFd);
   client.closeFdSync(relFd);
 
-  // 3. Synchronous PTY (/dev/ptmx -> TIOCGPTN -> /dev/pts/<n> -> TIOCSWINSZ -> pollSync)
-  const master = client.openSync("/dev/ptmx", { access: "readwrite" });
-  const ptn = Number(client.ptyIoctlSync(master, PtyIoctlCmd.TIOCGPTN).res);
-  const slave = client.openSync(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
-  client.ptyIoctlSync(master, PtyIoctlCmd.TIOCSWINSZ, 30n, 100n);
-  client.writevSync(slave, [enc.encode("pty-sync")]);
-  const ptyPoll = client.pollSync([{ fd: master, events: PollEvent.POLLIN }], 100);
-  const ptyBuf = new Uint8Array(16);
-  const ptyRead = client.readvSync(master, [ptyBuf]);
-  const ptyText = dec.decode(ptyBuf.subarray(0, ptyRead));
-  client.closeFdSync(slave);
-  client.closeFdSync(master);
-
-  // 4. Synchronous AF_UNIX socketpair + SCM_RIGHTS FD passing + pollSync
+  // 3. Synchronous AF_UNIX socketpair + SCM_RIGHTS FD passing + pollSync
   const [sockA, sockB] = client.socketpairSync();
   client.fcntlFdSync(sockB, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
   client.sendMsgSync(sockA, enc.encode("sync-scm"), [sharedFd]);
@@ -71,8 +58,6 @@ self.onmessage = (ev: MessageEvent) => {
     stage: "parking-on-lock",
     workerCwd,
     appendShared,
-    ptyPollReady: ptyPoll.length === 1 && (ptyPoll[0]!.revents & PollEvent.POLLIN) !== 0,
-    ptyText,
     sockPollReady: sockPoll.length === 1 && (sockPoll[0]!.revents & PollEvent.POLLIN) !== 0,
     scmPayload: dec.decode(rec.data),
     sharedText,

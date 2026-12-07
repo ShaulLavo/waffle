@@ -25,7 +25,7 @@ import {
   type GuestSignalOutcome,
   type LogicalGroupTarget,
 } from "./signals.js";
-import type { OwnerImage } from "./spawn.js";
+import type { OwnerImage, OwnerRoot } from "./spawn.js";
 
 /**
  * POSIX process groups and sessions, serialized on the process owner. Every write to a row's
@@ -236,7 +236,89 @@ export function serveGuestSetsid(image: OwnerImage): GroupChangeOutcome {
     caller.pid,
     caller.pid,
   );
+  image.root.ttys.onSetsid(caller.pid);
   return { result: caller.pid, swept };
+}
+
+/** Caller's authoritative POSIX `(logicalPid, pgid, sid, rootPid)` from the shared directory. */
+export function readOwnerCallerMembership(sender: DirectoryHandle): {
+  readonly row: Row;
+  readonly logicalPid: number;
+  readonly pgid: number;
+  readonly sid: number;
+  readonly rootPid: number;
+} {
+  const caller = callerOf(sender);
+  return {
+    row: caller.row,
+    logicalPid: caller.pid,
+    pgid: caller.pgid,
+    sid: caller.sid,
+    rootPid: caller.row.rootPid,
+  };
+}
+
+/** True when at least one admitted process in `sessionId` belongs to `pgid`. */
+export function hasLiveSessionGroup(
+  directory: SharedArrayBuffer,
+  sessionId: number,
+  pgid: number,
+): boolean {
+  for (const row of directoryGroupMembers(directory, pgid)) {
+    if (sidOf(row) === sessionId && rowUnexited(row)) return true;
+  }
+  return false;
+}
+
+/** Deliver an owner-originated TTY signal (ISIG/SIGWINCH/SIGHUP/SIGCONT) to `(sessionId, pgid)`. */
+export function deliverTtyGroupSignal(
+  root: OwnerRoot,
+  sessionId: number,
+  pgid: number,
+  signal: number,
+): GuestSignalOutcome {
+  const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>();
+  for (const row of directoryGroupMembers(root.directory, pgid)) {
+    if (row.parentPid === 0 || sidOf(row) !== sessionId) continue;
+    const priority = rowPriority(row);
+    const existing = grouped.get(row.processIdentity.pid);
+    if (!existing) {
+      grouped.set(row.processIdentity.pid, { primary: row, priority, members: [row] });
+      continue;
+    }
+    existing.members.push(row);
+    if (priority > existing.priority) {
+      existing.primary = row;
+      existing.priority = priority;
+    }
+  }
+  const targets = Array.from(grouped.values(), ({ primary, members }) => ({ primary, members }));
+  if (targets.length === 0) return { pids: [], fatalPids: [], signal };
+  return deliverOwnerGroupTargets(root, targets, signal, []);
+}
+
+/** Deliver an owner-originated TTY hangup/continue signal to the leader of `sessionId`. */
+export function deliverTtySessionLeaderSignal(
+  root: OwnerRoot,
+  sessionId: number,
+  signal: number,
+): GuestSignalOutcome {
+  const rows: Row[] = [];
+  for (const row of directoryLogicalMembers(root.directory, sessionId)) {
+    if (row.parentPid === 0 || sidOf(row) !== sessionId) continue;
+    rows.push(row);
+  }
+  if (rows.length === 0) return { pids: [], fatalPids: [], signal };
+  let primary = rows[0]!;
+  let best = rowPriority(primary);
+  for (let i = 1; i < rows.length; i++) {
+    const p = rowPriority(rows[i]!);
+    if (p > best) {
+      best = p;
+      primary = rows[i]!;
+    }
+  }
+  return deliverOwnerGroupTargets(root, [{ primary, members: rows }], signal, []);
 }
 
 /**

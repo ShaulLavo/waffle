@@ -519,6 +519,14 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
+  setTtyTable(pid: number, buffer: SharedArrayBuffer | null): Promise<void> {
+    return this.call({
+      type: "setTtyTable",
+      pid,
+      buffer,
+    }) as Promise<void>;
+  }
+
   initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<number> {
     return this.call({
       type: "initProcessCwd",

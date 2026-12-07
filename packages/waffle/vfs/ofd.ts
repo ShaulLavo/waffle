@@ -1,4 +1,3 @@
-import type { DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
@@ -49,7 +48,6 @@ export interface VfsOpenFile {
   readonly access: OpenOptions["access"];
   readonly append: boolean;
   readonly syncOnWrite: boolean;
-  readonly ptyHandle?: DevfsPtyHandle;
   setAppend(value: boolean): void;
   stat(): Promise<InodeStat>;
   read(
@@ -137,12 +135,10 @@ export interface SharedOfdState {
   readonly access: OpenOptions["access"];
   append: boolean;
   readonly syncOnWrite: boolean;
-  readonly ptyHandle: DevfsPtyHandle | undefined;
   offset: bigint;
   refs: number;
   inFlightOps: number;
   closingFinal: boolean;
-  ptyClosePromise: Promise<void> | undefined;
   finalReleaseDone: boolean;
   cursorChain: Promise<void>;
 }
@@ -222,14 +218,6 @@ function runOnCursorQueue<T>(shared: SharedOfdState, fn: () => Promise<T>): Prom
   return result;
 }
 
-function closePtyOnce(shared: SharedOfdState): Promise<void> {
-  if (!shared.ptyHandle) return Promise.resolve();
-  if (!shared.ptyClosePromise) {
-    shared.ptyClosePromise = Promise.resolve().then(() => shared.ptyHandle!.close());
-  }
-  return shared.ptyClosePromise;
-}
-
 async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return;
   shared.finalReleaseDone = true;
@@ -279,7 +267,6 @@ export function createOpenFileHandle(
     get syncOnWrite(): boolean {
       return shared.syncOnWrite;
     },
-    ...(shared.ptyHandle ? { ptyHandle: shared.ptyHandle } : {}),
     setAppend: (value: boolean) => {
       ensureOpen();
       shared.append = value;
@@ -294,8 +281,6 @@ export function createOpenFileHandle(
       if (shared.access === "write") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
-      // PTY endpoints are full-duplex streams; bypass the file-offset queue.
-      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.read(into, opts));
       if (opts?.offset !== undefined) {
         return withInFlight(() => readFromOfd(shared, caller, into, opts.offset!));
       }
@@ -313,11 +298,6 @@ export function createOpenFileHandle(
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
       if (maxBytes <= 0 || chunkSize <= 0) return Promise.resolve(0);
-      if (shared.ptyHandle) {
-        return withInFlight(() =>
-          readPtyFramed(shared.ptyHandle!, Math.min(maxBytes, chunkSize), onChunk, opts),
-        );
-      }
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           streamFromOfd(
@@ -352,7 +332,6 @@ export function createOpenFileHandle(
       if (shared.access === "read") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
       }
-      if (shared.ptyHandle) return withInFlight(() => shared.ptyHandle!.write(bytes, opts));
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
@@ -372,9 +351,6 @@ export function createOpenFileHandle(
       ensureOpen();
       if (shared.access === "read") {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
-      }
-      if (shared.ptyHandle) {
-        return withInFlight(() => writePtyFramed(shared.ptyHandle!, pullFrame, opts));
       }
       const stageBuf = opts?.stageBuffer;
       if (opts?.offset !== undefined) {
@@ -485,19 +461,7 @@ export function createOpenFileHandle(
       if (shared.refs > 0) return;
       host.locks.releaseAllForOfd(lockTarget(), shared.id);
       shared.closingFinal = true;
-      // Hold an in-flight pin across ptyHandle.close() so a parked read settling mid-close
-      // cannot release the mount/driver before endpoint shutdown completes.
-      shared.inFlightOps++;
-      let closeError: unknown;
-      try {
-        await closePtyOnce(shared);
-      } catch (err) {
-        closeError = err;
-      } finally {
-        shared.inFlightOps--;
-        await finishFinalOfdRelease(host, shared);
-      }
-      if (closeError !== undefined) throw closeError;
+      await finishFinalOfdRelease(host, shared);
     },
   };
 }
@@ -607,18 +571,6 @@ async function readFromOfd(
   return shared.mount.driver.readRange(caller, shared.inode, offset, into);
 }
 
-async function readPtyFramed(
-  pty: DevfsPtyHandle,
-  cap: number,
-  onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<boolean>,
-  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-): Promise<number> {
-  const buf = new Uint8Array(cap);
-  const n = await pty.read(buf, opts);
-  if (n > 0) await onChunk(buf.subarray(0, n), true);
-  return n;
-}
-
 async function tryCaptureOfdRevision(
   shared: SharedOfdState,
   caller: CallerContext,
@@ -711,50 +663,6 @@ async function streamFromOfdLoop(
     if (isFinal) break;
   }
   return totalSent;
-}
-
-async function drainPtyFrame(
-  pty: DevfsPtyHandle,
-  chunk: Uint8Array,
-  priorTotal: number,
-  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-): Promise<{ readonly written: number; readonly stop: boolean }> {
-  let offset = 0;
-  while (offset < chunk.byteLength) {
-    let n: number;
-    try {
-      n = await pty.write(chunk.subarray(offset), opts);
-    } catch (err) {
-      if (priorTotal + offset > 0) return { written: offset, stop: true };
-      throw err;
-    }
-    if (n <= 0) return { written: offset, stop: true };
-    offset += n;
-    if (opts?.nonBlock && offset < chunk.byteLength) return { written: offset, stop: true };
-  }
-  return { written: offset, stop: false };
-}
-
-async function writePtyFramed(
-  pty: DevfsPtyHandle,
-  pullFrame: () => Promise<Uint8Array | undefined>,
-  opts?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-): Promise<number> {
-  let total = 0;
-  while (true) {
-    let chunk: Uint8Array | undefined;
-    try {
-      chunk = await pullFrame();
-    } catch (err) {
-      if (total > 0) return total;
-      throw err;
-    }
-    if (!chunk || chunk.byteLength === 0) break;
-    const step = await drainPtyFrame(pty, chunk, total, opts);
-    total += step.written;
-    if (step.stop) break;
-  }
-  return total;
 }
 
 async function streamWriteToOfd(

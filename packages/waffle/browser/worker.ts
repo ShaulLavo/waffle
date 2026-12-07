@@ -1294,6 +1294,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           onThreadSpawn: () => {
             hasSpawnedThread = true;
           },
+          ttyTransport: () => runtimeProcess!.ttyTransport(),
           ...(req.processOwner ? { processOwner: req.processOwner } : {}),
         },
         {
@@ -1301,6 +1302,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           createFilesystemDescriptorCodec,
           createRuntimeTerminalCodec,
           workerProcessPipeRegistry: runtime!.workerProcessPipeRegistry,
+          workerProcessTtyTable: runtime!.workerProcessTtyTable,
           ownerAttachmentPort: runtime!.ownerAttachmentPort,
         },
       );
@@ -1335,7 +1337,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         futexReady: groupMember.watchReady,
         threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),
-        createPty: (cols, rows) => runtimeProcess!.createPty(cols, rows),
         wait,
       });
       installProcessImports(processImports, process.imports, checkActive, observedPoll);

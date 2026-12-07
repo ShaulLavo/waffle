@@ -19,8 +19,10 @@ import type {
 import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js";
+import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 import type { SpawnLane } from "./contracts.js";
@@ -216,6 +218,10 @@ export class ProcessOwnerHost {
     number,
     { resolve(result: OwnerSignalResult): void; reject(error: unknown): void }
   >();
+  private readonly pendingTtyRetains = new Map<
+    number,
+    { resolve(transfer: TtyTransferRecord): void; reject(error: unknown): void }
+  >();
   /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
   private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
@@ -331,8 +337,11 @@ export class ProcessOwnerHost {
   }
 
   registerRoot(transport: WorkerProcessTransport, filesystem: VfsIdentity): number {
-    const registry = (transport.data as { pipeRegistry?: PipePublicationRegistryHandle })
-      .pipeRegistry;
+    const data = transport.data as {
+      pipeRegistry?: PipePublicationRegistryHandle;
+      ttyTable?: { readonly buffer: SharedArrayBuffer };
+    };
+    const registry = data.pipeRegistry;
     if (!registry) throw new TypeError("process root has no pipe registry");
     const key = this.nextKey++;
     this.post({
@@ -341,6 +350,7 @@ export class ProcessOwnerHost {
       directory: transport.directory,
       identity: transport.identity,
       pipeRegistry: registry,
+      ...(data.ttyTable ? { ttyTable: data.ttyTable.buffer } : {}),
       vfsAllocator: filesystem.allocator,
       ...(filesystem.machineId === undefined ? {} : { machineId: filesystem.machineId }),
       acknowledgeSignals: true,
@@ -395,6 +405,37 @@ export class ProcessOwnerHost {
       targets,
       signal,
     }));
+  }
+
+  /** Retain an exec-successor TTY transfer hold from `imageKey` on the owner. */
+  retainTtyTransfer(
+    root: number,
+    imageKey: number,
+    endpointId: number,
+  ): Promise<TtyTransferRecord> {
+    const build = (id: number) => ({
+      type: "tty-retain-transfer" as const,
+      id,
+      root,
+      imageKey,
+      endpointId,
+    });
+    return this.requestControl(this.pendingTtyRetains, root, build);
+  }
+
+  /** Release an unadopted TTY transfer hold (idempotent if already adopted). */
+  releaseTtyTransfer(root: number, transferId: number): void {
+    this.postQuietly({ type: "tty-release-transfer", root, transferId });
+  }
+
+  /** Notify the owner that a session leader exited (idempotent). */
+  notifyTtySessionLeaderExit(root: number, sessionId: number): void {
+    this.postQuietly({ type: "tty-session-leader-exit", root, sessionId });
+  }
+
+  /** Notify the owner that a process exited so its controlling-terminal mapping is cleared. */
+  notifyTtyProcessExit(root: number, logicalPid: number): void {
+    this.postQuietly({ type: "tty-process-exit", root, logicalPid });
   }
 
   private requestControl<T>(
@@ -656,6 +697,9 @@ export class ProcessOwnerHost {
     const signals = Array.from(this.pendingSignalRequests.values());
     this.pendingSignalRequests.clear();
     for (const pending of signals) pending.reject(error);
+    const ttys = Array.from(this.pendingTtyRetains.values());
+    this.pendingTtyRetains.clear();
+    for (const pending of ttys) pending.reject(error);
   }
 
   /** The page's own termination of the owner is a fault like any other. */
@@ -778,6 +822,11 @@ export class ProcessOwnerHost {
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
   ): Omit<Extract<OwnerControlMessage, { type: "image" }>, "lane" | "body"> {
+    const ttyTransfers: number[] = [];
+    for (const resource of transport.resources) {
+      if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined)
+        ttyTransfers.push(resource.transferId);
+    }
     return {
       type: "image",
       key,
@@ -790,6 +839,7 @@ export class ProcessOwnerHost {
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
+      ...(ttyTransfers.length ? { ttyTransfers } : {}),
     };
   }
 
@@ -928,6 +978,11 @@ export class ProcessOwnerHost {
       const pending = this.pendingSignalRequests.get(message.id);
       this.pendingSignalRequests.delete(message.id);
       pending?.reject(new ProcessError(ProcessErrno.SRCH, "signal request was not sent"));
+    }
+    if (message.type === "tty-retain-transfer") {
+      const pending = this.pendingTtyRetains.get(message.id);
+      this.pendingTtyRetains.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "tty transfer request was not sent"));
     }
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
@@ -1102,7 +1157,20 @@ export class ProcessOwnerHost {
       case "signal-notice":
         this.handleSignalNotice(message);
         return;
+      case "tty-transfer-retained":
+        this.settleTtyTransferRetain(message);
+        return;
     }
+  }
+
+  private settleTtyTransferRetain(
+    message: Extract<OwnerPageMessage, { type: "tty-transfer-retained" }>,
+  ): void {
+    const pending = this.pendingTtyRetains.get(message.id);
+    if (!pending) return;
+    this.pendingTtyRetains.delete(message.id);
+    if (message.ok && message.transfer) pending.resolve(message.transfer);
+    else pending.reject(new ProcessError(message.errno ?? ProcessErrno.BADF, "tty retain failed"));
   }
 
   private settleExecCommit(message: Extract<OwnerPageMessage, { type: "exec-committed" }>): void {
@@ -1208,7 +1276,11 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
     message.type === "exec-commit" ||
     message.type === "signal-pid" ||
     message.type === "signal-job" ||
-    message.type === "signal-targets"
+    message.type === "signal-targets" ||
+    message.type === "tty-retain-transfer" ||
+    message.type === "tty-release-transfer" ||
+    message.type === "tty-session-leader-exit" ||
+    message.type === "tty-process-exit"
   )
     return message.root === root;
   return false;

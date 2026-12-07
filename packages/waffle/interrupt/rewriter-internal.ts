@@ -1,7 +1,7 @@
 import { decodeWasmLimits } from "../memory/limits.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 15;
+export const INTERRUPT_REWRITER_REVISION = 16;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -58,9 +58,9 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["job_of", { params: [0x7f], results: [0x7f] }],
   ["pipe", { params: [0x7f], results: [0x7f] }],
   ["pipe2", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["pty_open", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["pty_resize", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["pty_size", { params: [0x7f, 0x7f], results: [0x7f] }],
+  ["tty_openpt", { params: [0x7f, 0x7f], results: [0x7f] }],
+  ["tty_open_peer", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  ["tty_ioctl", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["dup", { params: [0x7f], results: [0x7f] }],
   ["fd_dup", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["fd_cloexec", { params: [0x7f, 0x7f], results: [0x7f] }],

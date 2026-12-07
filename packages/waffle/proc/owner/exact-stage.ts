@@ -167,6 +167,7 @@ export interface ExactStageFinalized {
   readonly bindings: WorkerDescriptorBinding[];
   readonly resources: unknown[];
   readonly unusedReservations: readonly HeldPipeReservation[];
+  readonly unusedTtyTransfers: readonly number[];
 }
 
 interface ExactPlanState {
@@ -688,12 +689,17 @@ function checkNamedPreopens(table: ReadonlyMap<number, ExactSlot>): void {
   }
 }
 
-function collectDroppedReservations(
+function collectDroppedResources(
   originalResources: readonly CommittedResource[],
   usedOriginalIndices: ReadonlySet<number>,
-): { readonly resources: unknown[]; readonly droppedReservations: Set<PipeReservation> } {
+): {
+  readonly resources: unknown[];
+  readonly droppedReservations: Set<PipeReservation>;
+  readonly droppedTtyTransfers: number[];
+} {
   const resources: unknown[] = [];
   const droppedReservations = new Set<PipeReservation>();
+  const droppedTtyTransfers: number[] = [];
   for (let index = 0; index < originalResources.length; index++) {
     const original = originalResources[index]!;
     if (usedOriginalIndices.has(index)) {
@@ -702,12 +708,9 @@ function collectDroppedReservations(
     }
     resources.push({ kind: "dropped" });
     if (original.kind === "pipe") droppedReservations.add(original.reservation);
-    else if (original.kind === "pty") {
-      droppedReservations.add(original.read);
-      droppedReservations.add(original.write);
-    }
+    else if (original.kind === "tty") droppedTtyTransfers.push(original.transferId);
   }
-  return { resources, droppedReservations };
+  return { resources, droppedReservations, droppedTtyTransfers };
 }
 
 interface ExactBindingContext {
@@ -942,7 +945,7 @@ export function finalizeExactStage(
       );
     }
   }
-  const { resources, droppedReservations } = collectDroppedReservations(
+  const { resources, droppedReservations, droppedTtyTransfers } = collectDroppedResources(
     originalResources,
     usedOriginalIndices,
   );
@@ -963,5 +966,5 @@ export function finalizeExactStage(
     bindings.push(buildExactBinding(fd, slot, ctx));
   }
   bindings.sort((a, b) => a.fd - b.fd);
-  return { bindings, resources, unusedReservations };
+  return { bindings, resources, unusedReservations, unusedTtyTransfers: droppedTtyTransfers };
 }

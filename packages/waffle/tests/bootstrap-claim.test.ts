@@ -23,12 +23,14 @@ import {
   attachPipeEndpoint,
   attachPipePublicationRegistry,
 } from "../proc/pipes.js";
-import { allocatePtyGeometry, attachPtyEndpoint } from "../proc/pty.js";
+import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import {
   createWorkerProcessTransport,
   installWorkerBindings,
   workerProcessPipeRegistry,
   workerProcessState,
+  workerProcessTtyTable,
   WorkerProcessClient,
 } from "../proc/worker-client.js";
 import { WorkerPipeBroker, createWorkerPipeCodec } from "../proc/worker-pipes.js";
@@ -77,7 +79,10 @@ const unusedCodec = (): never => {
 // calling anything extra, and a retired image yields no authority at all.
 test("each bootstrap capability claims its image, and refuses once the image is retired", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
-  root.data = { pipeRegistry: { buffer: new SharedArrayBuffer(8) } };
+  root.data = {
+    pipeRegistry: { buffer: new SharedArrayBuffer(8) },
+    ttyTable: { buffer: allocateTtyTable() },
+  };
   const connection = { ...createTestVfsIdentity(), port: new MessageChannel().port1 };
   const outcome = serializeOutcome(outcomeWord());
   const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 8 }).handle();
@@ -86,11 +91,13 @@ test("each bootstrap capability claims its image, and refuses once the image is 
   // Each attach takes a fresh reference, so every use gets its own retained endpoint.
   const endpoint = (index = 0, mode: "read" | "write" = "read") =>
     pipes[index]!.retain(pid, mode).handle();
-  const pty = () => ({
+  const tty = () => ({
+    kind: "tty" as const,
+    slot: 0,
+    generation: 1,
+    endpointId: 1,
     role: "slave" as const,
-    read: endpoint(0, "read"),
-    write: endpoint(1, "write"),
-    geometry: allocatePtyGeometry(80, 24),
+    fdflags: allocateTtyFdflags(),
   });
   const codec = createWorkerPipeCodec();
   const uses: [string, (claim: { bootstrapClaim: SharedArrayBuffer }) => unknown][] = [
@@ -106,6 +113,7 @@ test("each bootstrap capability claims its image, and refuses once the image is 
         }),
     ],
     ["pipe registry", (claim) => workerProcessPipeRegistry({ ...root, ...claim })],
+    ["tty table", (claim) => workerProcessTtyTable({ ...root, ...claim })],
     [
       "inherited bindings",
       (claim) =>
@@ -116,12 +124,11 @@ test("each bootstrap capability claims its image, and refuses once the image is 
     ["pipe registry attach", (claim) => attachPipePublicationRegistry({ ...registry, ...claim })],
     ["pipe endpoint", (claim) => attachPipeEndpoint({ ...endpoint(), ...claim })],
     ["pipe controller", (claim) => attachPipeController({ ...endpoint(), ...claim })],
-    ["pty endpoint", (claim) => attachPtyEndpoint({ ...pty(), ...claim })],
     [
       "inherited pipe token",
       (claim) => codec.import({ kind: "pipe", endpoint: { ...endpoint(), ...claim } }, pid),
     ],
-    ["inherited pty token", (claim) => codec.import({ kind: "pty", ...pty(), ...claim }, pid)],
+    ["inherited tty token", (claim) => codec.import({ ...tty(), ...claim }, pid)],
     ["filesystem client", (claim) => new VfsRuntimeClient({ ...connection, ...claim })],
     [
       "sibling filesystem section",
@@ -204,20 +211,15 @@ test("a retired image's pipe handles reach neither the import callback nor a cac
   expect(() =>
     codec.import({ kind: "pipe", endpoint: { ...endpoint, ...claimed(retired) } }, pid),
   ).toThrow("retired before it started");
-  const pty = {
-    kind: "pty" as const,
+  const tty = {
+    kind: "tty" as const,
+    slot: 0,
+    generation: 1,
+    endpointId: 1,
     role: "slave" as const,
-    read: pipe.retain(pid, "read").handle(),
-    write: other.retain(pid, "write").handle(),
-    geometry: allocatePtyGeometry(80, 24),
+    fdflags: allocateTtyFdflags(),
   };
-  expect(() => codec.import({ ...pty, ...claimed(retired) }, pid)).toThrow(
-    "retired before it started",
-  );
-  expect(() => codec.import({ ...pty, read: { ...pty.read, ...claimed(retired) } }, pid)).toThrow(
-    "retired before it started",
-  );
-  expect(() => codec.import({ ...pty, write: { ...pty.write, ...claimed(retired) } }, pid)).toThrow(
+  expect(() => codec.import({ ...tty, ...claimed(retired) }, pid)).toThrow(
     "retired before it started",
   );
   expect(seen).toEqual([]);

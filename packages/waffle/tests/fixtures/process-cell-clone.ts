@@ -315,6 +315,7 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     releasePipe: () => {
       throw new Error("the clone fixture spawns no pipes");
     },
+    releaseTtyTransfer: () => {},
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => errors.push(error),

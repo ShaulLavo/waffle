@@ -48,10 +48,8 @@ export async function reopenOpenFile(
   const inode = await mount.driver.getattr(caller, source.inode);
   validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
   host.retainMountRef(mount.id);
-  const ptyHandle = await retainReopenResources(mount, inode, caller, () =>
-    host.releaseMountRef(mount.id),
-  );
-  const file = host.createOfd(mount, inode.ino, options, caller, ptyHandle);
+  await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
+  const file = host.createOfd(mount, inode.ino, options, caller);
   const wantsWrite = options.access === "write" || options.access === "readwrite";
   if (!options.truncate || !wantsWrite || inode.kind !== "file") return file;
   try {

@@ -379,8 +379,6 @@ export class CanonicalOfd {
       return;
     }
     if (this.resource.kind === "vfs") {
-      const pty = this.resource.file.ptyHandle;
-      if (pty) await pty.close().catch(() => {});
       if (this.ioPins === 0) {
         await this.closeResource();
       }
@@ -431,22 +429,14 @@ export class CanonicalOfd {
 
   readiness(): number {
     if (this.dropped) return PollEvent.POLLNVAL;
-    if (this.resource.kind === "vfs") {
-      const pty = this.resource.file.ptyHandle;
-      if (pty?.readiness) return pty.readiness();
-      return PollEvent.POLLIN | PollEvent.POLLOUT;
-    }
+    if (this.resource.kind === "vfs") return PollEvent.POLLIN | PollEvent.POLLOUT;
     if (this.resource.kind === "socket") return this.resource.socket.readiness();
     return PollEvent.POLLIN;
   }
 
   subscribeReadiness(listener: () => void): () => void {
     if (this.dropped) return () => {};
-    if (this.resource.kind === "vfs") {
-      const pty = this.resource.file.ptyHandle;
-      if (pty?.subscribeReadiness) return pty.subscribeReadiness(listener);
-      return () => {};
-    }
+    if (this.resource.kind === "vfs") return () => {};
     if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
     return () => {};
   }

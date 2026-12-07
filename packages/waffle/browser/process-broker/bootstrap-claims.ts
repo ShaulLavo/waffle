@@ -4,7 +4,7 @@ import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import { isMachineIdFileTokenRecord } from "../runtime-terminals.js";
 import {
   isWorkerPipeDescriptorToken,
-  isWorkerPtyDescriptorToken,
+  isWorkerTtyDescriptorToken,
 } from "../../proc/worker-pipes.js";
 
 type Claimed<T> = T & { readonly bootstrapClaim: SharedArrayBuffer };
@@ -36,8 +36,7 @@ export function claimBootstrapCapabilities<
     stamp(handle.registry ? { ...handle, registry: stamp(handle.registry) } : handle);
   const token = (value: unknown): unknown => {
     if (isWorkerPipeDescriptorToken(value)) return { ...value, endpoint: endpoint(value.endpoint) };
-    if (isWorkerPtyDescriptorToken(value))
-      return stamp({ ...value, read: endpoint(value.read), write: endpoint(value.write) });
+    if (isWorkerTtyDescriptorToken(value)) return stamp(value);
     if (isMachineIdFileTokenRecord(value)) return stamp(value);
     return value;
   };
@@ -59,12 +58,17 @@ export function claimBootstrapCapabilities<
   };
 }
 
-/** Only the runtime's own `filesystem` and `pipeRegistry` entries are replaced. */
+/** Only the runtime's own `filesystem`, `pipeRegistry` and `ttyTable` entries are replaced. */
 function claimedData(data: unknown, stamp: <T extends object>(record: T) => T): unknown {
   if (!data || typeof data !== "object") return data;
-  const { filesystem, pipeRegistry } = data as { filesystem?: unknown; pipeRegistry?: unknown };
+  const { filesystem, pipeRegistry, ttyTable } = data as {
+    filesystem?: unknown;
+    pipeRegistry?: unknown;
+    ttyTable?: unknown;
+  };
   const claimed: Record<string, unknown> = { ...data };
   if (filesystem && typeof filesystem === "object") claimed.filesystem = stamp(filesystem);
   if (pipeRegistry && typeof pipeRegistry === "object") claimed.pipeRegistry = stamp(pipeRegistry);
+  if (ttyTable && typeof ttyTable === "object") claimed.ttyTable = stamp(ttyTable);
   return claimed;
 }

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   body,
   decode,
@@ -10,7 +10,7 @@ import {
   response,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs(afterEach);
+const openPairs = loopbackFetchPairs(beforeEach, afterEach);
 
 /** The error record the guest reads for a failed fetch handle. */
 async function guestError(client: Peer, id: number): Promise<unknown> {
@@ -32,7 +32,7 @@ test.each([
 ])(
   'redirect "error" rejects status $status with UnexpectedRedirect, headers $headers',
   async ({ status, headers }) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const served = server.call({ op: "respond", listener, bytes: response(status, headers) });
     const id = await handle(client, { op: "fetch", url: `${url}/start`, redirect: "error" });
     await served;
@@ -42,7 +42,7 @@ test.each([
 );
 
 test.each([300, 304, 305, 306])('redirect "error" returns status %s as it is', async (status) => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -57,7 +57,7 @@ test.each([300, 304, 305, 306])('redirect "error" returns status %s as it is', a
 test.each(["file:/etc/hosts", "file:hosts", "data:text/plain,hi"])(
   "following a redirect to %s rejects with UnsupportedRedirectProtocol",
   async (location) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const served = server.call({
       op: "respond",
       listener,
@@ -73,7 +73,7 @@ test.each(["file:/etc/hosts", "file:hosts", "data:text/plain,hi"])(
 );
 
 test("following an unparsable Location rejects with RedirectURLInvalid", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -90,7 +90,7 @@ test("following an unparsable Location rejects with RedirectURLInvalid", async (
 });
 
 test("shared Worker follows a relative loopback redirect before publishing the head", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const first = server.call({
     op: "respond",
     listener,
@@ -113,7 +113,7 @@ test("shared Worker follows a relative loopback redirect before publishing the h
 test.each(["manual", "error"] satisfies RequestRedirect[])(
   "shared Worker redirect=%s",
   async (redirect) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const served = server.call({
       op: "respond",
       listener,
@@ -146,7 +146,7 @@ test.each([
 ])(
   "shared Worker status %s changes %s to %s",
   async (status, method, expectedMethod, expectedBody) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const first = server.call({
       op: "respond",
       listener,
@@ -175,7 +175,7 @@ test.each([
 );
 
 test("redirect without Location retains the response body", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -189,7 +189,7 @@ test("redirect without Location retains the response body", async () => {
 
 test("shared Worker crosses external policy in both directions and strips credentials", async () => {
   const calls: { url: string; options: RequestInit }[] = [];
-  const { server, client, listener, url } = await pair(async (target, options) => {
+  const { server, client, listener, url } = await openPairs()(async (target, options) => {
     calls.push({ url: target, options });
     return new Response(null, { status: 307, headers: { location: `${url}/final` } });
   });
@@ -224,7 +224,7 @@ test("shared Worker crosses external policy in both directions and strips creden
 });
 
 test("destination policy failure rejects a loopback redirect", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -239,7 +239,7 @@ test("destination policy failure rejects a loopback redirect", async () => {
 test.each(["file:///denied", "http://user:pass@fixture.invalid/", "http://["])(
   "rejects invalid destination %s",
   async (location) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const served = server.call({
       op: "respond",
       listener,
@@ -252,7 +252,7 @@ test.each(["file:///denied", "http://user:pass@fixture.invalid/", "http://["])(
 );
 
 test("shared Worker follows at most twenty redirects", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const serving = (async () => {
     for (let index = 0; index <= 20; index++)
       await server.call({ op: "respond", listener, bytes: response(302, "Location: /again\r\n") });
@@ -266,7 +266,7 @@ test("shared Worker follows at most twenty redirects", async () => {
 test("closing a redirected fetch aborts the pending destination", async () => {
   const entered = Promise.withResolvers<void>();
   const aborted = Promise.withResolvers<void>();
-  const { server, client, listener, url } = await pair(async (_target, options) => {
+  const { server, client, listener, url } = await openPairs()(async (_target, options) => {
     entered.resolve();
     return new Promise((_resolve, reject) =>
       options.signal?.addEventListener(
@@ -294,7 +294,7 @@ test("closing a redirected fetch aborts the pending destination", async () => {
 
 test("POST redirect to external GET drops stale request length and content headers", async () => {
   let destination: RequestInit | undefined;
-  const { server, client, listener, url } = await pair(async (_target, options) => {
+  const { server, client, listener, url } = await openPairs()(async (_target, options) => {
     destination = options;
     return new Response("external done");
   });
@@ -337,7 +337,7 @@ test("the guest sees the injected host response's final URL and redirect state",
     },
   });
   try {
-    const { client } = await pair(() => fetch(new URL("/start", target.url)));
+    const { client } = await openPairs()(() => fetch(new URL("/start", target.url)));
     const id = await handle(client, { op: "fetch", url: "https://fixture.invalid/start" });
     expect(await head(client, id)).toMatchObject({
       status: 200,

@@ -36,9 +36,18 @@ import {
   OwnerRequestLane,
   allocateOwnerRequestArea,
 } from "../proc/owner/lane.js";
-import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import {
+  decodeOwnerRequest,
+  encodeOwnerRequest,
+  encodeOwnerTtyClose,
+  encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenpt,
+} from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload, OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
+import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { PipeController, pipeSharedHandle } from "../proc/pipes.js";
 import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js";
@@ -215,6 +224,8 @@ async function createExactOwnerHarness(options?: {
   const vfsAllocator = new SharedArrayBuffer(16);
   Atomics.store(new Int32Array(vfsAllocator), 1, 200);
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  const ttyTable = allocateTtyTable();
+  const ttyTableView = new TtyTableView(ttyTable);
   const payloads: OwnerLaunchPayload[] = [];
   const errors: unknown[] = [];
   const owner = new ProcessOwnerService(
@@ -234,6 +245,7 @@ async function createExactOwnerHarness(options?: {
     directory: rootTransport.directory,
     identity: identities.buffer,
     pipeRegistry: pipeRegistry.handle(),
+    ttyTable,
     vfsAllocator,
     ...(options?.machineId === undefined ? {} : { machineId: options.machineId }),
   });
@@ -260,14 +272,21 @@ async function createExactOwnerHarness(options?: {
     owner.handle({ type: "pipe-register", root: 1, pipe: pipeSharedHandle(sampleHandle.handle()) });
   };
 
-  const submitSpawn = async (request: OwnerSpawnRequest): Promise<number> => {
-    const id = requestLane.publish(encodeOwnerRequest(request), () => {});
+  const submitRaw = async (
+    frame: Uint8Array,
+  ): Promise<{ readonly result: number; readonly reply: Uint8Array }> => {
+    const id = requestLane.publish(frame, () => {});
     const deadline = performance.now() + 5_000;
     let result: number | undefined;
     while ((result = requestLane.result(id)) === undefined) {
-      if (performance.now() > deadline) throw new Error("timed out waiting for owner spawn result");
+      if (performance.now() > deadline) throw new Error("timed out waiting for owner result");
       await new Promise((r) => setTimeout(r, 1));
     }
+    return { result, reply: requestLane.reply(id) };
+  };
+
+  const submitSpawn = async (request: OwnerSpawnRequest): Promise<number> => {
+    const { result } = await submitRaw(encodeOwnerRequest(request));
     return result;
   };
 
@@ -288,10 +307,13 @@ async function createExactOwnerHarness(options?: {
     ports,
     rootTransport,
     pipeRegistry,
+    ttyTable,
+    ttyTableView,
     owner,
     payloads,
     errors,
     registerPipe,
+    submitRaw,
     submitSpawn,
     dispose,
   };
@@ -1617,29 +1639,26 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
     }
   });
 
-  test("Additional notes: PTY double-hold drop releases both read and write reservations, and finalizeExactStage rejects missing kernel VFS entries", async () => {
+  test("Additional notes: TTY transfer hold drop releases unused transfers, surviving TTY transfers stay held, and finalizeExactStage rejects missing kernel VFS entries", async () => {
     const h = await createExactOwnerHarness();
     try {
-      const ptyReadPipe = new PipeController({
-        capacity: 4096,
-        registry: h.pipeRegistry,
-        relay: "manual",
-      });
-      const ptyWritePipe = new PipeController({
-        capacity: 4096,
-        registry: h.pipeRegistry,
-        relay: "manual",
-      });
-      const peerWrite = ptyReadPipe.retain(h.rootTransport.pid, "write");
-      const ptyRead = ptyReadPipe.retain(h.rootTransport.pid, "read");
-      const peerRead = ptyWritePipe.retain(h.rootTransport.pid, "read");
-      const ptyWrite = ptyWritePipe.retain(h.rootTransport.pid, "write");
-      h.registerPipe(ptyReadPipe, ptyRead);
-      h.registerPipe(ptyWritePipe, ptyWrite);
-      const readH = ptyRead.handle();
-      const writeH = ptyWrite.handle();
+      const openPtyPair = async () => {
+        const masterRes = await h.submitRaw(encodeOwnerTtyOpenpt(0));
+        expect(masterRes.result).toBe(0);
+        const master = decodeTtyEndpointReply(masterRes.reply);
+        const unlockRes = await h.submitRaw(
+          encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
+        );
+        expect(unlockRes.result).toBe(0);
+        const slaveRes = await h.submitRaw(encodeOwnerTtyOpenPeer(master.endpointId, 0));
+        expect(slaveRes.result).toBe(0);
+        const slave = decodeTtyEndpointReply(slaveRes.reply);
+        return { master, slave };
+      };
 
-      const pid = await h.submitSpawn({
+      // 1. Dropped (cloexec) TTY descriptor releases its child transfer hold at exact commit.
+      const dropped = await openPtyPair();
+      const droppedPid = await h.submitSpawn({
         executable: "/bin/child",
         argv: ["child"],
         env: {},
@@ -1652,32 +1671,72 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
         ],
         resources: [
           {
-            kind: "pty",
+            kind: "tty",
             role: "slave",
-            read: {
-              pipeId: readH.id,
-              mode: "read",
-              slot: readH.slot,
-              incarnation: readH.incarnation,
-            },
-            write: {
-              pipeId: writeH.id,
-              mode: "write",
-              slot: writeH.slot,
-              incarnation: writeH.incarnation,
-            },
+            slot: dropped.slave.slot,
+            generation: dropped.slave.generation,
+            endpointId: dropped.slave.endpointId,
           },
         ],
         launchData: false,
       });
-      expect(pid).toBeGreaterThan(0);
-      // Close parent's PTY ends; both child reservations were dropped, so both peers see immediate hangup!
-      ptyRead.close();
-      ptyWrite.close();
-      expect(peerWrite.readiness().hangup).toBe(true);
-      expect(peerRead.readiness().hangup).toBe(true);
-      peerWrite.close();
-      peerRead.close();
+      expect(droppedPid).toBeGreaterThan(0);
+      const droppedPayload = h.payloads.find((p) => p.transport.pid === droppedPid)!;
+      expect(droppedPayload.transport.resources).toEqual([{ kind: "dropped" }]);
+      expect(droppedPayload.transport.bindings).toEqual([]);
+      // Closing the parent's slave immediately hangs up master because no child transfer leaked.
+      expect((await h.submitRaw(encodeOwnerTtyClose(dropped.slave.endpointId))).result).toBe(0);
+      expect(
+        h.ttyTableView.readiness(dropped.master.slot, dropped.master.generation, "master").hangup,
+      ).toBe(true);
+      expect((await h.submitRaw(encodeOwnerTtyClose(dropped.master.endpointId))).result).toBe(0);
+
+      // 2. Surviving TTY descriptor preserves its transfer hold until adopted or released.
+      const kept = await openPtyPair();
+      const keptPid = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [{ fd: 5, reference: 0, rightsBase: RIGHTS_ALL, rightsInheriting: 0n }],
+        resources: [
+          {
+            kind: "tty",
+            role: "slave",
+            slot: kept.slave.slot,
+            generation: kept.slave.generation,
+            endpointId: kept.slave.endpointId,
+          },
+        ],
+        launchData: false,
+      });
+      expect(keptPid).toBeGreaterThan(0);
+      const keptPayload = h.payloads.find((p) => p.transport.pid === keptPid)!;
+      const committedTty = keptPayload.transport.resources[0] as Extract<
+        CommittedResource,
+        { kind: "tty" }
+      >;
+      expect(committedTty.kind).toBe("tty");
+      expect(committedTty.endpointId).toBe(kept.slave.endpointId);
+      expect(committedTty.transferId).toBeGreaterThan(0);
+      // Closing parent's slave keeps master open while child transfer hold is active.
+      expect((await h.submitRaw(encodeOwnerTtyClose(kept.slave.endpointId))).result).toBe(0);
+      expect(
+        h.ttyTableView.readiness(kept.master.slot, kept.master.generation, "master").hangup,
+      ).toBe(false);
+      // Releasing the child's transfer hold immediately hangs up master.
+      h.owner.handle({
+        type: "tty-release-transfer",
+        root: 1,
+        transferId: committedTty.transferId,
+      });
+      expect(
+        h.ttyTableView.readiness(kept.master.slot, kept.master.generation, "master").hangup,
+      ).toBe(true);
+      expect((await h.submitRaw(encodeOwnerTtyClose(kept.master.endpointId))).result).toBe(0);
     } finally {
       await h.dispose();
     }
