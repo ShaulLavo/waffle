@@ -27,7 +27,10 @@ export function reportWithCauses(heading: string, error: unknown): void {
   let report: string | undefined;
   try {
     const causes = describeErrorCauses(error);
-    if (causes) report = `${heading} ${describeErrorValue(error)}\n${causes}`;
+    const headline = rawText(error);
+    const redacted = redactUrls(headline);
+    if (causes) report = `${heading} ${bounded(redacted)}\n${causes}`;
+    else if (redacted !== headline) report = `${heading} ${bounded(redacted)}`;
   } catch {
     report = undefined;
   }
@@ -141,10 +144,13 @@ function bounded(text: string): string {
 /** `//` and userinfo up to its last `@`, in absolute and protocol-relative URLs. */
 const USERINFO = /(\/\/)[^\s/?#]*@/g;
 
+/** A plain numeric reference such as `#3` is kept; any other `#...` fragment is redacted. */
+const NUMERIC_TAG = /^#\d+$/;
+
 /**
  * Keeps a URL's scheme, host and path; credentials, query and fragment become placeholders. Works
  * one whitespace-separated token at a time, in linear time, on absolute, protocol-relative and
- * relative URLs. A standalone `#...` token (like `#3`) stays untouched.
+ * relative URLs. A standalone numeric tag (like `#3`) stays untouched.
  */
 function redactUrls(text: string): string {
   return text.replace(/\S+/g, redactToken);
@@ -156,6 +162,7 @@ function redactToken(token: string): string {
   const path = hash < 0 ? named : named.slice(0, hash);
   const query = path.indexOf("?");
   const kept = query >= 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path;
-  if (hash <= 0 || hash === named.length - 1) return kept + named.slice(path.length);
+  if (hash < 0 || hash === named.length - 1) return kept + named.slice(path.length);
+  if (hash === 0 && NUMERIC_TAG.test(named)) return named;
   return `${kept}#[redacted]`;
 }

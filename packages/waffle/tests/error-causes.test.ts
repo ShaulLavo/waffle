@@ -120,6 +120,7 @@ for (const [url, shown] of [
   ["?token=fixture-query", "?[redacted]"],
   ["?token=fixture-query#frag", "?[redacted]#[redacted]"],
   ["stop#fixture-fragment", "stop#[redacted]"],
+  ["#access_token=fixture-fragment", "#[redacted]"],
   ["../stop?token=s6#f6", "../stop?[redacted]#[redacted]"],
   ["https://host.example/plain", "https://host.example/plain"],
   ["issue #3", "issue #3"],
@@ -167,6 +168,24 @@ test("an unreadable aggregate member is shown as such and the rest are still lis
       "  - Error: last",
     ].join("\n"),
   );
+});
+
+test("a leaf error without causes is redacted only when it carries a URL secret", () => {
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const plain = new Error("plain failure on issue #3");
+    const secret = new Error("stop failed at https://agent:hunter2@stop.example/v1?token=s1#f1");
+    reportWithCauses("runtime: process controller failed", plain);
+    reportWithCauses("runtime: process controller failed", secret);
+    expect(spy.mock.calls).toEqual([
+      ["runtime: process controller failed", plain],
+      [
+        "runtime: process controller failed Error: stop failed at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
+      ],
+    ]);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 test("an aggregate past the depth limit counts its members without reading them", () => {

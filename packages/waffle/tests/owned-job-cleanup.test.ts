@@ -1373,7 +1373,12 @@ test("the default browser broker console report lists a failed physical stop cau
     expect(report).toContain(
       "caused by Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
     );
-    for (const secret of ["hunter2", "token=s1", "#f1"]) expect(report).not.toContain(secret);
+    const serializedCalls = spy.mock.calls.map((args) => args.map(String).join(" "));
+    expect(serializedCalls.length).toBeGreaterThan(0);
+    for (const line of serializedCalls) {
+      for (const secret of ["agent", "hunter2", "token=s1", "#f1"])
+        expect(line).not.toContain(secret);
+    }
   } finally {
     await broker.dispose().catch(() => {});
     await turn();
