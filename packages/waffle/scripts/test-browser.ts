@@ -208,6 +208,13 @@ function parseFlagValue(argv: readonly string[], index: number, flag: string): [
   return [next, index + 1];
 }
 
+function parseBrowserEngine(value: string): BrowserEngine {
+  if (!isBrowserEngine(value)) {
+    throw new Error(`Unknown browser engine: ${value} (expected chromium, firefox, or webkit)`);
+  }
+  return value;
+}
+
 function parseBrowserArgs(argv: readonly string[]): BrowserSelection {
   const engines: BrowserEngine[] = [];
   const filters: string[] = [];
@@ -216,10 +223,8 @@ function parseBrowserArgs(argv: readonly string[]): BrowserSelection {
     if (arg === "--engine" || arg.startsWith("--engine=")) {
       const [value, nextIndex] = parseFlagValue(argv, index, "--engine");
       index = nextIndex;
-      if (!isBrowserEngine(value)) {
-        throw new Error(`Unknown browser engine: ${value} (expected chromium, firefox, or webkit)`);
-      }
-      if (!engines.includes(value)) engines.push(value);
+      const engine = parseBrowserEngine(value);
+      if (!engines.includes(engine)) engines.push(engine);
       continue;
     }
     if (arg === "--filter" || arg.startsWith("--filter=")) {

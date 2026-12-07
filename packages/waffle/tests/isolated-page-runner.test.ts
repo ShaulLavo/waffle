@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,17 +19,74 @@ interface FakeBrowserRecord {
   readonly closeError?: Error;
 }
 
-function createFakeLifecycle(
-  options: {
-    holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
-    holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
-    holdSharedClose?: PromiseWithResolvers<void>;
-    onContextCloseStart?: (engine: Engine) => void;
-    onSharedCloseStart?: () => void;
-    failGoto?: Partial<Record<Engine, Error>>;
-    failClose?: Partial<Record<Engine, Error>>;
-  } = {},
-): {
+interface FakeLifecycleOptions {
+  holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+  holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+  holdSharedClose?: PromiseWithResolvers<void>;
+  onContextCloseStart?: (engine: Engine) => void;
+  onSharedCloseStart?: () => void;
+  failGoto?: Partial<Record<Engine, Error>>;
+  failClose?: Partial<Record<Engine, Error>>;
+}
+
+interface FakeLifecycleState {
+  readonly options: FakeLifecycleOptions;
+  readonly activeBrowsers: Set<FakeBrowserRecord>;
+  readonly activeContexts: Set<FakeBrowserRecord>;
+  readonly contextMap: WeakMap<BrowserContext, FakeBrowserRecord>;
+}
+
+function createFakePage(record: FakeBrowserRecord, options: FakeLifecycleOptions): Page {
+  return {
+    on: () => {},
+    off: () => {},
+    goto: async () => {
+      const gotoError = options.failGoto?.[record.engine];
+      if (gotoError) throw gotoError;
+      return { ok: () => true, status: () => 200 };
+    },
+    url: () => "http://127.0.0.1/",
+    context: () => ({
+      browser: () => ({ browserType: () => ({ name: () => record.engine }) }),
+    }),
+  } as unknown as Page;
+}
+
+function createFakeContext(
+  browser: Browser,
+  record: FakeBrowserRecord,
+  state: FakeLifecycleState,
+): BrowserContext {
+  record.contextsCreated++;
+  state.activeContexts.add(record);
+  const ctx = {
+    browser: () => browser,
+    newPage: async () => createFakePage(record, state.options),
+    close: async () => {
+      state.options.onContextCloseStart?.(record.engine);
+      const closeGate = state.options.holdContextClose?.[record.engine];
+      if (closeGate) await closeGate.promise;
+      record.contextsClosed++;
+      state.activeContexts.delete(record);
+    },
+  } as unknown as BrowserContext;
+  state.contextMap.set(ctx, record);
+  return ctx;
+}
+
+function createFakeBrowser(record: FakeBrowserRecord, state: FakeLifecycleState): Browser {
+  const browser = {
+    newContext: async () => createFakeContext(browser, record, state),
+    close: async () => {
+      if (record.closeError) throw record.closeError;
+      record.closed = true;
+      state.activeBrowsers.delete(record);
+    },
+  } as unknown as Browser;
+  return browser;
+}
+
+function createFakeLifecycle(options: FakeLifecycleOptions = {}): {
   lifecycle: IsolatedPageLifecycle;
   records: FakeBrowserRecord[];
   createdScratch: () => string | undefined;
@@ -42,24 +99,10 @@ function createFakeLifecycle(
   const browserMap = new WeakMap<Browser, FakeBrowserRecord>();
   const contextMap = new WeakMap<BrowserContext, FakeBrowserRecord>();
   const directories = new Set<string>();
+  const state: FakeLifecycleState = { options, activeBrowsers, activeContexts, contextMap };
   let createdDir: string | undefined;
   let stopped = false;
   let sharedCloseBegan = false;
-
-  const makePage = (record: FakeBrowserRecord): Page =>
-    ({
-      on: () => {},
-      off: () => {},
-      goto: async () => {
-        const gotoError = options.failGoto?.[record.engine];
-        if (gotoError) throw gotoError;
-        return { ok: () => true, status: () => 200 };
-      },
-      url: () => "http://127.0.0.1/",
-      context: () => ({
-        browser: () => ({ browserType: () => ({ name: () => record.engine }) }),
-      }),
-    }) as unknown as Page;
 
   const lifecycle: IsolatedPageLifecycle = {
     scratch: "",
@@ -92,30 +135,7 @@ function createFakeLifecycle(
       const gate = options.holdLaunch?.[engine];
       if (gate) await gate.promise;
       if (stopped) throw new Error("Browser runner is shutting down; no further admission");
-      const browser = {
-        newContext: async () => {
-          record.contextsCreated++;
-          activeContexts.add(record);
-          const ctx = {
-            browser: () => browser,
-            newPage: async () => makePage(record),
-            close: async () => {
-              options.onContextCloseStart?.(record.engine);
-              const closeGate = options.holdContextClose?.[record.engine];
-              if (closeGate) await closeGate.promise;
-              record.contextsClosed++;
-              activeContexts.delete(record);
-            },
-          } as unknown as BrowserContext;
-          contextMap.set(ctx, record);
-          return ctx;
-        },
-        close: async () => {
-          if (record.closeError) throw record.closeError;
-          record.closed = true;
-          activeBrowsers.delete(record);
-        },
-      } as unknown as Browser;
+      const browser = createFakeBrowser(record, state);
       browserMap.set(browser, record);
       return browser;
     },
@@ -429,54 +449,67 @@ test("page setup failure stops admission and starts shared cleanup before awaiti
   }
 });
 
-test("runBoundedCases reports rejection immediately and retires a stalled nested browser via shared lifecycle", async () => {
+test("inFreshBrowser callback failure starts shared cleanup before local close and survives a late abort", async () => {
   const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"));
   const stalledEntered = Promise.withResolvers<void>();
-  const { lifecycle, records, createdScratch } = createFakeLifecycle();
-  const caseFailure = new Error("nested case boom");
+  const holdNestedClose = Promise.withResolvers<void>();
+  const nestedCloseStarted = Promise.withResolvers<void>();
+  const lateAbort = new AbortController();
+  const caseFailure = new Error("nested inFreshBrowser callback boom");
+  const { lifecycle, records, createdScratch, sharedCloseStarted } = createFakeLifecycle({
+    holdContextClose: { chromium: holdNestedClose },
+    onContextCloseStart: () => nestedCloseStarted.resolve(),
+  });
+
+  const runPromise = runIsolatedPages({
+    label: "isolated-bounded-cases",
+    scratchRoot,
+    scratchPrefix: "wiso-",
+    port: 0,
+    sources: {},
+    names: ["chromium"],
+    signal: lateAbort.signal,
+    lifecycle,
+    async evaluate(_page, context) {
+      const stalledCase = async (): Promise<string[]> => {
+        await context.inFreshBrowser(async () => {
+          stalledEntered.resolve();
+          await new Promise(() => {});
+        });
+        return [];
+      };
+      const failingCase = async (): Promise<string[]> => {
+        await stalledEntered.promise;
+        await context.inFreshBrowser(async () => {
+          throw caseFailure;
+        });
+        return [];
+      };
+      await runBoundedCases([stalledCase, failingCase], 2, context.signal);
+      return "unreachable";
+    },
+  });
 
   try {
-    let caught: unknown;
-    try {
-      await runIsolatedPages({
-        label: "isolated-bounded-cases",
-        scratchRoot,
-        scratchPrefix: "wiso-",
-        port: 0,
-        sources: {},
-        names: ["chromium"],
-        lifecycle,
-        async evaluate(_page, context) {
-          await runBoundedCases(
-            [
-              async () => {
-                await context.inFreshBrowser(async () => {
-                  stalledEntered.resolve();
-                  await new Promise(() => {});
-                });
-                return [];
-              },
-              async () => {
-                await stalledEntered.promise;
-                throw caseFailure;
-              },
-            ],
-            2,
-            context.signal,
-          );
-          return "unreachable";
-        },
-      });
-    } catch (error) {
-      caught = error;
-    }
+    await nestedCloseStarted.promise;
+    // Shared cleanup must already be running while the failing nested browser's close is held.
+    expect(sharedCloseStarted()).toBe(true);
+    // A late external abort during nested teardown must not replace the original callback error.
+    lateAbort.abort(new Error("late abort during nested browser close"));
+    holdNestedClose.resolve();
+
+    const caught = await runPromise.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
     expect(caught).toBe(caseFailure);
-    // Both the outer browser and the stalled nested browser must be retired cleanly.
-    expect(records.length).toBe(2);
+    // Outer browser + both nested browsers (stalled + failing) must be retired cleanly.
+    expect(records.length).toBe(3);
     expect(records.every((entry) => entry.closed)).toBe(true);
     expect(existsSync(createdScratch()!)).toBe(false);
   } finally {
     stalledEntered.resolve();
+    holdNestedClose.resolve();
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });
@@ -691,6 +724,99 @@ test("unconfirmed browser retirement retains scratch directory", async () => {
     expect(createdScratch()).toBeDefined();
     expect(existsSync(createdScratch()!)).toBe(true);
   } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+async function waitForOutputLine(
+  stream: ReadableStream<Uint8Array>,
+  substring: string,
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`Stream ended before ${substring}; output:\n${buffer}`);
+      buffer += decoder.decode(value, { stream: true });
+      if (buffer.includes(substring)) return buffer;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sighup-"));
+  const markerPath = join(scratchRoot, "cleanup.marker");
+  const scratchPathFile = join(scratchRoot, "scratch.path");
+  const runnerModule = join(import.meta.dir, "isolated-page-runner.ts");
+  const script = [
+    'import { writeFileSync } from "node:fs";',
+    'import { mkdir, mkdtemp, rm } from "node:fs/promises";',
+    'import { join } from "node:path";',
+    `import { runIsolatedPages } from ${JSON.stringify(runnerModule)};`,
+    `const scratchRoot = ${JSON.stringify(scratchRoot)};`,
+    `const markerPath = ${JSON.stringify(markerPath)};`,
+    `const scratchPathFile = ${JSON.stringify(scratchPathFile)};`,
+    'let createdDir = "";',
+    "let closed = false;",
+    "const lifecycle = {",
+    '  scratch: "",',
+    "  get remaining() { return { browsers: closed ? 0 : 1, contexts: 0, directories: createdDir ? 1 : 0 }; },",
+    "  async directory(root, prefix) {",
+    "    await mkdir(root, { recursive: true });",
+    "    createdDir = await mkdtemp(join(root, prefix));",
+    "    writeFileSync(scratchPathFile, createdDir);",
+    "    return createdDir;",
+    "  },",
+    "  async launch() {",
+    "    const fakePage = { on() {}, off() {}, goto: async () => ({ ok: () => true, status: () => 200 }), url: () => 'http://127.0.0.1/', context: () => ({ browser: () => ({ browserType: () => ({ name: () => 'chromium' }) }) }) };",
+    "    const fakeBrowser = { newContext: async () => ({ browser: () => fakeBrowser, newPage: async () => fakePage, close: async () => {} }), close: async () => { closed = true; } };",
+    "    return fakeBrowser;",
+    "  },",
+    "  async newContext(browser) { return browser.newContext(); },",
+    "  async closeContext(context) { await context.close(); },",
+    "  async closeBrowser(browser) { await browser.close(); },",
+    "  stopAdmission() {},",
+    "  async close() {",
+    "    closed = true;",
+    "    if (createdDir) { await rm(createdDir, { recursive: true, force: true }); createdDir = ''; }",
+    '    writeFileSync(markerPath, "cleaned");',
+    "  },",
+    "};",
+    "await runIsolatedPages({",
+    '  label: "isolated-sighup-child",',
+    "  scratchRoot,",
+    '  scratchPrefix: "wiso-",',
+    "  port: 0,",
+    "  sources: {},",
+    '  names: ["chromium"],',
+    "  lifecycle,",
+    "  async evaluate() { console.log('SIGHUP_READY'); return await new Promise(() => {}); },",
+    "});",
+  ].join("\n");
+
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    await waitForOutputLine(child.stdout, "SIGHUP_READY");
+    process.kill(child.pid, "SIGHUP");
+    const exitCode = await child.exited;
+    expect(exitCode).not.toBe(0);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(readFileSync(markerPath, "utf8")).toBe("cleaned");
+    const createdScratchDir = readFileSync(scratchPathFile, "utf8");
+    expect(existsSync(createdScratchDir)).toBe(false);
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Child already exited.
+    }
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });

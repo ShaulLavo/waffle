@@ -71,7 +71,7 @@ export interface IsolatedPageRun {
   readonly names: readonly string[];
   /** Opt-in parallel engine execution for audited stateless-route runners only. */
   readonly parallelEngines?: boolean;
-  /** Optional caller abort signal (in addition to SIGINT/SIGTERM). */
+  /** Optional caller abort signal (in addition to SIGINT/SIGTERM/SIGHUP). */
   readonly signal?: AbortSignal;
   /** Optional lifecycle override for deterministic tests; production creates one caller-owned lifecycle. */
   readonly lifecycle?: IsolatedPageLifecycle;
@@ -200,6 +200,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  process.once("SIGHUP", stop);
   if (run.signal?.aborted) onExternalAbort();
   else run.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const deadline = setTimeout(stop, 600_000);
@@ -252,6 +253,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     clearTimeout(deadline);
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGHUP", stop);
   }
   let cleanupError: unknown;
   let hasCleanupError = false;
@@ -364,6 +366,7 @@ async function inPage(
       } catch (error) {
         hasNestedError = true;
         nestedError = error;
+        onFailure?.(error);
       }
       const nestedCloseError = await closeTrackedPage(lifecycle, nested.context, nested.browser);
       if (hasNestedError) throw nestedError;
