@@ -238,13 +238,13 @@ function withKernelLanes(expected: string[], fallback: boolean) {
   return remaining.sort();
 }
 /**
- * Each filesystem context identity adds its fixed 64 KiB shared descriptor slot table
- * (`VFS_SLOT_TABLE_BYTES`, 4,096 x 16 B slots) alongside its 68 KiB kernel lane.
+ * Each filesystem context identity adds its fixed 80 KiB shared descriptor slot table
+ * (`VFS_SLOT_TABLE_BYTES`, 4,096 x 20 B slots with `SLOT_INCARNATION`) alongside its 68 KiB kernel lane.
  */
 function withKernelSlotTables(expected: string[]) {
   const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
   const events = expected.slice();
-  give(events, identities, fixed(65536));
+  give(events, identities, fixed(81920));
   return events.sort();
 }
 for (const [mode, agent] of [

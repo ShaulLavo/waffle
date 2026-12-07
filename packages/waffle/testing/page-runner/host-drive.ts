@@ -20,6 +20,27 @@ import type { Collector, DocumentState, PeerTransition } from "./collector.js";
 type ScriptMode = "host" | "body" | "peer-admission";
 class ExpressionFailure extends Error {}
 class ObservationFailure extends Error {}
+/** Calls `tick` every `ms` until the returned stop is called. */
+export type Every = (ms: number, tick: () => void) => () => void;
+const everyInterval: Every = (ms, tick) => {
+  const interval = setInterval(tick, ms);
+  return () => clearInterval(interval);
+};
+/** The run that owns a host case. */
+export type HostRun = {
+  /**
+   * Settles the run's terminal expiry once from the deadlines that have passed, and returns it;
+   * later calls read it. A passed run deadline aborts the case's signal.
+   */
+  readonly decide: () => string | undefined;
+  /**
+   * Settles a document deadline as the run's terminal outcome unless one is already settled, and
+   * returns the run's outcome.
+   */
+  readonly conclude: (kind: string, reason?: unknown) => string | undefined;
+  /** The run's periodic poll. */
+  readonly every: Every;
+};
 /** A missed deadline this host already recorded against its own document or the run. */
 class RecordedDeadline extends ObservationFailure {}
 function scriptPhases(mode: ScriptMode): string[] {
@@ -88,7 +109,8 @@ export class HostDrive {
     private readonly configurePeer?: (state: DocumentState, lookupToken: string) => void,
     private readonly assets?: AssetOwner,
     private readonly observation?: DriverObservation,
-    private readonly expireRun?: () => void,
+    /** The run that owns this case: its absolute deadline and its poll. */
+    private readonly run?: HostRun,
   ) {
     this.body.signal.addEventListener("abort", () => this.beginTeardown(), { once: true });
     void observation?.failure.then((error) => this.fault(new ObservationFailure(error.message)));
@@ -115,7 +137,7 @@ export class HostDrive {
           "host",
           signal,
           undefined,
-          this.signal.aborted && signal !== this.signal,
+          (this.signal.aborted || this.collector.terminal !== undefined) && signal !== this.signal,
           this.state,
           until,
         ),
@@ -177,26 +199,32 @@ export class HostDrive {
     const overdue = this.collector.overdue(this.budgets, this.started);
     if (!overdue) return null;
     if (overdue.state === undefined) {
-      this.expireRun?.();
+      this.run?.decide();
       return overdue.category;
     }
-    if (!this.monitoring || this.recordedDeadline) return overdue.category;
+    if (!this.monitoring || this.recordedDeadline || this.livenessProbe) return overdue.category;
     const { category, state } = overdue;
     const recorded = new RecordedDeadline(category);
+    if (this.run && this.run.conclude(category, recorded) !== category) return category;
     this.recordedDeadline = recorded;
     this.collector.fail(category, "Host case infrastructure deadline", state);
     this.body.abort(recorded);
     this.livenessProbe = this.probe(state).then((result) => {
-      if (result !== "responsive") this.collector.fail(result, category, state);
+      if (result !== "responsive" && result !== "inconclusive")
+        this.collector.fail(result, category, state, this.abortCause());
     });
     return category;
   }
   private infrastructure(recovery = false): void {
     if (this.closed) throw new Error("Host command owner stopped");
-    if (!recovery) this.signal.throwIfAborted();
+    if (!recovery) {
+      this.throwIfTerminal();
+      this.signal.throwIfAborted();
+    }
     if (this.driver.uncertain || this.uncertain) throw new Error("Uncertain host dispatch");
     if (!recovery) {
       const overdue = this.overdue();
+      this.throwIfTerminal();
       this.signal.throwIfAborted();
       if (overdue) throw this.recordedDeadline ?? new ObservationFailure(overdue);
       if (this.collector.failures.length)
@@ -353,17 +381,32 @@ try {
       throw new TypeError("Unsupported host key");
     this.checkBody();
     const until = this.operationDeadline();
-    const signal = AbortSignal.any([
-      this.signal,
-      this.body.signal,
-      AbortSignal.timeout(Math.max(1, Math.ceil(until - performance.now()))),
-    ]);
+    const timer = AbortSignal.timeout(Math.max(1, Math.ceil(until - performance.now())));
+    const signal = AbortSignal.any([this.signal, this.body.signal, timer]);
     return abortable(
-      this.enqueue(() => this.pressEntry(key, until, signal)),
+      this.enqueue(() => this.pressEntry(key, until, signal, timer)),
       signal,
-    );
+    ).catch((error) => {
+      throw this.resolveCommandTimeout(error, timer);
+    });
   }
-  private async pressEntry(key: HostKey, until: number, signal: AbortSignal): Promise<void> {
+  /**
+   * When a command timer capped by the run or document deadline fires before the watchdog ticks,
+   * attribute it to that settled run outcome rather than reporting a separate command fault.
+   */
+  private resolveCommandTimeout(error: unknown, timer: AbortSignal): unknown {
+    if (!timer.aborted || error !== timer.reason) return error;
+    this.overdue();
+    if (this.signal.aborted) return this.signal.reason;
+    const terminal = this.run ? this.collector.terminal : undefined;
+    return terminal ? terminal.reason : error;
+  }
+  private async pressEntry(
+    key: HostKey,
+    until: number,
+    signal: AbortSignal,
+    timer: AbortSignal,
+  ): Promise<void> {
     let open = true;
     let busy = false;
     let active: Promise<unknown> | undefined;
@@ -376,8 +419,9 @@ try {
       signal.throwIfAborted();
     };
     const fail = (error: unknown) => {
-      failure ??= { error };
-      this.fault(error);
+      const resolved = this.resolveCommandTimeout(error, timer);
+      failure ??= { error: resolved };
+      this.fault(resolved);
     };
     const dispatch = <T>(send: () => Promise<T>): Promise<T> => {
       if (!open) return Promise.reject(new Error("Driver press dispatch lease closed"));
@@ -457,13 +501,37 @@ try {
   }
   private fault(error: unknown, state = this.state): void {
     this.collector.diagnostics.freeze("host-command-failure");
-    const runAborted =
-      this.signal.aborted && error === this.signal.reason && !this.driver.uncertain;
-    const recorded = error instanceof RecordedDeadline || runAborted;
+    // The run's own end is not a command failure; it is recorded once, as the run's outcome.
+    const known =
+      this.collector.consequence(error) || (this.signal.aborted && error === this.signal.reason);
+    const runEnded = known && !this.driver.uncertain;
+    const recorded = error instanceof RecordedDeadline || runEnded;
     if (!recorded && !this.uncertain && !this.closed && this.state.cutoff === null)
-      this.collector.fail("host-command", String(error), state);
-    this.uncertain ||= !(error instanceof ObservationFailure) && !runAborted;
+      this.collector.fail("host-command", String(error), state, error);
+    this.uncertain ||= !(error instanceof ObservationFailure) && !runEnded;
     this.body.abort(error);
+  }
+  /** Ends the case with the run's terminal reason once the run it belongs to has one. */
+  private throwIfTerminal(): void {
+    const terminal = this.run ? this.collector.terminal : undefined;
+    if (!terminal) return;
+    this.signal.throwIfAborted();
+    throw terminal.reason;
+  }
+  /** The run's terminal reason when the run has one, else a new error naming `kind`. */
+  private endError(kind: string): unknown {
+    const terminal = this.run ? this.collector.terminal : undefined;
+    return terminal ? terminal.reason : new Error(kind);
+  }
+  /** What a failed case throws: the run's terminal reason or abort reason first. */
+  private endReason(failure: unknown): unknown {
+    const terminal = this.run ? this.collector.terminal : undefined;
+    if (terminal) return terminal.reason;
+    return this.signal.aborted ? this.signal.reason : failure;
+  }
+  /** The run's abort reason once it has aborted: the cause of anything its abort cut short. */
+  private abortCause(): unknown {
+    return this.signal.aborted ? this.signal.reason : undefined;
   }
   async admit(): Promise<void> {
     for (;;) {
@@ -484,6 +552,8 @@ try {
         return;
       }
       const overdue = this.collector.deadline(this.budgets, this.started);
+      if (overdue === "run-timeout") this.run?.decide();
+      this.throwIfTerminal();
       if (overdue || this.collector.failures.length)
         throw new Error(overdue ?? "Host admission failed");
       await Bun.sleep(25);
@@ -683,13 +753,15 @@ try {
     const stop = () => this.body.abort(this.signal.reason);
     this.signal.addEventListener("abort", stop, { once: true });
     this.monitoring = true;
-    const monitor = setInterval(() => {
+    const stopMonitor = (this.run?.every ?? everyInterval)(25, () => {
       const overdue = this.overdue();
+      // The run deadline is the run's to record; its abort stops the body.
+      if (overdue === "run-timeout" && this.signal.aborted) return;
       if (overdue || this.collector.failures.length > priorFailures)
-        this.body.abort(this.recordedDeadline ?? new Error(overdue ?? "Sticky host failure"));
+        this.body.abort(this.recordedDeadline ?? this.endError(overdue ?? "Sticky host failure"));
       if (performance.now() >= this.deadline)
         this.body.abort(new Error("Host setup/body timed out"));
-    }, 25);
+    });
     let verdict: HostVerdict;
     try {
       this.infrastructure();
@@ -770,7 +842,7 @@ try {
       };
       verdict = { status: "fail", error: formatHostError(message) };
     } finally {
-      clearInterval(monitor);
+      stopMonitor();
       this.monitoring = false;
       this.signal.removeEventListener("abort", stop);
       this.revoke();
@@ -793,7 +865,11 @@ try {
       delivery.then(() => this.joinBodyAndAssets()),
     ]);
     const failure = completed.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected") throw failure.reason;
+    if (failure?.status === "rejected") {
+      // A case cut short by the run's end reports the run's terminal reason, not its own failure.
+      this.run?.decide();
+      throw this.endReason(failure.reason);
+    }
     if (this.uncontainedPageWork())
       this.collector.fail(
         "page-task-unconfirmed",
@@ -874,6 +950,13 @@ try {
     );
     return capability;
   }
+  /**
+   * Why a liveness probe stopped early. A lost driver is evidence; a probe cut short by its own
+   * window or by the run's end found nothing about the page, so it is inconclusive.
+   */
+  private probeStopped(): string {
+    return this.closed || this.uncertain || this.driver.uncertain ? "driver-lost" : "inconclusive";
+  }
   private probeLive(signal: AbortSignal, until: number): boolean {
     return (
       !signal.aborted &&
@@ -897,29 +980,29 @@ try {
     const operation = this.enqueue(
       async () => {
         try {
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           const handles = await this.driver.handles(signal);
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           if (!handles.includes(state.handle)) return "page-closed";
           await this.driver.selectWindow(state.handle, signal);
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           const handle = await this.driver.handle(signal);
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           if (handle !== state.handle) return "page-reloaded";
           const url = await this.driver.url(signal);
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           if (url !== state.expectedURL) return "page-reloaded";
           const value = await this.driver.script("return window.__pageRunner || null", signal);
-          if (!this.probeLive(signal, until)) return "driver-lost";
+          if (!this.probeLive(signal, until)) return this.probeStopped();
           return record(value) && value.doc === state.doc ? "responsive" : "page-reloaded";
         } catch {
-          return "driver-lost";
+          return this.probeLive(signal, until) ? "driver-lost" : this.probeStopped();
         }
       },
       "liveness-probe",
       state,
     );
-    return abortable(operation, signal).catch(() => "driver-lost");
+    return abortable(operation, signal).catch(() => this.probeStopped());
   }
   private checkTransition(transition: PeerTransition, signal: AbortSignal, cleanup = false): void {
     signal.throwIfAborted();
@@ -1309,7 +1392,7 @@ return t && t.id === ${JSON.stringify(transition.id)} && t.acknowledgedThrough =
       try {
         await this.closePeer(state, true);
       } catch (error) {
-        this.collector.fail("peer-cleanup", String(error), state);
+        this.collector.fail("peer-cleanup", String(error), state, error);
       }
     }
   }

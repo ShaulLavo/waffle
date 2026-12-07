@@ -6,6 +6,7 @@ import {
   CanonicalOfd,
   FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
   KernelProcessTable,
@@ -252,7 +253,9 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
     // Writable descriptor narrows rights -> SLOT_GEN bumps (even, strictly increasing) & rejects WRITE.
     const rwOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 402 });
-    const rwFd = table.install(rwOfd, { rights: FD_RIGHT_READ | FD_RIGHT_WRITE });
+    const rwFd = table.install(rwOfd, {
+      rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_SET_FLAGS,
+    });
     const before = readSharedSlot(slots.cells, rwFd)!;
     expect(before.generation & 1).toBe(0);
     expect((before.access & SlotAccess.WRITE) !== 0).toBe(true);
@@ -271,7 +274,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(writablePin?.generation).toBe(before.generation);
     unpinSharedSlot(pinWords, 0);
 
-    table.attenuateRights(rwFd, FD_RIGHT_READ);
+    table.attenuateRights(rwFd, FD_RIGHT_READ | FD_RIGHT_SET_FLAGS);
     const after = readSharedSlot(slots.cells, rwFd)!;
     expect(after.generation).toBeGreaterThan(before.generation);
     expect(after.generation & 1).toBe(0);

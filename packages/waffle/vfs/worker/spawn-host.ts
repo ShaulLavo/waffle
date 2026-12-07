@@ -66,7 +66,14 @@ export class SpawnHost {
     const table = this.kernel.processTable;
     switch (req.type) {
       case "spawnFds":
-        return table.spawnProcess(req.parentPid, req.childPid, req.fds, tag);
+        return table.spawnProcess(
+          req.parentPid,
+          req.childPid,
+          req.fds,
+          tag,
+          undefined,
+          req.expectedIncarnations,
+        );
       case "stageContext":
         return table.stageContext({
           parentPid: req.parentPid,
@@ -77,6 +84,7 @@ export class SpawnHost {
           dropCloexec: req.dropCloexec,
           actions: req.actions,
           preopens: req.preopens,
+          expectedGrants: req.expectedGrants,
           port: tag,
         });
       case "retireContext":

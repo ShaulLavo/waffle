@@ -28,11 +28,13 @@ import {
   RIGHT_PATH_SYMLINK,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_ACCEPT,
   RIGHT_SOCK_SHUTDOWN,
 } from "../../core/rights.js";
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StagePreopenSpec,
   StageVfsEntry,
@@ -41,7 +43,9 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_SOCK,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
@@ -246,8 +250,9 @@ interface Prepared {
   readonly resources: unknown[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
   readonly reservations: HeldReservation[];
-  /** Parent kernel fds to clone, with the resource index each clone replaces. */
+  /** Parent kernel fds to clone, with captured incarnations and the resource index each clone replaces. */
   readonly kernelFds: number[];
+  readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly needsAttachment: boolean;
   readonly stageActions?: readonly StageFileAction[];
@@ -375,6 +380,13 @@ function stageKernelContext(
   kernel: LaneKernel | undefined,
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
+  const expectedGrants: StageExpectedGrant[] = [];
+  for (let i = 0; i < prepared.kernelFds.length; i++) {
+    const slotIncarnation = prepared.kernelIncarnations[i] ?? 0;
+    if (slotIncarnation !== 0) {
+      expectedGrants.push({ fd: prepared.kernelFds[i]!, slotIncarnation });
+    }
+  }
   return kernel.stageContext({
     ...(forkChild ? { parentContextKey: forkChild.childContextKey } : { parentPid: image.vfsPid }),
     childPid: prepared.vfsPid,
@@ -382,6 +394,7 @@ function stageKernelContext(
     dropCloexec: true,
     actions: prepared.stageActions,
     preopens: prepared.stagePreopens,
+    ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
   });
 }
 
@@ -391,7 +404,12 @@ function cloneKernelFds(
   kernel: LaneKernel | undefined,
 ): Promise<number[]> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
-  return kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);
+  return kernel.spawnFds(
+    image.vfsPid,
+    prepared.vfsPid,
+    prepared.kernelFds,
+    prepared.kernelIncarnations,
+  );
 }
 
 /**
@@ -518,6 +536,7 @@ function prepare(image: OwnerImage, raw: unknown): Prepared {
   const retained: Retained = {
     reservations: [],
     kernelFds: [],
+    kernelIncarnations: [],
     kernelResources: [],
     resources: [],
   };
@@ -558,6 +577,7 @@ const MAX_WIRE_FD = 0x7fff_ffff;
 interface Retained {
   readonly reservations: HeldReservation[];
   readonly kernelFds: number[];
+  readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly resources: CommittedResource[];
 }
@@ -571,13 +591,21 @@ function retainResources(
 ): void {
   for (let index = 0; index < request.resources.length; index++) {
     const resource = request.resources[index]!;
-    if (resource.kind === "vfs") {
+    if (resource.kind === "vfs" || resource.kind === "socket") {
       // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
       if (resource.kernelFd > MAX_WIRE_FD)
         throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
+      const inc = resource.slotIncarnation ?? 0;
+      if (!Number.isInteger(inc) || inc < 0 || inc > 0xffff_ffff)
+        throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation");
       into.kernelFds.push(resource.kernelFd);
+      into.kernelIncarnations.push(inc);
       into.kernelResources.push(index);
-      into.resources.push(resource);
+      into.resources.push(
+        resource.kind === "socket"
+          ? { kind: "socket", kernelFd: resource.kernelFd }
+          : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
+      );
       continue;
     }
     if (resource.kind === "pipe") {
@@ -637,7 +665,27 @@ const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
  * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
  * masks attenuate both `rightsBase` and `rightsInheriting` rather than granting full rights.
  */
-function kernelRightsToWasiMask(rights: bigint): bigint {
+const SOCKET_RIGHT_MAP: readonly (readonly [bigint, bigint])[] = [
+  [FD_RIGHT_READ, RIGHT_FD_READ],
+  [FD_RIGHT_WRITE, RIGHT_FD_WRITE],
+  [FD_RIGHT_STAT, RIGHT_FD_FILESTAT_GET],
+  [FD_RIGHT_SET_FLAGS, RIGHT_FD_FDSTAT_SET_FLAGS],
+  [FD_RIGHT_POLL, RIGHT_POLL_FD_READWRITE],
+  [FD_RIGHT_SOCK, RIGHT_SOCK_ACCEPT],
+  [FD_RIGHT_SOCK_SHUTDOWN, RIGHT_SOCK_SHUTDOWN],
+];
+
+function socketKernelRightsToWasiMask(rights: bigint): bigint {
+  let mask = 0n;
+  for (let i = 0; i < SOCKET_RIGHT_MAP.length; i++) {
+    const [kernelRight, wasiRight] = SOCKET_RIGHT_MAP[i]!;
+    if ((rights & kernelRight) !== 0n) mask |= wasiRight;
+  }
+  return mask;
+}
+
+function kernelRightsToWasiMask(rights: bigint, resource: StageVfsEntry["resource"]): bigint {
+  if (resource === "socket") return socketKernelRightsToWasiMask(rights);
   let mask = 0n;
   if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
   if ((rights & FD_RIGHT_WRITE) !== 0n) {
@@ -650,9 +698,9 @@ function kernelRightsToWasiMask(rights: bigint): bigint {
       RIGHT_PATH_FILESTAT_GET |
       RIGHT_PATH_READLINK |
       RIGHT_PATH_OPEN |
-      RIGHT_FD_FDSTAT_SET_FLAGS |
       RIGHT_FD_ADVISE;
   }
+  if ((rights & FD_RIGHT_SET_FLAGS) !== 0n) mask |= RIGHT_FD_FDSTAT_SET_FLAGS;
   if ((rights & KERNEL_MUTATE_RIGHTS) === KERNEL_MUTATE_RIGHTS) {
     mask |=
       RIGHT_PATH_CREATE_DIRECTORY |
@@ -671,7 +719,7 @@ function kernelRightsToWasiMask(rights: bigint): bigint {
   }
   if ((rights & FD_RIGHT_SYNC) !== 0n) mask |= RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
   if ((rights & KERNEL_POLL_RIGHTS) === KERNEL_POLL_RIGHTS) mask |= RIGHT_POLL_FD_READWRITE;
-  if ((rights & FD_RIGHT_SOCK) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
+  if ((rights & FD_RIGHT_SOCK_SHUTDOWN) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
   return mask;
 }
 
@@ -761,7 +809,7 @@ function seedStagedBindingTable(
   for (let index = 0; index < prepared.bindings.length; index++) {
     const binding = prepared.bindings[index]!;
     const resource = originalResources[binding.reference];
-    if (resource?.kind === "vfs") {
+    if (resource?.kind === "vfs" || resource?.kind === "socket") {
       const prev = kernelVfsRights.get(resource.kernelFd);
       const rights: InheritedWasiRights = prev
         ? {
@@ -796,7 +844,7 @@ function finalizeBindingEntry(
   if (preopenKernelFds.has(state.kernelFd)) return undefined;
   const live = vfsByFd.get(state.kernelFd);
   if (!live) return undefined;
-  const mask = kernelRightsToWasiMask(live.rights);
+  const mask = kernelRightsToWasiMask(live.rights, live.resource);
   if (!state.needsStagedResource && state.existing) {
     if (replacedKernelFds.has(state.kernelFd)) return undefined;
     return {
@@ -859,7 +907,7 @@ function buildStagedBindingsAndResources(
     while (finalByFd.has(guestFd)) guestFd++;
     if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
     const reference = resources.length;
-    const mask = kernelRightsToWasiMask(live.rights);
+    const mask = kernelRightsToWasiMask(live.rights, live.resource);
     resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
     finalByFd.set(guestFd, {
       fd: guestFd,
@@ -924,7 +972,10 @@ function commit(
     if (cloned) {
       for (let index = 0; index < prepared.kernelResources.length; index++) {
         const at = prepared.kernelResources[index]!;
-        const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
+        const file = prepared.resources[at] as Extract<
+          CommittedResource,
+          { kind: "vfs" | "socket" }
+        >;
         resources[at] = { ...file, kernelFd: cloned[index]! };
       }
     }
@@ -1014,18 +1065,42 @@ function checkedPipe(value: unknown): WirePipe {
   };
 }
 
+function checkedOptionalSlotIncarnation(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
+    throw malformed();
+  }
+  return value;
+}
+
 function checkedResource(value: unknown): WireResource {
   const resource = value as WireResource;
   if (!resource || typeof resource !== "object") throw malformed();
   switch (resource.kind) {
-    case "vfs":
+    case "vfs": {
       if (
         (resource.resource !== "file" && resource.resource !== "directory") ||
         !Number.isSafeInteger(resource.kernelFd) ||
         resource.kernelFd < 0
       )
         throw malformed();
-      return { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd };
+      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
+      return {
+        kind: "vfs",
+        resource: resource.resource,
+        kernelFd: resource.kernelFd,
+        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
+      };
+    }
+    case "socket": {
+      if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed();
+      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
+      return {
+        kind: "socket",
+        kernelFd: resource.kernelFd,
+        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
+      };
+    }
     case "pipe":
       return { kind: "pipe", ...checkedPipe(resource) };
     case "pty":

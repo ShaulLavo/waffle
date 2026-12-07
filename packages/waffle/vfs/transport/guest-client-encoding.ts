@@ -46,6 +46,16 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
+export interface GuestDupOptions {
+  readonly cloexec?: boolean;
+  readonly expectedSrcIncarnation?: number;
+  readonly attenuateRights?: bigint;
+}
+
+export function encodeDupFlags(options?: GuestDupOptions): number {
+  return (options?.cloexec ? 1 : 0) | (options?.attenuateRights !== undefined ? 2 : 0);
+}
+
 export interface GuestOpenOptions {
   readonly access: "read" | "write" | "readwrite";
   readonly create?: boolean;
