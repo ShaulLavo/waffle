@@ -81,6 +81,7 @@ import {
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
+import { DevfsDriver } from "../vfs/devfs.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { DEFAULT_EXEC_CALLER } from "../vfs/engine-host-ops.js";
 import {
@@ -4193,5 +4194,178 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
     // Adopted directory whose rights lack FD_RIGHT_STAT returns false conservatively instead of throwing EACCES.
     expect(adapter.isRootDirectory(adoptedRoot)).toBe(false);
     expect(fstatCalls).toBe(2);
+  });
+
+  test("staged posix_spawn file_actions reject direct devfs TTY opens with ENOTSUP while allowing byte devices", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/dev", 0o755);
+      await h.engine.mount({ at: "/dev", driver: new DevfsDriver({ ttyTable: h.ttyTable }) });
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const masterRes = await h.submitRaw(encodeOwnerTtyOpenpt(0));
+      expect(masterRes.result).toBe(0);
+      const master = decodeTtyEndpointReply(masterRes.reply);
+      const unlockRes = await h.submitRaw(
+        encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
+      );
+      expect(unlockRes.result).toBe(0);
+      const ptsPath = `/dev/pts/${master.slot}`;
+      await h.parentVfs.symlink("/dev/tty", "/tty-link");
+      await h.parentVfs.symlink(ptsPath, "/pts-link");
+
+      const rootBindings: OwnerSpawnRequest["bindings"] = [
+        {
+          fd: 3,
+          reference: 0,
+          rightsBase: RIGHTS_ALL,
+          rightsInheriting: RIGHTS_ALL,
+          preopen: "/",
+        },
+      ];
+      const rootResources: OwnerSpawnRequest["resources"] = [
+        { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+      ];
+
+      const rejectedCases: ReadonlyArray<NonNullable<OwnerSpawnRequest["stageActions"]>> = [
+        [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "/dev/tty",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "/dev/ptmx",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: ptsPath,
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "/tty-link",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "/pts-link",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          { kind: "chdir", path: "/dev" },
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "tty",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        [
+          { kind: "chdir", path: "/dev" },
+          {
+            kind: "open",
+            targetFd: 4,
+            path: `pts/${master.slot}`,
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+      ];
+
+      for (const stageActions of rejectedCases) {
+        const res = await h.submitSpawn({
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [],
+          exactDescriptors: true,
+          bindings: rootBindings,
+          resources: rootResources,
+          stageActions,
+          launchData: false,
+        });
+        expect(res).toBe(-ProcessErrno.NOTSUP);
+      }
+      expect(h.payloads.length).toBe(0);
+      expect(h.errors).toEqual([]);
+
+      // Byte character devices (/dev/null, /dev/zero, /dev/urandom) remain supported.
+      const okPid = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: rootBindings,
+        resources: rootResources,
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 4,
+            path: "/dev/null",
+            options: { access: "readwrite" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 5,
+            path: "/dev/zero",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/urandom",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(okPid).toBeGreaterThan(0);
+      expect(h.payloads.at(-1)!.transport.bindings.map((b) => b.fd)).toEqual([3, 4, 5, 6]);
+      expect(h.errors).toEqual([]);
+      await h.parentVfs.closeFd(rootKfd);
+      expect((await h.submitRaw(encodeOwnerTtyClose(master.endpointId))).result).toBe(0);
+    } finally {
+      await h.dispose();
+    }
   });
 });
