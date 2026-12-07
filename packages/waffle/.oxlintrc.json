@@ -1,24 +1,6 @@
 {
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "unicorn", "oxc", "import"],
-  "categories": {
-    "correctness": "error"
-  },
+  "extends": ["../../node_modules/@shaulavo/standards/config/oxlint/base.json"],
   "rules": {
-    "no-unused-vars": [
-      "error",
-      {
-        "args": "all",
-        "argsIgnorePattern": "^_",
-        "caughtErrors": "all",
-        "caughtErrorsIgnorePattern": "^_"
-      }
-    ],
-    "eqeqeq": ["error", "always"],
-    "no-var": "error",
-    "prefer-const": "error",
-    "no-duplicate-imports": "error",
-    "import/no-cycle": "error",
     "complexity": [
       "error",
       {
@@ -34,9 +16,7 @@
         "name": "name",
         "message": "Use an explicit local name, not the browser worker/window global."
       }
-    ],
-    "no-nested-ternary": "error",
-    "no-else-return": "error"
+    ]
   },
   "ignorePatterns": ["**/dist/**", "**/.astro/**", "**/.wrangler/**"],
   "overrides": [

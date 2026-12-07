@@ -38,10 +38,12 @@ async function runGate(
   env: Record<string, string> = {},
 ): Promise<{ exit: number; output: string }> {
   checkStopped();
+  const childEnv: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1", ...env };
+  delete childEnv.STANDARDS_REPORT_DIR;
   const child = Bun.spawn([process.execPath, "run"].concat(args), {
     cwd: root,
     detached: true,
-    env: { ...process.env, NO_COLOR: "1", ...env },
+    env: childEnv,
     stdout: "pipe",
     stderr: "pipe",
     signal: AbortSignal.any([AbortSignal.timeout(120_000), stopped.signal]),
@@ -171,13 +173,13 @@ try {
   await rm(entry);
   await writeFile(probe, cloneSource("qualityOriginal", 0));
   await writeFile(join(directory, "copy.ts"), cloneSource("qualityOriginal", 0));
-  await mustFail("new exact clone", ["duplicates"], "new clone");
+  await mustFail("new exact clone", ["duplicates"], "has no baseline entry");
   await writeFile(join(directory, "copy.ts"), cloneSource("qualityRenamed", 3));
-  await mustFail("new structural clone", ["duplicates", "--kind", "similar"], "new clone");
+  await mustFail("new structural clone", ["duplicates"], "has no baseline entry");
   await mustFail(
-    "unexpectedly empty duplicate scan",
+    "rejected duplicate scope override",
     ["duplicates", "--pattern", "**/*.quality-never"],
-    "no files",
+    "rejected argument",
   );
   await ownershipProbes();
   await gitBaseProbes();

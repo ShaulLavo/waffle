@@ -35,8 +35,8 @@ pull request merge base.
   handler, every handler a sender that the package exports can load, every sender a handler, and
   no import may have two handler tables. Its known findings may only shrink, and an operation set
   may not leave the map while its declaring file exists.
-- `lint:structure` runs pinned unknot with its default rules and requires zero
-  structural findings. Local `.unknot.allow` and `.unknot.json` files fail the
+- `lint:structure` runs pinned `standards structure` (`structure-lint`) with its default rules
+  and requires zero structural findings. Local `.unknot.allow` and `.unknot.json` files fail the
   command; do not introduce exemptions or weaker configurations.
 - `format:check` runs pinned Oxfmt across owned supported formats, including Astro.
   `bun run format` applies the same configuration.
@@ -66,7 +66,7 @@ captures, upstream patches, READMEs and agent instructions are not formatter inp
 Oxlint's default depth and nested-callback limits are three, and its modified
 cyclomatic-complexity limit is thirty. The `tooling/quality*.ts` override uses depth
 three, cyclomatic complexity fifteen and no explicit `any`. These remain blocking
-rules alongside unknot's structural checks.
+rules alongside `standards structure` checks.
 
 ## Production reachability reports
 
@@ -100,16 +100,9 @@ callers, prepared Node exports, packed routes and downstream consumers.
 
 ## Cross-language complexity scorecard
 
-Install the pinned analyzer once, or use a
-[v1.9.1 prebuilt binary](https://github.com/moznion/cccc/releases/tag/v1.9.1):
-
-```sh
-cargo install cccc-cli --version 1.9.1 --locked
-```
-
-Put `cccc` on `PATH`, or set `CCCC` to its absolute executable path. The wrapper
-requires version 1.9.1. Comparisons also need the root `bun install`, which provides
-the TypeScript parser used to check member owners. From the repository root:
+`bun run codequality` runs `standards codequality` from `@shaulavo/standards`, which downloads
+and verifies pinned [cccc v1.10.2](https://github.com/moznion/cccc/releases/tag/v1.10.2) on first
+use (or uses `CCCC` when overridden). From the repository root:
 
 ```sh
 bun run codequality
@@ -205,12 +198,12 @@ A dirty comparison explicitly describes working-tree source and leaves current
 locations as plain paths and lines, because a committed link would not represent
 that source. Locations remain readable when no supported repository URL is found.
 
-The separate **Code quality report** workflow runs these checks on pull requests,
-including drafts, and on pushes to `main`. Its job summary contains the comparison
-preview, and the `codequality-report` artifact contains the full Markdown and JSON;
-manual runs report the selected revision. It does not build or execute the base
-revision. `bun run test:codequality` checks the runner with actual TS, Rust and Go
-fixtures. No runtime dependency is added to published packages.
+The **Core** CI job runs `standards codequality` as a non-blocking step on pull requests and
+pushes to `main`, uploading the `codequality-report` artifact with the full Markdown and JSON.
+The final non-blocking **Publish CI report** job publishes the unified PR comment and job
+summary with the comparison preview once **Complete CI gate** settles; manual runs report the
+selected revision. It does not build or execute the base revision. No runtime dependency is
+added to published packages.
 
 `bun run codequality:json --base origin/main` emits an object with `current`,
 `base`, `mergeBase`, `changes`, `sources` and `breakdowns`. `changes` retains the
@@ -219,7 +212,7 @@ evidence or a reason a counterpart was not matched. `sources` records the exact
 base revision and, for a clean tree, the current revision; `breakdowns` contains
 both measured populations. Without `--base`, JSON is the full cccc report directly.
 
-The analyzer is [cccc v1.9.1](https://github.com/moznion/cccc/tree/v1.9.1).
+The analyzer is [cccc v1.10.2](https://github.com/moznion/cccc/tree/v1.10.2).
 `cccc.toml` selects TypeScript/JavaScript, Rust and Go. The current repository has
 TypeScript and Rust source; Go is ready for future owned packages. Production code,
 tests, fixtures, tooling and site scripts are included. Vendored implementations,
@@ -265,49 +258,17 @@ Review design, lifecycle transitions, cleanup, storage consistency, resource
 accounting and the usefulness of the relevant tests separately from complexity.
 Use applicable runtime budgets as direct evidence for allocation-sensitive work.
 
-## Duplicate baseline
+## Duplicate detection
 
-Pinned jscpd 5.4.1 scans owned TS/JS, Astro, shell and C sources with at least 100
-tokens and ten lines. Token matching uses `mild` mode. Structural function matching
-is also enabled at similarity `0.8`, with the CLI's default minimum of twenty syntax
-tree nodes. jscpd excludes test files from structural matching, but token matching
-still covers tests and fixtures. Its configured file pattern does not include Rust;
-the separate complexity scorecard covers authored Rust source.
+`standards dupes` runs pinned `jscpd` in zero mode across owned TS/JS, Astro, shell and C
+sources with at least 100 tokens and ten lines. Token matching uses `mild` mode. Structural
+function matching is also enabled at similarity `0.8`, with the CLI's default minimum of twenty
+syntax tree nodes. jscpd excludes test files from structural matching, but token matching still
+covers tests and fixtures. Its configured file pattern does not include Rust; the complexity
+scorecard covers authored Rust source.
 
-The committed baseline uses clone fingerprints with multiplicities. Every new
-fingerprint, or additional occurrence of an existing one, fails. There is no allowed
-percentage drift, and an unexpectedly empty scan fails too. The command never
-updates the baseline automatically.
-
-The formatted adoption baseline contains 25 clones: 22 token matches in test setup,
-scenario assertions and standalone browser-worker fixtures, plus these three
-structural matches in production code:
-
-| Pair                                   | Why retained                                                                                                                                                               |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| IndexedDB/OPFS `persist`               | The two backends own different transaction/handle lifetimes. Their caller-owned batch snapshot is now one shared helper; their short queue/error wrappers remain local.    |
-| Shared filesystem `lock`/`globalLock`  | Per-file and allocator locks use different cells and the global lock has a service-owned bypass. Their admitted-section and revocation invariants remain visible together. |
-| Supervisor job/start wake registration | Registration validates different authority and uses different listener maps. The callbacks deliberately use the same atomic wake protocol.                                 |
-
-The first two pairs were in the filesystem implementation that the VFS kernel replaced, and
-left with it.
-
-The thread Runtime integration removed 12 fingerprints that no longer matched any
-clone and retained three new test-only pairs. The C thread Runtime browser, fault and
-Safari runners mirror the Rust thread proof setup, but validate a different guest ABI,
-artifact and receipt, so they keep their own assertions rather than sharing a flagged
-helper. The baseline now holds 16 entries.
-
-At adoption the scan found 461 duplicate lines, about 0.70%, and 3,198 duplicate
-tokens, about 0.61%. These figures describe the measured baseline, not a budget.
-Repeated import-scanner loops and persistence batch-copy implementations were
-removed before adoption. Existing test repetition stays visible in reports instead
-of excluding test directories or merging independent scenario lifetimes.
-
-Inspect the current report with `bun run duplicates`. If an intentional refactor
-changes clone identities, inspect both sides of every reported pair before running
-`bun run duplicates --update-baseline`. Review the resulting baseline change in the
-same PR. Do not increase thresholds or refresh a baseline simply to clear CI.
+Zero mode rejects every reported clone and fails closed on an empty scan. Inspect the current
+report with `bun run duplicates`. Do not increase thresholds or add allowances to clear CI.
 
 ## Gate regression probes
 
