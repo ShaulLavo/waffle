@@ -79,6 +79,22 @@ export interface IsolatedPageRun {
   readonly evaluate: (page: Page, context: IsolatedPageContext) => Promise<unknown>;
 }
 
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => {
+    work.catch(() => {});
+    aborted.reject(signal.reason);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return Promise.race([work, aborted.promise]).finally(() => {
+    signal.removeEventListener("abort", onAbort);
+  });
+}
+
 async function runEngines(
   run: IsolatedPageRun,
   names: readonly Engine[],
@@ -86,6 +102,7 @@ async function runEngines(
   scratch: string,
   lifecycle: IsolatedPageLifecycle,
   controller: AbortController,
+  startCleanup: () => void,
 ): Promise<void> {
   if (!run.parallelEngines || names.length <= 1) {
     for (const name of names) {
@@ -104,6 +121,7 @@ async function runEngines(
     }
     lifecycle.stopAdmission();
     controller.abort(error);
+    startCleanup();
   };
   await Promise.allSettled(
     names.map(async (name) => {
@@ -218,7 +236,10 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       },
     });
     console.log(JSON.stringify({ serving: run.label, port: server.port }));
-    await runEngines(run, validated, server.url.href, scratch, lifecycle, controller);
+    const startCleanup = () => {
+      void cleanup().catch(() => {});
+    };
+    await runEngines(run, validated, server.url.href, scratch, lifecycle, controller, startCleanup);
     controller.signal.throwIfAborted();
   } catch (error) {
     hasRunError = true;
@@ -227,10 +248,28 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     clearTimeout(deadline);
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
-    run.signal?.removeEventListener("abort", onExternalAbort);
+  }
+  let cleanupError: unknown;
+  let hasCleanupError = false;
+  try {
     await cleanup();
+  } catch (error) {
+    hasCleanupError = true;
+    cleanupError = error;
+  } finally {
+    run.signal?.removeEventListener("abort", onExternalAbort);
+  }
+  if (!hasRunError && externallyAborted) {
+    hasRunError = true;
+    runError = externalAbortError;
+  }
+  if (hasRunError && hasCleanupError) {
+    throw new AggregateError([runError, cleanupError], `${run.label} failed and cleanup failed`, {
+      cause: runError,
+    });
   }
   if (hasRunError) throw runError;
+  if (hasCleanupError) throw cleanupError;
 }
 
 async function bundle(sources: Readonly<Record<string, string>>): Promise<Map<string, Blob>> {
@@ -306,7 +345,7 @@ async function inPage(
   let hasEvalError = false;
   let closeError: unknown;
   try {
-    passed = await run.evaluate(page, pageContext);
+    passed = await raceAbort(run.evaluate(page, pageContext), signal);
   } catch (error) {
     hasEvalError = true;
     evalError = error;

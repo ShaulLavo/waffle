@@ -135,30 +135,45 @@ async function attackCase(
   return attackFailures(`${attack} 1`, attack, report, options.repetitions, proofRequired);
 }
 
+interface BoundedCasesState {
+  readonly tasks: readonly (() => Promise<string[]>)[];
+  readonly results: string[][];
+  readonly signal: AbortSignal;
+  next: number;
+  failed: boolean;
+}
+
+async function runBoundedCaseWorker(state: BoundedCasesState): Promise<void> {
+  while (!state.failed && !state.signal.aborted && state.next < state.tasks.length) {
+    const index = state.next++;
+    try {
+      state.results[index] = await state.tasks[index]!();
+    } catch (error) {
+      state.failed = true;
+      throw error;
+    }
+  }
+}
+
 async function runBoundedCases(
   tasks: readonly (() => Promise<string[]>)[],
   concurrency: number,
   signal: AbortSignal,
 ): Promise<string[]> {
-  const results: string[][] = Array.from({ length: tasks.length }, () => []);
-  let next = 0;
-  let failed = false;
-  const worker = async (): Promise<void> => {
-    while (!failed && !signal.aborted && next < tasks.length) {
-      const index = next++;
-      try {
-        results[index] = await tasks[index]!();
-      } catch (error) {
-        failed = true;
-        throw error;
-      }
-    }
+  const state: BoundedCasesState = {
+    tasks,
+    results: Array.from({ length: tasks.length }, () => []),
+    signal,
+    next: 0,
+    failed: false,
   };
   const limit = Math.max(1, Math.min(concurrency, tasks.length));
-  const settled = await Promise.allSettled(Array.from({ length: limit }, () => worker()));
+  const settled = await Promise.allSettled(
+    Array.from({ length: limit }, () => runBoundedCaseWorker(state)),
+  );
   const rejection = settled.find((entry) => entry.status === "rejected");
   if (rejection?.status === "rejected") throw rejection.reason;
-  return results.flat();
+  return state.results.flat();
 }
 
 // Run steal-anchors first (LPT): it waits out the full proof cap per repetition, so overlapping

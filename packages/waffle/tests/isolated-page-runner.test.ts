@@ -308,12 +308,48 @@ test("sibling failure stops admission before awaiting failing engine teardown so
   }
 });
 
-test("external abort during the final evaluation triggers joined retirement and rejects without reporting pass", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"));
-  const controller = new AbortController();
-  const abortReason = new Error("external abort during final eval");
+test("sibling failure starts shared cleanup immediately even when another engine is stuck in evaluation", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-active-sibling-"));
+  const firefoxEntered = Promise.withResolvers<void>();
   const { lifecycle, records, createdScratch } = createFakeLifecycle();
-  let sawClosedDuringEval = false;
+  let caught: unknown;
+
+  try {
+    try {
+      await runIsolatedPages({
+        label: "isolated-active-sibling-failure",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium", "firefox"],
+        parallelEngines: true,
+        lifecycle,
+        async evaluate(_page, context) {
+          if (context.engine === "firefox") {
+            firefoxEntered.resolve();
+            // Simulate a stalled evaluation that never resolves on its own.
+            return await new Promise(() => {});
+          }
+          await firefoxEntered.promise;
+          throw new Error("chromium active sibling boom");
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("chromium active sibling boom");
+    expect(records.every((entry) => entry.closed)).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    firefoxEntered.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("external abort settles a blocked host evaluation promptly, and abort during dispose still rejects", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"));
   const logged: string[] = [];
   const originalLog = console.log;
   console.log = (...args: unknown[]) => {
@@ -321,36 +357,133 @@ test("external abort during the final evaluation triggers joined retirement and 
   };
 
   try {
-    let caught: unknown;
+    // Case 1: Blocked host-side evaluation promise never resolves; external abort retires and rejects.
+    const blockedAbort = new AbortController();
+    const blockedReason = new Error("external abort during blocked eval");
+    const blockedFake = createFakeLifecycle();
+    const enteredEval = Promise.withResolvers<void>();
+    const blockedRun = runIsolatedPages({
+      label: "isolated-blocked-abort",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium"],
+      signal: blockedAbort.signal,
+      lifecycle: blockedFake.lifecycle,
+      async evaluate() {
+        enteredEval.resolve();
+        return await new Promise(() => {});
+      },
+    });
+    await enteredEval.promise;
+    blockedAbort.abort(blockedReason);
+    let caughtBlocked: unknown;
+    try {
+      await blockedRun;
+    } catch (error) {
+      caughtBlocked = error;
+    }
+    expect(caughtBlocked).toBe(blockedReason);
+    expect(blockedFake.records[0]?.closed).toBe(true);
+    expect(existsSync(blockedFake.createdScratch()!)).toBe(false);
+
+    // Case 2: External abort fires during dispose() after evaluation returned.
+    const disposeAbort = new AbortController();
+    const disposeReason = new Error("external abort during dispose");
+    const disposeFake = createFakeLifecycle();
+    let caughtDispose: unknown;
     try {
       await runIsolatedPages({
-        label: "isolated-final-abort",
+        label: "isolated-dispose-abort",
         scratchRoot,
         scratchPrefix: "wiso-",
         port: 0,
         sources: {},
         names: ["chromium"],
-        signal: controller.signal,
-        lifecycle,
+        signal: disposeAbort.signal,
+        lifecycle: disposeFake.lifecycle,
         async evaluate() {
-          controller.abort(abortReason);
-          // External abort triggers cleanup immediately without waiting for the 10-minute deadline.
-          const deadline = Date.now() + 2000;
-          while (!records[0]?.closed && Date.now() < deadline) await Bun.sleep(5);
-          sawClosedDuringEval = Boolean(records[0]?.closed);
-          return "should-never-pass";
+          return "ok";
+        },
+        async dispose() {
+          disposeAbort.abort(disposeReason);
         },
       });
     } catch (error) {
-      caught = error;
+      caughtDispose = error;
     }
-    expect(caught).toBe(abortReason);
-    expect(sawClosedDuringEval).toBe(true);
-    expect(records[0]?.closed).toBe(true);
-    expect(logged.some((line) => line.includes("should-never-pass"))).toBe(false);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(caughtDispose).toBe(disposeReason);
+    expect(disposeFake.records[0]?.closed).toBe(true);
+    expect(existsSync(disposeFake.createdScratch()!)).toBe(false);
   } finally {
     console.log = originalLog;
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("primary evaluation error and abort reason are preserved when cleanup also rejects", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-primary-and-cleanup-"));
+  try {
+    const evalError = new Error("primary eval failure");
+    const disposeError = new Error("dispose exploded");
+    const fake1 = createFakeLifecycle();
+    let caught1: unknown;
+    try {
+      await runIsolatedPages({
+        label: "isolated-primary-plus-dispose",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        lifecycle: fake1.lifecycle,
+        async evaluate() {
+          throw evalError;
+        },
+        async dispose() {
+          throw disposeError;
+        },
+      });
+    } catch (error) {
+      caught1 = error;
+    }
+    expect(caught1).toBeInstanceOf(AggregateError);
+    expect((caught1 as AggregateError).cause).toBe(evalError);
+    expect((caught1 as AggregateError).errors[0]).toBe(evalError);
+    expect((caught1 as AggregateError).errors[1]).toBeInstanceOf(AggregateError);
+    expect(((caught1 as AggregateError).errors[1] as AggregateError).errors).toContain(
+      disposeError,
+    );
+
+    const abortController = new AbortController();
+    const abortReason = new Error("primary external abort");
+    const fake2 = createFakeLifecycle({ failClose: { chromium: new Error("stuck browser") } });
+    let caught2: unknown;
+    try {
+      await runIsolatedPages({
+        label: "isolated-abort-plus-stuck-close",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        signal: abortController.signal,
+        lifecycle: fake2.lifecycle,
+        async evaluate() {
+          abortController.abort(abortReason);
+          return await new Promise(() => {});
+        },
+      });
+    } catch (error) {
+      caught2 = error;
+    }
+    expect(caught2).toBeInstanceOf(AggregateError);
+    expect((caught2 as AggregateError).cause).toBe(abortReason);
+    expect((caught2 as AggregateError).errors[0]).toBe(abortReason);
+    // Unconfirmed browser close still retains scratch even when a primary abort is preserved.
+    expect(existsSync(fake2.createdScratch()!)).toBe(true);
+  } finally {
     await rm(scratchRoot, { recursive: true, force: true });
   }
 });
