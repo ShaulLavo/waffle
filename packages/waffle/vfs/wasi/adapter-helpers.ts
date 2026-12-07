@@ -7,16 +7,66 @@ import {
   F_RDLCK,
   F_WRLCK,
   F_UNLCK,
+  type DescriptorControl,
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
   type RetainIntent,
+  type SlotCacheSnapshot,
 } from "../../core/filesystem.js";
+import {
+  RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+  RIGHT_FD_ADVISE,
+  RIGHT_FD_ALLOCATE,
+  RIGHT_FD_DATASYNC,
+  RIGHT_FD_FDSTAT_SET_FLAGS,
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_FILESTAT_SET_MODE,
+  RIGHT_FD_FILESTAT_SET_SIZE,
+  RIGHT_FD_FILESTAT_SET_TIMES,
+  RIGHT_FD_READ,
+  RIGHT_FD_READDIR,
+  RIGHT_FD_SEEK,
+  RIGHT_FD_SYNC,
+  RIGHT_FD_TELL,
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_CREATE_DIRECTORY,
+  RIGHT_PATH_CREATE_FILE,
+  RIGHT_PATH_FILESTAT_GET,
+  RIGHT_PATH_FILESTAT_SET_MODE,
+  RIGHT_PATH_FILESTAT_SET_SIZE,
+  RIGHT_PATH_FILESTAT_SET_TIMES,
+  RIGHT_PATH_LINK_SOURCE,
+  RIGHT_PATH_LINK_TARGET,
+  RIGHT_PATH_OPEN,
+  RIGHT_PATH_READLINK,
+  RIGHT_PATH_REMOVE_DIRECTORY,
+  RIGHT_PATH_RENAME_SOURCE,
+  RIGHT_PATH_RENAME_TARGET,
+  RIGHT_PATH_SYMLINK,
+  RIGHT_PATH_UNLINK_FILE,
+  RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_ACCEPT,
+} from "../../core/rights.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
-import { VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import {
+  FD_FLAG_CLOEXEC,
+  FD_RIGHT_IOCTL,
+  FD_RIGHT_LOCK,
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SEEK,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  FD_RIGHT_SYNC,
+  FD_RIGHT_WRITE,
+} from "../kernel/ofd.js";
+import { SlotAccess, type SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { OpenFlagBit } from "../transport/lane-layout.js";
+import { FcntlFdCmd, OpenFlagBit } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
 
@@ -290,6 +340,148 @@ export function createVfsLockAdapter(
         client.fcntlLockSync(fd, { style: "posix", type: "unlock" });
       } catch {
         // A closed lane or exited process has already released them in the kernel.
+      }
+    },
+  };
+}
+
+const WASI_READ_RIGHTS = RIGHT_FD_READ | RIGHT_FD_READDIR;
+const WASI_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_ALLOCATE;
+const WASI_SEEK_RIGHTS = RIGHT_FD_SEEK | RIGHT_FD_TELL;
+const WASI_STAT_RIGHTS =
+  RIGHT_FD_FILESTAT_GET |
+  RIGHT_FD_FILESTAT_SET_TIMES |
+  RIGHT_FD_FILESTAT_SET_MODE |
+  RIGHT_PATH_CREATE_DIRECTORY |
+  RIGHT_PATH_CREATE_FILE |
+  RIGHT_PATH_LINK_SOURCE |
+  RIGHT_PATH_LINK_TARGET |
+  RIGHT_PATH_OPEN |
+  RIGHT_PATH_READLINK |
+  RIGHT_PATH_RENAME_SOURCE |
+  RIGHT_PATH_RENAME_TARGET |
+  RIGHT_PATH_FILESTAT_GET |
+  RIGHT_PATH_FILESTAT_SET_SIZE |
+  RIGHT_PATH_FILESTAT_SET_TIMES |
+  RIGHT_PATH_FILESTAT_SET_MODE |
+  RIGHT_PATH_SYMLINK |
+  RIGHT_PATH_REMOVE_DIRECTORY |
+  RIGHT_PATH_UNLINK_FILE;
+const WASI_ALL_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE | RIGHT_SOCK_ACCEPT;
+const WASI_KERNEL_READ_KEEP = WASI_READ_RIGHTS | RIGHT_PATH_OPEN;
+const WASI_KERNEL_SEEK_KEEP = WASI_SEEK_RIGHTS | RIGHT_POLL_FD_READWRITE;
+const WASI_KERNEL_STAT_KEEP =
+  WASI_STAT_RIGHTS | RIGHT_FD_FDSTAT_SET_FLAGS | RIGHT_FD_ADVISE | RIGHT_POLL_FD_READWRITE;
+const WASI_KERNEL_SYNC_KEEP = RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
+
+function wasiRightsToKernelMask(wasiBase: bigint): bigint {
+  let mask = FD_RIGHT_LOCK | FD_RIGHT_IOCTL | FD_RIGHT_SOCK;
+  if ((wasiBase & WASI_KERNEL_READ_KEEP) !== 0n) mask |= FD_RIGHT_READ;
+  if ((wasiBase & WASI_WRITE_RIGHTS) !== 0n) mask |= FD_RIGHT_WRITE;
+  if ((wasiBase & WASI_KERNEL_SEEK_KEEP) !== 0n) mask |= FD_RIGHT_SEEK;
+  if ((wasiBase & WASI_KERNEL_STAT_KEEP) !== 0n) mask |= FD_RIGHT_STAT;
+  if ((wasiBase & WASI_KERNEL_SYNC_KEEP) !== 0n) mask |= FD_RIGHT_SYNC;
+  if ((wasiBase & RIGHT_POLL_FD_READWRITE) !== 0n) mask |= FD_RIGHT_POLL;
+  return mask;
+}
+
+function slotAccessToWasiMask(access: number): bigint {
+  let mask = WASI_ALL_RIGHTS;
+  if ((access & SlotAccess.READ) === 0) mask &= ~WASI_READ_RIGHTS;
+  if ((access & SlotAccess.WRITE) === 0) mask &= ~WASI_WRITE_RIGHTS;
+  if ((access & SlotAccess.SEEK) === 0) mask &= ~WASI_SEEK_RIGHTS;
+  if ((access & SlotAccess.STAT) === 0) mask &= ~WASI_STAT_RIGHTS;
+  return mask;
+}
+
+function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
+  return {
+    generation: snapshot.generation,
+    descId: snapshot.descId,
+    cloexec: snapshot.cloexec,
+    access: snapshot.access,
+    rightsMask: slotAccessToWasiMask(snapshot.access),
+  };
+}
+
+function isBadFdError(err: unknown): boolean {
+  return err instanceof VfsErrnoError && err.errno === Errno.EBADF;
+}
+
+export function createVfsDescriptorControl(
+  client: VfsGuestClient,
+  lookupOpenFd: (handle: FileHandle) => number | null,
+): DescriptorControl {
+  return {
+    kernelFdFor: (handle) => lookupOpenFd(handle) ?? undefined,
+    readSlot: (kernelFd) => {
+      const status = client.readSlotStatus(kernelFd);
+      if (status === undefined || status === "closed") return status;
+      return toSlotCacheSnapshot(status);
+    },
+    pinSlot: (kernelFd, requiredAccess = 0) => {
+      const snapshot = client.pinSlot(kernelFd, undefined, requiredAccess);
+      return snapshot ? toSlotCacheSnapshot(snapshot) : undefined;
+    },
+    unpinSlot: () => {
+      client.unpinSlot();
+    },
+    dupFd: (kernelFd, cloexec) => {
+      try {
+        if (cloexec) {
+          return Number(client.fcntlFdSync(kernelFd, FcntlFdCmd.F_DUPFD_CLOEXEC, 0n));
+        }
+        return client.dupSync(kernelFd);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    dup2Fd: (oldKernelFd, newKernelFd, cloexec) => {
+      try {
+        return client.dup2Sync(oldKernelFd, newKernelFd, { cloexec });
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    closeFd: (kernelFd, expectedDescId) => {
+      if (expectedDescId !== undefined) {
+        const status = client.readSlotStatus(kernelFd);
+        if (status === "closed" || (status !== undefined && status.descId !== expectedDescId)) {
+          return;
+        }
+      }
+      try {
+        client.closeFdSync(kernelFd);
+      } catch {
+        // Best-effort cleanup on close when lane is revoked or already closed.
+      }
+    },
+    getCloexec: (kernelFd) => {
+      try {
+        return (Number(client.fcntlFdSync(kernelFd, FcntlFdCmd.F_GETFD)) & FD_FLAG_CLOEXEC) !== 0;
+      } catch (err) {
+        if (isBadFdError(err)) return undefined;
+        throw err;
+      }
+    },
+    setCloexec: (kernelFd, cloexec) => {
+      try {
+        client.fcntlFdSync(kernelFd, FcntlFdCmd.F_SETFD, cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n);
+        return true;
+      } catch (err) {
+        if (isBadFdError(err)) return false;
+        throw err;
+      }
+    },
+    attenuateRights: (kernelFd, wasiBase) => {
+      try {
+        client.fcntlFdSync(kernelFd, FcntlFdCmd.ATTENUATE_RIGHTS, wasiRightsToKernelMask(wasiBase));
+        return true;
+      } catch (err) {
+        if (isBadFdError(err)) return false;
+        throw err;
       }
     },
   };

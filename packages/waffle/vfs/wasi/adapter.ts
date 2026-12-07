@@ -4,6 +4,7 @@ import {
   permissionsFor,
   type CooperativePathLease,
   type CooperativeResolveOptions,
+  type DescriptorControl,
   type DirectoryEntry,
   type FileHandle,
   type FileLockSystem,
@@ -52,6 +53,7 @@ import {
   canonical,
   copyChunksPrefix,
   copySliceIntoChunks,
+  createVfsDescriptorControl,
   createVfsLockAdapter,
   encodeIntentOpenFlags,
   joinRel,
@@ -133,6 +135,7 @@ const PREVIEW1_DIRECTORY_MODE = 0o700;
 export class VfsWasiFileSystem implements FileSystem {
   readonly locks: FileLockSystem;
   readonly watches: WatchFileSystem;
+  readonly descriptorControl: DescriptorControl;
   readonly machineId: string | undefined;
   private readonly handles = new Map<FileHandle, HandleRecord>();
   private readonly preopens = new Map<string, FileHandle>();
@@ -143,6 +146,7 @@ export class VfsWasiFileSystem implements FileSystem {
   // FD: the kernel hands the lowest free number to the next open, so a closed directory's
   // lookups must not answer for whatever directory reuses its number.
   private readonly incarnations = new Map<number, number>();
+  private readonly fdDescIds = new Map<number, number>();
   private nextIncarnation = 1;
   private readonly statCache = new ScopedCache<CachedStatAt>(MAX_STAT_CACHE);
   private readonly probeCache = new ScopedCache<number>(MAX_STAT_CACHE);
@@ -159,14 +163,16 @@ export class VfsWasiFileSystem implements FileSystem {
   ) {
     this.machineId =
       options.machineId === undefined ? undefined : validateMachineId(options.machineId);
+    const lookupOpenFd = (handle: FileHandle): number | null => {
+      const rec = this.handles.get(handle);
+      return rec?.kind === "open" ? rec.fd : null;
+    };
     this.locks = createVfsLockAdapter(
       this.client,
       (handle) => this.requireOpenFd(handle),
-      (handle) => {
-        const rec = this.handles.get(handle);
-        return rec?.kind === "open" ? rec.fd : null;
-      },
+      lookupOpenFd,
     );
+    this.descriptorControl = createVfsDescriptorControl(this.client, lookupOpenFd);
     this.watches = this.createWatchAdapter();
   }
 
@@ -1337,6 +1343,9 @@ export class VfsWasiFileSystem implements FileSystem {
   /** A descriptor the kernel just handed out starts a new incarnation. */
   private adoptFd(fd: number): number {
     this.incarnations.set(fd, this.nextIncarnation++);
+    const descId = this.client.readSlot(fd)?.descId;
+    if (descId !== undefined) this.fdDescIds.set(fd, descId);
+    else this.fdDescIds.delete(fd);
     return fd;
   }
 
@@ -1344,6 +1353,8 @@ export class VfsWasiFileSystem implements FileSystem {
   private closeKernelFd(fd: number): void {
     const scope = this.incarnations.get(fd);
     this.incarnations.delete(fd);
+    const expectedDescId = this.fdDescIds.get(fd);
+    this.fdDescIds.delete(fd);
     if (scope !== undefined) {
       this.statCache.drop(scope);
       this.probeCache.drop(scope);
@@ -1351,6 +1362,12 @@ export class VfsWasiFileSystem implements FileSystem {
       this.readlinkCache.drop(scope);
       this.readdirCache.delete(scope);
       this.dirCursors.delete(scope);
+    }
+    if (expectedDescId !== undefined) {
+      const status = this.client.readSlotStatus(fd);
+      if (status === "closed" || (status !== undefined && status.descId !== expectedDescId)) {
+        return;
+      }
     }
     try {
       this.client.closeFdSync(fd);

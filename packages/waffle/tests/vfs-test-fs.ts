@@ -7,6 +7,7 @@ import {
 } from "../core/filesystem.js";
 import { encodePathBytes, isCanonicalPath } from "../core/path-bytes.js";
 import {
+  VFS_SLOT_TABLE_BYTES,
   allocateVfsIdentity,
   createIdentityAllocator,
   createProcessVfsIdentity,
@@ -127,6 +128,7 @@ export class TestVfs extends VfsWasiFileSystem {
     const laneId = instanceId;
     const pid = instanceId;
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    const slotTable = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
     const channel = new MessageChannel();
     const worker = getSharedWorker();
@@ -138,6 +140,7 @@ export class TestVfs extends VfsWasiFileSystem {
         laneId,
         pid,
         sab,
+        slotTable,
         port: channel.port1,
       },
       [channel.port1],
@@ -145,6 +148,7 @@ export class TestVfs extends VfsWasiFileSystem {
     const client = new VfsGuestClient({
       laneId,
       sab,
+      slotTable,
       doorbellPort: channel.port2,
       ownerEpoch: 1,
       caller: { uid: 1000, gid: 1000, groups: [], pid, umask: 0 },
@@ -304,6 +308,7 @@ export function connectTestVfsIdentity(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
         port: channel.port1,
       },
       [channel.port1],
@@ -316,6 +321,7 @@ export function connectTestVfsIdentity(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
         port: channel.port1,
       },
       [channel.port1],
@@ -403,6 +409,7 @@ export async function stageTestVfsSuccessor(
       laneId: identity.laneId,
       pid: identity.pid,
       sab: identity.sab,
+      slotTable: identity.slotTable,
       port: channel.port1,
     },
     [channel.port1],

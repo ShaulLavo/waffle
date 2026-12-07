@@ -233,12 +233,15 @@ export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTabl
   return aliased;
 }
 
-/** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
-export function readSharedSlot(
+/**
+ * Lock-free seqlock snapshot reader that distinguishes an explicitly closed slot (`"closed"`)
+ * from an out-of-bounds, cancelled, or retry-exhausted read (`undefined`).
+ */
+export function readSharedSlotStatus(
   cells: Int32Array,
   fd: number,
   shouldContinue?: () => boolean,
-): SharedSlotSnapshot | undefined {
+): SharedSlotSnapshot | "closed" | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
   if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
@@ -251,10 +254,20 @@ export function readSharedSlot(
     const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
     const g2 = atomicsLoad(cells, base + SLOT_GEN);
     if (g2 !== g1) continue;
-    if (descId === 0) return undefined;
+    if (descId === 0) return "closed";
     return unpackSlotSnapshot(g1, descId, flags, endpointId);
   }
   return undefined;
+}
+
+/** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
+export function readSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
+  const status = readSharedSlotStatus(cells, fd, shouldContinue);
+  return status === "closed" ? undefined : status;
 }
 
 /**

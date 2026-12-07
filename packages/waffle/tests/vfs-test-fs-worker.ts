@@ -23,6 +23,7 @@ type WorkerMsg =
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
+      readonly slotTable?: SharedArrayBuffer;
       readonly port: MessagePort;
     }
   | {
@@ -31,6 +32,7 @@ type WorkerMsg =
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
+      readonly slotTable?: SharedArrayBuffer;
       readonly port: MessagePort;
     }
   | {
@@ -41,6 +43,7 @@ type WorkerMsg =
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
+      readonly slotTable?: SharedArrayBuffer;
       readonly port: MessagePort;
       readonly reply: MessagePort;
     }
@@ -95,6 +98,7 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
+      ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
     });
   })();
   instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
@@ -120,7 +124,10 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
     const mode = msg.keptFds.length ? "adopt" : "create";
     const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
-    dispatcher.attachLane(admitted.view, msg.port, { caller: proc.caller });
+    dispatcher.attachLane(admitted.view, msg.port, {
+      caller: proc.caller,
+      ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
+    });
     proc.pendingPort = undefined;
     msg.reply.postMessage({ kernelFds });
   } catch (error) {
@@ -148,6 +155,7 @@ async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Pro
   const admitted = existing.supervisor.registerExternalLane(msg.laneId, msg.sab);
   existing.dispatcher.attachLane(admitted.view, msg.port, {
     caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
+    ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
   });
 }
 

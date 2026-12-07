@@ -10,6 +10,7 @@ import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
   readSharedSlot,
+  readSharedSlotStatus,
   unpinSharedSlot,
   type SharedSlotSnapshot,
   type SlotKindValue,
@@ -192,6 +193,12 @@ export class VfsGuestClient {
     return readSharedSlot(this.slotTableCells, fd, () => this.isLaneAdmitted());
   }
 
+  /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */
+  readSlotStatus(fd: number): SharedSlotSnapshot | "closed" | undefined {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    return readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
+  }
+
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
   pinSlot(
     fd: number,
@@ -296,6 +303,21 @@ export class VfsGuestClient {
 
   closeFdSync(fd: number): void {
     this.unwrapSimple(this.runSimpleSync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
+  }
+
+  dupSync(fd: number): number {
+    const res = this.runSimpleSync(VfsOpcode.DUP, 0, BigInt(fd), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  dup2Sync(
+    oldFd: number,
+    newFd: number,
+    options?: { readonly cloexec?: boolean; readonly isDup3?: boolean },
+  ): number {
+    const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const res = this.runSimpleSync(VfsOpcode.DUP2, flags, BigInt(oldFd), BigInt(newFd), 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
   }
 
   /** POSIX `umask` of this lane's process: set the mask to `mask & 0777`, return the previous one. */

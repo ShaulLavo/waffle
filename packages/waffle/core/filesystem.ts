@@ -273,8 +273,47 @@ export interface FileSystem {
   readonly watches?: WatchFileSystem;
   /** Advisory whole-file (flock) and byte-range (fcntl) locks; absent means ENOTSUP. */
   readonly locks?: FileLockSystem;
+  /** Kernel descriptor slot-cache validation and fd control (`dup`/`dup2`/`cloexec`/rights). */
+  readonly descriptorControl?: DescriptorControl;
   /** Stable 32-char lowercase hex machine identifier served via virtual `/etc/machine-id`. */
   readonly machineId?: string;
+}
+
+/** Lock-free kernel slot snapshot used by `DescriptorTable` to validate cached bindings. */
+export interface SlotCacheSnapshot {
+  readonly generation: number;
+  readonly descId: number;
+  readonly cloexec: boolean;
+  readonly access: number;
+  readonly rightsMask: bigint;
+}
+
+/**
+ * Kernel descriptor-control bridge exposed by a kernel-backed `FileSystem`.
+ * `DescriptorTable` validates cached bindings against the shared slot table and mirrors
+ * duplication, `FD_CLOEXEC`, rights attenuation, and duplicate-slot close into the kernel.
+ */
+export interface DescriptorControl {
+  /** Resolve an open `FileHandle` to its underlying kernel fd, or `undefined` if unmanaged. */
+  kernelFdFor(handle: FileHandle): number | undefined;
+  /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
+  readSlot(kernelFd: number): SlotCacheSnapshot | "closed" | undefined;
+  /** Publish a direct-plane hazard-pointer pin for `kernelFd` on the active lane. */
+  pinSlot?(kernelFd: number, requiredAccess?: number): SlotCacheSnapshot | undefined;
+  /** Release this lane's active hazard-pointer pin. */
+  unpinSlot?(): void;
+  /** Duplicate a kernel fd (`DUP` when `!cloexec`, `F_DUPFD_CLOEXEC` when `cloexec`). */
+  dupFd(kernelFd: number, cloexec: boolean): number;
+  /** Atomically duplicate `oldKernelFd` onto `newKernelFd` (`DUP2`), releasing the replaced slot. */
+  dup2Fd(oldKernelFd: number, newKernelFd: number, cloexec: boolean): number;
+  /** Close a kernel fd owned by a duplicate binding (guards against closing a reused slot when `expectedDescId` is given). */
+  closeFd(kernelFd: number, expectedDescId?: number): void;
+  /** Read a kernel fd's `FD_CLOEXEC` flag (`F_GETFD`) when no slot table is attached. */
+  getCloexec(kernelFd: number): boolean | undefined;
+  /** Update a kernel fd's `FD_CLOEXEC` flag (`F_SETFD`). False means the descriptor is closed (`EBADF`). */
+  setCloexec(kernelFd: number, cloexec: boolean): boolean;
+  /** Monotonically attenuate kernel descriptor rights (`ATTENUATE_RIGHTS`). False means the descriptor is closed (`EBADF`). */
+  attenuateRights(kernelFd: number, wasiBase: bigint): boolean;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */

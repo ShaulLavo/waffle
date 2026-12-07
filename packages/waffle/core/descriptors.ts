@@ -3,6 +3,7 @@ import {
   createAggregateError,
   descriptor,
   ErrorConstructor,
+  numberIsInteger,
   objectHasOwn,
   MapConstructor,
   mapGet,
@@ -12,7 +13,7 @@ import {
   mapSize,
   mapForEach,
 } from "../proc/intrinsics/core.ts";
-import type { FileHandle } from "./filesystem.js";
+import type { DescriptorControl, FileHandle, SlotCacheSnapshot } from "./filesystem.js";
 
 export interface Readiness {
   readable: boolean;
@@ -108,10 +109,17 @@ export interface DescriptorRights {
   /** Close-on-exec: spawn and exec drop a binding whose parent descriptor has it set. */
   cloexec?: boolean;
 }
-/** A table entry. The close-on-exec flag is an own boolean on every binding, and only the table
- * reads or writes it, so no inherited accessor ever receives a binding as its receiver. */
+/** A table entry. Internal slot-cache metadata and close-on-exec are own data properties on every
+ * binding, and only the table reads or writes them, so no inherited accessor ever receives a
+ * binding as its receiver. */
 interface Binding extends Descriptor {
   cloexec: boolean;
+  tableId: number;
+  kernelFd: number | undefined;
+  ownsKernelFd: boolean;
+  slotGen: number | undefined;
+  slotDescId: number | undefined;
+  slotAccess: number | undefined;
 }
 /** An own data property's value; never runs an inherited or own accessor. An accessor
  * descriptor has no own `value`, so it reads as absent rather than from the prototype chain. */
@@ -120,13 +128,44 @@ function ownValue(object: object, key: string): unknown {
   if (property === undefined || !objectHasOwn(property, "value")) return undefined;
   return property.value;
 }
+/** Return the kernel fd bound to `entry` by its owning `DescriptorTable`, if any. */
+export function descriptorKernelFd(entry: Descriptor): number | undefined {
+  const fd = ownValue(entry, "kernelFd");
+  return typeof fd === "number" ? fd : undefined;
+}
+let nextTableId = 1;
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
 export class DescriptorTable {
   private entries = new MapConstructor<number, Binding>();
   private next = 0;
   private cleanupFailures: unknown[] = [];
+  readonly #tableId = nextTableId++;
+  #control?: DescriptorControl;
   #onClose?: (entry: Descriptor) => void;
+  /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
+  attachKernelControl(control: DescriptorControl | undefined): void {
+    this.#control = control;
+    if (!control) return;
+    const seenDescriptions = new MapConstructor<OpenDescription, true>();
+    mapForEach(this.entries, (entry) => {
+      if (entry.kernelFd !== undefined) {
+        mapSet(seenDescriptions, entry.description, true);
+        return;
+      }
+      const duplicate = mapHas(seenDescriptions, entry.description);
+      mapSet(seenDescriptions, entry.description, true);
+      this.#attachExistingKernelSlot(entry, duplicate);
+    });
+  }
+  #attachExistingKernelSlot(entry: Binding, duplicate: boolean): void {
+    const resource = entry.resource;
+    if (resource.kind !== "file" && resource.kind !== "directory") return;
+    const baseFd = this.#control?.kernelFdFor(resource.handle);
+    if (baseFd === undefined) return;
+    const bound = this.#bindKernelSlot(entry, duplicate, baseFd);
+    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
+  }
   /** Host-internal hook invoked before dropping a closed descriptor's open description. */
   setOnClose(callback: ((entry: Descriptor) => void) | undefined): void {
     this.#onClose = callback;
@@ -136,7 +175,103 @@ export class DescriptorTable {
     arrayAppend(this.cleanupFailures, error);
   }
   get(fd: number): Descriptor | undefined {
-    return mapGet(this.entries, fd);
+    return this.#validate(fd);
+  }
+  /** Publish a direct-plane hazard-pointer pin for `fd`'s underlying kernel slot, if backed. */
+  pinSlot(fd: number, requiredAccess = 0): SlotCacheSnapshot | undefined {
+    const entry = this.#validate(fd);
+    if (!entry || entry.kernelFd === undefined) return undefined;
+    return this.#control?.pinSlot?.(entry.kernelFd, requiredAccess);
+  }
+  /** Clear this lane's active direct-plane hazard-pointer pin. */
+  unpinSlot(): void {
+    this.#control?.unpinSlot?.();
+  }
+  #readLiveSlot(kernelFd: number): SlotCacheSnapshot | undefined {
+    if (!this.#control) return undefined;
+    const status = this.#control.readSlot(kernelFd);
+    return status === "closed" ? undefined : status;
+  }
+  #syncSnapshot(binding: Binding, snapshot: SlotCacheSnapshot | undefined): void {
+    if (!snapshot) {
+      binding.slotGen = undefined;
+      binding.slotDescId = undefined;
+      binding.slotAccess = undefined;
+      return;
+    }
+    binding.slotGen = snapshot.generation;
+    binding.slotDescId = snapshot.descId;
+    binding.slotAccess = snapshot.access;
+  }
+  #applySlotSnapshot(entry: Binding, status: SlotCacheSnapshot): void {
+    if (entry.slotGen === undefined) {
+      this.#syncSnapshot(entry, status);
+      return;
+    }
+    if (status.generation === entry.slotGen) return;
+    entry.slotGen = status.generation;
+    entry.cloexec = status.cloexec;
+    if (entry.slotAccess !== undefined && (status.access & entry.slotAccess) !== entry.slotAccess) {
+      entry.rightsBase &= status.rightsMask;
+      entry.slotAccess = status.access;
+    }
+  }
+  #validate(fd: number): Binding | undefined {
+    const entry = mapGet(this.entries, fd);
+    if (!entry) return undefined;
+    if (!this.#control || entry.kernelFd === undefined) return entry;
+    const status = this.#control.readSlot(entry.kernelFd);
+    if (status === undefined) return entry;
+    if (
+      status === "closed" ||
+      (entry.slotDescId !== undefined && status.descId !== entry.slotDescId)
+    ) {
+      this.#evictStale(fd, entry);
+      return undefined;
+    }
+    this.#applySlotSnapshot(entry, status);
+    return entry;
+  }
+  #evictStale(fd: number, entry: Binding): void {
+    mapDelete(this.entries, fd);
+    if (fd < this.next) this.next = fd;
+    entry.ownsKernelFd = false;
+    entry.kernelFd = undefined;
+    entry.slotGen = undefined;
+    entry.slotDescId = undefined;
+    entry.slotAccess = undefined;
+    this.#closeEntry(entry);
+  }
+  #srcKernelFd(source: Descriptor): number | undefined {
+    return ownValue(source, "tableId") === this.#tableId ? descriptorKernelFd(source) : undefined;
+  }
+  #bindKernelSlot(binding: Binding, duplicate: boolean, srcKernelFd?: number): number {
+    const control = this.#control;
+    if (!control) return 0;
+    const resource = binding.resource;
+    if (resource.kind !== "file" && resource.kind !== "directory") return 0;
+    const baseFd = srcKernelFd ?? control.kernelFdFor(resource.handle);
+    if (baseFd === undefined) return 0;
+    if (duplicate || binding.description.references > 0) {
+      const duped = control.dupFd(baseFd, binding.cloexec);
+      if (duped < 0) return duped;
+      binding.kernelFd = duped;
+      binding.ownsKernelFd = true;
+      this.#syncSnapshot(binding, this.#readLiveSlot(duped));
+      return 0;
+    }
+    binding.kernelFd = baseFd;
+    binding.ownsKernelFd = false;
+    if (binding.cloexec) control.setCloexec(baseFd, true);
+    this.#syncSnapshot(binding, this.#readLiveSlot(baseFd));
+    return 0;
+  }
+  #releaseOwnedKernelFd(binding: Binding): void {
+    if (!binding.ownsKernelFd || binding.kernelFd === undefined) return;
+    const kernelFd = binding.kernelFd;
+    const descId = binding.slotDescId;
+    binding.ownsKernelFd = false;
+    this.#control?.closeFd(kernelFd, descId);
   }
   forEach(callback: (entry: Descriptor, fd: number) => void): void {
     mapForEach(this.entries, callback);
@@ -168,7 +303,7 @@ export class DescriptorTable {
   }
   /** Non-consuming runtime_proc classification; independent of rights and preview1 filetype. */
   kind(fd: number): number {
-    const entry = mapGet(this.entries, fd);
+    const entry = this.#validate(fd);
     if (!entry) return -8; // WASI EBADF
     switch (entry.resource.kind) {
       case "pipe":
@@ -218,12 +353,19 @@ export class DescriptorTable {
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */
   addAt(fd: number, description: OpenDescription, rights: DescriptorRights): number {
-    if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
+    if (!numberIsInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
     if (mapHas(this.entries, fd)) throw new ErrorConstructor(`descriptor ${fd} is already open`);
     if (mapSize(this.entries) > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
     const binding = this.#binding(description, rights);
-    description.retain();
+    const bound = this.#bindKernelSlot(binding, false);
+    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
+    try {
+      description.retain();
+    } catch (error) {
+      this.#releaseOwnedKernelFd(binding);
+      throw error;
+    }
     this.#commit(fd, binding);
     return fd;
   }
@@ -239,6 +381,12 @@ export class DescriptorTable {
       rightsInheriting: rights.rightsInheriting,
       preopen: typeof preopen === "string" ? preopen : undefined,
       cloexec: ownValue(rights, "cloexec") === true,
+      tableId: this.#tableId,
+      kernelFd: undefined,
+      ownsKernelFd: false,
+      slotGen: undefined,
+      slotDescId: undefined,
+      slotAccess: undefined,
     };
   }
   /** Publishes a binding whose description the caller just retained. Retaining or closing can run
@@ -248,6 +396,7 @@ export class DescriptorTable {
       this.#publish(fd, binding);
       return;
     }
+    this.#releaseOwnedKernelFd(binding);
     let dropThrew = false;
     let dropError: unknown;
     try {
@@ -294,28 +443,52 @@ export class DescriptorTable {
   /** F_DUPFD: bind the lowest free descriptor at or above `minimum`. Returns -EBADF, or -EMFILE
    * when no descriptor at or above `minimum` is free. */
   dupFrom(fd: number, minimum: number, cloexec: boolean): number {
-    const entry = mapGet(this.entries, fd);
+    const entry = this.#validate(fd);
     if (!entry) return -8;
+    const target = this.#findDupTarget(minimum);
+    if (target < 0) return target;
     // Preopen discovery belongs to the binding, not the shared description.
-    const rights = {
+    const binding = this.#binding(entry.description, {
       rightsBase: entry.rightsBase,
       rightsInheriting: entry.rightsInheriting,
       cloexec,
-    };
-    // Every descriptor below the cursor is open, so the lowest free one is found from it.
-    if (minimum <= this.next) return this.add(entry.description, rights);
+    });
+    const bound = this.#bindKernelSlot(binding, true, entry.kernelFd);
+    if (bound < 0) {
+      if (bound === -8) this.#evictStale(fd, entry);
+      return bound;
+    }
+    try {
+      binding.description.retain();
+    } catch (error) {
+      this.#releaseOwnedKernelFd(binding);
+      throw error;
+    }
+    this.#commit(target, binding);
+    if (minimum <= this.next) this.#advance(target);
+    return target;
+  }
+  #findDupTarget(minimum: number): number {
+    if (minimum <= this.next) {
+      if (mapSize(this.entries) > MAX_DESCRIPTOR) return -33;
+      let candidate = this.next;
+      while (mapHas(this.entries, candidate)) {
+        candidate = candidate === MAX_DESCRIPTOR ? 0 : candidate + 1;
+      }
+      return candidate;
+    }
     let target = minimum;
     while (mapHas(this.entries, target)) {
       if (target === MAX_DESCRIPTOR) return -33;
       target++;
     }
-    return this.addAt(target, entry.description, rights);
+    return target;
   }
   /** dup2/dup3 onto a different descriptor. The duplicate is bound at `target` before the
    * replaced binding's close hook and release run, and each of those runs even if the other
    * throws. Neither fails the duplication; errors go to the table's teardown owner, as on Linux. */
   dupTo(fd: number, target: number, cloexec: boolean): number {
-    const entry = mapGet(this.entries, fd);
+    const entry = this.#validate(fd);
     if (!entry) return -8;
     const binding = this.#binding(entry.description, {
       rightsBase: entry.rightsBase,
@@ -325,14 +498,48 @@ export class DescriptorTable {
     binding.description.retain();
     // Replace whatever holds `target` once retaining has run, so nothing is overwritten unreleased.
     const replaced = mapGet(this.entries, target);
+    const bound = this.#bindDupToKernelSlot(entry, binding, replaced, cloexec);
+    if (bound < 0) {
+      binding.description.drop();
+      if (bound === -8) this.#evictStale(fd, entry);
+      return bound;
+    }
     this.#publish(target, binding);
     if (replaced) this.#releaseReplaced(replaced);
     return target;
+  }
+  #bindDupToKernelSlot(
+    source: Binding,
+    binding: Binding,
+    replaced: Binding | undefined,
+    cloexec: boolean,
+  ): number {
+    const control = this.#control;
+    if (!control || source.kernelFd === undefined) return 0;
+    const canDup2 =
+      replaced !== undefined &&
+      replaced.ownsKernelFd &&
+      replaced.kernelFd !== undefined &&
+      replaced.kernelFd !== source.kernelFd;
+    const nextFd = canDup2
+      ? control.dup2Fd(source.kernelFd, replaced.kernelFd!, cloexec)
+      : control.dupFd(source.kernelFd, cloexec);
+    if (nextFd < 0) return nextFd;
+    if (canDup2) replaced.ownsKernelFd = false;
+    binding.kernelFd = nextFd;
+    binding.ownsKernelFd = true;
+    this.#syncSnapshot(binding, this.#readLiveSlot(nextFd));
+    return 0;
   }
   #releaseReplaced(entry: Binding): void {
     const description = entry.description;
     try {
       this.#onClose?.(entry);
+    } catch (error) {
+      this.recordCleanupFailure(error);
+    }
+    try {
+      this.#releaseOwnedKernelFd(entry);
     } catch (error) {
       this.recordCleanupFailure(error);
     }
@@ -344,45 +551,139 @@ export class DescriptorTable {
   }
   /** Close-on-exec for `fd`, or undefined when the descriptor is not open. */
   closeOnExec(fd: number): boolean | undefined {
-    return mapGet(this.entries, fd)?.cloexec;
+    const entry = this.#validate(fd);
+    if (!entry) return undefined;
+    if (this.#control && entry.kernelFd !== undefined && entry.slotGen === undefined) {
+      const live = this.#control.getCloexec(entry.kernelFd);
+      if (live === undefined) {
+        this.#evictStale(fd, entry);
+        return undefined;
+      }
+      entry.cloexec = live;
+    }
+    return entry.cloexec;
   }
   /** Set or clear one binding's close-on-exec flag. False means the descriptor is not open. */
   setCloexec(fd: number, cloexec: boolean): boolean {
-    const entry = mapGet(this.entries, fd);
+    const entry = this.#validate(fd);
     if (!entry) return false;
+    if (this.#control && entry.kernelFd !== undefined) {
+      return this.#setKernelCloexec(fd, entry, cloexec);
+    }
     entry.cloexec = cloexec;
+    return true;
+  }
+  #setKernelCloexec(fd: number, entry: Binding, cloexec: boolean): boolean {
+    const control = this.#control!;
+    if (!entry.ownsKernelFd && entry.description.references > 1) {
+      const duped = control.dupFd(entry.kernelFd!, cloexec);
+      if (duped < 0) {
+        if (duped === -8) this.#evictStale(fd, entry);
+        return false;
+      }
+      entry.kernelFd = duped;
+      entry.ownsKernelFd = true;
+      entry.cloexec = cloexec;
+      this.#syncSnapshot(entry, this.#readLiveSlot(duped));
+      return true;
+    }
+    if (!control.setCloexec(entry.kernelFd!, cloexec)) {
+      this.#evictStale(fd, entry);
+      return false;
+    }
+    entry.cloexec = cloexec;
+    this.#syncSnapshot(entry, this.#readLiveSlot(entry.kernelFd!));
+    return true;
+  }
+  /** Monotonically attenuate descriptor rights in both the cache and the kernel. */
+  setRights(fd: number, base: bigint, inheriting: bigint): "ok" | "badf" | "notcapable" {
+    const entry = this.#validate(fd);
+    if (!entry) return "badf";
+    if (
+      (base & entry.rightsBase) !== base ||
+      (inheriting & entry.rightsInheriting) !== inheriting
+    ) {
+      return "notcapable";
+    }
+    if (this.#control && entry.kernelFd !== undefined) {
+      if (!this.#attenuateKernelRights(fd, entry, base)) return "badf";
+    }
+    entry.rightsBase = base;
+    entry.rightsInheriting = inheriting;
+    return "ok";
+  }
+  #attenuateKernelRights(fd: number, entry: Binding, base: bigint): boolean {
+    const control = this.#control!;
+    let targetFd = entry.kernelFd!;
+    let forkedFd: number | undefined;
+    if (!entry.ownsKernelFd && entry.description.references > 1) {
+      const duped = control.dupFd(targetFd, entry.cloexec);
+      if (duped < 0) {
+        if (duped === -8) this.#evictStale(fd, entry);
+        return false;
+      }
+      forkedFd = duped;
+      targetFd = duped;
+    }
+    let attenuated = false;
+    try {
+      attenuated = control.attenuateRights(targetFd, base);
+    } catch (error) {
+      if (forkedFd !== undefined) control.closeFd(forkedFd);
+      throw error;
+    }
+    if (!attenuated) {
+      if (forkedFd !== undefined) control.closeFd(forkedFd);
+      this.#evictStale(fd, entry);
+      return false;
+    }
+    if (forkedFd !== undefined) {
+      entry.kernelFd = forkedFd;
+      entry.ownsKernelFd = true;
+    }
+    this.#syncSnapshot(entry, this.#readLiveSlot(targetFd));
     return true;
   }
   /** Retain before replacing, including when both bindings already share the description. */
   inherit(fd: number, source: Descriptor): void {
-    if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
+    if (!numberIsInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
     const binding = this.#binding(source.description, {
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });
+    const bound = this.#bindKernelSlot(binding, false, this.#srcKernelFd(source));
+    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
     this.#replace(fd, binding);
   }
   /** Restore a complete descriptor binding, including preopen metadata, after a failed transaction. */
   restore(fd: number, source: Descriptor): void {
-    if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
+    if (!numberIsInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
     // A source this table handed out carries its own flag; any other source restores unflagged.
     const binding = this.#binding(source.description, source);
+    const bound = this.#bindKernelSlot(binding, false, this.#srcKernelFd(source));
+    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
     this.#replace(fd, binding);
   }
   #replace(fd: number, binding: Binding): void {
-    binding.description.retain();
+    try {
+      binding.description.retain();
+    } catch (error) {
+      this.#releaseOwnedKernelFd(binding);
+      throw error;
+    }
     try {
       this.close(fd);
     } catch (error) {
-      this.#rollbackRetain(binding.description, error);
+      this.#rollbackRetain(binding, error);
     }
     this.#commit(fd, binding);
   }
-  #rollbackRetain(description: OpenDescription, cause: unknown): never {
+  #rollbackRetain(binding: Binding, cause: unknown): never {
+    this.#releaseOwnedKernelFd(binding);
     try {
-      description.drop();
+      binding.description.drop();
     } catch (dropError) {
       throw createAggregateError([cause, dropError], "descriptor release failed");
     }
@@ -398,25 +699,28 @@ export class DescriptorTable {
   }
   #closeEntry(entry: Binding): void {
     const description = entry.description;
-    let hookThrew = false;
-    let hookError: unknown;
+    const errors: unknown[] = [];
     try {
       this.#onClose?.(entry);
     } catch (error) {
-      hookThrew = true;
-      hookError = error;
+      arrayAppend(errors, error);
+    }
+    try {
+      this.#releaseOwnedKernelFd(entry);
+    } catch (error) {
+      arrayAppend(errors, error);
     }
     try {
       description.drop();
     } catch (error) {
-      if (hookThrew) throw createAggregateError([hookError, error], "descriptor close failed");
-      throw error;
+      arrayAppend(errors, error);
     }
-    if (hookThrew) throw hookError;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw createAggregateError(errors, "descriptor close failed");
   }
   renumber(from: number, to: number): boolean {
-    const entry = mapGet(this.entries, from);
-    const replaced = mapGet(this.entries, to);
+    const entry = this.#validate(from);
+    const replaced = this.#validate(to);
     if (!entry || !replaced) return false;
     if (from === to) return true;
     mapSet(this.entries, to, entry);

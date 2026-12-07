@@ -1160,14 +1160,24 @@ async function createKernelHarness() {
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const clients: VfsGuestClient[] = [];
-  const spawnLane = (pid: number): VfsGuestClient => {
+  const spawnLane = (
+    pid: number,
+    options?: { readonly taskPid?: number; readonly slotTable?: SharedArrayBuffer },
+  ): VfsGuestClient => {
     const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
+    if (options?.taskPid !== undefined && !processTable.getProcess(pid)) {
+      processTable.createProcess({ pid, taskPid: options.taskPid, caller });
+    }
     const lane = supervisor.admitLane();
     const channel = new MessageChannel();
-    dispatcher.attachLane(lane.view, channel.port1, { caller });
+    dispatcher.attachLane(lane.view, channel.port1, {
+      caller,
+      ...(options?.slotTable ? { slotTable: options.slotTable } : {}),
+    });
     const client = new VfsGuestClient({
       laneId: lane.view.laneId,
       sab: lane.view.sab,
+      ...(options?.slotTable ? { slotTable: options.slotTable } : {}),
       doorbellPort: channel.port2,
       ownerEpoch: supervisor.ownerEpoch,
       caller,
@@ -1236,6 +1246,64 @@ test("POSIX record locks survive exec for inherited descriptors, release for CLO
     expect(await errnoOf(probe.fcntlLock(probeFd, short))).toBe(Errno.EAGAIN);
     await closeProcess(h.dispatcher, 220);
     expect(await errnoOf(probe.fcntlLock(probeFd, short))).toBe(0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("I5 & I14: staged exec successor shares taskPid lock ownership across context retirement and rollback preserves predecessor locks", async () => {
+  const h = await createKernelHarness();
+  try {
+    const taskPid = 410;
+    const predecessor = h.spawnLane(410, { taskPid });
+    const rival = h.spawnLane(520);
+    const create = { access: "readwrite", create: true, mode: 0o644 } as const;
+    const keepFd = await predecessor.open("/exec-keep.dat", create);
+    const cloexecFd = await predecessor.open("/exec-cloexec.dat", { ...create, cloexec: true });
+    const rivalKeepFd = await rival.open("/exec-keep.dat", { access: "readwrite" });
+    const rivalCloexecFd = await rival.open("/exec-cloexec.dat", { access: "readwrite" });
+    const writeLock = { style: "posix", type: "exclusive", start: 0n, length: 40n } as const;
+
+    await predecessor.fcntlLock(keepFd, writeLock);
+    await predecessor.fcntlLock(cloexecFd, writeLock);
+
+    // Pre-commit rollback of a staged successor must drop zero taskPid locks on the predecessor.
+    const aborted = h.processTable.stageExecSuccessor(410, 411);
+    await h.processTable.retireContextByKey(aborted.contextKey);
+    expect(await errnoOf(rival.fcntlLock(rivalKeepFd, writeLock))).toBe(Errno.EAGAIN);
+    expect(await errnoOf(rival.fcntlLock(rivalCloexecFd, writeLock))).toBe(Errno.EAGAIN);
+
+    // Commit path: stage successor context 412 sharing taskPid=410, attach its lane, publish, and retire predecessor 410.
+    const prevContextKey = h.processTable.requireProcess(410).contextKey;
+    const committed = h.processTable.stageExecSuccessor(410, 412);
+    expect(committed.taskPid).toBe(taskPid);
+    const successor = h.spawnLane(412);
+    h.processTable.publishProcess(412);
+    await h.processTable.retireContextByKey(prevContextKey);
+
+    // Predecessor's FD_CLOEXEC lock released; inherited lock survived under stable taskPid=410 (not context pid 412).
+    expect(await errnoOf(rival.fcntlLock(rivalCloexecFd, writeLock))).toBe(0);
+    expect(await errnoOf(rival.fcntlLock(rivalKeepFd, writeLock))).toBe(Errno.EAGAIN);
+    expect(
+      await rival.fcntlGetLock(rivalKeepFd, { style: "posix", type: "exclusive", length: 40n }),
+    ).toMatchObject({ pid: taskPid, start: 0n, length: 40n });
+
+    // Successor owns the lock as taskPid=410 (no self-conflict) and can extend it before exit releases it.
+    expect(
+      await successor.fcntlGetLock(keepFd, { style: "posix", type: "exclusive", length: 40n }),
+    ).toBeUndefined();
+    expect(
+      await errnoOf(
+        successor.fcntlLock(keepFd, { style: "posix", type: "exclusive", start: 0n, length: 64n }),
+      ),
+    ).toBe(0);
+
+    await closeProcess(h.dispatcher, 412);
+    expect(
+      await errnoOf(
+        rival.fcntlLock(rivalKeepFd, { style: "posix", type: "exclusive", start: 0n, length: 64n }),
+      ),
+    ).toBe(0);
   } finally {
     await h.cleanup();
   }
