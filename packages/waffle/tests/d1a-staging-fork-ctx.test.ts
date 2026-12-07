@@ -1861,6 +1861,40 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       const collided = guestB.pathOpen(10, "collided.txt", 0, RIGHT_FD_READ);
       expect(collided.errno).toBe(0);
       expect(guestB.readFd(collided.fd)).toEqual({ errno: 0, text: "from-collided-preopen" });
+
+      // Spawn C (R5-F1): staged CLOEXEC open at fd 7 + preopen with minFd 7 -> CLOEXEC file drops,
+      // preopen takes kernel fd 7 and binds ONLY at guest fd 7 (no duplicate binding at fd 8!).
+      const guestC = await h.spawnAndAdmit(
+        {
+          executable: "r6-cloexec-action-app",
+          argv: ["r6-cloexec-action-app"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [],
+          bindings: [],
+          resources: [],
+          launchData: false,
+          stageActions: [
+            {
+              kind: "open",
+              targetFd: 7,
+              path: "/other.txt",
+              options: { access: "read" },
+              cloexec: true,
+              nonBlock: false,
+            },
+          ],
+          stagePreopens: [{ path: "/pre-reuse", minFd: 7 }],
+        },
+        0,
+      );
+      expect(guestC.launch.transport.bindings.map((b) => b.fd)).toEqual([7]);
+      expect(guestC.launch.transport.bindings[0]?.preopen).toBe("/pre-reuse");
+      expect(guestC.wasi.descriptors.get(8)).toBeUndefined();
+      const fromActionSlot = guestC.pathOpen(7, "reused.txt", 0, RIGHT_FD_READ);
+      expect(fromActionSlot.errno).toBe(0);
+      expect(guestC.readFd(fromActionSlot.fd)).toEqual({ errno: 0, text: "from-reused-preopen" });
     } finally {
       await h.dispose();
     }

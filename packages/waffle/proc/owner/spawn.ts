@@ -712,9 +712,12 @@ function finalizeBindingEntry(
   state: StagedBindingState,
   vfsByFd: ReadonlyMap<number, StageVfsEntry>,
   replacedKernelFds: ReadonlySet<number>,
+  preopenKernelFds: ReadonlySet<number>,
   resources: unknown[],
 ): WorkerDescriptorBinding | undefined {
   if (state.kernelFd === undefined) return state.existing;
+  // Every preopen fd was allocated from free slots after FD_CLOEXEC drop, so no prior entry can own it.
+  if (preopenKernelFds.has(state.kernelFd)) return undefined;
   const live = vfsByFd.get(state.kernelFd);
   if (!live) return undefined;
   const mask = kernelRightsToWasiMask(live.rights);
@@ -750,10 +753,7 @@ function buildStagedBindingsAndResources(
   for (let index = 0; index < actions.length; index++) {
     applyStageActionToTable(actions[index]!, table, kernelVfsRights, replacedKernelFds);
   }
-  // Every preopen fd was freshly allocated after FD_CLOEXEC drop and can never be an original inherited fd.
-  for (let index = 0; index < staged.preopenFds.length; index++) {
-    replacedKernelFds.add(staged.preopenFds[index]!);
-  }
+  const preopenKernelFds = new Set<number>(staged.preopenFds);
   const vfsByFd = new Map<number, StageVfsEntry>();
   for (let index = 0; index < staged.vfsEntries.length; index++) {
     const entry = staged.vfsEntries[index]!;
@@ -762,7 +762,14 @@ function buildStagedBindingsAndResources(
 
   const finalByFd = new Map<number, WorkerDescriptorBinding>();
   for (const [fd, state] of table.entries()) {
-    const finalized = finalizeBindingEntry(fd, state, vfsByFd, replacedKernelFds, resources);
+    const finalized = finalizeBindingEntry(
+      fd,
+      state,
+      vfsByFd,
+      replacedKernelFds,
+      preopenKernelFds,
+      resources,
+    );
     if (finalized) finalByFd.set(fd, finalized);
   }
 
