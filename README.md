@@ -130,7 +130,7 @@ Each process runs in its own worker with a real PID, job ID, inherited file desc
 - **Supervisor and signals:** Real PIDs, process jobs, Linux signal numbers 1 to 31 and 34 to 64, job-wide signaling, and two-step kills that fence filesystem critical sections before terminating workers.
 - **Cooperative interruption:** WebAssembly loops cannot be preempted by the host. Waffle's binary rewriter inserts signal checkpoints (including across Wasm SIMD instructions) into source bytes so `SIGINT` and `SIGKILL` stop CPU-bound guests cleanly.
 - **Pipes and Unix sockets:** 64 KiB shared-memory pipe rings with per-producer ordering, plus pathname (`/tmp/app.sock`) and Linux abstract (`\0worker.sock`) `AF_UNIX` stream sockets.
-- **PTY and terminal control:** Guest master/slave PTY pairs with shared-memory geometry (`cols`, `rows`, resize sequence) and non-blocking page-side `TerminalAuthority` turns.
+- **PTY and terminal control:** Single-owner kernel PTY pairs with Linux `termios` line discipline, `/dev/ptmx`, `/dev/pts/N`, `/dev/tty`, and a host terminal API (`runtime.openTerminal()` and `spawn(..., { terminal })`) with backpressured streaming, resize (`SIGWINCH`), and foreground job signals.
 - **Threads, memory groups, and dynamic linking:** Experimental WASI threads (passing all nine thread conformance cases in desktop Safari and iPhone Simulator Safari), shared-memory groups for multi-process PIE images, and position-independent shared libraries.
 
 Read [Processes and IPC](docs/processes.md), [Unix sockets](docs/unix-sockets.md), and [Memory groups](docs/memory-groups.md).

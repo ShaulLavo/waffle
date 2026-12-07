@@ -1,0 +1,371 @@
+import { allocateSharedControl } from "../memory/control.js";
+import type { RuntimeTerminalBackend } from "../core/terminal-handle.js";
+import { commandTransferBytes } from "../proc/command-transfer.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
+import type { CommandPrograms } from "../proc/registry.js";
+import { TtyTableView, TTY_MASTER_INGRESS_CAP } from "../proc/tty/table.js";
+import {
+  createWorkerProcessTransport,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.js";
+import type { Runtime } from "../runtime.js";
+import {
+  commandDisposalSignal,
+  commandOwners,
+  releaseCommandRoot,
+  type CommandOwner,
+} from "./command-owner.js";
+import type { BrowserProcessBroker } from "./process-broker.js";
+
+const HOST_TTY_READ_CHUNK = 16_384;
+
+export interface HostTerminalSpawnLease {
+  readonly broker: BrowserProcessBroker;
+  readonly root: WorkerProcessTransport;
+  readonly slot: number;
+  readonly generation: number;
+  readonly masterEndpointId: number;
+  release(): void;
+}
+
+interface OpenedHostTty {
+  readonly broker: BrowserProcessBroker;
+  readonly root: WorkerProcessTransport;
+  readonly slot: number;
+  readonly generation: number;
+  readonly endpointId: number;
+  readonly table: TtyTableView;
+  readonly notify: Int32Array;
+}
+
+class HostTerminalBackend implements RuntimeTerminalBackend {
+  private readonly disposeSignal: AbortSignal;
+  private opened?: OpenedHostTty;
+  private openError?: unknown;
+  private readonly openPromise: Promise<OpenedHostTty>;
+  private closed = false;
+  private retiring = false;
+  private activeLeases = 0;
+  private inFlightWriteBytes = 0;
+  private outputCancelled = false;
+  private activeReadCancel?: () => void;
+  private readonly writableWaiters = new Set<() => void>();
+  private readonly preOpenChunks: Uint8Array[] = [];
+  private preOpenBytes = 0;
+  private pendingCols: number;
+  private pendingRows: number;
+  private pendingResize = false;
+
+  constructor(
+    private readonly runtime: Runtime,
+    initialCols: number,
+    initialRows: number,
+    private readonly isShellClosed: () => boolean,
+    drainPreOpen: () => readonly Uint8Array[],
+  ) {
+    this.pendingCols = initialCols;
+    this.pendingRows = initialRows;
+    for (const chunk of drainPreOpen()) {
+      if (chunk.byteLength === 0) continue;
+      this.preOpenChunks.push(chunk);
+      this.preOpenBytes += chunk.byteLength;
+    }
+    this.disposeSignal = commandDisposalSignal(runtime);
+    this.disposeSignal.addEventListener("abort", this.onRuntimeDispose, { once: true });
+    this.openPromise = this.open().catch((error) => {
+      this.openError = error;
+      this.wakeWritableWaiters();
+      throw error;
+    });
+    void this.openPromise.catch(() => {});
+  }
+
+  private readonly onRuntimeDispose = (): void => {
+    this.closed = true;
+    this.activeReadCancel?.();
+    this.activeReadCancel = undefined;
+    this.wakeWritableWaiters();
+  };
+
+  private isClosedOrDisposed(): boolean {
+    return this.closed || this.isShellClosed() || this.runtime.disposed;
+  }
+
+  private wakeWritableWaiters(): void {
+    if (this.writableWaiters.size === 0) return;
+    const waiters = Array.from(this.writableWaiters);
+    this.writableWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private async open(): Promise<OpenedHostTty> {
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    const channel = commandOwners.get(this.runtime);
+    if (!channel) throw new Error("Runtime has no command owner");
+    const owner = await channel();
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    await owner.broker.ready();
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    return this.adoptAndOpen(owner);
+  }
+
+  private async adoptAndOpen({ broker, identity }: CommandOwner): Promise<OpenedHostTty> {
+    const transport = createWorkerProcessTransport({
+      identity: this.runtime.identities.buffer,
+      foreground: false,
+    });
+    const root: WorkerProcessTransport = {
+      ...transport,
+      commandTransfer: allocateSharedControl(commandTransferBytes(transport.directory)),
+    };
+    const filesystem = identity();
+    let adopted = false;
+    try {
+      await broker.adoptCommandRoot(root, { filesystem, memory: [] }, "byte-backed");
+      adopted = true;
+      if (this.isClosedOrDisposed()) {
+        await this.retireRootNow(broker, root);
+        throw new Error("Terminal is closed");
+      }
+      const desc = await broker.hostTtyOpen(root.pid, this.pendingCols, this.pendingRows);
+      const data = root.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
+      const ttyTable = data?.ttyTable?.buffer;
+      if (!ttyTable) throw new Error("Terminal root is missing TTY table");
+      const table = new TtyTableView(ttyTable);
+      const notify = table.notificationCell(desc.slot, "master");
+      const opened: OpenedHostTty = {
+        broker,
+        root,
+        slot: desc.slot,
+        generation: desc.generation,
+        endpointId: desc.endpointId,
+        table,
+        notify,
+      };
+      this.opened = opened;
+      if (this.isClosedOrDisposed()) {
+        broker.hostTtyClose(root.pid, desc.endpointId);
+        this.maybeRetireRoot();
+        throw new Error("Terminal is closed");
+      }
+      if (this.pendingResize) {
+        this.pendingResize = false;
+        broker.hostTtyResize(root.pid, desc.endpointId, this.pendingCols, this.pendingRows);
+      }
+      this.flushPreOpenWrites(opened);
+      this.wakeWritableWaiters();
+      return opened;
+    } catch (error) {
+      if (!adopted && !this.runtime.disposed) {
+        this.runtime.filesystem.revoke(filesystem);
+        this.runtime.filesystem.reap(filesystem);
+        broker.commandRootFailed(root.pid, filesystem);
+        releaseCommandRoot(root);
+      }
+      throw error;
+    }
+  }
+
+  private flushPreOpenWrites(opened: OpenedHostTty): void {
+    const chunks = this.preOpenChunks.splice(0, this.preOpenChunks.length);
+    this.preOpenBytes = 0;
+    for (const chunk of chunks) {
+      if (chunk.byteLength === 0) continue;
+      this.sendWriteChunk(opened, chunk);
+    }
+  }
+
+  private sendWriteChunk(opened: OpenedHostTty, chunk: Uint8Array): void {
+    const length = chunk.byteLength;
+    this.inFlightWriteBytes += length;
+    void opened.broker
+      .hostTtyWrite(opened.root.pid, opened.endpointId, chunk)
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        this.inFlightWriteBytes = Math.max(0, this.inFlightWriteBytes - length);
+        this.wakeWritableWaiters();
+      });
+  }
+
+  private availableIngress(opened: OpenedHostTty): number {
+    const ownerSpace = opened.table.readSlot(opened.slot).masterIngressSpace;
+    return Math.max(0, ownerSpace - this.inFlightWriteBytes);
+  }
+
+  write(bytes: Uint8Array): number {
+    if (this.runtime.disposed) throw new Error("Runtime is disposed");
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    if (bytes.byteLength === 0) return 0;
+    const opened = this.opened;
+    if (!opened) {
+      if (this.openError) throw this.openError;
+      const room = TTY_MASTER_INGRESS_CAP - this.preOpenBytes;
+      if (room <= 0) return 0;
+      const take = Math.min(bytes.byteLength, room);
+      this.preOpenChunks.push(bytes.slice(0, take));
+      this.preOpenBytes += take;
+      return take;
+    }
+    const available = this.availableIngress(opened);
+    if (available <= 0) return 0;
+    const take = Math.min(bytes.byteLength, available);
+    this.sendWriteChunk(opened, bytes.slice(0, take));
+    return take;
+  }
+
+  async writable(): Promise<void> {
+    if (this.runtime.disposed) throw new Error("Runtime is disposed");
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    if (!this.opened && !this.openError && this.preOpenBytes < TTY_MASTER_INGRESS_CAP) return;
+    const opened = await this.openPromise;
+    for (;;) {
+      if (this.runtime.disposed) throw new Error("Runtime is disposed");
+      if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+      const observed = Atomics.load(opened.notify, 0);
+      if (this.availableIngress(opened) > 0) return;
+      const wait = atomicsWaitAsync(opened.notify, 0, observed);
+      if (!wait.async) continue;
+      let wakeLocal!: () => void;
+      const local = new Promise<void>((resolve) => {
+        wakeLocal = resolve;
+      });
+      this.writableWaiters.add(wakeLocal);
+      try {
+        await Promise.race([local, wait.value]);
+      } finally {
+        this.writableWaiters.delete(wakeLocal);
+      }
+    }
+  }
+
+  async pullOutput(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
+    if (this.outputCancelled) return;
+    if (this.isClosedOrDisposed()) {
+      controller.close();
+      return;
+    }
+    let opened: OpenedHostTty;
+    try {
+      opened = await this.openPromise;
+    } catch {
+      if (this.isClosedOrDisposed()) {
+        controller.close();
+        return;
+      }
+      throw this.openError ?? new Error("Terminal failed to open");
+    }
+    if (this.outputCancelled) return;
+    if (this.isClosedOrDisposed()) {
+      controller.close();
+      return;
+    }
+    const read = opened.broker.hostTtyRead(opened.root.pid, opened.endpointId, HOST_TTY_READ_CHUNK);
+    const cancel = () => opened.broker.hostTtyReadCancel(opened.root.pid, read.id);
+    this.activeReadCancel = cancel;
+    try {
+      const reply = await read.promise;
+      if (this.outputCancelled) return;
+      if (reply.eof || this.isClosedOrDisposed()) {
+        controller.close();
+        return;
+      }
+      if (reply.bytes.byteLength > 0) controller.enqueue(reply.bytes);
+    } catch (error) {
+      if (this.outputCancelled) return;
+      if (this.isClosedOrDisposed()) {
+        controller.close();
+        return;
+      }
+      throw error;
+    } finally {
+      if (this.activeReadCancel === cancel) this.activeReadCancel = undefined;
+    }
+  }
+
+  cancelOutput(): void {
+    this.outputCancelled = true;
+    this.activeReadCancel?.();
+    this.activeReadCancel = undefined;
+  }
+
+  resize(cols: number, rows: number): void {
+    if (this.isClosedOrDisposed()) return;
+    this.pendingCols = cols;
+    this.pendingRows = rows;
+    if (!this.opened) {
+      this.pendingResize = true;
+      return;
+    }
+    this.opened.broker.hostTtyResize(this.opened.root.pid, this.opened.endpointId, cols, rows);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.preOpenChunks.length = 0;
+    this.preOpenBytes = 0;
+    this.disposeSignal.removeEventListener("abort", this.onRuntimeDispose);
+    this.wakeWritableWaiters();
+    if (!this.opened) return;
+    if (!this.runtime.disposed) {
+      this.opened.broker.hostTtyClose(this.opened.root.pid, this.opened.endpointId);
+    }
+    this.maybeRetireRoot();
+  }
+
+  async acquireLease(programs: CommandPrograms): Promise<HostTerminalSpawnLease> {
+    if (this.runtime.disposed) throw new Error("Runtime is disposed");
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    const opened = await this.openPromise;
+    if (this.runtime.disposed) throw new Error("Runtime is disposed");
+    if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
+    if (programs === "guest") opened.broker.setCommandRootPrograms(opened.root, "guest");
+    this.activeLeases++;
+    let released = false;
+    return {
+      broker: opened.broker,
+      root: opened.root,
+      slot: opened.slot,
+      generation: opened.generation,
+      masterEndpointId: opened.endpointId,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeLeases = Math.max(0, this.activeLeases - 1);
+        this.maybeRetireRoot();
+      },
+    };
+  }
+
+  private maybeRetireRoot(): void {
+    if (!this.closed || this.retiring || this.activeLeases > 0 || !this.opened) return;
+    if (this.runtime.disposed) return;
+    this.retiring = true;
+    const { broker, root } = this.opened;
+    void this.retireRootNow(broker, root).catch(() => {});
+  }
+
+  private async retireRootNow(
+    broker: BrowserProcessBroker,
+    root: WorkerProcessTransport,
+  ): Promise<void> {
+    try {
+      if (!this.runtime.disposed) await broker.retireCommandRoot(root);
+    } finally {
+      releaseCommandRoot(root);
+    }
+  }
+}
+
+export function createHostTerminalBackend(
+  runtime: Runtime,
+  cols: number,
+  rows: number,
+  isShellClosed: () => boolean,
+  drainPreOpen: () => readonly Uint8Array[],
+): RuntimeTerminalBackend {
+  return new HostTerminalBackend(runtime, cols, rows, isShellClosed, drainPreOpen);
+}

@@ -1,6 +1,5 @@
 import type { MemberLease } from "../../group/state.js";
 import { captureNativeReturn, type ProcessObservationSource } from "../../proc/observation.js";
-import type { TerminalProcessLifetime } from "../../proc/terminal-lifetime.js";
 import type { ProcessHandle } from "../../proc/types.js";
 
 export async function settleStop(
@@ -170,7 +169,6 @@ type NativeStopState =
 function ignoreNativeStopRejection(): void {}
 export function nativeStopHandle(
   handle: ProcessHandle,
-  terminal: TerminalProcessLifetime | undefined,
   returned: (() => void) | undefined,
   closeAdmission?: () => void,
   failed?: (error: unknown) => void,
@@ -208,7 +206,6 @@ export function nativeStopHandle(
       state = { kind: "returned", result: undefined };
       closeAdmission?.();
       returned?.();
-      terminal?.stopped();
       group = undefined;
     },
     terminate() {
@@ -222,7 +219,6 @@ export function nativeStopHandle(
       state = invoking;
       const complete = () => {
         returned?.();
-        terminal?.stopped();
         invoking.reentrant?.resolve();
         group = undefined;
       };

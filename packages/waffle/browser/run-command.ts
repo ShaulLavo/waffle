@@ -1,9 +1,11 @@
 import { allocateSharedControl } from "../memory/control.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
+import { isRuntimeTerminal, lookupRuntimeTerminal } from "../core/terminal-handle.js";
+import { RIGHTS_TTY } from "../core/rights.js";
 import type { Runtime } from "../runtime.js";
 import {
-  commandDisposals,
+  commandDisposalSignal,
   commandOwners,
   releaseCommandRoot,
   type CommandOwner,
@@ -14,15 +16,18 @@ import type { PipeEndpoint } from "../proc/pipes.js";
 import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
+import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
 import { checkedSignal, type ProcessExit, type ProcessSignal } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   wakeWorkerProcess,
   WorkerProcessClient,
   workerProcessState,
+  type WorkerDescriptorCodec,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import type { HostTerminalSpawnLease } from "./host-terminal.js";
 import type { BrowserProcessBroker } from "./process-broker.js";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-terminals.js";
 import { CommandInput } from "./command-input.js";
@@ -84,6 +89,31 @@ interface Leader {
   readonly state: ReturnType<typeof directoryJob>;
 }
 
+function createHostTerminalCodec(
+  baseCodec: WorkerDescriptorCodec,
+  hostTerminalSlave: Stream,
+  lease: HostTerminalSpawnLease,
+): WorkerDescriptorCodec {
+  return {
+    export(descriptor, targetPid) {
+      if (descriptor.resource === hostTerminalSlave) {
+        return {
+          kind: "tty",
+          slot: lease.slot,
+          generation: lease.generation,
+          endpointId: lease.masterEndpointId,
+          role: "slave",
+          hostTerminalSlave: true,
+          fdflags: allocateTtyFdflags(0, allocateSharedControl),
+        };
+      }
+      return baseCodec.export(descriptor, targetPid);
+    },
+    import: (value, targetPid) => baseCodec.import(value, targetPid),
+    discard: (value) => baseCodec.discard(value),
+  };
+}
+
 class Command {
   private readonly stdout: Capture;
   private readonly stderr: Capture;
@@ -93,6 +123,9 @@ class Command {
   private readonly disposeSignal: AbortSignal;
   private root?: WorkerProcessTransport;
   private owner?: BrowserProcessBroker;
+  private terminalLease?: HostTerminalSpawnLease;
+  private activeLeader?: Leader;
+  private jobStopped = false;
   private input?: CommandInput;
   private outputTask?: Promise<void>;
   private outputBatch = OUTPUT_BATCH;
@@ -107,15 +140,29 @@ class Command {
   ) {
     this.stdout = new Capture(options.stdout);
     this.stderr = new Capture(options.stderr);
-    let disposing = commandDisposals.get(runtime);
-    if (!disposing) commandDisposals.set(runtime, (disposing = new AbortController()));
-    this.disposeSignal = disposing.signal;
+    this.disposeSignal = commandDisposalSignal(runtime);
+  }
+
+  private stopTerminalJob(): void {
+    this.jobStopped = true;
+    if (!this.root || !this.activeLeader) return;
+    try {
+      this.owner?.stopCommandJob(this.root, this.activeLeader.job);
+      void this.owner?.killJob(this.activeLeader.job, 9).catch(() => {});
+    } catch (error) {
+      this.ioFailure ??= { error };
+      wakeWorkerProcess(this.root);
+    }
   }
 
   private readonly stop = () => {
     this.abortSetup.resolve(undefined);
     if (!this.root || this.runtime.disposed) return;
     this.stopInput();
+    if (this.terminalLease) {
+      this.stopTerminalJob();
+      return;
+    }
     try {
       this.owner?.stopCommandRoot(this.root);
     } catch (error) {
@@ -162,7 +209,9 @@ class Command {
       this.stopped.removeEventListener("abort", this.stop);
       this.disposeSignal.removeEventListener("abort", this.dispose);
       // Nothing here reaches the root any more: no stop, wake or output drain.
-      if (this.root) releaseCommandRoot(this.root);
+      if (this.root && !this.terminalLease) releaseCommandRoot(this.root);
+      this.terminalLease = undefined;
+      this.activeLeader = undefined;
       this.root = undefined;
     }
   }
@@ -175,6 +224,9 @@ class Command {
   private async run(): Promise<ProcessExit | null> {
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
+    if (isRuntimeTerminal(this.options.terminal)) {
+      return this.runOnHostTerminal();
+    }
     const channel = commandOwners.get(this.runtime);
     if (!channel) throw new Error("Runtime has no command owner");
     const owner = await Promise.race([channel(), this.abortSetup.promise]);
@@ -184,6 +236,52 @@ class Command {
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
     return this.runInRoot(owner);
+  }
+
+  private async runOnHostTerminal(): Promise<ProcessExit | null> {
+    const handle = lookupRuntimeTerminal(this.options.terminal);
+    if (!handle || handle.runtime !== this.runtime)
+      throw new TypeError("Terminal belongs to another runtime");
+    if (handle.isClosed()) throw new Error("Terminal is closed");
+    const lease = (await Promise.race([
+      handle.acquireLease(this.options.programs ?? "byte-backed"),
+      this.abortSetup.promise,
+    ])) as HostTerminalSpawnLease | undefined;
+    if (this.runtime.disposed) {
+      lease?.release();
+      return this.disposed();
+    }
+    if (!lease || this.stopped.aborted) {
+      lease?.release();
+      return null;
+    }
+    this.terminalLease = lease;
+    this.owner = lease.broker;
+    this.root = lease.root;
+    let leader: Leader | undefined;
+    try {
+      try {
+        if (!this.stopped.aborted) leader = await this.spawn(lease.broker, lease.root, lease);
+      } finally {
+        try {
+          this.descriptors.dispose();
+        } catch (error) {
+          this.failIO(error);
+        }
+        this.activeLeader = leader;
+        this.leader.resolve(leader);
+      }
+      if (!leader) return null;
+      if (this.stopped.aborted || this.ioFailure || this.jobStopped) this.stop();
+      const result = await this.joinJob(lease.broker, lease.root, leader);
+      if (this.runtime.disposed) return this.disposed();
+      await this.input?.stop();
+      await this.rejectIfFaulted(lease.broker);
+      return result;
+    } finally {
+      await this.input?.stop();
+      lease.release();
+    }
   }
 
   private async runInRoot({ broker: owner, identity }: CommandOwner): Promise<ProcessExit | null> {
@@ -253,7 +351,11 @@ class Command {
     }
   }
 
-  private async spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Promise<Leader> {
+  private async spawn(
+    owner: BrowserProcessBroker,
+    root: WorkerProcessTransport,
+    terminalLease?: HostTerminalSpawnLease,
+  ): Promise<Leader> {
     let writer: PipeEndpoint | undefined;
     // The spawn itself is an owner request; the client's notices still travel as messages.
     const post = (message: WorkerProcessMessage) => {
@@ -268,11 +370,17 @@ class Command {
         writer = input;
         this.descriptors.openAt(0, reader, READ | POLL | FD_FILESTAT_GET, 0n);
       }
-      this.openTerminals(stdin);
-      const codec = createRuntimeTerminalCodec({
+      let hostTerminalSlave: Stream | undefined;
+      if (terminalLease) hostTerminalSlave = this.openHostTerminalSlave(stdin);
+      else this.openTerminals(stdin);
+      const baseCodec = createRuntimeTerminalCodec({
         descriptors: this.descriptors,
         fallback: pipes.codec(),
       });
+      const codec =
+        terminalLease && hostTerminalSlave
+          ? createHostTerminalCodec(baseCodec, hostTerminalSlave, terminalLease)
+          : baseCodec;
       const request = {
         executable: this.executable,
         argv: [this.executable].concat(this.options.args ?? []),
@@ -280,6 +388,7 @@ class Command {
         cwd: this.options.cwd ?? "/",
         job: -1,
         jobLifetime: "caller-fatal" as const,
+        ...(terminalLease ? { setsid: true } : {}),
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
       };
       // The page is the command image's producer: it publishes on the image's own lane and
@@ -302,6 +411,26 @@ class Command {
     const state = findDirectoryProcess(root, pid);
     if (!state) throw new Error("Command leader was not published");
     return { job: state.job, state: directoryJob(root.directory, state.jobSlot, state.job) };
+  }
+
+  private openHostTerminalSlave(stdin: CommandOptions["stdin"]): Stream | undefined {
+    const fds: (0 | 1 | 2)[] = [];
+    if (stdin === undefined) fds.push(0);
+    if (this.options.stdout !== "closed") fds.push(1);
+    if (this.options.stderr !== "closed") fds.push(2);
+    if (fds.length === 0) return undefined;
+    const slave: Stream = {
+      kind: "terminal",
+      read: () => 0,
+      write: () => 0,
+      readiness: () => ({ readable: true, writable: true, hangup: false }),
+    };
+    const first = fds[0]!;
+    this.descriptors.openAt(first, slave, RIGHTS_TTY, 0n);
+    for (let i = 1; i < fds.length; i++) {
+      this.descriptors.dupTo(first, fds[i]!, false);
+    }
+    return slave;
   }
 
   private openTerminals(stdin: CommandOptions["stdin"]): void {
@@ -369,6 +498,27 @@ class Command {
     if (!fault) return;
     await owner.processFaultSettled();
     throw fault.error;
+  }
+
+  private async joinJob(
+    owner: BrowserProcessBroker,
+    root: WorkerProcessTransport,
+    leader: Leader,
+  ): Promise<ProcessExit | null> {
+    const wake = workerProcessState(root).wake;
+    let exit: ProcessExit | null = null;
+    for (;;) {
+      const expected = Atomics.load(wake, 0);
+      if (this.runtime.disposed) return this.disposed();
+      await this.rejectIfFaulted(owner);
+      if (this.stopped.aborted || this.ioFailure) this.stopInput();
+      if (!exit) exit = this.leaderExit(leader);
+      if (owner.checkCommandJobCleanup(root, leader.job, exit !== null, this.jobStopped)) {
+        if (exit) return exit;
+        throw new Error("Command leader retired without an outcome");
+      }
+      await atomicsWaitAsync(wake, 0, expected).value;
+    }
   }
 
   private async join(owner: BrowserProcessBroker, root: WorkerProcessTransport, leader?: Leader) {

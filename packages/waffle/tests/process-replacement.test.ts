@@ -32,7 +32,6 @@ import {
 } from "../vfs/runtime-bridge.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
-import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
 import {
   beginDirectoryAdmission,
@@ -1212,39 +1211,6 @@ test("a killed exec successor that claimed its bootstrap but has not reported ke
 });
 
 // A custom worker commits entry through WorkerProcessClient.started() rather than bootstrap().
-// Building that client from the bootstrap's transport claims the image, so the broker keeps the
-// fenced stop and joins the terminal section the guest holds.
-test("a custom-worker exec successor that started through its client keeps the fenced stop for a terminal section", async () => {
-  const f = await fixture({ claims: (index) => index === 0 });
-  try {
-    await f.replace();
-    const successor = f.workers[1]!;
-    const transport = successor.request.runtimeProcess!;
-    const guest = f.client(transport);
-    expect(guest.service.started()).toBe(true);
-    successor.emit({ type: "phase", name: "worker-start", duration: 0 });
-    const state = workerProcessState(transport);
-    expect(enterTerminalSection(state)).toBe(true);
-    let held = true;
-    try {
-      const record = f.table.require(f.pid);
-      f.supervisor.kill(f.pid, 9);
-      await Bun.sleep(20);
-      expect(successor.stops).toBe(0);
-      expect(record.result).toBeNull();
-      held = false;
-      leaveTerminalSection(state, transport.directory);
-      await until(() => record.result !== null);
-      await record.stopping?.complete;
-      expect(successor.stops).toBe(1);
-    } finally {
-      if (held) leaveTerminalSection(state, transport.directory);
-    }
-  } finally {
-    await f.close();
-  }
-});
-
 // The filesystem identity nested in the bootstrap's transport counts sections on the same word
 // as its connection, so a section entered through it claims the image like any other reader.
 test("a never-reported successor in a section of its transport's nested filesystem identity keeps the fenced stop", async () => {
@@ -1523,50 +1489,6 @@ test("exec resets handlers, preserves ignore and applies a pending terminating s
   }
 });
 
-for (const cancellation of ["kill", "dispose"] as const)
-  test(`${cancellation} during terminal handoff cannot rearm and releases the successor-free native slot`, async () => {
-    const f = await fixture();
-    let disposal: Promise<void> | undefined;
-    const record = f.table.require(f.pid);
-    const transport = f.workers[0]!.request.runtimeProcess!;
-    const state = workerProcessState(transport);
-    const owners = Reflect.get(f.broker, "observationOwners") as Map<number, object>;
-    const owner = owners.get(f.pid)!;
-    let held = enterTerminalSection(state);
-    expect(held).toBe(true);
-    try {
-      expect((await f.stage()).result).toBe(0);
-      f.workers[0]!.emit({ type: "replaced" });
-      await until(() => f.workers[0]!.stops === 1 && controlLoad(state.terminalAdmission) === -2);
-      expect(observeRecord(record.observation).read()).toEqual({ kind: "pending" });
-      expect(Reflect.get(owner, "consumers")).toBe(1);
-      if (cancellation === "kill") f.supervisor.kill(f.pid, 9);
-      else disposal = f.broker.dispose();
-      expect(enterTerminalSection(state)).toBe(false);
-      leaveTerminalSection(state, transport.directory);
-      held = false;
-      await until(() => record.result !== null);
-      await disposal;
-      await record.stopping?.complete;
-      expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
-      expect(f.workers.length).toBe(1);
-      expect(f.workers[0]!.stops).toBe(1);
-      expect(Reflect.get(owner, "consumers")).toBe(0);
-      expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
-      let admitted = false;
-      try {
-        admitted = enterTerminalSection(state);
-      } catch (error) {
-        expect(error).toBeInstanceOf(ProcessError);
-      }
-      expect(admitted).toBe(false);
-    } finally {
-      if (held) leaveTerminalSection(state, transport.directory);
-      await disposal;
-      await f.close();
-    }
-  });
-
 for (const failure of ["admission", "construction"] as const)
   test(`${failure} failure before successor registration finalizes the continuous native slot`, async () => {
     let rejectConstruction = false;
@@ -1727,43 +1649,6 @@ test("fatal cancellation at successor launch prevents admission and construction
     expect(f.workers[0]!.stops).toBe(1);
     expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
   } finally {
-    await f.close();
-  }
-});
-
-test("generation 2 terminal sections are joined by the next handoff and final quiesce", async () => {
-  const f = await fixture();
-  let state: ReturnType<typeof workerProcessState> | undefined;
-  let held = false;
-  let transport: WorkerProcessTransport | undefined;
-  try {
-    await f.replace();
-    transport = f.workers[1]!.request.runtimeProcess!;
-    state = workerProcessState(transport);
-    held = enterTerminalSection(state);
-    expect(held).toBe(true);
-    expect((await f.stage()).result).toBe(0);
-    f.workers[1]!.emit({ type: "replaced" });
-    await until(() => controlLoad(state!.terminalAdmission) === -2);
-    expect(f.workers).toHaveLength(2);
-    expect(f.workers[1]!.stops).toBe(1);
-    leaveTerminalSection(state, transport.directory);
-    held = false;
-    await until(() => f.workers.length === 3);
-    // The successor handled its own bootstrap before it enters a section.
-    transport = f.workers[2]!.request.runtimeProcess!;
-    state = workerProcessState(transport);
-    held = enterTerminalSection(state);
-    const record = f.table.require(f.pid);
-    f.supervisor.kill(f.pid, 9);
-    expect(f.workers[2]!.stops).toBe(0);
-    leaveTerminalSection(state, transport.directory);
-    held = false;
-    await until(() => record.result !== null);
-    await record.stopping?.complete;
-    expect(f.workers[2]!.stops).toBe(1);
-  } finally {
-    if (held && state && transport) leaveTerminalSection(state, transport.directory);
     await f.close();
   }
 });

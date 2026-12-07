@@ -81,6 +81,7 @@ const imports = `
   (import "runtime_proc" "job_of" (func $job_of (param i32) (result i32)))
   (import "runtime_proc" "wait_job" (func $wait_job (param i32 i32 i32) (result i32)))
   (import "runtime_proc" "setsid" (func $setsid (result i32)))
+  (import "runtime_proc" "process_id" (func $process_id (result i32)))
   (import "runtime_proc" "signal" (func $signal (param i32 i32) (result i32)))
   (import "runtime_proc" "interrupted" (func $interrupted (result i32)))
   (import "runtime_proc" "fd_kind" (func $fd_kind (param i32) (result i32)))
@@ -562,6 +563,159 @@ function buildPoll(): Record<string, string> {
   return { [TTY.poll]: guest };
 }
 
+/**
+ * Slice 4 Scenario A: Guest attached via `runtime.openTerminal()` + `spawn(..., { terminal })`.
+ * Verifies stdio TTY kinds, initial winsize (30x90), session/pgrp = own pid, canonical line
+ * echo & edit, switching to raw mode, SIGWINCH + TIOCGWINSZ after resize (44x120), and raw read.
+ */
+function buildHostInteractive(): Record<string, string> {
+  const strings = new StringTable()
+    .add("ready", "READY\n")
+    .add("echo", "ECHO:")
+    .add("raw", "RAW\n")
+    .add("ok", "OK\n");
+  const interactive = moduleWat(
+    strings,
+    "(local $pid i32) (local $lflag i32) (local $n i32) (local $sig i32)",
+    `
+    ;; Verify fds 0, 1, 2 are TTYs (fd_kind === 2)
+    (if (i32.ne (call $fd_kind (i32.const 0)) (i32.const 2)) (then unreachable))
+    (if (i32.ne (call $fd_kind (i32.const 1)) (i32.const 2)) (then unreachable))
+    (if (i32.ne (call $fd_kind (i32.const 2)) (i32.const 2)) (then unreachable))
+    ;; Verify new session leader with ctty = tty and fg pgrp = own pid
+    (local.set $pid (call $process_id))
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TIOCGSID}) (i32.const 16384))
+      (then unreachable))
+    (if (i32.ne (i32.load (i32.const 16384)) (local.get $pid)) (then unreachable))
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TIOCGPGRP}) (i32.const 16388))
+      (then unreachable))
+    (if (i32.ne (i32.load (i32.const 16388)) (local.get $pid)) (then unreachable))
+    ;; Verify initial winsize 30 rows x 90 cols
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TIOCGWINSZ}) (i32.const 16400))
+      (then unreachable))
+    (if (i32.ne (i32.load16_u (i32.const 16400)) (i32.const 30)) (then unreachable))
+    (if (i32.ne (i32.load16_u (i32.const 16402)) (i32.const 90)) (then unreachable))
+    ;; Handle SIGWINCH
+    (drop (call $signal (i32.const ${SIGWINCH}) (i32.const 2)))
+    ;; Announce ready, read canonical line "ho\\n" (from host typing "hi\\x7fo\\n"), echo back
+    (call $write_all (i32.const 1) ${strings.ref("ready")})
+    (call $read_exact (i32.const 0) (i32.const 16416) (i32.const 3))
+    (call $write_all (i32.const 1) ${strings.ref("echo")})
+    (call $write_all (i32.const 1) (i32.const 16416) (i32.const 3))
+    ;; Switch to raw mode (clear ICANON=2 and ECHO=8, VMIN=1, VTIME=0)
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TCGETS}) (i32.const 16448))
+      (then unreachable))
+    (local.set $lflag (i32.load (i32.const 16460)))
+    (i32.store (i32.const 16460) (i32.and (local.get $lflag) (i32.const -11)))
+    (i32.store8 (i32.const 16471) (i32.const 1))
+    (i32.store8 (i32.const 16470) (i32.const 0))
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TCSETS}) (i32.const 16448))
+      (then unreachable))
+    (call $write_all (i32.const 1) ${strings.ref("raw")})
+    ;; Read 1 raw byte ('Z' = 90), retrying across SIGWINCH
+    (block $got_raw (loop $retry
+      (local.set $n (call $read_once (i32.const 0) (i32.const 16512) (i32.const 1)))
+      (if (i32.eq (local.get $n) (i32.const 27))
+        (then
+          (if (i32.eq (call $interrupted) (i32.const ${SIGWINCH}))
+            (then (local.set $sig (i32.const ${SIGWINCH}))))
+          (br $retry)))
+      (if (i32.ne (local.get $n) (i32.const 0)) (then unreachable))
+      (br $got_raw)))
+    (if (i32.eqz (local.get $sig))
+      (then
+        (if (i32.eq (call $interrupted) (i32.const ${SIGWINCH}))
+          (then (local.set $sig (i32.const ${SIGWINCH}))))))
+    (if (i32.ne (local.get $sig) (i32.const ${SIGWINCH})) (then unreachable))
+    (if (i32.ne (i32.load8_u (i32.const 16512)) (i32.const 90)) (then unreachable))
+    ;; Verify resized winsize 44 rows x 120 cols
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TIOCGWINSZ}) (i32.const 16600))
+      (then unreachable))
+    (if (i32.ne (i32.load16_u (i32.const 16600)) (i32.const 44)) (then unreachable))
+    (if (i32.ne (i32.load16_u (i32.const 16602)) (i32.const 120)) (then unreachable))
+    (call $write_all (i32.const 1) ${strings.ref("ok")})`,
+  );
+
+  // Slice 4 Scenario B: tight CPU loop interrupted by host Ctrl+C (SIGINT)
+  const cpuStrings = new StringTable().add("spin", "SPIN\n");
+  const cpuLoop = moduleWat(
+    cpuStrings,
+    "",
+    `
+    (call $write_all (i32.const 1) ${cpuStrings.ref("spin")})
+    (loop $spin (br $spin))`,
+  );
+
+  // Slice 4 Scenario C1: slave writer flooding 100,000 bytes (> 65,536 output cap)
+  const floodStrings = new StringTable();
+  const outputFlood = moduleWat(
+    floodStrings,
+    "(local $i i32)",
+    `
+    ;; Fill 1000-byte chunk at 17000 with 'x' (no newlines so no ONLCR expansion)
+    (block $init_done (loop $init
+      (br_if $init_done (i32.ge_u (local.get $i) (i32.const 1000)))
+      (i32.store8 (i32.add (i32.const 17000) (local.get $i)) (i32.const 120))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $init)))
+    (local.set $i (i32.const 0))
+    (block $write_done (loop $write_loop
+      (br_if $write_done (i32.ge_u (local.get $i) (i32.const 100)))
+      (call $write_all (i32.const 1) (i32.const 17000) (i32.const 1000))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $write_loop)))`,
+  );
+
+  // Slice 4 Scenario C2: slave switches to raw no-echo mode, waits for VFS /go, then drains until '!' (33)
+  const delayedStrings = new StringTable()
+    .add("hold", "HOLD\n")
+    .add("go", "go")
+    .add("done", "DONE\n");
+  const delayedReader = moduleWat(
+    delayedStrings,
+    "(local $lflag i32) (local $got i32) (local $i i32) (local $seenBang i32)",
+    `
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TCGETS}) (i32.const 16448))
+      (then unreachable))
+    (local.set $lflag (i32.load (i32.const 16460)))
+    ;; Clear ISIG|ICANON|ECHO (1|2|8 = 11 -> ~11 = -12), VMIN=1, VTIME=0
+    (i32.store (i32.const 16460) (i32.and (local.get $lflag) (i32.const -12)))
+    (i32.store8 (i32.const 16471) (i32.const 1))
+    (i32.store8 (i32.const 16470) (i32.const 0))
+    (if (call $tty_ioctl (i32.const 0) (i32.const ${TtyIoctl.TCSETS}) (i32.const 16448))
+      (then unreachable))
+    (call $write_all (i32.const 1) ${delayedStrings.ref("hold")})
+    ;; Wait until /go exists in VFS before reading any byte from fd 0
+    (block $go_ready (loop $wait_go
+      (br_if $go_ready
+        (i32.eqz (call $path_filestat_get (i32.const 3) (i32.const 0) ${delayedStrings.ref("go")} (i32.const 18000))))
+      (call $sleep_ms (i32.const 5))
+      (br $wait_go)))
+    ;; Drain fd 0 until sentinel byte '!' (33) is observed
+    (block $drained (loop $drain
+      (if (call $read_once (i32.const 0) (i32.const 20000) (i32.const 4096)) (then unreachable))
+      (local.set $got (i32.load (i32.const 24)))
+      (br_if $drained (i32.eqz (local.get $got)))
+      (local.set $i (i32.const 0))
+      (block $scan_done (loop $scan
+        (br_if $scan_done (i32.ge_u (local.get $i) (local.get $got)))
+        (if (i32.eq (i32.load8_u (i32.add (i32.const 20000) (local.get $i))) (i32.const 33))
+          (then (local.set $seenBang (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+      (br_if $drained (local.get $seenBang))
+      (br $drain)))
+    (call $write_all (i32.const 1) ${delayedStrings.ref("done")})`,
+  );
+
+  return {
+    [TTY.hostInteractive]: interactive,
+    [TTY.hostCpuLoop]: cpuLoop,
+    [TTY.hostOutputFlood]: outputFlood,
+    [TTY.hostDelayedReader]: delayedReader,
+  };
+}
+
 export async function compileTtyGuests(): Promise<TtyGuests> {
   const compiler = await wabt();
   const sources: Record<string, string> = {
@@ -569,6 +723,7 @@ export async function compileTtyGuests(): Promise<TtyGuests> {
     ...buildCtrlC(),
     ...buildGrandchild(),
     ...buildPoll(),
+    ...buildHostInteractive(),
   };
   const out: TtyGuests = {};
   for (const [name, wat] of Object.entries(sources)) {

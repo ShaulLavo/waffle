@@ -94,26 +94,13 @@ The TypeScript source check also rejects direct construction through the live
 `MessageChannel` and `BroadcastChannel` globals in runtime code. The dedicated
 VFS, GPU and preview service workers run in their own realms and are exempt.
 
-Terminal modules remain enforced even when an individual entry point is intended for a
-trusted host. Their runtime graph is reachable from guest bootstrap imports, and their
-closures and buffers carry process authority:
-
-| Enforced module                | Authority role                                                                                                                                                  |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser/preview1-socket.ts`   | Socket descriptions retain their handle, captured request-port hooks and descriptor flags in the guest worker. Payload copies use captured typed-array helpers. |
-| `proc/terminal-lifetime.ts`    | Guest-realm counted admission and leave, plus tagged incarnation capture, revocation and native-stop acknowledgement.                                           |
-| `browser/terminal/state.ts`    | Shared Session gate, membership/selection authority, original turns and interrupted-owner capture.                                                              |
-| `browser/terminal-input.ts`    | Private input ring, lock/cursor state, acquisition tokens and poison state. Copies and subviews use captured helpers.                                           |
-| `browser/terminal-lifetime.ts` | Captured terminal identities, input views and stop closures. Private collections use captured append and indexed traversal.                                     |
+| Enforced module              | Authority role                                                                                                                                                  |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser/preview1-socket.ts` | Socket descriptions retain their handle, captured request-port hooks and descriptor flags in the guest worker. Payload copies use captured typed-array helpers. |
 
 `proc/observation.ts` is checked alongside `proc/outcome.ts` and `proc/directory.ts`.
 Its source variants, tokens, views, branded unwinds, and acquisition callbacks use captured
 constructors, atomics, and WeakMap operations. Token expiry grants no producer authority.
-
-Terminal identity/context, policy/turn, attachment/authority, input and process-lifetime
-handles are named private types in the checker. None of these modules is classified as a
-page-only trusted implementation, and no payload exception exempts their private buffers
-or collections.
 
 The installed command entry and its owner map stay on the page. Guest transports carry only
 their command's shared rollback report. It identifies the producing image and exact spawn

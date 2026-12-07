@@ -37,10 +37,6 @@ import {
 } from "../../proc/worker-client.js";
 import { bindGraphicsLaunch, retainAllocationReceipts } from "../display/launch-retention.js";
 import type { GraphicsGrant } from "../display/protocol.js";
-import {
-  captureDescendantPreparation,
-  type RootDescendantPreparations,
-} from "../terminal/descendant-preparation.js";
 import { captureSignalPolicy, type CommandLaunch } from "./command-launch.js";
 import type { CommandScopes } from "./command-scopes.js";
 import type {
@@ -101,7 +97,6 @@ export class RootDirectories {
       readonly commands: CommandScopes;
       readonly commandLaunch: CommandLaunch;
       readonly terminalOutputs: TerminalOutputs;
-      readonly preparations: RootDescendantPreparations;
     },
     private readonly host: RootHost,
   ) {}
@@ -411,9 +406,6 @@ export class RootDirectories {
       | undefined;
     try {
       const output = rootOutput(options);
-      // Capture fallible embedding getters before touching kernel state or publishing this root.
-      const prepare = options.prepareDescendant;
-      const descendant = prepare ? captureDescendantPreparation(prepare, transport) : undefined;
       const registry = data.pipeRegistry
         ? attachPipePublicationRegistry(data.pipeRegistry)
         : new PipePublicationRegistry({
@@ -461,7 +453,6 @@ export class RootDirectories {
       this.owners.terminalOutputs.register(state.pid, output);
       this.#registries.set(state.pid, registry);
       this.#ttyTables.set(state.pid, ttyTable);
-      if (descendant) this.owners.preparations.registerRoot(state.pid, descendant);
       this.#rootAdmissions.set(state.pid, ticket);
       this.#rootTickets.set(state.pid, ticket.launched());
       if (guestControls) this.#rootGrants.set(state.pid, ticket.control);

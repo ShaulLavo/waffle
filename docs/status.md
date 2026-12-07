@@ -19,7 +19,7 @@ Everything listed below is implemented in this repository and covered by unit, c
 ### Processes, IPC, networking, and display
 
 - **Process supervisor:** Real PIDs (1,024-entry default process-directory capacity, configurable up to 65,536), jobs, process groups, Linux signal numbers 1 to 31 and 34 to 64, two-step fenced kills, `runtime.run()` and `runtime.spawn()` command helpers, and binary interrupt rewriting (including Wasm SIMD).
-- **IPC and terminals:** 64 KiB shared-memory pipe rings, pathname and Linux abstract `AF_UNIX` stream sockets, guest master/slave PTY pairs with shared-memory resize geometry, and page-side `TerminalAuthority`.
+- **IPC and terminals:** 64 KiB shared-memory pipe rings, pathname and Linux abstract `AF_UNIX` stream sockets, process-owner POSIX PTYs (`/dev/ptmx`, `/dev/pts/N`, `/dev/tty`, `<termios.h>`, `TIOCGWINSZ`/`SIGWINCH`), and `runtime.openTerminal()` / `spawn(..., { terminal })`.
 - **Networking and previews:** Lazy Rust `wasm32-unknown-unknown` network module (`runtime.network()`), virtual `127.0.0.1` loopback TCP, runtime-owned listener snapshots, `@waffle-os/runtime/preview` + `@waffle-os/runtime/preview/sw` Service Worker preview routing, and optional host-injected TCP through the native relay server and `@waffle-os/relay` client.
 - **Threads, memory groups, and linking:** Experimental WASI threads (9/9 conformance cases passing in desktop Safari 26.4 and iPhone Simulator Safari 26.5), shared-memory groups for multi-process PIE images, dynamic linking (`prepareLinkPlan`), and page-wide shared-memory reservation accounting.
 - **Display and GPU:** Lazy `runtime.display()` surface ownership and WebGPU command-stream bridge.

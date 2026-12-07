@@ -34,7 +34,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge
 
 interface CommandRootState {
   readonly root: WorkerProcessTransport;
-  readonly programs: CommandPrograms;
+  programs: CommandPrograms;
   readonly pending: Set<Promise<void>>;
   readonly failures: Map<WorkerProcessTransport, unknown>;
   stopped: boolean;
@@ -119,6 +119,11 @@ export class CommandScopes {
 
   programsFor(pid: number | undefined): CommandPrograms | undefined {
     return pid === undefined ? undefined : this.#roots?.get(pid)?.programs;
+  }
+
+  setPrograms(pid: number, programs: CommandPrograms): void {
+    const scope = this.#roots?.get(pid);
+    if (scope) scope.programs = programs;
   }
 
   contains(transport: WorkerProcessTransport): boolean {
@@ -219,13 +224,29 @@ export class CommandScopes {
     this.stopCommandMembers(root, revoke);
     wakeWorkerProcess(root);
   }
+
+  stopJob(
+    root: WorkerProcessTransport,
+    jobId: number,
+    revoke: (pid: number, directory: string) => void,
+  ): void {
+    if (!this.#roots?.has(root.pid)) return;
+    this.stopCommandMembers(root, revoke, jobId);
+    wakeWorkerProcess(root);
+  }
+
   private stopCommandMembers(
     root: WorkerProcessTransport,
     revoke: (pid: number, directory: string) => void,
+    jobId?: number,
   ): void {
     const members = Array.from(directoryProcesses(root.directory)).filter((state) => {
       try {
-        return state.pid !== root.pid && !readOutcome(state.signals.outcome);
+        return (
+          state.pid !== root.pid &&
+          (jobId === undefined || state.job === jobId) &&
+          !readOutcome(state.signals.outcome)
+        );
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;
         return false;
@@ -269,6 +290,32 @@ export class CommandScopes {
       version !== undefined &&
       idleDirectoryAdmission(root.directory) === version
     );
+  }
+
+  checkJobCleanup(
+    root: WorkerProcessTransport,
+    supervisor: ProcessSupervisor | undefined,
+    jobId: number,
+    mayCollect: boolean,
+    jobStopped: boolean,
+    revoke: (pid: number, directory: string) => void,
+    pump: () => void,
+  ): boolean {
+    const scope = this.#roots?.get(root.pid);
+    if (!scope || !supervisor) throw new Error("Command root is not admitted");
+    if (jobStopped) this.stopCommandMembers(root, revoke, jobId);
+    pump();
+    const failure = this.commandCleanupFailure(scope);
+    if (failure) throw failure;
+    if (!mayCollect) return false;
+    for (const group of directoryGroups(root.directory)) {
+      if (group.id === jobId) this.collectCommandJob(root, supervisor, group);
+    }
+    if (supervisor.job(jobId)) return false;
+    for (const group of directoryGroups(root.directory)) {
+      if (group.id === jobId) return false;
+    }
+    return scope.pending.size === 0;
   }
   private collectCommandJob(
     root: WorkerProcessTransport,

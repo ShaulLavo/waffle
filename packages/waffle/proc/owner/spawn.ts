@@ -142,6 +142,7 @@ export interface OwnerImage {
   readonly caller: CallerContext;
   readonly cgroup?: string;
   readonly commandTransfer?: SharedArrayBuffer;
+  readonly hostCommand?: boolean;
   readonly lane: OwnerLaneView;
   retired: boolean;
   activeForkChild?: ActiveForkChild;
@@ -263,6 +264,7 @@ interface Prepared {
   readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly needsAttachment: boolean;
+  readonly hostTerminalCtty?: { readonly slot: number; readonly generation: number };
   readonly stageActions?: readonly StageFileAction[];
   readonly stagePreopens?: readonly StagePreopenSpec[];
 }
@@ -599,6 +601,7 @@ interface Retained {
   readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly resources: CommittedResource[];
+  hostTerminalCtty?: { readonly slot: number; readonly generation: number };
 }
 
 /** Take each child-side description, filling `into` so the caller can release a partial run. */
@@ -635,17 +638,35 @@ function retainResources(
       continue;
     }
     if (resource.kind === "tty") {
-      const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
-      into.ttyTransfers.push(transfer.transferId);
-      into.resources.push({
-        kind: "tty",
-        ...transfer,
-        ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
-      });
+      retainTtyResource(image, resource, into);
       continue;
     }
     into.resources.push(resource);
   }
+}
+
+function retainTtyResource(
+  image: OwnerImage,
+  resource: Extract<WireResource, { readonly kind: "tty" }>,
+  into: Retained,
+): void {
+  if (resource.hostTerminalSlave) {
+    if (!image.hostCommand) {
+      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal");
+    }
+    const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId);
+    into.ttyTransfers.push(transfer.transferId);
+    into.hostTerminalCtty = { slot: transfer.slot, generation: transfer.generation };
+    into.resources.push({ kind: "tty", ...transfer });
+    return;
+  }
+  const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+  into.ttyTransfers.push(transfer.transferId);
+  into.resources.push({
+    kind: "tty",
+    ...transfer,
+    ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+  });
 }
 
 /**
@@ -1009,6 +1030,13 @@ function commit(
       prepared.pid,
       Boolean(prepared.request.setsid),
     );
+    if (prepared.request.setsid && prepared.hostTerminalCtty) {
+      image.root.ttys.attachSessionControllingTty(
+        prepared.hostTerminalCtty.slot,
+        prepared.hostTerminalCtty.generation,
+        prepared.pid,
+      );
+    }
   }
   const transport: OwnerLaunchTransport = {
     kind: reserved.kind,
@@ -1134,26 +1162,7 @@ function checkedResource(value: unknown): WireResource {
     case "pipe":
       return { kind: "pipe", ...checkedPipe(resource) };
     case "tty":
-      if (
-        (resource.role !== "master" && resource.role !== "slave") ||
-        (resource.viaCtty !== undefined &&
-          (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
-        !Number.isInteger(resource.slot) ||
-        resource.slot < 0 ||
-        !Number.isInteger(resource.generation) ||
-        resource.generation <= 0 ||
-        !Number.isInteger(resource.endpointId) ||
-        resource.endpointId <= 0
-      )
-        throw malformed();
-      return {
-        kind: "tty",
-        slot: resource.slot,
-        generation: resource.generation,
-        endpointId: resource.endpointId,
-        role: resource.role,
-        ...(resource.viaCtty ? { viaCtty: true } : {}),
-      };
+      return checkedTtyResource(resource);
     case "machine-id-file":
       if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
         throw malformed();
@@ -1165,6 +1174,36 @@ function checkedResource(value: unknown): WireResource {
     default:
       throw malformed();
   }
+}
+
+function checkedTtyResource(
+  resource: Extract<WireResource, { readonly kind: "tty" }>,
+): Extract<WireResource, { readonly kind: "tty" }> {
+  if (
+    (resource.role !== "master" && resource.role !== "slave") ||
+    (resource.viaCtty !== undefined &&
+      (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
+    (resource.hostTerminalSlave !== undefined &&
+      (typeof resource.hostTerminalSlave !== "boolean" ||
+        resource.role !== "slave" ||
+        resource.viaCtty === true)) ||
+    !Number.isInteger(resource.slot) ||
+    resource.slot < 0 ||
+    !Number.isInteger(resource.generation) ||
+    resource.generation <= 0 ||
+    !Number.isInteger(resource.endpointId) ||
+    resource.endpointId <= 0
+  )
+    throw malformed();
+  return {
+    kind: "tty",
+    slot: resource.slot,
+    generation: resource.generation,
+    endpointId: resource.endpointId,
+    role: resource.role,
+    ...(resource.viaCtty ? { viaCtty: true } : {}),
+    ...(resource.hostTerminalSlave ? { hostTerminalSlave: true } : {}),
+  };
 }
 
 function checkedFd(value: unknown): DescriptorBinding {

@@ -8,10 +8,19 @@ import {
 } from "./browser/command-owner.js";
 import { programFsOwners } from "./programs/fs-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
+import {
+  createRuntimeTerminalShell,
+  isRuntimeTerminal,
+  lookupRuntimeTerminal,
+  validateTerminalDimension,
+  type OpenTerminalOptions,
+  type RuntimeTerminal,
+} from "./core/terminal-handle.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
 import { preview1Workers } from "./programs/preview1.js";
 
+export type { OpenTerminalOptions, RuntimeTerminal } from "./core/terminal-handle.js";
 export type { WorkerSource } from "./browser/worker/source.js";
 export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
 import { installSharedControlAllocator } from "./memory/control.js";
@@ -207,7 +216,16 @@ export type ProcessService = Omit<
   | "exposeCommandRoots"
   | "commandPipeHost"
   | "checkCommandCleanup"
+  | "checkCommandJobCleanup"
+  | "setCommandRootPrograms"
   | "stopCommandRoot"
+  | "stopCommandJob"
+  | "hostTtyOpen"
+  | "hostTtyWrite"
+  | "hostTtyRead"
+  | "hostTtyReadCancel"
+  | "hostTtyResize"
+  | "hostTtyClose"
   | "processFault"
   | "processFaultSettled"
   | "unendedMemoryGroups"
@@ -320,6 +338,8 @@ export interface Runtime {
   /** Shared before process activation so synchronous worker stubs can reserve identities. */
   readonly identities: ProcessIdentityAllocator;
   readonly disposed: boolean;
+  /** Open a host-held PTY master for interactive command sessions. */
+  openTerminal(options?: OpenTerminalOptions): RuntimeTerminal;
   spawn(
     executable: string,
     args?: readonly string[],
@@ -1051,11 +1071,33 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     get disposed() {
       return disposed;
     },
+    openTerminal(options = {}) {
+      assertLive();
+      if (options === null || typeof options !== "object")
+        throw new TypeError("Terminal options must be an object");
+      const cols = validateTerminalDimension(options.cols ?? 80, "cols");
+      const rows = validateTerminalDimension(options.rows ?? 24, "rows");
+      return createRuntimeTerminalShell({
+        runtime,
+        cols,
+        rows,
+        loadBackend: (initialCols, initialRows, isClosed, drainPreOpen) =>
+          import("./browser/host-terminal.js").then(({ createHostTerminalBackend }) =>
+            createHostTerminalBackend(runtime, initialCols, initialRows, isClosed, drainPreOpen),
+          ),
+      });
+    },
     spawn(executable, args, options) {
       assertLive();
       programCollection.assertCoherent();
       const started = performance.now();
       const input = snapshotCommand(executable, { ...options, args, filesystem: "runtime-root" });
+      if (isRuntimeTerminal(input.terminal)) {
+        const handle = lookupRuntimeTerminal(input.terminal);
+        if (!handle || handle.runtime !== runtime)
+          throw new TypeError("Terminal belongs to another runtime");
+        if (handle.isClosed()) throw new Error("Terminal is closed");
+      }
       let active: RunningCommand | undefined;
       let killedAt: number | undefined;
       const pending = import("./proc/start-command.js").then(
@@ -1489,11 +1531,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   });
   return Object.freeze(runtime);
 }
-
-export type {
-  RootDescendantPreparation,
-  RootPreparationCompletion,
-} from "./browser/process-broker.js";
 
 async function prepareOperationDiagnostics(
   created: BrowserProcessBroker,

@@ -29,7 +29,6 @@ import {
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
-import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
@@ -326,8 +325,6 @@ export interface WorkerExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRe
   initialize?(context: WorkerExecutionContext<R>): void;
   /** Structured-cloneable child metadata; filesystem and pipeRegistry are reserved. */
   spawnData?(): Record<string, unknown>;
-  /** Resolve inherited terminal provenance; undefined keeps default EOF input or host output. */
-  resolveTerminal?(target: 0 | 1 | 2): Stream | undefined;
   signal?(signal: number, mode: number): number;
   signalError?(signal: number): never;
   terminalSignal?(error: unknown): number | undefined;
@@ -1226,7 +1223,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       sleep: (ms) => {
         checkActive();
         if (ms > 0) {
-          assertTerminalWaitAllowed();
           if (sleepCell) atomicsWait(sleepCell, 0, 0, ms);
           else {
             const end = perfNow() + ms;
@@ -1242,7 +1238,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       interruptPending: workerSignalProbe(runtimeState, executor),
       wait: (word, expected, ms) => {
         checkActive();
-        assertTerminalWaitAllowed();
         controlWait(word, 0, expected, ms);
         checkActive();
       },
@@ -1278,7 +1273,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           transport: req.runtimeProcess,
           wasi,
           executor,
-          discardedStdio,
           hostOutput,
           output,
           cancellation,
@@ -1439,7 +1433,6 @@ function processPollWait(
       observedPoll?.wait ??
       ((ms: number, word: Int32Array, expected: number) => {
         checkActive();
-        assertTerminalWaitAllowed();
         controlWait(word, 0, expected, ms);
         checkActive();
       }),
@@ -1465,7 +1458,6 @@ function setupPipeObservation(
 function socketWait(checkActive: () => void): (word: Int32Array, expected: number) => void {
   return (word, expected) => {
     checkActive();
-    assertTerminalWaitAllowed();
     controlWait(word, 0, expected, 10);
     checkActive();
   };

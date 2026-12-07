@@ -1,3 +1,4 @@
+import { isRuntimeTerminal } from "../core/terminal-handle.js";
 import type { CommandOptions, CommandOutputOptions } from "./start-command.js";
 
 function text(value: unknown): value is string {
@@ -31,14 +32,29 @@ function policies({ programs = "byte-backed", onLeaderExit = "join" }: CommandOp
   return { programs, onLeaderExit };
 }
 
+function validateTerminalOption(
+  terminal: CommandOptions["terminal"],
+  stdout: CommandOptions["stdout"],
+  stderr: CommandOptions["stderr"],
+): NonNullable<CommandOptions["terminal"]> {
+  const value = terminal ?? false;
+  const hostTerminal = isRuntimeTerminal(value);
+  if (typeof value !== "boolean" && !hostTerminal)
+    throw new TypeError("Command terminal must be a boolean or RuntimeTerminal");
+  if (hostTerminal && (typeof stdout === "object" || typeof stderr === "object"))
+    throw new TypeError(
+      "Command stdout/stderr capture cannot be combined with a RuntimeTerminal; read tty.output instead",
+    );
+  return value;
+}
+
 export function snapshotCommand(executable: string, options: CommandOptions): CommandOptions {
   if (options?.filesystem !== "runtime-root")
     throw new TypeError('Commands require filesystem: "runtime-root"');
   if (!path(executable)) throw new TypeError("Command executable must be an absolute path");
   const { args, cwd = "/", env, stdin, stdout, stderr, deadlineMs } = options;
   const { programs, onLeaderExit } = policies(options);
-  const { terminal = false } = options;
-  if (typeof terminal !== "boolean") throw new TypeError("Command terminal must be a boolean");
+  const terminal = validateTerminalOption(options.terminal, stdout, stderr);
   if (!path(cwd)) throw new TypeError("Command cwd must be an absolute path");
   if (args !== undefined && !Array.isArray(args)) throw new TypeError("Invalid command args");
   const argv = Array.from(args ?? []);

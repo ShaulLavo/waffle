@@ -7,7 +7,6 @@ import {
   isValidMachineId,
   shareMachineIdOffset,
 } from "../core/devices.js";
-import { guardedStream } from "./guarded-stream.js";
 import { ProcessError } from "../proc/types.js";
 import { TtyEndpoint } from "../proc/tty/endpoint.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
@@ -61,10 +60,6 @@ export interface RuntimeTerminalCodecOptions {
   descriptors?: DescriptorTable;
   /** Host destination for unresolved terminal targets. Writes report exactly what it accepted. */
   output?: RuntimeTerminalOutput;
-  /** Resolve inherited provenance to a process-local endpoint, including interactive stdin.
-   * Return undefined to keep this target's default EOF input or host output.
-   * The returned stream is owned by the imported description and closed at its last release. */
-  resolveTerminal?(target: TerminalTarget): Stream | undefined;
   checkActive?(): void;
 }
 function hasTokenKind(value: unknown, kind: string): value is Record<string, unknown> {
@@ -106,21 +101,6 @@ function terminalToken(value: unknown): TerminalToken | undefined {
     throw new TypeError("invalid browser terminal target");
   if ("pipe" in value && value.pipe !== true) throw new TypeError("invalid browser terminal kind");
   return value as unknown as TerminalToken;
-}
-function resolveTerminal(
-  options: RuntimeTerminalCodecOptions,
-  target: TerminalTarget,
-): Stream | undefined {
-  if (!options.resolveTerminal) return;
-  options.checkActive?.();
-  const stream = options.resolveTerminal(target);
-  try {
-    options.checkActive?.();
-  } catch (error) {
-    stream?.close?.();
-    throw error;
-  }
-  return stream;
 }
 export function createRuntimeTerminalCodec(
   options: RuntimeTerminalCodecOptions,
@@ -184,17 +164,6 @@ export function createRuntimeTerminalCodec(
         );
         return new OpenDescription(hostPipeDestination(token.target, stream));
       }
-      const resolved = resolveTerminal(options, token.target);
-      if (resolved !== undefined) {
-        const remember = (stream: Stream) => {
-          weakMapSet(targets, stream, token.target);
-        };
-        const stream = options.checkActive
-          ? guardedStream(resolved, options.checkActive, remember)
-          : resolved;
-        remember(stream);
-        return new OpenDescription(stream, () => stream.close?.());
-      }
       const stream = hostTerminalStream(token.target, options.output, options.checkActive);
       weakMapSet(targets, stream, token.target);
       return new OpenDescription(stream);
@@ -207,59 +176,3 @@ export function createRuntimeTerminalCodec(
 }
 
 export type { RuntimeTerminalOutput } from "./terminal-output.js";
-export { captureTerminalProcessLifetime } from "./terminal-lifetime.js";
-export type { TerminalProcessLifetime } from "./terminal-lifetime.js";
-export {
-  createTerminalInput,
-  attachTerminalInput,
-  pushTerminalInput,
-  createTerminalInputPolicy,
-} from "./terminal-input.js";
-export type {
-  TerminalInput,
-  TerminalInputObservation,
-  TerminalInputPolicyOptions,
-  TerminalInputPushResult,
-} from "./terminal-input.js";
-export {
-  createTerminalSession,
-  claimTerminalAuthority,
-  attachTerminal,
-  terminalControls,
-  TERMINAL_SESSION_LIMITS,
-} from "./terminal-session.js";
-export type {
-  TerminalIdentity,
-  TerminalContext,
-  TerminalGroup,
-  TerminalMember,
-  TerminalMemberPlan,
-  TerminalLease,
-  TerminalSelection,
-  TerminalMode,
-  TerminalTarget,
-  TerminalReason,
-  TerminalFailure,
-  TerminalResult,
-  TerminalGeometry,
-  TerminalGeometrySnapshot,
-  TerminalSnapshot,
-  TerminalTurn,
-  TerminalChange,
-  TerminalPolicy,
-  TerminalDisplay,
-  TerminalPlannedMember,
-  TerminalAdmittedMember,
-  TerminalMemberUpdate,
-  TerminalAuthority,
-  TerminalControlOptions,
-  TerminalControlTurn,
-  TerminalControlReceipt,
-  TerminalControlResult,
-  TerminalControlState,
-  TerminalGroupStatus,
-  TerminalMemberStatus,
-  TerminalGeometrySubscription,
-  TerminalControls,
-  TerminalAttachment,
-} from "./terminal-session.js";

@@ -528,11 +528,10 @@ export class ProcessImages {
     if (child && this.currentChild(child) && !child.failed) return "current";
   }
 
-  quiesceFinal(pid: number, terminalFence: () => void | Promise<void>): void | Promise<void> {
+  quiesceFinal(pid: number): void | Promise<void> {
     const child = this.children.get(pid);
     if (!child || child.finalQuiet) return;
-    const terminal = terminalFence();
-    return (child.finalFence ??= Promise.all([this.imageFence(child), terminal])
+    return (child.finalFence ??= Promise.resolve(this.imageFence(child))
       .then(() => this.owners.commands.joinExec(child.transport))
       .then(() => {
         this.host.collect(pid);

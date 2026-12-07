@@ -2,12 +2,10 @@ export {
   BrowserProcessBroker,
   type BrowserProcessBrokerOptions,
   type ProcessController,
-  type RuntimeDescendant,
   type RuntimeRootOptions,
   type WorkerLaunchOptions,
 } from "../browser/process-broker.js";
 export {
-  type RootDescendantPreparation,
   type RuntimeProcessContext,
   type RuntimeSupervisor,
   type RuntimeConsumer,
@@ -17,7 +15,6 @@ export {
   type ProcessAdmissionEvent,
   type ProcessStartState,
   type SharedFilesystemOptions,
-  type RootPreparationCompletion,
   type WorkerMemoryObservation,
   type RuntimeProcessIdentity,
   type RuntimeHostIdentity,
@@ -151,27 +148,7 @@ export {
   type PipePublicationRegistryHandle,
   PipeErrno,
 } from "../proc/pipes.js";
-export {
-  TERMINAL_SESSION_LIMITS,
-  type TerminalContext,
-  type TerminalControlReceipt,
-  type TerminalControlTurn,
-  type TerminalFailure,
-  type TerminalGeometry,
-  type TerminalGroup,
-  type TerminalLease,
-  type TerminalMember,
-  type TerminalMode,
-  type TerminalReason,
-  type TerminalResult,
-  createTerminalSession,
-  createTerminalInput,
-  createTerminalInputPolicy,
-  claimTerminalAuthority,
-  captureTerminalProcessLifetime,
-  pushTerminalInput,
-  terminalControls,
-} from "../browser/runtime-terminals.js";
+export type { OpenTerminalOptions, RuntimeTerminal } from "../core/terminal-handle.js";
 export { SharedFilesystem } from "../browser/shared-fs.js";
 export { DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 /** Whole milliseconds, the unit of the host workspace layer. */
