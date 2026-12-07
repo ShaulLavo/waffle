@@ -84,12 +84,27 @@ const companionDecoders = [
   [".br", brotliDecompressSync],
 ] as const;
 
-function admitProgramCompanions(root: string, name: string, raw: Buffer) {
+export interface AdmitProgramOptions {
+  /** Require every `.wasm` guest to ship both `.gz` and `.br` companions. */
+  readonly requireCompanions?: boolean;
+  /** Admit an explicit list of package-relative files instead of reading `package-artifacts.json`. */
+  readonly files?: readonly string[];
+}
+
+function admitProgramCompanions(
+  root: string,
+  name: string,
+  raw: Buffer,
+  requireCompanions = false,
+) {
   const admitted: string[] = [];
   for (const [suffix, decode] of companionDecoders) {
     const companion = `${name}${suffix}`;
     const encoded = optionalCompanion(root, companion);
-    if (!encoded) continue;
+    if (!encoded) {
+      assert.ok(!requireCompanions, `Missing required program companion: ${companion}`);
+      continue;
+    }
     const decoded = decode(encoded, { maxOutputLength: raw.length });
     assert.ok(decoded.equals(raw), `Program companion differs from final bytes: ${companion}`);
     admitted.push(companion);
@@ -155,8 +170,8 @@ function admitProgramSymbols(
 }
 
 /** Admission consumes prepared artifacts only; it never builds or fetches them. */
-export function admitProgramPackage(root: string): string[] {
-  return admitProgram(root).files;
+export function admitProgramPackage(root: string, options: AdmitProgramOptions = {}): string[] {
+  return admitProgram(root, options).files;
 }
 
 /**
@@ -201,10 +216,17 @@ export function assertPackedWasiLibcNotice(
   wasiLibcNoticePaths(notices, "Packed Wasm program");
 }
 
-function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<string> } {
-  const recipe = record(JSON.parse(readFileSync(resolve(root, "package-artifacts.json"), "utf8")));
-  assert.ok(Array.isArray(recipe.files) && recipe.files.every((name) => typeof name === "string"));
-  const files: string[] = recipe.files;
+function admitProgram(
+  root: string,
+  options: AdmitProgramOptions = {},
+): { files: string[]; symbols: ReadonlySet<string> } {
+  const requireCompanions = options.requireCompanions ?? false;
+  const recipe = options.files
+    ? undefined
+    : record(JSON.parse(readFileSync(resolve(root, "package-artifacts.json"), "utf8")));
+  const rawFiles = options.files ?? recipe?.files;
+  assert.ok(Array.isArray(rawFiles) && rawFiles.every((name) => typeof name === "string"));
+  const files: string[] = Array.from(rawFiles);
   const companions: string[] = [];
   const boundSymbols = new Set<string>();
   for (const name of files) {
@@ -220,19 +242,21 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
       validateProgramDerivation(receipt, bytes, producer, symbolBytes),
     );
     for (const symbol of symbols.names.concat(symbols.companions)) boundSymbols.add(symbol);
-    const discovered = admitProgramCompanions(root, name, bytes).concat(symbols.companions);
+    const discovered = admitProgramCompanions(root, name, bytes, requireCompanions).concat(
+      symbols.companions,
+    );
     companions.push(...discovered.filter((companion) => !files.includes(companion)));
   }
   assertSymbolsBound(files.concat(symbolFilesBesideGuests(root, files)), boundSymbols);
-  if (recipe.dependencies !== undefined) {
+  if (recipe?.dependencies !== undefined) {
     assert.ok(Array.isArray(recipe.dependencies));
     for (const name of recipe.dependencies) {
       assert.equal(typeof name, "string");
-      admitProgramPackage(resolve(root, "..", name));
+      admitProgramPackage(resolve(root, "..", name), { requireCompanions });
     }
   }
   const admitted = files.concat(companions);
-  if (recipe.payloadManifest === undefined) return { files: admitted, symbols: boundSymbols };
+  if (recipe?.payloadManifest === undefined) return { files: admitted, symbols: boundSymbols };
   assert.ok(typeof recipe.payloadManifest === "string");
   // A payload hash is not a symbol derivation; only a receipt binds a sidecar.
   const payload = payloadFiles(root, recipe.payloadManifest);
@@ -294,9 +318,12 @@ export function packProgramPackage(root: string): string {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const action = process.argv[2];
-  assert.ok(action === "check" || action === "pack", "Use check|pack [PACKAGE_ROOT]");
-  const root = resolve(process.argv[3] ?? process.cwd());
-  if (action === "check") admitProgramPackage(root);
+  const args = process.argv.slice(2);
+  const action = args[0];
+  assert.ok(action === "check" || action === "pack", "Use check|pack [PACKAGE_ROOT] [--require-companions]");
+  const requireCompanions = args.includes("--require-companions");
+  const positional = args.slice(1).filter((arg) => arg !== "--require-companions");
+  const root = resolve(positional[0] ?? process.cwd());
+  if (action === "check") admitProgramPackage(root, { requireCompanions });
   else console.log(packProgramPackage(root));
 }
