@@ -522,40 +522,11 @@ export class VfsKernelWorkerHost {
         await this.unbindSocketPath(req.path, req.expectedIno);
         return { response: { id: req.id, ok: true } };
       }
-      case "openDirHandle": {
-        const result = await this.socketScopes.openDirHandle(req.path);
-        return ok(req.id, result, () => this.socketScopes.closeDirHandle(result.handle));
-      }
-      case "closeDirHandle": {
-        await this.socketScopes.closeDirHandle(req.handle);
-        return { response: { id: req.id, ok: true } };
-      }
-      case "openSocketScope": {
-        const result = await this.socketScopes.openScope(req.pid, req.dirHandle, req.caller);
-        return ok(req.id, result, () => this.socketScopes.closeScope(result.scopeId));
-      }
-      case "scopeBindSocket": {
-        const result = await this.socketScopes.bind(req.scopeId, req.path);
-        if ("error" in result) return ok(req.id, result);
-        return ok(req.id, result, () =>
-          this.socketScopes.discardBinding(req.scopeId, result.binding.node),
-        );
-      }
-      case "scopeConnectSocket": {
-        const result = await this.socketScopes.connect(req.scopeId, req.path);
-        return { response: { id: req.id, ok: true, result } };
-      }
-      case "scopeUnbindSocket": {
-        const result = await this.socketScopes.unbind(req.scopeId, req.bindingId, req.unlink);
-        return { response: { id: req.id, ok: true, result } };
-      }
-      case "closeSocketScope": {
-        await this.socketScopes.closeScope(req.scopeId);
-        return { response: { id: req.id, ok: true } };
-      }
       case "sync":
         return ok(req.id, await this.engine.syncAll());
     }
+    const scopeHandled = await this.socketScopes.dispatch(req);
+    if (scopeHandled) return scopeHandled;
     throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`);
   }
 

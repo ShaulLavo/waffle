@@ -5,8 +5,12 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { tcpAddress } from "./address.js";
+import { acceptedAddress, tcpAddress } from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
+
+export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
+/** Shared pre-allocation backlog exhaustion sentinel (distinct from TCP_REFUSED / ECONNREFUSED). */
+export const BACKLOG_FULL = -15;
 
 // Keep module evaluation synchronous. A suspended network compile can expose uninitialized
 // class bindings to concurrent dynamic imports on affected module loaders.
@@ -20,31 +24,86 @@ export interface SocketSink {
 }
 /** Runs a module operation; a terminal failure retires the namespace and yields `failed`. */
 type Guard = <T>(operation: () => T, failed: T) => T;
-type Listener = {
+export interface TcpListener {
   owner: object;
   handle: number;
   local: PeerAddr;
+  /** Connections pending acceptance on this listener (including claimed-uncommitted entries). */
+  pending?(): number;
+  /** Maximum pending queue depth enforced before allocating a loopback pair. */
+  backlogLimit?: number;
+  /** When true on a wildcard IPv6 bind (`::`), IPv4 connects are refused before `net_connect`. */
+  v6only?: boolean;
   accept(peer: PeerAddr, local: PeerAddr, socket: LoopbackSocket): void;
-};
-type ListenerBinding = Listener & { generation?: number };
-/** Backend node identity of a socket, scoped by the root of the path scope that reached it. */
+}
+type ListenerBinding = TcpListener & { generation?: number };
+/** Backend node identity of a socket, scoped by the root of the path scope and mount key. */
 export interface SocketKey {
   readonly rootIno: number;
+  readonly mountKey: number;
   readonly ino: number;
 }
+/** FIFO waiter queue shared by `KernelSocketEndpoint` and `NetHelper` Unix listeners. */
+export class BacklogWaitQueue {
+  private readonly waiters: Array<{
+    readonly wake: (outcome: "space" | "closed") => void;
+    settled: boolean;
+  }> = [];
+
+  get size(): number {
+    return this.waiters.length;
+  }
+
+  wait(wake: (outcome: "space" | "closed") => void): () => void {
+    const entry = { wake, settled: false };
+    this.waiters.push(entry);
+    return () => {
+      if (entry.settled) return;
+      entry.settled = true;
+      const idx = this.waiters.indexOf(entry);
+      if (idx >= 0) this.waiters.splice(idx, 1);
+    };
+  }
+
+  wake(count: number): void {
+    this.drain("space", count);
+  }
+
+  close(): void {
+    this.drain("closed", Number.POSITIVE_INFINITY);
+  }
+
+  private drain(outcome: "space" | "closed", limit: number): void {
+    let woken = 0;
+    while (woken < limit && this.waiters.length > 0) {
+      const entry = this.waiters.shift()!;
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.wake(outcome);
+      woken++;
+    }
+  }
+}
+
 export interface PathListener {
   owner: object;
   handle: number;
-  /** Connections announced to the guest and not accepted yet. */
+  /** False while bound before `listen()`; omitted defaults to true for NetHelper listeners. */
+  accepting?: boolean;
+  /** Max pending queue depth (clamped 1..64); omitted defaults to PATH_BACKLOG (64). */
+  backlogLimit?: number;
+  /** Connections announced to the guest and not accepted yet (including claimed-uncommitted). */
   pending(): number;
   accept(socket: LoopbackSocket): void;
+  /** Subscribe to backlog space or listener close notifications (returns unsubscribe callback). */
+  waitForBacklogSpace?(wake: (outcome: "space" | "closed") => void): () => void;
 }
 /** Runtime-wide caps shared by pathname and abstract sockets. Unaccepted connections count as
  * pairs. */
 const PATH_LISTENERS = 128;
 const PATH_PAIRS = 128;
 const PATH_BACKLOG = 64;
-const bindingKey = (key: SocketKey) => `${key.rootIno}:${key.ino}`;
+const bindingKey = (key: SocketKey) => `${key.rootIno}:${key.mountKey}:${key.ino}`;
 function status(value: number): number {
   switch (value) {
     case -1:
@@ -286,12 +345,39 @@ export class NetNamespace {
   connectAbstract(name: string, sink: SocketSink): LoopbackSocket | number {
     return this.connectListener(this.abstract.get(name), sink);
   }
+  getPathListener(key: SocketKey): PathListener | undefined {
+    return this.bindings.get(bindingKey(key));
+  }
+  getAbstractListener(name: string): PathListener | undefined {
+    return this.abstract.get(name);
+  }
+  /** Allocate a connected loopback socket pair (used by POSIX `socketpair(AF_UNIX, SOCK_STREAM)`). */
+  createPair(
+    sinkA: SocketSink,
+    sinkB: SocketSink,
+  ): readonly [LoopbackSocket, LoopbackSocket] | number {
+    if (this.failure) return ENOBUFS;
+    if (this.pathPairs >= PATH_PAIRS) return ENOBUFS;
+    const ids = this.guard(() => this.open(() => this.module.call("net_pair")), ENOBUFS);
+    if (typeof ids === "number") return ENOBUFS;
+    this.pathPairs++;
+    let open = 2;
+    const closed = () => {
+      if (--open === 0) this.pathPairs--;
+    };
+    const [a, b] = this.pair(ids, closed);
+    a.receive(sinkA);
+    b.receive(sinkB);
+    return [a, b];
+  }
   /** Atomic: refusals and exhaustion allocate nothing. */
   private connectListener(
     listener: PathListener | undefined,
     sink: SocketSink,
   ): LoopbackSocket | number {
-    if (!listener || listener.pending() >= PATH_BACKLOG) return ECONNREFUSED;
+    if (!listener || listener.accepting === false) return ECONNREFUSED;
+    const limit = listener.backlogLimit ?? PATH_BACKLOG;
+    if (listener.pending() >= limit) return BACKLOG_FULL;
     if (this.pathPairs >= PATH_PAIRS) return ENOBUFS;
     // A failed namespace refuses like one with no listener; a full one has no buffers.
     const ids = this.guard(() => this.open(() => this.module.call("net_pair")), ECONNREFUSED);
@@ -339,7 +425,7 @@ export class NetNamespace {
     this.sockets.add(server);
     return [client, server];
   }
-  listen(port: number, listener: Listener): number {
+  listen(port: number, listener: TcpListener): number {
     if (!Number.isInteger(port) || port < 0 || port > 65535) return TCP_INVALID;
     const bound = this.guard(
       () => status(this.module.call("net_listen", kind(listener.local), port)),
@@ -349,6 +435,16 @@ export class NetNamespace {
     const local = Object.freeze({ ...listener.local, port: bound });
     this.listeners.set(bound, { ...listener, local });
     return bound;
+  }
+  updateListener(
+    local: PeerAddr,
+    patch: { readonly backlogLimit?: number; readonly v6only?: boolean },
+  ): boolean {
+    const listener = this.listeners.get(local.port);
+    if (listener?.local !== local) return false;
+    if (patch.backlogLimit !== undefined) listener.backlogLimit = patch.backlogLimit;
+    if (patch.v6only !== undefined) listener.v6only = patch.v6only;
+    return true;
   }
   commitListener(local: PeerAddr): boolean {
     const listener = this.listeners.get(local.port);
@@ -422,37 +518,83 @@ export class NetNamespace {
       if (listener.owner === owner) this.abstract.delete(name);
   }
   has(port: number): boolean {
-    return this.listeners.has(port);
+    return this.listeners.get(port)?.generation !== undefined;
   }
   address(port: number): PeerAddr | undefined {
     return this.listeners.get(port)?.local;
   }
+  private openBoundLoopbackPair(
+    listener: ListenerBinding,
+    targetKind: number,
+    port: number,
+    sourceLocal: PeerAddr,
+  ):
+    | {
+        readonly ids: [number, number];
+        readonly local: PeerAddr;
+        readonly remote: PeerAddr;
+        readonly accepted: PeerAddr;
+        readonly peer: PeerAddr;
+      }
+    | number {
+    if (this.listeners.get(sourceLocal.port)?.local !== sourceLocal) return TCP_INVALID;
+    if (targetKind !== 4 && targetKind !== 6) return TCP_REFUSED;
+    const targetAddr =
+      targetKind === 4
+        ? ({ address: "127.0.0.1", family: "IPv4" } as const)
+        : ({ address: "::1", family: "IPv6" } as const);
+    const acceptedIp = acceptedAddress(listener.local, targetAddr);
+    if (!acceptedIp) return TCP_REFUSED;
+    const ids = this.guard(() => this.open(() => this.module.call("net_pair")), TCP_REFUSED);
+    if (typeof ids === "number") return ids;
+    return {
+      ids,
+      local: { ...targetAddr, port: sourceLocal.port },
+      remote: { ...acceptedIp, port: sourceLocal.port },
+      accepted: { ...acceptedIp, port },
+      peer: { ...targetAddr, port },
+    };
+  }
+
   connect(
     port: number,
     sink: SocketSink,
     host?: string,
-  ): { socket: LoopbackSocket; port: number } | number {
+    sourceLocal?: PeerAddr,
+  ): { socket: LoopbackSocket; port: number; local: PeerAddr; peer: PeerAddr } | number {
     const listener = this.listeners.get(port);
-    if (!listener) return TCP_REFUSED;
-    // One guarded step creates the pair and reads its addresses, before any socket exists.
-    const opened = this.guard(() => {
-      const ids = this.open(() =>
-        this.module.call("net_connect", target(host, listener.local), port),
-      );
-      if (typeof ids === "number") return ids;
-      const [id, peer] = ids;
-      return {
-        ids,
-        local: address(this.module.address(id)),
-        remote: address(this.module.address(peer, true)),
-        accepted: address(this.module.address(peer)),
-      };
-    }, TCP_REFUSED);
+    if (!listener || listener.generation === undefined) return TCP_REFUSED;
+    const targetKind = target(host, listener.local);
+    if (listener.v6only && listener.local.address === "::" && targetKind === 4) {
+      return TCP_REFUSED;
+    }
+    if (
+      listener.pending &&
+      listener.backlogLimit !== undefined &&
+      listener.pending() >= listener.backlogLimit
+    ) {
+      return BACKLOG_FULL;
+    }
+    const opened = sourceLocal
+      ? this.openBoundLoopbackPair(listener, targetKind, port, sourceLocal)
+      : this.guard(() => {
+          const ids = this.open(() => this.module.call("net_connect", targetKind, port));
+          if (typeof ids === "number") return ids;
+          const [id, peer] = ids;
+          const accepted = address(this.module.address(peer));
+          return {
+            ids,
+            local: address(this.module.address(id)),
+            remote: address(this.module.address(peer, true)),
+            accepted,
+            peer: accepted,
+          };
+        }, TCP_REFUSED);
     if (typeof opened === "number") return opened;
     const [client, server] = this.pair(opened.ids, () => {});
     client.receive(sink);
     listener.accept(opened.remote, opened.accepted, server);
-    return { socket: client, port: opened.local.port };
+    return { socket: client, port: opened.local.port, local: opened.local, peer: opened.peer };
   }
   dispose(): void {
     try {
