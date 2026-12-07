@@ -1508,17 +1508,31 @@ test("mixed job signal delivery reaches owner-managed, plain, and reserved targe
   holdSignalResult = true;
   const killPromise = f.broker.killJob(job, Signal.SIGTERM, [explicitReserved]);
   await until(() => heldResult !== undefined, "held fatal job signal-result");
-  // The owner has already written SIGTERM to the managed member; pumping now must not revoke it
-  // before the plain and explicit-reservation targets have their outcomes published.
+  // Disjoint plain and explicit-reservation targets are already published before the owner writes
+  // the managed outcome, and pumping while held still defers broker observation.
   expect(readOutcome(managedState.signals.outcome)).toMatchObject({
     kind: "signaled",
     code: Signal.SIGTERM,
   });
-  expect(readOutcome(plainSignals.outcome)).toBeNull();
-  expect(readOutcome(reservedSignals.outcome)).toBeNull();
+  expect(readOutcome(plainSignals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
+  expect(readOutcome(reservedSignals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
   (Reflect.get(f.broker, "transport") as WorkerProcessBroker).pump();
   expect(revocationCalls).toBe(0);
   expect(exitCallbacks).toBe(0);
+
+  // Even if the managed worker's normal SIGTERM exit message beats signal-result and runs its
+  // synchronous page revocation hook immediately, every mixed-job target already has SIGTERM.
+  managed.worker.onmessage?.({
+    data: { type: "exit", code: 143, signal: Signal.SIGTERM },
+  } as MessageEvent);
+  expect(revocationCalls).toBe(1);
+  expect(observedAllAtRevocation).toBe(true);
 
   holdSignalResult = false;
   heldResult!();
@@ -1756,6 +1770,99 @@ test("fatal guest signal isolates throwing wake callbacks and rejects ack on fai
     f4.diagnostics.some(
       (error) =>
         error instanceof Error && error.message.includes("pumped image filesystem revoke failed"),
+    ),
+  ).toBe(true);
+
+  // 5. A required image revocation throwing `undefined` is preserved distinctly from absence,
+  //    even after the periodic pump ran first, and still produces a failed signal-ack.
+  const ackMessages5: Extract<OwnerControlMessage, { type: "signal-ack" }>[] = [];
+  let heldNotice5: (() => void) | undefined;
+  const f5 = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === "signal-ack") ackMessages5.push(message);
+        forward(message);
+      },
+      onPage(message, forward) {
+        if (message.type === "signal-notice" && heldNotice5 === undefined) {
+          heldNotice5 = () => forward(message);
+          return;
+        }
+        forward(message);
+      },
+    },
+  });
+  const child5 = await f5.spawnGuest("source");
+  const originalFsRevoke5 = f5.fs.revoke.bind(f5.fs);
+  let failFsRevoke5 = true;
+  f5.fs.revoke = (identity) => {
+    if (failFsRevoke5) {
+      failFsRevoke5 = false;
+      const value: unknown = undefined;
+      throw value;
+    }
+    return originalFsRevoke5(identity);
+  };
+
+  const pendingKill5 = f5.rootClient.killAsync(child5.pid, Signal.SIGINT);
+  await until(() => heldNotice5 !== undefined, "held fatal signal-notice for undefined throw");
+  (Reflect.get(f5.broker, "transport") as WorkerProcessBroker).pump();
+  heldNotice5!();
+  await expect(pendingKill5).rejects.toMatchObject({ errno: WASI_EIO });
+  expect(ackMessages5).toHaveLength(1);
+  expect(ackMessages5[0]!.ok).toBe(false);
+  expect(ackMessages5[0]!.errno).toBe(WASI_EIO);
+
+  // 6. An unrelated onChildExit observer throwing after successful required revocations must NOT
+  //    fail the fatal signal-ack (whether observed via pump or directly during signal-notice).
+  const ackMessages6: Extract<OwnerControlMessage, { type: "signal-ack" }>[] = [];
+  let heldNotice6: (() => void) | undefined;
+  const f6 = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === "signal-ack") ackMessages6.push(message);
+        forward(message);
+      },
+      onPage(message, forward) {
+        if (message.type === "signal-notice" && heldNotice6 === undefined) {
+          heldNotice6 = () => forward(message);
+          return;
+        }
+        forward(message);
+      },
+    },
+  });
+  const child6a = await f6.spawnGuest("source");
+  const child6b = await f6.spawnGuest("source");
+  const off6 = f6.supervisor.onChildExit((event) => {
+    if (event.pid === child6a.pid || event.pid === child6b.pid)
+      throw new Error(`observer failed for ${event.pid}`);
+  });
+  cleanup.push(off6);
+
+  // 6a: pumped before signal-notice
+  const pendingKill6a = f6.rootClient.killAsync(child6a.pid, Signal.SIGINT);
+  await until(() => heldNotice6 !== undefined, "held fatal signal-notice for observer throw");
+  (Reflect.get(f6.broker, "transport") as WorkerProcessBroker).pump();
+  heldNotice6!();
+  await pendingKill6a;
+
+  // 6b: direct signal-notice without prior pump
+  await f6.rootClient.killAsync(child6b.pid, Signal.SIGINT);
+
+  expect(ackMessages6).toHaveLength(2);
+  expect(ackMessages6[0]!.ok).toBe(true);
+  expect(ackMessages6[1]!.ok).toBe(true);
+  expect(
+    f6.diagnostics.some(
+      (error) =>
+        error instanceof Error && error.message.includes(`observer failed for ${child6a.pid}`),
+    ),
+  ).toBe(true);
+  expect(
+    f6.diagnostics.some(
+      (error) =>
+        error instanceof Error && error.message.includes(`observer failed for ${child6b.pid}`),
     ),
   ).toBe(true);
 });

@@ -88,8 +88,6 @@ export class ProcessRetirement {
   private readonly startListeners = new Map<number, Set<() => void>>();
   /** Per-process cleanup fences registered before exit publication (e.g. failed admission rollback). */
   private readonly processQuiescence = new Map<number, Promise<void>>();
-  /** First synchronous revocation/fence failure captured during retirement for fatal signal acks. */
-  private readonly revocationFailures = new Map<number, unknown>();
 
   constructor(
     private readonly table: ProcessTable,
@@ -203,15 +201,11 @@ export class ProcessRetirement {
   cancelStartupDrains(): void {
     for (const cancel of Array.from(this.startupDrains.values())) cancel();
   }
-  revocationFailure(pid: number): unknown {
-    return this.revocationFailures.get(pid);
-  }
   clearLogicalListeners(): void {
     this.listeners.clear();
     this.quiescentListeners.clear();
     this.jobListeners.clear();
     this.startListeners.clear();
-    this.revocationFailures.clear();
   }
   notifyStart(pid: number): void {
     const listeners = this.startListeners.get(pid);
@@ -350,9 +344,8 @@ export class ProcessRetirement {
     }
     const hooks = Array.from(record.revocations);
     record.revocations.clear();
-    for (const hook of hooks) this.runRevocation(pid, hook);
+    for (const hook of hooks) this.runRevocation(record, hook);
     this.host.releaseImage(record, (error) => {
-      this.recordRevocationFailure(pid, error);
       if (!this.options.commandPrograms?.(record.rootPid)) {
         this.host.report(error);
         return;
@@ -389,8 +382,7 @@ export class ProcessRetirement {
       this.notifyCleanup(record.job);
       for (const resolve of record.waiters) resolve(winner);
       record.waiters.clear();
-      for (const listener of Array.from(this.listeners))
-        this.runRevocation(pid, () => listener(event));
+      for (const listener of Array.from(this.listeners)) this.host.safely(() => listener(event));
       const job = this.table.job(record.job);
       if (job && this.host.jobIsEmpty(job)) {
         const listeners = this.jobListeners.get(record.job);
@@ -443,19 +435,15 @@ export class ProcessRetirement {
     const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
     return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
   }
-  recordRevocationFailure(pid: number, error: unknown): void {
-    if (!this.revocationFailures.has(pid)) this.revocationFailures.set(pid, error);
-  }
-  private runRevocation(pid: number, operation: () => void): void {
+  private runRevocation(record: ProcessRecord, operation: () => void): void {
     try {
       operation();
     } catch (error) {
-      this.recordRevocationFailure(pid, error);
+      record.revocationFailure ??= { error };
       this.host.report(error);
     }
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
-    this.recordRevocationFailure(record.pid, error);
     record.retirement = { kind: "failed", error };
     // Page shutdown can complete the physical stop before a late fence rejects. Keep the
     // failure visible to job waits exactly as if the completed record had never been dropped.

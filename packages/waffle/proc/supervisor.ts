@@ -103,7 +103,6 @@ export class ProcessSupervisor {
   private readonly jobReapClaims = new Set<(job: number) => boolean>();
   private readonly retirement: ProcessRetirement;
   private disposed = false;
-  private syncErrorObserver?: (error: unknown) => void;
   private readonly accesses = new WeakMap<ProcessImage, ProcessAccesses>();
   constructor(options: SupervisorOptions) {
     this.options = options;
@@ -112,9 +111,9 @@ export class ProcessSupervisor {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
-        this.revokeImage(record.image, (error) =>
-          this.retirement.recordRevocationFailure(record.pid, error),
-        );
+        this.revokeImage(record.image, (error) => {
+          record.revocationFailure ??= { error };
+        });
         this.disposeDescriptors(record.image.descriptors, onError);
       },
       jobIsEmpty: (job) => this.jobIsEmpty(job, true),
@@ -1235,40 +1234,18 @@ export class ProcessSupervisor {
   /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
    */
-  observeSignal(pid: number, signal: number, onError?: (error: unknown) => void): void {
+  observeSignal(pid: number, signal: number, onRevocationFailure?: (error: unknown) => void): void {
     checkedSignalNumber(signal);
-    const record = this.table.get(pid);
-    if (!record) {
-      if (!onError) this.table.require(pid);
-      const prior = this.retirement.revocationFailure(pid);
-      if (prior !== undefined) onError?.(prior);
-      return;
+    const record = this.table.require(pid);
+    if (!record.result) {
+      const requested = controlLoad(record.requestedSignal, 0);
+      if (requested === Signal.SIGKILL) this.recordKill(record);
+      else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
+      if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
+        this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
     }
-    if (record.result) {
-      const prior = this.retirement.revocationFailure(pid);
-      if (prior !== undefined) onError?.(prior);
-      return;
-    }
-    const requested = controlLoad(record.requestedSignal, 0);
-    if (requested === Signal.SIGKILL) this.recordKill(record);
-    else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
-    if (record.signal !== Signal.SIGKILL && !readOutcome(record.outcome)) return;
-    if (!onError) return this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
-    let observed = false;
-    const previous = this.syncErrorObserver;
-    this.syncErrorObserver = (error) => {
-      observed = true;
-      onError(error);
-    };
-    try {
-      this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
-    } finally {
-      this.syncErrorObserver = previous;
-    }
-    if (!observed) {
-      const prior = this.retirement.revocationFailure(pid);
-      if (prior !== undefined) onError(prior);
-    }
+    if (record.revocationFailure && onRevocationFailure)
+      onRevocationFailure(record.revocationFailure.error);
   }
   private recordKill(record: ProcessRecord): void {
     this.recordSignal(record, Signal.SIGKILL);
@@ -1485,10 +1462,6 @@ export class ProcessSupervisor {
     }
   }
   private report(error: unknown): void {
-    if (this.syncErrorObserver) {
-      this.syncErrorObserver(error);
-      return;
-    }
     try {
       this.options.onError?.(error);
     } catch {

@@ -136,21 +136,23 @@ export class SignalDispatch {
     const ownerResults: { readonly rootPid: number; readonly result: OwnerSignalResult }[] = [];
     const published = new Set<number>();
     const releaseHold = roots.length > 0 ? this.host.holdJobObservation(job) : undefined;
-    let shouldWake = false;
+    // Publish disjoint non-owner targets before signaling the owner so neither the periodic pump
+    // nor a fast managed worker exit can trigger revocations while plain targets lack an outcome.
+    let shouldWake = this.publishDirectJobTargets(job, sig, published, reserved, roots.length > 0);
     try {
-      for (const rootPid of roots) {
-        const result = await this.signalOwnerJob(rootPid, job, sig);
-        if (!result) return;
-        ownerResults.push({ rootPid, result });
-        for (const pid of result.pids) published.add(pid);
+      const pending = roots.map((rootPid) =>
+        this.signalOwnerJob(rootPid, job, sig).then((result) => ({ rootPid, result })),
+      );
+      for (const entry of await Promise.all(pending)) {
+        if (!entry.result) return;
+        ownerResults.push({ rootPid: entry.rootPid, result: entry.result });
+        for (const pid of entry.result.pids) published.add(pid);
       }
       if (this.host.suspended()) return;
-      const direct = this.directJobTargets(job, published, reserved);
-      for (const target of direct) {
-        this.publishDirectJobTarget(target.signals, sig);
-        published.add(target.pid);
+      if (roots.length > 0) {
+        shouldWake = true;
+        this.publishDirectJobTargets(job, sig, published, reserved, false);
       }
-      shouldWake = roots.length > 0 || direct.length > 0;
     } finally {
       releaseHold?.();
       if (releaseHold && !this.host.suspended()) this.runOptional(() => this.host.pumpAndWatch());
@@ -161,6 +163,20 @@ export class SignalDispatch {
     const supervisor = await this.host.ready();
     if (this.host.suspended()) return;
     this.observeTargets(supervisor, published, sig);
+  }
+  private publishDirectJobTargets(
+    job: number,
+    sig: number,
+    published: Set<number>,
+    reserved: readonly { pid: number; signals: SignalTransport }[],
+    skipManagedReserved: boolean,
+  ): boolean {
+    const direct = this.directJobTargets(job, published, reserved, skipManagedReserved);
+    for (const target of direct) {
+      this.publishDirectJobTarget(target.signals, sig);
+      published.add(target.pid);
+    }
+    return direct.length > 0;
   }
   private finishManagedJob(published: ReadonlySet<number>, sig: number, shouldWake: boolean): void {
     const supervisor = this.host.suspended() ? undefined : this.host.supervisor();
@@ -271,7 +287,9 @@ export class SignalDispatch {
   ): void {
     const recordFailure = (error: unknown) => failures.push(error);
     for (const pid of pids) {
-      this.runRequired(() => supervisor.observeSignal(pid, signal, recordFailure), failures);
+      this.runRequired(() => {
+        if (supervisor.get(pid)) supervisor.observeSignal(pid, signal, recordFailure);
+      }, failures);
     }
   }
   private runRequired(step: () => void, failures: unknown[]): void {
@@ -298,6 +316,7 @@ export class SignalDispatch {
     job: number,
     seen: ReadonlySet<number>,
     reserved: readonly { pid: number; signals: SignalTransport }[],
+    skipManagedReserved: boolean,
   ): { readonly pid: number; readonly signals: SignalTransport }[] {
     const targets: { readonly pid: number; readonly signals: SignalTransport }[] = [];
     const added = new Set(seen);
@@ -314,6 +333,7 @@ export class SignalDispatch {
     }
     for (const entry of reserved) {
       if (added.has(entry.pid)) continue;
+      if (skipManagedReserved && this.ownerRootForPid(entry.pid) !== undefined) continue;
       added.add(entry.pid);
       targets.push(entry);
     }
