@@ -23,12 +23,7 @@ import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
 import { yieldTask } from "./yield-task.js";
-import {
-  processStartRecord,
-  startSnapshot,
-  type ProcessStartRecord,
-  type ProcessStartState,
-} from "./process-start.js";
+import { processStartRecord, startSnapshot, type ProcessStartState } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
@@ -84,8 +79,10 @@ import {
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
+  PendingLaunch,
   ProcessController,
   RootMemoryGroupMember,
+  RuntimeLaunch,
   RuntimeRootOptions,
   WorkerLaunchOptions,
   WorkerMemoryObservation,
@@ -101,17 +98,6 @@ export type {
   WorkerMemoryObservation,
 } from "./process-broker/contracts.js";
 
-interface PendingLaunch {
-  readonly observation: ProcessObservationTransfer;
-  readonly start: ProcessStartRecord;
-  acquiring: boolean;
-  readonly acquired: Promise<void>;
-  readonly settled: Promise<void>;
-}
-interface RuntimeLaunch {
-  active: boolean;
-  pending?: PendingLaunch;
-}
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
   private suspended = false;
