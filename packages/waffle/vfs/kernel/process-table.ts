@@ -910,23 +910,19 @@ export class KernelProcessTable {
   }
 
   /**
-   * Atomically swap `pid`'s cwd to `path`, transferring ownership of the displaced `previousRef`
-   * and returning the exact `appliedGeneration` assigned at the swap point with no await window.
+   * Atomically swap `pid`'s cwd to `path` after validating directory permissions via
+   * `retainDirectory`, transferring ownership of the displaced `previousRef` and returning
+   * `(contextKey, appliedGeneration)` with no await window after the swap.
    */
   async swapCwd(
     pid: number,
     path: BytePath,
   ): Promise<{
+    readonly contextKey: bigint;
     readonly previousRef: RetainedDirRef | undefined;
     readonly appliedGeneration: number;
   }> {
     const proc = this.requireProcess(pid);
-    if (path === "/") {
-      const previousRef = proc.cwdRef;
-      proc.cwdRef = undefined;
-      const appliedGeneration = ++proc.cwdGeneration;
-      return { previousRef, appliedGeneration };
-    }
     const raw = encodeBytePath(path);
     const nextRef = await this.withCwdRef(pid, (cwd) =>
       this.engine.retainDirectory(raw, proc.caller, cwd),
@@ -938,7 +934,23 @@ export class KernelProcessTable {
     const previousRef = proc.cwdRef;
     proc.cwdRef = nextRef;
     const appliedGeneration = ++proc.cwdGeneration;
-    return { previousRef, appliedGeneration };
+    return { contextKey: proc.contextKey, previousRef, appliedGeneration };
+  }
+
+  /**
+   * Internal root reset (bypasses directory search checks because `"/"` is the default root state),
+   * transferring ownership of the displaced `previousRef` and returning `(contextKey, appliedGeneration)`.
+   */
+  swapCwdToRoot(pid: number): {
+    readonly contextKey: bigint;
+    readonly previousRef: RetainedDirRef | undefined;
+    readonly appliedGeneration: number;
+  } {
+    const proc = this.requireProcess(pid);
+    const previousRef = proc.cwdRef;
+    proc.cwdRef = undefined;
+    const appliedGeneration = ++proc.cwdGeneration;
+    return { contextKey: proc.contextKey, previousRef, appliedGeneration };
   }
 
   /** Change process current working directory to the directory referenced by `dirFd`. */
@@ -974,7 +986,7 @@ export class KernelProcessTable {
 
   /** Reset process working directory back to the namespace root (`/`), releasing any retained dir. */
   async resetCwdToRoot(pid: number): Promise<void> {
-    const { previousRef } = await this.swapCwd(pid, "/");
+    const { previousRef } = this.swapCwdToRoot(pid);
     await this.releaseCwdSnapshot(previousRef);
   }
 
@@ -1159,17 +1171,23 @@ export class KernelProcessTable {
   }
 
   /**
-   * Restore `pid`'s `cwdRef` to `nextRef` only if `pid`'s cwd generation still matches
-   * `expectedGeneration` (proving no later `chdir`/`fchdir`/`resetCwdToRoot` occurred).
+   * Restore `pid`'s `cwdRef` to `nextRef` only if `pid` still names the same process incarnation
+   * (`expectedContextKey`) and its cwd generation still matches `expectedGeneration`.
    * Always releases whichever ref is not installed.
    */
-  async restoreCwdRefIfGeneration(
+  async restoreCwdRefIfMatch(
     pid: number,
+    expectedContextKey: bigint,
     expectedGeneration: number,
     nextRef: RetainedDirRef | undefined,
   ): Promise<boolean> {
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive || proc.cwdGeneration !== expectedGeneration) {
+    if (
+      !proc ||
+      !proc.alive ||
+      proc.contextKey !== expectedContextKey ||
+      proc.cwdGeneration !== expectedGeneration
+    ) {
       await this.releaseCwdSnapshot(nextRef);
       return false;
     }
@@ -1182,12 +1200,21 @@ export class KernelProcessTable {
 
   /**
    * Roll back a process record created speculatively (for example during `initProcessCwd` before
-   * root admission committed) without tombstoning `pid`, so a retry with the same identity works.
+   * root admission committed) without tombstoning `pid`, guarded by `(contextKey, cwdGeneration)`
+   * so PID reuse or later cwd updates are never affected.
    */
-  async discardUnattachedProcess(pid: number, expectedGeneration?: number): Promise<boolean> {
+  async discardUnattachedProcess(
+    pid: number,
+    expectedContextKey: bigint,
+    expectedGeneration: number,
+  ): Promise<boolean> {
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return false;
-    if (expectedGeneration !== undefined && proc.cwdGeneration !== expectedGeneration) {
+    if (
+      !proc ||
+      !proc.alive ||
+      proc.contextKey !== expectedContextKey ||
+      proc.cwdGeneration !== expectedGeneration
+    ) {
       return false;
     }
     proc.alive = false;

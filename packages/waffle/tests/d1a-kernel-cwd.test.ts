@@ -997,6 +997,67 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     expect(decoder.decode(await client.getcwd())).toBe("/other");
   });
 
+  test("R5: stale cwd rollback ignores replacement process after PID reuse and string chdir('/') enforces search permission", async () => {
+    const { processTable, spawnHost, attachGuest } = await createKernelHarness();
+    const setup = attachGuest(1, 1);
+    await setup.mkdir("/before", 0o755);
+    await setup.mkdir("/other", 0o755);
+    const caller = { ...ROOT_CALLER, pid: 630 };
+
+    // 1a. Stale rollback (created=true) after PID exit + replacement process with same PID and cwdGeneration=1.
+    const staleCreatedTx = (await spawnHost.handle(
+      { id: 20, type: "initProcessCwd", pid: 630, cwd: "/", caller },
+      0,
+    )) as number;
+    await processTable.exitProcess(630);
+    const replacement1 = processTable.createProcess({ pid: 630, caller });
+    await processTable.chdir(630, "/other");
+    expect(replacement1.cwdGeneration).toBe(1);
+    await spawnHost.handle({ id: 21, type: "rollbackProcessCwd", txId: staleCreatedTx }, 0);
+    expect(processTable.getProcess(630)?.contextKey).toBe(replacement1.contextKey);
+    expect(decoder.decode(await processTable.getcwd(630))).toBe("/other");
+
+    // 1b. Stale rollback (created=false) after PID exit + replacement process with same PID and matching cwdGeneration.
+    const staleExistingTx = (await spawnHost.handle(
+      { id: 22, type: "initProcessCwd", pid: 630, cwd: "/before", caller },
+      0,
+    )) as number;
+    expect(replacement1.cwdGeneration).toBe(2);
+    await processTable.exitProcess(630);
+    const replacement2 = processTable.createProcess({ pid: 630, caller });
+    await processTable.chdir(630, "/before");
+    await processTable.chdir(630, "/other");
+    expect(replacement2.cwdGeneration).toBe(2);
+    await spawnHost.handle({ id: 23, type: "rollbackProcessCwd", txId: staleExistingTx }, 0);
+    expect(processTable.getProcess(630)?.contextKey).toBe(replacement2.contextKey);
+    expect(decoder.decode(await processTable.getcwd(630))).toBe("/other");
+
+    // 2. String chdir("/") enforces execute permission on root directory (same as byte path).
+    const budget = new TmpfsBudget(4 * 1024 * 1024);
+    const strictEngine = new VfsEngine({ tmpfsBudget: budget });
+    await strictEngine.mount({
+      at: "/",
+      driver: new TmpfsDriver({
+        volumeId: "strict-root",
+        budget,
+        rootMode: 0o700,
+        uid: 0,
+        gid: 0,
+      }),
+      type: "tmpfs",
+    });
+    const strictTable = new KernelProcessTable(strictEngine);
+    strictTable.createProcess({
+      pid: 631,
+      caller: { uid: 1000, gid: 1000, groups: [], pid: 631, umask: 0o022 },
+    });
+    await expect(strictTable.chdir(631, "/")).rejects.toMatchObject({ errno: Errno.EACCES });
+    await expect(strictTable.chdir(631, encoder.encode("/"))).rejects.toMatchObject({
+      errno: Errno.EACCES,
+    });
+    await strictTable.exitAll();
+  });
+
   test("R1-F3: SpawnHost.attach rejects invalid explicit cwd and rolls back the lane", async () => {
     const { spawnHost, supervisor, attachGuest } = await createKernelHarness();
     const parent = attachGuest(1, 400);
