@@ -6,9 +6,28 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 
 `SharedFilesystem` owns the VFS kernel worker, its storage, the identity allocator and the filesystem's lifetime. A process receives a VFS identity, which carries its own shared-memory lane, and descriptor bindings; it never receives the page's filesystem owner or its disposal method. `Runtime.dispose()` fences admitted filesystem work, stops consumers only after quiescence, closes owned services last, and releases the duplicate-bundle ownership guard.
 
+## Import index
+
+Every Waffle import a guest can call, by module. The sections below specify them;
+`bun run check:owners` fails when this index and the host's import tables differ.
+
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
+
 ## Host filesystem writes
 
-`SharedFilesystem.writeFile` accepts a write mode or options with `mode`, `exclusive`, and `durable`. Exclusive creation fails if the target exists. `remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and requests a sync. Page operations use the VFS worker host client.
+`SharedFilesystem.writeFile` accepts options `{ mode?, exclusive?, durable?, ifContent? }`.
+`mode` is a POSIX permission integer (`0..0o777`) applied verbatim on creation (`umask: 0`,
+default `0o644`); overwriting an existing file preserves its mode and owner. `exclusive: true`
+fails with `EEXIST` if the target exists. `ifContent` requests an atomic replace-only content swap
+without following a final symlink or creating missing parent directories; it is mutually exclusive
+with `exclusive` and `mode` and fails with `EAGAIN` when the entry is missing, non-regular, a
+final symlink, or does not match `ifContent`. `chmod(path, mode)` follows symlinks across the full
+page namespace, accepts integer modes `0..0o7777` (rejecting `S_ISUID | S_ISGID` everywhere and
+the sticky bit on non-directories with `ENOTSUP`), and enforces read-only mounts (`EROFS`).
+`remove` removes a path, optionally conditional on its content. `writeFileDurable` writes and
+requests a sync. Page operations use the VFS worker host client.
 
 ## Process admission
 
@@ -90,6 +109,58 @@ construction. These three scalar queries take no arguments, access no guest memo
 never wait, allocate nothing and send no service or broker request. They work before
 module start without activating the supervisor. Existing worker fatal guards still apply.
 
+## Process groups and sessions
+
+Every process belongs to a process group (`pgid`) and a session (`sid`) stored in the shared
+process directory and serialized by the process owner Worker (`proc/owner/groups.ts`). All
+members of a logical process (main image and threads) share one `(pgid, sid)` pair and move
+together.
+
+```text
+runtime_proc.setpgid(pid: i32, pgid: i32) -> i32
+runtime_proc.setsid() -> i32
+runtime_proc.getpgid(pid: i32) -> i32
+runtime_proc.getsid(pid: i32) -> i32
+runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
+```
+
+- `setpgid(pid, pgid)`: `pid == 0` names the caller's logical PID; `pgid == 0` names the
+  target's logical PID. Returns `0` on success, `-EINVAL` (`-28`) for negative arguments,
+  `-ESRCH` (`-71`) when `pid` is neither the caller nor a retained child of the caller, `-EACCES`
+  (`-2`) when a parent targets a child whose `exec` has committed, and `-EPERM` (`-63`) when
+  moving a session leader, a child in another session, or into a group that has no eligible
+  member in the caller's session.
+- `setsid()`: creates a new session and process group led by the caller's logical PID and
+  returns that PID, or `-EPERM` (`-63`) if any eligible process in the directory already has
+  `pgid == caller`.
+- `getpgid(pid)` / `getsid(pid)`: `pid == 0` names the caller's logical PID. Returns the
+  `pgid` or `sid` directly from the shared directory via its coherence seqlock, `-EINVAL` (`-28`)
+  for negative `pid` on `getpgid` (POSIX permits `EINVAL`), `-ESRCH` (`-71`) for negative `pid`
+  on `getsid` (matching POSIX/Linux), or `-ESRCH` (`-71`) when no eligible process with that
+  logical PID exists in the caller's directory.
+- `kill_group(pgid, signal)`: `pgid == 0` targets the caller's current process group. Delivers
+  `signal` (or probes when `signal == 0`) once per logical process in the group, preferring an
+  unexited execution row before falling back to an unreaped zombie row and excluding the runtime
+  root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
+  each targeted logical process (including typed threads in independent jobs). Returns `0` when
+  at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
+  `-ENOTSUP` (`-58`) for unsupported stop signals, or `-ESRCH` (`-71`) when no eligible member
+  exists in the group.
+- Membership visibility: in-flight reservations, running processes, and unreaped exited or
+  signaled zombies retain their `(pgid, sid)` membership and keep their process group alive
+  until reaped; `start-failed` rows never join a group and are invisible to `getpgid`, `getsid`,
+  `setpgid`, `setsid`, and `kill_group` while keeping their wait status. Like `kill`,
+  `probe_process`, and `process_id`, these five imports are provided by `ProcessABI` (for
+  managed runtime processes); a custom `ProcessService` that omits them returns `-ENOSYS` (`-52`).
+- Spawn attributes: `SpawnRequest` accepts optional `pgroup?: number` (`0` makes the child lead
+  its own group in the parent's session; a positive integer joins an existing group in the
+  parent's session) and `setsid?: boolean` (`true` makes the child lead a new session and
+  group; `setsid: false` normalizes to unset). Supplying both effective attributes returns
+  `-EPERM`; supplying either effective attribute on `processKind: "thread"` returns `-EINVAL`;
+  invalid or foreign-session `pgroup` returns `-EPERM` (or `-EINVAL` if negative or
+  non-integer). Validation runs before `SPAWN_FDS` and is re-checked atomically at directory
+  commit so concurrent group changes and exits never publish an invalid membership.
+
 ## Descriptor kind import
 
 `runtime_proc.fd_kind(fd: u32) -> i32` looks up the caller's current descriptor table
@@ -144,6 +215,45 @@ interactive PTYs to spawned child processes.
   Writes a consistent 12-byte snapshot `[cols: u32 LE, rows: u32 LE, seq: u32 LE]` at `out_ptr`
   from either `master_fd` or `slave_fd`. Returns `0`, `-EFAULT` (`-21`), `-EBADF` (`-8`), or
   `-ENOTTY` (`-59`).
+
+## Descriptor flags and duplication
+
+Each binding in a process's descriptor table carries a close-on-exec flag. It belongs to the
+binding, not to the shared open description, so duplicates and other processes keep their own.
+
+```text
+runtime_proc.pipe2(out_ptr: i32, flags: u32) -> i32
+runtime_proc.fd_dup(fd: u32, target: u32, flags: u32) -> i32
+runtime_proc.fd_cloexec(fd: u32, mode: i32) -> i32
+```
+
+Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`, and
+`runtime_proc.dup(fd)` creates a binding without the flag. `pipe2` sets the flag on both ends
+before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
+
+`fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
+descriptor at or above `target`, as `F_DUPFD` does. A `target` above `0x7fffffff` returns
+`-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
+(`-33`). With EXACT it binds exactly `target`, as `dup3` does. The new binding is in place at
+`target` before the replaced binding's close cleanup and release run; both always run, and a
+failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+`-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
+binding has the flag only when bit 0 is set. It shares the source's description and rights,
+but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
+`-EINVAL`.
+
+`fd_cloexec` mode `0` clears the flag, `1` sets it, and `2` returns it as `0` or `1`. Other
+modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three calls waits.
+
+`spawn` and `exec` drop every `{ parent, child }` binding whose `parent` descriptor has the
+flag, before anything else reads the request. A program that wants such a descriptor in the
+new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
+bindings in the child or successor start without the flag. The flag is set inside the call
+that creates or duplicates the binding, and a process's table has one guest thread, so no
+`spawn` or `exec` can see a binding before its flag. `path_open` takes no close-on-exec
+flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on the new descriptor straight after it.
+That is atomic in effect on the Preview 1 image route, because no guest code runs between the
+two imports. The typed thread route supplies neither `path_open` nor these three imports.
 
 ## Inherited descriptor list
 
@@ -346,7 +456,7 @@ Cancellation and process death do not publish a late completion.
 executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `cgroup`, `pgroup`, or `setsid` returns
 `-EINVAL`.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
@@ -377,14 +487,20 @@ failures return negative WASI errno before commit. The caller remains usable, an
 return `-EFAULT`. Unsupported socket bindings, roots, threaded images,
 and executors without an owned Worker return `-ENOTSUP`. A service without exec
 returns `-ENOSYS`; a missing common wake or revocation registration returns
-`-ENOTSUP`. Each attempt clears the previous diagnostic.
+`-ENOTSUP`. Each attempt clears the previous diagnostic. The `-ENOTSUP` for threaded
+images is about the calling image, which cannot be replaced while it runs threads. A
+threaded target whose selected launcher cannot start threads fails executable admission
+with `-ENOEXEC` instead, like any other image the launcher cannot run.
 
 Reservation, Worker construction, adapter setup, instantiation, and other failures
 after commit end the process with ordinary exit status 126 and a host diagnostic.
 A previously selected fatal signal keeps its outcome. Handled signal dispositions
 reset to default, ignored dispositions stay ignored, and a pending terminating
 signal prevents replacement launch. Handled signals are not consumed while the
-import waits.
+import waits. The signal mask and pending deliveries survive exec, as on Linux: a
+handled pending signal whose disposition resets to default stays pending while blocked or
+when its default terminates, and is discarded when unblocked with a default that ignores
+it. Only an unblocked pending signal whose new default terminates ends the process.
 
 A shared-memory caller can replace itself only with a fully resolved target registered
 through `Runtime.registerHostAdapter`. The exact current non-root Worker must be the
@@ -404,7 +520,7 @@ and its memory charge. This transition does not cancel descendants or change PID
 
 ### Descriptors and preopens across exec
 
-Aliases retain one shared open description, file offset, and descriptor flags.
+Aliases retain one shared open description, file offset, and file status flags.
 Pipes retain an independent same-PID lifetime for the successor, so rollback cannot
 close the caller and successful replacement introduces no EOF gap. Every unlisted
 descriptor closes. The successor also removes unlisted bootstrap stdio and preopens;
@@ -466,20 +582,19 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | Error   | Host code | Guest WASI value | Cause                                                                                                     |
 | ------- | --------: | ---------------: | --------------------------------------------------------------------------------------------------------- |
 | ENOENT  |         2 |               44 | Missing executable or missing path component                                                              |
-| EACCES  |        13 |                2 | Directory or existing file without its admitted executable registration                                   |
+| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, denied ancestor search, missing launchability, or command-root policy refusal (unregistered path, script, host command, or disallowed module) |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
-| ELOOP   |        40 |               32 | Bounded interpreter-script recursion or an interpreter cycle                                              |
-| ENOEXEC |         8 |               45 | Invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
+| ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
+| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
 
-The current filesystem has no symlinks or name-length limits, so it does not
-produce ELOOP or ENAMETOOLONG; executing a directory uses EACCES, not EISDIR.
-Loader, network, digest and arbitrary adapter exceptions are not evidence of an
-invalid executable and do not become ENOEXEC. RangeError allocation failures map
-to ENOMEM. Filesystem connection, Worker construction, postMessage and early
-Worker error failures use EIO unless they carry a known allocation/capacity cause.
+Executing a directory or non-regular file uses EACCES, not EISDIR. Symlink loops during executable
+lookup map to ELOOP. Loader, network, digest and arbitrary adapter exceptions are not evidence of an
+invalid executable and do not become ENOEXEC. RangeError allocation failures map to ENOMEM.
+Filesystem connection, Worker construction, postMessage and early Worker error failures use EIO
+unless they carry a known allocation/capacity cause.
 
 Spawn reserves synchronously and returns its PID before asynchronous executable
 admission and Worker creation. Before that return, capacity failures return
@@ -722,7 +837,9 @@ All `runtime_proc` errors, including `signal` registration, use negative WASI er
 An executor without a signal adapter returns `-52` (`ENOSYS`), not a Linux errno.
 `signal(0,0)` dequeues a handled signal; `signal(0,4)` checks fatal state without
 consuming a delivery. Modes `0`, `1`, `2`, `3` select default, ignore, handler and
-self-raise respectively. `SIGKILL` cannot be ignored or handled.
+self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `2`) without
+changing it, so a new image reads what it inherited across exec. `SIGKILL` cannot be ignored
+or handled.
 
 `runtime_proc.kill(pid, 0)` and `runtime_proc.kill_job(job, 0)` perform the POSIX
 null-signal probe on execution handles and job IDs: they validate the signal number
@@ -754,13 +871,55 @@ are not logical PIDs and therefore answer `-71` (`ESRCH`). `runtime_proc.signal(
 and `runtime_proc.default_signal(0)` continue to return `-28` (`EINVAL`). Every
 non-zero signal keeps its existing rules.
 
+### Signal mask
+
+Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
+changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), `set` and
+`old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
+mask is stored at `old` when it is not `0`. A `set` of `0` only reads the mask, whatever
+`how` is; otherwise an unknown `how` returns `-28` (`EINVAL`). Bits for invalid signal
+numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking for them is
+not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
+blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
+process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
+(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+(`ENOSYS`), as `signal` does.
+
+Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
+transition below is one compare-and-swap of one cell:
+
+- A signal sent while blocked becomes pending whatever its disposition, as on Linux, and
+  neither wakes the process nor ends it. Repeated sends while it is pending coalesce.
+- Changing a disposition to ignore discards the pending delivery, even while blocked.
+  Restoring the default discards it when that default ignores the signal (`SIGCHLD`,
+  `SIGCONT`, `SIGURG`, `SIGWINCH`) and keeps it when the default terminates. Changing
+  between a handler and a terminating default keeps it.
+- Unblocking a pending handled signal makes it deliverable; `signal(0, 0)` dequeues it.
+  Waffle's libc runs its handler before `sigprocmask` returns.
+- A terminating default ends the process only when one observation of the cell shows the
+  default disposition, the pending bit and no blocked bit. That same compare-and-swap
+  consumes the pending bit, so one delivery claims at most one outcome. Every path takes
+  it: a send, a disposition change, a mask change and the exec reset. A sender that saw a
+  claimable cell claims nothing if the cell changed before its compare-and-swap; it
+  retries against the new cell. The caller whose change unblocks it, or whose `signal`
+  call restores the default, ends there.
+- Only two paths end a process outside this rule, and both are forced exits rather than
+  deliveries: `SIGKILL`, which no disposition or mask can stop, and the explicit
+  `default_signal` import, with which a process applies a signal's default action to
+  itself.
+
+A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+Its cells are initialized once, when it is published; adoption by the supervisor takes them
+as they are, so a signal sent to the child after publication stays pending.
+
 Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 `SIGCONT` (18), `SIGURG` (23) and `SIGWINCH` (28), which leave a running process alive.
 Explicit handlers still receive these signals through the same pending-signal table.
 Restoring default disposition discards pending delivery for a default-ignored
 signal, but selects terminal default action for a pending terminating signal.
-`default_signal` applies the same default actions independently of registered
-handlers; ignored defaults return zero without revocation or terminal unwind.
+`default_signal` is a forced self-exit: it applies the same default actions independently of
+registered handlers and of the mask, outside the cell rule above; ignored defaults return
+zero without revocation or terminal unwind.
 An already-selected `SIGKILL` remains authoritative across all these paths.
 
 ### Stop polling
@@ -1325,6 +1484,8 @@ query.
 Consumers pin the exact runtime build in their dependency and lockfile. Host compatibility is a separate package-metadata check, not a comparison of package versions or build identities.
 
 The native-return execution-observation contract requires `waffleHostInterface` 2.
+The 88-byte length-checked extended filestat cutover (`fd_filestat_ext`, `path_filestat_ext`,
+removing the 80-byte `*_get_ext` imports) and `path_access` require `waffleHostInterface` 5.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -1458,6 +1619,110 @@ A missing descriptor right returns `ENOTCAPABLE`, errno 76. A pathname span outs
 returns `EFAULT`, errno 21. An invalid pathname returns `EINVAL`, errno 28. Unknown flag bits,
 an unfollowed final symlink, a target of an unsupported kind, or a filesystem adapter without mode
 mutation support returns `ENOTSUP`, errno 58.
+
+## Libc profile imports
+
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
+inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
+alone, and the process Worker loads the code that serves the profile only for a program that
+imports it. Threaded programs cannot import them yet (see
+[Threaded program imports](#threaded-program-imports)).
+
+```text
+runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
+runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
+  rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
+runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
+runtime_fs.fd_filestat_ext(fd: u32, buf_ptr: u32, buf_len: u32) -> errno
+runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
+  buf_ptr: u32, buf_len: u32) -> errno
+runtime_fs.path_access(dirfd: u32, path_ptr: u32, path_len: u32, amode: u32,
+  lookupflags: u32) -> errno
+runtime_fs.chdir(path_ptr: u32, path_len: u32) -> errno
+runtime_fs.fchdir(fd: u32) -> errno
+runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
+```
+
+The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
+and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the
+mask. A spawned child starts with its parent's mask at the moment of the spawn, and exec keeps
+it, including after a failed exec. A root process starts with `022`.
+
+`path_open_mode` and `path_create_directory_mode` are Preview 1's `path_open` and
+`path_create_directory` with a requested mode. The kernel sets the new inode's mode in the same
+operation, so no observer sees another mode and no second call needs the set-mode right:
+
+- the permission bits are `mode & 0777 & ~umask`;
+- a file never gets set-user-ID, set-group-ID or sticky bits from the request;
+- a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
+  together with the parent's group.
+
+An existing file keeps its mode. A creation through a dangling final symbolic link gives the
+target the requested mode. The open that creates a file gets the access it asked for whatever the
+new mode is; the kernel's one open decides whether it created the file, so an entry that appears
+or disappears during the call is either opened as an existing file or replaced by the caller's.
+
+Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
+directories, and the umask applies to them. A program linked without the profile therefore
+creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
+never more.
+
+The extended filestat is 88 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
+and a little-endian u64 512-byte block count. Preview 1's own record and its padding are
+unchanged. `fd_filestat_ext` and `path_filestat_ext` require `buf_len == 88`; any other length
+returns `EINVAL` without writing any destination byte.
+
+| Offset | Field    | Meaning                                                                                  |
+| ------ | -------- | ---------------------------------------------------------------------------------------- |
+| 0      | filestat | The Preview 1 record                                                                     |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set             |
+| 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
+| 72     | uid      | The inode's owner                                                                        |
+| 76     | gid      | The inode's group                                                                        |
+| 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
+
+Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
+regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
+stream or socket, reports flags zero and zero words. The rights, lookup flags and errors are those
+of `fd_filestat_get` and `path_filestat_get`.
+
+`path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
+pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with
+`RIGHT_PATH_FILESTAT_GET`; `amode` outside `0..7` or `lookupflags` outside `0..1` returns `EINVAL`.
+When the underlying filesystem does not implement `access`, `path_access` returns `ENOSYS`.
+Inside VFS, `F_OK` verifies existence and ancestor search permissions, and `R_OK`/`W_OK`/`X_OK`
+check the target inode's mode bits and resolved mount flags (`W_OK` on a read-only mount returns
+`EROFS`). Only when VFS returns `ENOENT` does the adapter check virtual `/etc/machine-id`
+(`F_OK`/`R_OK` allowed, `W_OK` returns `EROFS`, `X_OK` returns `EACCES`). On success, `dirfd`'s
+inheriting rights are checked (`RIGHT_FD_READDIR` for directories and `RIGHT_FD_READ` for
+non-directories on `R_OK`, `RIGHT_FD_WRITE` on `W_OK`, returning `EACCES` when absent). Because
+VFS runs before inheriting-rights attenuation, a read-only mount still reports `EROFS` even when
+`RIGHT_FD_WRITE` is absent.
+
+`chdir`, `fchdir` and `getcwd` manage the filesystem kernel's inode-pinned current working
+directory. `chdir` and `fchdir` require an open root (`/`) preopen carrying
+`RIGHT_PATH_FILESTAT_GET` (returning `ENOTCAPABLE` otherwise); `fchdir` also validates that `fd`
+is an open directory descriptor (`EBADF` / `ENOTDIR`). `getcwd` writes the reconstructed canonical
+UTF-8 path length into `used_ptr` (a little-endian u32), copies the path into `[buf_ptr, buf_ptr +
+length)` when `length <= capacity`, and returns `ERANGE` without writing buffer bytes when
+`capacity < length` (or `ENOENT` if the working directory has been unlinked). Relative Preview 1 and
+`runtime_fs` path calls carrying the reserved `dirfd = 0xfffffffe` (`AT_FDCWD`) resolve from the
+kernel working directory under the root (`/`) preopen's attenuated rights, failing with `EBADF`
+when no root preopen is open.
+
+## Threaded program imports
+
+A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
+import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
+signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
+`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
+`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
+
+The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
+Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
+the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
+`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
 
 ## Canonical path query
 

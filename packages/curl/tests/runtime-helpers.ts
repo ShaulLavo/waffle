@@ -1,10 +1,12 @@
 import { createRuntime, type Runtime } from "../../waffle/index.ts";
 import { DescriptorTable } from "../../waffle/core/descriptors.ts";
-import { PipeController, type PipeEndpoint } from "../../waffle/proc/pipes.ts";
+import { attachPipeController, type PipeEndpoint } from "../../waffle/proc/pipes.ts";
 import { createRuntimeTerminalCodec } from "../../waffle/browser/runtime-terminals.ts";
-import { createWorkerPipeCodec } from "../../waffle/proc/worker-pipes.ts";
+import { createWorkerPipeCodec, WorkerPipeHost } from "../../waffle/proc/worker-pipes.ts";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
+  workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../../waffle/proc/worker-client.ts";
@@ -71,6 +73,12 @@ export async function shell(runtime: Runtime) {
     processOwner: service.processOwner(transport.pid),
     postMessage: (message) => notices.push(message),
   });
+  const pipes = new WorkerPipeHost({
+    transport,
+    registry: workerProcessPipeRegistry(transport),
+    pipe: { capacity: 4096 },
+    notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
+  });
   const supervisor = await service.ready();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, transport.pid);
@@ -82,6 +90,7 @@ export async function shell(runtime: Runtime) {
     root: transport.pid,
     stdout,
     stderr,
+    createPipe: () => pipes.createPipe(),
     async spawn(
       executable: string,
       args: string[] = [],
@@ -116,12 +125,9 @@ export async function shell(runtime: Runtime) {
   };
 }
 
-export function pipe(pid: number) {
-  const controller = new PipeController({ capacity: 4096, relay: "manual" });
-  const reader = controller.retain(pid, "read");
-  const writer = controller.retain(pid, "write");
+export function pipe(owner: { createPipe(): readonly [PipeEndpoint, PipeEndpoint] }) {
+  const [reader, writer] = owner.createPipe();
   cleanups.push(
-    () => controller.dispose(),
     () => reader.close(),
     () => writer.close(),
   );
@@ -129,7 +135,10 @@ export function pipe(pid: number) {
     reader,
     writer,
     writerFor(process: number) {
-      const endpoint = controller.retain(process, "write");
+      const endpoint = attachPipeController(reader.handle(), { relay: "manual" }).retain(
+        process,
+        "write",
+      );
       cleanups.push(() => endpoint.close());
       return endpoint;
     },

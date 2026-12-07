@@ -1,12 +1,20 @@
 import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
+import { ECANCELED } from "../core/control/errno.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
-import { Int32ArrayConstructor, atomicsAdd, atomicsStore } from "../proc/intrinsics/core.js";
+import {
+  Int32ArrayConstructor,
+  atomicsAdd,
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsStore,
+} from "../proc/intrinsics/core.js";
 import {
   SharedArrayBufferConstructor,
+  atomicsWaitAsync,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
-import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
   DoorbellState,
@@ -14,22 +22,28 @@ import {
   LANE_TOTAL_BYTES,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
+  WORD_ATTACH_GENERATION,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_STATE,
+  WORD_TARGET_GENERATION,
+  maxAttachGeneration,
+  nextAttachGeneration,
   wakeLaneWaiters,
   wakeWatchWaiters,
 } from "./transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "./types.js";
 import { VfsWasiFileSystem } from "./wasi/adapter.js";
-import { posixToWasiErrno } from "./wasi/errno-map.js";
+export { wasiErrnoFromError as fsErrno } from "./wasi/errno-map.js";
 import { UnsupportedFormatError } from "./worker/protocol.js";
 
 export { UnsupportedFormatError };
 
 export const VFS_LANE_BYTES = LANE_TOTAL_BYTES;
+export const VFS_SLOT_TABLE_BYTES = slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS);
 export const VFS_PAGE_BYTES = 4096;
 
 export type VfsErrorCode =
@@ -69,12 +83,11 @@ export interface ReadFileOptions {
   readonly signal?: AbortSignal;
 }
 
-export type WriteFileMode = "replace" | "exclusive" | "create";
-
 export interface WriteFileOptions {
-  readonly mode?: WriteFileMode;
+  readonly mode?: number;
   readonly exclusive?: boolean;
   readonly durable?: boolean;
+  readonly ifContent?: Uint8Array;
 }
 
 export interface DurableWriteReceipt {
@@ -118,6 +131,7 @@ export interface VfsIdentity {
   readonly pid: number;
   readonly ownerEpoch: number;
   readonly sab: SharedArrayBuffer;
+  readonly slotTable: SharedArrayBuffer;
   readonly ownerStates: SharedArrayBuffer;
   readonly sections: SharedArrayBuffer;
   readonly revocations: readonly SharedArrayBuffer[];
@@ -134,14 +148,19 @@ export interface VfsIdentity {
  */
 export interface VfsConnection extends VfsIdentity {
   readonly port: MessagePort;
+  /** Monotonic attachment generation this connection waits for before publishing on the lane. */
+  readonly attachGeneration?: number;
 }
 
 const VFS_OWNER_STATE_SLOTS = 4096;
 
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
+/** Returns one fresh `VFS_SLOT_TABLE_BYTES` shared buffer for a context descriptor slot table. */
+export type SlotTableAllocator = () => SharedArrayBuffer;
 
-function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
+/** One idle lane serving `ownerEpoch`, from `allocateLane` or, without a ledger, fresh. */
+export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
   const sab = allocateLane ? allocateLane() : new SharedArrayBufferConstructor(LANE_TOTAL_BYTES);
   if (sharedArrayBufferByteLength(sab) !== LANE_TOTAL_BYTES)
     throw new RangeError("VFS lane has the wrong size");
@@ -150,7 +169,38 @@ function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: num
   atomicsStore(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
   atomicsStore(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
   atomicsStore(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  atomicsStore(ctrl, WORD_ATTACH_GENERATION, 0);
+  atomicsStore(ctrl, WORD_TARGET_GENERATION, 0);
+  atomicsStore(ctrl, WORD_PIN_DESC_ID, 0);
   return sab;
+}
+
+function initializeSlotTable(allocateSlotTable: SlotTableAllocator | undefined): SharedArrayBuffer {
+  const sab = allocateSlotTable
+    ? allocateSlotTable()
+    : new SharedArrayBufferConstructor(VFS_SLOT_TABLE_BYTES);
+  if (sharedArrayBufferByteLength(sab) !== VFS_SLOT_TABLE_BYTES) {
+    throw new RangeError("VFS slot table has the wrong size");
+  }
+  return sab;
+}
+
+/** Claim the next non-zero signed Int32 attachment generation before posting attach to the kernel. */
+export function beginLaneAttach(sab: SharedArrayBuffer): number {
+  const ctrl = new Int32ArrayConstructor(sab, 0, 64);
+  for (;;) {
+    const target = atomicsLoad(ctrl, WORD_TARGET_GENERATION);
+    const ack = atomicsLoad(ctrl, WORD_ATTACH_GENERATION);
+    const next = nextAttachGeneration(maxAttachGeneration(target, ack));
+    if (atomicsCompareExchange(ctrl, WORD_TARGET_GENERATION, target, next) === target) {
+      return next;
+    }
+  }
+}
+
+/** Latest attachment generation assigned to `sab`. */
+export function laneTargetGeneration(sab: SharedArrayBuffer): number {
+  return atomicsLoad(new Int32ArrayConstructor(sab, 0, 64), WORD_TARGET_GENERATION);
 }
 
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
@@ -177,11 +227,22 @@ export function allocateVfsIdentity(options: {
   readonly caller?: Partial<CallerContext>;
   /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
   readonly allocateLane?: LaneAllocator;
+  /** Supplies the 64 KiB shared slot table, e.g. from the runtime's shared-memory ledger. */
+  readonly allocateSlotTable?: SlotTableAllocator;
+  /** Releases a freshly allocated lane if `allocateSlotTable` throws before IDs are drawn. */
+  readonly releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void;
   /** A pid already drawn from `allocator`, such as one the process owner issued. */
   readonly pid?: number;
 }): VfsIdentity {
-  // Allocate before taking ids, so a refused reservation consumes nothing.
+  // Allocate both shared backings before taking ids, so a refused reservation consumes nothing.
   const sab = initializeLane(options.allocateLane, options.ownerEpoch);
+  let slotTable: SharedArrayBuffer;
+  try {
+    slotTable = initializeSlotTable(options.allocateSlotTable);
+  } catch (error) {
+    options.releaseLaneOnRollback?.(sab);
+    throw error;
+  }
   const counter = new Int32ArrayConstructor(options.allocator);
   const laneId = atomicsAdd(counter, 0, 1);
   const pid = options.pid ?? atomicsAdd(counter, 1, 1);
@@ -203,6 +264,7 @@ export function allocateVfsIdentity(options: {
     pid,
     ownerEpoch: options.ownerEpoch,
     sab,
+    slotTable,
     ownerStates,
     sections,
     revocations: [options.rootRevocation, ownRevocation],
@@ -214,14 +276,18 @@ export function allocateVfsIdentity(options: {
 
 /**
  * Mint an exec successor's `VfsIdentity` from its source's allocator, on the page. The page
- * passes its own reservation as `allocateLane`, so the lane is charged to the runtime ledger.
+ * passes its own reservations as `allocateLane` and `allocateSlotTable`, so both are charged.
  */
 export function createProcessVfsIdentity(
   parent: VfsIdentity,
   allocateLane?: LaneAllocator,
+  allocateSlotTable?: SlotTableAllocator,
+  releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void,
 ): VfsIdentity {
   return allocateVfsIdentity({
     ...(allocateLane ? { allocateLane } : {}),
+    ...(allocateSlotTable ? { allocateSlotTable } : {}),
+    ...(releaseLaneOnRollback ? { releaseLaneOnRollback } : {}),
     allocator: parent.allocator,
     ownerEpoch: parent.ownerEpoch,
     rootRevocation: parent.revocations[0]!,
@@ -240,9 +306,13 @@ export function createSpawnedVfsIdentity(
   pid: number,
   caller: CallerContext,
   allocateLane?: LaneAllocator,
+  allocateSlotTable?: SlotTableAllocator,
+  releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void,
 ): VfsIdentity {
   return allocateVfsIdentity({
     ...(allocateLane ? { allocateLane } : {}),
+    ...(allocateSlotTable ? { allocateSlotTable } : {}),
+    ...(releaseLaneOnRollback ? { releaseLaneOnRollback } : {}),
     allocator: template.allocator,
     ownerEpoch: template.ownerEpoch,
     rootRevocation: template.revocations[0]!,
@@ -267,6 +337,7 @@ export function createSiblingVfsIdentity(
     pid: parent.pid,
     ownerEpoch: parent.ownerEpoch,
     sab,
+    slotTable: parent.slotTable,
     ownerStates: parent.ownerStates,
     sections: parent.sections,
     revocations: parent.revocations,
@@ -339,15 +410,7 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
   for (;;) {
     const observed = Atomics.load(cells, 0);
     if (!observed || reaped()) return;
-    const waiting = (
-      Atomics as typeof Atomics & {
-        waitAsync(
-          array: Int32Array,
-          index: number,
-          value: number,
-        ): { async: boolean; value: string | Promise<string> };
-      }
-    ).waitAsync(cells, 0, observed);
+    const waiting = atomicsWaitAsync(cells, 0, observed);
     // A reap may notify between the check and registration without changing an abandoned
     // count. Recheck after registration and release that waiter too.
     if (reaped()) {
@@ -356,14 +419,6 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
     }
     if (waiting.async) await waiting.value;
   }
-}
-
-/** Convert any thrown error into a positive WASI Preview1 errno code. */
-export function fsErrno(error: unknown): number {
-  if (error instanceof FilesystemError) return error.errno;
-  if (isVfsErrnoError(error)) return posixToWasiErrno(error.errno);
-  if (error instanceof VfsErrnoError) return posixToWasiErrno(error.errno);
-  return 29; // WASI EIO
 }
 
 export function getVfsDescriptor(
@@ -387,13 +442,15 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   constructor(connection: VfsConnection) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
-      throw new FilesystemError(11, "Filesystem image was retired before it started");
+      throw new FilesystemError(ECANCELED, "Filesystem image was retired before it started");
     const guest = new VfsGuestClient({
       laneId: connection.laneId,
       sab: connection.sab,
       doorbellPort: connection.port,
       ownerEpoch: connection.ownerEpoch,
       caller: connection.caller,
+      attachGeneration: connection.attachGeneration,
+      slotTable: connection.slotTable,
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;

@@ -19,7 +19,7 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/network`        | Standalone net            | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types                                                                                                                                                  |
 | `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `claimTerminalAuthority` (returning `TerminalAuthority`), `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
 | `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs                                                                                    |
-| `@waffle-os/runtime/adapter/net`    | Network adapters & relay  | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
+| `@waffle-os/runtime/adapter/net`    | Network adapters          | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
 | `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | Node WASI descriptor bridge, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
 | `@waffle-os/runtime/workers/*`      | Non-Vite bundlers         | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`)                                                                                                                                |
 | `@waffle-os/runtime/tooling`        | Build scripts             | `wasiBuildConfiguration`, `stageProgram`, `verifyWasiGuest`, `stripWasmNames`                                                                                                                                                            |
@@ -65,9 +65,8 @@ The current request, cwd, descriptors and handle live on `ProcessRecord.image`; 
 
 `reserveSpawn` synchronously snapshots argv/env/cwd and retains descriptor bindings (including
 nonstandard fds); `start` asynchronously resolves the module and launches the worker. `spawn`
-combines them without waiting. `FirstSpawnStub` from `./proc/stub` reserves before returning and
-shares a single delayed activation promise. `ProcessIdentityAllocator` supplies monotonic ids in
-shared memory so a blocked guest can reserve its pid before the page imports the service.
+combines them without waiting. `ProcessIdentityAllocator` supplies monotonic ids in shared
+memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with
 `ENOENT` or `EACCES`, separate from ordinary exits. Process outcomes preserve typed startup
@@ -216,7 +215,7 @@ registration does not write, replace or remove filesystem entries. A small marke
 program loading still comes from the registered source or module, not the marker's contents.
 
 ```ts
-await runtime.filesystem.writeFile("/bin/bun", "registered executable\n");
+await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", { mode: 0o755 });
 const unregister = runtime.registerProgram("/bin/bun", {
   adapter: "bun:quickjs",
   module,
@@ -224,13 +223,16 @@ const unregister = runtime.registerProgram("/bin/bun", {
 });
 ```
 
-Pass `{ exclusive: true }` as the third argument when a host must create a file without
-clobbering an existing file or directory. The check and creation are one filesystem operation;
-existing paths reject with Waffle's `EEXIST` filesystem error. The older boolean third argument
-remains the append mode, and ordinary writes still replace existing files.
+Pass `{ exclusive: true, mode: 0o755 }` as the third argument when a host must create an
+executable file without clobbering an existing file or directory. The check and creation are one
+filesystem operation; existing paths reject with Waffle's `EEXIST` filesystem error. Ordinary
+writes default to mode `0o644` on creation and preserve existing mode and owner on overwrite.
 
 ```ts
-await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", { exclusive: true });
+await runtime.filesystem.writeFile("/bin/bun", "registered executable\n", {
+  exclusive: true,
+  mode: 0o755,
+});
 ```
 
 This makes filesystem inspection, a shell's `$PATH` search and process admission agree on the
@@ -584,6 +586,8 @@ a preview1 blocking stdin callback accidentally.
 ## Shared filesystem service
 
 `SharedFilesystem` owns the VFS kernel worker and exposes asynchronous page operations. The worker owns `VfsEngine`, the lane supervisor, dispatcher, and mounted drivers. Guest WASI calls use shared-memory lanes; the page uses the worker host client. The default root is tmpfs, with tmpfs at `/run`, procfs at `/proc`, and devfs at `/dev`.
+
+Each VFS identity has one lane, and a lane carries one guest client at a time. `connect(identity)` on an identity that is already connected replaces the previous connection: the kernel retires and interrupts the previous attachment, joins its in-flight kernel task, and only then acknowledges the replacement so the new guest cannot publish or ring the lane before handoff finishes. The caller must ensure the previous client is gone or terminated first: `VfsGuestClient.close()` closes only its doorbell port and does not cancel an async call still running in JavaScript, which shares the same lane memory and could observe the replacement's traffic. A request left parked in the kernel by the departed client is interrupted during handoff and receives no reply.
 
 Set `filesystem.storage` to `"indexeddb"` or `"opfs"` for a diskfs root, or to `"auto"` to select an available persistent backend. OPFS uses a separate I/O worker for synchronous access handles. Persistent workspaces use a cross-tab writer lease. See [Filesystem storage](vfs.md) and [Startup observation](runtime-startup.md).
 

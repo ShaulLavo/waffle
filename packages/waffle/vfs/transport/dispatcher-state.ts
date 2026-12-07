@@ -1,0 +1,230 @@
+import { Errno, VfsErrnoError } from "../errno.js";
+import type { CallerContext, OpenOptions } from "../types.js";
+import type { AuthorityServer } from "./authority-lane.js";
+import {
+  AUTHORITY_INCARNATION_MAX,
+  DoorbellState,
+  LANE_PAYLOAD_BYTES,
+  LaneState,
+  OpenFlagBit,
+  VfsOpcode,
+  WORD_ARG0_HI,
+  WORD_ARG0_LO,
+  WORD_ARG1_HI,
+  WORD_ARG1_LO,
+  WORD_ARG2_HI,
+  WORD_ARG2_LO,
+  WORD_AUX_LEN,
+  WORD_CANCEL,
+  WORD_DOORBELL_STATE,
+  WORD_FLAGS,
+  WORD_FRAME_LEN,
+  WORD_OPCODE,
+  WORD_PIN_DESC_ID,
+  WORD_REQUEST_INCARNATION,
+  WORD_STATE,
+  loadI64,
+  loadU64,
+  type LaneView,
+} from "./lane-layout.js";
+
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
+export interface RequestSnapshot {
+  readonly incarnation: number;
+  readonly opcode: number;
+  readonly flags: number;
+  readonly arg0: bigint;
+  readonly arg1: bigint;
+  readonly arg2: bigint;
+  readonly frameLen: number;
+  readonly auxLen: number;
+  readonly payload: Uint8Array;
+  readonly caller: CallerContext;
+}
+
+export interface AttachedLaneState {
+  readonly view: LaneView;
+  /** A guest's doorbell port. An authority lane has none: it is woken only through waitAsync. */
+  readonly port: MessagePort | undefined;
+  /** Set on an authority lane: it has no process binding and may only run authority opcodes. */
+  readonly authority: AuthorityServer | undefined;
+  readonly basePid: number;
+  readonly baseGeneration: bigint;
+  readonly baseContextKey: bigint;
+  pid: number;
+  processGeneration: bigint;
+  activeContextKey: bigint;
+  readonly attachGeneration: number;
+  lastIncarnation: number;
+  activeIncarnation: number;
+  active: boolean;
+  detached: boolean;
+  waitAsyncArmed: boolean;
+  frameWaiter: (() => void) | undefined;
+  frameExpectedState: number;
+  cancelController: AbortController | undefined;
+  unsubCancel: (() => void) | undefined;
+  unsubPin: (() => void) | undefined;
+  /** The request this lane is executing, joined before its detach is acknowledged. */
+  activeTask: Promise<void> | undefined;
+}
+
+/** Shared aggregate scratch byte budget across all lanes in one owner (Spec §10.3: 4 MiB). */
+export class ScratchByteBudget {
+  private used = 0;
+
+  constructor(readonly limitBytes: number) {}
+
+  get usedBytes(): number {
+    return this.used;
+  }
+
+  available(): number {
+    return Math.max(0, this.limitBytes - this.used);
+  }
+
+  reserve(bytes: number): void {
+    if (bytes <= 0) return;
+    if (this.used + bytes > this.limitBytes) {
+      throw new VfsErrnoError(
+        Errno.ENOMEM,
+        `Aggregate owner write scratch limit (${this.limitBytes} B) exceeded`,
+      );
+    }
+    this.used += bytes;
+  }
+
+  release(bytes: number): void {
+    if (bytes <= 0) return;
+    this.used = Math.max(0, this.used - bytes);
+  }
+}
+
+export function cloneCaller(caller: CallerContext): CallerContext {
+  return { ...caller, groups: Array.from(caller.groups ?? []) };
+}
+
+/** Credentials only: the umask is the kernel's live process state, which a lane never sets. */
+export function callersEqual(a: CallerContext, b: CallerContext): boolean {
+  if (a.uid !== b.uid || a.gid !== b.gid) return false;
+  const ag = a.groups ?? [];
+  const bg = b.groups ?? [];
+  if (ag.length !== bg.length) return false;
+  for (let i = 0; i < ag.length; i++) {
+    if (ag[i] !== bg[i]) return false;
+  }
+  return true;
+}
+
+function decodeOpenAccess(flags: number): OpenOptions["access"] {
+  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
+  const r = (flags & OpenFlagBit.READ) !== 0;
+  const w = (flags & OpenFlagBit.WRITE) !== 0;
+  if (r && w) return "readwrite";
+  if (w) return "write";
+  return "read";
+}
+
+export function decodeOpenOptions(flags: number, mode: number): OpenOptions {
+  return {
+    access: decodeOpenAccess(flags),
+    create: (flags & OpenFlagBit.CREATE) !== 0,
+    exclusive: (flags & OpenFlagBit.EXCLUSIVE) !== 0,
+    truncate: (flags & OpenFlagBit.TRUNCATE) !== 0,
+    append: (flags & OpenFlagBit.APPEND) !== 0,
+    noFollow: (flags & OpenFlagBit.NOFOLLOW) !== 0,
+    sync: (flags & OpenFlagBit.SYNC) !== 0,
+    directory: (flags & OpenFlagBit.DIRECTORY) !== 0,
+    mode: mode & 0o7777,
+  };
+}
+
+export function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
+  const ctrl = view.ctrl;
+  const incarnation = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
+  const opcode = Atomics.load(ctrl, WORD_OPCODE);
+  const flags = Atomics.load(ctrl, WORD_FLAGS);
+  const frameLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
+  const auxLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_AUX_LEN)));
+  const copyLen = Math.min(LANE_PAYLOAD_BYTES, Math.max(frameLen, frameLen + auxLen));
+  const isWriteOp =
+    opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE || opcode === VfsOpcode.APPEND_FD;
+  return {
+    incarnation,
+    opcode,
+    flags,
+    arg0: loadI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI),
+    arg1: loadI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI),
+    arg2: loadU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI),
+    frameLen,
+    auxLen,
+    // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
+    payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
+    caller,
+  };
+}
+
+export function idleLane(
+  view: LaneView,
+  port: MessagePort | undefined,
+  authority: AuthorityServer | undefined,
+  pid: number,
+  processGeneration: bigint,
+  contextKey = 0n,
+  attachGeneration = 0,
+): AttachedLaneState {
+  return {
+    view,
+    port,
+    authority,
+    basePid: pid,
+    baseGeneration: processGeneration,
+    baseContextKey: contextKey,
+    pid,
+    processGeneration,
+    activeContextKey: contextKey,
+    attachGeneration,
+    lastIncarnation: 0,
+    activeIncarnation: 0,
+    active: false,
+    detached: false,
+    waitAsyncArmed: false,
+    frameWaiter: undefined,
+    frameExpectedState: LaneState.IDLE,
+    cancelController: undefined,
+    unsubCancel: undefined,
+    unsubPin: undefined,
+    activeTask: undefined,
+  };
+}
+
+export function isValidRequestIncarnation(state: AttachedLaneState, incarnation: number): boolean {
+  if (incarnation < 1) return false;
+  if (incarnation > state.lastIncarnation) return true;
+  return (
+    state.authority !== undefined &&
+    state.lastIncarnation === AUTHORITY_INCARNATION_MAX &&
+    incarnation === 1
+  );
+}
+
+/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
+export function interruptRequest(state: AttachedLaneState): void {
+  state.cancelController?.abort();
+  const waiter = state.frameWaiter;
+  state.frameWaiter = undefined;
+  waiter?.();
+}
+
+/** Reset lane control words left by a retired attachment while preserving OWNER_LOST. */
+export function resetLaneControlForAttach(ctrl: Int32Array): void {
+  for (;;) {
+    const cur = Atomics.load(ctrl, WORD_STATE);
+    if (cur === LaneState.IDLE || cur === LaneState.OWNER_LOST) break;
+    if (Atomics.compareExchange(ctrl, WORD_STATE, cur, LaneState.IDLE) === cur) break;
+  }
+  Atomics.store(ctrl, WORD_CANCEL, 0);
+  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
+}

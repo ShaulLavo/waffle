@@ -72,7 +72,7 @@ test("inode modes preserve execute, group and other bits with one effective prin
   expect(fs.setMode(handle, -1)).toBe(28);
 });
 
-test("R1 directory names keep ordinary modes and sticky remains real inode policy", () => {
+test("directory names keep ordinary modes and sticky remains real inode policy", () => {
   const fs = newFs();
   const root = fs.preopen("/");
   for (const path of ["/tmp", "/bin"]) {
@@ -105,7 +105,9 @@ test("open handles retain access while namespace traversal enforces modes", () =
   expect(fs.permissions(handle)?.access).toBe(0);
   expect(fs.read(handle, [new Uint8Array(6)], 0)).toBe(6);
   expect(fs.write(handle, [new Uint8Array([1])], 0)).toBe(1);
-  expect(fs.resize(handle, 0, true)).toBe(2);
+  // Resizing, like writing, follows the open description's access, not the current mode.
+  expect(fs.resize(handle, 0, true)).toBe(0);
+  expect(fs.stat(handle).size).toBe(0);
   expect(fs.setMode(dir, 0o400)).toBe(0);
   expect(fs.resolve(root, "dir/file")).toBe(2);
   expect(fs.resolve(root, "missing")).toMatchObject({ node: undefined });
@@ -410,7 +412,7 @@ test("worker connections observe chmod and retain open-file access", async () =>
         permissions: { mode: 0, modeSupported: 0o777, access: 0, accessSupported: 6 },
         read: 6,
         write: 1,
-        resize: 2,
+        resize: 0,
         prior: Array.from(new TextEncoder().encode("secret")),
       });
     } finally {

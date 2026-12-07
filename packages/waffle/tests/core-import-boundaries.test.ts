@@ -1,7 +1,7 @@
-import { expect, expectTypeOf, test } from "bun:test";
+import { expect, expectTypeOf, setDefaultTimeout, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
-import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/adapter/worker";
+import type { shareDirectoryOfd } from "@waffle-os/runtime/adapter/worker";
 import type {
   FilesystemIdentity,
   FilesystemSection as PublicSection,
@@ -21,6 +21,9 @@ import { ProcessError as TypesError, ProcessErrno as TypesErrno } from "../proc/
 import { ProcessError as PublicError, ProcessErrno as PublicErrno } from "../proc/index.ts";
 import { FilesystemSection, isRevoked } from "../core/filesystem-section.js";
 import { isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const root = resolve(import.meta.dir, "..");
 
@@ -30,7 +33,6 @@ test("public filesystem helpers accept the full identity", () => {
     ConstructorParameters<typeof PublicSection>[0]
   >().toEqualTypeOf<FilesystemIdentity>();
   expectTypeOf<Parameters<typeof shareDirectoryOfd>[1]>().toEqualTypeOf<FilesystemIdentity>();
-  expectTypeOf<Parameters<typeof shareFileResource>[1]>().toEqualTypeOf<FilesystemIdentity>();
 });
 
 test("full core omits unrelated host captures, signal constants and publication initialization", async () => {

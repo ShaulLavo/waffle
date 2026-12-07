@@ -73,7 +73,7 @@ export async function installGitProgram(
 
 async function createScript(filesystem: Runtime["filesystem"], path: string, bytes: Uint8Array) {
   try {
-    await filesystem.writeFile(path, bytes, "exclusive");
+    await filesystem.writeFile(path, bytes, { exclusive: true, mode: 0o755 });
     return true;
   } catch (error) {
     if (!(error instanceof FilesystemError) || error.errno !== 20) throw error;

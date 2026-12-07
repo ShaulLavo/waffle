@@ -1,6 +1,6 @@
 import type { ProcessObservationTransfer } from "./observation.js";
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
-export { ProcessError, ProcessErrno } from "../core/control/errors.ts";
+export { ExitCompletionError, ProcessError, ProcessErrno } from "../core/control/errors.ts";
 import { objectFreeze, objectHasOwn } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 import type { ControlCells } from "./control.js";
@@ -142,11 +142,35 @@ export interface SpawnRequest {
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
   cgroup?: string;
+  /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
+  pgroup?: number;
+  /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
+  setsid?: boolean;
 }
 export type ExecRequest = Omit<
   SpawnRequest,
-  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup"
+  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup" | "pgroup" | "setsid"
 >;
+/** Owned copy of the POSIX spawn attributes; threads share their process's membership. */
+export function checkedSpawnAttributes(
+  request: Pick<SpawnRequest, "pgroup" | "setsid" | "processKind">,
+): Pick<SpawnRequest, "pgroup" | "setsid"> {
+  const pgroup = objectHasOwn(request, "pgroup") ? request.pgroup : undefined;
+  const setsid = objectHasOwn(request, "setsid") ? request.setsid : undefined;
+  const processKind = objectHasOwn(request, "processKind") ? request.processKind : undefined;
+  if (pgroup !== undefined && (!Number.isInteger(pgroup) || pgroup < 0 || pgroup > 0x7fffffff))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn process group");
+  if (setsid !== undefined && typeof setsid !== "boolean")
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn session attribute");
+  if (processKind === "thread" && (pgroup !== undefined || setsid))
+    throw new ProcessError(ProcessErrno.INVAL, "threads share their process's group");
+  if (setsid && pgroup !== undefined)
+    throw new ProcessError(ProcessErrno.PERM, "spawn cannot set both setsid and pgroup");
+  return {
+    ...(pgroup === undefined ? {} : { pgroup }),
+    ...(setsid ? { setsid } : {}),
+  };
+}
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {
   return worker !== null && typeof worker === "object" ? { worker: { ...worker } } : {};
@@ -212,6 +236,8 @@ export interface ProcessLifecycle {
 }
 export interface ProcessContext extends ProcessLifecycle {
   readonly execution?: import("./registry.js").AdapterExecution;
+  /** For a registered script: the interpreter admission selected, launched by built-in dispatch. */
+  readonly interpreter?: import("./registry.js").AdmittedInterpreter;
   readonly module: WebAssembly.Module;
   readonly adapter: string;
   readonly interruptible: boolean;

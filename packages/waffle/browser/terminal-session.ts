@@ -399,7 +399,10 @@ class Authority implements TerminalAuthority {
       } finally {
         request.executing = false;
       }
-      if (result.kind === "done") return finish(result.result, request.receipt);
+      if (result.kind === "done") {
+        await awaitTerminalSignals(this.session.flushSignals());
+        return finish(result.result, request.receipt);
+      }
       const waiting = atomicsWaitAsync(this.session.commonWake, 0, seen);
       if (waiting.async) await waiting.value;
     }
@@ -1280,6 +1283,15 @@ export function prepareTerminalDescendant<T>(options: {
     options.finish,
     options.check,
   );
+}
+
+async function awaitTerminalSignals(pending: Promise<void> | undefined): Promise<void> {
+  if (!pending) return;
+  try {
+    await pending;
+  } catch {
+    /* Owner faults are reported through the process broker, not terminal control. */
+  }
 }
 
 function controlResponse<T>(

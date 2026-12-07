@@ -20,11 +20,43 @@ env:
   BUN_VERSION: "1.4.4"
 
 jobs:
-  core:
-    name: Core and programs
+  artifacts:
+    name: Shared CI artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    outputs:
+      paths_outcome: ${{ steps.paths.outcome }}
+      selection_valid: ${{ steps.select.outputs.selection_valid }}
+      network_built: ${{ steps.network-artifact.outputs.cache-hit != 'true' }}
+      relay: ${{ steps.select.outputs.relay }}
+      relay_server: ${{ steps.select.outputs.relay_server }}
+      network: ${{ steps.select.outputs.network }}
+      browser: ${{ steps.select.outputs.browser }}
+      libc: ${{ steps.select.outputs.libc }}
+      git_browser: ${{ steps.select.outputs.git_browser }}
+      libc_or_browser: ${{ steps.select.outputs.libc_or_browser }}
+      browser_or_git: ${{ steps.select.outputs.browser_or_git }}
+      need_browser_wasi_sdk: ${{ steps.select.outputs.need_browser_wasi_sdk }}
+      programs: ${{ steps.select.outputs.programs }}
+      coreutils: ${{ steps.select.outputs.coreutils }}
+      checksums: ${{ steps.select.outputs.checksums }}
+      sed: ${{ steps.select.outputs.sed }}
+      findutils: ${{ steps.select.outputs.findutils }}
+      search: ${{ steps.select.outputs.search }}
+      xargs_or_echo: ${{ steps.select.outputs.xargs_or_echo }}
+      diffutils: ${{ steps.select.outputs.diffutils }}
+      gh: ${{ steps.select.outputs.gh }}
+      jq: ${{ steps.select.outputs.jq }}
+      curl: ${{ steps.select.outputs.curl }}
+      awk: ${{ steps.select.outputs.awk }}
+      tar: ${{ steps.select.outputs.tar }}
+      procps: ${{ steps.select.outputs.procps }}
+      any_program: ${{ steps.select.outputs.any_program }}
+      need_wasi_sdk: ${{ steps.select.outputs.need_wasi_sdk }}
+      need_optimizer: ${{ steps.select.outputs.need_optimizer }}
+      need_rust_wasip1: ${{ steps.select.outputs.need_rust_wasip1 }}
+      need_wasi_libc: ${{ steps.select.outputs.need_wasi_libc }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -33,6 +65,96 @@ jobs:
         with:
           base: ${{ github.ref }}
           filters: |
+            relay:
+              - ".github/workflows/ci.yml"
+              - ".github/workflows/threads-fixture.yml"
+              - ".github/workflows/relay-image.yml"
+              - ".github/workflows/release.yml"
+              - ".github/actions/release-downloads/**"
+              - ".github/actions/save-release-downloads/**"
+              - ".github/actions/setup-tools/**"
+              - ".github/actions/relay-cargo-cache/**"
+              - "tools/ci-*.ts"
+              - "packages/waffle/Cargo.toml"
+              - "packages/waffle/Cargo.lock"
+              - "packages/waffle/rust-toolchain.toml"
+              - "packages/waffle/network/**"
+              - "packages/waffle/tooling/build-network.ts"
+              - "packages/waffle/tooling/network-translator.ts"
+              - "packages/waffle/tooling/network-translator.test.ts"
+              - "packages/waffle/tooling/network-source-smoke.ts"
+              - "packages/waffle/tooling/network-translator/**"
+              - "packages/waffle/tooling/network-growth.ts"
+              - "packages/waffle/tooling/check-network-rust.ts"
+              - "packages/waffle/build.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/core/**"
+              - "packages/waffle/vfs/**"
+              - "packages/waffle/proc/**"
+              - "packages/waffle/interrupt/**"
+              - "packages/waffle/thread/**"
+              - "packages/waffle/memory/**"
+              - "packages/waffle/browser/**"
+              - "packages/waffle/group/**"
+              - "packages/waffle/link/**"
+              - "packages/waffle/runtime.ts"
+              - "packages/waffle/index.ts"
+              - "package.json"
+              - "packages/waffle/package.json"
+              - "bun.lock"
+              - "rust-toolchain.toml"
+              - "packages/waffle/scripts/build-thread-fixture.ts"
+              - "packages/waffle/scripts/threads-fixture-producer.test.ts"
+              - "packages/waffle/scripts/build-c-thread-fixture.ts"
+              - "packages/waffle/scripts/build-memory-group-fixture.ts"
+              - "packages/waffle/tooling/build-gpu-fixture.ts"
+              - "packages/waffle/scripts/test-browser.ts"
+              - "packages/waffle/scripts/browser-command.ts"
+              - "packages/waffle/scripts/browser-supervisor.ts"
+              - "packages/waffle/scripts/owned-command.ts"
+              - "packages/waffle-relay/src/**"
+              - "packages/waffle-relay/server/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
+              - "packages/waffle-relay/scripts/build-server.test.ts"
+              - "packages/waffle-relay/scripts/stage-server.ts"
+              - "packages/waffle-relay/tests/relay-image-workflow.test.ts"
+              - "packages/waffle-relay/LICENSE"
+              - "packages/waffle-relay/package.json"
+              - "packages/waffle/tests/**"
+              - "packages/waffle/testing/**"
+            relay_server:
+              - ".github/workflows/ci.yml"
+              - ".github/workflows/relay-image.yml"
+              - ".github/workflows/release.yml"
+              - ".github/actions/release-downloads/**"
+              - ".github/actions/save-release-downloads/**"
+              - ".github/actions/setup-tools/**"
+              - ".github/actions/relay-cargo-cache/**"
+              - "tools/ci-*.ts"
+              - "packages/waffle-relay/server/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
+              - "packages/waffle-relay/scripts/build-server.test.ts"
+              - "packages/waffle-relay/scripts/stage-server.ts"
+              - "packages/waffle-relay/tests/relay-image-workflow.test.ts"
+              - "packages/waffle-relay/LICENSE"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/src/tcp-*.ts"
+              - "packages/waffle-relay/src/index.ts"
+              - "packages/waffle-relay/src/node-websocket.ts"
+              - "packages/waffle/tests/network-*.ts"
+              - "packages/waffle-relay/src/token.ts"
+              - "packages/waffle/browser/net/**"
+              - "packages/waffle/tests/network-worker-peer.ts"
+              - "packages/waffle/Cargo.toml"
+              - "packages/waffle/Cargo.lock"
+              - "packages/waffle/rust-toolchain.toml"
+              - "packages/waffle/network/Cargo.toml"
+              - "packages/waffle/network/src/**"
+              - "packages/waffle/tooling/build-network.ts"
+              - "packages/waffle/tooling/network-translator.ts"
+              - "packages/waffle/tooling/network-translator/**"
+              - "packages/waffle/tooling/network-growth.ts"
             network:
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
@@ -80,6 +202,7 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "packages/program-support/**"
               - "packages/process-consumer/**"
               - "packages/findutils/**"
@@ -88,6 +211,9 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
@@ -109,10 +235,13 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "tools/program-build-tools.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -159,11 +288,16 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "tools/program-build-tools.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -186,6 +320,7 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "packages/process-consumer/**"
               - "packages/program-support/**"
               - "tools/program-build-tools.ts"
@@ -193,6 +328,10 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
@@ -212,11 +351,17 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "tools/program-build-tools.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
@@ -247,6 +392,7 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
+              - ".cargo/**"
               - "tools/**"
               - "scripts/**"
               - "packages/waffle/**"
@@ -261,9 +407,11 @@ jobs:
               - "packages/base/**"
               - "packages/python/**"
               - "packages/git/**"
+              - "docs/bun-patches.md"
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -276,6 +424,11 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -291,11 +444,13 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/gh/**"
             jq:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -308,6 +463,11 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
@@ -324,10 +484,12 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-package.ts"
+              - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
               - "packages/curl/**"
             awk:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -340,6 +502,10 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/program-notices.ts"
               - "tools/program-wasi-command.ts"
               - "tools/family-acceptance.ts"
@@ -349,6 +515,7 @@ jobs:
               - "packages/awk/**"
             tar:
               - ".github/workflows/ci.yml"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -361,6 +528,11 @@ jobs:
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
+              - "tools/staged-cache-primitives.ts"
+              - "tools/staged-cache-snapshot.ts"
+              - "tools/program-staged-cache*.ts"
+              - "tools/program-notices.ts"
+              - "tools/licenses/wasi-libc/**"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
@@ -421,9 +593,14 @@ jobs:
               - "packages/waffle/scripts/browser-command.ts"
               - "packages/waffle/scripts/browser-supervisor.ts"
               - "packages/waffle/scripts/owned-command.ts"
-              - "packages/waffle-relay/scripts/prepare-native.ts"
-              - "packages/waffle-relay/tests/prepare-native.test.ts"
               - "packages/waffle-relay/src/**"
+              - "packages/waffle-relay/server/src/**"
+              - "packages/waffle-relay/server/vendor/**"
+              - "packages/waffle-relay/server/Cargo.*"
+              - "packages/waffle-relay/server/rust-toolchain.toml"
+              - "packages/waffle-relay/server/.cargo/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
@@ -457,16 +634,38 @@ jobs:
               - "packages/waffle/tests/wasi-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
+              - "packages/waffle/tests/signal-libc.test.ts"
+              - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-browser-runner.ts"
+              - "packages/waffle/tests/libc-fixture-browser.ts"
+              - "packages/waffle/tests/libc-fixture-browser-runner.ts"
+              - "packages/waffle/tests/posix-modes-libc.test.ts"
+              - "packages/waffle/tests/posix-modes-runtime.ts"
+              - "packages/waffle/tests/posix-modes-browser-runner.ts"
+              - "packages/waffle/tests/process-groups-libc.test.ts"
+              - "packages/waffle/tests/isolated-page-runner.ts"
+              - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
-      - name: Resolve selected CI checks
+            git_browser:
+              - ".github/workflows/ci.yml"
+              - "packages/git/package.json"
+              - "packages/git/src/**"
+              - "packages/git/scripts/build-git.ts"
+              - "packages/git/scripts/patch-git-source.ts"
+              - "packages/git/scripts/test-git-six-browser.ts"
+              - "packages/git/tests/browser/**"
+      - name: Select CI checks and shared artifacts
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
           PATHS_OUTCOME: ${{ steps.paths.outcome }}
+          P_RELAY: ${{ steps.paths.outputs.relay }}
+          P_RELAY_SERVER: ${{ steps.paths.outputs.relay_server }}
           P_NETWORK: ${{ steps.paths.outputs.network }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
+          P_GIT_BROWSER: ${{ steps.paths.outputs.git_browser }}
           P_PROGRAMS: ${{ steps.paths.outputs.programs }}
           P_COREUTILS: ${{ steps.paths.outputs.coreutils }}
           P_CHECKSUMS: ${{ steps.paths.outputs.checksums }}
@@ -486,10 +685,17 @@ jobs:
           if [[ "$EVENT_NAME" == workflow_dispatch || "$PATHS_OUTCOME" != success ]]; then
             fallback=true
           fi
-          pick() { [[ "$fallback" == true || "$1" == true ]] && echo true || echo false; }
+          pick() { [[ "$fallback" == true || "$1" != false ]] && echo true || echo false; }
+          any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
+          relay=$(pick "$P_RELAY")
+          relay_server=$(pick "$P_RELAY_SERVER")
           network=$(pick "$P_NETWORK")
-          browser=$([[ "$fallback" == true || "$P_BROWSER" != false ]] && echo true || echo false)
+          browser=$(pick "$P_BROWSER")
           libc=$(pick "$P_LIBC")
+          git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" != false ]] && echo true || echo false)
+          libc_or_browser=$(any "$libc" "$browser")
+          browser_or_git=$(any "$browser" "$git_browser")
+          need_browser_wasi_sdk=$libc_or_browser
           programs=$(pick "$P_PROGRAMS")
           coreutils=$(pick "$P_COREUTILS")
           checksums=$(pick "$P_CHECKSUMS")
@@ -503,19 +709,23 @@ jobs:
           awk=$(pick "$P_AWK")
           tar=$(pick "$P_TAR")
           procps=$(pick "$P_PROCPS")
-          any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
-          libc_or_browser=$(any "$libc" "$browser")
           xargs_or_echo=$(any "$findutils" "$coreutils")
+          any_program=$(any "$programs" "$coreutils" "$checksums" "$sed" "$findutils" "$search" "$diffutils" "$gh" "$jq" "$curl" "$awk" "$tar" "$procps")
           need_wasi_sdk=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
-          need_wasmtime=false
           need_optimizer=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           need_rust_wasip1=$(any "$programs" "$search" "$sed" "$xargs_or_echo" "$checksums")
           need_wasi_libc=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$xargs_or_echo" "$checksums")
           {
+            echo "selection_valid=true"
+            echo "relay=$relay"
+            echo "relay_server=$relay_server"
             echo "network=$network"
             echo "browser=$browser"
             echo "libc=$libc"
+            echo "git_browser=$git_browser"
             echo "libc_or_browser=$libc_or_browser"
+            echo "browser_or_git=$browser_or_git"
+            echo "need_browser_wasi_sdk=$need_browser_wasi_sdk"
             echo "programs=$programs"
             echo "coreutils=$coreutils"
             echo "checksums=$checksums"
@@ -530,12 +740,124 @@ jobs:
             echo "awk=$awk"
             echo "tar=$tar"
             echo "procps=$procps"
+            echo "any_program=$any_program"
             echo "need_wasi_sdk=$need_wasi_sdk"
-            echo "need_wasmtime=$need_wasmtime"
             echo "need_optimizer=$need_optimizer"
             echo "need_rust_wasip1=$need_rust_wasip1"
             echo "need_wasi_libc=$need_wasi_libc"
           } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: network-artifact
+        with:
+          path: |
+            packages/waffle/browser/net/network.wasm
+            packages/waffle/browser/net/network.input-hash
+            packages/waffle/browser/net/network.sha256
+            packages/waffle/browser/net/network.buffer.js
+            packages/waffle/browser/net/network.buffer.sha256
+            packages/waffle/browser/net/network.growth.json
+          key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
+      # The staged binary depends only on these inputs, so a change elsewhere restores it instead
+      # of compiling, and a change with no relay consumers skips it even on a cache miss.
+      - uses: actions/cache@v4
+        id: binary-cache
+        if: steps.select.outputs.relay == 'true'
+        with:
+          path: ${{ runner.temp }}/relay-stage/x86_64-unknown-linux-musl
+          key: relay-binary-x86_64-musl-v1-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/Cargo.*', 'packages/waffle-relay/server/rust-toolchain.toml', 'packages/waffle-relay/server/.cargo/**', 'packages/waffle-relay/server/about.toml', 'packages/waffle-relay/server/licenses.hbs', 'packages/waffle-relay/LICENSE', 'packages/waffle-relay/scripts/build-server.ts', 'packages/waffle-relay/scripts/stage-server.ts', 'tools/ci-release-download.ts') }}
+      - uses: ./.github/actions/release-downloads
+        if: steps.network-artifact.outputs.cache-hit != 'true' || (steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true')
+      - uses: ./.github/actions/setup-tools
+        if: steps.network-artifact.outputs.cache-hit != 'true' || (steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true')
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Cache pinned network translator
+        if: steps.network-artifact.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        id: translator-cache
+        with:
+          path: .network-tools
+          key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
+      - name: Cache Rust toolchain and Cargo build inputs
+        if: steps.network-artifact.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        id: rust-cache
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/waffle/target
+          key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.network-artifact.outputs.cache-hit != 'true'
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+      - name: Build exact-input network artifact once
+        if: steps.network-artifact.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
+          WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
+        run: bun run --cwd packages/waffle build:network
+      - name: Upload the shared network artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-network-artifact
+          path: |
+            packages/waffle/browser/net/network.wasm
+            packages/waffle/browser/net/network.input-hash
+            packages/waffle/browser/net/network.sha256
+            packages/waffle/browser/net/network.buffer.js
+            packages/waffle/browser/net/network.buffer.sha256
+            packages/waffle/browser/net/network.growth.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: ./.github/actions/relay-cargo-cache
+        if: steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'
+        with:
+          targets: x86_64-musl-release
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl
+      - name: Build the relay binary on a cache miss
+        id: build
+        if: steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/relay-stage"
+          rm -rf "$out"
+          bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl
+          file "$out/x86_64-unknown-linux-musl/waffle-relay" | grep 'static'
+      - name: Upload the native relay fixture
+        if: steps.select.outputs.relay == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/relay-stage/x86_64-unknown-linux-musl
+          if-no-files-found: error
+          retention-days: 7
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+
+  core:
+    name: Core
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    outputs:
+      report_artifact: ${{ steps.standards-report-upload.outcome == 'success' && steps.standards-report-upload.outputs.artifact-id != '' && format('standards-report-{0}', github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:
@@ -564,26 +886,27 @@ jobs:
         continue-on-error: true
         working-directory: site
         run: bun run typecheck
-      - uses: actions/cache@v4
+      - name: Test the site Worker
+        id: site-test
+        if: steps.site-install.outcome == 'success'
+        continue-on-error: true
+        working-directory: site
+        run: bun run test
+      - name: Install shared network artifact
         id: network-artifact
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            packages/waffle/browser/net/network.wasm
-            packages/waffle/browser/net/network.input-hash
-            packages/waffle/browser/net/network.sha256
-            packages/waffle/browser/net/network.buffer.js
-            packages/waffle/browser/net/network.buffer.sha256
-            packages/waffle/browser/net/network.growth.json
-          key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
+          name: waffle-network-artifact
+          path: packages/waffle/browser/net
       - name: Cache pinned network translator
-        if: steps.network-artifact.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.network_built == 'true' || needs.artifacts.outputs.network == 'true'
         uses: actions/cache@v4
         id: translator-cache
         with:
           path: .network-tools
           key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
       - name: Cache Rust toolchain and Cargo build inputs
-        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.select.outputs.network == 'true'
+        if: needs.artifacts.outputs.network_built == 'true' || needs.artifacts.outputs.network == 'true'
         uses: actions/cache@v4
         id: rust-cache
         with:
@@ -595,19 +918,13 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.select.outputs.network == 'true'
+        if: needs.artifacts.outputs.network_built == 'true' || needs.artifacts.outputs.network == 'true'
         with:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
           components: clippy,rustfmt
-      - name: Build exact-input network artifact once
-        if: steps.network-artifact.outputs.cache-hit != 'true'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
-          WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
-        run: bun run --cwd packages/waffle build:network
       - name: Rust native, state and actual WASM tests
-        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.select.outputs.network == 'true'
+        if: needs.artifacts.outputs.network_built == 'true' || needs.artifacts.outputs.network == 'true'
         working-directory: packages/waffle
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
@@ -619,7 +936,7 @@ jobs:
           cargo clippy --release --all-targets --features module-tests --locked -- -D warnings
           cargo test --release -p waffle-tcp --features module-tests --locked -- --nocapture
       - name: Verify network compiler lifecycle and raw source installation
-        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.select.outputs.network == 'true'
+        if: needs.artifacts.outputs.network_built == 'true' || needs.artifacts.outputs.network == 'true'
         working-directory: packages/waffle
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
@@ -632,20 +949,9 @@ jobs:
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Cache standard native relay prebuild downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm/_prebuilds
-          key: ${{ runner.os }}-${{ runner.arch }}-relay-prebuild-v1-${{ hashFiles('bun.lock', 'packages/waffle-relay/package.json', 'packages/waffle-relay/scripts/prepare-native.ts', 'packages/waffle-relay/src/webtransport-integrity.ts') }}
-      - name: Prepare and verify the required native relay prebuild
-        run: bun packages/waffle-relay/scripts/prepare-native.ts
       - run: bun run prepare:package
       - name: Prepare the trusted Bun adapter without rerunning native install scripts
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
-      - name: Check native preparation tooling
-        run: |
-          packages/waffle/node_modules/.bin/oxlint --config packages/waffle/.oxlintrc.json --deny-warnings packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
-          packages/waffle/node_modules/.bin/oxfmt --check --config packages/waffle/.oxfmtrc.json packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
       - name: Select artifact size baseline
         id: artifact-size-base
         env:
@@ -715,23 +1021,103 @@ jobs:
           fi
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
-        run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-      - run: bun run --cwd packages/waffle quality
+        run: git fetch --no-tags origin "${{ github.base_ref }}"
+      - name: Provision standards native tools
+        run: bun tools/ci-standards-tools.ts structure-lint actionlint
+      - name: Record site typecheck in CI report
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          SITE_INSTALL: ${{ steps.site-install.outcome }}
+          SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          if [[ "$SITE_INSTALL" != success ]]; then
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status failed \
+              --summary "site install $SITE_INSTALL (typecheck skipped)" --exit-code 1 \
+              || echo "::warning::failed to record site-typecheck in standards report"
+          elif [[ "$SITE_TYPECHECK" == success ]]; then
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status pass \
+              --summary "astro check passed" --exit-code 0 \
+              || echo "::warning::failed to record site-typecheck in standards report"
+          else
+            node_modules/.bin/standards report record \
+              --gate site-typecheck --status failed \
+              --summary "astro check $SITE_TYPECHECK" --exit-code 1 \
+              || echo "::warning::failed to record site-typecheck in standards report"
+          fi
+      - env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: bun run --cwd packages/waffle quality
+      - name: Check GitHub workflows
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: node_modules/.bin/standards actionlint
+      - name: Code quality
+        id: codequality
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BASE_SHA: ${{ github.event.before }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          bun tools/ci-standards-tools.ts cccc
+          args=(codequality --report-dir "$RUNNER_TEMP/codequality-report")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$PR_BASE_REF" ]]; then
+            args+=(--base "refs/remotes/origin/$PR_BASE_REF")
+          elif [[ "$GITHUB_EVENT_NAME" == push && -n "$PUSH_BASE_SHA" && ! "$PUSH_BASE_SHA" =~ ^0+$ ]]; then
+            args+=(--base "$PUSH_BASE_SHA")
+          fi
+          node_modules/.bin/standards "${args[@]}" > /dev/null
+      - name: Upload code quality report
+        if: always() && steps.codequality.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: codequality-report
+          path: ${{ runner.temp }}/codequality-report/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Install native relay fixture
+        if: needs.artifacts.outputs.relay == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/waffle-relay-fixture
+      - name: Make the relay fixture executable
+        if: needs.artifacts.outputs.relay == 'true'
+        run: |
+          binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
+          chmod +x "$binary"
+          echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run relay:check
+      - name: Check the relay ledger and harness
+        working-directory: packages/waffle-relay
+        run: bun conformance/run.ts --no-build -- bun test --timeout 300000 conformance/meta
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
-      # One apt setup for this job: strace for the root collector's death tests, which trace their
-      # child as production does, and awk's build tools when awk is selected.
+      # strace for the root collector's death tests, which trace their child as production does.
       - uses: ./.github/actions/ubuntu-main-archive
       - name: Install apt packages
-        env:
-          AWK_SELECTED: ${{ steps.select.outputs.awk }}
-        run: |
-          packages=(strace)
-          if [[ "$AWK_SELECTED" == "true" ]]; then packages+=(bison ninja-build); fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace
       # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
-      - run: bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci
+      - name: Run package tests
+        env:
+          RELAY_SELECTED: ${{ needs.artifacts.outputs.relay }}
+        run: |
+          args=(./tests --parallel=4)
+          if [[ "$RELAY_SELECTED" != true ]]; then
+            args+=(
+              --path-ignore-patterns '**/network-relay-runner.test.ts'
+              --path-ignore-patterns '**/network-safari-websocket.test.ts'
+            )
+          fi
+          bun packages/waffle/tooling/test-stall/reporter.ts "${args[@]}" && bun run test:ci
       - run: bun run pack
       - uses: actions/upload-artifact@v4
         with:
@@ -744,15 +1130,79 @@ jobs:
           TMPDIR: ${{ runner.temp }}
       - run: test -z "$(git ls-files packages/waffle/dist)"
 
+      - name: Require successful site checks
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+        env:
+          SITE_BUILD: ${{ steps.site-build.outcome }}
+          SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
+          SITE_TEST: ${{ steps.site-test.outcome }}
+        run: |
+          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success || "$SITE_TEST" != success ]]; then
+            echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
+            exit 1
+          fi
+      - name: Upload standards report records
+        id: standards-report-upload
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: standards-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/standards-report/
+          if-no-files-found: ignore
+          retention-days: 1
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+
+  programs:
+    name: Programs
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    # Hang cap, not a speed target: the full program suite takes up to ~25 minutes with warm caches.
+    timeout-minutes: 45
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.any_program == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/release-downloads
+      - uses: ./.github/actions/setup-tools
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          node-version: "26.12.1"
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - name: Install shared network artifact
+        id: network-artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-network-artifact
+          path: packages/waffle/browser/net
+      - name: Verify exact-input network artifact before installation
+        run: |
+          bun run --cwd packages/waffle tooling/build-network.ts --verify
+          echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run prepare:package
+      - name: Prepare the trusted Bun adapter without rerunning native install scripts
+        run: bun run --cwd packages/git/node_modules/bun-wasm prepare
+      - uses: ./.github/actions/ubuntu-main-archive
+        if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'
+      - name: Install awk build tools
+        if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
+
       # Shared native toolchains, restored at most once per run.
       - uses: actions/cache@v4
         id: sdk
-        if: steps.select.outputs.need_wasi_sdk == 'true'
+        if: needs.artifacts.outputs.need_wasi_sdk == 'true'
         with:
           path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
       - name: Install pinned wasi-sdk 34
-        if: steps.select.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -760,24 +1210,11 @@ jobs:
           printf '%s  %s\n' b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 wasi-sdk.tar.gz | sha256sum --check --status
           tar -xzf wasi-sdk.tar.gz
           rm wasi-sdk.tar.gz
-      - uses: actions/cache@v4
-        id: wasmtime
-        if: steps.select.outputs.need_wasmtime == 'true'
-        with:
-          path: ~/downloader/bin/wasmtime
-          key: ${{ runner.os }}-wasmtime-49.0.3
-      - uses: ./.github/actions/setup-wasmtime
-        if: steps.select.outputs.need_wasmtime == 'true' && steps.wasmtime.outputs.cache-hit != 'true'
-      - name: Add cached Wasmtime to PATH
-        if: steps.select.outputs.need_wasmtime == 'true'
-        run: |
-          echo "$HOME/downloader/bin" >> "$GITHUB_PATH"
-          "$HOME/downloader/bin/wasmtime" --version
       - uses: ./.github/actions/program-optimizer
-        if: steps.select.outputs.need_optimizer == 'true'
+        if: needs.artifacts.outputs.need_optimizer == 'true'
       - name: Cache shared Rust toolchain and Cargo downloads
         id: shared-rust-cache
-        if: steps.select.outputs.need_rust_wasip1 == 'true'
+        if: needs.artifacts.outputs.need_rust_wasip1 == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -791,14 +1228,14 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.need_rust_wasip1 == 'true'
+        if: needs.artifacts.outputs.need_rust_wasip1 == 'true'
         with:
           toolchain: 1.98.1
           targets: wasm32-wasip1
           components: rustfmt
       - name: Cache singular patched libc for guest programs
         id: wasi-libc-cache
-        if: steps.select.outputs.need_wasi_libc == 'true'
+        if: needs.artifacts.outputs.need_wasi_libc == 'true'
         uses: actions/cache@v4
         with:
           path: .build/wasi-libc
@@ -806,23 +1243,40 @@ jobs:
 
       # Programs checks (each gated by its exact path filter).
       - name: Fetch locked Cargo sources for selected program checks
-        if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.coreutils == 'true' || needs.artifacts.outputs.checksums == 'true'
         run: cargo fetch --locked
       - uses: ./.github/actions/program-source-archive-fixtures
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
       - name: Fetch locked Cargo sources for release-gate program checks
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         run: |
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
           node packages/ripgrep/scripts/build-rg.ts --prepare-only
           cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml
       - name: Fetch locked Cargo sources for coreutils utilities
-        if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.coreutils == 'true'
         run: |
           node packages/coreutils/scripts/prepare-utilities-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
+      - name: Compute exact-input coreutils staged cache key
+        if: needs.artifacts.outputs.coreutils == 'true'
+        id: coreutils-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun packages/coreutils/scripts/staged-cache-key.ts)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true'
+        id: coreutils-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/coreutils-staged
+          key: ${{ steps.coreutils-staged-key.outputs.key }}
       - uses: actions/cache@v4
-        if: steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: checksum-cache
         with:
           path: |
@@ -832,47 +1286,46 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
       - name: Discard a generated source restored from a different checksum recipe
-        if: (steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true') && steps.checksum-cache.outputs.cache-hit != 'true'
+        if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.checksum-cache.outputs.cache-hit != 'true'
         run: rm -rf packages/coreutils/.sources/checksums
       - name: Fetch locked Cargo sources for coreutils checksums
-        if: steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'
         run: |
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
       - name: Cache programs Cargo target
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         uses: actions/cache@v4
         with:
           path: target
           key: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('packages/**/*.rs', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: ./.github/actions/rust-build-cache
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
       - name: Run shared program checks
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         run: |
           bun run programs:check
           bun run --cwd packages/git test:unit
           bun run --cwd packages/waffle tsc -p ../../scripts/tsconfig.json
-          bun run programs:tools
-          bun test scripts/program-release.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
+          bun run programs:tools -- scripts/program-release.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
           bun run programs:routes
           bun run programs:source
       - name: Record exact GNU date source and native compiler identity
-        if: steps.select.outputs.programs == 'true' && steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         id: gnu-date-identity
         run: |
           set -euo pipefail
           identity=$(node packages/coreutils/scripts/build-native-date-oracle.ts --identity)
           printf 'identity=%s\n' "$identity" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.programs == 'true' && steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         id: gnu-date-native
         with:
           path: .build/gnu-date-native-oracle
           key: ${{ runner.os }}-${{ runner.arch }}-gnu-date-9.12-v1-${{ steps.gnu-date-identity.outputs.identity }}
       - name: Build or verify only the pinned GNU date native oracle
-        if: steps.select.outputs.programs == 'true' && steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         env:
           GNU_DATE_ORACLE_ROOT: ${{ github.workspace }}/.build/gnu-date-native-oracle
           GNU_DATE_ORACLE_SCRATCH_ROOT: ${{ runner.temp }}
@@ -884,23 +1337,23 @@ jobs:
           printf 'GNU_DATE=%s/date\n' "$GNU_DATE_ORACLE_ROOT" >> "$GITHUB_ENV"
           printf 'GNU_DATE_ORACLE_ROOT=%s\n' "$GNU_DATE_ORACLE_ROOT" >> "$GITHUB_ENV"
       - name: Verify date source against the pinned native GNU oracle
-        if: steps.select.outputs.programs == 'true' && steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         run: node --disable-warning=ExperimentalWarning --test packages/coreutils/scripts/date-source.test.ts
       - name: Run python and Rust program unit checks
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         run: |
           bun run --cwd packages/python test:composition
           bun run --cwd packages/python test:build
           bun run --cwd packages/python test:unit
           cargo fmt --all -- --check
       - name: Run native Rust program tests
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         run: |
           bash scripts/with-build-cache.sh cargo test --locked -p waffle-program-support -p waffle-process-consumer -p waffle-coreutils -p waffle-cut -p waffle-tr -p waffle-wc -p waffle-findutils-source -p upstream-xargs -p waffle-echo -p waffle-date
           node packages/coreutils/scripts/prepare-utilities-source.ts
           bash scripts/with-build-cache.sh cargo test --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml
       - name: Verify the cached WASI root preopen
-        if: steps.select.outputs.programs == 'true'
+        if: needs.artifacts.outputs.programs == 'true'
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: node ../../scripts/program-support-wasi-runner.ts
           RUSTFLAGS: -C link-arg=--max-memory=268435456 -C link-arg=--demangle
@@ -908,27 +1361,27 @@ jobs:
 
       # procps
       - name: Run procps checks
-        if: steps.select.outputs.procps == 'true'
+        if: needs.artifacts.outputs.procps == 'true'
         run: |
           ln -sfn "$GITHUB_WORKSPACE/packages/waffle/node_modules/@types" packages/procps/node_modules/@types
           PATH="$GITHUB_WORKSPACE/packages/waffle/node_modules/.bin:$PATH" bun run programs:procps
       - name: Lint procps
-        if: steps.select.outputs.procps == 'true'
+        if: needs.artifacts.outputs.procps == 'true'
         working-directory: packages/procps
-        run: ../waffle/node_modules/.bin/oxlint --config ../waffle/.oxlintrc.json --deny-warnings --report-unused-disable-directives src tests scripts
+        run: ../../node_modules/.bin/standards oxlint src tests scripts
       - name: Check procps formatting
-        if: steps.select.outputs.procps == 'true'
+        if: needs.artifacts.outputs.procps == 'true'
         working-directory: packages/procps
         run: ../waffle/node_modules/.bin/oxfmt --check --config ../waffle/.oxfmtrc.json src tests scripts docs provenance package.json tsconfig.json
 
       # gh
       - name: Run gh checks
-        if: steps.select.outputs.gh == 'true'
+        if: needs.artifacts.outputs.gh == 'true'
         run: bun run programs:gh
 
       # curl
       - name: Record the actual hosted runner image for native curl cache isolation
-        if: steps.select.outputs.curl == 'true'
+        if: needs.artifacts.outputs.curl == 'true'
         id: curl-image
         run: |
           test -n "$ImageOS"
@@ -936,39 +1389,64 @@ jobs:
           printf 'identity=%s-%s\n' "$ImageOS" "$ImageVersion" >> "$GITHUB_OUTPUT"
           printf 'NATIVE_CURL_CACHE=%s/curl-native-cache\nCURL_NATIVE_SCRATCH_ROOT=%s/curl-native-scratch\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Compute native curl oracle source, recipe and compiler identity
-        if: steps.select.outputs.curl == 'true'
+        if: needs.artifacts.outputs.curl == 'true'
         id: curl-native-key
         run: bun packages/curl/scripts/native-oracle.ts key
       - uses: actions/cache/restore@v4
-        if: steps.select.outputs.curl == 'true'
+        if: needs.artifacts.outputs.curl == 'true'
         id: curl-native
         with:
           path: ${{ steps.curl-native-key.outputs.directory }}
           key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - name: Provision native curl oracle
-        if: steps.select.outputs.curl == 'true'
+        if: needs.artifacts.outputs.curl == 'true'
         run: bun packages/curl/scripts/native-oracle.ts provision
       - name: Run curl gate
-        if: steps.select.outputs.curl == 'true'
+        if: needs.artifacts.outputs.curl == 'true'
         run: bun run programs:curl
-      - name: Save only a validated curl oracle after the curl gate passes
-        if: steps.select.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.curl-native-key.outputs.directory }}
-          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
       - name: Remove native curl build scratch
-        if: always() && steps.select.outputs.curl == 'true'
+        if: always() && needs.artifacts.outputs.curl == 'true'
         env:
           CURL_NATIVE_SCRATCH_ROOT: ${{ runner.temp }}/curl-native-scratch
         run: |
           bun -e 'import { rmSync } from "node:fs"; const p=process.env.CURL_NATIVE_SCRATCH_ROOT; if (!p || p !== `${process.env.RUNNER_TEMP}/curl-native-scratch`) throw Error("Unexpected scratch path"); rmSync(p, { recursive: true, force: true });'
 
+      # grep and ripgrep
+      - name: Compute exact-input ripgrep staged cache key
+        if: needs.artifacts.outputs.search == 'true'
+        id: ripgrep-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts ripgrep)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged ripgrep snapshot
+        if: needs.artifacts.outputs.search == 'true'
+        id: ripgrep-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/ripgrep
+          key: ${{ steps.ripgrep-staged-key.outputs.key }}
+      - name: Verify and restore staged ripgrep snapshot
+        if: needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node tools/program-staged-cache.ts restore ripgrep "$RUNNER_TEMP/program-staged/ripgrep"
+      - name: Build ripgrep
+        if: needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/ripgrep build
+          node tools/program-staged-cache.ts populate ripgrep "$RUNNER_TEMP/program-staged/ripgrep"
       - name: Build and qualify grep and ripgrep
-        if: steps.select.outputs.search == 'true'
+        if: needs.artifacts.outputs.search == 'true'
         run: |
           bun run programs:grep
-          bun run --cwd packages/ripgrep build
+          node packages/ripgrep/scripts/build-rg.ts --notices
           bun run --cwd packages/ripgrep test:wasi
           pack_output=$(bun run --cwd packages/ripgrep pack)
           printf '%s\n' "$pack_output"
@@ -981,8 +1459,25 @@ jobs:
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
 
       # sed
+      - name: Compute exact-input sed staged cache key
+        if: needs.artifacts.outputs.sed == 'true'
+        id: sed-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts sed)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged sed snapshot
+        if: needs.artifacts.outputs.sed == 'true'
+        id: sed-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/sed
+          key: ${{ steps.sed-staged-key.outputs.key }}
       - name: Cache sed build outputs
-        if: steps.select.outputs.sed == 'true'
+        if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'
         id: sed-cache
         uses: actions/cache@v4
         with:
@@ -991,31 +1486,100 @@ jobs:
             .build/program-locales
           key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-
+      - name: Verify and restore staged sed snapshot
+        if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node tools/program-staged-cache.ts restore sed "$RUNNER_TEMP/program-staged/sed"
+      - name: Build sed
+        if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: |
+          bun run --cwd packages/sed build
+          node tools/program-staged-cache.ts populate sed "$RUNNER_TEMP/program-staged/sed"
       - name: Build and qualify sed
-        if: steps.select.outputs.sed == 'true'
+        if: needs.artifacts.outputs.sed == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
-          bun run --cwd packages/sed prepare:package
+          bun run --cwd packages/sed notices
           pack_output=$(bun run --cwd packages/sed pack)
           printf '%s\n' "$pack_output"
           SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi
 
       # awk
-      - name: Build and qualify only awk
-        if: steps.select.outputs.awk == 'true'
-        run: bun run programs:awk
+      - name: Compute exact-input awk staged cache key
+        if: needs.artifacts.outputs.awk == 'true'
+        id: awk-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts awk)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged awk snapshot
+        if: needs.artifacts.outputs.awk == 'true'
+        id: awk-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/awk
+          key: ${{ steps.awk-staged-key.outputs.key }}
+      - name: Verify and restore staged awk snapshot
+        if: needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node tools/program-staged-cache.ts restore awk "$RUNNER_TEMP/program-staged/awk"
+      - name: Build awk
+        if: needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           AWK_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/awk prepare:package
+          node tools/program-staged-cache.ts populate awk "$RUNNER_TEMP/program-staged/awk"
+      - name: Build and qualify only awk
+        if: needs.artifacts.outputs.awk == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          AWK_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          node packages/awk/scripts/notices.ts
+          bun run --cwd packages/awk test:source
+          bun run --cwd packages/awk test:oracle
+          bun run --cwd packages/awk test:wasm
+          bun run --cwd packages/awk test:wasi
+          bun run --cwd packages/awk typecheck
+          bun run --cwd packages/awk pack
 
       # diffutils
+      - name: Compute exact-input diffutils staged cache key
+        if: needs.artifacts.outputs.diffutils == 'true'
+        id: diffutils-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts diffutils)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged diffutils snapshot
+        if: needs.artifacts.outputs.diffutils == 'true'
+        id: diffutils-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/diffutils
+          key: ${{ steps.diffutils-staged-key.outputs.key }}
       - name: Record native compiler identity
-        if: steps.select.outputs.diffutils == 'true'
+        if: needs.artifacts.outputs.diffutils == 'true'
         id: native-compiler
         run: |
           set -eu
@@ -1028,18 +1592,18 @@ jobs:
           printf 'identity=%s\n' "$identity" >> "$GITHUB_OUTPUT"
           printf 'native compiler identity: %s\n' "$identity"
       - uses: actions/cache@v4
-        if: steps.select.outputs.diffutils == 'true'
+        if: needs.artifacts.outputs.diffutils == 'true'
         id: native-oracle
         with:
           path: .build/diffutils-native-oracle
           key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-native-oracle-v1-gnu-3.12-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/scripts/build-native-oracle.ts') }}-${{ steps.native-compiler.outputs.identity }}
       - name: Build or verify native GNU diffutils oracle
-        if: steps.select.outputs.diffutils == 'true'
+        if: needs.artifacts.outputs.diffutils == 'true'
         run: bun run --cwd packages/diffutils native-oracle
         env:
           NATIVE_ORACLE_COMPILER_IDENTITY: ${{ steps.native-compiler.outputs.identity }}
       - uses: actions/cache@v4
-        if: steps.select.outputs.diffutils == 'true'
+        if: needs.artifacts.outputs.diffutils == 'true' && steps.diffutils-staged.outputs.cache-hit != 'true'
         id: diffutils-cache
         with:
           path: |
@@ -1048,14 +1612,32 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/patches/**', 'packages/diffutils/scripts/**', 'packages/diffutils/src/**', 'packages/diffutils/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-
       - name: Check program types before diffutils when programs did not run
-        if: steps.select.outputs.diffutils == 'true' && steps.select.outputs.programs != 'true'
+        if: needs.artifacts.outputs.diffutils == 'true' && needs.artifacts.outputs.programs != 'true'
         run: bun run programs:check
-      - name: Build and test diffutils
-        if: steps.select.outputs.diffutils == 'true'
+      - name: Verify and restore staged diffutils snapshot
+        if: needs.artifacts.outputs.diffutils == 'true' && steps.diffutils-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node tools/program-staged-cache.ts restore diffutils "$RUNNER_TEMP/program-staged/diffutils"
+      - name: Build diffutils
+        if: needs.artifacts.outputs.diffutils == 'true' && steps.diffutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: |
           cmake --version
           ninja --version
-          bun run programs:diffutils
+          bun run --cwd packages/diffutils prepare:package
+          node tools/program-staged-cache.ts populate diffutils "$RUNNER_TEMP/program-staged/diffutils"
+      - name: Build and test diffutils
+        if: needs.artifacts.outputs.diffutils == 'true'
+        run: |
+          bun run --cwd packages/diffutils notices
+          bun run --cwd packages/diffutils test:source
+          bun run --cwd packages/diffutils test
+          bun run --cwd packages/diffutils test:wasi
+          bun run --cwd packages/diffutils typecheck
+          bun run --cwd packages/diffutils pack
         env:
           GNU_DIFF: ${{ github.workspace }}/.build/diffutils-native-oracle/diff
           GNU_CMP: ${{ github.workspace }}/.build/diffutils-native-oracle/cmp
@@ -1063,21 +1645,38 @@ jobs:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
 
       # jq
+      - name: Compute exact-input jq staged cache key
+        if: needs.artifacts.outputs.jq == 'true'
+        id: jq-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts jq)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged jq snapshot
+        if: needs.artifacts.outputs.jq == 'true'
+        id: jq-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/jq
+          key: ${{ steps.jq-staged-key.outputs.key }}
       - uses: actions/cache@v4
-        if: steps.select.outputs.jq == 'true'
+        if: needs.artifacts.outputs.jq == 'true'
         id: jq-cache
         with:
           path: packages/jq/.sources
           key: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-${{ hashFiles('bun.lock', 'packages/jq/sources.lock.json', 'packages/jq/LICENSE.jq', 'packages/jq/licenses/**', 'packages/jq/scripts/**', 'packages/jq/src/**', 'packages/jq/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/program-wasi-command.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-
       - uses: actions/cache@v4
-        if: steps.select.outputs.jq == 'true'
+        if: needs.artifacts.outputs.jq == 'true'
         id: jq-native
         with:
           path: ${{ runner.temp }}/jq-native
           key: ${{ runner.os }}-${{ runner.arch }}-jq-native-1.8.2-x86_64-b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
       - name: Download pinned jq native oracle
-        if: steps.select.outputs.jq == 'true' && steps.jq-native.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.jq == 'true' && steps.jq-native.outputs.cache-hit != 'true'
         env:
           JQ_NATIVE_DIR: ${{ runner.temp }}/jq-native
           JQ_NATIVE_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
@@ -1085,10 +1684,28 @@ jobs:
           mkdir -p "$JQ_NATIVE_DIR"
           node "$GITHUB_WORKSPACE/tools/ci-release-download.ts" "$JQ_NATIVE_URL" "$JQ_NATIVE_DIR/jq"
       - name: Check program types before jq when not already checked
-        if: steps.select.outputs.jq == 'true' && steps.select.outputs.programs != 'true' && steps.select.outputs.diffutils != 'true'
+        if: needs.artifacts.outputs.jq == 'true' && needs.artifacts.outputs.programs != 'true' && needs.artifacts.outputs.diffutils != 'true'
         run: bun run programs:check
+      - name: Verify and restore staged jq snapshot
+        if: needs.artifacts.outputs.jq == 'true' && steps.jq-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          node tools/program-staged-cache.ts restore jq "$RUNNER_TEMP/program-staged/jq"
+          node packages/jq/scripts/build-jq.ts --prepare
+      - name: Build jq
+        if: needs.artifacts.outputs.jq == 'true' && steps.jq-staged.outputs.cache-hit != 'true'
+        env:
+          JQ_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          cmake --version
+          ninja --version
+          bun run --cwd packages/jq prepare:package
+          node tools/program-staged-cache.ts populate jq "$RUNNER_TEMP/program-staged/jq"
       - name: Verify pinned jq native oracle and run jq checks
-        if: steps.select.outputs.jq == 'true'
+        if: needs.artifacts.outputs.jq == 'true'
         env:
           JQ_NATIVE_DIR: ${{ runner.temp }}/jq-native
           JQ_NATIVE_SHA256: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
@@ -1103,25 +1720,52 @@ jobs:
           export PATH="$JQ_NATIVE_DIR:$PATH"
           test "$(command -v jq)" = "$JQ_NATIVE_DIR/jq"
           test "$(jq --version)" = "jq-1.8.2"
-          cmake --version
-          ninja --version
-          bun run programs:jq
+          node packages/jq/scripts/notices.ts
+          bun run --cwd packages/jq test:source
+          bun run --cwd packages/jq test:oracle
+          bun run --cwd packages/jq test
+          bun run --cwd packages/jq test:upstream
+          bun run --cwd packages/jq test:wasi
+          bun run --cwd packages/jq typecheck
+          bun run --cwd packages/jq pack
 
       # tar
       - name: Set run-owned tar scratch root
-        if: steps.select.outputs.tar == 'true'
+        if: needs.artifacts.outputs.tar == 'true'
         run: printf 'TAR_SCRATCH_ROOT=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Compute exact-input tar staged cache key
+        if: needs.artifacts.outputs.tar == 'true'
+        id: tar-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts tar)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged tar snapshot
+        if: needs.artifacts.outputs.tar == 'true'
+        id: tar-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/tar
+          key: ${{ steps.tar-staged-key.outputs.key }}
       - uses: actions/cache@v4
-        if: steps.select.outputs.tar == 'true'
+        if: needs.artifacts.outputs.tar == 'true'
         id: tar-cache
         with:
-          path: |
-            packages/tar/.build
-            packages/tar/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/wasi/**', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v3-
-      - name: Build and verify tar
-        if: steps.select.outputs.tar == 'true'
+          path: packages/tar/.sources
+          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-
+      - name: Verify and restore staged tar snapshot
+        if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          node tools/program-staged-cache.ts restore tar "$RUNNER_TEMP/program-staged/tar"
+          node packages/tar/scripts/build-tar.ts --prepare
+      - name: Build tar
+        if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
@@ -1131,6 +1775,14 @@ jobs:
           node packages/tar/scripts/build-tar.ts --prepare
           node packages/tar/scripts/build-tar.ts --native
           node packages/tar/scripts/build-tar.ts
+          node tools/program-staged-cache.ts populate tar "$RUNNER_TEMP/program-staged/tar"
+      - name: Build and verify tar
+        if: needs.artifacts.outputs.tar == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          node packages/tar/scripts/notices.ts
           node packages/tar/scripts/test-native.ts
           TAR_CHECK_ARTIFACTS=1 node --test packages/tar/tests/source.test.ts
           bun run --cwd packages/tar typecheck
@@ -1138,8 +1790,25 @@ jobs:
           TAR_PACKAGE_ARCHIVE="$PWD/packages/tar/.build/waffle-os-tar-0.0.0.tgz" bun test packages/tar/tests/tar-wasi.test.ts
 
       # findutils-xargs and coreutils-echo (direct same-runner handoff without artifact round-trip)
+      - name: Compute exact-input findutils staged cache key
+        if: needs.artifacts.outputs.xargs_or_echo == 'true'
+        id: findutils-staged-key
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          set -euo pipefail
+          key=$(bun tools/program-staged-cache-key.ts findutils)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore exact-input staged findutils snapshot
+        if: needs.artifacts.outputs.xargs_or_echo == 'true'
+        id: findutils-staged
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/findutils
+          key: ${{ steps.findutils-staged-key.outputs.key }}
       - name: Cache xargs and echo build outputs
-        if: steps.select.outputs.xargs_or_echo == 'true'
+        if: needs.artifacts.outputs.xargs_or_echo == 'true' && (steps.findutils-staged.outputs.cache-hit != 'true' || (needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'))
         id: xargs-echo-cache
         uses: actions/cache@v4
         with:
@@ -1149,45 +1818,82 @@ jobs:
             .build/program-locales
           key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-
+      - name: Verify and restore staged findutils snapshot
+        if: needs.artifacts.outputs.xargs_or_echo == 'true' && steps.findutils-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node tools/program-staged-cache.ts restore findutils "$RUNNER_TEMP/program-staged/findutils"
+      - name: Build findutils xargs
+        if: needs.artifacts.outputs.xargs_or_echo == 'true' && steps.findutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/findutils build:xargs
       - name: Build and qualify findutils xargs
-        if: steps.select.outputs.xargs_or_echo == 'true'
+        if: needs.artifacts.outputs.xargs_or_echo == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
         run: |
           bun run --cwd packages/findutils test:types
-          bun run --cwd packages/findutils build:xargs
           bun packages/findutils/scripts/xargs-artifact.ts .build/xargs-process-input
+      - name: Build findutils find
+        if: needs.artifacts.outputs.findutils == 'true' && steps.findutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/findutils build:find
       - name: Run find WASI suite
-        if: steps.select.outputs.findutils == 'true'
+        if: needs.artifacts.outputs.findutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/findutils test:find:wasi
+      - name: Run findutils xargs WASI suite
+        if: needs.artifacts.outputs.findutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun run --cwd packages/findutils test:xargs:wasi
+      - name: Build and populate staged findutils snapshot
+        if: needs.artifacts.outputs.findutils == 'true' && steps.findutils-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
         run: |
-          bun run --cwd packages/findutils build:find
-          bun run --cwd packages/findutils test:find:wasi
-      - name: Run findutils xargs WASI suite
-        if: steps.select.outputs.findutils == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-        run: bun run --cwd packages/findutils test:xargs:wasi
+          bun run --cwd packages/findutils build
+          node tools/program-staged-cache.ts populate findutils "$RUNNER_TEMP/program-staged/findutils"
       - name: Stage, pack and test findutils packed worker cwd
-        if: steps.select.outputs.findutils == 'true'
+        if: needs.artifacts.outputs.findutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
-          bun run --cwd packages/findutils prepare:package
+          bun run --cwd packages/findutils notices
           pack_output=$(bun run --cwd packages/findutils pack)
           printf '%s\n' "$pack_output"
           FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts
-      - name: Build and qualify coreutils echo with the same-run xargs artifact
-        if: steps.select.outputs.coreutils == 'true'
+      - name: Verify and restore staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node packages/coreutils/scripts/staged-cache.ts restore "$RUNNER_TEMP/coreutils-staged"
+      - name: Build coreutils echo
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils build:echo
+      - name: Qualify coreutils echo with the same-run xargs artifact
+        if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
@@ -1195,18 +1901,17 @@ jobs:
           ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
         run: |
           bun run --cwd packages/coreutils test:echo:types
-          bun run --cwd packages/coreutils build:echo
           bun run --cwd packages/coreutils test:echo:wasi
           bun packages/coreutils/scripts/echo-artifact.ts
       - uses: actions/upload-artifact@v4
-        if: steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true'
         with:
           name: echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .build/echo-artifact
           if-no-files-found: error
           retention-days: 7
       - name: Cache upstream coreutils utilities build outputs
-        if: steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: utilities-cache
         uses: actions/cache@v4
         with:
@@ -1217,42 +1922,49 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
       - name: Discard a generated source restored from a different utilities recipe
-        if: steps.select.outputs.coreutils == 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
         run: rm -rf packages/coreutils/.sources/utilities
-      - name: Build and qualify upstream cat, mkdir, seq, tail and head
-        if: steps.select.outputs.coreutils == 'true'
+      - name: Build upstream cat, mkdir, seq, tail and head
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
-        run: |
-          bun run --cwd packages/coreutils build:utilities
-          bun run --cwd packages/coreutils test:utilities:wasi
+        run: bun run --cwd packages/coreutils build:utilities
+      - name: Qualify upstream cat, mkdir, seq, tail and head
+        if: needs.artifacts.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils test:utilities:wasi
       - name: Compute pinned ncurses 6.6 native oracle identity
-        if: steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true'
         id: clear-oracle-identity
         run: echo "key=$(node packages/coreutils/scripts/build-clear.ts --identity)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true'
         id: clear-cache
         with:
           path: .build/clear
           key: ${{ runner.os }}-${{ runner.arch }}-ncurses-6.6-clear-v1-${{ steps.clear-oracle-identity.outputs.key }}
+      - name: Check coreutils clear types and source
+        if: needs.artifacts.outputs.coreutils == 'true'
+        run: |
+          bun run --cwd packages/coreutils test:clear:types
+          bun run --cwd packages/coreutils test:clear:source
       - name: Build coreutils clear
-        if: steps.select.outputs.coreutils == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
-        run: |
-          bun run --cwd packages/coreutils test:clear:types
-          bun run --cwd packages/coreutils test:clear:source
-          bun run --cwd packages/coreutils build:clear
+        run: bun run --cwd packages/coreutils build:clear
 
       # coreutils-checksums
       - name: Identify the pinned GNU checksum source and native toolchain
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         id: checksum-oracle-identity
         run: |
           set -euo pipefail
@@ -1261,42 +1973,42 @@ jobs:
           echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
           echo "key=$(node packages/coreutils/scripts/build-native-checksum-oracle.ts --identity)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         id: checksum-native-oracle
         with:
           path: .build/gnu-checksum-native-oracle
           key: ${{ runner.os }}-${{ runner.arch }}-gnu-checksum-native-v1-${{ steps.checksum-oracle-identity.outputs.image }}-${{ steps.checksum-oracle-identity.outputs.key }}
       - name: Build the nine native GNU oracle programs on cache miss
-        if: steps.select.outputs.checksums == 'true' && steps.checksum-native-oracle.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.checksums == 'true' && steps.checksum-native-oracle.outputs.cache-hit != 'true'
         run: node packages/coreutils/scripts/build-native-checksum-oracle.ts
         env:
           GNU_CHECKSUM_ORACLE_ROOT: ${{ github.workspace }}/.build/gnu-checksum-native-oracle
           GNU_CHECKSUM_ORACLE_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Verify the pinned GNU 9.12 checksum oracle
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         env:
           GNU_CHECKSUM_ORACLE_ROOT: ${{ github.workspace }}/.build/gnu-checksum-native-oracle
         run: node packages/coreutils/scripts/build-native-checksum-oracle.ts --verify-only
       - name: Build the nine checksum guests once through the existing leaf route
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         run: bun run --cwd packages/coreutils build:checksums
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
       - name: Read back the exact admitted checksum guests
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         run: node packages/coreutils/scripts/checksum-artifact.ts "$GITHUB_WORKSPACE/.build/checksum-artifact"
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
       - name: Run checksum runtime acceptance against the admitted bytes
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         run: bun run --cwd packages/coreutils test:checksums:wasi
         env:
           GNU_CHECKSUM_ORACLE_ROOT: ${{ github.workspace }}/.build/gnu-checksum-native-oracle
           CHECKSUM_ARTIFACTS: ${{ github.workspace }}/.build/checksum-artifact
       - name: Retain the exact checksum-only producer closure
-        if: steps.select.outputs.checksums == 'true'
+        if: needs.artifacts.outputs.checksums == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: checksum-producer-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1305,8 +2017,16 @@ jobs:
             .build/gnu-checksum-native-oracle/metadata.json
           if-no-files-found: error
           retention-days: 7
-      - name: Build remaining coreutils, pack and qualify packed worker cwd
-        if: steps.select.outputs.coreutils == 'true'
+      - name: Build remaining coreutils
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
+          WASI_LIBC_JOBS: "4"
+        run: bun run --cwd packages/coreutils build:remaining
+      - name: Pack and qualify coreutils
+        if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
@@ -1314,7 +2034,6 @@ jobs:
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
           WASI_LIBC_JOBS: "4"
         run: |
-          bun run --cwd packages/coreutils build:remaining
           bun run --cwd packages/coreutils notices
           pack_output=$(bun run --cwd packages/coreutils pack)
           printf '%s\n' "$pack_output"
@@ -1323,223 +2042,293 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
-
-      - name: Require successful change detection and site checks
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+      - name: Populate and verify staged coreutils snapshot
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:
-          PATHS_RESULT: ${{ steps.paths.outcome }}
-          SITE_BUILD: ${{ steps.site-build.outcome }}
-          SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
-        run: |
-          if [[ "$PATHS_RESULT" != success ]]; then
-            echo '::error::Complete CI requires successful change detection.'
-            exit 1
-          fi
-          if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success ]]; then
-            echo '::error::Complete CI requires a successful site build and site typecheck.'
-            exit 1
-          fi
-      - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: node packages/coreutils/scripts/staged-cache.ts populate "$RUNNER_TEMP/coreutils-staged"
 
-  browser:
-    name: Browser and libc
+      # Caches are saved last, once every gate above has passed.
+      - name: Save validated ripgrep staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/ripgrep
+          key: ${{ steps.ripgrep-staged-key.outputs.key }}
+      - name: Save validated sed staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/sed
+          key: ${{ steps.sed-staged-key.outputs.key }}
+      - name: Save validated awk staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.awk == 'true' && steps.awk-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/awk
+          key: ${{ steps.awk-staged-key.outputs.key }}
+      - name: Save validated diffutils staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.diffutils == 'true' && steps.diffutils-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/diffutils
+          key: ${{ steps.diffutils-staged-key.outputs.key }}
+      - name: Save validated jq staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.jq == 'true' && steps.jq-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/jq
+          key: ${{ steps.jq-staged-key.outputs.key }}
+      - name: Save validated tar staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/tar
+          key: ${{ steps.tar-staged-key.outputs.key }}
+      - name: Save validated findutils staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.findutils == 'true' && steps.findutils-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/program-staged/findutils
+          key: ${{ steps.findutils-staged-key.outputs.key }}
+      - name: Save validated coreutils staged snapshot after the job passes
+        if: success() && needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/coreutils-staged
+          key: ${{ steps.coreutils-staged-key.outputs.key }}
+      - name: Save only a validated curl oracle after the job passes
+        if: success() && needs.artifacts.outputs.curl == 'true' && steps.curl-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.curl-native-key.outputs.directory }}
+          key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+
+  browser-parallel:
+    name: Browser (Chromium and Firefox)
+    needs: artifacts
     # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
-    # Runner-pool cost guard; storage has case/phase hang guards (stage sum 124 min; observed 11–13 min).
-    timeout-minutes: 60
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    timeout-minutes: 45
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.browser_or_git == 'true'
     steps:
       - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: paths
-        continue-on-error: true
-        with:
-          base: ${{ github.ref }}
-          filters: |
-            browser:
-              - ".github/workflows/ci.yml"
-              - ".github/workflows/threads-fixture.yml"
-              - ".github/actions/release-downloads/**"
-              - ".github/actions/save-release-downloads/**"
-              - ".github/actions/setup-tools/**"
-              - "tools/ci-*.ts"
-              - "packages/waffle/Cargo.toml"
-              - "packages/waffle/Cargo.lock"
-              - "packages/waffle/rust-toolchain.toml"
-              - "packages/waffle/network/**"
-              - "packages/waffle/tooling/build-network.ts"
-              - "packages/waffle/tooling/network-translator.ts"
-              - "packages/waffle/tooling/network-translator.test.ts"
-              - "packages/waffle/tooling/network-source-smoke.ts"
-              - "packages/waffle/tooling/network-translator/**"
-              - "packages/waffle/tooling/network-growth.ts"
-              - "packages/waffle/tooling/check-network-rust.ts"
-              - "packages/waffle/build.ts"
-              - "packages/waffle/prepare.ts"
-              - "packages/waffle/core/**"
-              - "packages/waffle/vfs/**"
-              - "packages/waffle/proc/**"
-              - "packages/waffle/interrupt/**"
-              - "packages/waffle/thread/**"
-              - "packages/waffle/memory/**"
-              - "packages/waffle/browser/**"
-              - "packages/waffle/group/**"
-              - "packages/waffle/link/**"
-              - "packages/waffle/runtime.ts"
-              - "packages/waffle/index.ts"
-              - "package.json"
-              - "packages/waffle/package.json"
-              - "bun.lock"
-              - "rust-toolchain.toml"
-              - "packages/waffle/scripts/build-thread-fixture.ts"
-              - "packages/waffle/scripts/threads-fixture-producer.test.ts"
-              - "packages/waffle/scripts/build-c-thread-fixture.ts"
-              - "packages/waffle/scripts/build-memory-group-fixture.ts"
-              - "packages/waffle/tooling/build-gpu-fixture.ts"
-              - "packages/waffle/scripts/test-browser.ts"
-              - "packages/waffle/scripts/browser-command.ts"
-              - "packages/waffle/scripts/browser-supervisor.ts"
-              - "packages/waffle/scripts/owned-command.ts"
-              - "packages/waffle-relay/scripts/prepare-native.ts"
-              - "packages/waffle-relay/tests/prepare-native.test.ts"
-              - "packages/waffle-relay/src/**"
-              - "packages/waffle-relay/package.json"
-              - "packages/waffle/tests/**"
-              - "packages/waffle/testing/**"
-            libc:
-              - ".github/actions/setup-wasmtime/**"
-              - ".github/actions/program-optimizer/action.yml"
-              - ".github/workflows/ci.yml"
-              - ".github/actions/release-downloads/**"
-              - ".github/actions/save-release-downloads/**"
-              - ".github/actions/setup-tools/**"
-              - "tools/ci-*.ts"
-              - "tools/program-build-tools.ts"
-              - "tools/program-optimize.ts"
-              - "tools/program-wasi-command.ts"
-              - "tools/wasi-command-startup-inventory.ts"
-              - "packages/waffle/patches/**"
-              - "packages/waffle/scripts/build-wasi-libc.sh"
-              - "packages/waffle/tooling/test-wasi-libc.ts"
-              - "packages/waffle/scripts/owned-command.ts"
-              - "packages/waffle/tooling/vfs-guest.ts"
-              - "packages/waffle/core/**"
-              - "packages/waffle/vfs/**"
-              - "packages/waffle/proc/**"
-              - "packages/waffle/interrupt/**"
-              - "packages/waffle/browser/**"
-              - "packages/waffle/runtime.ts"
-              - "packages/waffle/index.ts"
-              - "package.json"
-              - "packages/waffle/package.json"
-              - "bun.lock"
-              - "packages/waffle/tests/wasi-libc.test.ts"
-              - "packages/waffle/tests/preview1-socket-libc.test.ts"
-              - "packages/waffle/tests/preview1-socket-support.ts"
-              - "packages/waffle/tests/fixtures/**"
-              - "packages/waffle/scripts/build-memory-group-fixture.ts"
-      - name: Resolve browser and libc checks
-        id: select
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PATHS_OUTCOME: ${{ steps.paths.outcome }}
-          P_BROWSER: ${{ steps.paths.outputs.browser }}
-          P_LIBC: ${{ steps.paths.outputs.libc }}
-        run: |
-          set -euo pipefail
-          fallback=false
-          if [[ "$EVENT_NAME" == workflow_dispatch || "$PATHS_OUTCOME" != success ]]; then
-            fallback=true
-          fi
-          browser=$([[ "$fallback" == true || "$P_BROWSER" != false ]] && echo true || echo false)
-          libc=$([[ "$fallback" == true || "$P_LIBC" == true ]] && echo true || echo false)
-          libc_or_browser=$([[ "$libc" == true || "$browser" == true ]] && echo true || echo false)
-          {
-            echo "browser=$browser"
-            echo "libc=$libc"
-            echo "libc_or_browser=$libc_or_browser"
-            echo "need_wasi_sdk=$libc_or_browser"
-          } | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/release-downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
       - uses: ./.github/actions/setup-tools
-        if: steps.select.outputs.libc_or_browser == 'true'
         with:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: "26.12.1"
       - name: Restore Bun package downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
-      - uses: actions/cache/restore@v4
+      - name: Install shared network artifact
         id: network-artifact
-        if: steps.select.outputs.libc_or_browser == 'true'
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            packages/waffle/browser/net/network.wasm
-            packages/waffle/browser/net/network.input-hash
-            packages/waffle/browser/net/network.sha256
-            packages/waffle/browser/net/network.buffer.js
-            packages/waffle/browser/net/network.buffer.sha256
-            packages/waffle/browser/net/network.growth.json
-          key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
-      - name: Restore pinned network translator
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: .network-tools
-          key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
-      - name: Restore Rust toolchain for network fallback build
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.rustup/toolchains
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/waffle/target
-          key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        with:
-          toolchain: 1.98.1
-          targets: wasm32-unknown-unknown
-      - name: Build network artifact on cache miss
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
-          WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
-        run: bun run --cwd packages/waffle build:network
+          name: waffle-network-artifact
+          path: packages/waffle/browser/net
       - name: Verify exact-input network artifact before installation
-        if: steps.select.outputs.libc_or_browser == 'true'
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
-        if: steps.select.outputs.libc_or_browser == 'true'
-      - name: Restore standard native relay prebuild downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
-        uses: actions/cache/restore@v4
+      - name: Install native relay fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        uses: actions/download-artifact@v4
         with:
-          path: ~/.npm/_prebuilds
-          key: ${{ runner.os }}-${{ runner.arch }}-relay-prebuild-v1-${{ hashFiles('bun.lock', 'packages/waffle-relay/package.json', 'packages/waffle-relay/scripts/prepare-native.ts', 'packages/waffle-relay/src/webtransport-integrity.ts') }}
-      - name: Prepare and verify the required native relay prebuild
-        if: steps.select.outputs.libc_or_browser == 'true'
-        run: bun packages/waffle-relay/scripts/prepare-native.ts
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/waffle-relay-fixture
+      - name: Make the relay fixture executable
+        if: needs.artifacts.outputs.browser == 'true'
+        run: |
+          binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
+          chmod +x "$binary"
+          echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run prepare:package
-        if: steps.select.outputs.libc_or_browser == 'true'
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: sdk
-        if: steps.select.outputs.need_wasi_sdk == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         with:
           path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
       - name: Install pinned wasi-sdk 34
-        if: steps.select.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.browser == 'true' && steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          node "$GITHUB_WORKSPACE/tools/ci-release-download.ts" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz wasi-sdk.tar.gz 300000
+          printf '%s  %s\n' b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 wasi-sdk.tar.gz | sha256sum --check --status
+          tar -xzf wasi-sdk.tar.gz
+          rm wasi-sdk.tar.gz
+      - name: Restore Rust threads toolchain for browser fixtures
+        id: browser-rust-cache
+        if: needs.artifacts.outputs.browser == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-false-thr-true-v1-${{ hashFiles('Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-false-thr-true-v1-
+            ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
+            ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.artifacts.outputs.browser == 'true'
+        with:
+          toolchain: "1.98.1"
+          targets: wasm32-wasip1-threads
+      - uses: actions/cache/restore@v4
+        id: group-fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        with:
+          path: ${{ runner.temp }}/memory-group-fixture
+          key: ${{ runner.os }}-memory-group-fixture-sdk34-b761e3a0-${{ hashFiles('packages/waffle/tests/fixtures/memory-group-member.c', 'packages/waffle/scripts/build-memory-group-fixture.ts') }}
+      - uses: actions/cache/restore@v4
+        id: gpu-fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        with:
+          path: ${{ runner.temp }}/gpu-fixture
+          key: ${{ runner.os }}-gpu-fixture-sdk34-b761e3a0-${{ hashFiles('packages/waffle/tests/fixtures/gpu/triangle.c', 'packages/waffle/tests/fixtures/gpu/scene.c', 'packages/waffle/tests/fixtures/gpu/async.c', 'packages/waffle/tests/fixtures/gpu/async_encode.h', 'packages/waffle/tests/fixtures/gpu/async-expected.json', 'packages/waffle/tests/fixtures/gpu/scene_encode.h', 'packages/waffle/tests/fixtures/gpu/gpu_fixture.h', 'packages/waffle/tests/fixtures/gpu/gpu_encode.h', 'packages/waffle/tests/fixtures/gpu/waffle_gpu_stream.h', 'packages/waffle/tests/fixtures/gpu/expected.json', 'packages/waffle/tests/fixtures/gpu/enums.json', 'packages/waffle/browser/gpu/upstream/LICENSE', 'packages/waffle/browser/gpu/upstream/webgpu.yml', 'packages/waffle/browser/gpu/upstream/webgpu.h', 'packages/waffle/browser/gpu/stream.json', 'packages/waffle/browser/gpu/generated/tables.ts', 'packages/waffle/tooling/gpu-stream*.ts', 'packages/waffle/tooling/build-gpu-fixture.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/browser/gpu/metadata.ts', 'packages/waffle/browser/gpu/codec.ts', 'packages/waffle/tests/fixtures/gpu/scene-expected.json', 'packages/waffle/tests/fixtures/gpu/compute-expected.json', 'packages/waffle/tests/fixtures/gpu/bundle-query-expected.json', 'packages/waffle/tests/fixtures/gpu/copy-draw-expected.json', 'packages/waffle/tests/fixtures/gpu/label-expected.json', 'packages/waffle/browser/display/generated/graphics-layout.ts') }}
+      - name: Build the memory group fixture on cache miss
+        if: needs.artifacts.outputs.browser == 'true' && steps.group-fixture.outputs.cache-hit != 'true'
+        run: bun packages/waffle/scripts/build-memory-group-fixture.ts "$RUNNER_TEMP/memory-group-fixture"
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+      - name: Verify the memory group fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        run: bun packages/waffle/scripts/build-memory-group-fixture.ts --verify "$RUNNER_TEMP/memory-group-fixture"
+      - name: Build the compiled GPU guest on cache miss
+        if: needs.artifacts.outputs.browser == 'true' && steps.gpu-fixture.outputs.cache-hit != 'true'
+        run: bun packages/waffle/tooling/build-gpu-fixture.ts "$RUNNER_TEMP/gpu-fixture"
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+      - name: Verify the compiled GPU guest
+        if: needs.artifacts.outputs.browser == 'true'
+        run: bun packages/waffle/tooling/build-gpu-fixture.ts --verify "$RUNNER_TEMP/gpu-fixture"
+      - name: Build and verify the Rust threads fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        run: |
+          bun packages/waffle/scripts/build-thread-fixture.ts
+          bun packages/waffle/scripts/build-thread-fixture.ts --verify
+        env:
+          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+      - name: Resolve the Playwright browser cache key
+        id: playwright-cache
+        run: |
+          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
+          test -s "$browsers"
+          . /etc/os-release
+          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.key }}
+      - uses: ./.github/actions/ubuntu-main-archive
+      - name: Install Playwright browsers and system dependencies
+        run: bunx playwright install --with-deps chromium firefox
+      - name: Check Git's lazy backend loading in Chromium
+        if: needs.artifacts.outputs.git_browser == 'true'
+        env:
+          GIT_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run --cwd packages/git build
+          bun run --cwd packages/git test:browser:api
+      - name: Verify C pthread control debt in Chromium
+        if: needs.artifacts.outputs.browser == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
+          trap 'rm -rf -- "$c_thread_root"' EXIT
+          export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
+          bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
+          bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
+      - name: Run Chromium and Firefox browser matrix
+        id: browser-tests
+        if: needs.artifacts.outputs.browser == 'true'
+        shell: bash
+        run: bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-parallel-protocol.log"
+        env:
+          WAFFLE_BROWSER_GROUP: parallel
+          GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
+          MEMORY_GROUP_FIXTURE_DIR: ${{ runner.temp }}/memory-group-fixture
+          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
+          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
+      - name: Retain browser parallel failure protocol
+        if: failure() && needs.artifacts.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-protocol-parallel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/waffle-browser-parallel-protocol.log
+          retention-days: 7
+      # The kernel records memory faults and its own OOM kills; other process deaths leave nothing here.
+      - name: Show kernel crash and out-of-memory records
+        if: failure() && needs.artifacts.outputs.browser == 'true'
+        run: sudo -n dmesg --ctime | grep -i -E 'segfault|general protection|out of memory|killed process' | tail -n 40 || true
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+
+  browser-webkit:
+    name: Browser (WebKit, reporter and libc)
+    needs: artifacts
+    # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
+    runs-on: ubuntu-24.04
+    # Runner-pool cost guard; storage has case/phase hang guards.
+    timeout-minutes: 45
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.libc_or_browser == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/release-downloads
+      - uses: ./.github/actions/setup-tools
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          node-version: "26.12.1"
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - name: Install shared network artifact
+        id: network-artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-network-artifact
+          path: packages/waffle/browser/net
+      - name: Verify exact-input network artifact before installation
+        run: |
+          bun run --cwd packages/waffle tooling/build-network.ts --verify
+          echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install native relay fixture
+        if: needs.artifacts.outputs.browser == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/waffle-relay-fixture
+      - name: Make the relay fixture executable
+        if: needs.artifacts.outputs.browser == 'true'
+        run: |
+          binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
+          chmod +x "$binary"
+          echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
+      - run: bun run prepare:package
+      - uses: actions/cache@v4
+        id: sdk
+        if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true'
+        with:
+          path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+      - name: Install pinned wasi-sdk 34
+        if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -1549,20 +2338,20 @@ jobs:
           rm wasi-sdk.tar.gz
       - uses: actions/cache@v4
         id: wasmtime
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         with:
           path: ~/downloader/bin/wasmtime
           key: ${{ runner.os }}-wasmtime-49.0.3
       - uses: ./.github/actions/setup-wasmtime
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.wasmtime.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true' && steps.wasmtime.outputs.cache-hit != 'true'
       - name: Add cached Wasmtime to PATH
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         run: |
           echo "$HOME/downloader/bin" >> "$GITHUB_PATH"
           "$HOME/downloader/bin/wasmtime" --version
       - name: Cache Rust threads toolchain for browser fixtures
         id: browser-rust-cache
-        if: steps.select.outputs.browser == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -1576,44 +2365,44 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.browser == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         with:
           toolchain: "1.98.1"
           targets: wasm32-wasip1-threads
           components: rustfmt
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.libc == 'true'
+        if: needs.artifacts.outputs.libc == 'true'
         with:
           toolchain: "1.98.1"
           targets: wasm32-wasip1
       - uses: ./.github/actions/program-optimizer
-        if: steps.select.outputs.libc == 'true'
-      # Libc, memory-group, GPU and Rust threads fixtures (used directly by browser steps below).
+        if: needs.artifacts.outputs.libc == 'true'
+      # Libc, memory-group, GPU and Rust threads fixtures (owned and cached by this producer job).
       - uses: actions/cache@v4
         id: group-fixture
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         with:
           path: ${{ runner.temp }}/memory-group-fixture
           key: ${{ runner.os }}-memory-group-fixture-sdk34-b761e3a0-${{ hashFiles('packages/waffle/tests/fixtures/memory-group-member.c', 'packages/waffle/scripts/build-memory-group-fixture.ts') }}
       - uses: actions/cache@v4
         id: gpu-fixture
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         with:
           path: ${{ runner.temp }}/gpu-fixture
           key: ${{ runner.os }}-gpu-fixture-sdk34-b761e3a0-${{ hashFiles('packages/waffle/tests/fixtures/gpu/triangle.c', 'packages/waffle/tests/fixtures/gpu/scene.c', 'packages/waffle/tests/fixtures/gpu/async.c', 'packages/waffle/tests/fixtures/gpu/async_encode.h', 'packages/waffle/tests/fixtures/gpu/async-expected.json', 'packages/waffle/tests/fixtures/gpu/scene_encode.h', 'packages/waffle/tests/fixtures/gpu/gpu_fixture.h', 'packages/waffle/tests/fixtures/gpu/gpu_encode.h', 'packages/waffle/tests/fixtures/gpu/waffle_gpu_stream.h', 'packages/waffle/tests/fixtures/gpu/expected.json', 'packages/waffle/tests/fixtures/gpu/enums.json', 'packages/waffle/browser/gpu/upstream/LICENSE', 'packages/waffle/browser/gpu/upstream/webgpu.yml', 'packages/waffle/browser/gpu/upstream/webgpu.h', 'packages/waffle/browser/gpu/stream.json', 'packages/waffle/browser/gpu/generated/tables.ts', 'packages/waffle/tooling/gpu-stream*.ts', 'packages/waffle/tooling/build-gpu-fixture.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/browser/gpu/metadata.ts', 'packages/waffle/browser/gpu/codec.ts', 'packages/waffle/tests/fixtures/gpu/scene-expected.json', 'packages/waffle/tests/fixtures/gpu/compute-expected.json', 'packages/waffle/tests/fixtures/gpu/bundle-query-expected.json', 'packages/waffle/tests/fixtures/gpu/copy-draw-expected.json', 'packages/waffle/tests/fixtures/gpu/label-expected.json', 'packages/waffle/browser/display/generated/graphics-layout.ts') }}
       - uses: actions/cache@v4
         id: fixtures
-        if: steps.select.outputs.libc == 'true'
+        if: needs.artifacts.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts') }}
       - uses: actions/cache@v4
-        if: steps.select.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/libc-sysroot
-          key: ${{ runner.os }}-libc-sysroot-sdk34-${{ hashFiles('packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-libc-sysroot-receipted-v1-sdk34-${{ hashFiles('tools/program-build-tools.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
       - name: Test the wasm32 source sentinel with the pinned SDK
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
         run: |
@@ -1628,23 +2417,23 @@ jobs:
           print("Verified the pinned wasm32 source sentinel without skips")
           PYTHON
       - name: Build the memory group fixture once
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.group-fixture.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true' && steps.group-fixture.outputs.cache-hit != 'true'
         run: bun packages/waffle/scripts/build-memory-group-fixture.ts "$RUNNER_TEMP/memory-group-fixture"
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
       - name: Verify the memory group fixture
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         run: bun packages/waffle/scripts/build-memory-group-fixture.ts --verify "$RUNNER_TEMP/memory-group-fixture"
       - name: Build the compiled GPU guest once
-        if: steps.select.outputs.libc_or_browser == 'true' && steps.gpu-fixture.outputs.cache-hit != 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true' && steps.gpu-fixture.outputs.cache-hit != 'true'
         run: bun packages/waffle/tooling/build-gpu-fixture.ts "$RUNNER_TEMP/gpu-fixture"
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
       - name: Verify the compiled GPU guest
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         run: bun packages/waffle/tooling/build-gpu-fixture.ts --verify "$RUNNER_TEMP/gpu-fixture"
       - name: Test the compiled GPU fixture without rebuilding it
-        if: steps.select.outputs.libc_or_browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         env:
           GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
         run: |
@@ -1669,16 +2458,8 @@ jobs:
           assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error")), "Compiled GPU fixture tests skipped or failed"
           print(f"Verified {len(cases)} compiled GPU fixture tests without skips")
           PYTHON
-      - run: bun run test:libc
-        if: steps.select.outputs.libc == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASMTIME: wasmtime
-          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
-          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
       - name: Build the real Rust threads fixture twice and verify receipts and tamper failures
-        if: steps.select.outputs.browser == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         run: |
           bun test ./packages/waffle/scripts/threads-fixture-producer.test.ts --timeout 120000
           rustfmt +1.98.1 --check packages/waffle/tests/fixtures/threads.rs
@@ -1686,14 +2467,13 @@ jobs:
           THREAD_FIXTURE_TEST_ROOT: ${{ runner.temp }}
           THREAD_FIXTURE_EXPORT_DIR: ${{ runner.temp }}/threads-fixture
       - name: Verify the Rust threads fixture without a compiler
-        if: steps.select.outputs.browser == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         run: bun packages/waffle/scripts/build-thread-fixture.ts --verify
         env:
           THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
 
-      # Browser matrix (all runtime + reporter checks on this same runner).
+      # WebKit, isolated controls, reporter and libc checks on this runner.
       - name: Resolve the Playwright browser cache key
-        if: steps.select.outputs.browser == 'true'
         id: playwright-cache
         run: |
           browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
@@ -1701,33 +2481,32 @@ jobs:
           . /etc/os-release
           echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.select.outputs.browser == 'true'
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
       - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.browser == 'true'
       - name: Install Playwright browsers and system dependencies
-        if: steps.select.outputs.browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
-      - name: Verify C pthread control debt in Chromium
-        if: steps.select.outputs.browser == 'true'
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
+      - run: bun run test:libc
+        if: needs.artifacts.outputs.libc == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
-          C_THREADS_RUNTIME_PORT: "4189"
-        run: |
-          c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
-          trap 'rm -rf -- "$c_thread_root"' EXIT
-          export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
-          bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
-          bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
-      - name: Run complete browser matrix
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          WASMTIME: wasmtime
+          WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
+          WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
+      - name: Escalate hung browser closes in the installed engines
+        if: needs.artifacts.outputs.browser == 'true'
+        working-directory: packages/waffle
+        run: bun test tests/browser-close-escalation.test.ts -t "launch records the browser|WebKit whose close hangs"
+      - name: Run WebKit and reporter browser matrix
         id: browser-tests
-        if: steps.select.outputs.browser == 'true'
+        if: needs.artifacts.outputs.browser == 'true'
         shell: bash
-        run: bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-protocol.log"
+        run: bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-webkit-protocol.log"
         env:
+          WAFFLE_BROWSER_GROUP: serial
           GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
           MEMORY_GROUP_FIXTURE_DIR: ${{ runner.temp }}/memory-group-fixture
           THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
@@ -1735,40 +2514,120 @@ jobs:
           STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Retain browser controls result and process outcome
-        if: always() && steps.select.outputs.browser == 'true'
+        if: always() && needs.artifacts.outputs.browser == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: browser-controls-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/browser-controls-results.json*
           if-no-files-found: warn
           retention-days: 7
-      - name: Retain browser failure protocol
-        if: failure() && steps.select.outputs.browser == 'true'
+      - name: Retain browser WebKit failure protocol
+        if: failure() && needs.artifacts.outputs.browser == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: browser-protocol-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/waffle-browser-protocol.log
+          name: browser-protocol-webkit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/waffle-browser-webkit-protocol.log
           retention-days: 7
       # The kernel records memory faults and its own OOM kills; other process deaths leave nothing here.
       - name: Show kernel crash and out-of-memory records
-        if: failure() && steps.select.outputs.browser == 'true'
+        if: failure() && needs.artifacts.outputs.browser == 'true'
         run: sudo -n dmesg --ctime | grep -i -E 'segfault|general protection|out of memory|killed process' | tail -n 40 || true
 
-      - name: Require successful change detection
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-        env:
-          PATHS_RESULT: ${{ steps.paths.outcome }}
-        run: |
-          if [[ "$PATHS_RESULT" != success ]]; then
-            echo '::error::Complete CI requires successful change detection.'
-            exit 1
-          fi
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
+
+  relay-server:
+    name: Native relay server
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.relay_server == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/relay-cargo-cache
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          components: clippy,rustfmt
+      - uses: ./.github/actions/release-downloads
+      - uses: ./.github/actions/setup-tools
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Format, lint and test the relay server
+        working-directory: packages/waffle-relay/server
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Check that the build producer and Cargo agree on the target directory
+        run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
+      - name: Install the staged relay binary
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/relay-candidate/x86_64-unknown-linux-musl
+      - name: Use the staged relay binary
+        id: relay-binary
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/relay-candidate"
+          chmod +x "$out/x86_64-unknown-linux-musl/waffle-relay"
+          file "$out/x86_64-unknown-linux-musl/waffle-relay" | grep 'static'
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+      - name: Build the candidate image
+        id: image
+        run: bun tools/ci-relay-oci.ts build "${{ steps.relay-binary.outputs.dir }}"
+      # The kernel rows import the network module.
+      - name: Install shared network artifact
+        id: network-artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-network-artifact
+          path: packages/waffle/browser/net
+      - name: Verify exact-input network artifact before installation
+        run: |
+          bun run --cwd packages/waffle tooling/build-network.ts --verify
+          echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Conformance rows on the candidate image
+        working-directory: packages/waffle-relay
+        env:
+          WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
+          CONFORMANCE_CONTAINER_PREFIX: relay-ci-
+          CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun conformance/run.ts -- bun test --timeout 300000 conformance/rows
+      - name: Prove candidate image digest round trip
+        env:
+          STAGE: ${{ steps.relay-binary.outputs.dir }}
+          REGISTRY: ${{ steps.image.outputs.registry }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          reference="$REGISTRY/waffle-relay-published@$DIGEST"
+          skopeo copy --dest-tls-verify=false --preserve-digests "oci-archive:$STAGE/image.tar" "docker://$reference"
+          bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-relay-candidate-image
+          path: |
+            ${{ steps.relay-binary.outputs.dir }}/manifest.json
+            ${{ steps.relay-binary.outputs.dir }}/image.tar
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove local candidate resources
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/relay-candidate"
+          if [[ ! -d "$out" ]]; then exit 0; fi
+          trap 'rm -rf "$out"' EXIT
+          bun tools/ci-relay-oci.ts cleanup "$out"
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate
-    needs: [core, browser, relay-server]
+    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1778,187 +2637,252 @@ jobs:
         run: |
           echo '::error::Mark this PR ready for review to run the required checks.'
           exit 1
-      - name: Require core, browser and relay-server gates
+      - name: Require complete CI gates
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
         env:
+          ARTIFACTS: ${{ needs.artifacts.result }}
+          PATHS_OUTCOME: ${{ needs.artifacts.outputs.paths_outcome }}
+          SELECTION_VALID: ${{ needs.artifacts.outputs.selection_valid }}
+          NETWORK_BUILT: ${{ needs.artifacts.outputs.network_built }}
+          RELAY: ${{ needs.artifacts.outputs.relay }}
+          RELAY_SERVER_SELECTED: ${{ needs.artifacts.outputs.relay_server }}
+          NETWORK: ${{ needs.artifacts.outputs.network }}
+          BROWSER_SELECTED: ${{ needs.artifacts.outputs.browser }}
+          LIBC: ${{ needs.artifacts.outputs.libc }}
+          GIT_BROWSER: ${{ needs.artifacts.outputs.git_browser }}
+          LIBC_OR_BROWSER: ${{ needs.artifacts.outputs.libc_or_browser }}
+          BROWSER_OR_GIT: ${{ needs.artifacts.outputs.browser_or_git }}
+          NEED_BROWSER_WASI_SDK: ${{ needs.artifacts.outputs.need_browser_wasi_sdk }}
+          PROGRAMS_SELECTED: ${{ needs.artifacts.outputs.programs }}
+          COREUTILS: ${{ needs.artifacts.outputs.coreutils }}
+          CHECKSUMS: ${{ needs.artifacts.outputs.checksums }}
+          SED: ${{ needs.artifacts.outputs.sed }}
+          FINDUTILS: ${{ needs.artifacts.outputs.findutils }}
+          SEARCH: ${{ needs.artifacts.outputs.search }}
+          XARGS_OR_ECHO: ${{ needs.artifacts.outputs.xargs_or_echo }}
+          DIFFUTILS: ${{ needs.artifacts.outputs.diffutils }}
+          GH: ${{ needs.artifacts.outputs.gh }}
+          JQ: ${{ needs.artifacts.outputs.jq }}
+          CURL: ${{ needs.artifacts.outputs.curl }}
+          AWK: ${{ needs.artifacts.outputs.awk }}
+          TAR: ${{ needs.artifacts.outputs.tar }}
+          PROCPS: ${{ needs.artifacts.outputs.procps }}
+          ANY_PROGRAM: ${{ needs.artifacts.outputs.any_program }}
+          NEED_WASI_SDK: ${{ needs.artifacts.outputs.need_wasi_sdk }}
+          NEED_OPTIMIZER: ${{ needs.artifacts.outputs.need_optimizer }}
+          NEED_RUST_WASIP1: ${{ needs.artifacts.outputs.need_rust_wasip1 }}
+          NEED_WASI_LIBC: ${{ needs.artifacts.outputs.need_wasi_libc }}
           CORE: ${{ needs.core.result }}
-          BROWSER: ${{ needs.browser.result }}
+          PROGRAMS: ${{ needs.programs.result }}
+          BROWSER_PARALLEL: ${{ needs.browser-parallel.result }}
+          BROWSER_WEBKIT: ${{ needs.browser-webkit.result }}
           RELAY_SERVER: ${{ needs.relay-server.result }}
         run: |
-          if [[ "$CORE" != success || "$BROWSER" != success || "$RELAY_SERVER" != success ]]; then
-            echo "::error::Complete CI requires core ($CORE), browser ($BROWSER) and relay-server ($RELAY_SERVER) to succeed."
+          set -euo pipefail
+          if [[ "$ARTIFACTS" != success ]]; then
+            echo "::error::Complete CI requires artifacts ($ARTIFACTS) to succeed."
             exit 1
           fi
+          if [[ "$PATHS_OUTCOME" != success ]]; then
+            echo "::error::Complete CI requires successful change detection ($PATHS_OUTCOME)."
+            exit 1
+          fi
+          if [[ "$SELECTION_VALID" != true ]]; then
+            echo "::error::Complete CI requires valid check selection ($SELECTION_VALID)."
+            exit 1
+          fi
+          if [[ "$CORE" != success ]]; then
+            echo "::error::Complete CI requires core ($CORE) to succeed."
+            exit 1
+          fi
+          require_bool() {
+            local name="$1" value="${!1:-}"
+            if [[ "$value" != true && "$value" != false ]]; then
+              echo "::error::Complete CI received invalid selection flag $name ($value)."
+              exit 1
+            fi
+          }
+          for flag in \
+            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC GIT_BROWSER \
+            LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
+            CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR PROCPS \
+            ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC; do
+            require_bool "$flag"
+          done
+          any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
+          require_derived() {
+            local name="$1" actual="$2" expected="$3"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Complete CI received inconsistent $name ($actual, expected $expected)."
+              exit 1
+            fi
+          }
+          require_derived libc_or_browser "$LIBC_OR_BROWSER" "$(any "$LIBC" "$BROWSER_SELECTED")"
+          require_derived browser_or_git "$BROWSER_OR_GIT" "$(any "$BROWSER_SELECTED" "$GIT_BROWSER")"
+          require_derived need_browser_wasi_sdk "$NEED_BROWSER_WASI_SDK" "$LIBC_OR_BROWSER"
+          require_derived xargs_or_echo "$XARGS_OR_ECHO" "$(any "$FINDUTILS" "$COREUTILS")"
+          require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$PROCPS")"
+          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_optimizer "$NEED_OPTIMIZER" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_rust_wasip1 "$NEED_RUST_WASIP1" "$(any "$PROGRAMS_SELECTED" "$SEARCH" "$SED" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_wasi_libc "$NEED_WASI_LIBC" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          check_conditional() {
+            local name="$1" result="$2" selected="$3"
+            case "$selected" in
+              true)
+                if [[ "$result" != success ]]; then
+                  echo "::error::Complete CI requires $name ($result) to succeed when selected."
+                  exit 1
+                fi
+                ;;
+              false)
+                if [[ "$result" != skipped ]]; then
+                  echo "::error::Complete CI requires $name ($result) to be skipped when unselected."
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::Complete CI received invalid $name selection flag ($selected)."
+                exit 1
+                ;;
+            esac
+          }
+          check_conditional programs "$PROGRAMS" "$ANY_PROGRAM"
+          check_conditional browser-parallel "$BROWSER_PARALLEL" "$BROWSER_OR_GIT"
+          check_conditional browser-webkit "$BROWSER_WEBKIT" "$LIBC_OR_BROWSER"
+          check_conditional relay-server "$RELAY_SERVER" "$RELAY_SERVER_SELECTED"
 
-  relay-server:
-    name: Native relay server
+  publish-report:
+    name: Publish CI report
+    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, gate]
+    if: always()
+    continue-on-error: true
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: paths
+      - name: Install verified standards publisher
+        id: install-standards
         continue-on-error: true
-        with:
-          base: ${{ github.ref }}
-          filters: |
-            server:
-              - ".github/workflows/ci.yml"
-              - ".github/workflows/relay-image.yml"
-              - ".github/workflows/release.yml"
-              - ".github/actions/release-downloads/**"
-              - ".github/actions/save-release-downloads/**"
-              - ".github/actions/setup-tools/**"
-              - ".github/actions/relay-cargo-cache/**"
-              - "tools/ci-*.ts"
-              - "packages/waffle-relay/server/**"
-              - "packages/waffle-relay/scripts/build-server.ts"
-              - "packages/waffle-relay/scripts/build-server.test.ts"
-              - "packages/waffle-relay/scripts/stage-server.ts"
-              - "packages/waffle-relay/tests/relay-image-workflow.test.ts"
-              - "packages/waffle-relay/LICENSE"
-              - "packages/waffle-relay/conformance/**"
-              - "packages/waffle-relay/src/tcp-*.ts"
-              - "packages/waffle-relay/src/node-websocket.ts"
-              - "packages/waffle-relay/src/token.ts"
-              - "packages/waffle/browser/net/**"
-              - "packages/waffle/tests/network-worker-peer.ts"
-              - "packages/waffle/Cargo.toml"
-              - "packages/waffle/Cargo.lock"
-              - "packages/waffle/rust-toolchain.toml"
-              - "packages/waffle/network/Cargo.toml"
-              - "packages/waffle/network/src/**"
-              - "packages/waffle/tooling/build-network.ts"
-              - "packages/waffle/tooling/network-translator.ts"
-              - "packages/waffle/tooling/network-translator/**"
-              - "packages/waffle/tooling/network-growth.ts"
-      - name: Select relay server checks
-        id: select
+        timeout-minutes: 2
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PATHS_OUTCOME: ${{ steps.paths.outcome }}
-          P_SERVER: ${{ steps.paths.outputs.server }}
+          GITHUB_TOKEN: ""
+          STANDARDS_VERSION: "0.2.5"
+          STANDARDS_INTEGRITY: "sha512-z0BWOPKkVBPi97r1sgGY4aKWGEqJycXsHe3eDxJpX91UMalIVd2o7VTVEkt8JxatE4slKbxf6u/VFEjsmEqxfg=="
         run: |
           set -euo pipefail
-          server=false
-          if [[ "$EVENT_NAME" == workflow_dispatch || "$PATHS_OUTCOME" != success || "$P_SERVER" == true ]]; then
-            server=true
+          cli_dir="$RUNNER_TEMP/standards-cli"
+          tgz="$RUNNER_TEMP/standards-${STANDARDS_VERSION}.tgz"
+          rm -rf "$cli_dir" "$tgz"
+          mkdir -p "$cli_dir"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+            "https://registry.npmjs.org/@shaulavo/standards/-/standards-${STANDARDS_VERSION}.tgz" \
+            -o "$tgz"
+          actual=$(node -e '
+            const { createHash } = require("node:crypto");
+            const { readFileSync } = require("node:fs");
+            process.stdout.write("sha512-" + createHash("sha512").update(readFileSync(process.argv[1])).digest("base64"));
+          ' "$tgz")
+          if [[ "$actual" != "$STANDARDS_INTEGRITY" ]]; then
+            rm -f "$tgz"
+            echo "::warning::standards publisher integrity mismatch (got $actual)"
+            exit 1
           fi
-          echo "server=$server" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/relay-cargo-cache
-        if: steps.select.outputs.server == 'true'
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.server == 'true'
-        with:
-          toolchain: 1.98.1
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-unknown-unknown
-          components: clippy,rustfmt
-      - uses: ./.github/actions/release-downloads
-        if: steps.select.outputs.server == 'true'
-      - uses: ./.github/actions/setup-tools
-        if: steps.select.outputs.server == 'true'
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - name: Format, lint and test the relay server
-        if: steps.select.outputs.server == 'true'
-        working-directory: packages/waffle-relay/server
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
-      - name: Check that the build producer and Cargo agree on the target directory
-        if: steps.select.outputs.server == 'true'
-        run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
-      - name: Build the candidate image once
-        if: steps.select.outputs.server == 'true'
-        id: image
-        shell: bash
-        run: |
-          out="$RUNNER_TEMP/relay-candidate"
-          bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl
-          file "$out/x86_64-unknown-linux-musl/waffle-relay" | grep 'static'
-          bun tools/ci-relay-oci.ts build "$out"
-          echo "dir=$out" >> "$GITHUB_OUTPUT"
-      # The kernel rows import the network module. The core job produces it under this exact-input
-      # key; a miss rebuilds it here the same way, and either way it is verified before use.
-      - uses: actions/cache/restore@v4
-        id: network-artifact
-        if: steps.select.outputs.server == 'true'
-        with:
-          path: |
-            packages/waffle/browser/net/network.wasm
-            packages/waffle/browser/net/network.input-hash
-            packages/waffle/browser/net/network.sha256
-            packages/waffle/browser/net/network.buffer.js
-            packages/waffle/browser/net/network.buffer.sha256
-            packages/waffle/browser/net/network.growth.json
-          key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
-      - name: Restore pinned network translator
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: .network-tools
-          key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
-      - name: Restore Rust build inputs for the network fallback build
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/waffle/target
-          key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
-      - name: Build network artifact on cache miss
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+          tar -xzf "$tgz" -C "$cli_dir" --no-same-owner --no-same-permissions \
+            package/package.json package/dist/cli.js
+          rm -f "$tgz"
+          test -f "$cli_dir/package/package.json"
+          test -f "$cli_dir/package/dist/cli.js"
+      - name: Download standards report records
+        if: steps.install-standards.outcome == 'success' && needs.core.outputs.report_artifact != ''
+        continue-on-error: true
+        timeout-minutes: 2
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
-          WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
-        run: bun run --cwd packages/waffle build:network
-      - name: Verify exact-input network artifact before installation
-        if: steps.select.outputs.server == 'true'
-        run: |
-          bun run --cwd packages/waffle tooling/build-network.ts --verify
-          echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
-      - name: Install workspace dependencies
-        if: steps.select.outputs.server == 'true'
-        run: bun install --frozen-lockfile --ignore-scripts
-      - name: Conformance rows on the candidate image
-        if: steps.select.outputs.server == 'true'
-        working-directory: packages/waffle-relay
-        env:
-          WAFFLE_RELAY_CONFORMANCE_SERVER: native
-          WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
-          CONFORMANCE_CONTAINER_PREFIX: relay-ci-
-          CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
-        run: bun conformance/run.ts -- bun test --timeout 300000 conformance/rows
-      - name: Prove candidate image digest round trip
-        if: steps.select.outputs.server == 'true'
-        env:
-          STAGE: ${{ steps.image.outputs.dir }}
-          REGISTRY: ${{ steps.image.outputs.registry }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          reference="$REGISTRY/waffle-relay-published@$DIGEST"
-          skopeo copy --dest-tls-verify=false --preserve-digests "oci-archive:$STAGE/image.tar" "docker://$reference"
-          bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"
-      - uses: actions/upload-artifact@v4
-        if: steps.select.outputs.server == 'true'
+          GITHUB_TOKEN: ""
+        uses: actions/download-artifact@v4
         with:
-          name: waffle-relay-x86_64-linux-musl
-          path: |
-            ${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay
-            ${{ steps.image.outputs.dir }}/manifest.json
-            ${{ steps.image.outputs.dir }}/image.tar
-          if-no-files-found: error
-          retention-days: 7
-      - name: Remove local candidate resources
-        if: always() && steps.select.outputs.server == 'true'
+          name: ${{ needs.core.outputs.report_artifact }}
+          path: ${{ runner.temp }}/standards-report
+      - name: Record top-level job outcomes
+        if: steps.install-standards.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ""
+          STANDARDS_CLI: ${{ runner.temp }}/standards-cli/package/dist/cli.js
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          PROGRAMS_RESULT: ${{ needs.programs.result }}
+          BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
+          BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
+          RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
         run: |
-          out="$RUNNER_TEMP/relay-candidate"
-          if [[ ! -d "$out" ]]; then exit 0; fi
-          trap 'rm -rf "$out"' EXIT
-          bun tools/ci-relay-oci.ts cleanup "$out"
-      - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+          set -euo pipefail
+          record_job() {
+            local gate="$1" result="$2" status exit_code
+            case "$result" in
+              success) status="pass"; exit_code=0 ;;
+              skipped) return 0 ;;
+              *) status="failed"; exit_code=1 ;;
+            esac
+            timeout 15 env -u GITHUB_JOB -u GITHUB_RUN_ATTEMPT node "$STANDARDS_CLI" report record \
+              --gate "$gate" \
+              --status "$status" \
+              --summary "$result" \
+              --exit-code "$exit_code" \
+              --producer-job "$gate" \
+              || echo "::warning::failed to record $gate ($result) in standards report"
+          }
+          record_job "artifacts" "$ARTIFACTS_RESULT"
+          record_job "core" "$CORE_RESULT"
+          record_job "programs" "$PROGRAMS_RESULT"
+          record_job "browser-parallel" "$BROWSER_PARALLEL_RESULT"
+          record_job "browser-webkit" "$BROWSER_WEBKIT_RESULT"
+          record_job "relay-server" "$RELAY_SERVER_RESULT"
+      - name: Publish CI report
+        if: steps.install-standards.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          STANDARDS_CLI: ${{ runner.temp }}/standards-cli/package/dist/cli.js
+          GATE_RESULT: ${{ needs.gate.result }}
+          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          PROGRAMS_RESULT: ${{ needs.programs.result }}
+          BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
+          BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
+          RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
+          PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          STANDARDS_INGEST_URL: ${{ vars.STANDARDS_INGEST_URL }}
+          STANDARDS_REPORT_SOURCE: workflow-rollup
+        run: |
+          set -euo pipefail
+          any_cancelled=false
+          for result in \
+            "$GATE_RESULT" "$ARTIFACTS_RESULT" "$CORE_RESULT" "$PROGRAMS_RESULT" \
+            "$BROWSER_PARALLEL_RESULT" "$BROWSER_WEBKIT_RESULT" "$RELAY_SERVER_RESULT"; do
+            if [[ "$result" == cancelled ]]; then
+              any_cancelled=true
+              break
+            fi
+          done
+          if [[ "$GATE_RESULT" == cancelled || "$any_cancelled" == true ]]; then
+            REPORT_STATUS="cancelled"
+          elif [[ "$GATE_RESULT" == success ]]; then
+            REPORT_STATUS="success"
+          else
+            REPORT_STATUS="failure"
+          fi
+          args=(report --status "$REPORT_STATUS")
+          if [[ "$REPORT_STATUS" != cancelled && "$PR_DRAFT" != true && "$IS_FORK" != true ]]; then
+            args+=(--comment)
+          fi
+          if ! timeout 240 node "$STANDARDS_CLI" "${args[@]}"; then
+            echo "::warning::standards report exited non-zero; skipping CI summary report."
+          fi

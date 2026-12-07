@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 
 export async function ripgrepNotices(source: string, env: NodeJS.ProcessEnv): Promise<string> {
   const metadata: unknown = JSON.parse(
@@ -21,7 +22,7 @@ export async function ripgrepNotices(source: string, env: NodeJS.ProcessEnv): Pr
   const packages: unknown[] = metadata.packages;
   let text = "# Ripgrep third-party notices\n\n";
   for (const pkg of packages) text += await packageNotices(pkg);
-  return text;
+  return `${text}\n${wasiLibcNotices()}`;
 }
 
 async function packageNotices(pkg: unknown): Promise<string> {

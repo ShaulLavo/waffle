@@ -83,7 +83,7 @@ runtime.registerAdapter("custom-preview1", (context, service) =>
   }),
 );
 
-await runtime.filesystem.writeFile("/bin/hello", "registered executable\n");
+await runtime.filesystem.writeFile("/bin/hello", "registered executable\n", { mode: 0o755 });
 runtime.registerProgram("/bin/hello", { adapter: "custom-preview1", source: bytes });
 
 const { stdout, exit } = await runtime.run("/bin/hello");
@@ -120,7 +120,7 @@ runtime.registerAdapter("preview1-net", async (context, service) => {
   });
 });
 
-await runtime.filesystem.writeFile("/bin/echo-client", "registered executable\n");
+await runtime.filesystem.writeFile("/bin/echo-client", "registered executable\n", { mode: 0o755 });
 runtime.registerProgram("/bin/echo-client", { adapter: "preview1-net", source: clientBytes });
 const { stdout } = await runtime.run("/bin/echo-client");
 ```

@@ -114,7 +114,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
   const codes: Record<string, number> = {};
   const killToTerminateMs: number[] = [];
   try {
-    await runtime.filesystem.writeFile("/spin", source);
+    await runtime.filesystem.writeFile("/spin", source, { mode: 0o755 });
     await service.adoptRuntimeRoot(root, { memory: [] });
     const client = connect(service);
     const supervisor: RuntimeSupervisor = await service.ready();

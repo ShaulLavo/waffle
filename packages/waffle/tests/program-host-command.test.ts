@@ -1,8 +1,9 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createRuntime, type HostCommand, type Runtime } from "../index.js";
 import { defineProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { CommandStdio } from "../proc/command-stdio.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 
 let runtime: Runtime | undefined;
@@ -234,8 +235,11 @@ test("removal closes admission synchronously and waits for a pending loader", as
 });
 
 import { commandShell } from "./program-host-command-fixture.js";
-import { PipeController } from "../proc/pipes.js";
 import { CommandStdioError, type HostCommandContext } from "../proc/command.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+
 let cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.toReversed()) await cleanup();
@@ -297,20 +301,14 @@ test("stdio copies at least one MiB through real pipes under backpressure", asyn
     }),
   );
   const shell = await commandShell(owner, cleanups);
-  const input = new PipeController({ capacity: 4096, relay: "manual" });
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(
-    () => input.dispose(),
-    () => output.dispose(),
-  );
-  const writer = input.retain(shell.root, "write");
-  const reader = output.retain(shell.root, "read");
+  const [input, writer] = shell.createPipe();
+  const [reader, output] = shell.createPipe();
   cleanups.push(
     () => writer.close(),
     () => reader.close(),
   );
-  shell.descriptors.openAt(0, input.retain(shell.root, "read"), 2n, 0n);
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  shell.descriptors.openAt(0, input, 2n, 0n);
+  shell.descriptors.openAt(1, output, 64n, 0n);
   const process = await shell.spawn(
     "/bin/fixture",
     ["fixture"],
@@ -450,7 +448,7 @@ test("a failed loader is observable and retryable, while non-functions fail star
     // @ts-expect-error The runtime also rejects dynamically supplied non-command payloads.
     command: { load: async () => 7 },
   });
-  await owner.filesystem.writeFile("/bad", "bad command\n");
+  await owner.filesystem.writeFile("/bad", "bad command\n", { mode: 0o755 });
   expect(await (await shell.spawn("/bad")).collect()).toMatchObject({ kind: "start-failed" });
 });
 
@@ -472,7 +470,7 @@ test("a registered script rejects command interpreters but a live shebang rewrit
       },
     ],
   });
-  await owner.filesystem.writeFile("/shebang", "#!/bin/fixture --argument\ntext");
+  await owner.filesystem.writeFile("/shebang", "#!/bin/fixture --argument\ntext", { mode: 0o755 });
   const shell = await commandShell(owner, cleanups);
   expect(await (await shell.spawn("/registered")).collect()).toMatchObject({
     kind: "start-failed",
@@ -494,10 +492,8 @@ test("a broken stdout pipe delivers the real SIGPIPE outcome", async () => {
     }),
   );
   const shell = await commandShell(owner, cleanups);
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(() => output.dispose());
-  const reader = output.retain(shell.root, "read");
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  const [reader, output] = shell.createPipe();
+  shell.descriptors.openAt(1, output, 64n, 0n);
   reader.close();
   const process = await shell.spawn("/bin/fixture", ["fixture"], [{ parent: 1, child: 1 }]);
   shell.descriptors.close(1);
@@ -678,12 +674,60 @@ test("cancellation fences a pending unawaited pipe write without releasing the c
 
 async function stdoutCommand(owner: Runtime) {
   const shell = await commandShell(owner, cleanups);
-  const output = new PipeController({ capacity: 4096, relay: "manual" });
-  cleanups.push(() => output.dispose());
-  const reader = output.retain(shell.root, "read");
+  const [reader, output] = shell.createPipe();
   cleanups.push(() => reader.close());
-  shell.descriptors.openAt(1, output.retain(shell.root, "write"), 64n, 0n);
+  shell.descriptors.openAt(1, output, 64n, 0n);
   const child = await shell.spawn("/bin/fixture", ["fixture"], [{ parent: 1, child: 1 }]);
   shell.descriptors.close(1);
   return { shell, reader, child };
 }
+
+test("CommandStdio reports CANCELED instead of EBADF when shared-memory revocation outraces AbortController", async () => {
+  const descriptors = new DescriptorTable();
+  tables.push(descriptors);
+  const notification = new Int32Array(new SharedArrayBuffer(4));
+  let attempts = 0;
+  let fatalSignalPublished = false;
+  let publishDuringTryWrite = false;
+  descriptors.openAt(
+    1,
+    {
+      kind: "pipe",
+      notification,
+      read: () => 0,
+      write: () => 0,
+      tryWrite: () => {
+        attempts++;
+        if (attempts === 1) return -6;
+        if (publishDuringTryWrite) fatalSignalPublished = true;
+        return -8;
+      },
+      readiness: () => ({ readable: false, writable: false, hangup: false }),
+    },
+    64n,
+    0n,
+  );
+  const abort = new AbortController();
+  const stdio = new CommandStdio(descriptors, abort.signal, undefined, () => fatalSignalPublished);
+
+  // Park in wait(), then simulate process-owner pipe revocation + fatal signal before abort fires.
+  const writing = stdio.stdout.write(new Uint8Array(16));
+  while (attempts < 1) await Bun.sleep(1);
+  fatalSignalPublished = true;
+  Atomics.add(notification, 0, 1);
+  Atomics.notify(notification, 0);
+  expect(await failure(writing)).toMatchObject({ code: "CANCELED" });
+  expect(attempts).toBe(1);
+
+  // Publish cancellation mid-tryWrite right before -EBADF to exercise the post-I/O check directly.
+  fatalSignalPublished = false;
+  publishDuringTryWrite = true;
+  expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "CANCELED" });
+  expect(attempts).toBe(2);
+
+  // Genuine EBADF with no fatal signal or abort stays EBADF.
+  publishDuringTryWrite = false;
+  fatalSignalPublished = false;
+  expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "EBADF" });
+  expect(attempts).toBe(3);
+});

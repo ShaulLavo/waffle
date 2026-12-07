@@ -1,20 +1,35 @@
+import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
+import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
-import type { PostReply } from "./page-replies.js";
+import { ROOT_CALLER, type CallerContext } from "../types.js";
 import type { KernelWorkerRequest } from "./protocol.js";
 
-/** The only requests a bound spawn port may send. */
-const SPAWN_PORT_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
-  "spawnFds",
-  "exitProcess",
-]);
+type SpawnRequest =
+  | AuthorityRequest
+  | Extract<
+      KernelWorkerRequest,
+      {
+        type:
+          | "attachSpawnedLane"
+          | "publishProcess"
+          | "attachAuthorityLane"
+          | "fenceSpawnLane"
+          | "initProcessCwd"
+          | "commitProcessCwd"
+          | "rollbackProcessCwd";
+      }
+    >;
 
-type SpawnRequest = Extract<
-  KernelWorkerRequest,
-  { type: "spawnFds" | "attachSpawnedLane" | "publishProcess" | "fenceSpawnPort" }
->;
+interface PendingCwdTx {
+  readonly pid: number;
+  readonly contextKey: bigint;
+  readonly created: boolean;
+  readonly prevRef: RetainedDirRef | undefined;
+  readonly appliedGeneration: number;
+}
 
 interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
@@ -22,56 +37,207 @@ interface SpawnKernel {
   readonly processTable: KernelProcessTable;
 }
 
-/** Answers one request that arrived on `tag`, the way the page port's requests are answered. */
-type Serve = (req: KernelWorkerRequest, tag: number, post: PostReply) => Promise<unknown>;
-
 /**
- * Spawn records and their host ports. The page's own port is tag 0: it is never fenced and may
- * send anything. A bound port may send only `spawnFds` and `exitProcess`; its fence refuses
- * later requests, joins the admitted ones and reaps the records still pending under it.
+ * Spawn records, Phase 1 fork child contexts, and the process owner's authority lanes. A record
+ * cloned for the page's own port carries tag 0 and is never fenced. A record cloned or fork child
+ * entered on an authority lane carries that lane's id as its tag; the lane's fence seals it, joins
+ * its in-flight request, restores any active fork children, and reaps pending records under it.
  */
 export class SpawnHost {
-  /** Admitted requests that have not settled yet, per bound port. */
-  private readonly ops = new Map<number, Set<Promise<void>>>();
-  private readonly fenced = new Set<number>();
-  private nextTag = 1;
+  /** Clones and exits served, by where they came from: the page's host port or an authority lane. */
+  readonly calls = { port: 0, lane: 0 };
+  private readonly pendingCwdTx = new Map<number, PendingCwdTx>();
+  private nextCwdTxId = 1;
 
-  constructor(
-    private readonly kernel: SpawnKernel,
-    private readonly serve: Serve,
-  ) {}
+  constructor(private readonly kernel: SpawnKernel) {}
 
-  admit(tag: number, type: KernelWorkerRequest["type"]): void {
-    if (tag === 0) return;
-    if (this.ops.has(tag) && !this.fenced.has(tag) && SPAWN_PORT_REQUESTS.has(type)) return;
-    throw new VfsErrnoError(Errno.EBADF, "Spawn port refused");
-  }
-
-  track(tag: number, settled: Promise<void>): void {
-    const ops = this.ops.get(tag);
-    if (!ops) return;
-    ops.add(settled);
-    void settled.finally(() => ops.delete(settled));
-  }
-
+  /** `tag` 0 is the page's host port; any other tag is the authority lane it came from. */
   async handle(req: SpawnRequest, tag: number): Promise<unknown> {
+    if (
+      req.type === "spawnFds" ||
+      req.type === "exitProcess" ||
+      req.type === "stageContext" ||
+      req.type === "retireContext" ||
+      req.type === "forkEnterChild" ||
+      req.type === "forkExitChild"
+    ) {
+      this.count(tag);
+    }
     const table = this.kernel.processTable;
     switch (req.type) {
       case "spawnFds":
         return table.spawnProcess(req.parentPid, req.childPid, req.fds, tag);
+      case "stageContext":
+        return table.stageContext({
+          parentPid: req.parentPid,
+          parentContextKey: req.parentContextKey,
+          childPid: req.childPid,
+          taskPid: req.taskPid,
+          sameTask: req.sameTask,
+          dropCloexec: req.dropCloexec,
+          actions: req.actions,
+          preopens: req.preopens,
+          port: tag,
+        });
+      case "retireContext":
+        if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey);
+        if (req.pid !== undefined) return table.retireContext(req.pid);
+        throw new VfsErrnoError(Errno.EINVAL, "retireContext requires pid or contextKey");
+      case "forkEnterChild":
+        return this.enterForkChild(req.parentLaneId, req.childPid, req.childTaskPid, tag);
+      case "forkExitChild":
+        return this.exitForkChild(req.childContextKey, req.mode);
+      case "exitProcess":
+        if (req.retiresChildContextKey !== undefined) {
+          await this.exitForkChild(req.retiresChildContextKey, "exit");
+        }
+        return table.exitProcess(req.pid);
       case "attachSpawnedLane":
         return this.attach(req);
       case "publishProcess":
         return table.publishProcess(req.pid);
-      case "fenceSpawnPort":
-        await this.fence(req.spawnPort);
-        return table.reapPending(req.spawnPort);
+      case "attachAuthorityLane":
+        return this.attachAuthority(req.laneId, req.sab);
+      case "fenceSpawnLane":
+        return this.fenceSpawnLane(req.laneId);
+      case "initProcessCwd":
+        return this.initProcessCwd(req);
+      case "commitProcessCwd":
+        return this.commitProcessCwd(req.txId);
+      case "rollbackProcessCwd":
+        return this.rollbackProcessCwd(req.txId);
     }
   }
 
+  /** Release any unsettled transactional cwd snapshots during kernel teardown. */
+  async releasePendingCwdTx(): Promise<void> {
+    const txs = Array.from(this.pendingCwdTx.values());
+    this.pendingCwdTx.clear();
+    for (const tx of txs) {
+      await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
+    }
+  }
+
+  private async initProcessCwd(
+    req: Extract<SpawnRequest, { type: "initProcessCwd" }>,
+  ): Promise<number> {
+    const { processTable, dispatcher } = this.kernel;
+    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
+    const existing = processTable.getProcess(req.pid);
+    const created = !existing;
+    const createdProc = created ? processTable.createProcess({ pid: req.pid, caller }) : undefined;
+    let swapped: {
+      readonly contextKey: bigint;
+      readonly previousRef: RetainedDirRef | undefined;
+      readonly appliedGeneration: number;
+    };
+    try {
+      swapped =
+        req.cwd === "/"
+          ? processTable.swapCwdToRoot(req.pid)
+          : await processTable.swapCwd(req.pid, req.cwd);
+    } catch (err) {
+      if (createdProc && !dispatcher.hasAttachedLaneForPid(req.pid)) {
+        await processTable.discardUnattachedProcess(req.pid, createdProc.contextKey, 0);
+      }
+      throw err;
+    }
+    const txId = this.nextCwdTxId++;
+    this.pendingCwdTx.set(txId, {
+      pid: req.pid,
+      contextKey: swapped.contextKey,
+      created,
+      prevRef: swapped.previousRef,
+      appliedGeneration: swapped.appliedGeneration,
+    });
+    return txId;
+  }
+
+  private async commitProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
+    await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
+  }
+
+  private async rollbackProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
+    const { processTable, dispatcher } = this.kernel;
+    if (tx.created) {
+      await processTable.releaseCwdSnapshot(tx.prevRef);
+      if (!dispatcher.hasAttachedLaneForPid(tx.pid)) {
+        await processTable.discardUnattachedProcess(tx.pid, tx.contextKey, tx.appliedGeneration);
+      } else {
+        await processTable.restoreCwdRefIfMatch(
+          tx.pid,
+          tx.contextKey,
+          tx.appliedGeneration,
+          undefined,
+        );
+      }
+      return;
+    }
+    await processTable.restoreCwdRefIfMatch(
+      tx.pid,
+      tx.contextKey,
+      tx.appliedGeneration,
+      tx.prevRef,
+    );
+  }
+
+  private count(tag: number): void {
+    if (tag === 0) this.calls.port++;
+    else this.calls.lane++;
+  }
+
+  private enterForkChild(
+    parentLaneId: number,
+    childPid: number,
+    childTaskPid: number,
+    authorityTag: number,
+  ): bigint {
+    const { dispatcher, processTable } = this.kernel;
+    const { parentPid, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId);
+    const child = processTable.enterForkChild(
+      parentPid,
+      parentIncarnation,
+      childPid,
+      childTaskPid,
+      authorityTag,
+    );
+    try {
+      dispatcher.bindLaneToForkChild(parentLaneId, child);
+    } catch (err) {
+      void this.exitForkChild(child.childContextKey, "exit").catch(() => {});
+      throw err;
+    }
+    return child.childContextKey;
+  }
+
+  private exitForkChild(childContextKey: bigint, mode: "exit" | "exec-commit"): Promise<void> {
+    const { dispatcher, processTable } = this.kernel;
+    return processTable.exitForkChild(childContextKey, mode, (parentContextKey) => {
+      dispatcher.rebindLaneFromForkChild(childContextKey, parentContextKey);
+    });
+  }
+
+  private async fenceSpawnLane(laneId: number): Promise<void> {
+    const { dispatcher, processTable } = this.kernel;
+    await dispatcher.detachLaneSettled(laneId);
+    const forkChildKeys = processTable.listForkChildrenByAuthority(laneId);
+    await Promise.all(forkChildKeys.map((key) => this.exitForkChild(key, "exit")));
+    await processTable.reapPending(laneId);
+  }
+
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
-  private attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): void {
+  private async attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): Promise<void> {
     const { supervisor, processTable, dispatcher } = this.kernel;
+    // Retire any fork child context idempotently before hydrating or refusing the successor (I7).
+    if (req.retiresChildContextKey !== undefined) {
+      await this.exitForkChild(req.retiresChildContextKey, "exec-commit");
+    }
     // A lane id already attached belongs to another request: refuse it and leave it untouched.
     if (supervisor.hasLane(req.laneId)) {
       req.doorbellPort.close();
@@ -80,7 +246,15 @@ export class SpawnHost {
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
-      dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: proc.caller });
+      if (req.cwd !== undefined) {
+        if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
+        else await processTable.chdir(req.pid, req.cwd);
+      }
+      await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
+        caller: proc.caller,
+        generation: req.generation,
+        ...(req.slotTable ? { slotTable: req.slotTable } : {}),
+      });
       proc.pendingPort = undefined;
     } catch (err) {
       supervisor.releaseLane(req.laneId);
@@ -89,30 +263,15 @@ export class SpawnHost {
     }
   }
 
-  bind(port: MessagePort): number {
-    const tag = this.nextTag++;
-    this.ops.set(tag, new Set());
-    const post: PostReply = (response, transfer = []) => port.postMessage(response, transfer);
-    port.onmessage = (event: MessageEvent) => {
-      void this.serve(event.data as KernelWorkerRequest, tag, post);
-    };
-    return tag;
-  }
-
-  async discardPort(tag: number, port: MessagePort): Promise<void> {
-    port.onmessage = null;
-    port.close();
-    await this.fence(tag);
-    await this.kernel.processTable.reapPending(tag);
-    this.ops.delete(tag);
-    this.fenced.delete(tag);
-  }
-
-  /** Each request on the port lands wholly before the fence or is refused after it. */
-  private async fence(tag: number): Promise<void> {
-    const ops = this.ops.get(tag);
-    if (!ops) throw new VfsErrnoError(Errno.EINVAL, "Spawn port refused");
-    this.fenced.add(tag);
-    while (ops.size > 0) await Promise.allSettled(Array.from(ops));
+  /** The lane id is the tag of every record the lane clones. */
+  private attachAuthority(laneId: number, sab: SharedArrayBuffer): void {
+    const { supervisor, dispatcher } = this.kernel;
+    const admitted = supervisor.registerAuthorityLane(laneId, sab);
+    try {
+      dispatcher.attachAuthorityLane(admitted.view, (request) => this.handle(request, laneId));
+    } catch (err) {
+      supervisor.releaseLane(laneId);
+      throw err;
+    }
   }
 }

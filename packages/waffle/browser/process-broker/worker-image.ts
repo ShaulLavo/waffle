@@ -1,8 +1,10 @@
+import { LifetimeAnchors, lifetimeLocks, type LifetimeArm } from "../../core/lifetime.js";
+import { bunWorkers, type WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
 import type { MemberLease } from "../../group/state.js";
 import type { LaunchedTicket } from "../../memory/reservations.js";
 import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.ts";
-import { readOutcome, startStatus } from "../../proc/outcome.js";
-import { ProcessErrno, ProcessError, type ProcessContext } from "../../proc/types.js";
+import { readOutcome, startStatus, type OutcomeWord } from "../../proc/outcome.js";
+import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import { graphicsLaunchRetention, retainAllocationReceipts } from "../display/launch-retention.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operations/protocol.js";
@@ -27,25 +29,178 @@ interface ImageMessages {
   publicationFailed(): void;
 }
 
+interface GuestExitWatch {
+  readonly lifetime: LifetimeAnchors;
+  ready: boolean;
+}
+
+/** Lightweight exit observer and ticket settlement callback detached from a stopped `WorkerImage`. */
+export interface DetachedWorkerExit {
+  readonly observer: Pick<WorkerExitObserver, "whenExited">;
+  readonly settleTicket: (proven: boolean) => void;
+}
+
+function createCloseHandlers(
+  ref: WeakRef<Worker>,
+  onTrustedClose: () => void,
+): { readonly onClose: (event: Event) => void; readonly detach: () => void } {
+  const onClose = (event: Event) => {
+    if (!event.isTrusted) return;
+    onTrustedClose();
+  };
+  return {
+    onClose,
+    detach: () => {
+      ref.deref()?.removeEventListener?.("close", onClose);
+    },
+  };
+}
+
+function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) => void {
+  return (proven: boolean) => launched?.stopped(proven);
+}
+
+/**
+ * Tracks one non-group Worker's physical exit proof independently of the live `WorkerImage`,
+ * so a pending proof never retains launch state, shared buffers, or process records.
+ */
+class WorkerExitObserver {
+  private outcome: boolean | undefined;
+  private waiters: ((proven: boolean) => void)[] = [];
+  private watch: GuestExitWatch | undefined;
+  private watchingClose = false;
+  private detachClose: (() => void) | undefined;
+
+  /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
+  watchClose(worker: Worker): void {
+    if (!bunWorkers || typeof worker.addEventListener !== "function") return;
+    this.watchingClose = true;
+    const { onClose, detach } = createCloseHandlers(new WeakRef(worker), () => {
+      this.clearClose();
+      this.settle(true);
+    });
+    this.detachClose = detach;
+    worker.addEventListener("close", onClose);
+  }
+
+  armLifetime(locks: LockManager): LifetimeArm {
+    const lifetime = new LifetimeAnchors(locks, "waffle-guest");
+    this.watch = { lifetime, ready: false };
+    return lifetime.arm;
+  }
+
+  identify({ name, client }: WorkerLifetimeReply): void {
+    const watch = this.watch;
+    if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return;
+    if (!client) {
+      this.releaseWatch();
+      return;
+    }
+    watch.ready = true;
+    watch.lifetime.identify(client);
+    watch.lifetime.awaitExit(
+      () => this.settle(true),
+      () => this.settle(false),
+      false,
+    );
+  }
+
+  expectExit(posted: boolean, grouped: boolean): void {
+    if (this.outcome !== undefined) return;
+    if (!posted) {
+      this.releaseWatch();
+      this.settle(true);
+      return;
+    }
+    if (grouped) {
+      this.releaseWatch();
+      this.settle(false);
+      return;
+    }
+    if (bunWorkers) {
+      if (!this.watchingClose) this.settle(false);
+      return;
+    }
+    const watch = this.watch;
+    if (watch?.ready) {
+      watch.lifetime.expectExit();
+      return;
+    }
+    this.releaseWatch();
+    this.settle(false);
+  }
+
+  /**
+   * Run `callback` once this Worker's physical exit is proven (`true`) or unprovable (`false`).
+   * Native `terminate()` returning is never proof on its own.
+   */
+  whenExited(callback: (proven: boolean) => void): void {
+    if (this.outcome !== undefined) {
+      callback(this.outcome);
+      return;
+    }
+    this.waiters.push(callback);
+  }
+
+  releaseWatch(): void {
+    this.watch?.lifetime.release();
+    this.watch = undefined;
+  }
+
+  cancel(): void {
+    this.releaseWatch();
+    this.clearClose();
+    this.waiters = [];
+  }
+
+  private clearClose(): void {
+    const detach = this.detachClose;
+    this.detachClose = undefined;
+    detach?.();
+  }
+
+  private settle(proven: boolean): void {
+    if (this.outcome !== undefined) return;
+    this.outcome = proven;
+    this.releaseWatch();
+    this.clearClose();
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const waiter of waiters) waiter(proven);
+  }
+}
+
 /** Owns one native Worker and the allocation receipt for that image. */
 export class WorkerImage {
+  #start?: ProcessStartRecord;
+  #memory?: BigInt64Array;
+  #claim?: Int32Array<SharedArrayBuffer>;
+  #outcome?: OutcomeWord;
+  #pipes?: Pick<WorkerPipeBroker, "recoverReservations">;
   #worker?: Worker;
   #launched?: LaunchedTicket;
   #guestEnded = false;
   #posted = false;
   #retiredUnstarted = false;
+  #grouped = false;
+  readonly #exit = new WorkerExitObserver();
   readonly #reservationOwner: number;
   /** The one native terminate() of this Worker, started early or by the stop path. */
   #ended?: Promise<void>;
   #endGuest?: () => void;
 
   constructor(
-    private readonly start: ProcessStartRecord,
-    private readonly memory: BigInt64Array,
-    private readonly claim: Int32Array<SharedArrayBuffer>,
-    private readonly context: Pick<ProcessContext, "outcome">,
-    private readonly pipes: Pick<WorkerPipeBroker, "recoverReservations">,
+    start: ProcessStartRecord,
+    memory: BigInt64Array,
+    claim: Int32Array<SharedArrayBuffer>,
+    outcome: OutcomeWord,
+    pipes: Pick<WorkerPipeBroker, "recoverReservations">,
   ) {
+    this.#start = start;
+    this.#memory = memory;
+    this.#claim = claim;
+    this.#outcome = outcome;
+    this.#pipes = pipes;
     this.#reservationOwner = pipeReservationOwner(claim);
   }
 
@@ -57,7 +212,8 @@ export class WorkerImage {
     report: (error: unknown) => void,
   ): void {
     const worker = (this.#worker = pool.take(source));
-    markStart(this.start, "worker-constructed");
+    this.#exit.watchClose(worker);
+    if (this.#start) markStart(this.#start, "worker-constructed");
     const launched = (this.#launched = commit());
     if (graphics)
       retainAllocationReceipts(worker, launched, graphicsLaunchRetention(graphics), report);
@@ -71,8 +227,18 @@ export class WorkerImage {
   ): void {
     const worker = this.#worker;
     if (!worker) throw new Error("Worker image has no acquired worker");
+    const start = this.#start;
+    const memory = this.#memory;
+    const outcome = this.#outcome;
+    if (!start || !memory || !outcome) throw new Error("Worker image live state was cleared");
+    this.#grouped = group !== undefined;
+    const published = this.armLifetime(request, group);
     worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
-      startMessage(this.start, data, this.memory, this.context.outcome);
+      if (isWorkerLifetimeReply(data)) {
+        this.#exit.identify(data);
+        return;
+      }
+      startMessage(start, data, memory, outcome);
       if (guestFinished(data?.type)) this.endGuest();
       events.message(data);
     };
@@ -81,20 +247,21 @@ export class WorkerImage {
       events.error(event);
     };
     try {
-      if (readOutcome(this.context.outcome))
+      if (readOutcome(outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication");
-      const ports: Transferable[] = [request.filesystem.port];
-      if (request.notifications) ports.push(request.notifications.port);
-      if (request.network) ports.push(request.network.port);
-      if (request.graphics) ports.push(request.graphics.port);
-      if (request.processOwner) ports.push(request.processOwner.port);
+      const ports: Transferable[] = [published.filesystem.port];
+      if (published.notifications) ports.push(published.notifications.port);
+      if (published.network) ports.push(published.network.port);
+      if (published.graphics) ports.push(published.graphics.port);
+      if (published.processOwner) ports.push(published.processOwner.attachments);
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
-        ? [request, operations]
-        : request;
+        ? [published, operations]
+        : published;
       worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
       this.#posted = true;
-      markStart(this.start, "start-posted");
+      markStart(start, "start-posted");
     } catch (error) {
+      this.#exit.releaseWatch();
       events.publicationFailed();
       throw error;
     }
@@ -112,12 +279,26 @@ export class WorkerImage {
     this.#launched?.controlAllocated(buffer);
   }
 
-  retireAllocation(): void {
-    this.#launched?.stopped();
+  /**
+   * Detaches the exit observer and ticket settlement callback so a pending exit proof keeps
+   * only lightweight accounting data, never this live image or its shared buffers.
+   */
+  detachExitObserver(): DetachedWorkerExit {
+    const launched = this.#launched;
+    this.#launched = undefined;
+    return {
+      observer: this.#exit,
+      settleTicket: ticketSettler(launched),
+    };
   }
 
   stopFailed(errors: readonly unknown[]): void {
-    this.#launched?.failed(errors);
+    this.#exit.cancel();
+    const launched = this.#launched;
+    this.#launched = undefined;
+    this.#worker = undefined;
+    this.clearLiveState();
+    launched?.failed(errors);
   }
 
   /**
@@ -131,7 +312,8 @@ export class WorkerImage {
   retireUnstarted(): boolean {
     if (this.#retiredUnstarted) return true;
     const worker = this.#worker;
-    if (!worker || !this.#posted || !retireBootstrap(this.claim)) return false;
+    const claim = this.#claim;
+    if (!worker || !claim || !this.#posted || !retireBootstrap(claim)) return false;
     this.#retiredUnstarted = true;
     // terminate() awaits this same termination and keeps its failure accounting.
     void this.endWorker(worker).catch(() => {});
@@ -142,9 +324,16 @@ export class WorkerImage {
     replacing: boolean,
     group: MemberLease | undefined,
     signalStop: () => void,
+    attachments?: StopDrain,
   ): Promise<void> {
     const worker = this.#worker;
-    if (!worker) return;
+    if (!worker) {
+      if (!this.#posted) this.#exit.expectExit(false, this.#grouped);
+      this.clearLiveState();
+      return;
+    }
+    const claim = this.#claim!;
+    const pipes = this.#pipes!;
     let ended: Promise<void> | undefined;
     // A busy Wasm thread cannot reliably be terminated on iOS Safari. Select SIGKILL
     // and allow bounded unwind first. Exec replacement stops the image without ending
@@ -155,18 +344,42 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
-      const active = closePipeReservationAdmission(this.claim);
-      if (active !== undefined)
-        await atomicsWaitAsyncFor(this.claim, 0, active, STOP_UNWIND_MS).value;
+      const active = closePipeReservationAdmission(claim);
+      if (active !== undefined) await atomicsWaitAsyncFor(claim, 0, active, STOP_UNWIND_MS).value;
+      const draining = attachments?.drain();
+      if (draining) await draining;
       ended = this.endWorker(worker);
     } finally {
       group?.stopRequested();
     }
     await ended;
-    if (clearPipeReservation(this.claim)) this.pipes.recoverReservations(this.#reservationOwner);
+    attachments?.terminated();
+    if (clearPipeReservation(claim)) pipes.recoverReservations(this.#reservationOwner);
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;
+    this.#exit.expectExit(this.#posted, this.#grouped);
+    this.clearLiveState();
+  }
+
+  private armLifetime(
+    request: RuntimeWorkerRequest,
+    group: ReturnType<MemberLease["launch"]> | undefined,
+  ): RuntimeWorkerRequest {
+    if (group || bunWorkers) return request;
+    const locks = lifetimeLocks();
+    if (!locks) return request;
+    return { ...request, lifetime: this.#exit.armLifetime(locks) };
+  }
+
+  private clearLiveState(): void {
+    this.#start = undefined;
+    this.#memory = undefined;
+    this.#claim = undefined;
+    this.#outcome = undefined;
+    this.#pipes = undefined;
+    this.#ended = undefined;
+    this.#endGuest = undefined;
   }
 
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
@@ -180,8 +393,10 @@ export class WorkerImage {
   }
 
   private guestEntered(): boolean {
+    const outcome = this.#outcome;
+    if (!outcome) return false;
     try {
-      return startStatus(this.context.outcome) === 0;
+      return startStatus(outcome) === 0;
     } catch {
       return false;
     }
@@ -200,6 +415,22 @@ export class WorkerImage {
       this.#endGuest = undefined;
     });
   }
+}
+
+/**
+ * The image's attachment port around its Worker's terminate(), which in Firefox drops what
+ * the Worker posted just before it. `drain` waits, bounded, for what the image counted, or
+ * returns undefined when nothing is missing; `terminated` refuses what never arrived.
+ */
+export interface StopDrain {
+  drain(): Promise<void> | undefined;
+  terminated(): void;
+}
+
+function isWorkerLifetimeReply(
+  data: RuntimeWorkerMessage | undefined,
+): data is WorkerLifetimeReply {
+  return typeof data === "object" && data !== null && data.type === "worker-lifetime";
 }
 
 /** Messages posted once the guest can no longer run. */

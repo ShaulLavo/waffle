@@ -351,7 +351,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await f1a.lock({ style: "flock", type: "unlock" });
 
     // POSIX record lock: F_GETLK reports conflict with pid 202
-    const conflict = f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n });
+    const conflict = await f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n });
     expect(conflict).toEqual({ type: "exclusive", pid: 202, start: 0n, length: 10n });
 
     // POSIX deadlock detection (P1 holds [100..110), P2 holds [0..10); P1 waits on [0..10), P2 requests [100..110) -> EDEADLK)
@@ -375,7 +375,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // Closing ANY FD of P1 for that inode releases P1's POSIX locks (f1b closes -> f1a's POSIX lock released!)
     await f1b.close();
     expect(
-      f2.getLock({ style: "posix", type: "exclusive", start: 100n, length: 10n }),
+      await f2.getLock({ style: "posix", type: "exclusive", start: 100n, length: 10n }),
     ).toBeUndefined();
 
     // OFD record locks survive closing a duplicate FD until the final OFD reference closes
@@ -624,7 +624,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close();
   });
 
-  test("regression #1/#2/#3: serialized commit agreement, full EntryVersion CAS, and unified path rules", async () => {
+  test("serialized commit agreement, full EntryVersion CAS, and unified path rules", async () => {
     const vfs = new VfsEngine();
     await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
@@ -757,7 +757,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close();
   });
 
-  test("regression #4/#5: mount/bind/revision lifetimes, stacked mounts, serialized OFD dup I/O", async () => {
+  test("mount/bind/revision lifetimes, stacked mounts, serialized OFD dup I/O", async () => {
     const vfs = new VfsEngine();
     await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
@@ -848,7 +848,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close();
   });
 
-  test("regression #6: isolated tmpfs locks, closed waiter cancel, Linux flock conversion, live EDEADLK", async () => {
+  test("isolated tmpfs locks, closed waiter cancel, Linux flock conversion, live EDEADLK", async () => {
     const vfs = new VfsEngine();
     const t1 = new TmpfsDriver({ budget: vfs.tmpfsBudget });
     const t2 = new TmpfsDriver({ budget: vfs.tmpfsBudget });
@@ -934,7 +934,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await r2.close();
   });
 
-  test("regression #7/#8/#9/#10: watch ordering/bind/exchange/expiry, key-ordered readdir, tmpfs bounds", async () => {
+  test("watch ordering/bind/exchange/expiry, key-ordered readdir, tmpfs bounds", async () => {
     const vfs = new VfsEngine();
     await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
@@ -1022,12 +1022,12 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close();
   });
 
-  test("regression R2 #1-#10: O_TRUNC revalidation, symlink CAS, bind covered/masked watch, PTY duplex, snapshot readdir, virtual generations", async () => {
+  test("O_TRUNC revalidation, symlink CAS, bind covered/masked watch, PTY duplex, snapshot readdir, virtual generations", async () => {
     const vfs = new VfsEngine();
     await mountDefaultEphemeral(vfs);
     const root = await vfs.openRoot("/");
 
-    // R2 #1: Entry-bound O_TRUNC queued behind rename must reject ESTALE without truncating file!
+    // Entry-bound O_TRUNC queued behind rename must reject ESTALE without truncating file!
     await root.mkdir("e1");
     const ef = await root.open("e1/keep.txt", { access: "write", create: true });
     await ef.write(enc.encode("precious"));
@@ -1043,11 +1043,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       expect((truncRes.reason as VfsErrnoError).errno).toBe(Errno.ESTALE);
     }
     expect(dec.decode((await root.readFile("e1-moved/keep.txt")).bytes)).toBe("precious");
-    // R2 #7: Expired entry-bound handle permanently refuses new watch() subscriptions!
+    // Expired entry-bound handle permanently refuses new watch() subscriptions!
     expect(() => eCap.watch()).toThrow(VfsErrnoError);
     await eCap.close();
 
-    // R2 #2: stat("alias/file") EntryVersion works with conditional unlink through symlink,
+    // stat("alias/file") EntryVersion works with conditional unlink through symlink,
     // and exchange rejects destination trailing slash on a regular file.
     await root.mkdir("realdir");
     const rf = await root.open("realdir/item.txt", { access: "write", create: true });
@@ -1060,7 +1060,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await regFile.close();
     await expectErrno(root.rename("realdir", "plain.txt/", { exchange: true }), Errno.ENOTDIR);
 
-    // R2 #3 & #6: Covered directory protected through bind alias; bind watcher ignores nested mount!
+    // Covered directory protected through bind alias; bind watcher ignores nested mount!
     await root.mkdir("srcroot/masked", { recursive: true });
     const srcCap = await vfs.openRoot("/srcroot");
     const bindInfo = await vfs.bindMount(srcCap, "/bindview", {
@@ -1085,7 +1085,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     }
     await vfs.unmount(nestedMnt.id);
     await bindCap.close();
-    // R2 #7: Detaching mount with active watcher releases driver cleanly!
+    // Detaching mount with active watcher releases driver cleanly!
     const detachDrv = new TmpfsDriver({ budget: vfs.tmpfsBudget });
     let driverReleased = false;
     const origRelease = detachDrv.release.bind(detachDrv);
@@ -1103,7 +1103,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(bindInfo.id);
     await srcCap.close();
 
-    // R2 #4: Parked PTY read does NOT block PTY write, and close settles parked read + mount!
+    // Parked PTY read does NOT block PTY write, and close settles parked read + mount!
     let resolveParkedRead!: (n: number) => void;
     let ptyClosed = false;
     const ptyWrites: Uint8Array[] = [];
@@ -1141,7 +1141,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(await parkedRead).toBe(0);
     await vfs.unmount(dupDevMnt.id);
 
-    // R2 #5: Two independent tmpfs drivers with the SAME volumeId do NOT collide on locks!
+    // Two independent tmpfs drivers with the SAME volumeId do NOT collide on locks!
     const dupVolA = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
     const dupVolB = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
     const mA = await vfs.mount({ at: "/volA", driver: dupVolA, createMountPoint: true });
@@ -1156,7 +1156,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(mA.id);
     await vfs.unmount(mB.id);
 
-    // R2 #8: Retained directory snapshot ignores rename a->c & concurrent first next() serializes!
+    // Retained directory snapshot ignores rename a->c & concurrent first next() serializes!
     await root.mkdir("snapdir");
     for (const name of ["a", "b"]) {
       const f = await root.open(`snapdir/${name}`, { access: "write", create: true });
@@ -1177,7 +1177,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(c1.done).toBe(false);
     expect(c2.done).toBe(true);
 
-    // R2 #10: Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file,
+    // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file,
     // PID reuse invalidates old cmdline FD, and devfs readdir clones name bytes!
     const exeF = await root.open("bin.wasm", { access: "write", create: true, mode: 0o755 });
     await exeF.write(enc.encode("KEEP-ME"));
@@ -1226,7 +1226,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await d2Cap.close();
     await vfs.unmount(dm2.id);
 
-    // R3 #1: Parked PTY read settling during ptyHandle.close() must NOT release mount early!
+    // Parked PTY read settling during ptyHandle.close() must NOT release mount early!
     let ptyReleaseGuard = false;
     let finishClose!: () => void;
     let driverReleasedEarly = false;
@@ -1267,7 +1267,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(ptyReleaseGuard).toBe(true);
     expect(driverReleasedEarly).toBe(false);
 
-    // R3 #2: Bind watcher does NOT receive metadata changes on a covered directory itself!
+    // Bind watcher does NOT receive metadata changes on a covered directory itself!
     await root.mkdir("mview/covered", { recursive: true });
     const mvSrc = await vfs.openRoot("/mview");
     const mvBind = await vfs.bindMount(mvSrc, "/mvbind", {
@@ -1293,7 +1293,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(mvBind.id);
     await mvSrc.close();
 
-    // R3 #3: 32 cursors over a shared tmpfs directory reuse one CoW snapshot within budget!
+    // 32 cursors over a shared tmpfs directory reuse one CoW snapshot within budget!
     await root.mkdir("shared-snap");
     for (let i = 0; i < 64; i++) {
       const f = await root.open(`shared-snap/f-${String(i).padStart(3, "0")}`, {
@@ -1315,7 +1315,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     for (const it of iters) await it.return?.();
     expect(vfs.tmpfsBudget.used).toBe(usedBeforeCursors);
 
-    // R3 #4: readFile captures contentVersion and metadataVersion from the same revision!
+    // readFile captures contentVersion and metadataVersion from the same revision!
     const raceDriver = new TmpfsDriver({ budget: vfs.tmpfsBudget });
     const raceMnt = await vfs.mount({ at: "/vrace", driver: raceDriver, createMountPoint: true });
     const raceRoot = await vfs.openRoot("/vrace");
@@ -1342,7 +1342,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await raceRoot.close();
     await vfs.unmount(raceMnt.id);
 
-    // R3 #5: Procfs/devfs reject missing generation and bound idle generation cache!
+    // Procfs/devfs reject missing generation and bound idle generation cache!
     const badProc = new ProcfsDriver({
       listPids: () => [5],
       getProcess: () =>
@@ -1483,6 +1483,52 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     } finally {
       await urandom.close();
       await devRoot.close();
+    }
+  });
+
+  test("read-only O_CREAT on an existing directory fails with EISDIR", async () => {
+    const vfs = new VfsEngine();
+    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
+    await vfs.mount({ at: "/", driver: tmp });
+    const root = await vfs.openRoot("/");
+    try {
+      await root.mkdir("dir");
+      await expectErrno(root.open("dir", { access: "read", create: true }), Errno.EISDIR);
+      await expectErrno(vfs.openPath("/dir", { access: "read", create: true }), Errno.EISDIR);
+    } finally {
+      await root.close();
+    }
+  });
+
+  test("growOnly truncate enforces access, seals, and bounds before short-circuiting below EOF", async () => {
+    const vfs = new VfsEngine();
+    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) });
+    await vfs.mount({ at: "/", driver: tmp });
+    const root = await vfs.openRoot("/");
+    try {
+      const rw = await root.open("data", { access: "readwrite", create: true, mode: 0o644 });
+      await rw.write(enc.encode("abcdef"));
+      const before = await rw.stat();
+      // Writable OFD below EOF succeeds without shrinking or mutating content version.
+      await rw.truncate(2n, { growOnly: true });
+      expect(await rw.stat()).toEqual(before);
+      // Read-only OFD rejects growOnly even below EOF.
+      const ro = await root.open("data", { access: "read" });
+      await expectErrno(ro.truncate(1n, { growOnly: true }), Errno.EINVAL);
+      await ro.close();
+      // Sealed inode rejects growOnly even below EOF.
+      const sealed = await root.open("sealed", { access: "readwrite", create: true, mode: 0o644 });
+      await sealed.write(enc.encode("abcdef"));
+      tmp.sealInode(sealed.inode);
+      await expectErrno(sealed.truncate(1n, { growOnly: true }), Errno.EPERM);
+      await sealed.close();
+      // Above EOF grows with zeroes; negative / oversized bounds still fail.
+      await expectErrno(rw.truncate(-1n, { growOnly: true }), Errno.EINVAL);
+      await rw.truncate(8n, { growOnly: true });
+      expect(dec.decode((await root.readFile("data")).bytes)).toBe("abcdef\0\0");
+      await rw.close();
+    } finally {
+      await root.close();
     }
   });
 });

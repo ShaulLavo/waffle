@@ -1,17 +1,13 @@
 import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { NETWORK_ASSETS } from "./build-network.js";
 import { assertWasiLibcBuildInputs, wasiLibcBuildInputs } from "./package-inputs.js";
+import { CommandCleanupError, confirmsRetirement, startOwned } from "../scripts/owned-command.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
-const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-"));
-const archiveDirectory = join(scratch, "archive");
-const extractDirectory = join(scratch, "extract");
-const consumerDirectory = join(scratch, "consumer");
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -30,11 +26,137 @@ function verifyExportTargets(root: string, entry: Record<string, unknown>): void
   }
 }
 
-async function packRuntime(): Promise<string> {
+async function runCommand(
+  command: string,
+  args: readonly string[],
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    signal: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<string> {
+  const result = await startOwned([command].concat(args), {
+    cwd: options.cwd,
+    env: options.env,
+    output: "pipe",
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? 600_000,
+  }).result;
+  if (result.exitCode === 0 && !result.stopped) return result.stdout;
+  const detail = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
+  const status = result.stopped
+    ? `${result.exitCode}, interrupted or timed out`
+    : String(result.exitCode);
+  throw new Error(`${command} ${args.join(" ")} failed (${status})${detail ? `:\n${detail}` : ""}`);
+}
+
+async function runPhaseTask(
+  task: (signal: AbortSignal) => Promise<void>,
+  controller: AbortController,
+  recordError: (error: unknown) => void,
+): Promise<void> {
+  try {
+    await task(controller.signal);
+  } catch (error) {
+    recordError(error);
+    controller.abort(error);
+    throw error;
+  }
+}
+
+async function executeTarballPhase(
+  phase: readonly ((signal: AbortSignal) => Promise<void>)[],
+  controller: AbortController,
+): Promise<{ readonly cleanupFailed: boolean }> {
+  controller.signal.throwIfAborted();
+  let firstError: unknown;
+  let hasError = false;
+  const recordError = (error: unknown) => {
+    if (hasError) return;
+    hasError = true;
+    firstError = error;
+  };
+  const settled = await Promise.allSettled(
+    phase.map((task) => runPhaseTask(task, controller, recordError)),
+  );
+  const cleanupFailed = settled.some(
+    (result) => result.status === "rejected" && result.reason instanceof CommandCleanupError,
+  );
+  if (hasError) {
+    throw Object.assign(new Error("phase failed"), { cause: firstError, cleanupFailed });
+  }
+  controller.signal.throwIfAborted();
+  return { cleanupFailed };
+}
+
+async function finishTarballScratch(
+  scratch: string,
+  safeToRemove: boolean,
+  options: {
+    removeScratch?: (path: string) => Promise<void>;
+    onRetained?: (path: string) => void;
+  },
+): Promise<void> {
+  if (safeToRemove) {
+    const remove = options.removeScratch ?? ((path) => rm(path, { recursive: true, force: true }));
+    await remove(scratch);
+    return;
+  }
+  const report =
+    options.onRetained ??
+    ((path) => console.error(`Cleanup did not finish; retained scratch: ${path}`));
+  report(scratch);
+}
+
+export async function runTarballPhases(
+  scratch: string,
+  phases: readonly (readonly ((signal: AbortSignal) => Promise<void>)[])[],
+  options: {
+    signal?: AbortSignal;
+    retirementConfirmed?: () => boolean;
+    removeScratch?: (path: string) => Promise<void>;
+    onRetained?: (path: string) => void;
+  } = {},
+): Promise<{ removed: boolean }> {
+  const controller = new AbortController();
+  const external = options.signal;
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external?.aborted) controller.abort(external.reason);
+  else external?.addEventListener("abort", onExternalAbort, { once: true });
+  let safeToRemove = (options.retirementConfirmed ?? confirmsRetirement)();
+  let phaseError: unknown;
+  let hasPhaseError = false;
+  try {
+    for (const phase of phases) {
+      const outcome = await executeTarballPhase(phase, controller);
+      if (outcome.cleanupFailed) safeToRemove = false;
+    }
+    controller.signal.throwIfAborted();
+  } catch (error) {
+    hasPhaseError = true;
+    if (error instanceof Error && "cleanupFailed" in error) {
+      if ((error as { cleanupFailed?: boolean }).cleanupFailed) safeToRemove = false;
+      phaseError = error.cause;
+    } else {
+      phaseError = error;
+    }
+  }
+  try {
+    await finishTarballScratch(scratch, safeToRemove, options);
+  } finally {
+    external?.removeEventListener("abort", onExternalAbort);
+  }
+  if (hasPhaseError) throw phaseError;
+  controller.signal.throwIfAborted();
+  return { removed: safeToRemove };
+}
+
+async function packRuntime(archiveDirectory: string, signal: AbortSignal): Promise<string> {
   await mkdir(archiveDirectory);
-  execFileSync("bun", ["pm", "pack", "--destination", archiveDirectory], {
+  await runCommand("bun", ["pm", "pack", "--destination", archiveDirectory], {
     cwd: packageRoot,
-    stdio: "pipe",
+    signal,
   });
   const archives = (await readdir(archiveDirectory)).filter((entry) => entry.endsWith(".tgz"));
   if (archives.length !== 1)
@@ -42,14 +164,19 @@ async function packRuntime(): Promise<string> {
   return join(archiveDirectory, archives[0]!);
 }
 
-async function run(): Promise<void> {
+async function prepareArchive(
+  archiveDirectory: string,
+  extractDirectory: string,
+  consumerDirectory: string,
+  retained: string | undefined,
+  signal: AbortSignal,
+): Promise<{ archive: string; packedRoot: string; nodeSpecifiers: string[] }> {
   await Promise.all([mkdir(extractDirectory), mkdir(consumerDirectory)]);
-  const retained = process.argv[2];
-  const archive = retained ? resolve(retained) : await packRuntime();
-  execFileSync("tar", ["-xzf", archive, "-C", extractDirectory], { stdio: "pipe" });
+  const archive = retained ? resolve(retained) : await packRuntime(archiveDirectory, signal);
+  await runCommand("tar", ["-xzf", archive, "-C", extractDirectory], { signal });
   const packedRoot = join(extractDirectory, "package");
   // Test files, the tests/ directory and GPU code-generation inputs are never loaded by a consumer.
-  const listing = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).split("\n");
+  const listing = (await runCommand("tar", ["-tzf", archive], { signal })).split("\n");
   const unwanted = listing.filter(
     (entry) =>
       entry.endsWith(".test.ts") ||
@@ -107,29 +234,6 @@ async function run(): Promise<void> {
     const packedPatch = await readFile(join(packedRoot, patch));
     if (!sourcePatch.equals(packedPatch)) throw new Error(`archive changed ${patch} bytes`);
   }
-  await writeFile(
-    join(consumerDirectory, "package.json"),
-    JSON.stringify({
-      name: "waffle-tarball-consumer",
-      private: true,
-      type: "module",
-      dependencies: { "@waffle-os/runtime": `file:${archive}`, vite: "8.3.4" },
-    }) + "\n",
-  );
-  execFileSync(
-    "bun",
-    ["install", "--no-progress", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
-    {
-      cwd: consumerDirectory,
-      stdio: "pipe",
-    },
-  );
-  assertWasiLibcBuildInputs(join(consumerDirectory, "node_modules/@waffle-os/runtime"));
-  await isolatedPlaywrightConsumer(archive);
-  await pageRunnerConsumer(consumerDirectory);
-  await frameworkConsumer(consumerDirectory, "packed");
-  await sourceInstallParity(packedRoot);
-  await networkInstallParity(packedRoot);
   const metadata = record(JSON.parse(await readFile(join(packedRoot, "package.json"), "utf8")));
   const peers = record(metadata.peerDependencies);
   const peerMeta = record(record(metadata.peerDependenciesMeta).playwright);
@@ -143,6 +247,33 @@ async function run(): Promise<void> {
     if (typeof entry.node === "string")
       nodeSpecifiers.push(key === "." ? "@waffle-os/runtime" : `@waffle-os/runtime${key.slice(1)}`);
   }
+  return { archive, packedRoot, nodeSpecifiers };
+}
+
+async function packedConsumerSuite(
+  scratch: string,
+  archive: string,
+  consumerDirectory: string,
+  nodeSpecifiers: readonly string[],
+  signal: AbortSignal,
+): Promise<void> {
+  await writeFile(
+    join(consumerDirectory, "package.json"),
+    JSON.stringify({
+      name: "waffle-tarball-consumer",
+      private: true,
+      type: "module",
+      dependencies: { "@waffle-os/runtime": `file:${archive}`, vite: "8.3.4" },
+    }) + "\n",
+  );
+  await runCommand(
+    "bun",
+    ["install", "--no-progress", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
+    { cwd: consumerDirectory, signal },
+  );
+  assertWasiLibcBuildInputs(join(consumerDirectory, "node_modules/@waffle-os/runtime"));
+  await pageRunnerConsumer(consumerDirectory, signal);
+  await frameworkConsumer(consumerDirectory, "packed", signal);
   const nodeScript = `
     for (const specifier of ${JSON.stringify(nodeSpecifiers)}) await import(specifier);
     const { createRuntime } = await import("@waffle-os/runtime");
@@ -170,20 +301,17 @@ async function run(): Promise<void> {
     try { if (network.call("net_listen", 40, 23456) !== 23456) throw new Error("packed network failed"); }
     finally { network.dispose(); }
   `;
-  execFileSync("node", ["--input-type=module", "--eval", nodeScript], {
+  await runCommand("node", ["--input-type=module", "--eval", nodeScript], {
     cwd: consumerDirectory,
-    stdio: "pipe",
+    signal,
   });
-  execFileSync(
+  await runCommand(
     "bun",
     [
       "-e",
       'await import("@waffle-os/runtime"); await import("@waffle-os/runtime/adapter/worker");',
     ],
-    {
-      cwd: consumerDirectory,
-      stdio: "pipe",
-    },
+    { cwd: consumerDirectory, signal },
   );
   await mkdir(join(consumerDirectory, "src"));
   await writeFile(
@@ -204,16 +332,21 @@ async function run(): Promise<void> {
       'try { await runtime.filesystem.writeFile("/hello", "world"); } finally { await runtime.dispose(); }',
     ].join("\n"),
   );
-  execFileSync("bun", ["run", "vite", "build", "--outDir", join(scratch, "vite-dist")], {
+  await runCommand("bun", ["run", "vite", "build", "--outDir", join(scratch, "vite-dist")], {
     cwd: consumerDirectory,
-    stdio: "pipe",
+    signal,
   });
 }
 
-function consumerCommand(directory: string, command: string, args: string[]): void {
-  execFileSync(command, args, {
+function consumerCommand(
+  directory: string,
+  command: string,
+  args: readonly string[],
+  signal: AbortSignal,
+): Promise<string> {
+  return runCommand(command, args, {
     cwd: directory,
-    stdio: "pipe",
+    signal,
     env: {
       ...process.env,
       NODE_PATH: "",
@@ -392,7 +525,11 @@ export async function run(factory: (scratch: string) => Driver) {
   return runPageSuite(adapter, factory, { resultPath: "/absolute/result.json", ...options });
 }
 `;
-async function isolatedPlaywrightConsumer(archive: string): Promise<void> {
+async function isolatedPlaywrightConsumer(
+  scratch: string,
+  archive: string,
+  signal: AbortSignal,
+): Promise<void> {
   const directory = join(scratch, "isolated-consumer");
   await mkdir(directory);
   await writeFile(
@@ -429,52 +566,66 @@ async function isolatedPlaywrightConsumer(archive: string): Promise<void> {
       files: ["driver.ts"],
     }),
   );
-  consumerCommand(directory, "bun", [
-    "install",
-    "--no-progress",
-    "--ignore-scripts",
-    "--linker=isolated",
-  ]);
-  consumerCommand(directory, "bun", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"]);
-  consumerCommand(directory, "bun", ["driver.ts"]);
+  await consumerCommand(
+    directory,
+    "bun",
+    ["install", "--no-progress", "--ignore-scripts", "--linker=isolated"],
+    signal,
+  );
+  await consumerCommand(
+    directory,
+    "bun",
+    ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
+    signal,
+  );
+  await consumerCommand(directory, "bun", ["driver.ts"], signal);
 }
-async function pageRunnerConsumer(directory: string): Promise<void> {
+async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promise<void> {
   await writeFile(
     join(directory, "page.ts"),
     'export { isHostedPage, startPage, cleanupStorage } from "@waffle-os/runtime/testing/page-runner/page";',
   );
   await writeFile(join(directory, "page-runner.ts"), pageRunnerScript);
-  consumerCommand(directory, "bun", ["page-runner.ts"]);
-  consumerCommand(directory, "node", [
-    "--input-type=module",
-    "--eval",
-    `
+  await consumerCommand(directory, "bun", ["page-runner.ts"], signal);
+  await consumerCommand(
+    directory,
+    "node",
+    [
+      "--input-type=module",
+      "--eval",
+      `
     for (const path of ["@waffle-os/runtime/testing/page-runner", "@waffle-os/runtime/testing/page-runner/page", "@waffle-os/runtime/testing/page-runner/playwright"]) {
       try { await import(path); throw new Error("Node accepted Bun-only entry " + path); }
       catch (error) { if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error; }
     }
   `,
-  ]);
+    ],
+    signal,
+  );
   const manifestPath = join(directory, "package.json");
   const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")));
   manifest.devDependencies = { playwright: "1.64.1", typescript: "7.0.2", "@types/bun": "1.4.4" };
   await writeFile(manifestPath, JSON.stringify(manifest));
-  consumerCommand(directory, "bun", [
-    "install",
-    "--no-progress",
-    "--ignore-scripts",
-    "--linker=hoisted",
-    "--backend=copyfile",
-  ]);
-  consumerCommand(directory, "bun", [
-    "-e",
-    `
+  await consumerCommand(
+    directory,
+    "bun",
+    ["install", "--no-progress", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
+    signal,
+  );
+  await consumerCommand(
+    directory,
+    "bun",
+    [
+      "-e",
+      `
     import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
     const path = Bun.fileURLToPath(import.meta.resolve("playwright"));
     if (!path.startsWith(process.cwd() + "/node_modules/")) throw new Error("Playwright ancestor leak " + path);
     if (typeof PlaywrightDriver !== "function") throw new Error("missing explicit driver");
   `,
-  ]);
+    ],
+    signal,
+  );
   // The tarball has no tests/ directory, so every exported helper must load on its own.
   const installedManifest = record(
     JSON.parse(
@@ -484,18 +635,23 @@ async function pageRunnerConsumer(directory: string): Promise<void> {
   const helperSpecifiers = Object.keys(record(installedManifest.exports))
     .filter((key) => key.startsWith("./testing/"))
     .map((key) => `@waffle-os/runtime${key.slice(1)}`);
-  consumerCommand(directory, "bun", [
-    "--eval",
-    `
+  await consumerCommand(
+    directory,
+    "bun",
+    [
+      "--eval",
+      `
     Bun.env.PLAYWRIGHT_BROWSERS_PATH = ${JSON.stringify(join(directory, "no-browser-binaries"))};
     for (const specifier of ${JSON.stringify(helperSpecifiers)}) await import(specifier);
     `,
-  ]);
+    ],
+    signal,
+  );
   await writeFile(
     join(directory, "cleanup-errors.ts"),
     await readFile(join(import.meta.dir, "fixtures/page-runner-error-consumer.ts")),
   );
-  consumerCommand(directory, "bun", ["cleanup-errors.ts"]);
+  await consumerCommand(directory, "bun", ["cleanup-errors.ts"], signal);
   await writeFile(join(directory, "adapter.ts"), adapterTypes);
   await writeFile(
     join(directory, "tsconfig.json"),
@@ -514,32 +670,49 @@ async function pageRunnerConsumer(directory: string): Promise<void> {
       include: ["adapter.ts", "page.ts"],
     }),
   );
-  consumerCommand(directory, "bun", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"]);
+  await consumerCommand(
+    directory,
+    "bun",
+    ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
+    signal,
+  );
 }
 
-async function frameworkConsumer(directory: string, phase: string): Promise<void> {
-  consumerCommand(directory, "node", [
-    "--input-type=module",
-    "--eval",
-    `
+async function frameworkConsumer(
+  directory: string,
+  phase: string,
+  signal: AbortSignal,
+): Promise<void> {
+  await consumerCommand(
+    directory,
+    "node",
+    [
+      "--input-type=module",
+      "--eval",
+      `
     import { createFrameworkHost } from "@waffle-os/runtime/testing/page-runner/framework";
     import { getFrameworkObservation } from "@waffle-os/runtime/testing/page-runner/framework-page";
     if (typeof createFrameworkHost !== "function" || getFrameworkObservation() !== undefined) throw new Error("bad Node framework entry");
     const entry = import.meta.resolve("@waffle-os/runtime/testing/page-runner/framework");
     if (!entry.endsWith("/node_modules/@waffle-os/runtime/dist/testing/page-runner/framework.js")) throw new Error("Node did not resolve prepared installed JavaScript");
   `,
-  ]);
+    ],
+    signal,
+  );
   // instrumentDocument walks up from the installed host file to the prepared bootstrap script.
   await writeFile(join(directory, "bootstrap-lookup.mjs"), bootstrapLookupScript);
   for (const runtime of ["node", "bun"])
-    consumerCommand(directory, runtime, ["bootstrap-lookup.mjs"]);
+    await consumerCommand(directory, runtime, ["bootstrap-lookup.mjs"], signal);
   await writeFile(
     join(directory, "framework-page.ts"),
     'export { getFrameworkObservation } from "@waffle-os/runtime/testing/page-runner/framework-page";',
   );
-  consumerCommand(directory, "bun", [
-    "--eval",
-    `
+  await consumerCommand(
+    directory,
+    "bun",
+    [
+      "--eval",
+      `
     const build = await Bun.build({ entrypoints: ["./framework-page.ts"], target: "browser", metafile: true });
     if (!build.success || !build.metafile) throw new Error("framework browser graph failed");
     for (const path of Object.keys(build.metafile.inputs)) {
@@ -547,7 +720,9 @@ async function frameworkConsumer(directory: string, phase: string): Promise<void
       if (!require("node:path").resolve(path).startsWith(process.cwd() + "/")) throw new Error("framework checkout dependency leak");
     }
   `,
-  ]);
+    ],
+    signal,
+  );
   const manifestPath = join(directory, "package.json");
   const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")));
   manifest.devDependencies = {
@@ -559,12 +734,12 @@ async function frameworkConsumer(directory: string, phase: string): Promise<void
     undici: "6.29.1",
   };
   await writeFile(manifestPath, JSON.stringify(manifest));
-  consumerCommand(directory, "bun", [
-    "install",
-    "--ignore-scripts",
-    "--linker=hoisted",
-    "--backend=copyfile",
-  ]);
+  await consumerCommand(
+    directory,
+    "bun",
+    ["install", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
+    signal,
+  );
   await writeFile(
     join(directory, "framework-installed.ts"),
     await readFile(join(packageRoot, "tests/page-runner/framework-controls/installed.ts")),
@@ -587,29 +762,34 @@ async function frameworkConsumer(directory: string, phase: string): Promise<void
       include: ["framework-installed.ts", "framework-page.ts"],
     }),
   );
-  consumerCommand(directory, "bun", [
-    "node_modules/typescript/bin/tsc",
-    "-p",
-    "framework-tsconfig.json",
-  ]);
+  await consumerCommand(
+    directory,
+    "bun",
+    ["node_modules/typescript/bin/tsc", "-p", "framework-tsconfig.json"],
+    signal,
+  );
   for (const mode of ["unowned", "expired", "revoked", "malformed", "wrong-capabilities"]) {
-    execFileSync("node", ["--experimental-strip-types", "framework-installed.ts"], {
+    await runCommand("node", ["--experimental-strip-types", "framework-installed.ts"], {
       cwd: directory,
-      stdio: "pipe",
-      timeout: 55000,
+      signal,
+      timeoutMs: 55_000,
       env: { ...process.env, NODE_PATH: "", W3_MODE: mode },
     });
     console.log(`waffle installed framework ${phase} ${mode}: checked finite abort`);
   }
 }
-async function sourceInstallParity(packedRoot: string): Promise<void> {
+async function sourceInstallParity(
+  scratch: string,
+  packedRoot: string,
+  signal: AbortSignal,
+): Promise<void> {
   const source = join(scratch, "source-package"),
     consumer = join(scratch, "source-consumer");
   await cp(packedRoot, source, {
     recursive: true,
     filter: (path) => path !== join(packedRoot, "dist"),
   });
-  consumerCommand(source, "bun", ["prepare.ts"]);
+  await consumerCommand(source, "bun", ["prepare.ts"], signal);
   await mkdir(consumer);
   await writeFile(
     join(consumer, "package.json"),
@@ -621,13 +801,12 @@ async function sourceInstallParity(packedRoot: string): Promise<void> {
       trustedDependencies: ["@waffle-os/runtime"],
     }),
   );
-  consumerCommand(consumer, "bun", [
-    "install",
-    "--production",
-    "--no-progress",
-    "--linker=hoisted",
-    "--backend=copyfile",
-  ]);
+  await consumerCommand(
+    consumer,
+    "bun",
+    ["install", "--production", "--no-progress", "--linker=hoisted", "--backend=copyfile"],
+    signal,
+  );
   const installed = join(consumer, "node_modules/@waffle-os/runtime");
   if (!existsSync(join(installed, "dist/index.js")))
     throw new Error("source preparation did not emit Node entries");
@@ -636,20 +815,24 @@ async function sourceInstallParity(packedRoot: string): Promise<void> {
   const prepared = join(scratch, "source-prepared-node");
   await rename(join(installed, "dist"), prepared);
   // Remove prepared output to prove all three testing entries use their source targets.
-  await pageRunnerConsumer(consumer);
+  await pageRunnerConsumer(consumer, signal);
   // Installing explicit tooling can recopy prepared source files. W1 already ran without them.
   await rm(join(installed, "dist"), { recursive: true, force: true });
   await rename(prepared, join(installed, "dist"));
-  await frameworkConsumer(consumer, "source");
+  await frameworkConsumer(consumer, "source", signal);
 }
 
-async function networkInstallParity(packedRoot: string): Promise<void> {
+async function networkInstallParity(
+  scratch: string,
+  packedRoot: string,
+  signal: AbortSignal,
+): Promise<void> {
   const noTools = join(scratch, "empty-tools");
   const prepared = join(scratch, "prepared-offline");
   await cp(packedRoot, prepared, { recursive: true });
-  execFileSync(process.execPath, ["prepare.ts"], {
+  await runCommand(process.execPath, ["prepare.ts"], {
     cwd: prepared,
-    stdio: "pipe",
+    signal,
     env: {
       ...process.env,
       WAFFLE_NETWORK_PREBUILT: "1",
@@ -663,9 +846,64 @@ async function networkInstallParity(packedRoot: string): Promise<void> {
   console.log("network install: prepared archive verified offline without compiler tools");
 }
 
-try {
-  await run();
-  console.log("waffle tarball smoke: pass");
-} finally {
-  await rm(scratch, { recursive: true, force: true });
+async function main(): Promise<void> {
+  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-"));
+  const archiveDirectory = join(scratch, "archive");
+  const extractDirectory = join(scratch, "extract");
+  const consumerDirectory = join(scratch, "consumer");
+  const controller = new AbortController();
+  let interruptedSignal: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals) => {
+    interruptedSignal ??= signal;
+    controller.abort(new Error(`interrupted by ${signal}`));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    let prepared: { archive: string; packedRoot: string; nodeSpecifiers: string[] } | undefined;
+    await runTarballPhases(
+      scratch,
+      [
+        [
+          async (signal) => {
+            prepared = await prepareArchive(
+              archiveDirectory,
+              extractDirectory,
+              consumerDirectory,
+              process.argv[2],
+              signal,
+            );
+          },
+        ],
+        [
+          (signal) => isolatedPlaywrightConsumer(scratch, prepared!.archive, signal),
+          (signal) => networkInstallParity(scratch, prepared!.packedRoot, signal),
+          (signal) => sourceInstallParity(scratch, prepared!.packedRoot, signal),
+          (signal) =>
+            packedConsumerSuite(
+              scratch,
+              prepared!.archive,
+              consumerDirectory,
+              prepared!.nodeSpecifiers,
+              signal,
+            ),
+        ],
+      ],
+      { signal: controller.signal },
+    );
+    console.log("waffle tarball smoke: pass");
+  } catch (error) {
+    if (interruptedSignal) {
+      process.exitCode = 128 + (interruptedSignal === "SIGINT" ? 2 : 15);
+      return;
+    }
+    throw error;
+  } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+  }
+}
+
+if (import.meta.main) {
+  await main();
 }

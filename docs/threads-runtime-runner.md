@@ -65,11 +65,12 @@ IOS_UDID=<exact-simulator-uuid> PROCESS_SCRATCH_ROOT=/absolute/scratch \
   bun /absolute/packet/ios-runner.mjs /absolute/packet --result /absolute/ios-result.json
 ```
 
-Actual desktop Safari retains its distinct capability check and existing driver lifecycle:
+Actual desktop Safari retains its distinct capability check and existing driver lifecycle. The
+page server port `0` picks a free one:
 
 ```sh
 bun /absolute/packet/runner.mjs /absolute/packet \
-  http://127.0.0.1:19438 19447 /absolute/desktop-results
+  http://127.0.0.1:19438 0 /absolute/desktop-results
 ```
 
 Start the task-owned desktop `safaridriver` using the host's existing workflow, and stop it after

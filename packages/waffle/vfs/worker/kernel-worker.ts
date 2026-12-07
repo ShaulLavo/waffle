@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath, type ParsedBytePath } from "../bytes.js";
+import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
@@ -9,8 +9,8 @@ import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
+import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
-import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
   PublicRootedHandle,
@@ -24,7 +24,7 @@ import type {
   ReconcileResult,
   RootedFilesystem,
 } from "../public/types.js";
-import type { RootedPublishContext, VfsRootedFilesystem } from "../rooted.js";
+import type { VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
@@ -34,9 +34,7 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
-  type CommitReceipt,
-  type EntryVersion,
-  type InodeId,
+  type FileIdentity,
   type MountInfo,
   type PathStat,
   type RootOptions,
@@ -47,6 +45,20 @@ import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
 import {
+  emitHostPublish,
+  HOST_PUBLISH,
+  isDirectoryLeaf,
+  lastComponent,
+  newFile,
+  replaceWholeFileIfMatches,
+  replacesExisting,
+  runDiskfsStagedPublish,
+  symlinkReferent,
+  validateMatchFileRequest,
+  validateWriteFileRequest,
+  type HostPublish,
+} from "./conditional-write.js";
+import {
   abortError,
   raceAbort,
   rejectLegacyIndexedDbWorkspace,
@@ -54,6 +66,7 @@ import {
 } from "./legacy-format.js";
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { mainThreadGrace } from "./main-thread-grace.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
   type HostResolvedPath,
@@ -91,9 +104,6 @@ interface WorkerMessageScope {
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
 
-/** Write and search rights are judged here; the publish already refused a read-only mount. */
-const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
-
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
 export interface OpenedDisk {
   readonly disk: ExtentDisk;
@@ -102,11 +112,11 @@ export interface OpenedDisk {
   readonly abort?: (error: Error) => void;
 }
 
-/** Requests a drain never joins: the barriers themselves and the lock-wait cancel. */
+/** Requests a drain never joins: the barriers themselves and the end of parked waits. */
 const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "drain",
   "dispose",
-  "cancelLockWaits",
+  "endParkedWaits",
 ]);
 
 function bytePathText(path: BytePath): string {
@@ -147,6 +157,7 @@ function isConditionLost(err: unknown): boolean {
 export class VfsKernelWorkerHost {
   private readonly engine: VfsEngine;
   private readonly supervisor: LaneSupervisor;
+  private readonly pinRegistry: PinWordRegistry;
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
@@ -160,6 +171,8 @@ export class VfsKernelWorkerHost {
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
   private readonly lifetime = new AbortController();
+  /** Disposal ended every parked wait: a later watch ends at once. */
+  private parkedWaitsEnded = false;
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
   private takeover: WorkspaceTakeover | undefined;
@@ -195,18 +208,18 @@ export class VfsKernelWorkerHost {
     this.emitEvent = emitEvent;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
-    this.processTable = new KernelProcessTable(this.engine);
+    this.pinRegistry = new PinWordRegistry();
+    this.processTable = new KernelProcessTable(this.engine, { pinRegistry: this.pinRegistry });
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
+      pinRegistry: this.pinRegistry,
       useWaitAsyncDoorbell: true,
     });
-    this.spawns = new SpawnHost(
-      { supervisor: this.supervisor, dispatcher: this.dispatcher, processTable: this.processTable },
-      (req, tag, post) =>
-        this.handleRequest(req, tag, (handled) => postPageReply(post, req, handled)).catch(
-          reportPageReplyFailure,
-        ),
-    );
+    this.spawns = new SpawnHost({
+      supervisor: this.supervisor,
+      dispatcher: this.dispatcher,
+      processTable: this.processTable,
+    });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
@@ -226,16 +239,19 @@ export class VfsKernelWorkerHost {
 
   async handleRequest(
     req: KernelWorkerRequest,
-    port = 0,
     deliver?: (handled: HandledRequest) => Promise<void>,
   ): Promise<HandledRequest> {
-    const response = this.dispatchRequest(req, port).catch((err: unknown): HandledRequest => ({
+    const response = this.dispatchRequest(req).catch((err: unknown): HandledRequest => ({
       response: formatErrorResponse(req.id, err),
     }));
     const task = response.then(async (handled) => {
       // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
       // closes and replies first.
-      if (req.type === "init" && !handled.response.ok) await this.takeover?.settled();
+      const failedInit = req.type === "init" && !handled.response.ok;
+      if (failedInit) await this.takeover?.settled();
+      // This reply lets the owner stop this Worker: let the main thread finish delivering every
+      // storage reply already observed first.
+      if (failedInit || req.type === "dispose") await mainThreadGrace();
       if (deliver) await deliver(handled);
       else if (handled.settle) await handled.settle(true);
       return handled;
@@ -248,15 +264,29 @@ export class VfsKernelWorkerHost {
         () => {},
       );
       this.hostOps.add(settled);
-      this.spawns.track(port, settled);
       void settled.finally(() => this.hostOps.delete(settled));
     }
     return task;
   }
 
-  /** The page is disposing: a waiting or later workspace lock fails instead of waiting. */
-  private cancelLockWaits(): void {
+  /**
+   * The page is disposing: end every wait that only another owner, a change or the page could end.
+   * A waiting or later workspace lock fails ECANCELED instead of waiting. A blocked or later file
+   * lock wait, the page's or a guest's, is interrupted with EINTR; a guest whose lane disposal then
+   * retires sees OWNER_LOST instead. A takeover consent the page has not decided is declined, and no
+   * later takeover request is joined. Every watch ends, settling each parked watch read and any
+   * later read, and a later watch ends at once. From then on every page request this kernel holds
+   * is its own bounded work. Guest pipe, terminal and socket waits, which the page's own disposal
+   * steps may still need, are interrupted at shutdown (`dispose`).
+   */
+  private async endParkedWaits(): Promise<void> {
+    this.parkedWaitsEnded = true;
     this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
+    this.engine.locks.interruptWaits();
+    this.takeover?.endConsent();
+    for (const { controller } of this.hostWatches.values()) controller.abort();
+    this.hostWatches.clear();
+    await this.remote.endWatches();
   }
 
   /** Join every admitted host request and every admitted guest lane request. */
@@ -265,8 +295,7 @@ export class VfsKernelWorkerHost {
     await this.dispatcher.drain();
   }
 
-  private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
-    this.spawns.admit(port, req.type);
+  private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
@@ -280,8 +309,8 @@ export class VfsKernelWorkerHost {
       await this.dispose();
       return { response: { id: req.id, ok: true } };
     }
-    if (req.type === "cancelLockWaits") {
-      this.cancelLockWaits();
+    if (req.type === "endParkedWaits") {
+      await this.endParkedWaits();
       return ok(req.id);
     }
     if (!this.initialized && this.initPromise) {
@@ -299,7 +328,7 @@ export class VfsKernelWorkerHost {
     }
     const result = await this.dispatchSpecRequest(req);
     if (result) return result;
-    return this.dispatchHostRequest(req, port);
+    return this.dispatchHostRequest(req);
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
@@ -336,39 +365,58 @@ export class VfsKernelWorkerHost {
     return ok(id, value, () => this.remote.discardUndelivered(value));
   }
 
-  private async dispatchHostRequest(
-    req: KernelWorkerRequest,
-    port: number,
-  ): Promise<HandledRequest> {
+  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     switch (req.type) {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
       case "attachLane": {
-        const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
-        const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
-        this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
-        return ok(req.id, undefined, () => this.dispatcher.detachLaneSettled(req.laneId));
+        let registered = false;
+        try {
+          const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
+          registered = true;
+          const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+          const opts = {
+            caller,
+            generation: req.generation,
+            ...(req.slotTable ? { slotTable: req.slotTable } : {}),
+          };
+          const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts);
+          const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined;
+          return ok(req.id, undefined, undo);
+        } catch (err) {
+          req.doorbellPort.close();
+          if (registered) await this.dispatcher.detachLaneSettled(req.laneId);
+          throw err;
+        }
       }
       case "detachLane":
-        await this.dispatcher.detachLaneSettled(req.laneId);
+        await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
         return { response: { id: req.id, ok: true } };
+      case "initProcessCwd": {
+        const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+        return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
+      }
+      case "commitProcessCwd":
+      case "rollbackProcessCwd":
+        return ok(req.id, await this.spawns.handle(req, 0));
       case "spawnFds":
-        return ok(req.id, await this.spawns.handle(req, port), () =>
+        return ok(req.id, await this.spawns.handle(req, 0), () =>
           this.processTable.exitProcess(req.childPid),
         );
-      case "bindSpawnPort": {
-        const tag = this.spawns.bind(req.port);
-        return ok(req.id, tag, () => this.spawns.discardPort(tag, req.port));
-      }
       case "attachSpawnedLane":
       case "publishProcess":
-      case "fenceSpawnPort":
-        return ok(req.id, await this.spawns.handle(req, port));
+      case "fenceSpawnLane":
+        return ok(req.id, await this.spawns.handle(req, 0));
       case "exitProcess":
-        await this.processTable.exitProcess(req.pid);
+        await this.spawns.handle(req, 0);
         // The acknowledgement proves no request of the process can still write its lanes.
         await this.dispatcher.processExitSettled(req.pid);
         return { response: { id: req.id, ok: true } };
+      case "attachAuthorityLane":
+        await this.spawns.handle(req, 0);
+        return ok(req.id, undefined, async () => {
+          await this.spawns.handle({ type: "fenceSpawnLane", id: req.id, laneId: req.laneId }, 0);
+        });
       case "stat": {
         const st = await this.engine.statPath(encodeBytePath(req.path), {
           follow: req.follow ?? true,
@@ -379,16 +427,11 @@ export class VfsKernelWorkerHost {
         const bytes = await this.readWholeFile(req.path, req.maxBytes);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
-      case "writeFile": {
-        const durable = await this.writeWholeFile(
-          req.path,
-          req.bytes,
-          req.durable ?? false,
-          req.mode ?? 0o644,
-          req.exclusive ?? false,
-        );
-        return { response: { id: req.id, ok: true, result: { durable } } };
-      }
+      case "writeFile":
+        return ok(req.id, await this.handleWriteFileRequest(req));
+      case "chmod":
+        await this.engine.chmodPath(req.path, req.mode, ROOT_CALLER);
+        return ok(req.id);
       case "mkdir": {
         await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755);
         return { response: { id: req.id, ok: true } };
@@ -423,6 +466,14 @@ export class VfsKernelWorkerHost {
         const resolved = await this.resolvePath(req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
+      case "resolveExecutable":
+        return ok(req.id, await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER));
+      case "matchFileContent":
+        validateMatchFileRequest(req);
+        return ok(
+          req.id,
+          await this.engine.matchFileContent(req.path, req.expected, req.ifIdentities),
+        );
       case "symlink": {
         await this.symlinkPath(req.target, req.path);
         return { response: { id: req.id, ok: true } };
@@ -663,9 +714,12 @@ export class VfsKernelWorkerHost {
   private async init(config: KernelWorkerInitConfig): Promise<void> {
     if (this.initialized)
       throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker already initialized");
+    if (config.mounts.length === 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
+    }
     this.config = config;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
-    const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
+    const mounts = config.mounts;
     for (const spec of mounts) {
       if (spec.type === "diskfs") diskWorkspaceId(spec);
     }
@@ -934,7 +988,7 @@ export class VfsKernelWorkerHost {
    * kernel answers none: a mount finishing during disposal starts no responder.
    */
   private serveTakeover(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.parkedWaitsEnded) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
       // A runtime still starting cannot checkpoint through its filesystem: it is not asked.
@@ -946,7 +1000,8 @@ export class VfsKernelWorkerHost {
         this.mountsHeld = true;
         return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt);
       },
-      askRelease: (workspaces, expiresAt) => askPageRelease(this.emitEvent, workspaces, expiresAt),
+      askRelease: (workspaces, expiresAt, ended) =>
+        askPageRelease(this.emitEvent, workspaces, expiresAt, ended),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.mountsHeld = false;
@@ -955,7 +1010,12 @@ export class VfsKernelWorkerHost {
         this.dispatcher.sealAdmission(false);
       },
       closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
-      reportLost: (message) => this.reportOwnerLost(message),
+      // The page stops this Worker on hearing of the loss: the main thread first finishes
+      // delivering every storage reply the closing disks observed.
+      reportLost: async (message) => {
+        await mainThreadGrace();
+        this.reportOwnerLost(message);
+      },
     });
   }
 
@@ -1049,6 +1109,30 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  private async handleWriteFileRequest(
+    req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
+  ): Promise<{ readonly durable: boolean; readonly file?: FileIdentity }> {
+    validateWriteFileRequest(req);
+    if (req.ifContent !== undefined) {
+      return replaceWholeFileIfMatches(
+        this.engine,
+        req.path,
+        req.bytes,
+        req.durable ?? false,
+        req.ifContent,
+        req.ifIdentity,
+      );
+    }
+    const durable = await this.writeWholeFile(
+      req.path,
+      req.bytes,
+      req.durable ?? false,
+      req.mode ?? 0o644,
+      req.exclusive ?? false,
+    );
+    return { durable };
+  }
+
   /**
    * Replace `path` atomically: the new bytes are staged off-namespace and published in one kernel
    * mutation, so watchers see one change on the leaf and a failed, short or quota-limited write
@@ -1094,7 +1178,7 @@ export class VfsKernelWorkerHost {
   private async publishTmpfs(driver: TmpfsDriver, publish: HostPublish): Promise<void> {
     await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
       if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-      const replace = await replacesExisting(ctx, publish);
+      const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
       const published = replace
         ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
         : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
@@ -1107,33 +1191,26 @@ export class VfsKernelWorkerHost {
     publish: HostPublish,
     durable: boolean,
   ): Promise<boolean> {
-    const stage = await driver.openFileStage(newFile(publish));
-    let durableCommitted = false;
-    let watermark: CommitReceipt | undefined;
-    try {
-      if (publish.bytes.byteLength > 0) await driver.appendFileStage(stage, publish.bytes);
-      await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
-        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-        const replace = await replacesExisting(ctx, publish);
+    const { durable: committedDurable } = await runDiskfsStagedPublish(
+      this.engine,
+      driver,
+      publish.root,
+      publish.leaf,
+      publish.bytes,
+      newFile(publish),
+      durable,
+      async (ctx, stage) => {
+        const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
         const committed = replace
           ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
           : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
               exclusive: true,
               durable,
             });
-        await emitHostPublish(ctx, replace, committed.targetIno, committed);
-        durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
-        watermark =
-          ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
-          committed.receipt;
-      });
-    } catch (err) {
-      await driver.abortFileStage(stage).catch(() => {});
-      throw err;
-    }
-    if (!durable || !watermark) return false;
-    await this.engine.notifyDurableCommit(driver.volumeId, watermark);
-    return durableCommitted && watermark.kind === "durable";
+        return { replace, committed, value: undefined };
+      },
+    );
+    return committedDurable;
   }
 
   private async writeInPlace(
@@ -1473,6 +1550,7 @@ export class VfsKernelWorkerHost {
     }
     const watchId = this.nextHostWatchId++;
     const ac = new AbortController();
+    if (this.parkedWaitsEnded) ac.abort();
     const done = Promise.resolve().then(() =>
       this.pumpHostWatch(watchId, root, watchRecursive, filterFile, ac.signal),
     );
@@ -1517,8 +1595,9 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * Seal admission, join every admitted host and guest request, then release descriptors, run
-   * the final persistence barrier and close the disks. Barrier and close failures reject.
+   * Seal admission, interrupt guest requests still waiting, join every admitted host and guest
+   * request, then release descriptors, run the final persistence barrier and close the disks.
+   * Barrier and close failures reject.
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -1539,12 +1618,14 @@ export class VfsKernelWorkerHost {
       }
     };
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
-    this.cancelLockWaits();
-    for (const { controller } of this.hostWatches.values()) controller.abort();
-    this.hostWatches.clear();
-    await this.remote.closeWatches();
+    await this.endParkedWaits();
+    await attempt(() => this.spawns.releasePendingCwdTx());
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
     await takeoverClosed;
+    // The page's own work is done. A guest still waiting on a pipe, terminal or socket waits on
+    // another guest that no longer runs: interrupt it, as a runtime's suspension would end it.
+    this.dispatcher.sealAdmission(true);
+    this.dispatcher.interruptActiveRequests();
     await attempt(() => this.joinAdmitted());
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
@@ -1561,81 +1642,6 @@ export class VfsKernelWorkerHost {
   }
 }
 
-interface HostPublish {
-  readonly root: VfsRootedFilesystem;
-  readonly leaf: Uint8Array;
-  readonly bytes: Uint8Array;
-  readonly mode: number;
-  readonly exclusive: boolean;
-}
-
-/** A host-created file belongs to the default guest user so guest programs can rewrite it. */
-function newFile(publish: HostPublish) {
-  return { mode: publish.mode, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID, exclusive: true };
-}
-
-/** Rights are judged in `replacesExisting`, against the entry the publish finds. */
-const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
-
-/**
- * Decided under the mutation lock with the host caller's rights, as `open(O_CREAT)` judges
- * them: an existing regular file keeps its inode and needs write permission on itself; only a
- * new file needs write permission on its directory.
- */
-async function replacesExisting(ctx: RootedPublishContext, publish: HostPublish): Promise<boolean> {
-  checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_EXEC, PUBLISH_MOUNT_FLAGS);
-  const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
-  if (!found) {
-    checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
-    return false;
-  }
-  if (publish.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File exists");
-  if (found.inode.kind === "directory") {
-    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
-  }
-  checkInodeAccess(HOST_CREATE_CALLER, found.inode, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
-  return true;
-}
-
-function emitHostPublish(
-  ctx: RootedPublishContext,
-  replace: boolean,
-  ino: InodeId,
-  published: { readonly mutationSeq: bigint; readonly entryVersion: EntryVersion },
-): Promise<void> {
-  return ctx.emitMutation(
-    replace ? "modify" : "create",
-    "file",
-    ino,
-    published.entryVersion.file,
-    published.mutationSeq,
-    ctx.parent.ino,
-    ctx.leaf,
-  );
-}
-
-function isDirectoryLeaf(leaf: Uint8Array): boolean {
-  if (leaf.byteLength === 0) return true;
-  if (leaf.byteLength > 2 || leaf[0] !== 0x2e) return false;
-  return leaf.byteLength === 1 || leaf[1] === 0x2e;
-}
-
-/** The final component of `path`, ignoring trailing slashes; empty for the root. */
-function lastComponent(path: Uint8Array): Uint8Array {
-  let end = path.byteLength;
-  while (end > 0 && path[end - 1] === 0x2f) end--;
-  return path.subarray(path.lastIndexOf(0x2f, end - 1) + 1, end);
-}
-
-/** Where a symlink at `link` points: absolute targets as-is, relative ones from its directory. */
-function symlinkReferent(link: Uint8Array, target: Uint8Array): Uint8Array {
-  if (target[0] === 0x2f) return target;
-  let end = link.byteLength;
-  while (end > 1 && link[end - 1] === 0x2f) end--;
-  const slash = link.lastIndexOf(0x2f, end - 1);
-  return concatBytes([link.subarray(0, slash + 1), target]);
-}
-
 function ok(
   id: number,
   result?: unknown,
@@ -1644,16 +1650,6 @@ function ok(
   const response = { id, ok: true, result } as const;
   if (!onUndelivered) return { response };
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
-}
-
-function defaultMounts(): readonly KernelWorkerMountConfig[] {
-  return [
-    { at: "/", type: "tmpfs", rootMode: 0o755 },
-    { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-    { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
-    { at: "/proc", type: "procfs", createMountPoint: true },
-    { at: "/dev", type: "devfs", createMountPoint: true },
-  ];
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
@@ -1666,7 +1662,7 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   };
   scope.onmessage = admitAfterExitLock(scope, (req) => {
     void host
-      .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
+      .handleRequest(req, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);
   });
   return host;

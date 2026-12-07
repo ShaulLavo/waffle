@@ -24,7 +24,7 @@ function cooperative(name: string): ProgramDefinition {
 
 async function install(path: string, program: ProgramDefinition) {
   runtime.registerProgram(path, program);
-  await runtime.filesystem.writeFile(path, "");
+  await runtime.filesystem.writeFile(path, "", { mode: 0o755 });
 }
 
 async function exitOf(path: string, options: Partial<CommandOptions> = {}) {

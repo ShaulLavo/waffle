@@ -13,7 +13,7 @@ const port = parentPort!;
 const host = new WorkerPipeHost({
   transport,
   registry,
-  postMessage: (message) => port.postMessage(message),
+  notice: (handle) => port.postMessage({ type: "pipe-notice", handle }),
   pipe: { capacity: 64, maxReaders: 4, maxWriters: 4 },
 });
 const codec = host.codec();

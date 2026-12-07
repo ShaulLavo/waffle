@@ -5,7 +5,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.ts";
-import { RECHECK_MS, type LifetimeArm } from "../group/lifetime.ts";
+import { RECHECK_MS, type LifetimeArm } from "../core/lifetime.ts";
 import { lockAttacker, type LockAttacker } from "./fixtures/lock-attacker.ts";
 import { runningMemberModule } from "./fixtures/running-member-wasm.ts";
 import type { RunningMemberRequest } from "./fixtures/running-member-worker.ts";
@@ -38,10 +38,13 @@ export interface RunningMemberOptions {
   /**
    * A same-origin guest Worker that finds the busy member's locks with `query()` and acts on them
    * while the member runs. `steal-exit` steals the exit lock and lets go at once; `hold-exit`
-   * keeps it until just after the owner released the member; `queue-anchors` queues on both
-   * anchors and stays; `steal-one-anchor` steals one anchor. None of these may change the
-   * outcome. `steal-anchors` steals both anchors and then the exit lock, which leaves the exit
-   * unprovable for good.
+   * keeps it until just after the owner released the member; `steal-one-anchor` steals one
+   * anchor. `queue-anchors` queues on both anchors before the member's Worker starts and stays,
+   * so nothing on the page yields between the guest reporting that it runs and its stop: an
+   * owner that let the guest run before it had the agent's client id would count the attacker's
+   * requests as the agent's and never prove the exit. None of these may change the outcome.
+   * `steal-anchors` steals both anchors and then the exit lock, which leaves the exit unprovable
+   * for good.
    */
   readonly attack?: Attack;
 }
@@ -330,6 +333,9 @@ async function busyRepetition(
   const prefix = lifetimeOf(busy.request).exit.replace(/-exit-.*$/, "");
   const guest = options.attack ? lockAttacker("/attacker.js", prefix) : undefined;
   try {
+    // The owner holds both anchors from launch, so the guest can queue before the Worker starts.
+    const queued =
+      options.attack === "queue-anchors" ? await attackMember(guest!, options.attack) : undefined;
     const page = busy.grow(pages);
     group.commitSpare(pages);
     const committed = group.memory.buffer.byteLength;
@@ -350,7 +356,7 @@ async function busyRepetition(
     );
     worker = started.worker;
     await started.running;
-    const attack = guest && (await attackMember(guest, options.attack!));
+    const attack = queued ?? (guest && (await attackMember(guest, options.attack!)));
     awaitBeats(beat);
     stagger(index);
     const start = now();

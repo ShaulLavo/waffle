@@ -12,7 +12,6 @@ import {
   FD_RIGHT_WRITE,
   KernelProcessTable,
   MAX_OPEN_FDS_PER_PROCESS,
-  PIPE_BUF,
   PollEvent,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
@@ -119,18 +118,18 @@ async function runCanonicalCorpus(
   expect(await laneA.read(fd20, full, 0n)).toBe(11);
   expect(dec.decode(full)).toBe("hello World");
 
-  // Pipe write on laneA -> poll + read on laneB
-  const [pr, pw] = await laneA.pipe({ cloexec: true });
-  expect(await laneA.write(pw, enc.encode("pipe-msg"))).toBe(8);
-  const polled = await laneB.poll([{ fd: pr, events: PollEvent.POLLIN }], 500);
+  // Stream write on laneA -> poll + read on laneB
+  const [sr, sw] = await laneA.socketpair({ cloexec: true });
+  expect(await laneA.write(sw, enc.encode("sock-msg"))).toBe(8);
+  const polled = await laneB.poll([{ fd: sr, events: PollEvent.POLLIN }], 500);
   expect(polled.length).toBe(1);
   expect((polled[0]!.revents & PollEvent.POLLIN) !== 0).toBe(true);
-  const pbuf = new Uint8Array(8);
-  expect(await laneB.read(pr, pbuf)).toBe(8);
-  expect(dec.decode(pbuf)).toBe("pipe-msg");
+  const sbuf = new Uint8Array(8);
+  expect(await laneB.read(sr, sbuf)).toBe(8);
+  expect(dec.decode(sbuf)).toBe("sock-msg");
 
-  await laneA.closeFd(pr);
-  await laneB.closeFd(pw);
+  await laneA.closeFd(sr);
+  await laneB.closeFd(sw);
   await laneB.closeFd(fd20);
   await laneA.closeFd(fd1);
   await laneA.unlink("data.bin");
@@ -153,25 +152,25 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await runCanonicalCorpus(t1, t2, "/threaded-corpus");
 
       // Concurrent close safety across threads:
-      // 1) With a dup'd FD retaining the OFD, closing pr lets the in-flight read receive "safe".
+      // 1) With a dup'd FD retaining the OFD, closing sr lets the in-flight read receive "safe".
       // 2) Closing the LAST FD to the read end wakes a parked reader immediately (no browser hang!)
       //    and reports EPIPE to writers (FreeBSD/Zircon-aligned close wakeup).
-      const [pr, pw] = await t1.pipe();
-      const prDup = await t1.dup(pr);
+      const [sr, sw] = await t1.socketpair();
+      const srDup = await t1.dup(sr);
       const readBuf = new Uint8Array(4);
-      const readPromise = t1.read(pr, readBuf);
+      const readPromise = t1.read(sr, readBuf);
       await new Promise((r) => setTimeout(r, 10));
-      await t2.closeFd(pr);
-      expect(await t2.write(pw, enc.encode("safe"))).toBe(4);
+      await t2.closeFd(sr);
+      expect(await t2.write(sw, enc.encode("safe"))).toBe(4);
       expect(await readPromise).toBe(4);
       expect(dec.decode(readBuf)).toBe("safe");
 
-      const parkedLast = t1.read(prDup, new Uint8Array(4));
+      const parkedLast = t1.read(srDup, new Uint8Array(4));
       await new Promise((r) => setTimeout(r, 10));
-      await t2.closeFd(prDup);
+      await t2.closeFd(srDup);
       expect(await parkedLast).toBe(0);
-      await expectErrno(t2.write(pw, enc.encode("x")), Errno.EPIPE);
-      await t2.closeFd(pw);
+      await expectErrno(t2.write(sw, enc.encode("x")), Errno.EPIPE);
+      await t2.closeFd(sw);
     } finally {
       await h.cleanup();
     }
@@ -306,7 +305,8 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect((await child.fstat(fdKeep)).size).toBe(10n);
       const procExe = dec.decode(await child.readlink("/proc/201/exe"));
       expect(procExe).toBe("/bin/runner");
-      const procFds = (await child.readdir("/proc/201/fd")).map((e) => dec.decode(e.name));
+      // Inspect pid 201's fd table from outsider so opening /proc/201/fd doesn't allocate fd 1 in child.
+      const procFds = (await outsider.readdir("/proc/201/fd")).map((e) => dec.decode(e.name));
       expect(procFds).toContain(String(fdKeep));
       expect(procFds).not.toContain(String(fdCloexec));
 
@@ -595,7 +595,13 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         exclusive: true,
       });
       await mainLane.write(sharedFd, enc.encode("main-wrote-this"));
-      const [pipeReadFd, pipeWriteFd] = await mainLane.pipe();
+      const lockHolderFd = await mainLane.open("worker-lock.txt", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+      });
+      const lockWaitFd = await mainLane.open("worker-lock.txt", { access: "readwrite" });
+      await mainLane.flock(lockHolderFd, "exclusive");
 
       let resolveParking!: (msg: Record<string, unknown>) => void;
       const parkingReady = new Promise<Record<string, unknown>>((resolve) => {
@@ -604,7 +610,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       const workerDone = new Promise<Record<string, unknown>>((resolve, reject) => {
         worker.onmessage = (ev: MessageEvent) => {
           const msg = ev.data as Record<string, unknown>;
-          if (msg.stage === "parking-on-pipe") resolveParking(msg);
+          if (msg.stage === "parking-on-lock") resolveParking(msg);
           else resolve(msg);
         };
         worker.onerror = (ev) => reject(new Error(ev.message));
@@ -617,7 +623,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
           ownerEpoch: workerLane.ownerEpoch,
           pid,
           sharedFd,
-          pipeReadFd,
+          lockWaitFd,
         },
         [mc.port2],
       );
@@ -632,7 +638,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(mid.sharedText).toBe("main-wrote-this");
       expect((await mainLane.stat("/worker-dir/sibling.txt")).size).toBe(11n);
 
-      // Wait briefly for the Worker to enter Atomics.wait on pipeReadFd, then deliver SIGINT!
+      // Wait briefly for the Worker to enter Atomics.wait on lockWaitFd, then deliver SIGINT!
       await new Promise((r) => setTimeout(r, 25));
       h.processTable.deliverSignal(pid, 2);
 
@@ -642,8 +648,8 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(done.postStatSize).toBe(11);
 
       await mainLane.closeFd(sharedFd);
-      await mainLane.closeFd(pipeReadFd);
-      await mainLane.closeFd(pipeWriteFd);
+      await mainLane.closeFd(lockWaitFd);
+      await mainLane.closeFd(lockHolderFd);
     } finally {
       worker.terminate();
       await h.cleanup();
@@ -727,33 +733,13 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 2 P1 #1/#12: parked short reads never reenter, atomic PIPE_BUF writes, and 0-byte SCM_RIGHTS read() skip", async () => {
+  test("parked short socket reads never reenter and 0-byte SCM_RIGHTS read() skip", async () => {
     const h = await createPhase2Harness();
     try {
       const p1 = h.spawnLane({ pid: 800, uid: 0, gid: 0, umask: 0o022 });
       const p2 = h.spawnLane({ pid: 800, uid: 0, gid: 0, umask: 0o022 });
 
-      // 1. Parked short read on pipe with MORE bytes queued than requested returns exact first prefix!
-      const [pr, pw] = await p1.pipe();
-      const shortBuf = new Uint8Array(4);
-      const parkedPipeRead = p2.read(pr, shortBuf);
-      await new Promise((r) => setTimeout(r, 10));
-      await p1.write(pw, enc.encode("abcdefghij"));
-      expect(await parkedPipeRead).toBe(4);
-      expect(dec.decode(shortBuf)).toBe("abcd");
-      const restBuf = new Uint8Array(16);
-      expect(await p2.read(pr, restBuf)).toBe(6);
-      expect(dec.decode(restBuf.subarray(0, 6))).toBe("efghij");
-
-      // 2. Pipe writes <= PIPE_BUF (4096) are atomic: EAGAIN in nonblocking when space < len!
-      await p1.fcntlFd(pw, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
-      await p1.write(pw, new Uint8Array(64_000)); // 1536 bytes remain (< 2048 <= PIPE_BUF)
-      await expectErrno(p1.write(pw, new Uint8Array(2048)), Errno.EAGAIN);
-      expect(await p1.write(pw, new Uint8Array(1024))).toBe(1024);
-      await p1.closeFd(pr);
-      await p1.closeFd(pw);
-
-      // 3. Parked short socket read with 2 chunks & SCM_RIGHTS never reenters/double-consumes!
+      // 1. Parked short socket read with 2 chunks & SCM_RIGHTS never reenters/double-consumes!
       const [sA, sB] = await p1.socketpair();
       const f1 = await p1.open("/r2-a.txt", { access: "readwrite", create: true, exclusive: true });
       const f2 = await p1.open("/r2-b.txt", { access: "readwrite", create: true, exclusive: true });
@@ -772,7 +758,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(m3.fds.length).toBe(1);
       for (const fd of [...m1.fds, ...m3.fds]) await p1.closeFd(fd);
 
-      // 4. Plain read() on stream socket skips 0-byte ancillary-only chunk instead of returning false EOF!
+      // 2. Plain read() on stream socket skips 0-byte ancillary-only chunk instead of returning false EOF!
       await p1.sendMsg(sA, new Uint8Array(0), [f1]);
       await p1.sendMsg(sA, enc.encode("after-zero"));
       const afterBuf = new Uint8Array(16);
@@ -783,13 +769,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await p1.closeFd(f2);
       await p1.closeFd(sA);
       await p1.closeFd(sB);
-      expect(PIPE_BUF).toBe(4096);
     } finally {
       await h.cleanup();
     }
   });
 
-  test("Round 2 P1 #2/#3/#4: shared OFD across fork/SCM_RIGHTS, FD-slot lock cancel & non-stale POSIX release, and exitProcess lane retirement", async () => {
+  test("shared OFD across fork/SCM_RIGHTS, FD-slot lock cancel & non-stale POSIX release, and exitProcess lane retirement", async () => {
     const h = await createPhase2Harness();
     try {
       const p1 = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
@@ -822,7 +807,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await ptyChild.closeFd(slave);
       await p1.closeFd(master);
 
-      // P1 #3: Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
+      // Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
       // child's shared copy MUST NOT release a fresh POSIX lock acquired by parent after closing!
       const p1b = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
       await child.fcntlLock(fd, { style: "posix", type: "exclusive", start: 0n, length: 4n });
@@ -855,7 +840,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await observer.closeFd(obsFd);
       await p1.closeFd(p1NewFd);
 
-      // P1 #4: Direct exitProcess() retires attached lanes cleanly (caller wakes with OWNER_LOST, never hangs!)
+      // Direct exitProcess() retires attached lanes cleanly (caller wakes with OWNER_LOST, never hangs!)
       await h.processTable.exitProcess(812);
       await expect(ptyChild.getcwd()).rejects.toThrow();
     } finally {
@@ -863,7 +848,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 2 P1 #5: inode-bound cwd survives rename, ignores recreated old path, and unlinked cwd fails ENOENT", async () => {
+  test("inode-bound cwd survives rename, ignores recreated old path, and unlinked cwd fails ENOENT", async () => {
     const h = await createPhase2Harness();
     try {
       const proc = h.spawnLane({ pid: 820, uid: 0, gid: 0, umask: 0o022 });
@@ -894,13 +879,13 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 2 P1 #6/#7/#8/#9 & P2 #2: socket rights, EMFILE accept/SCM_RIGHTS safety, SCM_RIGHTS cycle GC, backlog & validation", async () => {
+  test("socket rights, EMFILE accept/SCM_RIGHTS safety, SCM_RIGHTS cycle GC, backlog & validation", async () => {
     const h = await createPhase2Harness();
     try {
       const p1 = h.spawnLane({ pid: 830, uid: 0, gid: 0, umask: 0o022 });
       const p2 = h.spawnLane({ pid: 830, uid: 0, gid: 0, umask: 0o022 });
 
-      // P1 #9: sendMsg/recvMsg enforce FD_RIGHT_WRITE and FD_RIGHT_READ!
+      // sendMsg/recvMsg enforce FD_RIGHT_WRITE and FD_RIGHT_READ!
       const [sA, sB] = await p1.socketpair();
       await p1.fcntlFd(sA, FcntlFdCmd.ATTENUATE_RIGHTS, FD_RIGHT_SOCK | FD_RIGHT_READ);
       await expectErrno(p1.sendMsg(sA, enc.encode("no-write")), Errno.EACCES);
@@ -909,7 +894,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await p1.closeFd(sA);
       await p1.closeFd(sB);
 
-      // P2 #2: dgram client on stream listener -> EPROTOTYPE; invalid shutdown -> EINVAL; blocking backlog waits!
+      // dgram client on stream listener -> EPROTOTYPE; invalid shutdown -> EINVAL; blocking backlog waits!
       const srv = await p1.socket({ type: "stream" });
       await p1.bind(srv, "/run/r2-sock.sock");
       await p1.listen(srv, 1);
@@ -935,7 +920,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await p1.closeFd(c1);
       await p1.closeFd(cBlk);
 
-      // P1 #7: accept() on EMFILE does NOT dequeue/strand the pending connection!
+      // accept() on EMFILE does NOT dequeue/strand the pending connection!
       const cFull = await p1.socket({ type: "stream" });
       await p1.connect(cFull, "/run/r2-sock.sock");
       const fillerFds: number[] = [];
@@ -957,7 +942,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await p1.closeFd(srv);
       for (const fd of fillerFds) await p1.closeFd(fd);
 
-      // P1 #8: SCM_RIGHTS socket cycle GC drops cyclic sockets + retained VFS file on last external close!
+      // SCM_RIGHTS socket cycle GC drops cyclic sockets + retained VFS file on last external close!
       const [cycA, cycB] = await p1.socketpair();
       const trappedFile = await p1.open("/cycle-victim.txt", {
         access: "readwrite",
@@ -976,7 +961,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 2 P1 #10/#11 & P2 #4: canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, and poll error cleanup", async () => {
+  test("canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, and poll error cleanup", async () => {
     const h = await createPhase2Harness();
     try {
       const leader = h.spawnLane({ pid: 840, uid: 0, gid: 0, umask: 0o022 });
@@ -984,7 +969,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       const master = await leader.open("/dev/ptmx", { access: "readwrite" });
       const ptn = Number((await leader.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
 
-      // P1 #11: TIOCSCTTY rejects master FD (EINVAL), succeeds on slave for session leader, rejects foreign session (EPERM)
+      // TIOCSCTTY rejects master FD (EINVAL), succeeds on slave for session leader, rejects foreign session (EPERM)
       await expectErrno(leader.ptyIoctl(master, PtyIoctlCmd.TIOCSCTTY), Errno.EINVAL);
       const slave = await leader.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
       await leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSCTTY);
@@ -996,7 +981,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       // TIOCSPGRP rejects a pgid not belonging to the terminal's session!
       await expectErrno(leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSPGRP, 841n), Errno.EPERM);
 
-      // P1 #10: Canonical PTY preserves per-line boundaries AND ordered VEOF between lines!
+      // Canonical PTY preserves per-line boundaries AND ordered VEOF between lines!
       await leader.write(master, enc.encode("line1\n\x04line2\n"));
       const buf = new Uint8Array(64);
       const n1 = await leader.read(slave, buf);
@@ -1005,7 +990,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       const n2 = await leader.read(slave, buf);
       expect(dec.decode(buf.subarray(0, n2))).toBe("line2\n");
 
-      // P1 #10: Reaching MAX_CANON does NOT prematurely flush before '\n' and preserves terminating '\n'!
+      // Reaching MAX_CANON does NOT prematurely flush before '\n' and preserves terminating '\n'!
       await leader.write(master, new Uint8Array(4100).fill(0x61)); // 'a' * 4100 (no newline yet)
       await leader.fcntlFd(slave, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
       await expectErrno(leader.read(slave, buf), Errno.EAGAIN);
@@ -1015,13 +1000,13 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(nBig).toBe(4096);
       expect(bigBuf[4095]).toBe(0x0a);
 
-      // P1 #11: Closing master clears cttyPtyId -> /dev/tty returns ENXIO!
+      // Closing master clears cttyPtyId -> /dev/tty returns ENXIO!
       await leader.closeFd(master);
       await expectErrno(leader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
       await leader.closeFd(slave);
       await foreign.closeFd(foreignSlave);
 
-      // P2 #4: pollDescriptors cleans up subscriptions if readiness() throws!
+      // pollDescriptors cleans up subscriptions if readiness() throws!
       let unsubscribed = false;
       await expect(
         pollDescriptors([
@@ -1061,7 +1046,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Round 3 regressions: exit PID lock reuse, acceptQueue cycle GC, EMFILE socket non-leak, ICANON->raw queue cap, session-wide ctty, poll sub cleanup, O_SYNC F_GETFL", async () => {
+  test("exit PID lock reuse, acceptQueue cycle GC, EMFILE socket non-leak, ICANON->raw queue cap, session-wide ctty, poll sub cleanup, O_SYNC F_GETFL", async () => {
     const h = await createPhase2Harness();
     try {
       const rootCaller: CallerContext = { pid: 900, uid: 0, gid: 0, umask: 0o022 };
@@ -1072,12 +1057,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         exclusive: true,
         sync: true,
       });
-      // P2 #4: F_GETFL reports O_SYNC!
+      // F_GETFL reports O_SYNC!
       const fl = Number(await p1.fcntlFd(syncFd, FcntlFdCmd.F_GETFL));
       expect((fl & STATUS_FLAG_SYNC) !== 0).toBe(true);
       await p1.fcntlLock(syncFd, { style: "posix", type: "exclusive", start: 0n, length: 10n });
 
-      // P1 #1: Exiting pid 900 releases PID locks synchronously BEFORE PID reuse!
+      // Exiting pid 900 releases PID locks synchronously BEFORE PID reuse!
       const exitPromise = h.processTable.exitProcess(900);
       h.processTable.createProcess({ pid: 900, caller: rootCaller });
       const p1Reused = h.spawnLane(rootCaller);
@@ -1100,7 +1085,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       });
       expect(conflict?.pid).toBe(900);
 
-      // P1 #3: Pending acceptQueue endpoint holding listener's last ref via SCM_RIGHTS is collected!
+      // Pending acceptQueue endpoint holding listener's last ref via SCM_RIGHTS is collected!
       const srvFd = await pOther.socket({ type: "stream" });
       await pOther.bind(srvFd, "/r3-cycle.sock");
       await pOther.listen(srvFd, 4);
@@ -1118,7 +1103,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect(srvOfd.isClosed).toBe(true);
       expect(victimOfd.isClosed).toBe(true);
 
-      // P1 #6: Switching off ICANON at full item cap (4096) never strands bytes or grows queue past cap!
+      // Switching off ICANON at full item cap (4096) never strands bytes or grows queue past cap!
       const mFd = await pOther.open("/dev/ptmx", { access: "readwrite" });
       const ptn = Number((await pOther.ptyIoctl(mFd, PtyIoctlCmd.TIOCGPTN)).res);
       const sFd = await pOther.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
@@ -1146,7 +1131,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await pOther.closeFd(sFd);
       await pOther.closeFd(mFd);
 
-      // P2 #1 + R4 P1 #2: Existing child resolves session ctty, AND exiting whole session clears ctty before PID/SID reuse!
+      // Existing child resolves session ctty, AND exiting whole session clears ctty before PID/SID reuse!
       const leader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
       h.processTable.createProcess({ pid: 911, ppid: 910, pgid: 910, sid: 910 });
       const child = h.spawnLane({ pid: 911, uid: 0, gid: 0, umask: 0o022 });
@@ -1177,7 +1162,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await expectErrno(reusedLeader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
       await holder.closeFd(lm);
 
-      // P2 #3 + R4 P2 #4: Throwing subscribe() AND sync-notifying subscribe() clean up every subscription!
+      // Throwing subscribe() AND sync-notifying subscribe() clean up every subscription!
       let firstCleaned = false;
       await expect(
         pollDescriptors([

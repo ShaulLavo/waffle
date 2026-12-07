@@ -49,5 +49,5 @@ export interface CommandProcessRow {
 
 export type SignalSend = "sent" | "missing" | "denied" | "revoked";
 export interface DelegatedSignals {
-  send(pid: number, signal: number): SignalSend;
+  send(pid: number, signal: number): Promise<SignalSend>;
 }

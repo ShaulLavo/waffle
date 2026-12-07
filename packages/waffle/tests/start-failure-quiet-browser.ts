@@ -15,7 +15,7 @@ import {
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js";
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js";
-import { attachOwner, portedFilesystem } from "./owner-page-helpers.js";
+import { announcePipe, attachOwner, portedFilesystem } from "./owner-page-helpers.js";
 
 export type QuietFailureStage =
   | "lazy-loader"
@@ -193,6 +193,7 @@ export async function browserQuietStartFailure(
       output: (_fd, bytes) => output.push(bytes.slice()),
     });
     attachOwner(broker, parent);
+    announcePipe(broker, root.pid, reader);
     const pid = await parent.spawnAsync(
       parent.pid,
       fixtureSpawnRequest({

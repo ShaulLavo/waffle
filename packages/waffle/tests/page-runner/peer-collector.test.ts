@@ -225,8 +225,7 @@ test("per-generation liveness is not renewed by root or another peer", () => {
     detail: null,
   });
   const budgets = { hello: 20000, heartbeat: 10000, case: 600000, group: 600000, run: 600000 };
-  expect(f.collector.deadline(budgets, 0)).toBe("heartbeat-lost");
-  expect(f.collector.overdueDocument(budgets)).toBe(silent);
+  expect(f.collector.overdue(budgets, 0)).toEqual({ category: "heartbeat-lost", state: silent });
 });
 test("reload keeps generations separate and the predecessor cannot authorize a second action", () => {
   const f = peersFixture();

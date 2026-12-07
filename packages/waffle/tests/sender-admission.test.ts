@@ -24,6 +24,11 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import {
+  onAbandonedTest,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import {
   attachOwner,
@@ -61,10 +66,11 @@ const request = {
   fds: [],
 };
 
+useGlobalWorkerRestore();
+
 async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void> | void) {
-  const previousWorker = globalThis.Worker;
   AdmissionWorker.instances = [];
-  globalThis.Worker = AdmissionWorker as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(AdmissionWorker);
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -104,13 +110,20 @@ async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void
         request: { module: context.module, args: [], env: {} },
       }),
   });
+  const releaseResources = () => {
+    restoreWorker();
+    for (const entry of descriptors) entry.dispose();
+    for (const port of ports) port.close();
+  };
+  const disarm = onAbandonedTest(releaseResources);
   const dispose = async () => {
     try {
       for (const entry of descriptors) entry.dispose();
       await broker.dispose();
     } finally {
       for (const port of ports) port.close();
-      globalThis.Worker = previousWorker;
+      restoreWorker();
+      disarm();
     }
   };
   const clientFor = (
@@ -120,7 +133,7 @@ async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void
     const entry = new DescriptorTable();
     descriptors.push(entry);
     const postMessage = (_message: WorkerProcessMessage) => {};
-    const host = new WorkerPipeHost({ transport, postMessage });
+    const host = new WorkerPipeHost({ transport });
     return new WorkerProcessClient({
       transport,
       descriptors: entry,

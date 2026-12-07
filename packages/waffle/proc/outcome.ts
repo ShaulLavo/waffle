@@ -30,6 +30,9 @@ import {
   sharedArrayBufferByteLength,
   Int32ArrayConstructor,
   Uint8ArrayConstructor,
+  numberIsSafeInteger,
+  BigIntConstructor,
+  NumberConstructor,
 } from "./intrinsics.ts";
 
 export interface OutcomeCellTransfer extends BootstrapClaimed {
@@ -49,6 +52,9 @@ export interface OutcomeWordTransfer extends BootstrapClaimed {
 export type OutcomeTransfer = SharedArrayBuffer | OutcomeCellTransfer | OutcomeWordTransfer;
 
 const STARTED = 4n;
+const SIGNAL_CODE_MASK = 0xffn;
+/** Bit 11 on a `signaled` (tag 2) outcome atomically marks a row-local thread death. */
+const SIGNAL_SCOPE_LOCAL = 1n << 11n;
 /** An outcome's running sentinel and record identity are captured, never readopted. */
 export class OutcomeCell {
   readonly running: bigint;
@@ -62,7 +68,7 @@ export class OutcomeCell {
     this.pid = pid;
     this.validity = validity;
     this.diagnostic = diagnostic;
-    this.running = BigInt(pid) << 3n;
+    this.running = BigIntConstructor(pid) << 3n;
     this.identity = new BigInt64ArrayConstructor(validity.buffer, validity.byteOffset, 1);
   }
   get buffer(): SharedArrayBuffer {
@@ -183,7 +189,7 @@ export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
     );
   }
   if (source.type === "outcome-cell") {
-    if (source.running !== BigInt(source.pid) << 3n)
+    if (source.running !== BigIntConstructor(source.pid) << 3n)
       throw new TypeError("invalid outcome running sentinel");
     return new OutcomeCell(
       new BigInt64ArrayConstructor(source.buffer, source.byteOffset, 1),
@@ -200,13 +206,18 @@ export function processOutcome(result: Pick<ProcessExit, "kind" | "code">): Proc
     return objectFreeze({ kind, code, error: startFailureName(code), status: null });
   return objectFreeze({ kind, code, status: kind === "signaled" ? 128 + code : code });
 }
-function decode(encoded: bigint): ProcessExit {
+export function decodeOutcome(encoded: bigint): ProcessExit {
   const tag = encoded & 3n;
   if (tag === 0n) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
-  const nonExitKind = tag === 2n ? "signaled" : "start-failed";
+  if (tag === 2n) {
+    return processOutcome({
+      kind: "signaled",
+      code: NumberConstructor((encoded >> 3n) & SIGNAL_CODE_MASK),
+    });
+  }
   return processOutcome({
-    kind: tag === 1n ? "exited" : nonExitKind,
-    code: Number(encoded >> 3n),
+    kind: tag === 1n ? "exited" : "start-failed",
+    code: NumberConstructor(encoded >> 3n),
   });
 }
 function cells(word: OutcomeWord): BigInt64Array {
@@ -226,14 +237,19 @@ function load(word: OutcomeWord): bigint {
 }
 export function readOutcome(word: OutcomeWord): ProcessExit | null {
   const encoded = load(word);
-  return (encoded & 3n) === 0n ? null : decode(encoded);
+  return (encoded & 3n) === 0n ? null : decodeOutcome(encoded);
+}
+/** True when the winning outcome is a row-local signaled thread death. */
+export function readOutcomeLocalSignal(word: OutcomeWord): boolean {
+  const encoded = load(word);
+  return (encoded & 3n) === 2n && (encoded & SIGNAL_SCOPE_LOCAL) !== 0n;
 }
 /** Non-consuming startup observation, independent of exit cleanup and collection. */
 export function startStatus(word: OutcomeWord): number {
   const encoded = load(word);
   if (encoded & STARTED) return 0;
   if ((encoded & 3n) === 0n) return -ProcessErrno.AGAIN;
-  const result = decode(encoded);
+  const result = decodeOutcome(encoded);
   return result.kind === "start-failed" ? startFailureErrno(result.error) : -ProcessErrno.CANCELED;
 }
 /** Commit executable entry against the same atomic winner as kill and startup failure.
@@ -261,14 +277,18 @@ export function claimOutcome(
   result: Pick<ProcessExit, "kind" | "code">,
   onClaim?: () => void,
   diagnostic?: string,
+  localSignal = false,
 ): ProcessExit {
-  if (!Number.isSafeInteger(result.code))
+  if (!numberIsSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
   if (result.kind === "start-failed") startFailureName(result.code);
-  const value = (BigInt(result.code) << 3n) | outcomeTag(result.kind);
+  if (result.kind === "signaled" && (result.code < 0 || result.code > 255))
+    throw new RangeError("process signal outcome code must be between 0 and 255");
+  const scopeBit = result.kind === "signaled" && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
+  const value = (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return decode(previous);
+    if ((previous & 3n) !== 0n) return decodeOutcome(previous);
     if (result.kind === "start-failed" && previous & STARTED)
       throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
     const encoded = value | (previous & STARTED);
@@ -277,7 +297,7 @@ export function claimOutcome(
     if (observed !== previous) continue;
     if (result.kind === "start-failed") publishDiagnostic(word, diagnostic ?? "");
     onClaim?.();
-    return decode(encoded);
+    return decodeOutcome(encoded);
   }
 }
 

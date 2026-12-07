@@ -12,7 +12,7 @@ import { SIGNAL_PENDING } from "../../proc/signals.js";
 
 // A shell-shaped runtime root: it handles TERM, opts one background job into
 // caller-fatal cleanup, leaves a sibling detached, then makes one CLEANUP wait.
-// `processOwner` is the root image's process-owner channel; the driver transfers its port.
+// `processOwner` is the root image's process-owner channel; the driver transfers its attachment port.
 const data: {
   transport: WorkerProcessTransport;
   processOwner: WorkerProcessOwner;
@@ -84,7 +84,7 @@ try {
     second,
     outcome: Array.from(new Int32Array(memory.buffer, 0, 2)),
   });
-  client.exit(0);
+  client.exit({ kind: "exited", code: 0 });
 } catch (error) {
   if (!(error instanceof ProcessSignalExit)) throw error;
   parentPort!.postMessage({ kind: "fatal", signal: error.signal });

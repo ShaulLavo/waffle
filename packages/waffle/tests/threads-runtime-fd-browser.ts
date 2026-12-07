@@ -1,5 +1,4 @@
 import type { Descriptor, DescriptorTable } from "../core/descriptors.js";
-import { shareFileResource } from "../core/open-file.js";
 import { encodePathBytes } from "../core/path-bytes.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import {
@@ -31,14 +30,14 @@ type FsEvent =
   | { kind: "fd-released" | "fd-armed" };
 
 /** The page holds raw kernel fds as handles: setup opened them asynchronously. */
-function exportKernelFd(descriptor: Descriptor, files: VfsRuntimeClient): FilesystemKernelFdToken {
+function exportKernelFd(descriptor: Descriptor): FilesystemKernelFdToken {
   const resource = descriptor.resource;
   check(resource.kind === "file", "descriptor file resource");
   return {
     kind: "filesystem",
     resource: "file",
     kernelFd: resource.handle,
-    offset: shareFileResource(resource, files.connection),
+    fdflags: resource.fdflags ?? (resource.append ? 1 : 0),
   };
 }
 
@@ -100,12 +99,8 @@ export class RuntimeDescriptorCase {
     ] as const) {
       // The root's raw kernel fd is the descriptor handle; the owner clones it at spawn.
       const handle = await client.open(encodePathBytes(`/${name}`), { access: "readwrite" });
-      descriptors.openAt(
-        fd,
-        { kind: "file", handle, offset: 0, append: false },
-        RIGHTS_ALL,
-        RIGHTS_ALL,
-        () => this.closing.push(client.closeFd(handle).catch(() => {})),
+      descriptors.openAt(fd, { kind: "file", handle, append: false }, RIGHTS_ALL, RIGHTS_ALL, () =>
+        this.closing.push(client.closeFd(handle).catch(() => {})),
       );
     }
   }
@@ -116,7 +111,7 @@ export class RuntimeDescriptorCase {
     check(files, "descriptor filesystem client");
     const base = createFilesystemDescriptorCodec(files);
     return {
-      export: (descriptor) => exportKernelFd(descriptor, files),
+      export: (descriptor) => exportKernelFd(descriptor),
       import: base.import,
       discard: base.discard,
     };
@@ -184,8 +179,8 @@ export class RuntimeDescriptorCase {
     await until(() => this.events.some((event) => event.kind === "fd-held"), "file operation held");
     const heldEvent = this.events.find((event) => event.kind === "fd-held");
     same(heldEvent?.operation, this.selected);
-    // Kernel dispatch args: [length, offset] for the positioned read, [offset] for the write.
-    same(heldEvent?.args, this.selected === "read" ? [2, 0] : [0]);
+    // Kernel dispatch args: [length] for the sequential read, [] for the sequential write.
+    same(heldEvent?.args, this.selected === "read" ? [2] : []);
     same(
       [
         text(288, 2),
@@ -212,7 +207,7 @@ export class RuntimeDescriptorCase {
     same(readOutput(), "PR", "pipe output while the original file operation is in flight");
     same(original().length, 0, "original operation remains in flight after descriptor reuse");
     const beforeRelease = this.completed("tell", 4).at(-1)?.original;
-    same([beforeRelease?.references, beforeRelease?.offset], [1, 0], "original pin before release");
+    same(beforeRelease?.references, 1, "original pin before release");
     same(
       [count(776), text(800, 1), text(544, 2), cursor(528), cursor(912), count(456)],
       [1, "Z", "12", 0, 3, 0],
@@ -226,9 +221,9 @@ export class RuntimeDescriptorCase {
     const result = originalCompletion?.result;
     check(result?.kind === "ok" && result.value === 2, "original call completed for two bytes");
     same(
-      [originalCompletion?.original?.references, originalCompletion?.original?.offset],
-      [0, 2],
-      "old cursor after completing its last reference",
+      originalCompletion?.original?.references,
+      0,
+      "old description released after completing its last reference",
     );
     same(
       [count(456), text(480, 2), cursor(464), text(608, 1), count(584), cursor(592), flags(4)],

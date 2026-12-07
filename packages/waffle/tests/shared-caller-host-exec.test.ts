@@ -1,6 +1,9 @@
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { sharedCallerExec, type SharedExecMode } from "./fixtures/shared-caller-exec.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 for (const mode of ["forbidden", "throw", "reject"])
   test(`public host ${mode} failure retains its own accepted local consumer`, async () => {

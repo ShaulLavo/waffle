@@ -15,8 +15,9 @@ import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
-import { stripWasmNames } from "./program-build-tools.ts";
+import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts";
 import { programSymbolsReference } from "./program-symbols.ts";
+import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts";
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -83,12 +84,27 @@ const companionDecoders = [
   [".br", brotliDecompressSync],
 ] as const;
 
-function admitProgramCompanions(root: string, name: string, raw: Buffer) {
+export interface AdmitProgramOptions {
+  /** Require every `.wasm` guest to ship both `.gz` and `.br` companions. */
+  readonly requireCompanions?: boolean;
+  /** Admit an explicit list of package-relative files instead of reading `package-artifacts.json`. */
+  readonly files?: readonly string[];
+}
+
+function admitProgramCompanions(
+  root: string,
+  name: string,
+  raw: Buffer,
+  requireCompanions = false,
+) {
   const admitted: string[] = [];
   for (const [suffix, decode] of companionDecoders) {
     const companion = `${name}${suffix}`;
     const encoded = optionalCompanion(root, companion);
-    if (!encoded) continue;
+    if (!encoded) {
+      assert.ok(!requireCompanions, `Missing required program companion: ${companion}`);
+      continue;
+    }
     const decoded = decode(encoded, { maxOutputLength: raw.length });
     assert.ok(decoded.equals(raw), `Program companion differs from final bytes: ${companion}`);
     admitted.push(companion);
@@ -154,32 +170,70 @@ function admitProgramSymbols(
 }
 
 /** Admission consumes prepared artifacts only; it never builds or fetches them. */
-export function admitProgramPackage(root: string): string[] {
-  return admitProgram(root).files;
+export function admitProgramPackage(root: string, options: AdmitProgramOptions = {}): string[] {
+  return admitProgram(root, options).files;
 }
 
 /**
  * Refuse any packed symbol file outside `bound`. Every family archive runs this, including
  * one whose recipe admits no artifacts, since `files` rules pack whole directories.
  */
-export function assertPackedSymbols(archive: string, bound: ReadonlySet<string>): void {
-  const members = execFileSync("tar", ["-tf", archive], { encoding: "utf8", stdio: "pipe" })
-    .split("\n")
-    .filter((member) => member.startsWith("package/"))
-    .map((member) => member.slice("package/".length));
+export function assertPackedSymbols(
+  archive: string,
+  bound: ReadonlySet<string>,
+  members: readonly string[] = packedMembers(archive),
+): void {
   assertSymbolsBound(members, bound);
 }
 
-function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<string> } {
-  const recipe = record(JSON.parse(readFileSync(resolve(root, "package-artifacts.json"), "utf8")));
-  assert.ok(Array.isArray(recipe.files) && recipe.files.every((name) => typeof name === "string"));
-  const files: string[] = recipe.files;
+function packedMembers(archive: string): string[] {
+  return execFileSync("tar", ["-tf", archive], { encoding: "utf8", stdio: "pipe" })
+    .split("\n")
+    .filter((member) => member.startsWith("package/"))
+    .map((member) => member.slice("package/".length));
+}
+
+/**
+ * Every WASI program links wasi-libc, so an archive that ships one must ship the pinned wasi-libc
+ * license texts verbatim in a notice file. It reads the archive, not the recipe: `files` rules
+ * pack whole directories, so an undeclared guest still ships.
+ */
+export function assertPackedWasiLibcNotice(
+  archive: string,
+  members: readonly string[] = packedMembers(archive),
+): void {
+  if (!members.some((member) => wasmFile.test(member))) return;
+  const notices = members
+    .filter((member) => noticeFile.test(member))
+    .map((member) => ({
+      path: member,
+      text: execFileSync("tar", ["-xOf", archive, `package/${member}`], {
+        encoding: "utf8",
+        stdio: "pipe",
+        maxBuffer: 256 * 1024 * 1024,
+      }),
+    }));
+  wasiLibcNoticePaths(notices, "Packed Wasm program");
+}
+
+function admitProgram(
+  root: string,
+  options: AdmitProgramOptions = {},
+): { files: string[]; symbols: ReadonlySet<string> } {
+  const requireCompanions = options.requireCompanions ?? false;
+  const recipe = options.files
+    ? undefined
+    : record(JSON.parse(readFileSync(resolve(root, "package-artifacts.json"), "utf8")));
+  const rawFiles = options.files ?? recipe?.files;
+  assert.ok(Array.isArray(rawFiles) && rawFiles.every((name) => typeof name === "string"));
+  const files: string[] = Array.from(rawFiles);
   const companions: string[] = [];
   const boundSymbols = new Set<string>();
   for (const name of files) {
     const bytes = requiredFile(root, name);
     if (!name.endsWith(".wasm")) continue;
     assert.ok(stripWasmNames(bytes) === bytes, `Program still contains a name section: ${name}`);
+    assertNoRetiredRuntimeFsImports(name, new WebAssembly.Module(bytes));
     const sidecar = name.replace(/\.wasm$/, "-program.json");
     assert.ok(files.includes(sidecar), `Missing declared program derivation: ${sidecar}`);
     const producer =
@@ -189,19 +243,21 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
       validateProgramDerivation(receipt, bytes, producer, symbolBytes),
     );
     for (const symbol of symbols.names.concat(symbols.companions)) boundSymbols.add(symbol);
-    const discovered = admitProgramCompanions(root, name, bytes).concat(symbols.companions);
+    const discovered = admitProgramCompanions(root, name, bytes, requireCompanions).concat(
+      symbols.companions,
+    );
     companions.push(...discovered.filter((companion) => !files.includes(companion)));
   }
   assertSymbolsBound(files.concat(symbolFilesBesideGuests(root, files)), boundSymbols);
-  if (recipe.dependencies !== undefined) {
+  if (recipe?.dependencies !== undefined) {
     assert.ok(Array.isArray(recipe.dependencies));
     for (const name of recipe.dependencies) {
       assert.equal(typeof name, "string");
-      admitProgramPackage(resolve(root, "..", name));
+      admitProgramPackage(resolve(root, "..", name), { requireCompanions });
     }
   }
   const admitted = files.concat(companions);
-  if (recipe.payloadManifest === undefined) return { files: admitted, symbols: boundSymbols };
+  if (recipe?.payloadManifest === undefined) return { files: admitted, symbols: boundSymbols };
   assert.ok(typeof recipe.payloadManifest === "string");
   // A payload hash is not a symbol derivation; only a receipt binds a sidecar.
   const payload = payloadFiles(root, recipe.payloadManifest);
@@ -212,7 +268,9 @@ function admitProgram(root: string): { files: string[]; symbols: ReadonlySet<str
 /** Check the actual archive, including files removed by package files/ignore rules. */
 export function verifyProgramTarball(root: string, archive: string): void {
   const { files, symbols } = admitProgram(root);
-  assertPackedSymbols(archive, symbols);
+  const members = packedMembers(archive);
+  assertPackedSymbols(archive, symbols, members);
+  assertPackedWasiLibcNotice(archive, members);
   if (!files.length) return;
   const parent = resolve(root, ".build");
   mkdirSync(parent, { recursive: true });
@@ -261,9 +319,12 @@ export function packProgramPackage(root: string): string {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const action = process.argv[2];
-  assert.ok(action === "check" || action === "pack", "Use check|pack [PACKAGE_ROOT]");
-  const root = resolve(process.argv[3] ?? process.cwd());
-  if (action === "check") admitProgramPackage(root);
+  const args = process.argv.slice(2);
+  const action = args[0];
+  assert.ok(action === "check" || action === "pack", "Use check|pack [PACKAGE_ROOT] [--require-companions]");
+  const requireCompanions = args.includes("--require-companions");
+  const positional = args.slice(1).filter((arg) => arg !== "--require-companions");
+  const root = resolve(positional[0] ?? process.cwd());
+  if (action === "check") admitProgramPackage(root, { requireCompanions });
   else console.log(packProgramPackage(root));
 }

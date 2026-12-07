@@ -7,6 +7,7 @@ import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
@@ -126,7 +127,7 @@ async function createSession(runtime: Runtime) {
       ),
       transport,
       registry: workerProcessPipeRegistry(transport),
-      postMessage,
+      notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
     });
     for (const fd of [0, 1, 2]) {
       descriptors.openAt(

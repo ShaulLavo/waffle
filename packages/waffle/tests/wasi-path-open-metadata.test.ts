@@ -62,8 +62,9 @@ test("root path_open uses one stat and one permissions call; non-root drops dupl
 
   wrapped.reset();
   const created = host.openRaw(3, "work/sub/created.txt", { oflags: O_CREAT | O_EXCL });
+  // The creating open skips the permission query: it gets its access whatever the new mode.
   expect(created.errno).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 1 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 1 });
   expect(host.close(created.fd)).toBe(0);
 
   const fileForReopen = host.openRaw(3, "work/sub/hello.txt");

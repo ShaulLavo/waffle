@@ -130,7 +130,6 @@ test("worker host requires an admitted registry when shared allocation is tracke
   const options = {
     transport: createWorkerProcessTransport(),
     allocateShared: allocation.allocateShared,
-    postMessage() {},
   };
   expect(() => {
     // @ts-expect-error Tracked allocation requires an already admitted registry.
@@ -150,8 +149,8 @@ test("worker host and imported codec endpoints retain their realm-local allocato
     registry,
     allocateShared: allocation.allocateShared,
     pipe: { capacity: 8, maxWriters: 2, maxReaders: 1 },
-    postMessage(message) {
-      if (message.operation === "pipe") announced = structuredClone(message.handle);
+    notice(handle) {
+      announced = structuredClone(handle);
     },
   });
   const pair = host.createPipe();

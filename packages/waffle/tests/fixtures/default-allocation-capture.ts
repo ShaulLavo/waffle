@@ -126,6 +126,7 @@ try {
       0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 4, 1, 1, 1, 2, 7, 19, 2, 6,
       109, 101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
     ]),
+    { mode: 0o755 },
   );
   phase = "fork";
   const fork = active.filesystem.fork();
@@ -154,7 +155,7 @@ try {
     reserve: "reserve",
   };
   const groupPlan = await prepareLinkPlan(groupInput);
-  await active.filesystem.writeFile("/group", groupSource);
+  await active.filesystem.writeFile("/group", groupSource, { mode: 0o755 });
   active.registerAdapter("pinned", (context, service) =>
     service.launchWorker(context, {
       worker: pathToFileURL(join(scratch, "guest.ts")).href,

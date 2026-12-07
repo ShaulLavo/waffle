@@ -161,7 +161,7 @@ async function harness() {
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
   };
-  await runtime.filesystem.writeFile("/member", source);
+  await runtime.filesystem.writeFile("/member", source, { mode: 0o755 });
   await service.adoptRuntimeRoot(root, { memory: [] });
   client.options.processOwner = service.processOwner(root.pid);
   const supervisor: RuntimeSupervisor = await service.ready();

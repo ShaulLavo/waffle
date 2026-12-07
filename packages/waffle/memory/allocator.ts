@@ -1,3 +1,5 @@
+const NativeSharedArrayBuffer = globalThis.SharedArrayBuffer;
+
 let realmAllocator: ((length: number) => SharedArrayBuffer) | undefined;
 /** Realm-local trusted ownership; one page runtime or one guest bootstrap installs it. */
 export function installSharedControlAllocator(
@@ -10,7 +12,7 @@ export function installSharedControlAllocator(
   };
 }
 function standaloneControl(length: number): SharedArrayBuffer {
-  return new SharedArrayBuffer(length);
+  return new NativeSharedArrayBuffer(length);
 }
 export function allocateSharedControl(
   length: number,

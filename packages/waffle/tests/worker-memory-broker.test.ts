@@ -1,3 +1,4 @@
+import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES } from "../proc/owner/lane.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
@@ -31,7 +32,11 @@ import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/work
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { markStarted } from "../proc/outcome.js";
+import { markStarted, outcomeWord } from "../proc/outcome.js";
+import { WorkerImage } from "../browser/process-broker/worker-image.js";
+import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
+import { initializeBootstrapClaim } from "../core/control/bootstrap-claim.ts";
+import { collectGarbage } from "./collect-garbage.ts";
 import { ProcessTable } from "../proc/table.js";
 import {
   createWorkerProcessTransport,
@@ -40,6 +45,14 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { memoryObservationGuest } from "./fixtures/memory-observation-guest.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 async function until(predicate: () => boolean) {
   const deadline = Date.now() + 2000;
@@ -66,8 +79,8 @@ async function fixture(
     launchGate?: () => Promise<void> | undefined;
   } = {},
 ) {
-  const previousWorker = globalThis.Worker;
   const workers: EmbeddingWorker[] = [];
+  const owners: Worker[] = [];
   const connections: ReturnType<typeof connectTestVfsIdentity>[] = [];
 
   const errors: unknown[] = [];
@@ -77,8 +90,15 @@ async function fixture(
     request?: RuntimeWorkerRequest;
     native?: NodeWorker;
     stopped?: Promise<void>;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       workers.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(request: RuntimeWorkerRequest, transfer: Transferable[]) {
       this.request = request;
@@ -94,6 +114,8 @@ async function fixture(
       if (!this.request) return Promise.resolve();
       return (this.stopped ??= stopping.then(async () => {
         await this.native?.terminate();
+        for (const listener of Array.from(this.closeListeners))
+          listener({ isTrusted: true } as Event);
       }));
     }
   }
@@ -130,7 +152,11 @@ async function fixture(
     table,
     registry,
     onError: (error) => errors.push(error),
-    processOwnerWorker: ownerWorker(previousWorker),
+    processOwnerWorker: () => {
+      const owner = ownerWorker(realGlobalWorker)();
+      owners.push(owner);
+      return owner;
+    },
     filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = connectTestVfsIdentity(identity);
@@ -173,6 +199,14 @@ async function fixture(
       notices.push(message);
     },
   });
+  let restoreWorker = () => {};
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    for (const owner of owners) owner.terminate();
+    await terminateNativeWorkers(workers);
+    for (const connection of connections) connection.dispose();
+    descriptors.dispose();
+  });
   const dispose = async () => {
     try {
       await broker.dispose().catch((error) => errors.push(error));
@@ -180,10 +214,11 @@ async function fixture(
       await terminateNativeWorkers(workers);
       for (const connection of connections) connection.dispose();
       descriptors.dispose();
-      globalThis.Worker = previousWorker;
+      restoreWorker();
+      disarm();
     }
   };
-  globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
+  restoreWorker = swapGlobalWorker(EmbeddingWorker);
   try {
     await broker.adoptRuntimeRoot(root, { memory: [], retired: rootRetired });
     attachOwner(broker, parent);
@@ -316,7 +351,7 @@ test("a collected directory slot cannot attribute a late old sample to its repla
   }
 });
 
-test("r703 failed physical stop must not retire retained controller ancestry", async () => {
+test("failed physical stop must not retire retained controller ancestry", async () => {
   const stop = Promise.withResolvers<void>();
   let rootRetired = 0;
   const f = await fixture(false, stop.promise, () => {
@@ -420,14 +455,16 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await until(
       () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
     );
-    // The physical stop also returns the process's control grant state and its 16-byte
-    // process-owner lane, which went only to its stopped Workers.
+    // The physical stop also returns the process's control grant state and its request area
+    // (the lane and the body region charged at its maximum), which went only to its stopped
+    // Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
       before -
         8 * 65_536 -
         64 * 1024 * 1024 -
         CONTROL_GRANT_STATE_BYTES -
-        16 +
+        OWNER_LANE_BYTES -
+        OWNER_BODY_MAX_BYTES +
         reservations.snapshot().debtBytes,
     );
     expect(f.errors).toEqual([]);
@@ -687,3 +724,91 @@ test("an embedder launch still preparing its worker is listed at launching", asy
     await f.dispose();
   }
 });
+
+test("a pending guest exit proof does not retain WorkerImage or its launch buffers", async () => {
+  let closeListener: ((event: Event) => void) | undefined;
+  let ticketOutcome: boolean | undefined;
+  const ticket = {
+    controlAllocated() {},
+    stopped(unmapped = true) {
+      ticketOutcome = unmapped;
+    },
+    failed() {},
+  };
+  let workerRef!: WeakRef<object>;
+  let imageRef!: WeakRef<WorkerImage>;
+  let memoryRef!: WeakRef<BigInt64Array>;
+  let claimRef!: WeakRef<Int32Array<SharedArrayBuffer>>;
+  let startRef!: WeakRef<object>;
+  let outcomeRef!: WeakRef<object>;
+  const pool = new ReadyWorkerPool();
+  const buildDetached = async () => {
+    const start = { pid: 9, parentPid: 1, job: 1, generation: 1, executable: "/gc", at: {} };
+    const memory = new BigInt64Array(new SharedArrayBuffer(8));
+    const claim = new Int32Array(new SharedArrayBuffer(4));
+    initializeBootstrapClaim(claim);
+    const outcome = outcomeWord();
+    const fakeWorker = {
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      onerror: null as ((event: ErrorEvent) => void) | null,
+      addEventListener(type: string, listener: (event: Event) => void) {
+        if (type === "close") closeListener = listener;
+      },
+      removeEventListener(type: string, listener: (event: Event) => void) {
+        if (type === "close" && closeListener === listener) closeListener = undefined;
+      },
+      postMessage() {},
+      terminate() {},
+    };
+    workerRef = new WeakRef(fakeWorker);
+    startRef = new WeakRef(start);
+    memoryRef = new WeakRef(memory);
+    claimRef = new WeakRef(claim);
+    outcomeRef = new WeakRef(outcome);
+    const image = new WorkerImage(start, memory, claim, outcome, {
+      recoverReservations() {},
+    });
+    imageRef = new WeakRef(image);
+    image.construct(
+      pool,
+      () => fakeWorker as unknown as Worker,
+      () => ticket,
+      undefined,
+      () => {},
+    );
+    const channel = new MessageChannel();
+    channel.port1.close();
+    image.publish(
+      {
+        filesystem: { port: channel.port2 },
+      } as unknown as RuntimeWorkerRequest,
+      undefined,
+      undefined,
+      { message() {}, error() {}, publicationFailed() {} },
+    );
+    channel.port2.close();
+    await image.terminate(false, undefined, () => {});
+    return image.detachExitObserver();
+  };
+  try {
+    const detached = await buildDetached();
+    detached.observer.whenExited(detached.settleTicket);
+    expect(ticketOutcome).toBeUndefined();
+    expect(
+      await collectGarbage(
+        () =>
+          imageRef.deref() === undefined &&
+          memoryRef.deref() === undefined &&
+          claimRef.deref() === undefined &&
+          startRef.deref() === undefined &&
+          outcomeRef.deref() === undefined &&
+          workerRef.deref() === undefined,
+      ),
+    ).toBe(true);
+    // Delivering late exit proof still settles the ticket even after all live image state was collected.
+    closeListener?.({ isTrusted: true } as Event);
+    expect(ticketOutcome).toBe(true);
+  } finally {
+    pool.dispose();
+  }
+}, 20_000);

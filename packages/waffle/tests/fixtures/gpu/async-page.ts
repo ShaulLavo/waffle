@@ -52,7 +52,7 @@ export async function openAsync() {
     adapter: "gpu",
     source: new Uint8Array(await response.arrayBuffer()),
   });
-  await runtime.filesystem.writeFile("/bin/async", "registered");
+  await runtime.filesystem.writeFile("/bin/async", "registered", { mode: 0o755 });
   const service = await runtime.processes();
   descriptors = new DescriptorTable();
   const root = createWorkerProcessTransport({
@@ -82,7 +82,7 @@ export async function launchAsync(args: string[] = [], slot = 0) {
   if (runs.has(slot)) throw new Error("Async slot still owned");
   const runtime = readyRuntime(),
     service = await runtime.processes();
-  const { input, output } = gpuFixturePipes(descriptors, rootPid);
+  const { input, output } = gpuFixturePipes(descriptors, rootPid, service);
   grant = (await runtime.display()).grant({ surfaces: [], gpu: true });
   const pid = await client.spawnAsync(rootPid, {
     executable: "/bin/async",

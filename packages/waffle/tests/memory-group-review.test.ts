@@ -14,8 +14,8 @@ import { ExecutableRegistry } from "../proc/registry.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 
-// Regressions for the PR207 review: budget bypass, wake-one starvation, failed output spans
-// and settled root leases. The probes follow the reviewer's retained cases.
+// Regressions for memory-group boundary cases: budget bypass, wake-one starvation, failed output
+// spans, and settled root leases.
 
 const leb = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(leb(Math.floor(n / 128)));

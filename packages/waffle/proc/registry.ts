@@ -2,22 +2,29 @@ import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import type { ProcessContext, ProcessHandle } from "./types.js";
+import { threadModuleDeclaration } from "../memory/declarations.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
   readonly kind: "guest" | "host";
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
+  /**
+   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
+   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
+   */
+  readonly threads?: "refuse" | "interpreter";
 }
+
+type ExecutableLookupResult = { readonly path: string } & (
+  | { readonly kind: "file"; readonly executable: boolean }
+  | { readonly kind: "dir" | "socket" | "other" }
+  | { readonly kind: "symlink"; readonly target?: string }
+);
 
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
 export type ExecutableLookup = (
   path: string,
-) =>
-  | { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" }
-  | undefined
-  | Promise<
-      { readonly path: string; readonly kind: "file" | "dir" | "symlink" | "socket" } | undefined
-    >;
+) => ExecutableLookupResult | undefined | Promise<ExecutableLookupResult | undefined>;
 export type ExecutableRead = (
   path: string,
 ) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
@@ -26,18 +33,15 @@ const MAX_SHEBANG_DEPTH = 4;
 const MAX_SHEBANG_BYTES = 256;
 const MAX_SYMLINK_EXPANSIONS = 40;
 
-function rejectNonExecutableNode(file: {
-  readonly kind: "file" | "dir" | "symlink" | "socket";
-  readonly path: string;
-}): void {
+function rejectNonExecutableNode(file: ExecutableLookupResult): void {
   if (file.kind === "dir") throw new ExecutableNotRunnable(file.path, true);
-  if (file.kind === "socket") throw new ExecutableNotRunnable(file.path, false);
+  if (file.kind === "socket" || file.kind === "other")
+    throw new ExecutableNotRunnable(file.path, false);
+  if (file.kind === "file" && !file.executable) throw new ExecutableNotRunnable(file.path, false);
 }
 
-function symlinkTarget(file: {
-  readonly kind: "file" | "dir" | "symlink" | "socket";
-}): string | undefined {
-  if (file.kind !== "symlink" || !("target" in file) || typeof file.target !== "string") return;
+function symlinkTarget(file: ExecutableLookupResult): string | undefined {
+  if (file.kind !== "symlink" || typeof file.target !== "string") return;
   return file.target;
 }
 
@@ -49,6 +53,15 @@ function symlinkExpansionBlocked(
   return seen.has(path) || expansions >= MAX_SYMLINK_EXPANSIONS;
 }
 
+/** The registered interpreter that admission selected for a script, carried to its launch. */
+export interface AdmittedInterpreter {
+  readonly adapter: string;
+  /** Unset for a standalone registry's named adapter; only built-in dispatch requires it. */
+  readonly execution?: AdapterExecution;
+  /** Set when the interpreter is itself a registered script. */
+  readonly interpreter?: AdmittedInterpreter;
+}
+
 export interface Executable {
   /** The loader compiles asynchronously (normally in a compiler worker). Never instantiate here. */
   module: WebAssembly.Module | (() => WebAssembly.Module | Promise<WebAssembly.Module>);
@@ -57,6 +70,8 @@ export interface Executable {
   readonly execution?: AdapterExecution;
   /** True only when admission injected interruption imports. Trusted cooperative modules omit it. */
   readonly interruptible?: boolean;
+  /** Script admission only: the interpreter registration whose module this entry runs. */
+  readonly interpreter?: AdmittedInterpreter;
 }
 export interface ScriptExecutable {
   readonly adapter: string;
@@ -86,12 +101,13 @@ interface AdmittedExecutable {
   readonly onLoad?: ScriptExecutable["onLoad"];
 }
 
-export interface ResolvedModule {
+interface ResolvedModule {
   readonly kind: "module";
   readonly module: WebAssembly.Module;
   readonly adapter: string;
   readonly execution?: AdapterExecution;
   readonly interruptible: boolean;
+  readonly interpreter?: AdmittedInterpreter;
   readonly argv?: readonly string[];
 }
 export interface ResolvedCommand {
@@ -181,7 +197,27 @@ export class ExecutableRegistry {
   ): Promise<RegisteredExecutable> {
     return (await this.admit(name, cwd, assertActive, undefined, "access")).entry;
   }
+  /** Admits an execution: prepares the image, then checks it against the selected launcher. */
   async resolve(
+    name: string,
+    cwd = "/",
+    assertActive: () => void = () => {},
+    argv?: readonly string[],
+    commandPrograms?: CommandPrograms,
+  ): Promise<ResolvedExecutable> {
+    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms);
+    if (
+      resolved.kind === "module" &&
+      resolved.execution?.threads === "refuse" &&
+      threadModuleDeclaration(resolved.module)
+    )
+      throw new ExecutableFormatError(
+        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
+      );
+    return resolved;
+  }
+  /** Loads and compiles through the shared module cache without admitting an execution. */
+  async prepare(
     name: string,
     cwd = "/",
     assertActive: () => void = () => {},
@@ -234,6 +270,7 @@ export class ExecutableRegistry {
       adapter: entry.adapter,
       ...(entry.execution ? { execution: entry.execution } : {}),
       interruptible: entry.interruptible,
+      ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
       ...(admitted.argv ? { argv: admitted.argv } : {}),
     };
   }
@@ -390,6 +427,8 @@ export class ExecutableRegistry {
         error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
       if (errno === 44) throw new ExecutableNotFound(path);
       if (errno === 54) throw new ExecutableNotRunnable(path, false, "ENOTDIR");
+      if (errno === 2) throw new ExecutableNotRunnable(path, false, "EACCES");
+      if (errno === 32) throw new ExecutableNotRunnable(path, false, "ELOOP");
       throw error;
     }
   }
@@ -469,12 +508,18 @@ export class ExecutableRegistry {
       seen,
       symlinks,
     );
-    if ("command" in admitted.entry)
+    const selected = admitted.entry;
+    if ("command" in selected)
       throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
     const entry = Object.freeze({
-      ...admitted.entry,
+      ...selected,
       adapter: executable.adapter,
-      execution: executable.execution,
+      execution: scriptExecution(executable.execution, selected.execution),
+      interpreter: Object.freeze({
+        adapter: selected.adapter,
+        execution: selected.execution,
+        interpreter: selected.interpreter,
+      }),
     });
     if (mode === "access") return { ...admitted, entry };
     const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
@@ -504,6 +549,15 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
+}
+
+/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
+function scriptExecution(
+  script: AdapterExecution | undefined,
+  interpreter: AdapterExecution | undefined,
+): AdapterExecution | undefined {
+  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script;
+  return Object.freeze({ ...script, threads: "refuse" });
 }
 
 interface Shebang {

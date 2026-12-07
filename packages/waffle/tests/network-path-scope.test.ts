@@ -23,7 +23,7 @@ afterEach(async () => {
 
 /** A runtime root that spawns through the real broker, so children have admitted transports. */
 async function spawnFromRoot(executable: string) {
-  await runtime.filesystem.writeFile(executable, new Uint8Array());
+  await runtime.filesystem.writeFile(executable, new Uint8Array(), { mode: 0o755 });
   const service = await runtime.processes();
   const transport = createWorkerProcessTransport({
     pid: runtime.identities.pid(),

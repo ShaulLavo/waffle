@@ -10,7 +10,6 @@ import {
   fileTimeNow,
   PROBE_PATH_LIMIT,
   type FileHandle,
-  type FileStat,
   type FileSystem,
   type FileTime,
   type ProbeKind,
@@ -20,29 +19,35 @@ import { type MemoryViews } from "../memory-views.js";
 import { decodePathBytes, snapshotPathBytes } from "../path-bytes.js";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js";
 
-// errno
-export const SUCCESS = 0;
-export const EACCES = 2;
-export const EBADF = 8;
-export const EEXIST = 20;
-export const EFAULT = 21;
-export const EFBIG = 22;
-export const EINTR = 27;
-export const EINVAL = 28;
-export const EIO = 29;
-export const EISDIR = 31;
-export const ELOOP = 32;
-export const ENOBUFS = 42;
-export const ENOENT = 44;
-export const ENOSYS = 52;
-export const ENOTDIR = 54;
-export const ENOTSOCK = 57;
-export const ENOTSUP = 58;
-export const EOVERFLOW = 61;
-export const ESPIPE = 70;
-export const ENOTCAPABLE = 76;
+import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js";
+export {
+  EACCES,
+  EBADF,
+  EEXIST,
+  EFAULT,
+  EFBIG,
+  EINTR,
+  EINVAL,
+  EIO,
+  EISDIR,
+  ELOOP,
+  ENOBUFS,
+  ENOENT,
+  ENOSYS,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSOCK,
+  ENOTSUP,
+  ERANGE,
+  EROFS,
+  ESPIPE,
+  SUCCESS,
+} from "../control/errno.js";
 
-export const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
+/** Unsigned 32-bit encoding of wasi-libc's `AT_FDCWD` (`-2`), reserved above `MAX_DESCRIPTOR`. */
+export const WASI_AT_FDCWD = 0xffff_fffe;
+
+const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
 export function isSupportedFileSize(size: bigint): boolean {
   return size >= 0n && size <= MAX_FILE_SIZE;
 }
@@ -52,12 +57,6 @@ export const FT_CHAR = 2;
 export const FT_DIR = 3;
 export const FT_FILE = 4;
 export const FT_SOCKET = 6;
-const FILETYPES: Readonly<Partial<Record<FileStat["kind"], number>>> = {
-  directory: FT_DIR,
-  symlink: 7,
-  socket: FT_SOCKET,
-};
-export const filetype = (kind: FileStat["kind"]) => FILETYPES[kind] ?? FT_FILE;
 
 // oflags / fdflags
 export const O_CREAT = 1;

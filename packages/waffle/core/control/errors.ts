@@ -1,3 +1,17 @@
+import {
+  E2BIG,
+  EACCES,
+  EAGAIN,
+  EBADF,
+  ECANCELED,
+  ECHILD,
+  EINVAL,
+  ENOMEM,
+  ENOTSUP,
+  ENOTTY,
+  EPERM,
+  ESRCH,
+} from "./errno.ts";
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
 
 export class ProcessError extends Error {
@@ -8,15 +22,29 @@ export class ProcessError extends Error {
     this.name = "ProcessError";
   }
 }
+/**
+ * A process's revocation hook and its exit notice both failed. `errors` keeps both, revocation
+ * first. A guest sees the notice's failure, which is what it saw before the hook was isolated.
+ */
+export class ExitCompletionError extends AggregateError {
+  readonly notice: unknown;
+  constructor(revocation: unknown, notice: unknown) {
+    super([revocation, notice], "process revocation and exit notice both failed");
+    this.notice = notice;
+    this.name = "ExitCompletionError";
+  }
+}
 export const ProcessErrno = objectFreeze({
-  AGAIN: 6,
-  BADF: 8,
-  CANCELED: 11,
-  CHILD: 12,
-  INVAL: 28,
-  NOMEM: 48,
-  NOTSUP: 58,
-  NOTTY: 59,
-  PERM: 63,
-  SRCH: 71,
+  TOOBIG: E2BIG,
+  ACCES: EACCES,
+  AGAIN: EAGAIN,
+  BADF: EBADF,
+  CANCELED: ECANCELED,
+  CHILD: ECHILD,
+  INVAL: EINVAL,
+  NOMEM: ENOMEM,
+  NOTSUP: ENOTSUP,
+  NOTTY: ENOTTY,
+  PERM: EPERM,
+  SRCH: ESRCH,
 });

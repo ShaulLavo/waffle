@@ -26,15 +26,17 @@ export function retainIntent(
 ): RetainIntent | undefined {
   const read = (base & READ) !== 0n;
   const write = (base & WRITE) !== 0n || forceWrite;
-  if (!read && !write) return undefined;
-  let access: RetainIntent["access"] = "read";
+  const append = (fdflags & FDFLAG_APPEND) !== 0;
+  const sync = (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0;
+  const nonblock = (fdflags & FDFLAG_NONBLOCK) !== 0;
+  if (!read && !write) {
+    if (!append && !sync && !nonblock) return undefined;
+    return { append, sync, nonblock };
+  }
+  let access: NonNullable<RetainIntent["access"]> = "read";
   if (read && write) access = "readwrite";
   else if (write) access = "write";
-  return {
-    access,
-    sync: (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0,
-    nonblock: (fdflags & FDFLAG_NONBLOCK) !== 0,
-  };
+  return { access, append, sync, nonblock };
 }
 
 export type DescriptorPath =
@@ -116,7 +118,45 @@ export function reopenDescriptor(
   base &= ~unavailableBaseMode;
   inheriting &= ~unavailableInheritingMode;
   if (oflags & 8 && !(root.rightsBase & PATH_RESIZE)) return -76;
-  return openInode(table, fs, source.resource.handle, "file", oflags, fdflags, base, inheriting);
+  return reopenInode(table, fs, source.resource.handle, oflags, fdflags, base, inheriting);
+}
+
+/** Reopen an existing file handle as a fresh independent open file description. */
+function reopenInode(
+  table: DescriptorTable,
+  fs: FileSystem,
+  sourceHandle: number,
+  oflags: number,
+  fdflags: number,
+  base: bigint,
+  inheriting: bigint,
+): number {
+  if (!fs.reopen) {
+    return openInode(table, fs, sourceHandle, "file", oflags, fdflags, base, inheriting);
+  }
+  const stat = fs.stat(sourceHandle);
+  if (stat.kind === "socket") return -60;
+  if (deniesAccess(fs, sourceHandle, base)) return -2;
+  if (oflags & 2) return -54;
+  const handle = fs.reopen(sourceHandle, retainIntent(base, fdflags, (oflags & 8) !== 0));
+  let owned = false;
+  try {
+    if (oflags & 8) {
+      const error = fs.resize(handle, 0, true);
+      if (error) return -error;
+    }
+    const resource = {
+      kind: "file" as const,
+      handle,
+      append: (fdflags & FDFLAG_APPEND) !== 0,
+      fdflags,
+    };
+    const fd = table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
+    owned = true;
+    return fd;
+  } finally {
+    if (!owned) fs.release(handle);
+  }
 }
 
 /** A new open description owns its flags, offset and one inode reference. */
@@ -130,11 +170,11 @@ export function openInode(
   base: bigint,
   inheriting: bigint,
   stat: FileStat = fs.stat(handle),
+  opened = false,
 ): number {
   if (stat.kind === "socket") return -60;
-  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
-  const permissions = fs.permissions?.(handle);
-  if (permissions && permissions.accessSupported & access & ~permissions.access) return -2;
+  // A filesystem create already decided access, including the creator's right to any new mode.
+  if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & 2 && kind !== "directory") return -54;
   if (oflags & 8) {
     if (kind === "directory") return -31;
@@ -145,8 +185,16 @@ export function openInode(
   const resource =
     kind === "directory"
       ? ({ kind, handle } as const)
-      : { kind, handle, offset: 0, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
+      : { kind, handle, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
+}
+
+function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
+  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
+  const permissions = fs.permissions?.(handle);
+  return (
+    permissions !== undefined && (permissions.accessSupported & access & ~permissions.access) !== 0
+  );
 }
 
 /** These names are process-local WASI paths, never entries in the shared filesystem. */
@@ -480,9 +528,10 @@ export function resolveDescriptorPath(
   finalLink: FinalLinkPolicy,
   rooted = false,
   hasMachineId = fs.machineId !== undefined,
+  startHandle?: number,
 ): DescriptorPath | number | undefined {
   if (directory.resource.kind !== "directory") return undefined;
-  const handle = directory.resource.handle;
+  const handle = startHandle ?? directory.resource.handle;
   if (!rooted && directory.preopen !== "/" && !sameInode(fs, handle, fs.preopen("/"))) {
     if (!hasMachineId || !path.includes("machine-id")) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);

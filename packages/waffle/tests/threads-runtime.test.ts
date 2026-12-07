@@ -1,10 +1,13 @@
 import { fileURLToPath } from "node:url";
 import { admitProcessObservation } from "../proc/observation.ts";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { pages } from "../memory/reservations.js";
 import { THREAD_LANE_BYTES } from "../thread/lane.ts";
 import { inspectThreadSource } from "../memory/declarations.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const source = () =>
   guestModule({

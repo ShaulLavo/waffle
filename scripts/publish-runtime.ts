@@ -83,7 +83,6 @@ function preparePackages(): void {
   const networkWasm = resolve(root, "packages/waffle/browser/net/network.wasm");
   if (!existsSync(networkWasm)) run("bun", ["run", "build:network"]);
   const buildEnv = { ...process.env, WAFFLE_NETWORK_PREBUILT: "1" };
-  run("bun", ["packages/waffle-relay/scripts/prepare-native.ts"], buildEnv);
   run("bun", ["run", "prepare:package"], buildEnv);
   run("bun", ["run", "--cwd", "packages/waffle", "tooling/check-package-metadata.ts"], buildEnv);
   run("bun", ["run", "--cwd", "packages/waffle-relay", "build"], buildEnv);

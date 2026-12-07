@@ -4,6 +4,11 @@ import {
   typedArrayBuffer,
   typedArrayByteOffset,
 } from "../../proc/intrinsics.js";
+import {
+  atomicsWaitAsync,
+  hasAtomicsWaitAsync,
+  type WaitAsyncResult,
+} from "../../proc/intrinsics/host.js";
 // A single-producer, single-consumer byte ring in a SharedArrayBuffer.
 // Producer: the helper (async; it waits for space without blocking its thread).
 // Consumer: the bun worker (sync; it drains on every host call and sleeps in `poll` with Atomics.wait).
@@ -34,18 +39,22 @@ type WaitAsync = (
   cells: Int32Array,
   index: number,
   value: number,
-  timeoutMs: number,
-) => { async: false; value: string } | { async: true; value: Promise<string> };
+  timeout?: number,
+) => WaitAsyncResult;
+
+const defaultWaitAsync: WaitAsync | null = hasAtomicsWaitAsync ? atomicsWaitAsync : null;
 
 const align4 = (n: number) => (n + 3) & ~3;
 
 class RingBase {
   protected cells: Int32Array;
   protected data: Uint8Array;
+  protected readonly waitAsyncImpl: WaitAsync | null;
 
-  constructor(sab: SharedArrayBuffer) {
+  constructor(sab: SharedArrayBuffer, waitAsyncImpl: WaitAsync | null = defaultWaitAsync) {
     this.cells = new Int32Array(sab, 0, HEADER_BYTES / 4);
     this.data = new Uint8Array(sab, HEADER_BYTES, CAPACITY);
+    this.waitAsyncImpl = waitAsyncImpl;
   }
 
   protected used(): number {
@@ -117,9 +126,8 @@ export class RingWriter extends RingBase {
     const seen = Atomics.load(this.cells, SPACE);
     if (CAPACITY - this.used() >= size) return;
     // Atomics.waitAsync is missing in some engines; a short timer works everywhere.
-    const waitAsync = (Atomics as unknown as { waitAsync?: WaitAsync }).waitAsync;
-    if (waitAsync) {
-      const result = waitAsync(this.cells, SPACE, seen, 100);
+    if (this.waitAsyncImpl) {
+      const result = this.waitAsyncImpl(this.cells, SPACE, seen, 100);
       if (result.async) await result.value;
       return;
     }
@@ -136,8 +144,8 @@ export interface RingRecord {
 export class RingReader extends RingBase {
   private view: DataView;
 
-  constructor(sab: SharedArrayBuffer) {
-    super(sab);
+  constructor(sab: SharedArrayBuffer, waitAsyncImpl: WaitAsync | null = defaultWaitAsync) {
+    super(sab, waitAsyncImpl);
     this.view = new DataView(sab, HEADER_BYTES, CAPACITY);
   }
 
@@ -168,9 +176,8 @@ export class RingReader extends RingBase {
 
   /** Resolves once the generation differs from `seen`; null where Atomics.waitAsync is missing. */
   waitAsync(seen: number): Promise<unknown> | null {
-    const waitAsync = (Atomics as unknown as { waitAsync?: WaitAsync }).waitAsync;
-    if (!waitAsync) return null;
-    const result = waitAsync(this.cells, GEN, seen, Infinity);
+    if (!this.waitAsyncImpl) return null;
+    const result = this.waitAsyncImpl(this.cells, GEN, seen, Infinity);
     return result.async ? result.value : Promise.resolve(result.value);
   }
 

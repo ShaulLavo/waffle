@@ -30,13 +30,13 @@ import { ProcessReplaced, readExecCompletion } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
 import {
   MAX_DESCRIPTOR,
+  describeResource,
   type Descriptor,
   type DescriptorTable,
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
-import { withFileOffset } from "../core/open-file.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
 import { readOutcome, waitStatus } from "./outcome.js";
@@ -44,15 +44,21 @@ import { WasiExit } from "../core/wasi.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
+  blockedPendingSignals,
+  changeSignalMask,
   checkedSignalNumber,
   defaultSignalTerminates,
+  isLocalSignalScopeFor,
   requestSignal,
   setSignalDisposition,
+  signalDisposition,
+  signalMask,
   signalPending,
   takeSignal,
   type SignalTransport,
 } from "./signals.js";
 import {
+  ExitCompletionError,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -60,6 +66,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSpawnAttributes,
   checkedCgroup,
   ownCgroup,
   snapshotLogicalProcessIdentity,
@@ -67,6 +74,7 @@ import {
   type ProcessExit,
   type SpawnRequest,
   type ExecRequest,
+  type DescriptorBinding,
 } from "./types.js";
 
 /** One outstanding owner spawn. */
@@ -112,6 +120,12 @@ export interface ProcessService {
   canSignalJob?(callerPid: number, job: number): boolean;
   canProbeJob?(callerPid: number, job: number): boolean;
   canSignalProcess?(callerPid: number, processId: number): boolean;
+  /** POSIX groups and sessions; mutations are serialized on the process owner. */
+  setpgid?(callerPid: number, pid: number, pgid: number): number;
+  setsid?(callerPid: number): number;
+  getpgid?(callerPid: number, pid: number): number;
+  getsid?(callerPid: number, pid: number): number;
+  killGroup?(callerPid: number, pgid: number, signal: number): number;
   accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
   accessTake?(pid: number, request: number): number;
   accessCancel?(pid: number, request: number): number;
@@ -123,8 +137,8 @@ export interface ProcessService {
 interface NonblockingFileSystem extends FileSystem {
   readonly signal?: Int32Array;
   readonly directDisabled?: boolean;
-  tryRead?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
-  tryWrite?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
+  tryRead?(handle: number, chunks: readonly Uint8Array[], offset?: number): number;
+  tryWrite?(handle: number, chunks: readonly Uint8Array[], offset?: number): number;
   tryAppend?(
     handle: number,
     chunks: readonly Uint8Array[],
@@ -161,6 +175,10 @@ export interface ProcessABIOptions {
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
+  /** A typed-thread member's row. Signal masks are per process and images that use them are
+   * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
+   * of its own. */
+  threadMember?: boolean;
 }
 
 /** Explicit default-action unwind; an unrelated WASM trap must never be treated as a signal. */
@@ -179,6 +197,9 @@ const READ = 1n << 1n,
   FILESTAT_GET = 1n << 21n,
   POLL = 1n << 27n;
 const PTY_RIGHTS = READ | WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS;
+/** runtime_proc descriptor flag bits: close-on-exec (pipe2, fd_dup) and exact target (fd_dup). */
+const DESCRIPTOR_CLOEXEC = 1,
+  DUP_EXACT = 2;
 const FAULT = 21,
   ISDIR = 31,
   NOSYS = 52,
@@ -244,7 +265,7 @@ function validWakeWord(word: Int32Array | undefined): Int32Array | undefined {
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
  * blocking read/write must expose tryRead/tryWrite. */
 export class ProcessABI {
-  readonly imports: Record<string, (...args: number[]) => number>;
+  readonly imports: Readonly<Record<string, (...args: number[]) => number>>;
   private readonly now: () => number;
   private spawnFailure = "";
   constructor(private readonly options: ProcessABIOptions) {
@@ -256,7 +277,7 @@ export class ProcessABI {
     }
     this.now = options.now ?? clock;
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
-    this.imports = {
+    this.imports = Object.freeze({
       getpid: () => options.pid,
       process_id: () => processIdentity.pid,
       parent_process_id: () => processIdentity.parentPid,
@@ -272,11 +293,14 @@ export class ProcessABI {
         this.result(() => this.spawnDiagnostic(pid!, ptr!, capacity!)),
       exec: (ptr, length) => this.result(() => this.exec(ptr!, length!)),
       job_of: (pid) => this.result(() => options.service.jobOf(pid === 0 ? options.pid : pid!)),
-      pipe: (ptr) => this.result(() => this.pipe(ptr!)),
+      pipe: (ptr) => this.result(() => this.pipe(ptr!, 0)),
+      pipe2: (ptr, flags) => this.result(() => this.pipe(ptr!, flags!)),
       pty_open: (cols, rows, ptr) => this.result(() => this.ptyOpen(cols!, rows!, ptr!)),
       pty_resize: (fd, cols, rows) => this.result(() => this.ptyResize(fd!, cols!, rows!)),
       pty_size: (fd, ptr) => this.result(() => this.ptySize(fd!, ptr!)),
       dup: (fd) => options.descriptors.dup(fd! >>> 0),
+      fd_dup: (fd, target, flags) => this.result(() => this.fdDup(fd!, target!, flags!)),
+      fd_cloexec: (fd, mode) => this.result(() => this.fdCloexec(fd!, mode!)),
       fd_kind: (fd) => options.descriptors.kind(fd! >>> 0),
       fd_reopen: (
         fd: number,
@@ -316,6 +340,16 @@ export class ProcessABI {
           options.service.killJob(job!, sig);
           return 0;
         }),
+      setpgid: (pid, pgid) =>
+        this.result(() => options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
+      setsid: () => this.result(() => options.service.setsid?.(options.pid) ?? -NOSYS),
+      getpgid: (pid) => this.result(() => options.service.getpgid?.(options.pid, pid!) ?? -NOSYS),
+      getsid: (pid) => this.result(() => options.service.getsid?.(options.pid, pid!) ?? -NOSYS),
+      kill_group: (pgid, signal) =>
+        this.result(
+          () =>
+            options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ?? -NOSYS,
+        ),
       probe_process: (pid) =>
         this.result(() => {
           if (!options.service.canSignalProcess) return -NOSYS;
@@ -327,7 +361,21 @@ export class ProcessABI {
       interrupted: () => this.interrupted(),
       signal: (signal, mode) => this.signal(signal!, mode!),
       default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
-    };
+      signal_mask: (how, setPtr, oldPtr) =>
+        this.result(() =>
+          options.threadMember ? -NOSYS : this.signalMask(how!, setPtr!, oldPtr!),
+        ),
+      signal_pending: (ptr) =>
+        this.result(() => {
+          dataViewSetBigUint64(
+            this.view(ptr!, 8),
+            0,
+            blockedPendingSignals(this.options.signals.signalState),
+            true,
+          );
+          return 0;
+        }),
+    });
   }
   private spawnDiagnostic(pid: number, ptr: number, capacity: number): number {
     if (
@@ -389,10 +437,12 @@ export class ProcessABI {
   private result(operation: () => number): number {
     try {
       return operation();
-    } catch (error) {
+    } catch (caught) {
+      // When both exit completion callbacks fail, the guest sees the notice's errno.
+      const error = caught instanceof ExitCompletionError ? caught.notice : caught;
       if (error instanceof ProcessError || error instanceof FilesystemError) return -error.errno;
       if (error instanceof RangeError) return -48; // ENOMEM, including host buffer allocation.
-      throw error;
+      throw caught;
     }
   }
   private memory(): WebAssembly.Memory {
@@ -455,9 +505,14 @@ export class ProcessABI {
         objectHasOwn(request, "jobLifetime") ||
         objectHasOwn(request, "worker") ||
         objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup")
+        objectHasOwn(request, "cgroup") ||
+        objectHasOwn(request, "pgroup") ||
+        objectHasOwn(request, "setsid")
       )
-        throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
+        throw new ProcessError(
+          ProcessErrno.INVAL,
+          "exec cannot select a job, worker, cgroup or process group",
+        );
       request = { ...request, job: 0 };
     }
     const object = request as Partial<SpawnRequest> | null;
@@ -490,7 +545,17 @@ export class ProcessABI {
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
     checkedCgroup(ownCgroup(object));
-    return object as SpawnRequest;
+    checkedSpawnAttributes(object);
+    return { ...(object as SpawnRequest), fds: this.withoutCloseOnExec(object.fds) };
+  }
+  /** The transition drops every binding whose parent descriptor is close-on-exec. */
+  private withoutCloseOnExec(fds: readonly DescriptorBinding[]): DescriptorBinding[] {
+    const kept: DescriptorBinding[] = [];
+    for (let index = 0; index < fds.length; index++) {
+      const binding = fds[index]!;
+      if (this.options.descriptors.closeOnExec(binding.parent) !== true) arrayAppend(kept, binding);
+    }
+    return kept;
   }
   private exec(ptr: number, length: number): number {
     this.spawnFailure = "";
@@ -599,14 +664,24 @@ export class ProcessABI {
       this.checkFatal();
     }
   }
-  private pipe(ptr: number): number {
+  private pipe(ptr: number, flags: number): number {
+    if ((flags & ~DESCRIPTOR_CLOEXEC) !== 0) return -ProcessErrno.INVAL;
     // Validate before retaining endpoints or mutating the descriptor namespace.
     this.span(ptr, 8);
     const endpoints = this.options.createPipe?.() ?? this.localPipeEndpoints();
+    const cloexec = (flags & DESCRIPTOR_CLOEXEC) !== 0;
     let read: number | undefined, write: number | undefined;
     try {
-      read = this.options.descriptors.open(endpoints[0], READ | FILESTAT_GET | POLL, 0n);
-      write = this.options.descriptors.open(endpoints[1], WRITE | FILESTAT_GET | POLL, 0n);
+      read = this.options.descriptors.add(describeResource(endpoints[0]), {
+        rightsBase: READ | FILESTAT_GET | POLL,
+        rightsInheriting: 0n,
+        cloexec,
+      });
+      write = this.options.descriptors.add(describeResource(endpoints[1]), {
+        rightsBase: WRITE | FILESTAT_GET | POLL,
+        rightsInheriting: 0n,
+        cloexec,
+      });
       const output = this.view(ptr, 8);
       dataViewSetUint32(output, 0, read, true);
       dataViewSetUint32(output, 4, write, true);
@@ -618,6 +693,32 @@ export class ProcessABI {
       else endpoints[1].close?.();
       throw error;
     }
+  }
+  /** dup3 (EXACT) or F_DUPFD (lowest free at or above `target`), optionally close-on-exec. */
+  private fdDup(fd: number, target: number, flags: number): number {
+    if ((flags & ~(DESCRIPTOR_CLOEXEC | DUP_EXACT)) !== 0) return -ProcessErrno.INVAL;
+    fd >>>= 0;
+    target >>>= 0;
+    const cloexec = (flags & DESCRIPTOR_CLOEXEC) !== 0;
+    const descriptors = this.options.descriptors;
+    if (!descriptors.get(fd)) return -ProcessErrno.BADF;
+    if (!(flags & DUP_EXACT)) {
+      if (target > MAX_DESCRIPTOR) return -ProcessErrno.INVAL;
+      return descriptors.dupFrom(fd, target, cloexec);
+    }
+    if (target > MAX_DESCRIPTOR) return -ProcessErrno.BADF;
+    if (target === fd) return -ProcessErrno.INVAL;
+    return descriptors.dupTo(fd, target, cloexec);
+  }
+  /** Mode 0 clears, 1 sets, 2 queries (returns 0 or 1). */
+  private fdCloexec(fd: number, mode: number): number {
+    const descriptors = this.options.descriptors;
+    const cloexec = descriptors.closeOnExec(fd >>> 0);
+    if (cloexec === undefined) return -ProcessErrno.BADF;
+    if (mode === 2) return cloexec ? 1 : 0;
+    if (mode !== 0 && mode !== 1) return -ProcessErrno.INVAL;
+    const err = descriptors.setCloexec(fd >>> 0, mode === 1);
+    return err === 0 ? 0 : -err;
   }
   private ptyOpen(cols: number, rows: number, ptr: number): number {
     validatePtyDimensions(cols, rows);
@@ -742,32 +843,18 @@ export class ProcessABI {
   }
   private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
     const fs: NonblockingFileSystem = this.options.fs;
-    return withFileOffset(
-      resource,
-      () => {
-        if (write && resource.append) {
-          const result = fs.tryAppend
-            ? fs.tryAppend(resource.handle, [bytes])
-            : fs.append(resource.handle, [bytes]);
-          if (typeof result === "number") return result;
-          resource.offset = result.offset;
-          return result.written;
-        }
-        const position = resource.offset;
-        let count: number;
-        if (write)
-          count = fs.tryWrite
-            ? fs.tryWrite(resource.handle, [bytes], position)
-            : fs.write(resource.handle, [bytes], position);
-        else
-          count = fs.tryRead
-            ? fs.tryRead(resource.handle, [bytes], position)
-            : fs.read(resource.handle, [bytes], position);
-        if (count >= 0) resource.offset = position + count;
-        return count;
-      },
-      true,
-    );
+    if (!write) {
+      return fs.tryRead ? fs.tryRead(resource.handle, [bytes]) : fs.read(resource.handle, [bytes]);
+    }
+    const liveFlags = fs.getFileFlags?.(resource.handle);
+    const isAppend = liveFlags !== undefined ? (liveFlags & 1) !== 0 : resource.append;
+    if (isAppend) {
+      const result = fs.tryAppend
+        ? fs.tryAppend(resource.handle, [bytes])
+        : fs.append(resource.handle, [bytes]);
+      return typeof result === "number" ? result : result.written;
+    }
+    return fs.tryWrite ? fs.tryWrite(resource.handle, [bytes]) : fs.write(resource.handle, [bytes]);
   }
   private wait(pid: number, ptr: number): number {
     this.span(ptr, 8);
@@ -894,6 +981,9 @@ export class ProcessABI {
     }
     try {
       checkedSignalNumber(signal);
+      // Mode 5 reads the disposition, so libc reports what an earlier image left, such as an
+      // ignore that exec kept.
+      if (mode === 5) return signalDisposition(this.options.signals.signalState, signal);
       if (
         !Number.isInteger(mode) ||
         mode < 0 ||
@@ -902,7 +992,11 @@ export class ProcessABI {
       )
         return -ProcessErrno.INVAL;
       if (mode === 3) {
-        const result = requestSignal(this.options.signals, signal);
+        const result = requestSignal(
+          this.options.signals,
+          signal,
+          isLocalSignalScopeFor(this.options.service, this.options.pid),
+        );
         if (result.action === "default" && result.outcome?.kind === "signaled")
           this.defaultSignal(result.outcome.code);
       } else if (
@@ -920,6 +1014,22 @@ export class ProcessABI {
       if (error instanceof RangeError) return -48; // ENOMEM, including host buffer allocation.
       throw error;
     }
+  }
+  /** sigprocmask: a null `setPtr` (0) only reads the mask. Unblocking a pending terminating
+   * signal applies its default action here; a handled one is left for the image to dequeue. */
+  private signalMask(how: number, setPtr: number, oldPtr: number): number {
+    this.checkFatal();
+    const state = this.options.signals.signalState;
+    // Check both buffers before the mask changes, so a fault leaves it as it was.
+    const old = oldPtr === 0 ? undefined : this.view(oldPtr, 8);
+    const set = setPtr === 0 ? undefined : dataViewGetBigUint64(this.view(setPtr, 8), 0, true);
+    const change =
+      set === undefined
+        ? { previous: signalMask(state), fatal: 0 }
+        : changeSignalMask(state, how, set, this.options.signals.interrupt);
+    if (old) dataViewSetBigUint64(old, 0, change.previous, true);
+    if (change.fatal) this.defaultSignal(change.fatal);
+    return 0;
   }
   private defaultSignal(signal: number): number {
     checkedSignalNumber(signal);
@@ -1031,24 +1141,17 @@ export class ProcessABI {
     const resource = this.descriptor(sub.id, POLL).resource;
     if (resource.kind === "file") {
       // Zero-time read observation reports regular-file readiness, not whether
-      // a previous asynchronous I/O or offset-lock acquisition has completed.
+      // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
       if (sub.kind === 0 && timeout === 0)
         return { readable: true, writable: false, hangup: false };
-      let state: Readiness = { readable: false, writable: false, hangup: false };
-      const result = withFileOffset(
-        resource,
-        () => {
-          state = fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
-            readable: true,
-            writable: true,
-            hangup: false,
-          };
-          return 0;
-        },
-        true,
+      return (
+        fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
+          readable: true,
+          writable: true,
+          hangup: false,
+        }
       );
-      return result < 0 && result !== -ProcessErrno.AGAIN ? { ...state, hangup: true } : state;
     }
     if (resource.kind === "directory") return { readable: true, writable: true, hangup: false };
     // Preview1 terminal callbacks may block. Availability there is not immediate ABI I/O:

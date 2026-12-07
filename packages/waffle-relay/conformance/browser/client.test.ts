@@ -14,7 +14,6 @@ import { newSeed, payload, payloadDigest } from "../support/payload.ts";
 import { expectClean, onTeardown, row } from "../support/rows.ts";
 import { echo, paused, push, slowHalfClose, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
-import { serverRole } from "../support/role.ts";
 import type { Page } from "playwright";
 import { closeBrowser, wtPage } from "../support/webtransport.ts";
 
@@ -126,67 +125,64 @@ for (const carrier of ["webtransport", "websocket"] as const)
     },
   );
 
-if (serverRole().server === "native")
-  row(
-    "g1.client.reconnect-after-idle",
-    "published client negotiates WebTransport again on its next connect after session idle",
-    async (context) => {
-      const destination = await target(echo);
-      const { page, server, token } = await setup({
-        destinations: [destination.destination(HOST)],
-        limits: { idleTimeoutMs: 0 },
-        webtransport: { sessionIdleTimeoutMs: 2_000 },
-      });
-      context.carrier("webtransport");
-      const proof = await page.page.evaluate(
-        async ({ endpoint, token, host }) => {
-          const path = "/client.js";
-          const { createRelayConnect }: typeof import("../../src/tcp-client.ts") = await import(
-            path
-          );
-          const sessions: WebTransport[] = [];
-          const relay = createRelayConnect({
-            endpoint,
-            getToken: () => token,
-            webTransport: (url, options) => {
-              const transport = new WebTransport(url, {
-                serverCertificateHashes: options.serverCertificateHashes?.slice(),
-              });
-              sessions.push(transport);
-              return transport;
-            },
-          });
-          const exchange = async (message: string) => {
-            const stream = await relay.connect({ host, port: 9000 }, new AbortController().signal);
-            const writer = stream.writable.getWriter();
-            await writer.write(new TextEncoder().encode(message));
-            await writer.close();
-            const reply = await new Response(stream.readable).text();
-            return { carrier: relay.carrier, reply };
-          };
-          try {
-            const before = await exchange("before idle");
-            const first = sessions[0];
-            if (!first) throw new Error("the first connect made no WebTransport session");
-            const closed = await first.closed;
-            const after = await exchange("after idle");
-            return { before, closed, after, sessions: sessions.length };
-          } finally {
-            await relay.close();
-          }
-        },
-        { endpoint: server.endpoint, token, host: HOST },
-      );
-      expect(proof).toEqual({
-        before: { carrier: "webtransport", reply: "before idle" },
-        closed: { closeCode: closeCodes.idle.webtransport, reason: "session-idle" },
-        after: { carrier: "webtransport", reply: "after idle" },
-        sessions: 2,
-      });
-      await expectClean(server, [destination]);
-      await server.stop();
-    },
-  );
+row(
+  "g1.client.reconnect-after-idle",
+  "published client negotiates WebTransport again on its next connect after session idle",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server, token } = await setup({
+      destinations: [destination.destination(HOST)],
+      limits: { idleTimeoutMs: 0 },
+      webtransport: { sessionIdleTimeoutMs: 2_000 },
+    });
+    context.carrier("webtransport");
+    const proof = await page.page.evaluate(
+      async ({ endpoint, token, host }) => {
+        const path = "/client.js";
+        const { createRelayConnect }: typeof import("../../src/tcp-client.ts") = await import(path);
+        const sessions: WebTransport[] = [];
+        const relay = createRelayConnect({
+          endpoint,
+          getToken: () => token,
+          webTransport: (url, options) => {
+            const transport = new WebTransport(url, {
+              serverCertificateHashes: options.serverCertificateHashes?.slice(),
+            });
+            sessions.push(transport);
+            return transport;
+          },
+        });
+        const exchange = async (message: string) => {
+          const stream = await relay.connect({ host, port: 9000 }, new AbortController().signal);
+          const writer = stream.writable.getWriter();
+          await writer.write(new TextEncoder().encode(message));
+          await writer.close();
+          const reply = await new Response(stream.readable).text();
+          return { carrier: relay.carrier, reply };
+        };
+        try {
+          const before = await exchange("before idle");
+          const first = sessions[0];
+          if (!first) throw new Error("the first connect made no WebTransport session");
+          const closed = await first.closed;
+          const after = await exchange("after idle");
+          return { before, closed, after, sessions: sessions.length };
+        } finally {
+          await relay.close();
+        }
+      },
+      { endpoint: server.endpoint, token, host: HOST },
+    );
+    expect(proof).toEqual({
+      before: { carrier: "webtransport", reply: "before idle" },
+      closed: { closeCode: closeCodes.idle.webtransport, reason: "session-idle" },
+      after: { carrier: "webtransport", reply: "after idle" },
+      sessions: 2,
+    });
+    await expectClean(server, [destination]);
+    await server.stop();
+  },
+);
 
 /** The published client's flow counters the credit rows read (src/tcp-protocol.ts). */
 interface Counters {
@@ -496,7 +492,7 @@ for (const carrier of ["webtransport", "websocket"] as const)
 
 row(
   "g3.client.rediscovery",
-  "published client across three certificate rotations: live stream per divergence, readiness gap, new sessions rediscover, old pin refused, WebSocket survives",
+  "published client across three certificate rotations: live stream survives, readiness stays available, new sessions rediscover, old pin refused, WebSocket survives",
   async (context) => {
     const destination = await target(echo);
     const { page, server, token } = await setup({
@@ -574,13 +570,11 @@ row(
         : await liveStep(page.page);
       liveEnded ||= live.read !== "live";
       const proof = await page.page.evaluate(
-        async ({ cycle, oldHash, url, separate }) => {
+        async ({ cycle, oldHash, url }) => {
           const state = (window as any).client;
           await state.writer.write(new TextEncoder().encode(`websocket-survived-${cycle}`));
           const survived = new TextDecoder().decode((await state.reader.read()).value);
-          // TypeScript: the held connector reconnects. Native: its held session survives and would
-          // be reused, so a separate connector must make its own handshake.
-          const connector = separate ? state.connector() : state.wt;
+          const connector = state.connector();
           const known = state.sessions.length;
           const fresh = await connector.connect(
             { host: state.host, port: 9000 },
@@ -611,7 +605,7 @@ row(
           );
           old.close();
           const carrier = connector.carrier;
-          if (separate) await connector.close();
+          await connector.close();
           return {
             survived,
             carrier,
@@ -624,19 +618,11 @@ row(
           cycle,
           oldHash: previous,
           url: await wtUrl(server, token),
-          separate: !context.divergence,
         },
       );
       cycles.push({ cycle: cycle + 1, ...proof, live, readyz: gap });
-      if (context.divergence) {
-        // Recorded TypeScript result: the swap resets the live stream, whose next read fails with
-        // ECONNRESET on the first cycle, and /readyz answers 503 while the listener recycles.
-        if (cycle === 0) expect(live.read).toBe("error:ECONNRESET");
-        else expect(live).toEqual({ write: "ended", read: "ended" });
-        expect(gap.unavailable).toBeGreaterThan(0);
-      } else {
-        expect(live).toEqual({ write: "ok", read: "live" });
-      }
+      expect(live).toEqual({ write: "ok", read: "live" });
+      expect(gap.unavailable).toBe(0);
       // The fresh stream came from exactly one new session, pinned to the newly discovered hash.
       expect(proof).toEqual({
         survived: `websocket-survived-${cycle}`,

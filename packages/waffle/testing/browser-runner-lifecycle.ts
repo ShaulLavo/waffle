@@ -6,6 +6,7 @@ import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
 import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
 import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
+import { launchTracked } from "./browser-processes.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
@@ -92,6 +93,8 @@ export class BrowserRunnerLifecycle {
   private removals: Promise<void> = Promise.resolve();
   private browsers = new Set<Owner<Browser>>();
   private contexts = new Set<Owner<BrowserContext>>();
+  private readonly resolvedBrowsers = new WeakMap<Browser, Owner<Browser>>();
+  private readonly resolvedContexts = new WeakMap<BrowserContext, Owner<BrowserContext>>();
   private cleaning?: Promise<void>;
   private admissionStopped = false;
   private controllerInterruption = false;
@@ -112,6 +115,16 @@ export class BrowserRunnerLifecycle {
   scratch = "";
   get controllerInterrupted(): boolean {
     return this.controllerInterruption;
+  }
+  get remaining(): { browsers: number; contexts: number; directories: number } {
+    return {
+      browsers: this.browsers.size,
+      contexts: this.contexts.size,
+      directories: this.directories.size,
+    };
+  }
+  stopAdmission(): void {
+    this.admissionStopped = true;
   }
   constructor(
     timeoutMs = 600_000,
@@ -212,7 +225,7 @@ export class BrowserRunnerLifecycle {
     });
     return `http://127.0.0.1:${this.server.port}`;
   }
-  private launchOptions() {
+  private launchOptions(env?: Readonly<Record<string, string>>) {
     return {
       ...PLAYWRIGHT_SIGNALS_OFF,
       headless: true,
@@ -221,6 +234,7 @@ export class BrowserRunnerLifecycle {
       artifactsDir: this.scratch,
       downloadsPath: this.scratch,
       tracesDir: this.scratch,
+      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
     };
   }
   private failedLaunchConfirmation(name: keyof typeof engines) {
@@ -233,7 +247,10 @@ export class BrowserRunnerLifecycle {
         this.interruption === "standalone" ? { cause: error } : undefined,
       );
   }
-  async launch(name: keyof typeof engines): Promise<Browser> {
+  async launch(
+    name: keyof typeof engines,
+    env?: Readonly<Record<string, string>>,
+  ): Promise<Browser> {
     this.assertLive();
     if (name === "firefox") {
       // Playwright allocates the temporary profile before checking its bundled executable.
@@ -244,48 +261,73 @@ export class BrowserRunnerLifecycle {
         );
       this.assertLive();
     }
+    const { creation, processes } = launchTracked(name, this.launchOptions(env), (options) =>
+      engines[name].launch(options),
+    );
     const owner: Owner<Browser> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,
-      creation: engines[name]
-        .launch(this.launchOptions())
-        .catch((error: unknown) => launchFailure(name, error)),
+      creation: creation.catch((error: unknown) => launchFailure(name, error)),
+      processes,
       stopped: false,
     };
     this.browsers.add(owner);
     const browser = await owner.creation;
+    this.resolvedBrowsers.set(browser, owner);
     this.assertLive();
     return browser;
   }
-  async persistent(
-    name: keyof typeof engines,
-    profile: string,
-    args?: readonly string[],
-  ): Promise<BrowserContext> {
+  async newContext(browser: Browser): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
-      confirmFailedLaunch: this.failedLaunchConfirmation(name),
-      creation: engines[name]
-        .launchPersistentContext(profile, {
-          ...this.launchOptions(),
-          ...(args === undefined ? {} : { args: Array.from(args) }),
-        })
-        .catch((error: unknown) => launchFailure(name, error)),
+      creation: browser.newContext(),
+      parent: this.resolvedBrowsers.get(browser),
       stopped: false,
     };
     this.contexts.add(owner);
     const context = await owner.creation;
+    this.resolvedContexts.set(context, owner);
+    this.assertLive();
+    return context;
+  }
+  /** `env` adds to this process's environment for the browser, never replaces it. */
+  async persistent(
+    name: keyof typeof engines,
+    profile: string,
+    args?: readonly string[],
+    env?: Readonly<Record<string, string>>,
+  ): Promise<BrowserContext> {
+    this.assertLive();
+    const options = {
+      ...this.launchOptions(env),
+      ...(args === undefined ? {} : { args: Array.from(args) }),
+    };
+    const { creation, processes } = launchTracked(name, options, (tagged) =>
+      engines[name].launchPersistentContext(profile, tagged),
+    );
+    const owner: Owner<BrowserContext> = {
+      confirmFailedLaunch: this.failedLaunchConfirmation(name),
+      creation: creation.catch((error: unknown) => launchFailure(name, error)),
+      processes,
+      stopped: false,
+    };
+    this.contexts.add(owner);
+    const context = await owner.creation;
+    this.resolvedContexts.set(context, owner);
     const browser = context.browser();
     if (browser) {
-      owner.parent = { creation: Promise.resolve(browser), stopped: false };
+      owner.parent = { creation: Promise.resolve(browser), processes, stopped: false };
       this.browsers.add(owner.parent);
+      this.resolvedBrowsers.set(browser, owner.parent);
     }
     this.assertLive();
     return context;
   }
   async closeContext(context: BrowserContext): Promise<void> {
     try {
-      await closeMatchingResource(this.contexts, context, "context allocation");
+      const direct = this.resolvedContexts.get(context);
+      if (direct) await stopBrowserResource(this.contexts, direct, this.cleanupTimeoutMs);
+      else await closeMatchingResource(this.contexts, context, "context allocation");
       const browser = context.browser();
       if (browser) await this.closeBrowser(browser);
     } catch (error) {
@@ -295,6 +337,12 @@ export class BrowserRunnerLifecycle {
   }
   async closeBrowser(browser: Browser): Promise<void> {
     try {
+      const direct = this.resolvedBrowsers.get(browser);
+      if (direct) {
+        await stopBrowserResource(this.browsers, direct, this.cleanupTimeoutMs);
+        this.releaseClosedContexts(direct);
+        return;
+      }
       await closeMatchingResource(this.browsers, browser, "browser allocation");
     } catch (error) {
       this.admissionStopped = true;

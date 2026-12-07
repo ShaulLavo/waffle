@@ -2,6 +2,8 @@ import { clampDirPageLimit, joinPathComponents } from "./bytes.js";
 import type { VfsEngine } from "./engine.js";
 import {
   reconstructCanonicalDirPath,
+  retainReopenResources,
+  validateOpenTarget,
   type MountNode,
   type RetainedDirRef,
   type WasiEngineHost,
@@ -23,11 +25,43 @@ import {
   type CallerContext,
   type DirectoryPage,
   type FilesystemDriver,
+  type InodeRecord,
   type OpenOptions,
   type PathStat,
 } from "./types.js";
 
 const DOT_BYTES = new Uint8Array([0x2e]);
+
+/** Reopen `source`'s live inode as a fresh independent OFD (offset 0, independent flags). */
+export async function reopenOpenFile(
+  engine: VfsEngine,
+  source: VfsOpenFile,
+  options: OpenOptions,
+  caller: CallerContext = ROOT_CALLER,
+): Promise<VfsOpenFile> {
+  if (options.create || options.exclusive) {
+    throw new VfsErrnoError(Errno.EINVAL, "Cannot create or exclusive-open an existing fd");
+  }
+  const host = engine.wasiOpsHost();
+  const mount = host.getMount(source.mountId);
+  if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Mount is no longer active");
+  const inode = await mount.driver.getattr(caller, source.inode);
+  validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
+  host.retainMountRef(mount.id);
+  const ptyHandle = await retainReopenResources(mount, inode, caller, () =>
+    host.releaseMountRef(mount.id),
+  );
+  const file = host.createOfd(mount, inode.ino, options, caller, ptyHandle);
+  const wantsWrite = options.access === "write" || options.access === "readwrite";
+  if (!options.truncate || !wantsWrite || inode.kind !== "file") return file;
+  try {
+    await file.truncate(0n);
+    return file;
+  } catch (err) {
+    await file.close().catch(() => {});
+    throw err;
+  }
+}
 
 export type StatAtResult =
   | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }
@@ -67,6 +101,41 @@ export async function statAtWithCacheability(
     }
     throw err;
   }
+}
+
+export interface AccessAtResult {
+  readonly isDirectory: boolean;
+}
+
+/** Check effective access permissions relative to an optional directory ref. */
+export async function accessAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  amode: number,
+  options: {
+    readonly follow?: boolean;
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<AccessAtResult> {
+  if (!Number.isInteger(amode) || (amode & ~7) !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid access mode");
+  }
+  const host = engine.wasiOpsHost();
+  const caller = options.caller ?? ROOT_CALLER;
+  const policy = host.policyFor(
+    caller,
+    options.follow ?? true,
+    options.cwd,
+    options.rooted ?? true,
+  );
+  const target = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
+  if (target.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+  if (amode !== 0) {
+    checkInodeAccess(caller, target.inode, amode, target.mount.flags);
+  }
+  return { isDirectory: target.inode.kind === "directory" };
 }
 
 export interface ProbeAtResult {
@@ -250,6 +319,73 @@ export async function fsetTimesOpenFile(
       inode: file.inode,
     });
   });
+}
+
+async function mutateDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  caller: CallerContext,
+  cwd: RetainedDirRef | undefined,
+  rooted: boolean,
+  apply: (target: {
+    readonly mount: MountNode;
+    readonly inode: InodeRecord;
+  }) => Promise<{ readonly mutationSeq: bigint }>,
+): Promise<void> {
+  const host = engine.wasiOpsHost();
+  await host.runMutation(async () => {
+    const target = await host.resolve(rawPath, host.policyFor(caller, true, cwd, rooted));
+    if (target.kind !== "existing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+    assertWritableMount(target.mount.flags);
+    assertOwnerOrRoot(caller, target.inode);
+    const applied = await apply(target);
+    host.emitMutation({
+      mountId: target.mount.id,
+      driver: target.mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "metadata",
+      entryKind: target.inode.kind,
+      file: target.inode.fileIdentity,
+      inode: target.inode.ino,
+    });
+  });
+}
+
+/** Update mode on a directory resolved directly (`.` / `./` / `..` / `/`) without parent/leaf split. */
+export function chmodDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  mode: number,
+  caller: CallerContext = ROOT_CALLER,
+  cwd?: RetainedDirRef,
+  rooted = false,
+): Promise<void> {
+  return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
+    target.mount.driver.apply(caller, {
+      kind: "chmod",
+      inode: target.inode.ino,
+      mode: normalizeChmodMode(caller, target.inode, mode),
+    }),
+  );
+}
+
+/** Update timestamps on a directory resolved directly (`.` / `./` / `..` / `/`) without parent/leaf split. */
+export function setTimesDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
+  caller: CallerContext = ROOT_CALLER,
+  cwd?: RetainedDirRef,
+  rooted = false,
+): Promise<void> {
+  return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
+    target.mount.driver.apply(caller, {
+      kind: "setTimes",
+      inode: target.inode.ino,
+      ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
+      ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),
+    }),
+  );
 }
 
 /** Enumerate directory entries directly from an open VFS directory descriptor. */

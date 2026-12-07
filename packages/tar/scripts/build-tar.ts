@@ -24,7 +24,7 @@ import {
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import lock from "../sources.lock.json" with { type: "json" };
-import { generateNotices } from "./notices.ts";
+import { generateNotices, writeSourceMarker } from "./notices.ts";
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
@@ -37,8 +37,6 @@ export const targetDirectory = ".build/tar";
 export const releaseDirectory = resolve(workspaceRoot, targetDirectory, wasiTarget, "release");
 export const nativeBinaryPath = resolve(packageRoot, ".build/native/tar");
 export const patchPath = resolve(packageRoot, lock.patch.path);
-export const shimSourcePath = resolve(packageRoot, "wasi/waffle_wasi_shim.c");
-export const shimHeaderPath = resolve(packageRoot, "wasi/waffle_wasi_shim.h");
 
 export const familyRecipe = {
   root: workspaceRoot,
@@ -70,20 +68,10 @@ function run(
 
 export function sourceIdentity(): string {
   assert.equal(sha256(readFileSync(patchPath)), lock.patch.sha256, "tar patch hash");
-  for (const [relativePath, expected] of Object.entries(lock.wasiShim.files)) {
-    assert.equal(
-      sha256(readFileSync(resolve(packageRoot, relativePath))),
-      expected,
-      `tar WASI shim hash: ${relativePath}`,
-    );
-  }
   const hasher = createHash("sha256");
   hasher.update(lock.upstream.libarchive.archiveSha256);
   hasher.update(lock.upstream.zlib.archiveSha256);
   hasher.update(lock.patch.sha256);
-  for (const [relativePath, digest] of Object.entries(lock.wasiShim.files).toSorted()) {
-    hasher.update(`${relativePath}:${digest}\n`);
-  }
   return hasher.digest("hex");
 }
 
@@ -231,14 +219,16 @@ export function libarchiveCommonCMakeFlags(zlibIncludeDir: string, zlibLibrary: 
 
 export const startupInventoryRouteId = "tar-libarchive-c";
 
-export function wasiCMakeConfiguration(options: {
+function wasiCMakeConfiguration(options: {
   readonly linker: string;
   readonly sdk: string;
   readonly sysroot: string;
   readonly zlibIncludeDir: string;
   readonly zlibLibrary: string;
-  readonly shimObject: string;
+  readonly cFlags: readonly string[];
   readonly cLinkFlags: readonly string[];
+  readonly libarchiveSource: string;
+  readonly zlibSource: string;
 }): { readonly cFlags: string; readonly linkerFlags: string; readonly cmakeArgs: string[] } {
   assert.ok(
     options.cLinkFlags.some((flag) => flag.endsWith("waffle-command-cwd.o")),
@@ -248,21 +238,17 @@ export function wasiCMakeConfiguration(options: {
     `--target=${wasiTarget}`,
     `--sysroot=${options.sysroot}`,
     "-Oz",
-    `-ffile-prefix-map=${libarchiveSourceRoot}=libarchive`,
-    `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
-    `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-  ].join(" ");
+    `-ffile-prefix-map=${options.libarchiveSource}=libarchive`,
+    `-ffile-prefix-map=${options.zlibSource}=zlib`,
+  ]
+    .concat(options.cFlags)
+    .join(" ");
   const linkerFlags = [
     `--target=${wasiTarget}`,
     `--sysroot=${options.sysroot}`,
     "-Wl,--max-memory=268435456",
   ]
-    .concat(options.cLinkFlags, [
-      options.shimObject,
-      "-Wl,--wrap=chmod",
-      "-Wl,--wrap=fchmod",
-      "-Wl,--wrap=fchmodat",
-    ])
+    .concat(options.cLinkFlags)
     .join(" ");
   const cmakeArgs = [
     "-G",
@@ -286,17 +272,63 @@ export function wasiCMakeConfiguration(options: {
   return { cFlags, linkerFlags, cmakeArgs };
 }
 
+type WasiCompileConfiguration = Pick<
+  ReturnType<typeof wasiBuildConfiguration>,
+  "sysroot" | "sdk" | "linker" | "cFlags"
+>;
+
+/** CMake arguments for the WASI zlib that libarchive links. */
+function wasiZlibCMakeArgs(config: WasiCompileConfiguration, zlibSource: string): string[] {
+  const baseCFlags = [
+    `--target=${wasiTarget}`,
+    `--sysroot=${config.sysroot}`,
+    "-Oz",
+    `-ffile-prefix-map=${zlibSource}=zlib`,
+  ]
+    .concat(config.cFlags)
+    .join(" ");
+  return [
+    "-DCMAKE_BUILD_TYPE=MinSizeRel",
+    "-DCMAKE_SYSTEM_NAME=Generic",
+    "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
+    "-DCMAKE_C_COMPILER_WORKS=1",
+    `-DCMAKE_C_COMPILER=${config.linker}`,
+    `-DCMAKE_AR=${resolve(config.sdk, "bin/llvm-ar")}`,
+    `-DCMAKE_RANLIB=${resolve(config.sdk, "bin/llvm-ranlib")}`,
+    `-DCMAKE_C_FLAGS=${baseCFlags}`,
+  ];
+}
+
+export type TarExecute = (
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  options?: { env?: NodeJS.ProcessEnv; input?: Uint8Array; timeoutSeconds?: number },
+) => Buffer;
+
+export interface TarWasiBuildOptions {
+  readonly recipe?: WasiBuildRecipe;
+  readonly releaseDir?: string;
+  readonly zlibSourceRoot?: string;
+  readonly libarchiveSourceRoot?: string;
+  readonly prepare?: () => Promise<void>;
+  readonly execute?: TarExecute;
+  readonly verify?: typeof verifyLinkedInventoryArtifacts;
+}
+
 function buildZlib(
   buildDir: string,
   extraArgs: readonly string[],
   cwd: string,
-  env?: NodeJS.ProcessEnv,
+  options: { env?: NodeJS.ProcessEnv; execute?: TarExecute; zlibSource?: string } = {},
 ): { readonly includeDir: string; readonly library: string } {
-  run(
+  const execute = options.execute ?? run;
+  const zlibSource = options.zlibSource ?? zlibSourceRoot;
+  execute(
     "cmake",
     [
       "-S",
-      zlibSourceRoot,
+      zlibSource,
       "-B",
       buildDir,
       "-G",
@@ -307,15 +339,17 @@ function buildZlib(
       "-DZLIB_INSTALL=OFF",
     ].concat(extraArgs),
     cwd,
-    { env },
+    { env: options.env },
   );
-  run("cmake", ["--build", buildDir, "--target", "zlibstatic", "--parallel", "4"], cwd, { env });
+  execute("cmake", ["--build", buildDir, "--target", "zlibstatic", "--parallel", "4"], cwd, {
+    env: options.env,
+  });
   const library = resolve(buildDir, "libz.a");
   assert.ok(existsSync(library), `zlib static library missing: ${library}`);
   // Copy zconf.h alongside zlib.h into a single clean include dir for libarchive.
   const includeDir = resolve(buildDir, "include");
   mkdirSync(includeDir, { recursive: true });
-  copyFileSync(resolve(zlibSourceRoot, "zlib.h"), resolve(includeDir, "zlib.h"));
+  copyFileSync(resolve(zlibSource, "zlib.h"), resolve(includeDir, "zlib.h"));
   copyFileSync(resolve(buildDir, "zconf.h"), resolve(includeDir, "zconf.h"));
   return { includeDir, library };
 }
@@ -367,7 +401,7 @@ export async function buildNative(): Promise<string> {
   }
 }
 
-export async function buildWasi(): Promise<{
+export async function buildWasi(options: TarWasiBuildOptions = {}): Promise<{
   readonly guest: string;
   readonly sdk: string;
   readonly identity: string;
@@ -375,55 +409,24 @@ export async function buildWasi(): Promise<{
   readonly commandCwdObject: string;
   readonly linker: string;
 }> {
-  await prepareSource();
-  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
-  const [sysrootCmd, sysrootArgs] = wasiSysrootCommand(familyRecipe);
-  run(sysrootCmd, sysrootArgs, familyRecipe.root);
+  await (options.prepare ?? prepareSource)();
+  const recipe = options.recipe ?? familyRecipe;
+  const execute = options.execute ?? run;
+  const verify = options.verify ?? verifyLinkedInventoryArtifacts;
+  const zlibSource = options.zlibSourceRoot ?? zlibSourceRoot;
+  const libarchiveSource = options.libarchiveSourceRoot ?? libarchiveSourceRoot;
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const [sysrootCmd, sysrootArgs] = wasiSysrootCommand(recipe);
+  execute(sysrootCmd, sysrootArgs, recipe.root);
 
   const scratch = scratchRoot();
   mkdirSync(scratch, { recursive: true });
   const work = mkdtempSync(resolve(scratch, "waffle-tar-wasi-"));
   try {
-    const baseCFlags = [
-      `--target=${wasiTarget}`,
-      `--sysroot=${config.sysroot}`,
-      "-Oz",
-      `-ffile-prefix-map=${zlibSourceRoot}=zlib`,
-      `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-    ].join(" ");
-    const zlib = buildZlib(
-      resolve(work, "zlib"),
-      [
-        "-DCMAKE_BUILD_TYPE=MinSizeRel",
-        "-DCMAKE_SYSTEM_NAME=Generic",
-        "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
-        "-DCMAKE_C_COMPILER_WORKS=1",
-        `-DCMAKE_C_COMPILER=${config.linker}`,
-        `-DCMAKE_AR=${resolve(config.sdk, "bin/llvm-ar")}`,
-        `-DCMAKE_RANLIB=${resolve(config.sdk, "bin/llvm-ranlib")}`,
-        `-DCMAKE_C_FLAGS=${baseCFlags}`,
-      ],
-      work,
-    );
-
-    const shimObject = resolve(work, "waffle_wasi_shim.o");
-    run(
-      config.linker,
-      [
-        `--target=${wasiTarget}`,
-        `--sysroot=${config.sysroot}`,
-        "-Oz",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        `-ffile-prefix-map=${resolve(packageRoot, "wasi")}=waffle-tar-wasi`,
-        "-c",
-        shimSourcePath,
-        "-o",
-        shimObject,
-      ],
-      work,
-    );
+    const zlib = buildZlib(resolve(work, "zlib"), wasiZlibCMakeArgs(config, zlibSource), work, {
+      execute,
+      zlibSource,
+    });
 
     const wasmCfg = wasiCMakeConfiguration({
       linker: config.linker,
@@ -431,19 +434,21 @@ export async function buildWasi(): Promise<{
       sysroot: config.sysroot,
       zlibIncludeDir: zlib.includeDir,
       zlibLibrary: zlib.library,
-      shimObject,
+      cFlags: config.cFlags,
       cLinkFlags: config.cLinkFlags,
+      libarchiveSource,
+      zlibSource,
     });
     const buildDir = resolve(work, "libarchive");
-    run("cmake", ["-S", libarchiveSourceRoot, "-B", buildDir].concat(wasmCfg.cmakeArgs), work);
-    run("cmake", ["--build", buildDir, "--target", "bsdtar", "--parallel", "4"], work);
+    execute("cmake", ["-S", libarchiveSource, "-B", buildDir].concat(wasmCfg.cmakeArgs), work);
+    execute("cmake", ["--build", buildDir, "--target", "bsdtar", "--parallel", "4"], work);
 
     const built = resolve(buildDir, "bin/bsdtar");
     assert.ok(existsSync(built), `WASI bsdtar binary missing: ${built}`);
-    const guest = resolve(releaseDirectory, "tar.wasm");
+    const guest = resolve(options.releaseDir ?? releaseDirectory, "tar.wasm");
     mkdirSync(dirname(guest), { recursive: true });
     copyFileSync(built, guest);
-    verifyLinkedInventoryArtifacts([{ routeId: startupInventoryRouteId, wasmPath: guest }], {
+    verify([{ routeId: startupInventoryRouteId, wasmPath: guest }], {
       sdk: config.sdk,
     });
     return {
@@ -478,7 +483,6 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
     zlibVersion: lock.upstream.zlib.version,
     zlibArchiveSha256: lock.upstream.zlib.archiveSha256,
     patchSha256: lock.patch.sha256,
-    wasiShimFiles: lock.wasiShim.files,
     libcRecipeIdentity: built.identity,
     libcSha256: sha256(readFileSync(resolve(built.sysroot, "lib", wasiTarget, "libc.a"))),
     commandCwdObjectSha256: sha256(readFileSync(built.commandCwdObject)),
@@ -492,7 +496,7 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
   };
   writeFileSync(resolve(directory, "tar.sizes.json"), JSON.stringify(receipt, null, 2) + "\n");
   generateNotices();
-  copyFileSync(resolve(packageRoot, "sources.lock.json"), resolve(directory, "tar.source.json"));
+  writeSourceMarker();
   return receipt;
 }
 

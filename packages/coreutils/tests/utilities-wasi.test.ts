@@ -269,10 +269,10 @@ async function testMkdir(session: FamilyAcceptanceSession) {
   await session.filesystem.writeFile("/mk-regular", "file\n");
 
   expectOk(await execUtility(session, ["mkdir", "/mk-def"]), "", "mkdir default");
-  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o700);
+  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o755);
 
-  expectOk(await execUtility(session, ["mkdir", "-m", "0755", "/mk-755"]), "", "mkdir -m 0755");
-  assert.equal((await session.filesystem.stat("/mk-755"))?.mode, 0o755);
+  expectOk(await execUtility(session, ["mkdir", "-m", "0750", "/mk-750"]), "", "mkdir -m 0750");
+  assert.equal((await session.filesystem.stat("/mk-750"))?.mode, 0o750);
 
   expectOk(await execUtility(session, ["mkdir", "-m", "0500", "/mk-500"]), "", "mkdir -m 0500");
   assert.equal((await session.filesystem.stat("/mk-500"))?.mode, 0o500);
@@ -293,19 +293,19 @@ async function testMkdir(session: FamilyAcceptanceSession) {
     "",
     "mkdir -p -m leaf only",
   );
-  assert.equal((await session.filesystem.stat("/mk-tree"))?.mode, 0o700);
-  assert.equal((await session.filesystem.stat("/mk-tree/parent"))?.mode, 0o700);
+  assert.equal((await session.filesystem.stat("/mk-tree"))?.mode, 0o755);
+  assert.equal((await session.filesystem.stat("/mk-tree/parent"))?.mode, 0o755);
   assert.equal((await session.filesystem.stat("/mk-tree/parent/leaf"))?.mode, 0o500);
 
   // Existing dir under -p keeps its original mode.
   expectOk(
-    await execUtility(session, ["mkdir", "-p", "-m", "0755", "/mk-def"]),
+    await execUtility(session, ["mkdir", "-p", "-m", "0700", "/mk-def"]),
     "",
     "mkdir -p existing preserves mode",
   );
-  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o700);
+  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o755);
 
-  // Unsupported mode bits must fail before mutating the filesystem and leave no 0700 leaf behind,
+  // Unsupported mode bits must fail before mutating the filesystem and leave no default leaf behind,
   // including across retries and with -p.
   expectFail(
     await execUtility(session, ["mkdir", "-m", "4755", "/mk-suid"]),
@@ -354,7 +354,7 @@ async function testMkdir(session: FamilyAcceptanceSession) {
     1,
     "mkdir -p -m 4755 existing dir ENOTSUP",
   );
-  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o700);
+  assert.equal((await session.filesystem.stat("/mk-def"))?.mode, 0o755);
 
   expectFail(
     await execUtility(session, ["mkdir", "-m", "notamode", "/mk-bad"]),
@@ -1027,15 +1027,15 @@ export async function runNonRootCwdSuite(session: FamilyAcceptanceSession) {
     );
   }
   expectOk(
-    await execUtility(session, ["mkdir", "-p", "-m", "0755", "nested/absent-pwd"], {
+    await execUtility(session, ["mkdir", "-p", "-m", "0750", "nested/absent-pwd"], {
       cwd: "/sub/work",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
     }),
     "",
     "non-root mkdir -m (absent PWD)",
   );
-  assert.equal((await session.filesystem.stat("/sub/work/nested"))?.mode, 0o700);
-  assert.equal((await session.filesystem.stat("/sub/work/nested/absent-pwd"))?.mode, 0o755);
+  assert.equal((await session.filesystem.stat("/sub/work/nested"))?.mode, 0o755);
+  assert.equal((await session.filesystem.stat("/sub/work/nested/absent-pwd"))?.mode, 0o750);
 
   expectOk(
     await execUtility(session, ["mkdir", "-p", "-m", "0500", "nested/forged-pwd"], {

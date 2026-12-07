@@ -24,7 +24,7 @@ try {
     }),
   );
   runtime.registerProgram("/fixture", { adapter: "generic", source });
-  await runtime.filesystem.writeFile("/fixture", "");
+  await runtime.filesystem.writeFile("/fixture", "", { mode: 0o755 });
   const result = await startCommand(runtime, "/fixture", { filesystem: "runtime-root" }).result;
   assert.deepEqual(result.exit, { kind: "exited", code: 130, status: 130 });
 } finally {

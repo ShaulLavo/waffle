@@ -15,7 +15,8 @@ import {
   WorkerProcessClient,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { createWorkerPipeCodec, WorkerPipeHost } from "../proc/worker-pipes.js";
+import type { PipePublicationRegistryHandle } from "../proc/pipes.js";
 import {
   assertPipeFilestat,
   pipeFilestatModule,
@@ -60,6 +61,12 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
   // The process owner commits the child; its launch never reaches a page, so this test owns
   // the child's pipe references below.
   const owner = createOwnerCommits(transport);
+  // Guest pipes come from the root's pipe host, whose notices register them with the owner.
+  const pipes = new WorkerPipeHost({
+    transport,
+    registry: (transport.data as { pipeRegistry: PipePublicationRegistryHandle }).pipeRegistry,
+    notice: (handle) => owner.attachNotice(handle),
+  });
   const service = new WorkerProcessClient({
     transport,
     descriptors: wasi.descriptors,
@@ -75,6 +82,7 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     pid: service.pid,
     service,
     signals: service.signals,
+    createPipe: () => pipes.createPipe(),
   });
   const module = pipeFilestatModule();
   Object.assign(processImports, abi.imports);
@@ -107,7 +115,7 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
         { parent: writer, child: 18 },
       ],
     });
-    child = owner.transport(pid);
+    child = await owner.launched(pid);
     // Stdio assertions installed aliases too; release every parent endpoint binding.
     for (const fd of [reader, writer, 0, 1, 2]) {
       wasi.descriptors.close(fd);
