@@ -2,7 +2,7 @@ import { controlLoad } from "./control.js";
 import { directoryHasProcessSibling } from "./directory.js";
 import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
-import { requestSignal } from "./signals.js";
+import { requestSignal, terminateSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
   retainReplacementCleanup,
@@ -328,6 +328,8 @@ export class ProcessRetirement {
   private complete(record: ProcessRecord, winner: ProcessExit): void {
     const pid = record.pid;
     if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);
+    const siblings =
+      winner.kind === "signaled" ? this.terminateLogicalSiblings(record, winner.code) : [];
     record.revoked = true;
     if (record.replacement) {
       const cancelled = record.replacement.cancel();
@@ -345,6 +347,7 @@ export class ProcessRetirement {
     const hooks = Array.from(record.revocations);
     record.revocations.clear();
     for (const hook of hooks) this.runRevocation(record, hook);
+    for (const sibling of siblings) this.finish(sibling.pid, winner);
     this.host.releaseImage(record, (error) => {
       if (!this.options.commandPrograms?.(record.rootPid)) {
         this.host.report(error);
@@ -434,6 +437,22 @@ export class ProcessRetirement {
     if (pending.length === 0) return undefined;
     const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
     return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
+  }
+  private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
+    const siblings: ProcessRecord[] = [];
+    for (const candidate of this.table.values()) {
+      if (
+        candidate.pid === record.pid ||
+        candidate.processIdentity.pid !== record.processIdentity.pid ||
+        candidate.result ||
+        this.finishing.has(candidate.pid)
+      )
+        continue;
+      if (record.processKind === "thread" && candidate.processKind === "process") return [];
+      siblings.push(candidate);
+    }
+    for (const sibling of siblings) terminateSignal(sibling, signal);
+    return siblings;
   }
   private runRevocation(record: ProcessRecord, operation: () => void): void {
     try {

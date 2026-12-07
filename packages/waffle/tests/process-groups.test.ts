@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createNullDevice } from "../core/devices.js";
 import type { FileSystem } from "../core/filesystem.js";
-import { ProcessABI, type ProcessService } from "../proc/abi.js";
+import { ProcessABI, ProcessSignalExit, type ProcessService } from "../proc/abi.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import {
   collectDirectoryProcess,
@@ -24,12 +24,17 @@ import {
   type OwnerRequestBody,
 } from "../proc/owner/request-codec.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
+import { deliverOwnerGroupTargets } from "../proc/owner/signals.js";
+import { ExecutableRegistry } from "../proc/registry.js";
 import {
   SIGNAL_PENDING,
   SignalDisposition,
+  SignalMaskHow,
+  changeSignalMask,
   createSignalState,
   setSignalDisposition,
 } from "../proc/signals.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessErrno, Signal, type SpawnRequest } from "../proc/types.js";
 import type { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
@@ -550,7 +555,9 @@ test("directory seqlock prevents shared readers from observing a half-applied se
   expect(spins).toBe(1);
   expect(observed).toEqual({ pgid: child, sid: child });
 
-  // Cross-thread test with the real WorkerProcessClient: a Worker holds the seqlock odd mid-setsid.
+  // Cross-thread seqlock test: the writer holds the seqlock odd after writing pgid and blocks
+  // on gate[1] until the reader's retry hook observes the odd sequence and releases it. gate[2]
+  // is written BEFORE evening the sequence so a fast reader can never race ahead of it.
   const second = await tree.spawn(root);
   const secondState = workerProcessState(tree.transport(second));
   const gate = new SharedArrayBuffer(12);
@@ -565,10 +572,10 @@ test("directory seqlock prevents shared readers from observing a half-applied se
       Atomics.store(row, 0, pack(data.pid, data.pid));
       Atomics.store(gate, 0, 1);
       Atomics.notify(gate, 0);
-      Atomics.wait(gate, 1, 0, 20);
+      Atomics.wait(gate, 1, 0, 5000);
       Atomics.store(row, 1, pack(data.pid, data.pid));
-      Atomics.add(seq, 0, 1);
       Atomics.store(gate, 2, 1);
+      Atomics.add(seq, 0, 1);
       self.postMessage("done");
     };
   `;
@@ -586,12 +593,24 @@ test("directory seqlock prevents shared readers from observing a half-applied se
     // Wait until writer is paused mid-setsid (odd seqlock, new pgid written, old sid still intact).
     Atomics.wait(gateWords, 0, 0, 5000);
     expect(Atomics.load(gateWords, 0)).toBe(1);
-    const pgid = tree.client(root).getpgid(root, second);
-    const sid = tree.client(root).getsid(root, second);
-    // Reader could not return the new pgid before the writer finished both stores & evened seq.
+    let retries = 0;
+    const crossObserved = readDirectoryMembership(
+      tree.root.directory,
+      () => ({
+        pgid: controlLoad(secondState.membership, 0),
+        sid: controlLoad(secondState.membership, 1),
+      }),
+      () => {
+        retries++;
+        if (Atomics.compareExchange(gateWords, 1, 0, 1) === 0) Atomics.notify(gateWords, 1);
+      },
+    );
+    expect(retries).toBeGreaterThan(0);
+    expect(Atomics.load(gateWords, 1)).toBe(1);
     expect(Atomics.load(gateWords, 2)).toBe(1);
-    expect(pgid).toBe(second);
-    expect(sid).toBe(second);
+    expect(crossObserved).toEqual({ pgid: second, sid: second });
+    expect(tree.client(root).getpgid(root, second)).toBe(second);
+    expect(tree.client(root).getsid(root, second)).toBe(second);
     await done.promise;
   } finally {
     writer.terminate();
@@ -860,4 +879,196 @@ test("ProcessABI returns -ENOSYS for all five group/session imports when Process
   expect(abi.imports.getpgid!(0)).toBe(-52);
   expect(abi.imports.getsid!(0)).toBe(-52);
   expect(abi.imports.kill_group!(0, 0)).toBe(-52);
+});
+
+test("pending group signal taking fatal default later retires sibling threads, revokes pipes, and tears down host", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const runPendingDefaultCase = async (mode: "restore-default" | "unblock") => {
+    const main = await tree.spawn(root, { pgroup: 0 });
+    const thread = await tree.spawn(main, { processKind: "thread", job: -1 });
+    const mainTransport = tree.transport(main);
+    const threadTransport = tree.transport(thread);
+    const mainState = workerProcessState(mainTransport);
+    const threadState = workerProcessState(threadTransport);
+
+    if (mode === "restore-default") {
+      setSignalDisposition(mainState.signals.signalState, SIGTERM, SignalDisposition.HANDLE);
+    } else {
+      changeSignalMask(
+        mainState.signals.signalState,
+        SignalMaskHow.BLOCK,
+        1n << BigInt(SIGTERM - 1),
+      );
+    }
+    // Keep a handler on the sibling thread too; process termination must bypass it.
+    setSignalDisposition(threadState.signals.signalState, SIGTERM, SignalDisposition.HANDLE);
+
+    // Queue group SIGTERM onto main: neither row is killed yet while handled/blocked.
+    expect(await tree.client(root).killGroupAsync(root, main, SIGTERM)).toBe(0);
+    expect(readOutcome(mainState.signals.outcome)).toBeNull();
+    expect(readOutcome(threadState.signals.outcome)).toBeNull();
+
+    // Wire a guest client with revocation tracking + exit notices, and a real ProcessSupervisor.
+    const revokedPids: number[] = [];
+    const exitTargets: number[][] = [];
+    const descriptors = new DescriptorTable();
+    cleanup.push(() => descriptors.dispose());
+    const mainClient = new WorkerProcessClient({
+      transport: mainTransport,
+      descriptors,
+      codec: testCodec,
+      processOwner: tree.harness.channel(mainTransport),
+      revokeProcess: (targetPid) => revokedPids.push(targetPid),
+      postMessage: (message) => {
+        if (message.operation === "exit" && message.targets) exitTargets.push(message.targets);
+      },
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      pid: main,
+      processIdentity: mainState.processIdentity,
+      memory,
+      descriptors,
+      fs: {} as unknown as FileSystem,
+      service: mainClient,
+      signals: mainState.signals,
+      wake: new Int32Array(new SharedArrayBuffer(4)),
+    });
+
+    // Trigger default fatal action on main (restore DEFAULT or unblock SIGTERM).
+    let thrown: unknown;
+    try {
+      if (mode === "restore-default") {
+        abi.imports.signal!(SIGTERM, SignalDisposition.DEFAULT);
+      } else {
+        new DataView(memory.buffer).setBigUint64(64, 1n << BigInt(SIGTERM - 1), true);
+        abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, 64, 0);
+      }
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ProcessSignalExit);
+    expect((thrown as ProcessSignalExit).signal).toBe(SIGTERM);
+    expect(readOutcome(mainState.signals.outcome)).toMatchObject({
+      kind: "signaled",
+      code: SIGTERM,
+    });
+    expect(readOutcome(threadState.signals.outcome)).toMatchObject({
+      kind: "signaled",
+      code: SIGTERM,
+    });
+    expect(revokedPids).toContain(main);
+    expect(revokedPids).toContain(thread);
+    expect(exitTargets.some((targets) => targets.includes(main) && targets.includes(thread))).toBe(
+      true,
+    );
+  };
+
+  await runPendingDefaultCase("restore-default");
+  await runPendingDefaultCase("unblock");
+
+  // Handled/ignored group SIGTERM without taking default must leave the sibling thread alive.
+  const keptMain = await tree.spawn(root, { pgroup: 0 });
+  const keptThread = await tree.spawn(keptMain, { processKind: "thread", job: -1 });
+  const keptMainState = workerProcessState(tree.transport(keptMain));
+  const keptThreadState = workerProcessState(tree.transport(keptThread));
+  setSignalDisposition(keptMainState.signals.signalState, SIGTERM, SignalDisposition.IGNORE);
+  expect(await tree.client(root).killGroupAsync(root, keptMain, SIGTERM)).toBe(0);
+  expect(readOutcome(keptMainState.signals.outcome)).toBeNull();
+  expect(readOutcome(keptThreadState.signals.outcome)).toBeNull();
+
+  // Supervisor host teardown also retires an independent-job sibling thread (revocation + handle stop)
+  // when main exits by signal.
+  const terminated: number[] = [];
+  const registry = new ExecutableRegistry();
+  const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  registry.register("/bin/worker", { module: emptyModule, adapter: "test" });
+  const supervisor = new ProcessSupervisor({
+    registry,
+    launch: (context) => ({
+      terminate: () => {
+        terminated.push(context.pid);
+      },
+    }),
+  });
+  cleanup.push(() => supervisor.dispose());
+  const supRoot = supervisor.createRoot();
+  const supMain = supervisor.spawn(supRoot, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    fds: [],
+  });
+  await supervisor.start(supMain);
+  const supThread = supervisor.spawn(supMain, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    processKind: "thread",
+    fds: [],
+  });
+  await supervisor.start(supThread);
+  let threadRevoked = false;
+  supervisor.registerRevocation(supThread, () => {
+    threadRevoked = true;
+  });
+  const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+  const offThreadExit = supervisor.onChildExit((event) => {
+    if (event.pid === supThread) threadExits.push(event);
+  });
+  cleanup.push(offThreadExit);
+  supervisor.defaultSignal(supMain, SIGTERM);
+  expect(threadRevoked).toBe(true);
+  expect(supervisor.get(supMain)?.result).toMatchObject({ kind: "signaled", code: SIGTERM });
+  expect(threadExits).toMatchObject([
+    { pid: supThread, result: { kind: "signaled", code: SIGTERM } },
+  ]);
+  expect(terminated).toContain(supMain);
+  expect(terminated).toContain(supThread);
+});
+
+test("catchable group signal falls back to a running sibling if the primary exits normally after selection", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const main = await tree.spawn(root, { pgroup: 0 });
+  const thread = await tree.spawn(main, { processKind: "thread", job: -1 });
+  const mainState = workerProcessState(tree.transport(main));
+  const threadState = workerProcessState(tree.transport(thread));
+  setSignalDisposition(threadState.signals.signalState, SIGTERM, SignalDisposition.HANDLE);
+
+  // Snapshot logical target while main is still live, then settle main with an ordinary exit.
+  const targets = [{ primary: mainState, members: [mainState, threadState] }];
+  claimOutcome(mainState.signals.outcome, { kind: "exited", code: 0 });
+  const ownerRoot = Reflect.get(tree.harness.service!, "roots").get(1);
+  const delivered = deliverOwnerGroupTargets(ownerRoot, targets, SIGTERM, []);
+  expect(delivered.delivered).toBe(true);
+  expect(readOutcome(mainState.signals.outcome)).toMatchObject({ kind: "exited", code: 0 });
+  expect(controlLoad(threadState.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(
+    SIGNAL_PENDING,
+  );
+  expect(delivered.pids).toContain(thread);
+
+  // When primary IS still live and accepts delivery, sibling must NOT receive a duplicate signal.
+  const main2 = await tree.spawn(root, { pgroup: 0 });
+  const thread2 = await tree.spawn(main2, { processKind: "thread", job: -1 });
+  const main2State = workerProcessState(tree.transport(main2));
+  const thread2State = workerProcessState(tree.transport(thread2));
+  setSignalDisposition(main2State.signals.signalState, SIGTERM, SignalDisposition.HANDLE);
+  setSignalDisposition(thread2State.signals.signalState, SIGTERM, SignalDisposition.HANDLE);
+  const delivered2 = deliverOwnerGroupTargets(
+    ownerRoot,
+    [{ primary: main2State, members: [main2State, thread2State] }],
+    SIGTERM,
+    [],
+  );
+  expect(delivered2.delivered).toBe(true);
+  expect(controlLoad(main2State.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(
+    SIGNAL_PENDING,
+  );
+  expect(controlLoad(thread2State.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(0);
 });

@@ -2379,6 +2379,42 @@ for (const generation of [1, 2]) {
   });
 }
 
+test("post-fence exec rollback in generation 1 reopens admission so parent setpgid still succeeds", async () => {
+  const f = await fixture();
+  try {
+    const options: SupervisorOptions = Reflect.get(f.supervisor, "options");
+    const commit = options.commitReplacement!;
+    const childState = workerProcessState(f.broker.transportFor(f.pid)!);
+    let sibling = 0;
+    f.holdLaunches();
+    options.commitReplacement = (...args) => {
+      options.commitReplacement = commit;
+      expect(controlLoad(childState.imageAdmission)).toBe(1);
+      sibling = f.caller.service.spawn(f.pid, {
+        ...request({ cwd: "/" }),
+        job: -1,
+        processKind: "thread",
+      });
+      const closed = commit(...args);
+      expect(controlLoad(childState.imageAdmission)).toBe(-1);
+      return closed;
+    };
+    expect((await f.stage()).result).toBe(-ProcessErrno.NOTSUP);
+    expect(controlLoad(childState.imageAdmission)).toBe(1);
+    expect(controlLoad(childState.execCommitted)).toBe(0);
+    await rollbackThreadNotice(f, sibling);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    expect(f.parent.service.getpgid(f.root.pid, f.pid)).toBe(f.pid);
+    await f.replace();
+    expect(controlLoad(childState.execCommitted)).toBe(1);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.root.pid)).toBe(
+      -ProcessErrno.ACCES,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test("plain singleton exec ignores an unrelated pending directory admission", async () => {
   const f = await fixture();
   const release = beginDirectoryAdmission(f.root.directory);

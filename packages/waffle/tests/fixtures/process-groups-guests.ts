@@ -206,10 +206,10 @@ function scenarios(): Record<string, string> {
     (drop (call $exec ${execOk.ref("target")}))
     (call $exit (i32.const 99))`,
     ),
-    // Exercises pre-fence exec failure (-ENOENT) AND post-fence admission rollback (-ENOTSUP
-    // after commitReplacement closes imageAdmission and hasProcessSibling rejects), reports both
-    // return values over fd 1, then waits on fd 0 while the parent moves its group on the
-    // reopened generation 1.
+    // Exercises pre-fence exec failures (-ENOENT for missing path and -ENOTSUP when a thread
+    // sibling already exists), reports both return values over fd 1, then waits on fd 0 while
+    // the parent moves its group on generation 1. Post-fence rollback is tested directly via
+    // the commitReplacement gate in process-groups.test.ts.
     [PG.execBad]: program(
       execBad,
       `(i32.store (i32.const 48) (call $exec ${execBad.ref("missing")}))

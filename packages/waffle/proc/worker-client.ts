@@ -102,7 +102,12 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js";
-import { defaultSignalTerminates, requestSignal, type SignalTransport } from "./signals.js";
+import {
+  defaultSignalTerminates,
+  requestSignal,
+  terminateSignal,
+  type SignalTransport,
+} from "./signals.js";
 import {
   ExitCompletionError,
   ProcessErrno,
@@ -461,6 +466,8 @@ function readEligibleMembershipWord(
  */
 interface CompletionContext {
   readonly pid: number;
+  readonly logicalPid: number;
+  readonly processKind: ProcessKind;
   readonly outcome: SignalTransport["outcome"];
   readonly requestedSignal: SignalTransport["requestedSignal"];
   /** Frozen identity fields that route the exit notice. */
@@ -495,6 +502,8 @@ function completionContext(
   const revoke = options.revokeProcess;
   return objectFreeze({
     pid: state.pid,
+    logicalPid: state.processIdentity.pid,
+    processKind: state.processKind,
     outcome: state.signals.outcome,
     requestedSignal: state.signals.requestedSignal,
     transport,
@@ -1388,7 +1397,16 @@ export class WorkerProcessClient {
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
-    const { pid, outcome, requestedSignal, transport, source, revokeProcess } = this.completion;
+    const {
+      pid,
+      logicalPid,
+      processKind,
+      outcome,
+      requestedSignal,
+      transport,
+      source,
+      revokeProcess,
+    } = this.completion;
     try {
       // These captured controls can be collected after the caller selected its winner.
       // Keep callback errors outside this catch, even when they use the same errno.
@@ -1400,36 +1418,58 @@ export class WorkerProcessClient {
       this.retireAccesses();
       return false;
     }
+    const siblings =
+      winner.kind === "signaled"
+        ? terminateDirectorySiblings(transport.directory, logicalPid, pid, processKind, winner.code)
+        : [];
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
     if (winner.kind !== "signaled" || !revokeProcess) {
-      this.announceExit();
+      this.announceExit(siblings);
       return true;
     }
     // A failing revocation hook still propagates, but only after the exit is announced. When the
     // notice fails too, both failures propagate together.
-    let revocation: { readonly error: unknown } | undefined;
-    try {
-      revokeProcess(pid, source);
-    } catch (error) {
-      revocation = { error };
-    }
+    const revocation = this.revokeTargets(revokeProcess, pid, siblings, source);
     if (!revocation) {
-      this.announceExit();
+      this.announceExit(siblings);
       return true;
     }
     try {
-      this.announceExit();
+      this.announceExit(siblings);
     } catch (error) {
       throw new ExitCompletionError(revocation.error, error);
     }
     throw revocation.error;
   }
-  private announceExit(): void {
+  private revokeTargets(
+    revokeProcess: (pid: number, transport: WorkerProcessTransport) => void,
+    pid: number,
+    siblings: readonly number[],
+    source: WorkerProcessTransport,
+  ): { readonly error: unknown } | undefined {
+    let first: { readonly error: unknown } | undefined;
+    try {
+      revokeProcess(pid, source);
+    } catch (error) {
+      first = { error };
+    }
+    for (let index = 0; index < siblings.length; index++) {
+      try {
+        revokeProcess(siblings[index]!, source);
+      } catch (error) {
+        if (!first) first = { error };
+      }
+    }
+    return first;
+  }
+  private announceExit(siblings: readonly number[] = []): void {
     const { pid, transport, notify } = this.completion;
     wakeWorkerProcess(transport);
     settleDirectoryJobLifetimes(transport.directory);
-    notify({ type: "runtime-proc", operation: "exit", transport, targets: [pid] });
+    const targets = [pid];
+    for (let index = 0; index < siblings.length; index++) arrayAppend(targets, siblings[index]!);
+    notify({ type: "runtime-proc", operation: "exit", transport, targets });
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and
@@ -1495,4 +1535,39 @@ export class WorkerProcessClient {
       /* Diagnostics never own cleanup. */
     }
   }
+}
+
+function terminateDirectorySiblings(
+  directory: SharedArrayBuffer,
+  logicalPid: number,
+  excludePid: number,
+  selfKind: ProcessKind,
+  signal: number,
+): number[] {
+  const members = directoryLogicalMembers(directory, logicalPid);
+  const targets: ReturnType<typeof directoryState>[] = [];
+  for (let index = 0; index < members.length; index++) {
+    const member = members[index]!;
+    if (member.pid === excludePid) continue;
+    let settled: ProcessExit | null;
+    try {
+      settled = readOutcome(member.signals.outcome);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      continue;
+    }
+    if (settled !== null) continue;
+    if (selfKind === "thread" && member.processKind === "process") return [];
+    arrayAppend(targets, member);
+  }
+  const signaled: number[] = [];
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index]!;
+    try {
+      if (terminateSignal(target.signals, signal)) arrayAppend(signaled, target.pid);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  }
+  return signaled;
 }

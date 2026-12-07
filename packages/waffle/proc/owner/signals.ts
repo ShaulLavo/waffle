@@ -187,11 +187,35 @@ function deliverOwnerTargets(
   return { delivered, pids, fatalPids, signal };
 }
 
+function deliverLogicalTarget(
+  target: LogicalGroupTarget,
+  signal: number,
+  pids: number[],
+  fatalSet: Set<number>,
+): boolean {
+  const candidates = [target.primary].concat(
+    target.members.filter((member) => member.pid !== target.primary.pid),
+  );
+  for (const candidate of candidates) {
+    const result = deliverOne(candidate, signal, true);
+    if (!result || result.action === "settled") continue;
+    pids.push(candidate.pid);
+    if (result.action === "default" && result.outcome?.kind === "signaled") {
+      fatalSet.add(candidate.pid);
+      terminateLogicalSiblings(target.members, candidate.pid, result.outcome.code, pids, fatalSet);
+    }
+    return true;
+  }
+  pids.push(target.primary.pid);
+  return false;
+}
+
 /**
  * Group signal delivery: SIGKILL retires every execution row of every targeted logical process;
- * catchable signals deliver once to each logical process's primary row, and when that delivery
- * claims a fatal signaled outcome, retire every remaining unexited execution row of that logical
- * process too (including reserved or running typed threads in independent jobs).
+ * catchable signals deliver once to each logical process's first unexited candidate row (falling
+ * back to another member if the primary settled or was collected after selection), and when that
+ * delivery claims a fatal signaled outcome, retire every remaining unexited execution row of that
+ * logical process too (including reserved or running typed threads in independent jobs).
  */
 export function deliverOwnerGroupTargets(
   root: OwnerRoot,
@@ -207,24 +231,11 @@ export function deliverOwnerGroupTargets(
   const fatalSet = new Set<number>(preSwept);
   let delivered = false;
   for (const target of targets) {
-    pids.push(target.primary.pid);
-    const result = deliverOne(target.primary, signal, true);
-    if (!result) continue;
-    if (result.action !== "settled") delivered = true;
-    if (result.action === "default" && result.outcome?.kind === "signaled") {
-      fatalSet.add(target.primary.pid);
-      terminateLogicalSiblings(
-        target.members,
-        target.primary.pid,
-        result.outcome.code,
-        pids,
-        fatalSet,
-      );
-    }
+    if (deliverLogicalTarget(target, signal, pids, fatalSet)) delivered = true;
   }
   const postSwept = sweepRoot(root);
   for (const target of targets)
-    if (isFatalTarget(target.primary, true)) fatalSet.add(target.primary.pid);
+    for (const member of target.members) if (isFatalTarget(member, true)) fatalSet.add(member.pid);
   for (const pid of postSwept) fatalSet.add(pid);
   const fatalPids = Array.from(fatalSet);
   for (const pid of fatalPids) root.pipes.revoke(pid);
