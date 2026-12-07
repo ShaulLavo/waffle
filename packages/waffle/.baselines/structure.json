@@ -1,0 +1,14 @@
+{
+  "entries": [
+    {
+      "key": "long-file browser/process-broker.ts",
+      "allowance": 1502,
+      "reason": "Pre-existing process broker implementation at 1502 lines pending modular split"
+    },
+    {
+      "key": "long-file memory/reservations.ts",
+      "allowance": 1514,
+      "reason": "Pre-existing memory reservation ledger at 1514 lines pending modular split"
+    }
+  ]
+}
