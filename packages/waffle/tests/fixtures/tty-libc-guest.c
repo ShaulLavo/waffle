@@ -192,6 +192,10 @@ int main(int argc, char **argv) {
   int pipe_avail = 0;
   CHECK(ioctl(pfd[0], FIONREAD, &pipe_avail) == 0 && pipe_avail == 5);
   CHECK(ttyname_r(pfd[0], ok_buf, sizeof ok_buf) == ENOTTY);
+  CHECK(grantpt(pfd[0]) == -1 && errno == EINVAL);
+  CHECK(unlockpt(pfd[0]) == -1 && errno == EINVAL);
+  CHECK(grantpt(999) == -1 && errno == EBADF);
+  CHECK(unlockpt(999) == -1 && errno == EBADF);
   close(pfd[0]);
   close(pfd[1]);
 
@@ -211,6 +215,8 @@ int main(int argc, char **argv) {
 
   int s3_peer = ioctl(m3, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   CHECK(s3_peer >= 0);
+  CHECK(grantpt(s3_peer) == -1 && errno == EINVAL);
+  CHECK(unlockpt(s3_peer) == -1 && errno == EINVAL);
   CHECK((fcntl(s3_peer, F_GETFD) & FD_CLOEXEC) != 0);
   CHECK((fcntl(s3_peer, F_GETFL) & O_NONBLOCK) != 0);
   CHECK(read(s3_peer, &ch, 1) == -1 && errno == EAGAIN);

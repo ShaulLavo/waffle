@@ -5,11 +5,12 @@ import {
   EINVAL,
   ELOOP,
   ENOENT,
+  ENOSYS,
   ENOTDIR,
   ENXIO,
   SUCCESS,
 } from "../core/control/errno.ts";
-import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -635,6 +636,21 @@ describe("devfs TTY device-open boundary", () => {
         throw new Error("unused");
       }).wrapEndpoint({ slot: 5, generation: highGen, endpointId: 99, role: "slave" }, 0);
       expect(hiEndpoint.stat().ino64).toBe(expectedIno);
+
+      // Accepted FDFLAG_APPEND is preserved on the opened TTY endpoint and visible via fd_fdstat_get.
+      const appended = h.openP1("dev/ptmx", { fdflags: FDFLAG_APPEND | FDFLAG_NONBLOCK });
+      expect(appended.err).toBe(SUCCESS);
+      const appendedStat = h.fdFdstat(appended.fd);
+      expect(appendedStat.err).toBe(SUCCESS);
+      expect(appendedStat.fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+      expect(h.p1Call("fd_close", appended.fd)).toBe(SUCCESS);
+
+      // Clearing the opener with setTtyDeviceOpener(undefined) disables new TTY opens even when
+      // an opener was supplied in the Wasi constructor.
+      h.wasi.setTtyDeviceOpener(undefined);
+      expect(h.openP1("dev/ptmx").err).toBe(ENOSYS);
+      expect(h.openMode("dev/ptmx").err).toBe(ENOSYS);
+      expect(h.openCoop("dev/ptmx").err).toBe(ENOSYS);
     } finally {
       h.close();
     }

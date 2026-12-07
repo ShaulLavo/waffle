@@ -150,7 +150,7 @@ function openTtyDevice(
   if (trailingSlash || (oflags & O_DIRECTORY) !== 0) return ENOTDIR;
   if ((oflags & O_CREAT) !== 0 && (oflags & O_EXCL) !== 0) return EEXIST;
   if ((oflags & ~15) !== 0) return EINVAL;
-  const opener = state.openTtyDevice ?? state.opts.openTtyDevice;
+  const opener = state.openTtyDevice;
   if (!opener) return ENOSYS;
   const { amode, accessFlags } = ttyOpenAccessMode(base);
   const access = state.opts.fs.access;
@@ -165,6 +165,7 @@ function openTtyDevice(
   if (typeof opened === "number") return opened;
   let fd: number | undefined;
   try {
+    if (fdflags !== 0) opened.fdflags = (opened.fdflags ?? 0) | fdflags;
     fd = state.descriptors.open(opened, base & RIGHTS_TTY, 0n, () => opened.close?.());
     if (fd < 0) {
       opened.close?.();

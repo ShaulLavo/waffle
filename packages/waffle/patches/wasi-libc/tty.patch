@@ -394,7 +394,7 @@ new file mode 100644
 index 0000000..e5bb5d4
 --- /dev/null
 +++ w/libc-bottom-half/sources/waffle-tty.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,247 @@
 +#if defined(__wasip1__)
 +// Waffle POSIX TTY & PTY library functions over ioctl and runtime_proc.tty_*.
 +#define _GNU_SOURCE
@@ -497,13 +497,23 @@ index 0000000..e5bb5d4
 +}
 +
 +int grantpt(int fd) {
-+  (void)fd;
++  unsigned int pty = 0;
++  if (ioctl(fd, TIOCGPTN, &pty) < 0) {
++    if (errno == ENOTTY)
++      errno = EINVAL;
++    return -1;
++  }
 +  return 0;
 +}
 +
 +int unlockpt(int fd) {
 +  int unlock = 0;
-+  return ioctl(fd, TIOCSPTLCK, &unlock);
++  if (ioctl(fd, TIOCSPTLCK, &unlock) < 0) {
++    if (errno == ENOTTY)
++      errno = EINVAL;
++    return -1;
++  }
++  return 0;
 +}
 +
 +int ptsname_r(int fd, char *buf, size_t len) {
