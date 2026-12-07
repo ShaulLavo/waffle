@@ -106,6 +106,51 @@ function withProcessOwner(expected: string[]) {
     )
     .sort();
 }
+/**
+ * Each image's owner request lane grows from 16 to 24 bytes: two Int32 words for the launch
+ * attachment marker and the pipe-notice watermark (proc/owner/lane.ts).
+ */
+function withOwnerLaneWatermarks(expected: string[]) {
+  const lane = '"initial":16,"maximum":16,"growable":false';
+  const events = expected.slice();
+  for (const purpose of ["connection", "group", "guest"])
+    for (const outcome of ["attempt", "success"]) {
+      const index = events.findIndex(
+        (event) =>
+          event.includes(`"purpose":"${purpose}"`) &&
+          event.includes(lane) &&
+          event.includes(`"outcome":"${outcome}"`),
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false');
+    }
+  return events.sort();
+}
+/**
+ * Each image's request area adds its body region, growable to the 128 KiB request limit, and
+ * the process owner adds its 4-byte doorbell (proc/owner/lane.ts).
+ */
+function withOwnerRequestAreas(expected: string[]) {
+  const made = (purpose: string, descriptor: unknown) =>
+    ["attempt", "success"].map((outcome) =>
+      JSON.stringify({
+        realm: "page-owned-javascript",
+        purpose,
+        constructor: "SharedArrayBuffer",
+        descriptor,
+        outcome,
+      }),
+    );
+  const body = { initial: 8192, maximum: 131072, growable: true };
+  return expected
+    .concat(
+      made("connection", { initial: 4, maximum: 4, growable: false }),
+      made("connection", body),
+      made("group", body),
+      made("guest", body),
+    )
+    .sort();
+}
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
   const events = expected.slice();
@@ -248,19 +293,23 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withKernelLanes(
-          withProcessOwner(
-            withPublisherFilesystemWorker(
-              withReusableRegistryCells(
-                withGroupMemberCells(
-                  withBootstrapClaims(
-                    withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withOwnerRequestAreas(
+          withOwnerLaneWatermarks(
+            withKernelLanes(
+              withProcessOwner(
+                withPublisherFilesystemWorker(
+                  withReusableRegistryCells(
+                    withGroupMemberCells(
+                      withBootstrapClaims(
+                        withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                      ),
+                    ),
                   ),
                 ),
               ),
+              mode === "fallback",
             ),
           ),
-          mode === "fallback",
         ),
       );
       // No page-owned startup construction is a growable buffer sized for a data segment.

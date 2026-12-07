@@ -172,6 +172,7 @@ export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
   | "dispose"
   | "registerOwnedJobCleanup"
+  | "registerProcessQuiescence"
   | "onJobRetirement"
   | "jobRetired"
   | "retireFencedProcesses"

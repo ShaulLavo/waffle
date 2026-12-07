@@ -22,6 +22,8 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { allocateOwnerRequestArea, OwnerLaneView } from "../proc/owner/lane.js";
+import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
 import { serveSpawn, type OwnerImage } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
@@ -127,12 +129,14 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       identities,
       pipes,
       pipeRegistry: pipes.handle(),
+      pipeDirectory: new OwnerPipeDirectory(),
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },
     generation: caller.generation,
     vfsPid: 1,
     caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    lane: new OwnerLaneView(allocateOwnerRequestArea()),
     retired: false,
   };
 }
@@ -168,17 +172,22 @@ async function refusedOwnerSpawn(
     cells: [],
   };
   try {
-    const result = await serveSpawn(ownerImage(caller), request, {
-      launch() {
-        throw new Error("a refused spawn launched its child");
+    const result = await serveSpawn(
+      ownerImage(caller),
+      request,
+      {
+        launch() {
+          throw new Error("a refused spawn launched its child");
+        },
+        report(error) {
+          throw error;
+        },
+        barrier: (step) => {
+          if (step === "cloned") pause?.arm();
+        },
       },
-      report(error) {
-        throw error;
-      },
-      barrier: (step) => {
-        if (step === "cloned") pause?.arm();
-      },
-    });
+      { id: 1 },
+    );
     expect(result).toBeLessThan(0);
     return -result;
   } finally {

@@ -131,3 +131,14 @@ test("the package check accepts a shrunken baseline against a base without reaso
   edit(cwd, { [first]: 1 });
   expect(() => checkBaseline(cwd, {})).not.toThrow();
 });
+
+test("resolveBaseRef forwards the supplied Git environment", () => {
+  const cwd = packageAtBase({ [first]: 1 });
+  const nonGitDir = mkdtempSync(join(tmpdir(), "waffle-duplicates-cwd-"));
+  repositories.push(nonGitDir);
+  const expected = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd,
+    encoding: "utf8",
+  }).trim();
+  expect(resolveBaseRef(nonGitDir, { GIT_DIR: join(cwd, "..", ".git") })).toBe(expected);
+});

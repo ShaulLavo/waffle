@@ -913,7 +913,7 @@ function adoptedShellRoot(fatal: boolean) {
     const processOwner = broker.processOwner(rootPid);
     worker = new Worker(new URL("./fixtures/owned-job-root-worker.ts", import.meta.url), {
       workerData: { transport, processOwner, gate, fatal },
-      transferList: [processOwner.port as never],
+      transferList: [processOwner.attachments as never],
     });
     worker.on("message", (message: WorkerProcessMessage | { kind: string }) => {
       if ("type" in message) notices.push(broker.runtimeMessage(message, rootPid));

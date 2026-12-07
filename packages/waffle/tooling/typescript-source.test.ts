@@ -4,6 +4,8 @@ import {
   fileUrlPathnameLines,
   findHandwrittenJavaScript,
   liveTransportConstructorLines,
+  DELETED_OWNER_TRANSPORT,
+  deletedOwnerTransportLines,
 } from "./typescript-source.ts";
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
@@ -123,3 +125,28 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("rejects every deleted owner-transport identifier outside the allowlist", () => {
+  const source = DELETED_OWNER_TRANSPORT.map((name) => `const x = ${name};`).join("\n");
+  expect(deletedOwnerTransportLines(source, "packages/waffle/browser/new.ts", {})).toEqual(
+    DELETED_OWNER_TRANSPORT.map(
+      (name, index) => `packages/waffle/browser/new.ts:${index + 1} ${name}`,
+    ),
+  );
+  // Explicit protocol names removed from the owner channel are flagged in type and literal form.
+  const protocolProbe = [
+    "type Legacy = OwnerImageMessage;",
+    'const reply = { type: "spawn-reply" };',
+    'const done = { type: "image-spawn-complete" };',
+  ].join("\n");
+  expect(deletedOwnerTransportLines(protocolProbe, "packages/waffle/proc/probe.ts", {})).toEqual([
+    "packages/waffle/proc/probe.ts:1 OwnerImageMessage",
+    "packages/waffle/proc/probe.ts:2 spawn-reply",
+    "packages/waffle/proc/probe.ts:3 image-spawn-complete",
+  ]);
+  // Longer identifiers that merely contain a deleted name are someone else's.
+  expect(deletedOwnerTransportLines("fenceKernelLane(); rebindSpawnPorts();", "a.ts", {})).toEqual(
+    [],
+  );
+  expect(deletedOwnerTransportLines(source, "a.ts", { "a.ts": "reason" })).toEqual([]);
+});

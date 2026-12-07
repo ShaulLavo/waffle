@@ -28,6 +28,7 @@ import {
 } from "../proc/types.js";
 import {
   WorkerProcessClient,
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -35,7 +36,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -50,7 +51,12 @@ import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
+import {
+  attachOwner,
+  commandSpawn,
+  onlyAdoptedRootLane,
+  ownerWorker,
+} from "./owner-page-helpers.js";
 import {
   realGlobalWorker,
   swapGlobalWorker,
@@ -197,10 +203,16 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // A runtime root's guest posts pipe notices on its image's attachment port; a command
+  // root's pipes attach on the page, as `commandPipeHost` does.
   const pipes = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => {
+      if (scope !== "command")
+        return ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle);
+      (Reflect.get(broker, "pipes") as WorkerPipeBroker).attach(handle, root.pid);
+    },
   });
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() };
   const parent = new WorkerProcessClient({
@@ -229,7 +241,7 @@ async function fixture(
   /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
   const spawnFromRoot = (spec: SpawnRequest) =>
     scope === "command"
-      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      ? commandSpawn(broker, root, parent, spec)
       : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;

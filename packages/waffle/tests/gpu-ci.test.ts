@@ -8,15 +8,16 @@ const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
   "utf8",
 );
-const browserIndex = workflow.indexOf("Resolve the Playwright browser cache key");
-const producer = workflow.slice(0, browserIndex);
+const browserJobIndex = workflow.indexOf("\n  browser:\n");
+const browserIndex = workflow.indexOf("Resolve the Playwright browser cache key", browserJobIndex);
+const producer = workflow.slice(browserJobIndex, browserIndex);
 const consumer = workflow.slice(browserIndex);
 test("the producer restores the pinned SDK even when every compiled fixture cache hits", () => {
   const steps = producer.split(/(?=      - )/);
   const sdk = steps.find((step) => step.includes("id: sdk"));
   const install = steps.find((step) => step.includes("name: Install pinned wasi-sdk 34"));
   expect(sdk).toBeDefined();
-  expect(sdk).toContain("need_wasi_sdk == 'true'");
+  expect(sdk).toContain("need_browser_wasi_sdk == 'true'");
   expect(sdk).toContain(
     "wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
   );

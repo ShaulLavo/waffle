@@ -28,11 +28,11 @@ import {
   atomicsLoad,
   atomicsNotify,
   atomicsStore,
-  atomicsWaitAsyncFor,
   Int32ArrayConstructor,
   PromiseConstructor,
 } from "../intrinsics.js";
 import { ProcessError } from "../types.js";
+import { SequenceWait, WakeTick } from "./wake.js";
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250;
@@ -79,15 +79,19 @@ export class LaneKernel {
   private readonly stop = new PromiseConstructor<void>((resolve) => {
     this.resolveStop = resolve;
   });
+  /** The reply sequence's untimed wait; dropped with the lane's view. */
+  private sequence: SequenceWait | undefined;
+  private wakeReply: (() => void) | undefined;
 
   constructor(
     sab: SharedArrayBuffer,
     private readonly epoch: number,
     private readonly barrier?: (step: KernelLaneStep) => Promise<void> | void,
-    /** Tests raise it above their hang cap, so no outcome depends on the backstop. */
-    private readonly recheckMs = REPLY_RECHECK_MS,
+    /** The owner's shared backstop. Tests slow it past their hang cap, so no outcome needs it. */
+    private readonly tick = new WakeTick(REPLY_RECHECK_MS),
   ) {
     this.ctrl = new Int32ArrayConstructor(sab);
+    this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
   }
 
   spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
@@ -117,8 +121,10 @@ export class LaneKernel {
   stopped(): Promise<void> {
     this.lost = true;
     // A call parked on the reply rechecks now, sees the loss and lets its view go.
-    if (this.ctrl) atomicsNotify(this.ctrl, WORD_WAIT_SEQ);
+    this.sequence?.disarm();
+    this.wakeReply?.();
     this.ctrl = undefined;
+    this.sequence = undefined;
     this.resolveStop();
     return this.tail;
   }
@@ -191,9 +197,28 @@ export class LaneKernel {
       }
       if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };
       await this.barrier?.("waiting");
-      const wait = atomicsWaitAsyncFor(ctrl, WORD_WAIT_SEQ, seq, this.recheckMs);
-      if (wait.async) await wait.value;
+      const sequence = this.sequence;
+      if (!sequence) return { kind: "lost", published: true };
+      await this.waitReply(sequence, seq);
     }
+  }
+
+  private waitReply(sequence: SequenceWait, seq: number): Promise<void> {
+    const unwatch = sequence.watch(seq, () => finish());
+    if (!unwatch) return PromiseConstructor.resolve();
+    const waiter = PromiseConstructor.withResolvers<void>();
+    let settled = false;
+    const untick = this.tick.subscribe(() => finish());
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeReply === finish) this.wakeReply = undefined;
+      unwatch();
+      untick();
+      waiter.resolve();
+    };
+    this.wakeReply = finish;
+    return waiter.promise;
   }
 }
 

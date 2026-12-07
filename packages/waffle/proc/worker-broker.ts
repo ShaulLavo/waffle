@@ -2,7 +2,7 @@ import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync, isSharedArrayBuffer } from "./intrinsics/host.js";
 import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
@@ -42,6 +42,18 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js";
+
+interface SpawnRefusal {
+  readonly error: unknown;
+  /** The refused child's cleanup, started inside the turn that published the refusal. */
+  readonly cleanup: Promise<void>;
+}
+
+function closedError(reason: ProcessAdmissionEvent["reason"]): ProcessError {
+  if (reason === "unknown-parent")
+    return new ProcessError(ProcessErrno.SRCH, "unknown process directory");
+  return new ProcessError(ProcessErrno.SRCH, "process admission is closed");
+}
 
 function preselectedReason(outcome: ProcessExit | null): ProcessAdmissionEvent["reason"] {
   if (!outcome) return undefined;
@@ -98,8 +110,7 @@ export interface WorkerProcessBrokerOptions {
   codec: WorkerDescriptorCodec | ((transport: WorkerProcessTransport) => WorkerDescriptorCodec);
   /** Releases transferred lifetimes even if constructing the importing codec fails. */
   discard?(token: unknown): void;
-  /** Optional pipe layer hooks; the ownership transport has no dependency on pipe primitives. */
-  onPipe?(handle: unknown, transport: WorkerProcessTransport): void;
+  /** Optional pipe layer hook; the ownership transport has no dependency on pipe primitives. */
   pumpPipes?(): void;
   /** Fence host work for an identity whose spawn failed before supervisor admission. */
   quiesce?(pid: number, transport: WorkerProcessTransport): void | Promise<void>;
@@ -155,6 +166,8 @@ export class WorkerProcessBroker {
   /** One root per active directory, not one tombstone per historical process. */
   private readonly directories = new Map<string, WorkerProcessTransport>();
   private readonly failedCleanup = new Set<number>();
+  /** Reserved children whose post-reservation failure cleanup owns rollback and resource discard. */
+  private readonly pendingAdmittedCleanup = new Set<number>();
   /**
    * The admitted exec request that owns each process's command handoff, until that request
    * confirms it or settles without a replacement. A replayed or refused request for the same
@@ -173,6 +186,8 @@ export class WorkerProcessBroker {
   private disposed = false;
   // Preserve admission ordering while the optional supervisor chunk is still loading.
   private admission: Promise<void> = Promise.resolve();
+  /** Owner-committed spawns from receipt to settlement, including their rejection cleanup. */
+  private readonly spawning = new Set<Promise<void>>();
   private readonly accesses = new WorkerExecutableAccess({
     active: (sender) => !this.disposed && this.get(sender.pid) !== undefined,
     check: async (sender, path, cwd, active, onCancel) => {
@@ -217,7 +232,7 @@ export class WorkerProcessBroker {
             return result;
           }
           // No timeout: completion, cancellation and revocation all notify this word.
-          await waitAsync(wake, 0, expected).value;
+          await atomicsWaitAsync(wake, 0, expected).value;
         }
       } finally {
         stop();
@@ -288,9 +303,9 @@ export class WorkerProcessBroker {
     if (directory !== undefined) return this.queued.get(`${directory}:${pid}`);
     return Array.from(this.queued.values()).find((transport) => transport.pid === pid);
   }
-  /** Includes queued rejection cleanup, not only supervisor activation. */
-  settled(): Promise<void> {
-    return this.admission;
+  /** Includes every spawn in progress and its rejection cleanup, not only activation. */
+  async settled(): Promise<void> {
+    await Promise.allSettled(Array.from(this.spawning).concat(this.admission));
   }
   private sharedJob(job: number) {
     for (const root of this.directories.values()) {
@@ -420,8 +435,8 @@ export class WorkerProcessBroker {
   /**
    * A spawn the process owner committed. The child is already published in its directory,
    * so a refusal here is its start failure. `receipt.attached` is the child's filesystem
-   * attach, started before this admission queued; `receipt.registered` runs once the child is
-   * registered, before it launches.
+   * attach and launch attachment, started before this admission; `receipt.registered` runs
+   * once the child is registered, before it launches.
    */
   admitSpawned(
     transport: WorkerProcessTransport,
@@ -431,10 +446,22 @@ export class WorkerProcessBroker {
     const key = `${workerProcessDirectoryId(transport)}:${transport.pid}`;
     this.queued.set(key, transport);
     this.trace(transport, "queued");
-    const pending = this.admission
-      .then(() => this.spawn(transport, request, receipt))
-      .finally(() => this.queued.delete(key));
-    this.admission = pending.catch((error) => this.report(error));
+    const pending = this.spawn(transport, request, receipt).finally(() => this.queued.delete(key));
+    const tracked = pending.catch((error) => this.report(error));
+    this.spawning.add(tracked);
+    void tracked.finally(() => this.spawning.delete(tracked));
+    return pending;
+  }
+  /**
+   * One turn on the shared admission queue. A spawn's turns never wait on its attach or its
+   * rejection cleanup, so one child's filesystem never holds another's admission.
+   */
+  private turn<T>(body: () => T | Promise<T>): Promise<T> {
+    const pending = this.admission.then(body);
+    this.admission = pending.then(
+      () => {},
+      () => {},
+    );
     return pending;
   }
   handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
@@ -480,10 +507,6 @@ export class WorkerProcessBroker {
       return Promise.reject(
         new ProcessError(ProcessErrno.SRCH, "process message has the wrong sender"),
       );
-    if (message.operation === "pipe") {
-      if (!this.disposed) this.options.onPipe?.(message.handle, message.transport);
-      return Promise.resolve();
-    }
     // The signal and immutable outcome were published synchronously in the directory. Never
     // request the signal again: a guest may have already consumed a handled delivery.
     return this.admission.then(async () => {
@@ -530,7 +553,7 @@ export class WorkerProcessBroker {
     // Success completes only at the commit, so the successor becomes visible exactly then.
     if (result === 0) this.options.publishExec?.(message.transport);
     if (
-      !isSharedBuffer(message.completion) ||
+      !isSharedArrayBuffer(message.completion) ||
       message.completion.byteLength !== EXEC_COMPLETION_BYTES
     )
       return;
@@ -682,38 +705,80 @@ export class WorkerProcessBroker {
       staging.resolve();
     }
   }
+  /**
+   * Two short turns around the receipt's attach. The first refuses at once a child whose
+   * gate is already closed, publishing the refusal before its attach settles; the second
+   * rechecks the gate and registers the child synchronously. A refusal's rollback, quiesce
+   * and confirmation run off the queue, and confirm the child only after its cleanup.
+   */
   private async spawn(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void> {
+    const early = await this.turn(() => this.spawnGate(transport, receipt));
+    if (early) return this.refused(early);
+    let attachFailure: { readonly error: unknown } | undefined;
+    await receipt.attached.catch((error: unknown) => (attachFailure = { error }));
+    if (attachFailure) {
+      const failure = attachFailure.error;
+      return this.refused(
+        await this.turn(() => this.refuse(transport, receipt, failure, "attach-failed")),
+      );
+    }
+    const late = await this.turn(() => this.registerSpawn(transport, request, receipt));
+    if (late) return this.refused(late);
+  }
+  /** The first turn: undefined when the child may wait for its attach. */
+  private async spawnGate(
+    transport: WorkerProcessTransport,
+    receipt: SpawnReceipt,
+  ): Promise<SpawnRefusal | undefined> {
+    const closed = this.closedReason(transport, receipt);
+    if (closed) return this.refuse(transport, receipt, closedError(closed), closed);
+    try {
+      await this.ready();
+    } catch (error) {
+      return this.refuse(transport, receipt, error, "activation-failed");
+    }
+    return this.checkGate(transport, receipt);
+  }
+  /** The gate both turns check: admission open and the command's admission check passing. */
+  private checkGate(
+    transport: WorkerProcessTransport,
+    receipt: SpawnReceipt,
+  ): SpawnRefusal | undefined {
+    const closed = this.closedReason(transport, receipt);
+    if (closed) return this.refuse(transport, receipt, closedError(closed), closed);
+    try {
+      this.options.beforeAdmit?.(transport);
+      return undefined;
+    } catch (error) {
+      return this.refuse(transport, receipt, error, "activation-failed");
+    }
+  }
+  /** Why admission is closed to this child now, if it is. */
+  private closedReason(
+    transport: WorkerProcessTransport,
+    receipt: SpawnReceipt,
+  ): ProcessAdmissionEvent["reason"] | undefined {
+    if (this.disposed || !receipt.open()) return "broker-disposed";
+    if (!this.directories.has(workerProcessDirectoryId(transport))) return "unknown-parent";
+    return undefined;
+  }
+  /** The second turn, after the attach: synchronous from the recheck to the launch. */
+  private registerSpawn(
+    transport: WorkerProcessTransport,
+    request: SpawnRequest,
+    receipt: SpawnReceipt,
+  ): SpawnRefusal | undefined {
+    const gate = this.checkGate(transport, receipt);
+    if (gate) return gate;
     const state = workerProcessState(transport);
+    const supervisor = this.supervisor!;
     let codec: WorkerDescriptorCodec | undefined;
-    let admitted = false;
     let reason: ProcessAdmissionEvent["reason"] = "admission-failed";
     try {
-      if (this.disposed) {
-        reason = "broker-disposed";
-        throw new ProcessError(ProcessErrno.SRCH, "process broker is disposed");
-      }
-      if (!this.directories.has(workerProcessDirectoryId(transport))) {
-        reason = "unknown-parent";
-        throw new ProcessError(ProcessErrno.SRCH, "unknown process directory");
-      }
-      reason = "activation-failed";
-      const supervisor = await this.ready();
-      if (this.disposed) {
-        reason = "broker-disposed";
-        throw new ProcessError(ProcessErrno.SRCH, "process broker is disposed");
-      }
-      this.options.beforeAdmit?.(transport);
-      reason = "attach-failed";
-      await receipt.attached;
-      // The last await: the owner may have faulted while this spawn queued or attached.
-      if (this.disposed || !receipt.open()) {
-        reason = "broker-disposed";
-        throw new ProcessError(ProcessErrno.SRCH, "process admission is closed");
-      }
       codec = this.codec(transport);
       // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
       this.setTransport(state.pid, transport);
@@ -741,7 +806,10 @@ export class WorkerProcessBroker {
           jobLifetime: state.jobLifetime,
         },
       );
-      admitted = true;
+    } catch (error) {
+      return this.refuse(transport, receipt, error, reason, codec);
+    }
+    try {
       this.options.onAdmitted?.(transport);
       this.trace(transport, "reserved");
       const descriptors = supervisor.get(state.pid)!.image.descriptors;
@@ -750,21 +818,67 @@ export class WorkerProcessBroker {
       this.trace(transport, "bound");
       this.registerPipeRevocations(supervisor, state.pid, transport, descriptors);
       receipt.registered();
-      // A kill may have won before admission, including after the parent already exited.
-      // start() adopts the shared decision and never launches an already-dead worker.
-      if (this.options.onAdmission) {
-        const selected = readOutcome(state.signals.outcome);
-        this.trace(transport, selected ? "skipped" : "starting", preselectedReason(selected));
-      }
-      void supervisor.start(state.pid).catch((error) => this.report(error));
-      this.pump();
     } catch (error) {
-      this.trace(transport, "rejected", reason);
-      await this.cleanupTransfer(transport, () =>
-        this.rejectSpawn(transport, error, codec, admitted, receipt),
-      );
-      throw error;
+      return this.failAdmitted(transport, error, reason, codec, receipt);
     }
+    // A kill may have won before admission, including after the parent already exited.
+    // start() adopts the shared decision and never launches an already-dead worker.
+    if (this.options.onAdmission) {
+      const selected = readOutcome(state.signals.outcome);
+      this.trace(transport, selected ? "skipped" : "starting", preselectedReason(selected));
+    }
+    void supervisor.start(state.pid).catch((error) => this.report(error));
+    this.pump();
+    return undefined;
+  }
+  /**
+   * A reserved child that failed after reservation. Mark it against launch and premature
+   * confirmation synchronously inside the turn, then run rollback and retirement off-queue.
+   */
+  private failAdmitted(
+    transport: WorkerProcessTransport,
+    error: unknown,
+    reason: ProcessAdmissionEvent["reason"],
+    codec: WorkerDescriptorCodec | undefined,
+    receipt: SpawnReceipt,
+  ): SpawnRefusal {
+    this.trace(transport, "rejected", reason);
+    const state = workerProcessState(transport);
+    const ready = Promise.withResolvers<void>();
+    ready.promise.catch(() => {});
+    this.pendingAdmittedCleanup.add(state.pid);
+    this.supervisor!.registerProcessQuiescence(state.pid, ready.promise);
+    const cleanup = this.cleanupTransfer(transport, () =>
+      this.rejectAdmitted(transport, error, codec, receipt, ready),
+    );
+    cleanup.catch(() => {});
+    return { error, cleanup };
+  }
+  /**
+   * Publish an unadmitted child's refusal inside a turn, and start its cleanup without holding
+   * the queue. The cleanup joins the attach and confirms the child only after it.
+   */
+  private refuse(
+    transport: WorkerProcessTransport,
+    receipt: SpawnReceipt,
+    error: unknown,
+    reason: ProcessAdmissionEvent["reason"],
+    codec?: WorkerDescriptorCodec,
+  ): SpawnRefusal {
+    this.trace(transport, "rejected", reason);
+    const state = workerProcessState(transport);
+    this.setTransport(state.pid, transport);
+    this.failedCleanup.add(state.pid);
+    claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
+    const cleanup = this.cleanupTransfer(transport, () =>
+      this.rejectSpawn(transport, codec, receipt),
+    );
+    cleanup.catch(() => {});
+    return { error, cleanup };
+  }
+  private async refused(refusal: SpawnRefusal): Promise<never> {
+    await refusal.cleanup;
+    throw refusal.error;
   }
   private registerPipeRevocations(
     supervisor: ProcessSupervisor,
@@ -934,31 +1048,44 @@ export class WorkerProcessBroker {
         if (pending === undefined) return false;
         if (pending === 0) return true;
       }
-      await waitAsync(wake, 0, expected).value;
+      await atomicsWaitAsync(wake, 0, expected).value;
     }
   }
-  private async rejectSpawn(
+  private async rejectAdmitted(
     transport: WorkerProcessTransport,
     error: unknown,
     codec: WorkerDescriptorCodec | undefined,
-    admitted: boolean,
+    receipt: SpawnReceipt,
+    ready: { resolve(): void; reject(error: unknown): void },
+  ): Promise<void> {
+    const state = workerProcessState(transport);
+    // Discard is idempotent with imported descriptions released by failStart.
+    const errors = (await this.rollbackAttach(receipt)).concat(
+      this.discardResources(transport, codec),
+    );
+    this.pendingAdmittedCleanup.delete(state.pid);
+    if (errors.length === 0) {
+      transport.bindings = [];
+      transport.resources = [];
+      ready.resolve();
+    } else {
+      this.failedCleanup.add(state.pid);
+      ready.reject(
+        errors.length === 1
+          ? errors[0]
+          : new AggregateError(errors, "Spawn transfer cleanup failed"),
+      );
+    }
+    this.supervisor!.failStart(state.pid, error);
+    if (transport.commandTransfer) this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
+  }
+  /** An unadmitted child's cleanup, after its refusal was published. */
+  private async rejectSpawn(
+    transport: WorkerProcessTransport,
+    codec: WorkerDescriptorCodec | undefined,
     receipt: SpawnReceipt,
   ): Promise<void> {
     const state = workerProcessState(transport);
-    if (admitted) {
-      // Discard is idempotent with imported descriptions released by failStart.
-      const errors = (await this.rollbackAttach(receipt)).concat(
-        this.discardResources(transport, codec),
-      );
-      if (errors.length) this.failedCleanup.add(state.pid);
-      this.supervisor!.failStart(state.pid, error);
-      if (transport.commandTransfer)
-        this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
-      return;
-    }
-    this.setTransport(state.pid, transport);
-    this.failedCleanup.add(state.pid);
-    claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
     const errors = (await this.rollbackAttach(receipt)).concat(
       this.discardResources(transport, codec),
     );
@@ -1059,7 +1186,7 @@ export class WorkerProcessBroker {
     // A listener that throws while the pump drops a transport still leaves the rest of disposal.
     const failures = attemptEach([() => this.pump()]);
     for (const [pid, transport] of this.transports) {
-      if (transport.resources.length === 0) {
+      if (transport.resources.length === 0 || this.pendingAdmittedCleanup.has(pid)) {
         wakeWorkerProcess(transport);
         continue;
       }
@@ -1082,6 +1209,7 @@ export class WorkerProcessBroker {
     );
     this.directories.clear();
     this.failedCleanup.clear();
+    this.pendingAdmittedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
     throwFailures(failures.concat(dropped), "Process transport listeners failed during disposal");

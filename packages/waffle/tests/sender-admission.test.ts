@@ -133,7 +133,7 @@ async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void
     const entry = new DescriptorTable();
     descriptors.push(entry);
     const postMessage = (_message: WorkerProcessMessage) => {};
-    const host = new WorkerPipeHost({ transport, postMessage });
+    const host = new WorkerPipeHost({ transport });
     return new WorkerProcessClient({
       transport,
       descriptors: entry,

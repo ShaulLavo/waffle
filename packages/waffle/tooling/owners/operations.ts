@@ -20,7 +20,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import ts from "typescript-api";
-import { packageRoots, reachableFiles } from "./graph.ts";
+import { packageRoots, reachableFiles, type ParsedContentCache } from "./graph.ts";
 import { globPattern, packageRoot, productionFiles, type OperationSet } from "./map.ts";
 import { runtimeImportHandlers } from "./runtime-imports.ts";
 
@@ -345,14 +345,17 @@ function encoderCallOpcodes(
 function visitClientCalls(
   root: ts.Node,
   clientSymbol: ts.Symbol,
+  methodNames: ReadonlySet<string>,
   checker: ts.TypeChecker,
   onCall: (call: ts.CallExpression, methodName: string) => void,
 ): void {
   walkTs(root, (node) => {
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+    const methodName = node.expression.name.text;
+    if (!methodNames.has(methodName)) return;
     const recvType = checker.getTypeAtLocation(node.expression.expression);
     if (!hasSymbol(recvType, clientSymbol)) return;
-    onCall(node, node.expression.name.text);
+    onCall(node, methodName);
   });
 }
 
@@ -360,6 +363,7 @@ function expandLiveClientMethods(
   methods: readonly ts.MethodDeclaration[],
   live: Set<string>,
   clientSymbol: ts.Symbol,
+  methodNames: ReadonlySet<string>,
   checker: ts.TypeChecker,
 ): void {
   const byName = new Map(methods.map((method) => [(method.name as ts.Identifier).text, method]));
@@ -367,7 +371,7 @@ function expandLiveClientMethods(
   for (let i = 0; i < queue.length; i++) {
     const method = byName.get(queue[i]!);
     if (!method?.body) continue;
-    visitClientCalls(method.body, clientSymbol, checker, (_call, name) => {
+    visitClientCalls(method.body, clientSymbol, methodNames, checker, (_call, name) => {
       if (live.has(name)) return;
       live.add(name);
       queue.push(name);
@@ -393,6 +397,7 @@ function opcodeSenders(
     (member): member is ts.MethodDeclaration =>
       ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.body !== undefined,
   );
+  const methodNames = new Set(methods.map((method) => (method.name as ts.Identifier).text));
   const encoderParams = deriveEncoderParams(methods, leafEncoder);
   if (encoderParams.size === 0) return { sites: [], encoderMissing: true };
 
@@ -402,7 +407,7 @@ function opcodeSenders(
     if (relPath === row.senders[0]) continue;
     const file = sourceFile(program, relPath);
     if (!file) continue;
-    visitClientCalls(file, clientSymbol, checker, (call, methodName) => {
+    visitClientCalls(file, clientSymbol, methodNames, checker, (call, methodName) => {
       live.add(methodName);
       external.push(
         ...encoderCallOpcodes(
@@ -418,12 +423,12 @@ function opcodeSenders(
     });
   }
 
-  expandLiveClientMethods(methods, live, clientSymbol, checker);
+  expandLiveClientMethods(methods, live, clientSymbol, methodNames, checker);
 
   const own: Site[] = [];
   for (const method of methods) {
     if (!live.has((method.name as ts.Identifier).text)) continue;
-    visitClientCalls(method.body!, clientSymbol, checker, (call, methodName) => {
+    visitClientCalls(method.body!, clientSymbol, methodNames, checker, (call, methodName) => {
       own.push(
         ...encoderCallOpcodes(
           clientFile,
@@ -954,6 +959,73 @@ function checkCodeSet(
   ]);
 }
 
+interface CachedSourceFile {
+  readonly text: string;
+  readonly languageVersion: ts.ScriptTarget;
+  readonly impliedNodeFormat: ts.ResolutionMode;
+  readonly jsDocParsingMode: ts.JSDocParsingMode | undefined;
+  readonly file: ts.SourceFile;
+}
+
+export interface OperationSession extends ParsedContentCache {
+  readonly sourceFiles: Map<string, CachedSourceFile>;
+}
+
+function parseContext(languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions): {
+  readonly languageVersion: ts.ScriptTarget;
+  readonly impliedNodeFormat: ts.ResolutionMode;
+  readonly jsDocParsingMode: ts.JSDocParsingMode | undefined;
+} {
+  if (typeof languageVersionOrOptions !== "object") {
+    return {
+      languageVersion: languageVersionOrOptions,
+      impliedNodeFormat: undefined,
+      jsDocParsingMode: undefined,
+    };
+  }
+  return {
+    languageVersion: languageVersionOrOptions.languageVersion,
+    impliedNodeFormat: languageVersionOrOptions.impliedNodeFormat,
+    jsDocParsingMode: languageVersionOrOptions.jsDocParsingMode,
+  };
+}
+
+/**
+ * Compiler host reusing parsed `ts.SourceFile` ASTs only when disk bytes and parse options
+ * (target, implied module format, JSDoc parsing mode) all match and no fresh parse is requested.
+ * Never passes `oldProgram` to `ts.createProgram`, so module resolution always runs fresh.
+ */
+function cachedSourceHost(session: OperationSession): ts.CompilerHost {
+  const host = ts.createCompilerHost(compilerOptions);
+  host.getSourceFile = (
+    fileName,
+    languageVersionOrOptions,
+    _onError,
+    shouldCreateNewSourceFile,
+  ) => {
+    const text = host.readFile(fileName);
+    if (text === undefined) {
+      session.sourceFiles.delete(fileName);
+      return undefined;
+    }
+    const context = parseContext(languageVersionOrOptions);
+    const cached = session.sourceFiles.get(fileName);
+    if (
+      !shouldCreateNewSourceFile &&
+      cached &&
+      cached.text === text &&
+      cached.languageVersion === context.languageVersion &&
+      cached.impliedNodeFormat === context.impliedNodeFormat &&
+      cached.jsDocParsingMode === context.jsDocParsingMode
+    )
+      return cached.file;
+    const file = ts.createSourceFile(fileName, text, languageVersionOrOptions, true);
+    session.sourceFiles.set(fileName, { text, ...context, file });
+    return file;
+  };
+  return host;
+}
+
 /**
  * Violations of every operation set, keyed by the stable text the violations table uses. Senders
  * count only in files reachable from resolved runtime exports of `manifestPath`.
@@ -961,14 +1033,16 @@ function checkCodeSet(
 export async function operationViolations(
   sets: readonly OperationSet[],
   manifestPath?: string,
+  session?: OperationSession,
 ): Promise<Map<string, string>> {
-  const reachable = reachableFiles(packageRoots(manifestPath));
+  const reachable = reachableFiles(packageRoots(manifestPath), packageRoot, session);
   const allPaths = productionFiles()
     .filter((path) => !reachable.has(path))
     .concat(Array.from(reachable));
   const codeSets = sets.filter((row) => !row.declared.endsWith(".md"));
   const roots = collectProgramRoots(codeSets, allPaths, reachable);
-  const program = roots.length ? ts.createProgram(roots, compilerOptions) : undefined;
+  const host = session ? cachedSourceHost(session) : undefined;
+  const program = roots.length ? ts.createProgram(roots, compilerOptions, host) : undefined;
   const checker = program?.getTypeChecker();
 
   const entries: [string, string][] = [];

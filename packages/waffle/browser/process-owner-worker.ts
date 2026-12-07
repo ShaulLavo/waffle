@@ -2,7 +2,8 @@ import { ProcessOwnerService, type OwnerControlMessage } from "../proc/owner/ser
 
 /**
  * The process owner: one dedicated Worker that serves every spawn as two synchronous turns.
- * The page talks to it on this Worker's own channel; each guest image talks on its own port.
+ * The page talks to it on this Worker's own channel; every image publishes on its own lane and
+ * rings the doorbell.
  */
 const service = new ProcessOwnerService({
   postMessage: (message) => self.postMessage(message),

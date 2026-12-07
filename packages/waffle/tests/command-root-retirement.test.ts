@@ -133,7 +133,8 @@ async function fixture() {
       ownerRoots: (Reflect.get(owners, "roots") as Map<number, unknown>).size,
       ownerTemplates: (Reflect.get(owners, "templates") as Map<number, unknown>).size,
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
-      hostImagePorts: (Reflect.get(owners.host, "imagePorts") as Map<number, unknown>).size,
+      hostAttachmentPorts: (Reflect.get(owners.host, "pageAttachmentPorts") as Map<number, unknown>)
+        .size,
     };
   };
   const owners = () => Reflect.get(broker, "owners") as OwnerRoots;
@@ -170,12 +171,15 @@ const none = {
   ownerRoots: 0,
   ownerTemplates: 0,
   ownerImages: 0,
-  hostImagePorts: 0,
+  hostAttachmentPorts: 0,
 };
 
 async function expectRetired(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
   expect(f.held()).toEqual(none);
   await until(() => f.ownerBackings() === 0, "owner registration releases");
+  // A command image's request area is returned once the owner settles the image.
+  const host = f.owners().host;
+  expect((Reflect.get(host, "commandAreas") as Map<number, unknown>).size).toBe(0);
 }
 
 test(

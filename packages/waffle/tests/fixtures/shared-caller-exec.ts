@@ -4,7 +4,11 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { captureProcessObserver } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import type { LinkedWorkerRequest } from "../../link/index.js";
-import { workerProcessPipeRegistry, workerProcessState } from "../../proc/worker-client.js";
+import {
+  ownerAttachmentPort,
+  workerProcessPipeRegistry,
+  workerProcessState,
+} from "../../proc/worker-client.js";
 import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
@@ -305,20 +309,26 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       const parentPipes = new WorkerPipeHost({
         transport: root,
         registry: attachPipePublicationRegistry(workerProcessPipeRegistry(root)),
-        postMessage: (message) => notices.push(message),
+        // The pipe announces on the root image's attachment port, as every page-held root's
+        // does; the spawn naming it is then asynchronous, so the page's join can forward it.
+        notice: (handle) => ownerAttachmentPort(service.processOwner(root.pid)).postPipe(handle),
       });
       const endpoints = parentPipes.createPipe();
       descriptorPipe = endpoints[0];
       descriptors.openAt(9, endpoints[1], 0n, 0n);
     }
-    const pid = client.spawn(root.pid, {
+    const sourceSpawn = {
       executable: "/source",
       argv: ["source"],
       env: sourceEnvironment(mode),
       cwd: "/",
       job: -1,
       fds: mode === "descriptors" ? [{ parent: 9, child: 3 }] : [],
-    });
+    };
+    const pid =
+      mode === "descriptors"
+        ? await client.spawnAsync(root.pid, sourceSpawn)
+        : client.spawn(root.pid, sourceSpawn);
     for (const message of notices) await service.runtimeMessage(message, root.pid);
     // The page attached the source's filesystem when it received the owner's launch.
     await owner.admitted(pid);

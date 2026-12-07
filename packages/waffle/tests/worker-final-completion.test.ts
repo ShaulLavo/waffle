@@ -140,7 +140,7 @@ async function fixture() {
     const state = workerProcessState(transport);
     // The fake launch starts no guest Worker, so register the child's image as one would.
     const filesystem = (transport.data as { filesystem: VfsIdentity }).filesystem;
-    const channel = guestChannel(owner.workers[0]!, transport, filesystem);
+    const channel = guestChannel(owner.workers[0]!, transport, filesystem, broker);
     return { pid, parent, transport, state, client: client(transport, channel) };
   }
   async function close() {

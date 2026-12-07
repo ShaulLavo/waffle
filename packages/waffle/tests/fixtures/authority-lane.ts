@@ -56,8 +56,9 @@ export function localSpawnLanes(spawns: SpawnHost, supervisor: LaneSupervisor) {
       void spawns.handle({ id: 0, type: "attachAuthorityLane", laneId, sab }, 0);
       return { laneId, sab, ownerEpoch: supervisor.ownerEpoch };
     },
-    async fenceSpawnLane(laneId: number): Promise<void> {
+    async fenceSpawnLane(laneId: number): Promise<boolean> {
       await spawns.handle({ id: 0, type: "fenceSpawnLane", laneId }, 0);
+      return true;
     },
     /** No page-side charge to return here. */
     releaseSpawnLane(): void {},

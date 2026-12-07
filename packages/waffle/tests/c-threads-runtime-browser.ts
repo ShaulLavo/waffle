@@ -8,6 +8,7 @@ import { PipeController } from "../proc/pipes.js";
 import { WAIT_REGISTRATION_WORDS } from "../interrupt/wait.js";
 import { THREAD_LANE_BYTES } from "../thread/lane.js";
 import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js";
+import { announcePipe } from "./owner-page-helpers.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
@@ -264,6 +265,7 @@ export async function runCThreadsRuntime(
     );
     const reader = pipe.retain(root.pid, "read");
     descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL);
+    announcePipe(service, root.pid, reader);
     const pid = await client.spawnAsync(root.pid, {
       executable: "/bin/c-threads",
       argv: ["c-threads", selected],

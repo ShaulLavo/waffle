@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.ts";
-import { allocateOwnerLane, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.ts";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+  OwnerRequestLane,
+} from "../proc/owner/lane.ts";
+
+const doorbell = () => new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+const body = new Uint8Array([1]);
 import { ProcessError } from "../proc/types.ts";
 import {
   createWorkerProcessTransport,
@@ -66,10 +74,8 @@ function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessO
 test("a blocking spawn the owner never receives fails with the watchdog's record", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const { owner, channel: open } = await started(root, { thread: true, hangCap: HANG_CAP });
-  const channel = open(root);
-  // The request goes to a port nobody reads, as if the owner never received it.
-  const lost = new MessageChannel();
-  const parent = parentClient(root, { ...channel, port: lost.port1 });
+  // The request goes to a lane the owner does not scan, as if it never received it.
+  const parent = parentClient(root, open(root, { lost: true }));
   let failure: unknown;
   try {
     parent.spawn(1, fixtureSpawnRequest());
@@ -81,12 +87,10 @@ test("a blocking spawn the owner never receives fails with the watchdog's record
   const record = owner.hang();
   expect(record).toContain("stayed PENDING");
   expect(record).toContain("images registered: 1;");
-  expect(record).toContain("delivered to its image ports: 0;");
+  expect(record).toContain("spawn requests it prepared: 0;");
   expect(record).toContain("uncaught owner errors: 0;");
   expect(record).toContain("answered a probe within 5 s: yes");
   expect(() => owner.dispose()).toThrow(record!);
-  lost.port1.close();
-  lost.port2.close();
 }, 30_000);
 
 test("the watchdog leaves an answered spawn alone after the cap passes", async () => {
@@ -161,16 +165,17 @@ test("the watchdog thread ends with the last harness that watches", () => {
 });
 
 test("a claimed request cancelled before the owner completes it never reads as finished", () => {
-  const buffer = allocateOwnerLane((length) => new SharedArrayBuffer(length));
-  const guest = new OwnerRequestLane(buffer);
-  const owner = new OwnerLaneView(buffer);
-  const answered = guest.publish();
-  expect(owner.claim(answered)).toBe(true);
+  const area = allocateOwnerRequestArea();
+  const buffer = area.lane;
+  const guest = new OwnerRequestLane(area, doorbell());
+  const owner = new OwnerLaneView(area);
+  const answered = guest.publish(body);
+  expect(owner.claim()?.id).toBe(answered);
   owner.complete(answered, 42);
   expect(guest.result(answered)).toBe(42);
 
-  const id = guest.publish();
-  expect(owner.claim(id)).toBe(true);
+  const id = guest.publish(body);
+  expect(owner.claim()?.id).toBe(id);
   // The watchdog's verdict: the exact claimed word becomes CANCELLED (phase 4).
   const state = new BigInt64Array(buffer, 0, 1);
   const claimed = (BigInt(id) << 8n) | 2n;
@@ -244,7 +249,7 @@ test("a lane registered after the watchdog faulted the harness wakes its directo
   };
   try {
     watchdog.postMessage(watch, [probe.port1]);
-    const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+    const lane = allocateOwnerRequestArea().lane;
     const registration: OwnerWatchMessage = {
       type: "lane",
       id: 1,
@@ -269,9 +274,10 @@ test("a request cancelled while the watchdog probes the owner is never acknowled
   const probe = new MessageChannel();
   const progress = new SharedArrayBuffer(4 * (Object.keys(OWNER_PROGRESS).length + 1));
   const cells = new Int32Array(progress);
-  const buffer = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+  const area = allocateOwnerRequestArea();
+  const buffer = area.lane;
   const state = new BigInt64Array(buffer, 0, 1);
-  const id = new OwnerRequestLane(buffer).publish();
+  const id = new OwnerRequestLane(area, doorbell()).publish(body);
   const probed = Promise.withResolvers<void>();
   // The owner's side of the probe: the request is cancelled, never answered, then it replies.
   probe.port2.onmessage = () => {
@@ -357,13 +363,11 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   const second = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   expect(second.directory).not.toBe(first.directory);
   const { owner, channel: open } = await started(first, { thread: true, hangCap: HANG_CAP });
-  // Both requests go to ports nobody reads. The blocked guest's lane is registered first, so
-  // the watchdog's verdict names it; the parked async guest lives in the other directory.
-  const blockedChannel = open(first);
-  const parkedChannel = open(second);
-  const lost = new MessageChannel();
-  const blocked = parentClient(first, { ...blockedChannel, port: lost.port1 });
-  const parked = parentClient(second, { ...parkedChannel, port: lost.port2 });
+  // Both requests go to lanes the owner does not scan. The blocked guest's lane is registered
+  // first, so the watchdog's verdict names it; the parked async guest lives in the other
+  // directory.
+  const blocked = parentClient(first, open(first, { lost: true }));
+  const parked = parentClient(second, open(second, { lost: true }));
   const waiting = parked.spawnAsync(1, fixtureSpawnRequest());
   // The other directory's wake word: a guest parked there wakes only when it changes.
   const wake = new Int32Array(second.directory, 4, 1);
@@ -375,6 +379,4 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   expect(Atomics.load(wake, 0)).not.toBe(before);
   expect(await waiting.catch((error: ProcessError) => error.errno)).toBe(29);
   expect(() => owner.dispose()).toThrow("stayed PENDING");
-  lost.port1.close();
-  lost.port2.close();
 }, 30_000);

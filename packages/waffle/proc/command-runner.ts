@@ -1,4 +1,4 @@
-import { waitAsync, waitAsyncBigInt } from "../memory/wait-async.js";
+import { atomicsWaitAsync, atomicsWaitAsyncBigInt } from "./intrinsics/host.js";
 import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import {
   CommandStdioError,
@@ -119,8 +119,8 @@ async function watchSignals(context: CommandProcessContext, abort: AbortSignal):
   while (!abort.aborted) {
     const waiting =
       word instanceof BigInt64Array
-        ? waitAsyncBigInt(word, 0, Atomics.load(word, 0))
-        : waitAsync(word, 0, Atomics.load(word, 0));
+        ? atomicsWaitAsyncBigInt(word, 0, Atomics.load(word, 0))
+        : atomicsWaitAsync(word, 0, Atomics.load(word, 0));
     const outcome = readOutcome(context.outcome);
     const signal = controlLoad(context.interrupt, 0);
     if (outcome?.kind === "signaled" || signal)

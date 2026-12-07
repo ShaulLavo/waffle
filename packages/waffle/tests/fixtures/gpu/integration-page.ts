@@ -250,7 +250,7 @@ export async function launchTriangle(
   const previous = runs.get(slot);
   previous?.input.close();
   previous?.output.close();
-  const { input, output } = gpuFixturePipes(descriptors, rootPid);
+  const { input, output } = gpuFixturePipes(descriptors, rootPid, service);
   currentGrant =
     grant === "none"
       ? undefined

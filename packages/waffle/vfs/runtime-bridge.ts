@@ -10,6 +10,7 @@ import {
 } from "../proc/intrinsics/core.js";
 import {
   SharedArrayBufferConstructor,
+  atomicsWaitAsync,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
 import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
@@ -371,15 +372,7 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
   for (;;) {
     const observed = Atomics.load(cells, 0);
     if (!observed || reaped()) return;
-    const waiting = (
-      Atomics as typeof Atomics & {
-        waitAsync(
-          array: Int32Array,
-          index: number,
-          value: number,
-        ): { async: boolean; value: string | Promise<string> };
-      }
-    ).waitAsync(cells, 0, observed);
+    const waiting = atomicsWaitAsync(cells, 0, observed);
     // A reap may notify between the check and registration without changing an abandoned
     // count. Recheck after registration and release that waiter too.
     if (reaped()) {

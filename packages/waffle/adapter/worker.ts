@@ -21,6 +21,7 @@ export {
   type WorkerProcessTransport,
   type WorkerDescriptorCodec,
   workerProcessPipeRegistry,
+  ownerAttachmentPort,
   type WorkerProcessOwner,
   type WorkerSpawnDescription,
 } from "../proc/worker-client.js";

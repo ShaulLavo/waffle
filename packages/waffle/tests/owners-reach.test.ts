@@ -457,6 +457,9 @@ async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): P
   }
 }
 
+/** Generous hang cap for full-package TypeScript/Knip subprocesses under parallel test runs. */
+const SUBPROCESS_HANG_CAP_MS = 120_000;
+
 describe("production reachability discovery reports", () => {
   test(
     "knip-production constrains Knip to resolved roots, rejects mutating flags and runs cleanly",
@@ -481,7 +484,7 @@ describe("production reachability discovery reports", () => {
       expect(realOutput).not.toContain("tests/");
       expect(realOutput).not.toContain("tooling/");
     },
-    { timeout: 30_000 },
+    { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
   test(
@@ -490,7 +493,7 @@ describe("production reachability discovery reports", () => {
       await assertInterruptedKnipCleansStage("SIGTERM");
       await assertInterruptedKnipCleansStage("SIGINT");
     },
-    { timeout: 30_000 },
+    { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
   test(
@@ -501,7 +504,7 @@ describe("production reachability discovery reports", () => {
 
       await withTempFixture(files, (_root, manifestPath) => assertReachFixture(manifestPath));
     },
-    { timeout: 30_000 },
+    { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
   test("productionFiles keeps production target subdirectories and prunes only generated roots", async () => {
@@ -542,6 +545,6 @@ describe("production reachability discovery reports", () => {
       ).toBe(report.summary.declarationsChecked);
       expect(report.unreferenced.map((item) => item.name)).not.toContain("ListenerStream.accept");
     },
-    { timeout: 30_000 },
+    { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 });

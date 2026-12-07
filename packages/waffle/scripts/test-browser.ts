@@ -15,6 +15,7 @@ const storageRunner = "testing/storage-browser-runner.ts";
 const runners = [
   "tests/process-recycling-browser-runner.ts",
   storageRunner,
+  "tests/running-member-reuse-browser-runner.ts",
   "tests/workspace-delete-browser-runner.ts",
   "tests/browser-navigation-browser-runner.ts",
   "tests/network-browser-runner.ts",
@@ -22,11 +23,11 @@ const runners = [
   "tests/threads-runtime-browser-runner.ts",
   "tests/link-browser-runner.ts",
   "tests/guest-watch-browser-runner.ts",
-  "tests/running-member-reuse-browser-runner.ts",
   "tests/stop-order-browser-runner.ts",
   "tests/wait-async-browser-runner.ts",
   "tests/process-start-browser-runner.ts",
   "tests/fast-exit-browser-runner.ts",
+  "tests/attachment-delivery-browser-runner.ts",
   "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
   gpuRunner,
@@ -34,6 +35,7 @@ const runners = [
 const splitEngines = new Set([
   "tests/process-recycling-browser-runner.ts",
   storageRunner,
+  "tests/running-member-reuse-browser-runner.ts",
   gpuRunner,
 ]);
 const fixedStoragePort = Number(process.env.STORAGE_TEST_PORT ?? 0) !== 0;
@@ -96,7 +98,7 @@ const serialRuntime: SuiteBatch[] = [
 const reporter: SuiteBatch[] = [
   { concurrency: 1, tasks: [{ runner: reporterControls, engines: ["--prepare"] }] },
   {
-    concurrency: 2,
+    concurrency: 3,
     tasks: [
       { runner: reporterControls, engines: ["chromium", "--prepared"] },
       { runner: reporterControls, engines: ["firefox", "--prepared"] },
@@ -127,11 +129,18 @@ function taskLabel(task: SuiteTask): string {
   return task.engines.length ? `${task.runner} ${task.engines.join(" ")}` : task.runner;
 }
 
+function taskEnv(runner: string): NodeJS.ProcessEnv {
+  if (runner === storageRunner || !fixedStoragePort) return process.env;
+  const env = { ...process.env };
+  delete env.STORAGE_TEST_PORT;
+  return env;
+}
+
 async function runSuiteTask(task: SuiteTask, failures: Error[]): Promise<void> {
   try {
     await runBrowserSuite([process.execPath, task.runner].concat(task.engines), {
       cwd: import.meta.dir + "/..",
-      env: process.env,
+      env: taskEnv(task.runner),
       signal: stopped.signal,
       timeoutMs:
         task.runner === storageRunner
