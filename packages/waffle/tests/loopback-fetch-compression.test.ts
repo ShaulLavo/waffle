@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { gzipSync, deflateSync, brotliCompressSync, zstdCompressSync } from "node:zlib";
 import {
   body,
@@ -11,7 +11,7 @@ import {
   response,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs(afterEach);
+const openPairs = loopbackFetchPairs(beforeEach, afterEach);
 
 function compressedResponse(encoding: string, bytes: Uint8Array) {
   const headers = encode(
@@ -21,7 +21,7 @@ function compressedResponse(encoding: string, bytes: Uint8Array) {
 }
 const text = "browser OS gzip response";
 test("shared Worker decodes loopback gzip application bytes", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -45,7 +45,7 @@ test.each([
   ["identity", encode(text)],
   ["gzip, br", brotliCompressSync(gzipSync(text))],
 ])("shared Worker decodes %s", async (encoding, bytes) => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const served = server.call({
     op: "respond",
     listener,
@@ -60,7 +60,7 @@ test.each([
 test.each(["gzip", "deflate", "br", "zstd", "unsupported"])(
   "bad %s fails after the head through the body contract",
   async (encoding) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const served = server.call({
       op: "respond",
       listener,
@@ -78,7 +78,7 @@ test.each(["gzip", "deflate", "br", "zstd", "unsupported"])(
 );
 
 test("already-decoded external body retains Content-Encoding without a second decode", async () => {
-  const { client } = await pair(
+  const { client } = await openPairs()(
     async () => new Response(text, { headers: { "content-encoding": "gzip" } }),
   );
   const id = await handle(client, {
@@ -90,7 +90,7 @@ test("already-decoded external body retains Content-Encoding without a second de
 });
 
 test("high-expansion gzip streams before EOF, stops at fetch credit and cancels its peer", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const plain = new Uint8Array(8 << 20).fill(65);
   const zipped = gzipSync(plain);
   const id = await handle(client, { op: "fetch", url });
@@ -115,7 +115,7 @@ test("high-expansion gzip streams before EOF, stops at fetch credit and cancels 
 });
 
 test("large decoded output finishes intact across many Fetch windows", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const plain = new Uint8Array((3 << 20) + 127).fill(66);
   const serving = server.call({
     op: "respond",
@@ -134,7 +134,7 @@ test("large decoded output finishes intact across many Fetch windows", async () 
 test.each([204, 304])(
   "status %s with Content-Encoding has no compressed body to decode",
   async (status) => {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const serving = server.call({
       op: "respond",
       listener,
@@ -148,7 +148,7 @@ test.each([204, 304])(
 );
 
 test("a redirect discards encoded bytes without decoding them", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const first = server.call({
     op: "respond",
     listener,
@@ -163,7 +163,7 @@ test("a redirect discards encoded bytes without decoding them", async () => {
 });
 
 test("HEAD preserves encoding headers without starting a decoder", async () => {
-  const { server, client, listener, url } = await pair();
+  const { server, client, listener, url } = await openPairs()();
   const serving = server.call({
     op: "respond",
     listener,
@@ -185,7 +185,7 @@ test("platform-unavailable codecs fail the body without an encoded fallback", as
   }
   globalThis.DecompressionStream = RestrictedDecoder;
   try {
-    const { server, client, listener, url } = await pair();
+    const { server, client, listener, url } = await openPairs()();
     const serving = server.call({
       op: "respond",
       listener,
