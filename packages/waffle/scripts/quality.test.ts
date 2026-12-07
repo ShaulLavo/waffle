@@ -922,6 +922,71 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     expect(closedExit).toBe(0);
     expect(readdirSync(tempRoot)).toEqual([]);
 
+    // A Writable whose first `_write` passes an error to its callback sets terminal state before
+    // emitting `error` on nextTick; replay must observe the error (no uncaught error) and reject.
+    const asyncWriteError = new Error("writable callback failed");
+    const erroredOut = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        callback(asyncWriteError);
+      },
+    });
+    const caughtWritableError = await captureError(
+      runQualitySteps({
+        cwd: packageRoot,
+        env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+        concurrency: 2,
+        stdout: erroredOut,
+        stderr: sink().stream,
+        steps: [
+          {
+            gate: "emit-err-1",
+            command: [process.execPath, "-e", 'console.log("err-1");'],
+            standardsNative: true,
+          },
+          {
+            gate: "emit-err-2",
+            command: [process.execPath, "-e", 'console.log("err-2");'],
+            standardsNative: true,
+          },
+        ],
+      }),
+    );
+    expect(caughtWritableError).toBe(asyncWriteError);
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    // Ending a backpressured Writable with `autoDestroy: false` emits `finish` without `close` or
+    // `drain`; replay must stop promptly without requiring abort.
+    const finishingOut = new Writable({
+      autoDestroy: false,
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        this.end();
+        setTimeout(callback, 10);
+      },
+    });
+    const finishExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+      concurrency: 2,
+      stdout: finishingOut,
+      stderr: sink().stream,
+      steps: [
+        {
+          gate: "emit-finish-1",
+          command: [process.execPath, "-e", 'process.stdout.write("1234567890");'],
+          standardsNative: true,
+        },
+        {
+          gate: "emit-finish-2",
+          command: [process.execPath, "-e", 'process.stdout.write("abcdefghij");'],
+          standardsNative: true,
+        },
+      ],
+    });
+    expect(finishExit).toBe(0);
+    expect(readdirSync(tempRoot)).toEqual([]);
+
     // A throwing replay writer must NOT trigger an unhandledRejection while a peer gate is running.
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {
@@ -969,7 +1034,9 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     expect(existsSync(peerDone)).toBe(true);
     expect(readdirSync(tempRoot)).toEqual([]);
 
-    // A stream callback exception (e.g. ENOSPC writing to spool) must stop and retire a noisy child promptly.
+    // A stream callback exception (e.g. ENOSPC writing to spool) must stop and retire a noisy child
+    // before the command deadline fires, preserving the original error.
+    let deadlineFired = false;
     const callbackError = new Error("simulated ENOSPC");
     const noisyChild = startOwned(
       [
@@ -981,6 +1048,9 @@ test("spool replay respects destination backpressure, verifies exact digest, and
         cwd: packageRoot,
         output: "pipe",
         timeoutMs: 15_000,
+        onDeadline: () => {
+          deadlineFired = true;
+        },
         onStdout: () => {
           throw callbackError;
         },
@@ -988,6 +1058,8 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     );
     const caughtCallback = await captureError(noisyChild.result);
     expect(caughtCallback).toBe(callbackError);
+    expect(deadlineFired).toBe(false);
+    expect(() => process.kill(noisyChild.pid, 0)).toThrow();
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

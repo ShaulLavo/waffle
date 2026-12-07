@@ -289,31 +289,112 @@ function isTerminalStream(target: WritableLike): boolean {
   return Boolean(target.destroyed || target.writableEnded || target.errored);
 }
 
+function isBrokenPipeError(error: unknown): boolean {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
+}
+
+function observePendingStreamError(
+  target: WritableLike,
+  existingError: unknown,
+  onError: (error: unknown) => void,
+  cleanup: () => void,
+): Promise<boolean> {
+  if (existingError !== undefined) {
+    cleanup();
+    if (isBrokenPipeError(existingError)) return Promise.resolve(false);
+    return Promise.reject(existingError);
+  }
+  const done = Promise.withResolvers<boolean>();
+  let settled = false;
+  const finish = (error: unknown): void => {
+    if (settled) return;
+    settled = true;
+    clearImmediate(fallback);
+    removeListener(target, "error", onDeferredError);
+    cleanup();
+    if (error === undefined || isBrokenPipeError(error)) {
+      done.resolve(false);
+      return;
+    }
+    done.reject(error);
+  };
+  const onDeferredError = (error: unknown): void => {
+    onError(error);
+    finish(error);
+  };
+  if (typeof target.once === "function") target.once("error", onDeferredError);
+  // `setImmediate` runs after Node/Bun's `nextTick` queue where Writable emits synchronous `_write` errors.
+  const fallback = setImmediate(() => finish(target.errored));
+  return done.promise;
+}
+
 async function writeWithBackpressure(
   target: WritableLike,
   chunk: Uint8Array,
   signal: AbortSignal,
 ): Promise<boolean> {
   if (signal.aborted || isTerminalStream(target)) return false;
-  if (target.write(chunk)) return true;
-  if (isTerminalStream(target)) return false;
-  if (typeof target.once !== "function") return true;
+  let caughtError: unknown;
+  let sawError = false;
+  const recordError = (error: unknown): void => {
+    if (sawError) return;
+    sawError = true;
+    caughtError = error;
+  };
+  const hasEvents = typeof target.once === "function";
+  if (hasEvents) target.once!("error", recordError);
+  let ok: boolean;
+  try {
+    ok = target.write(chunk);
+  } catch (error) {
+    if (hasEvents) removeListener(target, "error", recordError);
+    throw error;
+  }
+  const removeError = (): void => {
+    if (hasEvents) removeListener(target, "error", recordError);
+  };
+  if (sawError || target.errored) {
+    return observePendingStreamError(
+      target,
+      sawError ? caughtError : undefined,
+      recordError,
+      removeError,
+    );
+  }
+  if (ok) {
+    removeError();
+    return !isTerminalStream(target);
+  }
+  if (isTerminalStream(target)) {
+    removeError();
+    return false;
+  }
+  if (!hasEvents) return true;
   const ready = Promise.withResolvers<boolean>();
-  const finish = (canContinue: boolean): void => {
+  const finish = (canContinue: boolean, error?: unknown): void => {
     removeListener(target, "drain", onDrain);
     removeListener(target, "close", onStop);
-    removeListener(target, "error", onStop);
+    removeListener(target, "finish", onStop);
+    removeListener(target, "error", onAsyncError);
+    removeError();
     signal.removeEventListener("abort", onStop);
+    if (error !== undefined && !isBrokenPipeError(error)) {
+      ready.reject(error);
+      return;
+    }
     ready.resolve(canContinue);
   };
   const onDrain = (): void => finish(true);
   const onStop = (): void => finish(false);
-  target.once("drain", onDrain);
-  target.once("close", onStop);
-  target.once("error", onStop);
+  const onAsyncError = (error: unknown): void => finish(false, error);
+  target.once!("drain", onDrain);
+  target.once!("close", onStop);
+  target.once!("finish", onStop);
+  target.once!("error", onAsyncError);
   signal.addEventListener("abort", onStop, { once: true });
   if (signal.aborted || isTerminalStream(target)) {
-    finish(false);
+    finish(false, target.errored);
   }
   return ready.promise;
 }
