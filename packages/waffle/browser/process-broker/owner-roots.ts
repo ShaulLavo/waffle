@@ -11,6 +11,7 @@ import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import {
   ownerAttachmentPort,
+  workerProcessDirectoryId,
   workerProcessState,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
@@ -18,10 +19,17 @@ import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
-import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
+import {
+  ProcessOwnerHost,
+  type OwnerSignalNotice,
+  type OwnerSignalResult,
+  type ProcessOwnerChannel,
+} from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
+import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
+import { registerTerminalSignalDelivery } from "../terminal/state.js";
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
 type HostOwnerChannel = ProcessOwnerChannel;
@@ -53,6 +61,17 @@ export interface OwnerRootsHost {
     request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void>;
+  /** Reconcile host revocation and observation after an owner-delivered signal. */
+  signalNotice(
+    directoryId: string | undefined,
+    pids: readonly number[],
+    fatalPids: readonly number[],
+    signal: number,
+  ): void;
+  /** Transport for `pid`, if admitted. */
+  transportFor(pid: number): WorkerProcessTransport | undefined;
+  /** Revoke host resources and wake waiters for a fatally signaled process. */
+  revokeFatal(pid: number, directoryId: string): void;
   report(error: unknown): void;
   /** Tear the process layer down completely, as runtime disposal does. */
   dispose(): Promise<void>;
@@ -72,8 +91,10 @@ export class OwnerRoots {
       readonly key: number;
       readonly template: FilesystemIdentity;
       readonly transport: WorkerProcessTransport;
+      readonly unregisterTerminalSignals: () => void;
     }
   >();
+  private readonly rootKeyToPid = new Map<number, number>();
   private readonly templates = new Map<number, FilesystemIdentity>();
   /** Roots awaiting an enrollment sweep after the owner stops and its authority lane fences. */
   private readonly pendingSweeps = new Map<
@@ -143,6 +164,7 @@ export class OwnerRoots {
       kernelStopped: () => this.sweepPending(),
       ownerStopped: () => this.sweepPending(),
       launch: (payload) => this.receipts.receive(payload),
+      signalNotice: (notice) => this.handleSignalNotice(notice),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
@@ -154,6 +176,58 @@ export class OwnerRoots {
   /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
   rootKey(rootPid: number): number | undefined {
     return this.roots.get(rootPid)?.key;
+  }
+
+  async commitExec(pid: number, generation: number): Promise<number> {
+    const transport = this.broker.transportFor(pid);
+    if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone");
+    const root = this.roots.get(workerProcessState(transport).rootPid);
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
+    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation);
+    if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport));
+    return fatal;
+  }
+
+  signalPid(rootPid: number, pid: number, signal: number): Promise<OwnerSignalResult> {
+    const root = this.roots.get(rootPid);
+    if (!root)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
+    return this.host.signalPid(root.key, pid, signal);
+  }
+
+  signalJob(rootPid: number, job: number, signal: number): Promise<OwnerSignalResult> {
+    const root = this.roots.get(rootPid);
+    if (!root)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
+    return this.host.signalJob(root.key, job, signal);
+  }
+
+  private async deliverTerminalSignal(
+    rootPid: number,
+    targets: readonly OwnerSignalTarget[],
+    signal: number,
+  ): Promise<void> {
+    const root = this.roots.get(rootPid);
+    if (!root || this.failure !== undefined || this.broker.suspended()) return;
+    const result = await this.host.signalTargets(root.key, targets, signal);
+    this.broker.signalNotice(
+      workerProcessDirectoryId(root.transport),
+      result.pids,
+      result.fatalPids,
+      signal,
+    );
+  }
+
+  private handleSignalNotice(notice: OwnerSignalNotice): void {
+    const rootPid = this.rootKeyToPid.get(notice.root);
+    if (rootPid === undefined) return;
+    const root = this.roots.get(rootPid);
+    this.broker.signalNotice(
+      root ? workerProcessDirectoryId(root.transport) : undefined,
+      notice.pids,
+      notice.fatalPids,
+      notice.signal,
+    );
   }
 
   /** A canonical attach under a root the owner serves reaches that root's directory. */
@@ -265,7 +339,12 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
-    this.roots.set(transport.pid, { key, template, transport });
+    const unregisterTerminalSignals = registerTerminalSignalDelivery(
+      transport.directory,
+      (targets, signal) => this.deliverTerminalSignal(transport.pid, targets, signal),
+    );
+    this.roots.set(transport.pid, { key, template, transport, unregisterTerminalSignals });
+    this.rootKeyToPid.set(key, transport.pid);
     this.templates.set(key, template);
   }
 
@@ -339,7 +418,9 @@ export class OwnerRoots {
     const image = this.images.get(pid);
     this.images.delete(pid);
     this.roots.delete(pid);
+    this.rootKeyToPid.delete(root.key);
     this.templates.delete(root.key);
+    root.unregisterTerminalSignals();
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);

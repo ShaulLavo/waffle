@@ -67,7 +67,8 @@ function fixture() {
                 .snapshot()
                 .find((row) => row.pid === Number(context.request.argv[2]));
               if (!target || !context.signals) throw new Error("Missing granted target");
-              deliveries.push(context.signals.send(target.pid, 15));
+              deliveries.push(await context.signals.send(target.pid, 15));
+              entered.get("delivered")?.resolve();
             }
             await hold.promise;
             return 0;
@@ -107,7 +108,9 @@ test("the actual root controller grants an installed package real sibling TERM d
   await owner.programs.onDemand(f.pkg.pick("target", "control"));
   const shell = await commandShell(owner, cleanup, { signalDelegation: { packages: [f.pkg] } });
   const target = await shell.spawn("/target");
+  const delivered = f.gate("delivered");
   const control = await shell.spawn("/alias", ["control", "term", String(target.pid)]);
+  await delivered;
   const context = f.contexts.get(control.pid)!;
   expect(context.signals).not.toBeNull();
   expect(shell.supervisor.canSignal(control.pid, target.pid)).toBe(false);
@@ -116,10 +119,10 @@ test("the actual root controller grants an installed package real sibling TERM d
   const send = context.signals!.send;
   expect(f.deliveries).toEqual(["sent"]);
   expect(await target.collect()).toMatchObject({ kind: "signaled", code: 15 });
-  expect(send(target.pid, 15)).toBe("missing");
+  expect(await send(target.pid, 15)).toBe("missing");
   f.hold.resolve();
   await control.collect();
-  expect(send(target.pid, 15)).toBe("revoked");
+  expect(await send(target.pid, 15)).toBe("revoked");
 });
 
 test("delegation defaults to absent and definitions must explicitly request it", async () => {
@@ -178,16 +181,16 @@ test("grants deny the root, cross-root and forged targets, and validate current 
   const control = await shell.spawn("/control");
   const context = f.contexts.get(control.pid)!;
   const grant = context.signals!;
-  expect(grant.send(target.pid, 15)).toBe("denied");
-  expect(grant.send(shell.root, 15)).toBe("denied");
-  expect(Reflect.apply(grant.send, { anchor: other.root, pid: target.pid }, [target.pid, 15])).toBe(
-    "denied",
-  );
-  expect(Reflect.apply(grant.send, undefined, [{ pid: target.pid, rootPid: shell.root }, 15])).toBe(
-    "missing",
-  );
+  expect(await grant.send(target.pid, 15)).toBe("denied");
+  expect(await grant.send(shell.root, 15)).toBe("denied");
+  expect(
+    await Reflect.apply(grant.send, { anchor: other.root, pid: target.pid }, [target.pid, 15]),
+  ).toBe("denied");
+  expect(
+    await Reflect.apply(grant.send, undefined, [{ pid: target.pid, rootPid: shell.root }, 15]),
+  ).toBe("missing");
   for (const signal of [0, 19, 32, 65])
-    expect(() => grant.send(target.pid, signal)).toThrow(ProcessError);
+    await expect(grant.send(target.pid, signal)).rejects.toThrow(ProcessError);
   expect(other.supervisor.get(target.pid)?.result).toBeNull();
   expect(shell.supervisor.get(shell.root)?.result).toBeNull();
   expect(context.processes.snapshot().map((row) => row.pid)).toEqual([control.pid]);
@@ -195,8 +198,8 @@ test("grants deny the root, cross-root and forged targets, and validate current 
   await target.collect();
   f.hold.resolve();
   await control.collect();
-  expect(grant.send(target.pid, 15)).toBe("revoked");
-  expect(() => grant.send(target.pid, 0)).toThrow(ProcessError);
+  expect(await grant.send(target.pid, 15)).toBe("revoked");
+  await expect(grant.send(target.pid, 0)).rejects.toThrow(ProcessError);
 });
 
 test("removal revokes retained grants synchronously while the callback still owns its task", async () => {
@@ -208,7 +211,7 @@ test("removal revokes retained grants synchronously while the callback still own
   const control = await shell.spawn("/control");
   const context = f.contexts.get(control.pid)!;
   const remove = owner.programs.get("control")!.remove();
-  expect(context.signals!.send(target.pid, 15)).toBe("revoked");
+  expect(await context.signals!.send(target.pid, 15)).toBe("revoked");
   expect(() => context.processes.snapshot()).toThrow(CommandStdioError);
   expect(shell.supervisor.get(target.pid)?.result).toBeNull();
   await shell.service.kill(target.pid, 15);
@@ -226,10 +229,10 @@ test("root exit and runtime disposal revoke grants without mutating the guest po
   const control = await shell.spawn("/control");
   const context = f.contexts.get(control.pid)!;
   await shell.service.rootExit(shell.root, 0);
-  expect(context.signals!.send(control.pid, 15)).toBe("revoked");
+  expect(await context.signals!.send(control.pid, 15)).toBe("revoked");
   expect(() => context.processes.snapshot()).toThrow(CommandStdioError);
   const disposal = owner.dispose();
-  expect(context.signals!.send(control.pid, 15)).toBe("revoked");
+  expect(await context.signals!.send(control.pid, 15)).toBe("revoked");
   f.hold.resolve();
   await control.exit;
   await disposal;

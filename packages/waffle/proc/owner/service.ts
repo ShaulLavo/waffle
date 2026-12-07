@@ -18,9 +18,19 @@ import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
 import { OwnerDoorbell } from "./doorbell.js";
 import { WakeTick } from "./wake.js";
 import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js";
-import { decodeOwnerRequest } from "./request-codec.js";
+import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js";
 import { OwnerPipeDirectory } from "./pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
+import {
+  serveExecCommit,
+  serveGuestKillJob,
+  serveGuestKillPid,
+  servePageSignalJob,
+  servePageSignalPid,
+  servePageSignalTargets,
+  type GuestSignalOutcome,
+  type OwnerSignalTarget,
+} from "./signals.js";
 import {
   serveSpawn,
   type OwnerImage,
@@ -49,8 +59,45 @@ export type OwnerControlMessage =
       readonly identity: SharedArrayBuffer;
       readonly pipeRegistry: PipePublicationRegistryHandle;
       readonly vfsAllocator: SharedArrayBuffer;
+      /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
+      readonly acknowledgeSignals?: boolean;
     }
   | { readonly type: "release-root"; readonly key: number }
+  /** Irrevocable exec-commit for a fenced generation: runs the mask-aware signal reset. */
+  | {
+      readonly type: "exec-commit";
+      readonly id: number;
+      readonly root: number;
+      readonly slot: number;
+      readonly pid: number;
+      readonly generation: number;
+    }
+  /** Page PID signal delivery serialized on the owner. */
+  | {
+      readonly type: "signal-pid";
+      readonly id: number;
+      readonly root: number;
+      readonly pid: number;
+      readonly signal: number;
+    }
+  /** Page job-wide signal delivery (including SIGKILL) serialized on the owner. */
+  | {
+      readonly type: "signal-job";
+      readonly id: number;
+      readonly root: number;
+      readonly job: number;
+      readonly signal: number;
+    }
+  /** Page captured-target signal fanout (e.g. terminal SIGWINCH) serialized on the owner. */
+  | {
+      readonly type: "signal-targets";
+      readonly id: number;
+      readonly root: number;
+      readonly targets: readonly OwnerSignalTarget[];
+      readonly signal: number;
+    }
+  /** Page completed synchronous host revocation for a guest `signal-notice` carrying `ack`. */
+  | { readonly type: "signal-ack"; readonly id: number }
   /** The page's canonical attach point created a controller for this pipe under `root`. */
   | { readonly type: "pipe-register"; readonly root: number; readonly pipe: PipeSharedHandle }
   /** The page's canonical attach point retired this pipe. */
@@ -106,7 +153,35 @@ export type OwnerPageMessage =
   | { readonly type: "pipe-retired"; readonly root: number; readonly id: string }
   | { readonly type: "fault"; readonly message: string }
   /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
-  | { readonly type: "kernel-released" };
+  | { readonly type: "kernel-released" }
+  /** Reply to `exec-commit`. */
+  | {
+      readonly type: "exec-committed";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly fatal: number;
+      readonly errno?: number;
+    }
+  /** Reply to `signal-pid`, `signal-job`, or `signal-targets`. */
+  | {
+      readonly type: "signal-result";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly found: boolean;
+      readonly delivered: boolean;
+      readonly pids: readonly number[];
+      readonly fatalPids: readonly number[];
+      readonly errno?: number;
+    }
+  /** Observation and host-revocation notice for a guest lane signal request. */
+  | {
+      readonly type: "signal-notice";
+      readonly root: number;
+      readonly pids: readonly number[];
+      readonly fatalPids: readonly number[];
+      readonly signal: number;
+      readonly ack?: number;
+    };
 
 export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void;
@@ -127,6 +202,9 @@ export class ProcessOwnerService {
   private readonly releasedRoots = new Set<number>();
   /** Pipe notices the page dispatched, per registered image; deleted with its retirement. */
   private readonly received = new Map<number, number>();
+  /** Pending page host-revocation acknowledgements for fatal guest signal notices. */
+  private readonly signalAcks = new Map<number, { readonly root: number; resolve(): void }>();
+  private nextSignalAck = 1;
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
   private doorbell?: OwnerDoorbell;
@@ -153,6 +231,7 @@ export class ProcessOwnerService {
   stop(): void {
     this.doorbell?.stop();
     this.tick.stop();
+    this.releaseAllSignalAcks();
   }
 
   handle(message: OwnerControlMessage): void {
@@ -186,10 +265,32 @@ export class ProcessOwnerService {
           pipeRegistry: message.pipeRegistry,
           pipeDirectory: new OwnerPipeDirectory(),
           vfsAllocator: message.vfsAllocator,
+          ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
         });
         return;
       case "release-root":
         this.releaseRoot(message.key);
+        return;
+      case "exec-commit":
+        this.handleExecCommit(message);
+        return;
+      case "signal-pid":
+        this.handlePageSignal(message.id, message.root, (root) =>
+          servePageSignalPid(root, message.pid, message.signal),
+        );
+        return;
+      case "signal-job":
+        this.handlePageSignal(message.id, message.root, (root) =>
+          servePageSignalJob(root, message.job, message.signal),
+        );
+        return;
+      case "signal-targets":
+        this.handlePageSignal(message.id, message.root, (root) =>
+          servePageSignalTargets(root, message.targets, message.signal),
+        );
+        return;
+      case "signal-ack":
+        this.acknowledgeSignal(message.id);
         return;
       case "image":
         this.register(message);
@@ -268,7 +369,109 @@ export class ProcessOwnerService {
     this.roots.get(key)?.pipeDirectory.clear();
     this.roots.delete(key);
     this.releasedRoots.add(key);
+    this.releaseRootSignalAcks(key);
     this.rootUnreferenced(key);
+  }
+
+  private acknowledgeSignal(id: number): void {
+    const pending = this.signalAcks.get(id);
+    if (!pending) return;
+    this.signalAcks.delete(id);
+    pending.resolve();
+  }
+
+  private releaseRootSignalAcks(root: number): void {
+    for (const [id, pending] of Array.from(this.signalAcks)) {
+      if (pending.root !== root) continue;
+      this.signalAcks.delete(id);
+      pending.resolve();
+    }
+  }
+
+  private releaseAllSignalAcks(): void {
+    for (const pending of Array.from(this.signalAcks.values())) pending.resolve();
+    this.signalAcks.clear();
+  }
+
+  private handleExecCommit(message: Extract<OwnerControlMessage, { type: "exec-commit" }>): void {
+    const root = this.roots.get(message.root);
+    if (!root) {
+      this.page.postMessage({
+        type: "exec-committed",
+        id: message.id,
+        ok: false,
+        fatal: 0,
+        errno: ProcessErrno.SRCH,
+      });
+      return;
+    }
+    try {
+      const outcome = serveExecCommit(root, message.slot, message.pid, message.generation);
+      this.page.postMessage({
+        type: "exec-committed",
+        id: message.id,
+        ok: outcome.ok,
+        fatal: outcome.fatal,
+        ...(outcome.errno === undefined ? {} : { errno: outcome.errno }),
+      });
+    } catch (error) {
+      this.page.postMessage({
+        type: "exec-committed",
+        id: message.id,
+        ok: false,
+        fatal: 0,
+        errno: spawnError(error).errno,
+      });
+    }
+  }
+
+  private handlePageSignal(
+    id: number,
+    rootKey: number,
+    run: (root: OwnerRoot) => {
+      readonly found: boolean;
+      readonly delivered: boolean;
+      readonly pids: readonly number[];
+      readonly fatalPids: readonly number[];
+    },
+  ): void {
+    const root = this.roots.get(rootKey);
+    if (!root) {
+      this.page.postMessage({
+        type: "signal-result",
+        id,
+        ok: false,
+        found: false,
+        delivered: false,
+        pids: [],
+        fatalPids: [],
+        errno: ProcessErrno.SRCH,
+      });
+      return;
+    }
+    try {
+      const outcome = run(root);
+      this.page.postMessage({
+        type: "signal-result",
+        id,
+        ok: true,
+        found: outcome.found,
+        delivered: outcome.delivered,
+        pids: outcome.pids,
+        fatalPids: outcome.fatalPids,
+      });
+    } catch (error) {
+      this.page.postMessage({
+        type: "signal-result",
+        id,
+        ok: false,
+        found: false,
+        delivered: false,
+        pids: [],
+        fatalPids: [],
+        errno: spawnError(error).errno,
+      });
+    }
   }
 
   private rootUnreferenced(key: number): void {
@@ -305,21 +508,79 @@ export class ProcessOwnerService {
     const lane = image.lane;
     const id = copy.id;
     let result: number;
+    let emitRefused = true;
     try {
       if (this.faulted || !this.live(image.root))
         throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
-      if ("errno" in copy) throw new ProcessError(copy.errno, "spawn request body is invalid");
-      result = await this.claimedSpawn(image, lane, id, decodeOwnerRequest(copy.body));
+      if ("errno" in copy) throw new ProcessError(copy.errno, "request body is invalid");
+      const frame = decodeOwnerRequestFrame(copy.body);
+      switch (frame.kind) {
+        case OwnerRequestKind.SPAWN:
+          result = await this.claimedSpawn(image, lane, id, frame.body);
+          break;
+        case OwnerRequestKind.KILL_PID:
+          emitRefused = false;
+          result = await this.claimedSignal(image, () =>
+            serveGuestKillPid(image, frame.pid, frame.signal),
+          );
+          break;
+        case OwnerRequestKind.KILL_JOB:
+          emitRefused = false;
+          result = await this.claimedSignal(image, () =>
+            serveGuestKillJob(image, frame.job, frame.signal),
+          );
+          break;
+        default:
+          throw new ProcessError(ProcessErrno.INVAL, "unknown owner request kind");
+      }
     } catch (error) {
       // A fault ends the turn with no disposition: the page drops the dead owner's messages.
       if (error instanceof OwnerFaulted) return;
       result = -spawnError(error).errno;
     }
     if (this.faulted) return;
-    // Every claimed request gets one disposition before DONE: a payload, or this refusal.
-    if (result < 0) this.page.postMessage({ type: "refused", key: image.key, id });
+    // Every claimed spawn (or undecodable frame that may have posted an attachment) gets one
+    // disposition before DONE: a payload, or this refusal. Non-attachment ops emit neither.
+    if (emitRefused && result < 0) this.page.postMessage({ type: "refused", key: image.key, id });
     lane.complete(id, result);
     wakeDirectory(image.handle.directory);
+  }
+
+  private async claimedSignal(image: OwnerImage, run: () => GuestSignalOutcome): Promise<number> {
+    const outcome = run();
+    if (outcome.pids.length === 0) return 0;
+    const waitAck = image.root.acknowledgeSignals === true && outcome.fatalPids.length > 0;
+    if (!waitAck) {
+      this.postSignalNotice(image.root.key, outcome);
+      return 0;
+    }
+    const ack = this.nextSignalAck++;
+    const acknowledged = Promise.withResolvers<void>();
+    this.signalAcks.set(ack, { root: image.root.key, resolve: acknowledged.resolve });
+    try {
+      this.postSignalNotice(image.root.key, outcome, ack);
+    } catch (error) {
+      this.signalAcks.delete(ack);
+      throw error;
+    }
+    await acknowledged.promise;
+    return 0;
+  }
+
+  private postSignalNotice(root: number, outcome: GuestSignalOutcome, ack?: number): void {
+    try {
+      this.page.postMessage({
+        type: "signal-notice",
+        root,
+        pids: outcome.pids,
+        fatalPids: outcome.fatalPids,
+        signal: outcome.signal,
+        ...(ack === undefined ? {} : { ack }),
+      });
+    } catch (error) {
+      this.faultOwner(error);
+      throw new OwnerFaulted();
+    }
   }
 
   /**
@@ -358,13 +619,18 @@ export class ProcessOwnerService {
     try {
       this.page.postMessage({ type: "launch", payload });
     } catch (error) {
-      this.faulted = true;
-      this.doorbell?.stop();
-      this.tick.stop();
-      this.fence.changed();
-      this.reportFault(error);
+      this.faultOwner(error);
       throw error;
     }
+  }
+
+  private faultOwner(error: unknown): void {
+    this.faulted = true;
+    this.doorbell?.stop();
+    this.tick.stop();
+    this.fence.changed();
+    this.releaseAllSignalAcks();
+    this.reportFault(error);
   }
 
   /** Drop the lane, then tell the page once no call holds it: the page then frees its charge. */

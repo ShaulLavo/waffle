@@ -104,6 +104,12 @@ export interface SupervisorOptions extends ProcessRetirementOptions {
     generation: number,
     resolved: ResolvedExecutable,
   ): { rollback(): void } | undefined;
+  /** Owner-serialized exec-commit for a fenced generation; resolves to fatal signal or 0. */
+  commitExec?(pid: number, generation: number): Promise<number>;
+  /** Owner-serialized catchable signal delivery for a managed directory-backed process. */
+  deliverSignal?(pid: number, signal: number): void;
+  /** Owner-serialized job-wide signal delivery (including SIGKILL) for a directory-backed job. */
+  deliverJobSignal?(jobId: number, signal: number): void;
   replacementFailed?(pid: number, error: unknown): void;
   staleImage?(pid: number, generation: number): void;
   /** Cleanup failures are diagnostics, never a reason to leave peers blocked or skip teardown. */
@@ -1128,9 +1134,9 @@ export class ProcessSupervisor {
       // their row; later intents cannot pass their final image-admission check.
       if (this.retirement.hasProcessSibling(record.pid))
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
-      const signal = resetImageSignals(record.signalState, record.interrupt);
-      // The reset commits the exec: a later cancellation must not reopen source admission.
+      // Irrevocable: once exec-commit begins, cancellation must not reopen source admission.
       replacement.admission = undefined;
+      const signal = await this.commitExecSignals(record, replacement.image.generation);
       if (signal) this.defaultSignal(record.pid, signal);
       active();
       replacement.image.phase = "retiring";
@@ -1139,6 +1145,17 @@ export class ProcessSupervisor {
     } catch (error) {
       await replacement.cancel(error);
       this.adoptReplacementOutcome(record);
+    }
+  }
+  private async commitExecSignals(record: ProcessRecord, generation: number): Promise<number> {
+    if (!this.options.commitExec)
+      return resetImageSignals(record.signalState, record.interrupt, record);
+    try {
+      return await this.options.commitExec(record.pid, generation);
+    } catch (error) {
+      // Lost acknowledgement: keep the image fence closed and end the process via SIGKILL.
+      if (!readOutcome(record.outcome)) this.recordKill(record);
+      throw error;
     }
   }
   private adoptReplacementOutcome(record: ProcessRecord): void {
@@ -1313,11 +1330,17 @@ export class ProcessSupervisor {
       return;
     }
     if (record.result) return;
+    if (
+      sig !== Signal.SIGKILL &&
+      record.outcome instanceof OutcomeCell &&
+      this.options.deliverSignal
+    )
+      return this.options.deliverSignal(pid, sig);
     this.recordSignal(record, sig);
     if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
       this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
   }
-  /** Observe a request already published by a synchronous guest stub. Never redeliver a
+  /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
    */
   observeSignal(pid: number, signal: number): void {
@@ -1325,17 +1348,20 @@ export class ProcessSupervisor {
     const record = this.table.require(pid);
     if (record.result) return;
     const requested = controlLoad(record.requestedSignal, 0);
-    if (requested === Signal.SIGKILL) this.recordSignal(record, Signal.SIGKILL);
+    if (requested === Signal.SIGKILL) this.recordKill(record);
     else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
     if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
       this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
   }
+  private recordKill(record: ProcessRecord): void {
+    this.recordSignal(record, Signal.SIGKILL);
+  }
+  /** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
   private recordSignal(record: ProcessRecord, signal: number): void {
     if (record.result) return;
     const delivery = requestSignal(record, signal);
-    if (delivery.action === "default" || delivery.action === "handled") {
+    if (delivery.action === "default" || delivery.action === "handled")
       record.signal = controlLoad(record.requestedSignal, 0);
-    }
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
       record.signal = Signal.SIGKILL;
   }
@@ -1370,34 +1396,30 @@ export class ProcessSupervisor {
     }
     // New background jobs are independent, even when their parent belongs to this job.
     const targets = Array.from(job.members, (pid) => this.table.require(pid));
-    // Record every target before callbacks: a dying process cannot spawn through an as-yet
-    // unmarked sibling, or replace that sibling's SIGKILL with a handled exit.
-    for (const record of targets) {
-      try {
-        this.recordSignal(record, sig);
-      } catch (error) {
-        if (
-          !(error instanceof ProcessError) ||
-          (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-        )
-          throw error;
-      }
+    const directoryBacked =
+      job.shared || targets.some((record) => record.outcome instanceof OutcomeCell);
+    if (!this.disposed && directoryBacked && this.options.deliverJobSignal)
+      return this.options.deliverJobSignal(jobId, sig);
+    for (const record of targets) this.recordJobTarget(record, sig);
+    for (const record of targets) this.finishJobTarget(record);
+  }
+  private recordJobTarget(record: ProcessRecord, signal: number): void {
+    try {
+      this.recordSignal(record, signal);
+    } catch (error) {
+      if (!isMissingRecordError(error)) throw error;
     }
-    for (const record of targets) {
-      try {
-        if (
-          this.table.get(record.pid) === record &&
-          (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-        ) {
-          this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
-        }
-      } catch (error) {
-        if (
-          !(error instanceof ProcessError) ||
-          (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-        )
-          throw error;
+  }
+  private finishJobTarget(record: ProcessRecord): void {
+    try {
+      if (
+        this.table.get(record.pid) === record &&
+        (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
+      ) {
+        this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
       }
+    } catch (error) {
+      if (!isMissingRecordError(error)) throw error;
     }
   }
   /** Observation for readiness polling; only wait/reap consumes a child. */
@@ -1494,7 +1516,7 @@ export class ProcessSupervisor {
       (job) => job.jobLifetime === "caller-fatal",
     );
     const drained = retained ? records.map((record) => this.waitRecordRetirement(record)) : [];
-    for (const record of records) this.recordSignal(record, Signal.SIGKILL);
+    for (const record of records) this.recordKill(record);
     for (const record of records) {
       if (this.table.get(record.pid) === record) {
         this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
@@ -1551,4 +1573,11 @@ export class ProcessSupervisor {
       /* diagnostics must not break teardown */
     }
   }
+}
+
+function isMissingRecordError(error: unknown): boolean {
+  return (
+    error instanceof ProcessError &&
+    (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
+  );
 }

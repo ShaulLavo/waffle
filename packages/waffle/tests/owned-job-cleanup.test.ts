@@ -832,8 +832,8 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
 for (const fatal of [false, true])
   test(`actual blocked worker CLEANUP is notified by retirement and preserves fatal/handled signals (fatal=${fatal})`, async () => {
     const { f, fence, physical, job } = await sharedRetirementFixture();
-    f.root.killJob(job, 9);
-    await f.broker.handle(f.messages.shift()!, f.root.pid);
+    await f.root.killJobAsync(job, 9);
+    f.broker.pump();
     setSignalDisposition(f.root.signals.signalState, 15, 2, f.root.signals.interrupt);
     requestSignal(f.root.signals, 15);
     const worker = cleanupWorker(f, job);

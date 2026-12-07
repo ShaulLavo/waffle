@@ -62,6 +62,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/signals.ts":
+    "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",

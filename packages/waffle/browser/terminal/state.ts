@@ -2,7 +2,6 @@ import type { TerminalInputObservation } from "../terminal-input.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import { directoryProcesses, directoryState, isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { requestSignal } from "../../proc/signals.js";
 import { enterTerminalSection, leaveTerminalSection } from "../../proc/terminal-lifetime.js";
 import {
   terminalPolicyActive,
@@ -110,6 +109,32 @@ export const PENDING = 1,
   REMOVED = 3;
 const pageOwner = -9223372036854775808n;
 const turns = new WeakMapConstructor<TerminalTurn, Session>();
+
+export interface TerminalSignalTarget {
+  readonly slot: number;
+  readonly pid: number;
+}
+export type TerminalSignalDelivery = (
+  targets: readonly TerminalSignalTarget[],
+  signal: number,
+) => void | Promise<void>;
+
+const directorySignals = new WeakMapConstructor<
+  SharedArrayBuffer,
+  TerminalSignalDelivery | undefined
+>();
+
+/** Bind page-side terminal SIGWINCH fanout for `directory` to its process owner. */
+export function registerTerminalSignalDelivery(
+  directory: SharedArrayBuffer,
+  deliver: TerminalSignalDelivery,
+): () => void {
+  weakMapSet(directorySignals, directory, deliver);
+  return () => {
+    if (weakMapGet(directorySignals, directory) === deliver)
+      weakMapSet(directorySignals, directory, undefined);
+  };
+}
 
 export type ProcessState = ReturnType<typeof workerProcessState>;
 interface IdentityRecord extends TerminalIdentity {
@@ -327,6 +352,7 @@ function syncControlResult<T>(result: TerminalResult<T>): TerminalResult<T> {
 
 export class Session {
   private dirty = false;
+  private pendingWinch?: TerminalSignalTarget[];
   readonly words: Int32Array;
   readonly gate: BigInt64Array;
   readonly wake: Int32Array;
@@ -387,13 +413,20 @@ export class Session {
       return done(error("PROCESS_GONE"));
     }
     if (activeControl) return done(this.reenter(owner, operation));
-    if (typeof owner === "bigint") return this.lock(owner, operation);
+    if (typeof owner === "bigint") {
+      const result = this.lock(owner, operation);
+      this.flushSignals();
+      return result;
+    }
     if (!enterTerminalSection(owner)) return done(error("CANCELED"));
+    let result: ControlAttempt<T>;
     try {
-      return this.lock(BigIntConstructor(owner.pid), operation);
+      result = this.lock(BigIntConstructor(owner.pid), operation);
     } finally {
       leaveTerminalSection(owner, this.identity.directory);
     }
+    this.flushSignals();
+    return result;
   }
   private reenter<T>(
     owner: ProcessState | typeof pageOwner,
@@ -624,6 +657,7 @@ export class Session {
     this.close();
     return error("CLOSED");
   }
+  /** Capture selected member identities inside the terminal turn; delivery runs after unlock. */
   signalSelected(): void {
     const frame = activeControl;
     if (frame?.session.identity.buffer === this.identity.buffer && frame.state === "executing") {
@@ -633,13 +667,28 @@ export class Session {
     const selected = this.get(H.selected) - 1;
     if (selected < 0) return;
     for (let slot = 0; slot < TERMINAL_SESSION_LIMITS.memberships; slot++)
-      this.signalMember(slot, selected);
+      this.captureMember(slot, selected);
   }
-  private signalMember(slot: number, selected: number): void {
+  private captureMember(slot: number, selected: number): void {
     const row = MEMBERS + slot * 16;
     if (this.get(row + 1) !== BOUND || this.get(row + 2) !== selected) return;
-    const state = alive(this.identity, this.get(row + 4), this.get(row + 5));
-    if (state) requestSignal(state.signals, Signal.SIGWINCH);
+    const memberSlot = this.get(row + 4);
+    const memberPid = this.get(row + 5);
+    if (!alive(this.identity, memberSlot, memberPid)) return;
+    const targets = (this.pendingWinch ??= []);
+    targets[targets.length] = { slot: memberSlot, pid: memberPid };
+  }
+  /** Deliver captured SIGWINCH targets outside the terminal gate through the process owner. */
+  flushSignals(): Promise<void> | undefined {
+    const targets = this.pendingWinch;
+    this.pendingWinch = undefined;
+    if (!targets?.length) return undefined;
+    const deliver = weakMapGet(directorySignals, this.identity.directory);
+    if (!deliver) return undefined;
+    const pending = deliver(targets, Signal.SIGWINCH);
+    if (!isInstance(pending, PromiseConstructor)) return undefined;
+    observeRejectedPromise(pending);
+    return pending;
   }
 }
 

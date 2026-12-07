@@ -13,6 +13,7 @@ import {
   type OwnerControlMessage,
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
+import type { OwnerSignalTarget } from "../proc/owner/signals.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import type {
@@ -70,6 +71,8 @@ export interface OwnerHarnessOptions {
    * `pipeForward`. The default broker forwards already.
    */
   readonly pipes?: WorkerPipeBroker;
+  /** Optional observer for owner-emitted signal notices (e.g. pipe/host revocation checks). */
+  readonly onSignalNotice?: (notice: Extract<OwnerPageMessage, { type: "signal-notice" }>) => void;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -156,6 +159,10 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     postMessage(message: OwnerPageMessage) {
       if (message.type === "fault") errors.push(new Error(message.message));
       if (message.type === "refused") joins.refused(message.key, message.id);
+      if (message.type === "signal-notice") {
+        options.onSignalNotice?.(message);
+        if (message.ack !== undefined) send({ type: "signal-ack", id: message.ack });
+      }
       if (message.type === "image-settled") {
         retired.push(message.key);
         // The owner's channel is FIFO: a held payload reaches the page before this settles.
@@ -267,7 +274,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     return processOwner;
   }
 
+  let nextControlId = 1;
   return {
+    /** Deliver captured terminal targets (e.g. SIGWINCH) through the process owner. */
+    signalTargets(targets: readonly OwnerSignalTarget[], signal: number) {
+      send({ type: "signal-targets", id: nextControlId++, root: 1, targets, signal });
+    },
     service,
     receipts,
     pipes,

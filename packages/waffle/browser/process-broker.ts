@@ -158,6 +158,7 @@ export class BrowserProcessBroker {
   constructor(private readonly options: BrowserProcessBrokerOptions) {
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
+      faulted: () => this.owners.fault() !== undefined,
       transportFor: (pid) => this.transport.get(pid),
       controllerFor: (pid) => this.controllerFor(pid),
       signal: (pid, signal, target) => this.signals.publishProcessSignal(pid, signal, target),
@@ -194,10 +195,13 @@ export class BrowserProcessBroker {
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
       handedOut: (transport) => this.images.handedOut(transport),
       admit: (transport, request, receipt) =>
-        this.transport.admitSpawned(transport, request, receipt).finally(() => {
-          this.retireRoots();
-          this.watch();
-        }),
+        this.transport
+          .admitSpawned(transport, request, receipt)
+          .finally(() => this.retireAndWatch()),
+      signalNotice: (directoryId, pids, fatalPids, signal) =>
+        this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
+      transportFor: (pid) => this.transport.get(pid),
+      revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });
@@ -247,11 +251,13 @@ export class BrowserProcessBroker {
         report: (error) => this.report(error),
       },
     );
-    this.signals = new SignalDispatch(options, this.rootDirectories, {
+    this.signals = new SignalDispatch(options, this.rootDirectories, this.owners, {
       suspended: () => this.suspended,
+      ready: () => this.ready(),
       supervisor: () => this.supervisor,
-      revoke: (pid) => this.revokeRuntimeProcess(pid),
+      revoke: (pid, directoryId) => this.revokeRuntimeProcess(pid, directoryId),
       wake: () => this.wake(),
+      pumpAndWatch: () => this.retireAndWatch(),
       report: (error) => this.report(error),
     });
     this.admission = new SenderAdmission(this.transport, this.commands, options, {
@@ -360,6 +366,9 @@ export class BrowserProcessBroker {
           stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
           commitReplacement: (pid, generation, resolved) =>
             this.images.commitReplacement(pid, generation, resolved),
+          commitExec: (pid, generation) => this.owners.commitExec(pid, generation),
+          deliverSignal: (pid, signal) => this.signals.deliverManaged(pid, signal),
+          deliverJobSignal: (jobId, signal) => this.signals.deliverManagedJob(jobId, signal),
           replacementFailed: (pid, error) => this.diagnostics.replacementFailed(pid, error),
           staleImage: (pid) => {
             const record = this.options.table.get(pid);
@@ -944,6 +953,9 @@ export class BrowserProcessBroker {
       return;
     }
     await this.transport.handle(message, senderPid);
+    this.retireAndWatch();
+  }
+  private retireAndWatch(): void {
     this.retireRoots();
     this.watch();
   }
@@ -1292,26 +1304,15 @@ export class BrowserProcessBroker {
   private states() {
     return this.signals.states();
   }
-  async kill(pid: number, signal: number): Promise<void> {
-    const selection = this.signals.selectProcess(pid, signal);
-    if (!selection) return;
-    const { signal: sig, found } = selection;
-    const supervisor = await this.ready();
-    if (this.suspended) return;
-    if (supervisor.get(pid)) supervisor.observeSignal(pid, sig);
-    else if (!found) supervisor.kill(pid, sig);
+  kill(pid: number, signal: number): Promise<void> {
+    return this.signals.kill(pid, signal);
   }
-  async killJob(
+  killJob(
     job: number,
     signal: number,
     reserved: readonly { pid: number; signals: SignalTransport }[] = [],
   ): Promise<void> {
-    const selection = this.signals.selectJob(job, signal, reserved);
-    if (!selection) return;
-    const { signal: sig, published } = selection;
-    const supervisor = await this.ready();
-    if (this.suspended) return;
-    for (const pid of published) if (supervisor.get(pid)) supervisor.observeSignal(pid, sig);
+    return this.signals.killJob(job, signal, reserved);
   }
   private wake(): void {
     for (const root of this.rootDirectories.transports()) wakeWorkerProcess(root);
