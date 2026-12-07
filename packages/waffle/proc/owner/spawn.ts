@@ -599,73 +599,129 @@ function kernelRightsToWasiMask(rights: bigint): bigint {
   return mask;
 }
 
-function applyStageActionToBindings(
+interface InheritedWasiRights {
+  readonly base: bigint;
+  readonly inheriting: bigint;
+}
+
+interface StagedBindingState {
+  readonly existing?: WorkerDescriptorBinding;
+  readonly kernelFd?: number;
+  readonly inheritedRights?: InheritedWasiRights;
+  readonly needsStagedResource: boolean;
+}
+
+function findInheritedVfsRights(
+  table: ReadonlyMap<number, StagedBindingState>,
+  kernelFd: number,
+): InheritedWasiRights | undefined {
+  const direct = table.get(kernelFd);
+  if (direct?.kernelFd === kernelFd) return direct.inheritedRights;
+  for (const state of table.values()) {
+    if (state.kernelFd === kernelFd && state.inheritedRights) return state.inheritedRights;
+  }
+  return undefined;
+}
+
+function applyStageActionToTable(
   action: StageFileAction,
-  byFd: Map<number, WorkerDescriptorBinding>,
-  resources: readonly CommittedResource[],
-  replacedFds: Set<number>,
+  table: Map<number, StagedBindingState>,
+  replacedKernelFds: Set<number>,
 ): void {
   if (action.kind === "open") {
-    byFd.delete(action.targetFd);
-    replacedFds.add(action.targetFd);
+    replacedKernelFds.add(action.targetFd);
+    table.set(action.targetFd, { kernelFd: action.targetFd, needsStagedResource: true });
     return;
   }
   if (action.kind === "close") {
-    byFd.delete(action.fd);
-    replacedFds.add(action.fd);
+    replacedKernelFds.add(action.fd);
+    table.delete(action.fd);
     return;
   }
   if (action.kind === "closefrom") {
-    for (const fd of Array.from(byFd.keys())) {
-      if (fd < action.lowFd) continue;
-      byFd.delete(fd);
-      replacedFds.add(fd);
+    for (const [fd, state] of Array.from(table.entries())) {
+      if (state.kernelFd !== undefined && state.kernelFd >= action.lowFd) {
+        replacedKernelFds.add(state.kernelFd);
+      }
+      if (fd >= action.lowFd) table.delete(fd);
     }
     return;
   }
-  if (action.kind !== "dup2" || action.oldFd === action.newFd) return;
-  replacedFds.add(action.newFd);
-  const source = byFd.get(action.oldFd);
-  const sourceRes = source ? resources[source.reference] : undefined;
-  if (source && sourceRes?.kind !== "vfs") {
-    byFd.set(action.newFd, { ...source, fd: action.newFd });
-  } else {
-    byFd.delete(action.newFd);
+  if (action.kind !== "dup2") return;
+  if (action.oldFd === action.newFd) {
+    if (!table.has(action.oldFd)) {
+      table.set(action.oldFd, { kernelFd: action.oldFd, needsStagedResource: true });
+    }
+    return;
   }
+  replacedKernelFds.add(action.newFd);
+  const source = table.get(action.oldFd);
+  if (source && source.kernelFd === undefined && source.existing) {
+    table.set(action.newFd, {
+      existing: { ...source.existing, fd: action.newFd },
+      needsStagedResource: false,
+    });
+    return;
+  }
+  const inheritedRights = findInheritedVfsRights(table, action.oldFd);
+  table.set(action.newFd, {
+    kernelFd: action.newFd,
+    ...(inheritedRights ? { inheritedRights } : {}),
+    needsStagedResource: true,
+  });
 }
 
-function applyActionsToInitialBindings(
-  actions: readonly StageFileAction[],
-  byFd: Map<number, WorkerDescriptorBinding>,
-  resources: readonly CommittedResource[],
-  replacedFds: Set<number>,
-): void {
-  for (let index = 0; index < actions.length; index++) {
-    applyStageActionToBindings(actions[index]!, byFd, resources, replacedFds);
-  }
-}
-
-function pruneStaleVfsBindings(
-  byFd: Map<number, WorkerDescriptorBinding>,
-  resources: readonly CommittedResource[],
-  vfsByFd: ReadonlyMap<number, StageVfsEntry>,
-  replacedFds: ReadonlySet<number>,
-): void {
-  for (const [fd, binding] of Array.from(byFd.entries())) {
-    const resource = resources[binding.reference];
-    if (resource?.kind !== "vfs") continue;
-    const live = vfsByFd.get(fd);
-    if (!live || resource.kernelFd !== fd || replacedFds.has(fd)) {
-      byFd.delete(fd);
+function seedStagedBindingTable(
+  prepared: Prepared,
+  originalResources: readonly CommittedResource[],
+): Map<number, StagedBindingState> {
+  const table = new Map<number, StagedBindingState>();
+  for (let index = 0; index < prepared.bindings.length; index++) {
+    const binding = prepared.bindings[index]!;
+    const resource = originalResources[binding.reference];
+    if (resource?.kind === "vfs") {
+      table.set(binding.fd, {
+        existing: binding,
+        kernelFd: resource.kernelFd,
+        inheritedRights: { base: binding.rightsBase, inheriting: binding.rightsInheriting },
+        needsStagedResource: false,
+      });
       continue;
     }
-    const mask = kernelRightsToWasiMask(live.rights);
-    byFd.set(fd, {
-      ...binding,
-      rightsBase: binding.rightsBase & mask,
-      rightsInheriting: live.resource === "directory" ? binding.rightsInheriting & mask : 0n,
-    });
+    table.set(binding.fd, { existing: binding, needsStagedResource: false });
   }
+  return table;
+}
+
+function finalizeBindingEntry(
+  fd: number,
+  state: StagedBindingState,
+  vfsByFd: ReadonlyMap<number, StageVfsEntry>,
+  replacedKernelFds: ReadonlySet<number>,
+  resources: unknown[],
+): WorkerDescriptorBinding | undefined {
+  if (state.kernelFd === undefined) return state.existing;
+  const live = vfsByFd.get(state.kernelFd);
+  if (!live) return undefined;
+  const mask = kernelRightsToWasiMask(live.rights);
+  if (!state.needsStagedResource && state.existing) {
+    if (replacedKernelFds.has(state.kernelFd)) return undefined;
+    return {
+      ...state.existing,
+      rightsBase: state.existing.rightsBase & mask,
+      rightsInheriting: live.resource === "directory" ? state.existing.rightsInheriting & mask : 0n,
+    };
+  }
+  const reference = resources.length;
+  resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+  const baseCap = state.inheritedRights ? state.inheritedRights.base : mask;
+  const inheritCap = state.inheritedRights ? state.inheritedRights.inheriting : mask;
+  return {
+    fd,
+    reference,
+    rightsBase: baseCap & mask,
+    rightsInheriting: live.resource === "directory" ? inheritCap & mask : 0n,
+  };
 }
 
 function buildStagedBindingsAndResources(
@@ -674,51 +730,43 @@ function buildStagedBindingsAndResources(
 ): { readonly bindings: WorkerDescriptorBinding[]; readonly resources: unknown[] } {
   const originalResources = prepared.resources as CommittedResource[];
   const resources: unknown[] = prepared.resources.slice();
-  const byFd = new Map<number, WorkerDescriptorBinding>();
-  for (let index = 0; index < prepared.bindings.length; index++) {
-    const binding = prepared.bindings[index]!;
-    byFd.set(binding.fd, binding);
-  }
-  const replacedFds = new Set<number>();
-  if (prepared.stageActions?.length) {
-    applyActionsToInitialBindings(prepared.stageActions, byFd, originalResources, replacedFds);
+  const table = seedStagedBindingTable(prepared, originalResources);
+  const replacedKernelFds = new Set<number>();
+  const actions = prepared.stageActions ?? [];
+  for (let index = 0; index < actions.length; index++) {
+    applyStageActionToTable(actions[index]!, table, replacedKernelFds);
   }
   const vfsByFd = new Map<number, StageVfsEntry>();
   for (let index = 0; index < staged.vfsEntries.length; index++) {
     const entry = staged.vfsEntries[index]!;
     vfsByFd.set(entry.fd, entry);
   }
-  pruneStaleVfsBindings(byFd, originalResources, vfsByFd, replacedFds);
 
-  const preopenPathByFd = new Map<number, string>();
+  const finalByFd = new Map<number, WorkerDescriptorBinding>();
+  for (const [fd, state] of table.entries()) {
+    const finalized = finalizeBindingEntry(fd, state, vfsByFd, replacedKernelFds, resources);
+    if (finalized) finalByFd.set(fd, finalized);
+  }
+
   const stagePreopens = prepared.stagePreopens ?? [];
   for (let index = 0; index < stagePreopens.length; index++) {
-    preopenPathByFd.set(staged.preopenFds[index]!, stagePreopens[index]!.path);
-  }
-
-  for (let index = 0; index < staged.vfsEntries.length; index++) {
-    const entry = staged.vfsEntries[index]!;
-    const preopen = preopenPathByFd.get(entry.fd);
-    const existing = byFd.get(entry.fd);
-    if (
-      existing &&
-      preopen === undefined &&
-      originalResources[existing.reference]?.kind === "vfs"
-    ) {
-      continue;
-    }
+    const spec = stagePreopens[index]!;
+    const preopenFd = staged.preopenFds[index]!;
+    const live = vfsByFd.get(preopenFd);
+    if (!live) continue;
     const reference = resources.length;
-    const mask = kernelRightsToWasiMask(entry.rights);
-    resources.push({ kind: "vfs-staged", resource: entry.resource, kernelFd: entry.fd });
-    byFd.set(entry.fd, {
-      fd: entry.fd,
+    const mask = kernelRightsToWasiMask(live.rights);
+    resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+    finalByFd.set(preopenFd, {
+      fd: preopenFd,
       reference,
       rightsBase: mask,
-      rightsInheriting: entry.resource === "directory" ? mask : 0n,
-      ...(preopen === undefined ? {} : { preopen }),
+      rightsInheriting: live.resource === "directory" ? mask : 0n,
+      preopen: spec.path,
     });
   }
-  const bindings = Array.from(byFd.values());
+
+  const bindings = Array.from(finalByFd.values());
   bindings.sort((a, b) => a.fd - b.fd);
   return { bindings, resources };
 }
