@@ -496,10 +496,14 @@ async function brokerFixture(
     });
     const held = owner.workers[0] as unknown as { held?: OwnerPageMessage[] };
     const payload = held.held?.find(
-      (message) => message.type === "launch" && message.payload.transport.pid === pid,
+      (message) =>
+        message.type === "launch" &&
+        message.payload.kind === "spawn" &&
+        message.payload.transport.pid === pid,
     );
-    if (payload?.type !== "launch") throw new Error("missing held launch payload");
-    return fixture(input, { root, process: payload.payload.transport });
+    if (payload?.type !== "launch" || payload.payload.kind !== "spawn")
+      throw new Error("missing held launch payload");
+    return fixture(input, { root, process: payload.payload.transport as never });
   }
   /** Hand the held payload to the page and wait until the child's launch settled. */
   async function admit(pid: number) {

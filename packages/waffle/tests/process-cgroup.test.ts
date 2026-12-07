@@ -13,6 +13,7 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { createOwnerHarness } from "./owner-harness.js";
@@ -234,15 +235,16 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
     const pid = await client.spawnAsync(client.pid, request);
     await owner.admitted(pid);
     const notice = owner.payloads.get(pid)!;
+    const transport = notice.transport as WorkerProcessTransport;
     await f.supervisor.start(pid);
     const child = new WorkerProcessClient({
-      transport: notice.transport,
+      transport,
       descriptors,
       codec,
       postMessage: post,
       prepareExec: () => ({}),
       registerRevocation: () => () => {},
-      processOwner: owner.channel(notice.transport),
+      processOwner: owner.channel(transport),
     });
     return { pid, notice, child };
   }
@@ -271,7 +273,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   expect(exec.operation).toBe("exec");
   if (exec.operation === "exec") expect(exec.transport.cgroup).toBe("submission-1");
   // A guest that bypasses its client and posts a forged cgroup is refused in the owner's turn P.
-  const channel = owner.channel(grandchild.notice.transport);
+  const channel = owner.channel(grandchild.notice.transport as WorkerProcessTransport);
   const plan = grandchild.child.ownerRequest(grandchild.pid, spec(0));
   const { lane, id } = publishRaw(
     channel,

@@ -96,6 +96,7 @@ test("admitted scopes share their root, cannot escape, and own their bindings", 
   expect(b.rootIno).toBe(a.rootIno);
   expect(await b.client.asyncCall("connectSocket", [b.root, "/listener"])).toEqual({
     ino: value.binding.ino,
+    mountKey: value.binding.mountKey,
   });
   expect(await b.client.asyncCall("connectSocket", [b.root, "../outside"])).toEqual({ error: 76 });
   expect(await unbind(b, value)).toBe(8);
@@ -110,6 +111,7 @@ test("connect walks symlinks and enforces kinds and permissions", async () => {
   expect(f.guest.symlink(resolve(f, "/scope/escape"), "../outside")).toBe(0);
   expect(await scope.client.asyncCall("connectSocket", [scope.root, "/link"])).toEqual({
     ino: value.binding.ino,
+    mountKey: value.binding.mountKey,
   });
   for (const [path, error] of [
     ["/escape/file", 76],
@@ -217,6 +219,7 @@ test("socket path admission enforces UTF8 path limits", async () => {
   const value = await bind(scope, path);
   expect(await scope.client.asyncCall("connectSocket", [scope.root, path])).toEqual({
     ino: value.binding.ino,
+    mountKey: value.binding.mountKey,
   });
   expect(await unbind(scope, value)).toBe(0);
 });

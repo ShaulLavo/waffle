@@ -20,6 +20,7 @@ import {
   workerProcessDirectoryId,
   workerProcessState,
   type WorkerProcessMessage,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { inProcessOwner, payloadPipeReleased, spawnableFilesystem } from "./owner-page-helpers.js";
@@ -149,7 +150,7 @@ async function fixture(
     return {
       pid,
       payload,
-      transport: payload.transport,
+      transport: payload.transport as WorkerProcessTransport,
       released: payloadPipeReleased(payload, reader),
       deliver: () => owner.deliver(),
     };

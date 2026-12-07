@@ -108,6 +108,7 @@ export interface SocketBinding {
   readonly parent: FileHandle;
   readonly ino: number;
   readonly parentIno: number;
+  readonly mountKey?: number;
 }
 export interface ResolvedPath {
   parent: FileHandle | undefined;

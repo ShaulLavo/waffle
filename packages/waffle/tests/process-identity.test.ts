@@ -4,7 +4,11 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { controlStore } from "../proc/control.js";
-import { collectDirectoryProcess, directoryHasProcessSibling } from "../proc/directory.js";
+import {
+  collectDirectoryProcess,
+  createDirectoryLifetime,
+  directoryHasProcessSibling,
+} from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
@@ -317,6 +321,10 @@ test("worker metadata is independent from explicit process kind", async () => {
   });
 });
 
+function withLifetime(transport: Omit<WorkerProcessTransport, "lifetime">): WorkerProcessTransport {
+  return { ...transport, lifetime: createDirectoryLifetime(transport.directory, transport.pid) };
+}
+
 for (const collectParent of [false, true]) {
   test(`admitted transfer requires its captured pair after parent collection=${collectParent}`, async () => {
     const f = fixture();
@@ -325,12 +333,13 @@ for (const collectParent of [false, true]) {
       creator.client,
       request({ processKind: "thread" }),
     );
-    const state = workerProcessState(notice.transport);
+    const transport = withLifetime(notice.transport);
+    const state = workerProcessState(transport);
     const mutablePair = { ...state.processIdentity };
     const retained = new DescriptorTable();
     const reservation = {
       pid,
-      observation: notice.transport,
+      observation: transport,
       ...state.signals,
       job: state.job,
       processIdentity: mutablePair,
@@ -387,7 +396,8 @@ for (const collectParent of [false, true]) {
     const creatorCells = workerProcessState(creator.transport).signals.signalState;
     changeSignalMask(creatorCells, SignalMaskHow.BLOCK, 2n);
     const { pid, payload: notice } = await f.commit(creator.client);
-    const state = workerProcessState(notice.transport);
+    const transport = withLifetime(notice.transport);
+    const state = workerProcessState(transport);
     // Publication gave the child the creator's mask: SIGINT is blocked.
     expect(signalMask(state.signals.signalState)).toBe(2n);
     expect(requestSignal(state.signals, 2)).toEqual({ action: "blocked", outcome: null });
@@ -403,7 +413,7 @@ for (const collectParent of [false, true]) {
       notice.request,
       {
         pid,
-        observation: notice.transport,
+        observation: transport,
         ...state.signals,
         job: state.job,
         processIdentity: state.processIdentity,
@@ -454,14 +464,15 @@ test("ABI scalar queries capture immutable admission without memory, service or 
 test("a collected member blocks through native return but completed unconsumed results do not", async () => {
   const f = fixture();
   const { payload: notice } = await f.commit(f.parent, request({ processKind: "thread" }));
-  const state = workerProcessState(notice.transport);
-  const returned = captureNativeReturn(notice.transport);
+  const transport = withLifetime(notice.transport);
+  const state = workerProcessState(transport);
+  const returned = captureNativeReturn(transport);
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(true);
   claimOutcome(state.signals.outcome, { kind: "exited", code: 0 });
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(true);
   controlStore(state.confirmed, 0, 1);
-  confirmWorkerProcessJob(notice.transport);
-  collectDirectoryProcess(notice.transport);
+  confirmWorkerProcessJob(transport);
+  collectDirectoryProcess(transport);
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(true);
   returned();
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
@@ -469,13 +480,14 @@ test("a collected member blocks through native return but completed unconsumed r
     f.parent,
     request({ processKind: "thread" }),
   );
-  const live = workerProcessState(completed.transport);
+  const completedTransport = withLifetime(completed.transport);
+  const live = workerProcessState(completedTransport);
   claimOutcome(live.signals.outcome, { kind: "exited", code: 0 });
-  captureNativeReturn(completed.transport)();
+  captureNativeReturn(completedTransport)();
   controlStore(live.confirmed, 0, 1);
-  confirmWorkerProcessJob(completed.transport);
+  confirmWorkerProcessJob(completedTransport);
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
-  expect(workerProcessState(completed.transport).pid).toBe(again);
+  expect(workerProcessState(completedTransport).pid).toBe(again);
 });
 
 test("a request too large for the guest's request area reserves nothing", async () => {
@@ -560,19 +572,20 @@ test("no-consumer rollback frees membership and reuses rows without reusing iden
     f.parent,
     request({ job: f.parent.job, processKind: "thread" }),
   );
-  const old = f.client(notice.transport);
+  const transport = withLifetime(notice.transport);
+  const old = f.client(transport);
   const pair = old.processIdentity;
-  const state = workerProcessState(notice.transport);
+  const state = workerProcessState(transport);
   claimOutcome(state.signals.outcome, { kind: "exited", code: 0 });
-  captureNativeReturn(notice.transport)();
+  captureNativeReturn(transport)();
   controlStore(state.confirmed, 0, 1);
-  confirmWorkerProcessJob(notice.transport);
-  collectDirectoryProcess(notice.transport);
+  confirmWorkerProcessJob(transport);
+  collectDirectoryProcess(transport);
   const { pid: next, payload: reused } = await f.commit(f.parent, request({ job: f.parent.job }));
-  expect(reused.transport.slot).toBe(notice.transport.slot);
+  expect(reused.transport.slot).toBe(transport.slot);
   expect(next).toBeGreaterThan(pid);
   expect(pair).toEqual({ pid: f.root.pid, parentPid: 0 });
-  expect(() => workerProcessState(notice.transport)).toThrow();
+  expect(() => workerProcessState(transport)).toThrow();
   expect(workerProcessState(reused.transport).processIdentity).toEqual({
     pid: next,
     parentPid: f.root.pid,

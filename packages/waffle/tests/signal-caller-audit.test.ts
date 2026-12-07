@@ -42,6 +42,12 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "direct-SIGKILL",
   },
   {
+    file: "proc/directory.ts",
+    callee: "requestSignal",
+    enclosure: "signalPublishedIfClosing",
+    category: "direct-SIGKILL",
+  },
+  {
     file: "proc/process-retirement.ts",
     callee: "requestSignal",
     enclosure: "publishKill",

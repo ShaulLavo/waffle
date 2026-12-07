@@ -185,6 +185,10 @@ export type RuntimeSupervisor = Omit<
   | "stageReplacement"
   | "beginReplacement"
   | "acknowledgeReplacement"
+  | "admitPresetRecord"
+  | "finalizePresetRecord"
+  | "completeDisposedNoWorkerRetirement"
+  | "hasPendingRetirement"
 >;
 export type ProcessService = Omit<
   BrowserProcessBroker,
@@ -206,6 +210,7 @@ export type ProcessService = Omit<
   | "stopCommandRoot"
   | "processFault"
   | "processFaultSettled"
+  | "unendedMemoryGroups"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
@@ -931,7 +936,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds, cwd) => filesystem.stageSuccessor(source, keptFds, cwd),
+          stageSuccessor: (source, keptFds, cwd, keptIncarnations) =>
+            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations),
           initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
           setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
@@ -1237,6 +1243,27 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
                 filesystem.attachSocketScope(guest, directory),
               ),
         )
+        .then((owner) => {
+          if (!owner) return undefined;
+          if (disposed) {
+            void owner.dispose().catch(() => {});
+            return undefined;
+          }
+          const unsubClosed = filesystem.onLastFdClosed((drop) => {
+            if (!disposed) owner.sockets.onLastFdClosed(drop.endpointId);
+          });
+          const unsubRef = filesystem.onLastRefDrop((drop) => {
+            if (!disposed) owner.sockets.onLastRef(drop.endpointId);
+          });
+          return {
+            ...owner,
+            async dispose(): Promise<void> {
+              unsubClosed();
+              unsubRef();
+              await owner.dispose();
+            },
+          };
+        })
         .catch((error: unknown) => {
           if (error !== canceled) throw error;
           return undefined;
@@ -1361,10 +1388,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             consumers.clear();
           }
           await attempt(() => filesystem.retire(), stopErrors);
+          const unendedGroups = hostOwner?.unendedMemoryGroups?.() ?? 0;
+          if (unendedGroups)
+            stopErrors.push(
+              new Error(
+                `${unendedGroups} memory groups remain unended after filesystem retirement`,
+              ),
+            );
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
-          if (!filesystem.stopped) throwFailures(failures.concat(stopErrors));
+          if (!filesystem.stopped || unendedGroups) throwFailures(failures.concat(stopErrors));
           reservations.dispose();
           restoreControlAllocator();
           adapters.clear();
