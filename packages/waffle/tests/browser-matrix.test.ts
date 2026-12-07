@@ -455,6 +455,7 @@ async function discoverCommands(
   extraEnv?: Record<string, string | undefined>,
   /** Stall the entry after its report and stop it this long after that report exists. */
   stallAfterReportMs?: number,
+  extraArgs: readonly string[] = [],
 ): Promise<{
   commands: string[];
   failures: unknown;
@@ -505,7 +506,7 @@ export async function runBrowserSuite(command, options) {
 }
 `,
     );
-    const entry = startOwned([process.execPath, "scripts/matrix-entry.ts"], {
+    const entry = startOwned([process.execPath, "scripts/matrix-entry.ts"].concat(extraArgs), {
       cwd: root,
       output: "pipe",
       env: {
@@ -788,4 +789,81 @@ test.concurrent("notification fairness failure exits its designated serial CI gr
 
 test.concurrent("network controls fail independently without repeating the complete positive matrix", async () => {
   await verifyMatrixBlocking([`${networkControls}:--page-controls,chromium,webkit`]);
+});
+
+test("test-browser CLI filters narrow engines and preserve runner flags", async () => {
+  const result = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--engine",
+    "chromium",
+    "--filter",
+    "gpu-async-controls",
+    "--filter=network-browser-runner",
+  ]);
+  expect(result.failed).toBe(false);
+  expect(result.commands.map((line) => JSON.parse(line))).toEqual([
+    ["tests/network-browser-runner.ts", "chromium"],
+    ["tests/network-browser-runner.ts", "--page-controls", "chromium"],
+    ["tests/page-runner/gpu-async-controls-runner.ts", "--ci", "chromium"],
+  ]);
+});
+
+test("test-browser CLI filters keep implicit-Chromium empty-argv tasks on chromium only", async () => {
+  const chromiumResult = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--engine",
+    "chromium",
+    "--filter",
+    "notification",
+  ]);
+  expect(chromiumResult.failed).toBe(false);
+  expect(chromiumResult.commands.map((line) => JSON.parse(line))).toEqual([
+    ["tests/notification-browser-runner.ts"],
+    ["tests/notification-fairness-browser-runner.ts"],
+  ]);
+
+  const firefoxResult = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--engine",
+    "firefox",
+    "--filter",
+    "notification",
+  ]);
+  expect(firefoxResult.failed).toBe(true);
+  expect(firefoxResult.commands).toEqual([]);
+  expect(String(firefoxResult.failures)).toContain("No browser tasks matched");
+});
+
+test("test-browser CLI injects reporter --prepare once before matched reporter engine tasks", async () => {
+  const result = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--engine",
+    "chromium",
+    "--engine=webkit",
+    "--filter",
+    "browser-controls-runner",
+  ]);
+  expect(result.failed).toBe(false);
+  const parsed = result.commands.map((line) => JSON.parse(line) as string[]);
+  expect(parsed[0]).toEqual(["tests/page-runner/browser-controls-runner.ts", "--prepare"]);
+  expect(parsed.slice(1).toSorted((a, b) => a.join(" ").localeCompare(b.join(" ")))).toEqual([
+    ["tests/page-runner/browser-controls-runner.ts", "chromium", "--prepared"],
+    ["tests/page-runner/browser-controls-runner.ts", "webkit", "--prepared"],
+  ]);
+});
+
+test("test-browser CLI rejects invalid engine values upfront and fails closed on zero matches", async () => {
+  const invalidEngine = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--engine",
+    "chromium",
+    "--engine",
+    "safari",
+  ]);
+  expect(invalidEngine.failed).toBe(true);
+  expect(invalidEngine.commands).toEqual([]);
+  expect(String(invalidEngine.failures)).toContain("Unknown browser engine: safari");
+
+  const zeroMatches = await discoverCommands(undefined, undefined, undefined, undefined, [
+    "--filter",
+    "does-not-exist-runner",
+  ]);
+  expect(zeroMatches.failed).toBe(true);
+  expect(zeroMatches.commands).toEqual([]);
+  expect(String(zeroMatches.failures)).toContain("No browser tasks matched");
 });

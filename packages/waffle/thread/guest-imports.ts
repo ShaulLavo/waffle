@@ -17,6 +17,7 @@ import {
   wasmModuleImports,
 } from "../proc/intrinsics.ts";
 import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
+import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
 import type { GuestSpan, ThreadOperation } from "./protocol.ts";
@@ -30,9 +31,6 @@ const floor = Math.floor;
 const integer = Number.isSafeInteger;
 const number = Number;
 const bigint = BigInt;
-const EFAULT = 21;
-const EINVAL = 28;
-const EIO = 29;
 type GuestFunction = (...args: never[]) => number | void;
 export interface GuestImportOptions {
   readonly memory: WebAssembly.Memory;

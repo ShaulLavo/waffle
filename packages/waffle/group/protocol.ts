@@ -1,6 +1,7 @@
 /** Wire constants shared by the page-side group owner and each member's worker. */
 
 import type { LifetimeArm } from "../core/lifetime.js";
+import { EAGAIN, EBADF, EINVAL, ENOMEM, ESRCH } from "../core/control/errno.js";
 
 export const PAGE_BYTES = 65536;
 /** The wasm32 address space: 4 GiB. */
@@ -8,11 +9,11 @@ export const MAX_GROUP_PAGES = 65536;
 
 /** Negative WASI errno results returned by runtime_shm imports. */
 export const GroupErrno = Object.freeze({
-  AGAIN: 6,
-  BADF: 8,
-  INVAL: 28,
-  NOMEM: 48,
-  SRCH: 71,
+  AGAIN: EAGAIN,
+  BADF: EBADF,
+  INVAL: EINVAL,
+  NOMEM: ENOMEM,
+  SRCH: ESRCH,
 });
 
 /** Member-to-owner requests. Each carries a sequence number and four u32 arguments. */

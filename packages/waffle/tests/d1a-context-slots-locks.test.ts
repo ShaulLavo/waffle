@@ -25,7 +25,6 @@ import {
   SharedSlotTableWriter,
   SlotAccess,
   SlotKind,
-  createKernelPipe,
   pinSharedSlot,
   readSharedSlot,
   rightsToSlotAccess,
@@ -35,6 +34,7 @@ import {
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { UnixSocketEndpoint, UnixSocketRegistry } from "../vfs/kernel/unix-socket.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 
@@ -220,21 +220,17 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     nextUnreg();
     await tableP.close(liveFd);
 
-    // Kernel-only pipe/socket variants stay out of direct-plane resolution (SlotKind.VFS),
-    // preventing a pinned write end from hitting premature EOF on kernel close.
-    const { read: kRead, write: kWrite } = createKernelPipe();
-    const kWriteOfd = new CanonicalOfd({ kind: "pipe", end: kWrite });
-    const kReadOfd = new CanonicalOfd({ kind: "pipe", end: kRead });
-    const kWriteFd = tableP.install(kWriteOfd);
-    const kReadFd = tableP.install(kReadOfd);
-    expect(readSharedSlot(slotsP.cells, kWriteFd)?.kind).toBe(SlotKind.VFS);
+    // Kernel-only socket variants stay out of direct-plane resolution (SlotKind.VFS),
+    // preventing a pinned endpoint from racing with direct-plane hazard-pointer close.
+    const kSock = new UnixSocketEndpoint(new UnixSocketRegistry(), "stream");
+    const kSockOfd = new CanonicalOfd({ kind: "socket", socket: kSock });
+    const kSockFd = tableP.install(kSockOfd);
+    expect(readSharedSlot(slotsP.cells, kSockFd)?.kind).toBe(SlotKind.VFS);
     expect(
-      pinSharedSlot(slotsP.cells, kWriteFd, dupPinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+      pinSharedSlot(slotsP.cells, kSockFd, dupPinWords, 0, SlotKind.SOCKET, SlotAccess.WRITE),
     ).toBeUndefined();
     expect(Atomics.load(dupPinWords, 0)).toBe(0);
-    await tableP.close(kWriteFd);
-    expect(await kRead.read(new Uint8Array(16))).toBe(0);
-    await tableP.close(kReadFd);
+    await tableP.close(kSockFd);
   });
 
   test("I2: slot access bits reject read-only writes and rights narrowing bumps SLOT_GEN", async () => {

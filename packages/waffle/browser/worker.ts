@@ -38,6 +38,11 @@ import {
   type RuntimeHostIdentity,
   type RuntimeProcessIdentity,
 } from "./process-context.js";
+import {
+  EIO as WASI_EIO,
+  ENOENT as WASI_ENOENT,
+  ENOTCAPABLE as WASI_ENOTCAPABLE,
+} from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess } from "../proc/directory.js";
@@ -1475,9 +1480,6 @@ function captureNetworkPort(connection: { readonly port: MessagePort } | undefin
 
 // Iovec and nwritten in the first page, payload in the second.
 const HOST_PAYLOAD = 65536;
-const WASI_EIO = 29;
-const WASI_ENOENT = 44;
-const WASI_ENOTCAPABLE = 76;
 
 /** Binds the private memory and commits process entry; the caller runs the program next. */
 function hostProgramContext<R extends RuntimeWorkerRequest>(

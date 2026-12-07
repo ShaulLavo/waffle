@@ -27,6 +27,7 @@ await runIsolatedPages({
     });
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
+  parallelEngines: true,
   async evaluate(page) {
     const { runs, mismatches } = await page.evaluate(async () => {
       const path = "/tests.js";

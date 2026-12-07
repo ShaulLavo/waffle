@@ -982,8 +982,7 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let n = 0;
-    if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
-    else if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
+    if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
     if (!this.canAdmit(state)) return;
     if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
     this.finishOk(state, BigInt(n), n);
@@ -1083,8 +1082,7 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let written = 0;
-    if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
-    else if (ofd.resource.kind === "socket") {
+    if (ofd.resource.kind === "socket") {
       written = await ofd.resource.socket.write(bytes, ioOpts);
     }
     if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);

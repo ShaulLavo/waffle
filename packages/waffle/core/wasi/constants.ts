@@ -19,28 +19,30 @@ import { type MemoryViews } from "../memory-views.js";
 import { decodePathBytes, snapshotPathBytes } from "../path-bytes.js";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js";
 
-// errno
-export const SUCCESS = 0;
-export const EACCES = 2;
-export const EBADF = 8;
-export const EEXIST = 20;
-export const EFAULT = 21;
-export const EFBIG = 22;
-export const EINTR = 27;
-export const EINVAL = 28;
-export const EIO = 29;
-export const EISDIR = 31;
-export const ELOOP = 32;
-export const ENOBUFS = 42;
-export const ENOENT = 44;
-export const ENOSYS = 52;
-export const ENOTDIR = 54;
-export const ENOTSOCK = 57;
-export const ENOTSUP = 58;
-export const ERANGE = 68;
-export const EROFS = 69;
-export const ESPIPE = 70;
-export const ENOTCAPABLE = 76;
+import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js";
+export {
+  EACCES,
+  EBADF,
+  EEXIST,
+  EFAULT,
+  EFBIG,
+  EINTR,
+  EINVAL,
+  EIO,
+  EISDIR,
+  ELOOP,
+  ENOBUFS,
+  ENOENT,
+  ENOSYS,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSOCK,
+  ENOTSUP,
+  ERANGE,
+  EROFS,
+  ESPIPE,
+  SUCCESS,
+} from "../control/errno.js";
 
 /** Unsigned 32-bit encoding of wasi-libc's `AT_FDCWD` (`-2`), reserved above `MAX_DESCRIPTOR`. */
 export const WASI_AT_FDCWD = 0xffff_fffe;
