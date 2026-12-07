@@ -11,21 +11,24 @@ const ENDED_BEFORE_START = "The test ended before its loopback pair started";
 
 useGlobalWorkerRestore(afterEach);
 
-const cleanups: (() => void)[] = [];
-afterEach(() => {
+function drainCleanups(steps: readonly (() => void)[]): void {
   let firstError: unknown;
   let failed = false;
-  for (const cleanup of cleanups.splice(0).reverse()) {
+  for (const step of steps) {
     try {
-      cleanup();
+      step();
     } catch (error) {
-      if (!failed) {
-        firstError = error;
-        failed = true;
-      }
+      if (failed) continue;
+      firstError = error;
+      failed = true;
     }
   }
   if (failed) throw firstError;
+}
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  drainCleanups(cleanups.splice(0).reverse());
 });
 
 function registerCleanup(cleanup: () => void): void {
