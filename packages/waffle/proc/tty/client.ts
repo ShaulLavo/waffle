@@ -113,7 +113,7 @@ export function runOwnerTtyLaneBlocking(
 
 export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
 
-export function createWorkerTtyClientTransport(
+function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
@@ -122,6 +122,36 @@ export function createWorkerTtyClientTransport(
   return createOwnerTtyTransport(
     table,
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
+    allocateShared,
+  );
+}
+
+export function bindWorkerTtyTransport(
+  transport: WorkerProcessTransport,
+  owner: WorkerProcessOwner | undefined,
+  getLane: () => TtyRequestLane | undefined,
+  admission: ControlCells,
+  wake: Int32Array,
+  signals: SignalTransport,
+  checkAlive: () => void,
+  allocateShared?: (bytes: number) => SharedArrayBuffer,
+): OwnerTtyClientTransport {
+  return createWorkerTtyClientTransport(
+    workerProcessTtyTable(transport),
+    () => {
+      const lane = getLane();
+      if (!owner || !lane)
+        throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+      return {
+        owner,
+        lane,
+        admission,
+        generation: transport.generation,
+        wake,
+        signals,
+        checkAlive,
+      };
+    },
     allocateShared,
   );
 }
