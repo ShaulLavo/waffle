@@ -20,26 +20,43 @@ import {
   type ReachReport,
 } from "../tooling/owners/reach.ts";
 
-/** Awaits every promise before rethrowing the first failure so siblings retire before cleanup. */
-async function settledAll<T extends readonly Promise<unknown>[]>(
-  promises: T,
-): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+/**
+ * Starts tasks inside one drain, awaits every started sibling to retirement, and rethrows any
+ * `CommandCleanupError` ahead of ordinary failures so callers never delete scratch on unretired work.
+ */
+async function settledAll<T extends readonly (() => Promise<unknown>)[]>(
+  tasks: T,
+): Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }> {
+  const promises: Promise<unknown>[] = [];
+  for (const task of tasks) {
+    let failedSync = false;
+    try {
+      promises.push(task());
+    } catch (error) {
+      failedSync = true;
+      promises.push(Promise.reject(error));
+    }
+    if (failedSync) break;
+  }
   const results = await Promise.allSettled(promises);
   const values: unknown[] = [];
+  let cleanupError: CommandCleanupError | undefined;
   let firstError: unknown;
   let failed = false;
   for (const item of results) {
-    if (item.status === "rejected") {
-      if (!failed) {
-        failed = true;
-        firstError = item.reason;
-      }
+    if (item.status === "fulfilled") {
+      values.push(item.value);
       continue;
     }
-    values.push(item.value);
+    if (item.reason instanceof CommandCleanupError) cleanupError ??= item.reason;
+    if (!failed) {
+      failed = true;
+      firstError = item.reason;
+    }
   }
+  if (cleanupError) throw cleanupError;
   if (failed) throw firstError;
-  return values as { [K in keyof T]: Awaited<T[K]> };
+  return values as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
 }
 
 async function expectRejects(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
@@ -379,15 +396,17 @@ async function assertReachFixture(manifestPath: string): Promise<void> {
   expect(summaryText).toContain("unreferencedFn");
 
   const [fullRan, filteredRan] = await settledAll([
-    startOwned([process.execPath, "run", "report:reach", "--manifest", manifestPath, "--json"], {
-      cwd: packageRoot,
-      output: "pipe",
-      timeoutMs: SUBPROCESS_HANG_CAP_MS,
-    }).result,
-    startOwned(
-      [process.execPath, "run", "report:reach", "--manifest", manifestPath, "group/", "--json"],
-      { cwd: packageRoot, output: "pipe", timeoutMs: SUBPROCESS_HANG_CAP_MS },
-    ).result,
+    () =>
+      startOwned([process.execPath, "run", "report:reach", "--manifest", manifestPath, "--json"], {
+        cwd: packageRoot,
+        output: "pipe",
+        timeoutMs: SUBPROCESS_HANG_CAP_MS,
+      }).result,
+    () =>
+      startOwned(
+        [process.execPath, "run", "report:reach", "--manifest", manifestPath, "group/", "--json"],
+        { cwd: packageRoot, output: "pipe", timeoutMs: SUBPROCESS_HANG_CAP_MS },
+      ).result,
   ] as const);
   expect(fullRan.exitCode, fullRan.stderr).toBe(0);
   expect(filteredRan.exitCode, filteredRan.stderr).toBe(0);
@@ -528,14 +547,16 @@ describe("production reachability discovery reports", () => {
       expect(entries.some((entry) => entry.startsWith("tooling/"))).toBe(false);
 
       const [, realRan] = await settledAll([
-        withTempFixture(syntheticReachFiles(), (root, manifestPath) =>
-          assertKnipFixture(root, manifestPath),
-        ),
-        startOwned([process.execPath, "run", "report:unused:production"], {
-          cwd: packageRoot,
-          output: "pipe",
-          timeoutMs: SUBPROCESS_HANG_CAP_MS,
-        }).result,
+        () =>
+          withTempFixture(syntheticReachFiles(), (root, manifestPath) =>
+            assertKnipFixture(root, manifestPath),
+          ),
+        () =>
+          startOwned([process.execPath, "run", "report:unused:production"], {
+            cwd: packageRoot,
+            output: "pipe",
+            timeoutMs: SUBPROCESS_HANG_CAP_MS,
+          }).result,
       ] as const);
       expect(realRan.exitCode, realRan.stderr).toBe(0);
       const realOutput = realRan.stdout;
@@ -550,8 +571,8 @@ describe("production reachability discovery reports", () => {
     "knip-production removes its staged directory on SIGTERM and SIGINT",
     async () => {
       await settledAll([
-        assertInterruptedKnipCleansStage("SIGTERM"),
-        assertInterruptedKnipCleansStage("SIGINT"),
+        () => assertInterruptedKnipCleansStage("SIGTERM"),
+        () => assertInterruptedKnipCleansStage("SIGINT"),
       ] as const);
     },
     { timeout: SUBPROCESS_HANG_CAP_MS },

@@ -90,11 +90,14 @@ function expectedRunnerPath(entry: string, name: string | undefined): string {
   if (entry.startsWith(`${networkControls}:`)) return "tests/network-browser-runner.ts";
   return `${name === "storage" ? "testing" : "tests"}/${name}-browser-runner.ts`;
 }
-function expectedCommandLabel(entry: string): string {
+function expectedCommandArgv(entry: string): string[] {
   const [name, rawEngines = ""] = entry.split(":");
   const runner = expectedRunnerPath(entry, name);
-  const engines = rawEngines ? rawEngines.split(",").join(" ") : "";
-  return engines ? `${runner} ${engines}` : runner;
+  const engines = rawEngines ? rawEngines.split(",") : [];
+  return [runner].concat(engines);
+}
+function expectedCommandLabel(entry: string): string {
+  return expectedCommandArgv(entry).join(" ");
 }
 function expectedFailureMessage(entry: string): string {
   return `${expectedCommandLabel(entry)} failed`;
@@ -399,17 +402,9 @@ test.concurrent("combined isolated Chromium failures retain supervised order and
   ]);
 });
 
-test.concurrent("page-owned reporter prepare failure remains independently blocking under real supervisor", async () => {
-  await matrix([`${reporterPrepare}:${isolatedEngines(reporterPrepare)}`]);
-});
-
-test.concurrent("page-owned reporter chromium failure remains independently blocking under real supervisor", async () => {
-  await matrix([`${reporterChromium}:${isolatedEngines(reporterChromium)}`]);
-});
-
-for (const runner of [reporterFirefox, reporterWebkit])
+for (const runner of reporterControls)
   test.concurrent(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
-    await verifyMatrixBlocking([`${runner}:${isolatedEngines(runner)}`]);
+    await matrix([`${runner}:${isolatedEngines(runner)}`]);
   });
 
 test.concurrent("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
@@ -477,8 +472,15 @@ export async function runBrowserSuite(command, options) {
   );
   await Bun.sleep(5);
   active--;
-  const exactFailures = (process.env.MATRIX_FAIL_COMMANDS ?? "").split("|").filter(Boolean);
-  if (exactFailures.includes(command.slice(1).join(" "))) throw Error("fixture failure");
+  const exactFailures = process.env.MATRIX_FAIL_COMMANDS
+    ? JSON.parse(process.env.MATRIX_FAIL_COMMANDS)
+    : [];
+  const argv = command.slice(1);
+  const matchesExact = exactFailures.some(
+    (expected) =>
+      expected.length === argv.length && expected.every((token, index) => token === argv[index]),
+  );
+  if (matchesExact) throw Error("fixture failure");
   const failed = process.env.MATRIX_FAIL === "gpu-async-controls" ? "tests/page-runner/gpu-async-controls-runner.ts" : "tests/" + process.env.MATRIX_FAIL + "-browser-runner.ts";
   if (command[1] === failed) throw Error("GPU control failed");
 }
@@ -539,17 +541,17 @@ export async function runBrowserSuite(command, options) {
 }
 
 async function verifyMatrixBlocking(failing: readonly string[]): Promise<void> {
-  const expectedCommands = failing.map(expectedCommandLabel);
+  const expectedArgvs = failing.map(expectedCommandArgv);
   const result = await discoveryLimit(() =>
     discoverCommands(undefined, undefined, {
-      MATRIX_FAIL_COMMANDS: expectedCommands.join("|"),
+      MATRIX_FAIL_COMMANDS: JSON.stringify(expectedArgvs),
     }),
   );
   expect(result.failed).toBe(true);
   expect(result.commands).toHaveLength(55);
   expect(new Set(result.commands).size).toBe(55);
-  for (const label of expectedCommands) {
-    expect(result.commands).toContain(JSON.stringify(label.split(" ")));
+  for (const argv of expectedArgvs) {
+    expect(result.commands).toContain(JSON.stringify(argv));
   }
   expect((result.failures as string[]).toSorted()).toEqual(
     failing.map(expectedFailureMessage).toSorted(),

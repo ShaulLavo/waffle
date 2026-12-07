@@ -121,19 +121,32 @@ export function defaultUnitParallelism(
   return Math.min(MAX_DEFAULT_PARALLEL, Math.max(MIN_DEFAULT_PARALLEL, Math.floor(cores / 2)));
 }
 
-/** Whether `args` includes any positional test path or pattern outside option values. */
-export function hasPositionalArg(args: readonly string[]): boolean {
+function scanUnitTestArgs(args: readonly string[]): { hasPositional: boolean; parallel: boolean } {
+  let hasPositional = false;
+  let parallel = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
-    if (arg === "--") return index + 1 < args.length;
-    if (!arg.startsWith("-") || arg === "-") return true;
+    if (arg === "--") {
+      if (index + 1 < args.length) hasPositional = true;
+      break;
+    }
+    if (!arg.startsWith("-") || arg === "-") {
+      hasPositional = true;
+      continue;
+    }
     if (arg.startsWith("--")) {
+      if (arg === "--parallel" || arg.startsWith("--parallel=")) parallel = true;
       if (!arg.includes("=") && LONG_VALUE_FLAGS.has(arg)) index += 1;
       continue;
     }
     if (shortFlagConsumesNext(arg)) index += 1;
   }
-  return false;
+  return { hasPositional, parallel };
+}
+
+/** Whether `args` includes any positional test path or pattern outside option values. */
+export function hasPositionalArg(args: readonly string[]): boolean {
+  return scanUnitTestArgs(args).hasPositional;
 }
 
 /**
@@ -175,7 +188,8 @@ export function parallelChildEnv(
   // Bun 1.4.4's `--parallel` coordinator injects `FORCE_COLOR=1` into worker environments when
   // stdout is a TTY, causing ANSI escapes inside captured subprocess output (`bun pm pack`,
   // `console.error`). Setting `NO_COLOR=1` keeps interactive TTY runs identical to piped/CI runs.
-  const parallel = bunArgs.some((arg) => arg === "--parallel" || arg.startsWith("--parallel="));
+  const testArgs = bunArgs[0] === "test" ? bunArgs.slice(1) : bunArgs;
+  const { parallel } = scanUnitTestArgs(testArgs);
   if (!parallel || env.NO_COLOR !== undefined || env.FORCE_COLOR !== undefined) return env;
   return { ...env, NO_COLOR: "1" };
 }

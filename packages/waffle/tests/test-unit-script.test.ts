@@ -582,10 +582,19 @@ test("fixture harness retains scratch on failure when running under a nested own
   if (cleanupError) throw cleanupError;
 });
 
-test("parallelChildEnv defaults NO_COLOR=1 for parallel runs unless color is already configured", () => {
+test("parallelChildEnv defaults NO_COLOR=1 only for real parallel flags unless color is already configured", () => {
   expect(parallelChildEnv(["test", "./tests", "--parallel=4"], {})).toEqual({ NO_COLOR: "1" });
   expect(parallelChildEnv(["test", "./tests", "--parallel"], {})).toEqual({ NO_COLOR: "1" });
+  expect(parallelChildEnv(["test", "./tests/foo.test.ts", "--parallel=2"], {})).toEqual({
+    NO_COLOR: "1",
+  });
   expect(parallelChildEnv(["test", "./tests/foo.test.ts"], {})).toEqual({});
+  expect(parallelChildEnv(["test", "./tests", "--test-name-pattern", "--parallel"], {})).toEqual(
+    {},
+  );
+  expect(parallelChildEnv(["test", "./tests", "-t", "--parallel=4"], {})).toEqual({});
+  expect(parallelChildEnv(["test", "./tests", "-ut", "--parallel"], {})).toEqual({});
+  expect(parallelChildEnv(["test", "--", "--parallel"], {})).toEqual({});
   expect(parallelChildEnv(["test", "./tests", "--parallel=4"], { FORCE_COLOR: "1" })).toEqual({
     FORCE_COLOR: "1",
   });
