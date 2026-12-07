@@ -1046,6 +1046,7 @@ export class ProcessABI {
     this.checkFatal();
     // A host readiness callback may grow memory. Validate again before consuming the job.
     this.span(ptr, 8);
+    this.checkFatal();
     return this.options.service.waitJob(this.options.pid, job);
   }
   private cleanupWait(job: number, ptr: number): number {

@@ -38,6 +38,7 @@ import {
   signalPending,
   snapshotForkExecSignals,
 } from "../proc/signals.js";
+import { bindWorkerTtyTransport } from "../proc/tty/client.js";
 import {
   decodeTtyEndpointReply,
   encodeOwnerTtyIoctl,
@@ -1558,51 +1559,107 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
       ).res,
     ).toBe(0);
 
-    const parentSignals = directoryState(env.image.handle).signals.signalState;
+    const parentSignals = directoryState(env.image.handle).signals;
+    const childSignals = createLocalSignalTransport();
+    const signalView = createWorkerSignalView(parentSignals)!;
+    const captureTransport = createWorkerProcessTransport({ capacity: 4 });
+    captureTransport.data = { ttyTable: { buffer: env.image.root.ttyTable } };
+    const captureState = workerProcessState(captureTransport);
+    const captureFault = new SharedArrayBuffer(4);
+    let capturedFrame: Uint8Array = new Uint8Array(0);
+    let nextCaptureId = 1;
+    const captureLane = {
+      checkIdle() {},
+      publish(body: Uint8Array) {
+        capturedFrame = body.slice();
+        return nextCaptureId++;
+      },
+      result() {
+        return 0;
+      },
+      reply() {
+        return new Uint8Array(0);
+      },
+      cancel() {
+        return false;
+      },
+    };
+    const ttyClient = bindWorkerTtyTransport(
+      captureTransport,
+      {
+        lane: env.area.lane,
+        body: env.area.body,
+        doorbell: env.doorbell,
+        fault: captureFault,
+        attachments: { postMessage() {} },
+      },
+      () => captureLane,
+      captureState.imageAdmission,
+      captureState.wake,
+      () => signalView.signals,
+      () => {},
+    );
+    const encodeClientWrite = (bytes: Uint8Array): Uint8Array => {
+      ttyClient.write(slave.endpointId, bytes, false);
+      return capturedFrame;
+    };
+    const encodeClientIoctl = (request: number, payload: Uint8Array): Uint8Array => {
+      ttyClient.ioctl(slave.endpointId, request, 0, payload);
+      return capturedFrame;
+    };
 
     // Non-fork parent ignores the wire flag: with parent SIGTTOU default/unblocked, wire=true still fails EIO.
     expect(
       (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("x"), false, true))).res,
     ).toBe(-EIO);
 
-    // Enter fork child mode.
+    // Enter fork child mode and switch the client's SignalView to childSignals.
     const reserveId = env.guestLane.publishFixed(
       writeOwnerForkReserveFixed(env.guestLane.scratch),
       false,
     );
     const childPid = await awaitGuest(reserveId);
     expect(childPid).toBeGreaterThan(0);
+    copyForkChildSignals(parentSignals.signalState, childSignals.signalState);
+    signalView.signals = childSignals;
 
-    // Direction A: parent blocks SIGTTOU, but child leaves SIGTTOU unblocked/default (suppressed=false).
-    // Child background TOSTOP write and slave TCSETS must fail with -EIO!
-    changeSignalMask(parentSignals, SignalMaskHow.BLOCK, 1n << BigInt(Signal.SIGTTOU - 1));
-    expect(
-      (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("a"), false, false))).res,
-    ).toBe(-EIO);
-    expect(
-      (
-        await sendFrame(
-          encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, withTostop, false),
-        )
-      ).res,
-    ).toBe(-EIO);
-
-    // Direction B: parent unblocks SIGTTOU (default), but child blocks/ignores SIGTTOU (suppressed=true).
-    // Child background TOSTOP write, immediate TCSETS, AND parked TCSETSW drain must all SUCCEED!
-    changeSignalMask(parentSignals, SignalMaskHow.UNBLOCK, 1n << BigInt(Signal.SIGTTOU - 1));
-    expect(
-      (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("ok"), false, true))).res,
-    ).toBe(2);
-    expect(
-      (await sendFrame(encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, withTostop, true)))
-        .res,
-    ).toBe(0);
-
-    // Parked TCSETSW drain waits for master to drain "ok", then re-checks child's suppressed=true!
-    const drainId = env.guestLane.publish(
-      encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETSW, 0, withTostop, true),
+    // Direction A: parent blocks SIGTTOU, but child leaves SIGTTOU unblocked/default.
+    // Client reads childSignals (suppressed=false), so child background TOSTOP write and slave TCSETS fail -EIO!
+    changeSignalMask(
+      parentSignals.signalState,
+      SignalMaskHow.BLOCK,
+      1n << BigInt(Signal.SIGTTOU - 1),
     );
-    await new Promise((r) => setTimeout(r, 15));
+    expect((await sendFrame(encodeClientWrite(enc.encode("a")))).res).toBe(-EIO);
+    expect((await sendFrame(encodeClientIoctl(TtyIoctl.TCSETS, withTostop))).res).toBe(-EIO);
+
+    // Direction B: parent unblocks SIGTTOU (default), but child blocks SIGTTOU.
+    // Client reads childSignals (suppressed=true), so child background TOSTOP write, TCSETS,
+    // AND a genuinely PARKED TCSETSW drain all SUCCEED!
+    changeSignalMask(
+      parentSignals.signalState,
+      SignalMaskHow.UNBLOCK,
+      1n << BigInt(Signal.SIGTTOU - 1),
+    );
+    changeSignalMask(
+      childSignals.signalState,
+      SignalMaskHow.BLOCK,
+      1n << BigInt(Signal.SIGTTOU - 1),
+    );
+    expect((await sendFrame(encodeClientWrite(enc.encode("ok")))).res).toBe(2);
+    expect((await sendFrame(encodeClientIoctl(TtyIoctl.TCSETS, withTostop))).res).toBe(0);
+
+    // Parked TCSETSW drain: wait until lane phase explicitly reaches PARKED (5) before draining master,
+    // proving the parked retry (tryAdvanceDrain -> resolveWaiterCaller) honors child SIGTTOU state!
+    const drainFrame = encodeClientIoctl(TtyIoctl.TCSETSW, withTostop);
+    const drainId = env.guestLane.publish(drainFrame);
+    const laneState = new BigInt64Array(env.area.lane, 0, 1);
+    const parkedWord = (BigInt(drainId) << 8n) | 5n;
+    const parkDeadline = Date.now() + 5000;
+    while (Atomics.load(laneState, 0) !== parkedWord && Date.now() < parkDeadline) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    expect(Atomics.load(laneState, 0)).toBe(parkedWord);
     expect(env.guestLane.result(drainId)).toBeUndefined();
     const drained = ttys.read(
       {
@@ -1683,4 +1740,55 @@ test("S2a-2 R2-P2 #4: wait_job checks physical cancellation before consuming a j
     expect(outView[0]).toBe(0x11111111);
     expect(outView[1]).toBe(0x22222222);
   }
+
+  // Also test fatal outcome selected during the second memory() lookup (span revalidation inside tryWaitJob):
+  // waitJob() must NOT consume the job and output memory must stay untouched!
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const outView = new Int32Array(memory.buffer, 64, 2);
+  outView[0] = 0x33333333;
+  outView[1] = 0x44444444;
+  const physical = createLocalSignalTransport();
+  const childLocal = createLocalSignalTransport();
+  const view = createWorkerSignalView(physical)!;
+  view.signals = childLocal;
+
+  let memoryLookups = 0;
+  let waitJobCalls = 0;
+  const abi = new ProcessABI({
+    memory: () => {
+      memoryLookups++;
+      if (memoryLookups === 2) {
+        claimOutcome(physical.outcome, { kind: "signaled", code: Signal.SIGKILL });
+      }
+      return memory;
+    },
+    descriptors: new DescriptorTable(),
+    fs: createDummyFs(),
+    pid: 10,
+    processIdentity: { pid: 10, parentPid: 1 },
+    signals: physical,
+    signalView: view,
+    service: {
+      jobEmpty() {
+        return true;
+      },
+      waitJob() {
+        waitJobCalls++;
+        return { kind: "exited", code: 0 };
+      },
+    } as never,
+  });
+  const waitJobImport = abi.imports.wait_job as (job: number, flags: number, ptr: number) => number;
+  let caught: unknown;
+  try {
+    waitJobImport(1, 0, 64);
+  } catch (error) {
+    caught = error;
+  }
+  expect(memoryLookups).toBe(2);
+  expect(caught).toBeInstanceOf(ProcessSignalExit);
+  expect((caught as ProcessSignalExit).signal).toBe(Signal.SIGKILL);
+  expect(waitJobCalls).toBe(0);
+  expect(outView[0]).toBe(0x33333333);
+  expect(outView[1]).toBe(0x44444444);
 });
