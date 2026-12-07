@@ -403,7 +403,9 @@ class ReplaySink {
         return;
       }
       if (hasCallbackError) {
-        if (this.sawErrorEvent || this.sawCloseEvent) settle(false, callbackError);
+        if (isBrokenPipeError(callbackError) || this.sawErrorEvent || this.sawCloseEvent) {
+          settle(false, callbackError);
+        }
         return;
       }
       if (this.closed) {
@@ -420,19 +422,20 @@ class ReplaySink {
     };
 
     const onAbort = (): void => settle(false);
+    const onWriteComplete = (error: Error | null | undefined): void => {
+      callbackDone = true;
+      if (error !== null && error !== undefined) {
+        hasCallbackError = true;
+        callbackError = error;
+        this.closed = true;
+      }
+      tryFinish();
+    };
     this.waiters.add(tryFinish);
     signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      target.write(chunk, (error) => {
-        callbackDone = true;
-        if (error !== null && error !== undefined) {
-          hasCallbackError = true;
-          callbackError = error;
-          this.closed = true;
-        }
-        tryFinish();
-      });
+      target.write(chunk, onWriteComplete);
     } catch (error) {
       this.waiters.delete(tryFinish);
       signal.removeEventListener("abort", onAbort);

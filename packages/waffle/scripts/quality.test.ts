@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -1049,6 +1050,51 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     });
     expect(finishExit).toBe(0);
     expect(finishingOut.finished()).toBe(true);
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    // Destroying a corked `fs.WriteStream` with `emitClose: false` reports `ERR_STREAM_DESTROYED`
+    // to the write callback without emitting `error` or `close`; replay must settle without abort
+    // and still deliver stderr diagnostics from peer steps.
+    const corkedPath = join(scratch, "corked-stdout.log");
+    const corkedOut = createWriteStream(corkedPath, { emitClose: false });
+    corkedOut.cork();
+    const corkedStderr = sink();
+    const destroyTimer = setTimeout(() => corkedOut.destroy(), 50);
+    let corkedExit: number;
+    try {
+      corkedExit = await runQualitySteps({
+        cwd: packageRoot,
+        env: { ...baseEnv(undefined), TMPDIR: tempRoot },
+        concurrency: 2,
+        stdout: corkedOut,
+        stderr: corkedStderr.stream,
+        steps: [
+          {
+            gate: "emit-corked-1",
+            command: [
+              process.execPath,
+              "-e",
+              'process.stdout.write("corked-a\\n"); process.stderr.write("corked-stderr-1\\n");',
+            ],
+            standardsNative: true,
+          },
+          {
+            gate: "emit-corked-2",
+            command: [
+              process.execPath,
+              "-e",
+              'process.stdout.write("corked-b\\n"); process.stderr.write("corked-stderr-2\\n");',
+            ],
+            standardsNative: true,
+          },
+        ],
+      });
+    } finally {
+      clearTimeout(destroyTimer);
+    }
+    expect(corkedExit).toBe(0);
+    expect(corkedStderr.text()).toContain("corked-stderr-1");
+    expect(corkedStderr.text()).toContain("corked-stderr-2");
     expect(readdirSync(tempRoot)).toEqual([]);
 
     // A throwing replay writer must NOT trigger an unhandledRejection while a peer gate is running.
