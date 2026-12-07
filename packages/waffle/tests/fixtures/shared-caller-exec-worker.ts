@@ -24,7 +24,7 @@ function execDescriptors(context: WorkerExecutionContext) {
   const path = context.fs.resolve(root.resource.handle, "still-usable");
   assert(typeof path !== "number" && path.node !== undefined);
   const node = path.node;
-  context.fs.retain(node);
+  context.fs.retain(node, { access: "readwrite", append: true, nonblock: true });
   const resource = {
     kind: "file",
     handle: node,

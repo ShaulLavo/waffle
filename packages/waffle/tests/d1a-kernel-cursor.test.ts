@@ -552,35 +552,38 @@ test("I4: inherited descriptors share live O_APPEND and O_NONBLOCK flags across 
   expect(readText(appendPair.parentFs, appendPair.parentHandle, 16, 0)).toBe("seed!");
 });
 
-test("newly created write-only 0600 file can reopen for reading while 0200 inode still denies read", async () => {
+test("newly created kernel OFDs preserve requested access on reopen while honoring inode mode", async () => {
   const rootIdentity = createTestVfsIdentity();
   const conn = track(connectTestVfsIdentity(rootIdentity), (c) => c.dispose());
   const fs = track(new VfsRuntimeClient(conn.client), (client) => client.dispose());
   const root = fs.preopen("/");
-  const missing = fs.resolve(root, "fresh-wo.txt", true);
-  if (typeof missing === "number") throw new Error(`resolve failed: ${String(missing)}`);
-  const created = fs.create(missing, "file", true, { access: "write" }, 0o600);
-  if (typeof created !== "number") throw new Error(`create failed: ${String(created.error)}`);
-  fs.retain(created, { access: "write" });
-  cleanup.push(() => fs.release(created));
-  expect(fs.write(created, [encoder.encode("written")])).toBe(7);
-
-  // Reopening a newly created 0600 file for reading succeeds against inode policy, and reopening
-  // that read handle again for writing also succeeds against the 0600 inode.
-  const reopened = fs.reopen(created, { access: "read" });
-  cleanup.push(() => fs.release(reopened));
-  expect(readText(fs, reopened, 16)).toBe("written");
-  const reopenedWrite = fs.reopen(reopened, { access: "write" });
-  cleanup.push(() => fs.release(reopenedWrite));
-  expect(fs.write(reopenedWrite, [encoder.encode("W")])).toBe(1);
-  expect(readText(fs, reopened, 16, 0)).toBe("Written");
-
-  // Reopening a newly created 0200 (write-only inode) file for reading still fails with EACCES (2).
-  const missingWo = fs.resolve(root, "mode-200.txt", true);
+  const missingWo = fs.resolve(root, "fresh-wo.txt", true);
   if (typeof missingWo === "number") throw new Error(`resolve failed: ${String(missingWo)}`);
-  const createdWo = fs.create(missingWo, "file", true, { access: "write" }, 0o200);
+  const createdWo = fs.create(missingWo, "file", true, { access: "write" }, 0o600);
   if (typeof createdWo !== "number") throw new Error(`create failed: ${String(createdWo.error)}`);
   fs.retain(createdWo, { access: "write" });
   cleanup.push(() => fs.release(createdWo));
+  expect(fs.write(createdWo, [encoder.encode("written")])).toBe(7);
+
+  // A write-only creating open holds a write-only kernel OFD: reopening for write succeeds,
+  // while reopening for read is refused with EACCES (2).
+  const reopenedWo = fs.reopen(createdWo, { access: "write" });
+  cleanup.push(() => fs.release(reopenedWo));
+  expect(fs.write(reopenedWo, [encoder.encode("W")])).toBe(1);
   expect(() => fs.reopen(createdWo, { access: "read" })).toThrow("filesystem errno 2");
+
+  // A read-write creating open on a 0600 file can reopen for reading and observe both writes;
+  // changing the inode mode to 0200 denies subsequent read reopens with EACCES (2).
+  const missingRw = fs.resolve(root, "fresh-rw.txt", true);
+  if (typeof missingRw === "number") throw new Error(`resolve failed: ${String(missingRw)}`);
+  const createdRw = fs.create(missingRw, "file", true, { access: "readwrite" }, 0o600);
+  if (typeof createdRw !== "number") throw new Error(`create failed: ${String(createdRw.error)}`);
+  fs.retain(createdRw, { access: "readwrite" });
+  cleanup.push(() => fs.release(createdRw));
+  expect(fs.write(createdRw, [encoder.encode("hello")])).toBe(5);
+  const reopenedRo = fs.reopen(createdRw, { access: "read" });
+  cleanup.push(() => fs.release(reopenedRo));
+  expect(readText(fs, reopenedRo, 16)).toBe("hello");
+  expect(fs.setMode(createdRw, 0o200)).toBe(0);
+  expect(() => fs.reopen(createdRw, { access: "read" })).toThrow("filesystem errno 2");
 });
