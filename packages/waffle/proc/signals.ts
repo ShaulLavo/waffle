@@ -36,6 +36,7 @@ export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
 const DISPOSITION_MASK = 3;
 const localSignalScopes = new WeakMapConstructor<object, (pid: number) => boolean>();
+const fatalSignalPruners = new WeakMapConstructor<object, () => void>();
 /** Register a process service's predicate for whether a self-signal on `pid` is row-local. */
 export function registerLocalSignalScope(service: object, check: (pid: number) => boolean): void {
   weakMapSet(localSignalScopes, service, check);
@@ -43,6 +44,13 @@ export function registerLocalSignalScope(service: object, check: (pid: number) =
 export function isLocalSignalScopeFor(service: object, pid: number): boolean {
   const check = weakMapGet(localSignalScopes, service);
   return check ? check(pid) : false;
+}
+/** Register a supervisor's pruner for retired logical-process fatal entries. */
+export function registerSupervisorFatalPruner(supervisor: object, prune: () => void): void {
+  weakMapSet(fatalSignalPruners, supervisor, prune);
+}
+export function pruneSupervisorFatalSignals(supervisor: object): void {
+  weakMapGet(fatalSignalPruners, supervisor)?.();
 }
 /** 32 and 33 own no signal; mask scans skip them. */
 function signalCell(signal: number): boolean {

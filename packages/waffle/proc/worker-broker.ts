@@ -23,8 +23,8 @@ import {
   type ProcessAdmissionEvent,
   type ProcessAdmissionObserver,
 } from "./admission.js";
-import { requestSignal, type SignalTransport } from "./signals.js";
-import { pruneSupervisorFatalSignals, type ProcessSupervisor } from "./supervisor.js";
+import { pruneSupervisorFatalSignals, requestSignal, type SignalTransport } from "./signals.js";
+import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
   ProcessError,
