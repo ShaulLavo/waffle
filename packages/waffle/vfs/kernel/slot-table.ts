@@ -82,6 +82,7 @@ export const SlotAccess = {
   CONNECT: 1 << 14,
   SYNC: 1 << 15,
   POLL: 1 << 16,
+  LOCK: 1 << 17,
 } as const;
 
 // Bit positions mirror `FD_RIGHT_*` in `vfs/kernel/ofd.ts` without introducing an import cycle.
@@ -90,6 +91,7 @@ const RIGHT_BIT_WRITE = 1n << 1n;
 const RIGHT_BIT_SEEK = 1n << 2n;
 const RIGHT_BIT_STAT = 1n << 3n;
 const RIGHT_BIT_SYNC = 1n << 4n;
+const RIGHT_BIT_LOCK = 1n << 5n;
 const RIGHT_BIT_IOCTL = 1n << 6n;
 const RIGHT_BIT_POLL = 1n << 7n;
 const RIGHT_BIT_SOCK = 1n << 8n;
@@ -121,6 +123,7 @@ export function rightsToSlotAccess(rights: bigint): number {
   if ((rights & RIGHT_BIT_SEEK) !== 0n) access |= SlotAccess.SEEK;
   if ((rights & RIGHT_BIT_STAT) !== 0n) access |= SlotAccess.STAT;
   if ((rights & RIGHT_BIT_SYNC) !== 0n) access |= SlotAccess.SYNC;
+  if ((rights & RIGHT_BIT_LOCK) !== 0n) access |= SlotAccess.LOCK;
   if ((rights & RIGHT_BIT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
   if ((rights & RIGHT_BIT_POLL) !== 0n) access |= SlotAccess.POLL;
   if ((rights & RIGHT_BIT_SOCK) !== 0n) access |= SlotAccess.CONNECT;

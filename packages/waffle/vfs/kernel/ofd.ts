@@ -228,7 +228,8 @@ const SLOT_ACCESS_ALL =
   SlotAccess.IOCTL |
   SlotAccess.CONNECT |
   SlotAccess.SYNC |
-  SlotAccess.POLL;
+  SlotAccess.POLL |
+  SlotAccess.LOCK;
 
 let nextCanonicalOfdId = 1n;
 let nextSlotDescId = 1;

@@ -693,7 +693,8 @@ export class ProcessABI {
     if (cloexec === undefined) return -ProcessErrno.BADF;
     if (mode === 2) return cloexec ? 1 : 0;
     if (mode !== 0 && mode !== 1) return -ProcessErrno.INVAL;
-    return descriptors.setCloexec(fd >>> 0, mode === 1) ? 0 : -ProcessErrno.BADF;
+    const err = descriptors.setCloexec(fd >>> 0, mode === 1);
+    return err === 0 ? 0 : -err;
   }
   private ptyOpen(cols: number, rows: number, ptr: number): number {
     validatePtyDimensions(cols, rows);

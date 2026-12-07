@@ -26,6 +26,7 @@ import {
   createWorkerProcessTransport,
   installWorkerBindings,
 } from "../proc/worker-client.js";
+import { ThreadService } from "../thread/service.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   FD_RIGHT_IOCTL,
@@ -295,7 +296,7 @@ test("I2: per-binding handles keep surviving duplicates working after primary cl
     expect(h.writeBytes(fdC, "XY")).toEqual({ errno: 0, written: 2 });
 
     // Mutating cloexec on fdA updates kfdA directly without affecting fdB or fdC.
-    expect(h.wasi.descriptors.setCloexec(fdA, true)).toBe(true);
+    expect(h.wasi.descriptors.setCloexec(fdA, true)).toBe(0);
     expect(h.fs.client.readSlot(kfdA)!.cloexec).toBe(true);
     expect(h.fs.client.readSlot(kfdB)!.cloexec).toBe(false);
     expect(h.fs.client.readSlot(kfdC)!.cloexec).toBe(true);
@@ -650,6 +651,17 @@ test("ProcessABI dup, fd_dup, and fd_cloexec mirror into the kernel slot table a
     h.fs.client.closeFdSync(kfdClo);
     expect(abi.imports.fd_cloexec!(cloexecFd, 1)).toBe(-EBADF);
     expect(abi.imports.fd_cloexec!(cloexecFd, 2)).toBe(-EBADF);
+
+    // Non-EBADF backend failures (e.g. EIO=29) propagate verbatim without evicting the binding.
+    const origSetCloexec = h.fs.descriptorControl.setCloexec;
+    h.fs.descriptorControl.setCloexec = () => 29;
+    try {
+      expect(h.wasi.descriptors.setCloexec(duped, true)).toBe(29);
+      expect(abi.imports.fd_cloexec!(duped, 1)).toBe(-29);
+      expect(h.wasi.descriptors.get(duped)).toBeDefined();
+    } finally {
+      h.fs.descriptorControl.setCloexec = origSetCloexec;
+    }
   });
 });
 
@@ -699,5 +711,180 @@ test("kernel fd limit (EMFILE) and thrown transport errors in dupTo leave descri
     } finally {
       for (const extra of opened) h.fs.client.closeFdSync(extra);
     }
+  });
+});
+
+test("ThreadService keeps a closed primary or duplicate binding handle alive for parked sequential reads", async () => {
+  await withAsyncWasiHarness(async (h) => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const service = new ThreadService({
+      directory: "test-dir",
+      pid: 1,
+      memory,
+      filesystem: h.fs,
+      descriptors: h.wasi.descriptors,
+    });
+    const origReadAsync = h.fs.readAsync.bind(h.fs);
+
+    const runCloseDuringParkedRead = async (closeDuplicate: boolean) => {
+      const fdPrimary = h.openFile(
+        closeDuplicate ? "/thread-dup.txt" : "/thread-primary.txt",
+        "AABBCCDD",
+      );
+      const fdDup = h.wasi.descriptors.dup(fdPrimary);
+      const targetFd = closeDuplicate ? fdDup : fdPrimary;
+      const survivorFd = closeDuplicate ? fdPrimary : fdDup;
+      const targetKfd = descriptorKernelFd(h.wasi.descriptors.get(targetFd)!)!;
+      const survivorKfd = descriptorKernelFd(h.wasi.descriptors.get(survivorFd)!)!;
+
+      const gate = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      let gatedOnce = false;
+      h.fs.readAsync = async (handle, count, position, client) => {
+        if (!gatedOnce) {
+          gatedOnce = true;
+          entered.resolve();
+          await gate.promise;
+        }
+        return await origReadAsync(handle, count, position, client);
+      };
+      try {
+        const firstRead = service.submit(
+          { thread: { directory: "test-dir", pid: 1, tid: 1 }, sequence: closeDuplicate ? 10 : 1 },
+          { kind: "read", fd: targetFd, spans: [{ address: 0, length: 2 }] },
+        );
+        const parkedRead = service.submit(
+          { thread: { directory: "test-dir", pid: 1, tid: 2 }, sequence: closeDuplicate ? 10 : 1 },
+          { kind: "read", fd: targetFd, spans: [{ address: 16, length: 2 }] },
+        );
+        await entered.promise;
+
+        // Close the binding while both the active and queued sequential reads are in flight.
+        expect(h.call("fd_close", targetFd)).toBe(0);
+        // The closed binding's kernel slot must stay open until its held operations complete.
+        expect(h.fs.client.readSlotStatus(targetKfd)).not.toBe("closed");
+
+        gate.resolve();
+        expect(await firstRead).toEqual({ kind: "ok", value: 2 });
+        expect(await parkedRead).toEqual({ kind: "ok", value: 2 });
+        expect(utf8Decode.decode(new Uint8Array(memory.buffer, 0, 2))).toBe("AA");
+        expect(utf8Decode.decode(new Uint8Array(memory.buffer, 16, 2))).toBe("BB");
+
+        // Once both operations finish, the closed binding's kernel fd is closed while the sibling lives.
+        expect(h.fs.client.readSlotStatus(targetKfd)).toBe("closed");
+        expect(h.fs.client.readSlotStatus(survivorKfd)).not.toBe("closed");
+        expect(h.readBytes(survivorFd, 2)).toEqual({ errno: 0, text: "CC" });
+        expect(h.call("fd_close", survivorFd)).toBe(0);
+        expect(h.fs.client.readSlotStatus(survivorKfd)).toBe("closed");
+      } finally {
+        h.fs.readAsync = origReadAsync;
+      }
+    };
+
+    await runCloseDuringParkedRead(false);
+    await runCloseDuringParkedRead(true);
+  });
+});
+
+test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderings", async () => {
+  await withAsyncWasiHarness(async (parent) => {
+    const fdLockable = parent.openFile("/lock-transfer.txt", "01234567");
+    const fdNoLock = parent.wasi.descriptors.dup(fdLockable);
+    const noLockKfd = descriptorKernelFd(parent.wasi.descriptors.get(fdNoLock)!)!;
+    parent.fs.client.fcntlFdSync(
+      noLockKfd,
+      FcntlFdCmd.ATTENUATE_RIGHTS,
+      ALL_KERNEL_RIGHTS & ~FD_RIGHT_LOCK,
+    );
+    expect((parent.fs.client.readSlot(noLockKfd)!.access & SlotAccess.LOCK) === 0).toBe(true);
+
+    const parentClient = new WorkerProcessClient({
+      transport: createWorkerProcessTransport({ pid: 1, job: 1, cwd: "/" }),
+      descriptors: parent.wasi.descriptors,
+      codec: createFilesystemDescriptorCodec(parent.fs),
+      postMessage() {},
+    });
+
+    const verifyOrder = async (
+      firstParentFd: number,
+      secondParentFd: number,
+      lockFirst: boolean,
+    ) => {
+      const plan = parentClient.ownerRequest(1, {
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [
+          { child: 10, parent: firstParentFd },
+          { child: 11, parent: secondParentFd },
+        ],
+      });
+      const wireResources = plan.request.resources as {
+        readonly kind: "vfs";
+        readonly resource: "file" | "directory";
+        readonly kernelFd: number;
+      }[];
+      expect(wireResources.length).toBe(2);
+      const { staged, connection: childConn } = await stageTestVfsSuccessor(
+        parent.fs.connection,
+        wireResources.map((wire) => wire.kernelFd),
+      );
+      staged.publish();
+      const childFs = new VfsRuntimeClient(childConn.client);
+      const child = createWasiHarness({
+        fs: childFs,
+        disposeConn: () => {
+          childFs.dispose();
+          childConn.dispose();
+        },
+      });
+      try {
+        const transport = {
+          ...createWorkerProcessTransport({ pid: lockFirst ? 2 : 3, job: 1, cwd: "/" }),
+          bindings: plan.request.bindings,
+          resources: wireResources.map((wire, idx) =>
+            structuredClone({
+              kind: "filesystem" as const,
+              resource: wire.resource,
+              kernelFd: staged.kernelFds[idx]!,
+            }),
+          ),
+        };
+        installWorkerBindings(
+          transport,
+          child.wasi.descriptors,
+          createFilesystemDescriptorCodec(childFs),
+        );
+        const childLockKfd = descriptorKernelFd(child.wasi.descriptors.get(lockFirst ? 10 : 11)!)!;
+        const childNoLockKfd = descriptorKernelFd(
+          child.wasi.descriptors.get(lockFirst ? 11 : 10)!,
+        )!;
+        expect(childLockKfd).not.toBe(childNoLockKfd);
+        expect(childFs.client.readSlot(childLockKfd)!.descId).toBe(
+          childFs.client.readSlot(childNoLockKfd)!.descId,
+        );
+
+        // Unrestricted child slot acquires and releases a real kernel lock.
+        childFs.client.flockSync(childLockKfd, "exclusive", true);
+        childFs.client.flockSync(childLockKfd, "unlock", false);
+
+        // Lock-restricted child slot is denied with EACCES.
+        expect(() => childFs.client.flockSync(childNoLockKfd, "exclusive", true)).toThrow(
+          VfsErrnoError,
+        );
+        try {
+          childFs.client.flockSync(childNoLockKfd, "exclusive", true);
+        } catch (err) {
+          expect((err as VfsErrnoError).errno).toBe(Errno.EACCES);
+        }
+      } finally {
+        child.dispose();
+      }
+    };
+
+    await verifyOrder(fdLockable, fdNoLock, true);
+    await verifyOrder(fdNoLock, fdLockable, false);
   });
 });

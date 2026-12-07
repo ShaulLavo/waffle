@@ -733,23 +733,23 @@ export class DescriptorTable {
     }
     return entry.cloexec;
   }
-  /** Set or clear one binding's close-on-exec flag. False means the descriptor is not open. */
-  setCloexec(fd: number, cloexec: boolean): boolean {
+  /** Set or clear one binding's close-on-exec flag. Returns WASI errno (0 on success). */
+  setCloexec(fd: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
-    if (!entry) return false;
+    if (!entry) return 8;
     if (this.#control && entry.kernelFd !== undefined && isFilesystemResource(entry.resource)) {
       const err = this.#control.setCloexec(entry.resource.handle, cloexec);
       if (err === 8) {
         this.#evictStale(fd, entry);
-        return false;
+        return 8;
       }
-      if (err !== 0) return false;
+      if (err !== 0) return err;
       entry.cloexec = cloexec;
       this.#syncSnapshot(entry, this.#readLiveSlot(entry.resource.handle));
-      return true;
+      return 0;
     }
     entry.cloexec = cloexec;
-    return true;
+    return 0;
   }
   /** Monotonically attenuate descriptor rights in both the cache and the kernel. Returns WASI errno (0 on success). */
   setRights(fd: number, base: bigint, inheriting: bigint): number {
