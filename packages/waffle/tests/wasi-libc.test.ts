@@ -268,7 +268,6 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           namespaces: () => ({
             env: { memory: new WebAssembly.Memory({ initial: 4, maximum: 256 }) },
           }),
-          resolveTerminal: () => sink(output),
           beforeBindings({ wasi }) {
             expect(wasi.descriptors.get(4)?.preopen).toBe("/");
             expect(released).toBe(0);
@@ -286,6 +285,7 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           crossOriginIsolated: true,
           postMessage(message) {
             messages.push(message);
+            if (message.type === "stdout") output.push(new TextDecoder().decode(message.data));
           },
         },
       );

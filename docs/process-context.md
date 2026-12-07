@@ -63,74 +63,11 @@ worker.postMessage(
 
 Broker launches set `hostIdentity` themselves. Adapter callbacks can read `context.identity` without editing `proc/types.ts` or adding a second runtime. Guest-specific UID, EUID and hostname imports remain the guest adapter's responsibility. Logical process queries use the common process ABI described in [Host ABI](host-abi.md). Waffle's preview1 ABI gains no invented POSIX imports.
 
-## Preparing descendants before entry
-
-A root controller can act on every later descendant of its root before that descendant's program launches. This includes processes started by other packages' adapters, such as Bun. Pass `prepareDescendant` to `adoptRuntimeRoot`:
-
-```ts
-const supervisor = await service.ready();
-const unsubscribe = supervisor.onChildExit(({ pid }) => {
-  const member = members.get(pid);
-  if (!member) return; // Rollback never published ownership.
-  track(
-    authority.control(
-      (turn) => {
-        const removed = authority.removeMember(member);
-        if (removed.kind === "error") return removed;
-        turn.publish(() => {
-          members.delete(pid);
-        });
-        return { kind: "ok", value: undefined };
-      },
-      { signal: lifetime.signal },
-    ),
-  );
-});
-await service.adoptRuntimeRoot(root, {
-  prepareDescendant: {
-    terminal: authority,
-    run({ pid, job }, turn) {
-      const group = groups.get(job);
-      if (!group) return { kind: "ok", value: undefined };
-      const admitted = authority.admitExisting({ group, pid });
-      if (admitted.kind === "error") return admitted;
-      turn.publish((receipt) => {
-        members.set(pid, admitted.value.member);
-        reconcileProducer(receipt);
-      });
-      return { kind: "ok", value: undefined };
-    },
-    settled(_descendant, completion) {
-      if (completion.kind === "rolled-back") reconcileProducer(completion.receipt);
-      // Every committed member belongs to onChildExit, even if no adapter was entered.
-    },
-  },
-  async quiesce() {
-    lifetime.abort();
-    await joinTrackedControls();
-  },
-  retired() {
-    unsubscribe();
-    members.clear();
-  },
-});
-```
-
-The kernel waits for the declared authority before invoking `run` synchronously once. It never replays a callback after partial progress. `run` returns a synchronous `TerminalResult<void>`; promises are invalid. `data` remains a frozen clone of spawn claims without `filesystem` and `pipeRegistry`, not proof of membership. Guest metadata is unchanged.
-
-A successful `run` alone is not a commit. Publish local maps and cached state only through `turn.publish`. Precommit failure/cancellation discards staged metadata and publications. Its completion is `rolled-back`; a not-entered receipt has no fresh state, while an acquired rollback receipt reconciles real handles. Provisional new handles are invalid and reused state is not rewound.
-
-After commit/publication, a final entry check can still cancel launch. That completion is `committed` with `entry: "not-entered"`, and membership remains owned by `onChildExit` cleanup. `entry: "adapter-invoked"` proves only launcher invocation, not a Worker or guest entry. Completion is synchronous and occurs once before exit/retirement callbacks. A racing kill remains fenced by worker entry commit. Options are captured at adoption.
-
-`track`, `joinTrackedControls` and `reconcileProducer` above are caller bookkeeping. Close task admission, abort and join every control/input wait before disposing the producer or stopping its native consumer. [Waiting terminal control](terminal-control.md) gives exact receipts and input-observation semantics. Keep the exit subscription until root retirement; if adoption fails, unsubscribe in caller cleanup. Do not register a second process controller or implement a private gate, spin or timer retry.
-
 ## Identity helpers
 
 `@waffle-os/runtime/adapter/host` exports the identity types and `createProcessIdentity`. These dependency-free helpers support custom adapters without loading the process supervisor. The page facade still loads process implementation only when its process service is requested.
 
 ## Verification scope
-
-`tests/descendant-preparation.test.ts` runs the real broker, supervisor, shared directory and terminal authority. The root admits a same-job grandchild in the hook, and the grandchild reads queued input through its unchanged identity-only context. The tests also cover cleanup alongside a foreign adapter's controller, hook failures, a kill, root exit or disposal from inside the hook, a cross-worker kill before entry, and root isolation. The adapter's Worker is replaced by a launch callback.
 
 `tests/runtime-process-context.test.ts` changes configured UID, EUID, and hostname and checks values stored by an original Wasm fixture. It verifies real shared-directory ancestry, unavailable host identity, frozen snapshots, and rejection of adapter and environment overrides. Its in-process Worker fixture runs the actual broker and bootstrap. It is not a native-browser campaign or a Shell compatibility-score claim. Shell must adopt the API and wire its own guest imports before its automatic variables can use these values.
 

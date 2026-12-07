@@ -40,10 +40,8 @@ import {
   type ProcessOwnerChannel,
 } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
-import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
-import { registerTerminalSignalDelivery } from "../terminal/state.js";
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
 type HostOwnerChannel = ProcessOwnerChannel;
@@ -120,7 +118,6 @@ export class OwnerRoots {
       readonly key: number;
       readonly template: FilesystemIdentity;
       readonly transport: WorkerProcessTransport;
-      readonly unregisterTerminalSignals: () => void;
     }
   >();
   private readonly rootKeyToPid = new Map<number, number>();
@@ -300,22 +297,6 @@ export class OwnerRoots {
     return this.host.signalJob(root.key, job, signal);
   }
 
-  private async deliverTerminalSignal(
-    rootPid: number,
-    targets: readonly OwnerSignalTarget[],
-    signal: number,
-  ): Promise<void> {
-    const root = this.roots.get(rootPid);
-    if (!root || this.failure !== undefined || this.broker.suspended()) return;
-    const result = await this.host.signalTargets(root.key, targets, signal);
-    this.broker.signalNotice(
-      workerProcessDirectoryId(root.transport),
-      result.pids,
-      result.fatalPids,
-      signal,
-    );
-  }
-
   private handleSignalNotice(notice: OwnerSignalNotice): void {
     const rootPid = this.rootKeyToPid.get(notice.root);
     if (rootPid === undefined) {
@@ -475,10 +456,7 @@ export class OwnerRoots {
       this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
     }
     const key = this.host.registerRoot(transport, template);
-    const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
-      this.deliverTerminalSignal(transport.pid, targets, signal),
-    );
-    this.roots.set(transport.pid, { key, template, transport, unregisterTerminalSignals });
+    this.roots.set(transport.pid, { key, template, transport });
     this.rootKeyToPid.set(key, transport.pid);
     this.templates.set(key, template);
   }
@@ -538,6 +516,50 @@ export class OwnerRoots {
     return this.host.hostSpawn(image.key, () => spawn(image.channel));
   }
 
+  private requireRootKey(pid: number): number {
+    const root = this.roots.get(pid);
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
+    return root.key;
+  }
+
+  hostTtyOpen(
+    pid: number,
+    cols: number,
+    rows: number,
+  ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
+    return this.host.hostTtyOpen(this.requireRootKey(pid), cols, rows);
+  }
+
+  hostTtyWrite(pid: number, endpointId: number, bytes: Uint8Array): Promise<number> {
+    return this.host.hostTtyWrite(this.requireRootKey(pid), endpointId, bytes);
+  }
+
+  hostTtyRead(
+    pid: number,
+    endpointId: number,
+    maxBytes: number,
+  ): {
+    readonly id: number;
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+  } {
+    return this.host.hostTtyRead(this.requireRootKey(pid), endpointId, maxBytes);
+  }
+
+  hostTtyReadCancel(pid: number, id: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyReadCancel(root.key, id);
+  }
+
+  hostTtyResize(pid: number, endpointId: number, cols: number, rows: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyResize(root.key, endpointId, cols, rows);
+  }
+
+  hostTtyClose(pid: number, endpointId: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyClose(root.key, endpointId);
+  }
+
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
@@ -570,7 +592,6 @@ export class OwnerRoots {
     for (const [transferId, ownerRoot] of this.ttyTransferRoots) {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
-    root.unregisterTerminalSignals();
     this.broker.options.filesystem.setTtyTable?.(root.template.pid, null);
     this.receipts.forgetRoot(root.key);
     try {

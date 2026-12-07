@@ -541,7 +541,6 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
         transport,
         wasi: wasi as never,
         executor: {},
-        discardedStdio: [],
         hostOutput: undefined,
         output: (_type, data) => data.length,
         cancellation: new AbortController(),

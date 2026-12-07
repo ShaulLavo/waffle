@@ -53,6 +53,7 @@ export type WireResource =
       readonly endpointId: number;
       readonly role: TtyRole;
       readonly viaCtty?: boolean;
+      readonly hostTerminalSlave?: boolean;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   /** A description with no shared state, such as a terminal or the null device. */
@@ -352,6 +353,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       endpointId: number;
       role: TtyRole;
       viaCtty?: boolean;
+      hostTerminalSlave?: boolean;
       fdflags: SharedArrayBuffer;
     };
     return {
@@ -362,6 +364,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
         endpointId: tty.endpointId,
         role: tty.role,
         ...(tty.viaCtty ? { viaCtty: true } : {}),
+        ...(tty.hostTerminalSlave ? { hostTerminalSlave: true } : {}),
       },
       entry: { kind: "tty", fdflags: tty.fdflags },
     };

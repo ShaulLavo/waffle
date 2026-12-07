@@ -301,31 +301,6 @@ for (const phase of ["normal", "setup-failure", "binding-failure", "fatal", "dis
     }
   });
 
-test("a resolved inherited stream is not closed again as discarded stdio", async () => {
-  const transport = await spawn([{ child: 7, parent: 2 }]);
-  let closed = 0;
-  const stream: Stream = {
-    kind: "pipe",
-    read: () => 0,
-    write: () => 0,
-    readiness: () => ({ readable: true, writable: true, hangup: false }),
-    close() {
-      closed++;
-    },
-  };
-  const messages = await launch(transport, {
-    stdio: { 1: stream, 2: stream },
-    resolveTerminal: () => stream,
-    instantiated({ wasi }) {
-      expect(closed).toBe(0);
-      wasi.descriptors.close(7);
-      expect(closed).toBe(1);
-    },
-  });
-  expect(closed).toBe(1);
-  expect(messages.filter((m) => m.type === "exit")).toMatchObject([{ code: 0 }]);
-});
-
 test("executor hooks can transfer omitted stdio into another descriptor", async () => {
   const transport = await spawn([]);
   let closed = 0;

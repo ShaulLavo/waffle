@@ -1,6 +1,6 @@
 import type { ProcessObservationSource } from "./observation.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
-import type { ResolvedExecutable } from "./registry.js";
+import type { CommandPrograms, ResolvedExecutable } from "./registry.js";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -83,6 +83,8 @@ export interface ProcessRecord {
   readonly job: number;
   /** Fixed at spawn; see `inheritedCgroup`. */
   readonly cgroup?: string;
+  /** Per-command program admission policy, inherited by descendants and preserved across exec. */
+  readonly commandPrograms?: CommandPrograms;
   image: ProcessImage;
   replacement?: ProcessReplacement;
   replacementCleanup?: Promise<void>;

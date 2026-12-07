@@ -2,14 +2,6 @@ import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import {
-  attachTerminal,
-  claimTerminalAuthority,
-  createTerminalSession,
-  type TerminalPolicy,
-  type TerminalResult,
-} from "../browser/runtime-terminals.js";
-import { H, registerTerminalSignalDelivery } from "../browser/terminal/state.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { declareModuleMemory } from "../memory/declarations.js";
@@ -79,7 +71,7 @@ import { ROOT_CALLER } from "../vfs/types.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
-import { createOwnerCommits, createOwnerHarness, reserveOwnerChild } from "./owner-harness.js";
+import { createOwnerHarness, reserveOwnerChild } from "./owner-harness.js";
 
 useGlobalWorkerRestore(afterEach);
 setDefaultTimeout(30_000);
@@ -400,21 +392,6 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
     spawnCommand,
     startExec,
   };
-}
-
-function tinyPolicy(): TerminalPolicy {
-  return {
-    inputReadiness: () => ({ readable: false, nbytes: 0 }),
-    tryRead: () => -6,
-    transition: () => ({ kind: "ok", value: undefined }),
-    tryWrite: (_target, chunks) => chunks.reduce((sum, bytes) => sum + bytes.length, 0),
-    outputReadiness: () => ({ writable: true }),
-  };
-}
-
-function must<T>(result: TerminalResult<T>): T {
-  if (result.kind === "error") throw new Error(result.code);
-  return result.value;
 }
 
 function createControlledAttachmentPort() {
@@ -1257,186 +1234,6 @@ test("DelegatedSignals.send unwinds on owner fault before teardown joins and rep
   f2.ownerWorker.crash("owner fault during delegated signal");
   await f2.broker.dispose();
   expect(faultCommandResult).toBe("revoked");
-});
-
-test("all four terminal SIGWINCH producers route through the process owner with the terminal gate unlocked", async () => {
-  const root = createWorkerProcessTransport({ capacity: 32 });
-  const owner = createOwnerCommits(root);
-  const deliveries: {
-    readonly gate: bigint;
-    readonly pids: readonly number[];
-    readonly signal: number;
-  }[] = [];
-
-  const display = createTerminalSession({ controller: root, geometry: { columns: 80, rows: 24 } });
-  const gateWords = new BigInt64Array(
-    (display.identity as unknown as { readonly buffer: SharedArrayBuffer }).buffer,
-  );
-  const unregister = registerTerminalSignalDelivery(root, (targets, signal) => {
-    const gate = Atomics.load(gateWords, H.gate >>> 1);
-    deliveries.push({ gate, pids: targets.map((t) => t.pid), signal });
-    owner.signalTargets(targets, signal);
-  });
-  cleanup.push(() => {
-    unregister();
-    owner.dispose();
-  });
-
-  const policy = tinyPolicy();
-  const attachment = attachTerminal({
-    context: display.inherit(),
-    process: root,
-    checkActive: () => {},
-    policy,
-  });
-  const authority = must(
-    claimTerminalAuthority({
-      identity: display.identity,
-      process: root,
-      checkActive: () => {},
-      policy,
-    }),
-  );
-  cleanup.push(() => {
-    attachment.dispose();
-    display.close("disposed");
-  });
-
-  // Set SIGWINCH (28) to HANDLE on root and child so we observe every queued delivery via takeSignal.
-  const rootSignals = workerProcessState(root).signals;
-  setSignalDisposition(rootSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
-  const groupA = must(authority.createGroup({ initialMode: "raw" }));
-  const rootMember = must(authority.admitExisting({ group: groupA, pid: root.pid }));
-  must(authority.acquire({ group: groupA, expected: null }));
-
-  // Producer 1: display.resize
-  deliveries.length = 0;
-  must(display.resize({ columns: 100, rows: 30 }));
-  expect(deliveries).toEqual([{ gate: 0n, pids: [root.pid], signal: Signal.SIGWINCH }]);
-  expect(takeSignal(rootSignals.signalState)).toBe(Signal.SIGWINCH);
-
-  // Producer 2: authority.bindMember into the currently selected foreground group
-  const child = reserveOwnerChild(root, { job: 0 });
-  const childSignals = workerProcessState(child).signals;
-  setSignalDisposition(childSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
-  const plan = must(authority.planMember({ group: groupA, parent: rootMember.member }));
-  deliveries.length = 0;
-  const leaseAfterBind = must(
-    authority.bindMember({ planned: plan.member, pid: child.pid }),
-  ).lease!;
-  expect(deliveries).toHaveLength(1);
-  expect(deliveries[0]!.gate).toBe(0n);
-  expect(deliveries[0]!.signal).toBe(Signal.SIGWINCH);
-  expect(deliveries[0]!.pids).toContain(child.pid);
-  expect(takeSignal(childSignals.signalState)).toBe(Signal.SIGWINCH);
-  expect(takeSignal(rootSignals.signalState)).toBe(Signal.SIGWINCH);
-
-  // Producer 3: foreground selection change (authority.transfer to groupB)
-  const peer = reserveOwnerChild(root, { job: 0 });
-  const peerSignals = workerProcessState(peer).signals;
-  setSignalDisposition(peerSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
-  const groupB = must(authority.createGroup({ initialMode: "cooked" }));
-  must(authority.admitExisting({ group: groupB, pid: peer.pid }));
-  deliveries.length = 0;
-  const leaseB = must(authority.transfer({ from: leaseAfterBind, to: groupB }));
-  expect(deliveries).toEqual([{ gate: 0n, pids: [peer.pid], signal: Signal.SIGWINCH }]);
-  expect(takeSignal(peerSignals.signalState)).toBe(Signal.SIGWINCH);
-
-  // Producer 4: deferred authority.control rollback sends nothing; commit delivers with gate unlocked.
-  deliveries.length = 0;
-  const rolledBack = await authority.control(() => {
-    must(authority.transfer({ from: leaseB, to: groupA }));
-    return { kind: "error", code: "CANCELED" };
-  });
-  expect(rolledBack.receipt.phase).toBe("rolled-back");
-  expect(deliveries).toEqual([]);
-  expect(takeSignal(rootSignals.signalState)).toBe(0);
-
-  deliveries.length = 0;
-  const committed = await authority.control(() => {
-    must(authority.transfer({ from: leaseB, to: groupA }));
-    return { kind: "ok", value: undefined };
-  });
-  expect(committed.receipt.phase).toBe("committed");
-  expect(deliveries).toHaveLength(1);
-  expect(deliveries[0]!.gate).toBe(0n);
-  expect(deliveries[0]!.signal).toBe(Signal.SIGWINCH);
-  expect(deliveries[0]!.pids.toSorted()).toEqual([root.pid, child.pid].toSorted());
-  expect(takeSignal(rootSignals.signalState)).toBe(Signal.SIGWINCH);
-  expect(takeSignal(childSignals.signalState)).toBe(Signal.SIGWINCH);
-});
-
-test("cloned terminal identity delivers SIGWINCH through the process owner on acquire and resize", async () => {
-  const f = await createBrokerFixture();
-  const child = await f.spawnGuest("source");
-  const childSignals = workerProcessState(child.transport).signals;
-  setSignalDisposition(childSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
-
-  const display = createTerminalSession({
-    controller: f.root,
-    geometry: { columns: 80, rows: 24 },
-  });
-  const clonedIdentity = structuredClone(display.identity);
-  const originalDir = (display.identity as unknown as { readonly directory: SharedArrayBuffer })
-    .directory;
-  const clonedDir = (clonedIdentity as unknown as { readonly directory: SharedArrayBuffer })
-    .directory;
-  expect(clonedDir).not.toBe(originalDir);
-
-  const policy = tinyPolicy();
-  const authority = must(
-    claimTerminalAuthority({
-      identity: clonedIdentity,
-      process: f.root,
-      checkActive: () => {},
-      policy,
-    }),
-  );
-  cleanup.push(() => display.close("disposed"));
-
-  const group = must(authority.createGroup({ initialMode: "raw" }));
-  must(authority.admitExisting({ group, pid: child.pid }));
-  must(authority.acquire({ group, expected: null }));
-
-  await until(
-    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
-    "cloned identity acquire SIGWINCH",
-  );
-
-  // Resize through a display constructed from a cloned controller transport also delivers SIGWINCH.
-  must(display.resize({ columns: 100, rows: 32 }));
-  await until(
-    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
-    "resize SIGWINCH after cloned acquire",
-  );
-
-  const clonedRoot = structuredClone(f.root);
-  expect(clonedRoot.directory).not.toBe(f.root.directory);
-  const clonedDisplay = createTerminalSession({
-    controller: clonedRoot,
-    geometry: { columns: 80, rows: 24 },
-  });
-  cleanup.push(() => clonedDisplay.close("disposed"));
-  const clonedAuthority = must(
-    claimTerminalAuthority({
-      identity: structuredClone(clonedDisplay.identity),
-      process: clonedRoot,
-      checkActive: () => {},
-      policy,
-    }),
-  );
-  const group2 = must(clonedAuthority.createGroup({ initialMode: "cooked" }));
-  must(clonedAuthority.admitExisting({ group: group2, pid: child.pid }));
-  must(clonedAuthority.acquire({ group: group2, expected: null }));
-  await until(
-    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
-    "cloned display controller acquire SIGWINCH",
-  );
-  must(clonedDisplay.resize({ columns: 120, rows: 40 }));
-  await until(
-    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
-    "cloned display controller resize SIGWINCH",
-  );
 });
 
 test("mixed job signal delivery reaches owner-managed, plain, and reserved targets before callbacks", async () => {

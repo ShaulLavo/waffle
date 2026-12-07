@@ -17,6 +17,8 @@ import {
 import { SIGNAL_BLOCKED, SignalDisposition } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
+  HOST_TTY_CALLER,
+  HOST_TTY_IMAGE_KEY,
   TtyController,
   type TtyCaller,
   type TtyEndpointDescriptor,
@@ -156,7 +158,10 @@ export type OwnerControlMessage =
       readonly vfsPid: number;
       readonly caller: CallerContext;
       readonly cgroup?: string;
+      readonly hostPrograms?: "byte-backed" | "guest";
       readonly commandTransfer?: SharedArrayBuffer;
+      /** True only for a page-owned command root image (never a guest worker). */
+      readonly hostCommand?: boolean;
       /** The image's request lane and body region, charged when the page admitted it. */
       readonly lane: SharedArrayBuffer;
       readonly body: SharedArrayBuffer;
@@ -177,7 +182,43 @@ export type OwnerControlMessage =
   /** Page reports a session leader exit so the owner detaches any controlling terminal. */
   | { readonly type: "tty-session-leader-exit"; readonly root: number; readonly sessionId: number }
   /** Page reports a logical process exit to clear its per-process controlling terminal entry. */
-  | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number };
+  | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number }
+  /** Page opens a host-held PTY master on `root` (`runtime.openTerminal`). */
+  | {
+      readonly type: "host-tty-open";
+      readonly id: number;
+      readonly root: number;
+      readonly cols: number;
+      readonly rows: number;
+    }
+  /** Page writes ingress bytes to a host-held PTY master. */
+  | {
+      readonly type: "host-tty-write";
+      readonly id: number;
+      readonly root: number;
+      readonly endpointId: number;
+      readonly bytes: Uint8Array;
+    }
+  /** Page pulls output bytes from a host-held PTY master (parks until output or master close). */
+  | {
+      readonly type: "host-tty-read";
+      readonly id: number;
+      readonly root: number;
+      readonly endpointId: number;
+      readonly maxBytes: number;
+    }
+  /** Page cancels a parked `host-tty-read`. */
+  | { readonly type: "host-tty-read-cancel"; readonly id: number; readonly root: number }
+  /** Page resizes a host-held PTY master (`TIOCSWINSZ` + `SIGWINCH`). */
+  | {
+      readonly type: "host-tty-resize";
+      readonly root: number;
+      readonly endpointId: number;
+      readonly cols: number;
+      readonly rows: number;
+    }
+  /** Page closes a host-held PTY master (`SIGHUP`/`SIGCONT` + EOF). */
+  | { readonly type: "host-tty-close"; readonly root: number; readonly endpointId: number };
 
 /** accepted: registered, or already registered; closed: registered and retired at once. */
 export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
@@ -238,6 +279,33 @@ export type OwnerPageMessage =
       readonly ok: boolean;
       readonly transfer?: TtyTransferRecord;
       readonly errno?: number;
+    }
+  /** Reply to `host-tty-open`. */
+  | {
+      readonly type: "host-tty-opened";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly slot?: number;
+      readonly generation?: number;
+      readonly endpointId?: number;
+      readonly errno?: number;
+    }
+  /** Reply to `host-tty-write`. */
+  | {
+      readonly type: "host-tty-written";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly consumed: number;
+      readonly errno?: number;
+    }
+  /** Reply to `host-tty-read`. */
+  | {
+      readonly type: "host-tty-read-reply";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly bytes?: Uint8Array;
+      readonly eof?: boolean;
+      readonly errno?: number;
     };
 
 export interface OwnerPage {
@@ -266,6 +334,7 @@ export class ProcessOwnerService {
     number,
     { readonly root: number; resolve(result: number): void }
   >();
+  private readonly hostTtyReads = new Map<number, { readonly root: number; cancel(): void }>();
   private nextSignalAck = 1;
   private nextTtyTransferId = 1;
   private readonly fence: NamedPipeFence;
@@ -423,6 +492,25 @@ export class ProcessOwnerService {
         return;
       case "tty-process-exit":
         this.roots.get(message.root)?.ttys.onProcessExit(message.logicalPid);
+        return;
+      case "host-tty-open":
+        this.handleHostTtyOpen(message);
+        return;
+      case "host-tty-write":
+        this.handleHostTtyWrite(message);
+        return;
+      case "host-tty-read":
+        this.handleHostTtyRead(message);
+        return;
+      case "host-tty-read-cancel":
+        this.handleHostTtyReadCancel(message);
+        return;
+      case "host-tty-resize":
+        this.handleHostTtyResize(message);
+        return;
+      case "host-tty-close":
+        this.roots.get(message.root)?.ttys.closeHold(HOST_TTY_IMAGE_KEY, message.endpointId);
+        return;
     }
   }
 
@@ -446,7 +534,9 @@ export class ProcessOwnerService {
       vfsPid: message.vfsPid,
       caller: message.caller,
       ...(message.cgroup === undefined ? {} : { cgroup: message.cgroup }),
+      ...(message.hostPrograms === undefined ? {} : { hostPrograms: message.hostPrograms }),
       ...(message.commandTransfer ? { commandTransfer: message.commandTransfer } : {}),
+      ...(message.hostCommand ? { hostCommand: true } : {}),
       lane,
       retired: false,
     };
@@ -558,7 +648,170 @@ export class ProcessOwnerService {
     this.roots.delete(key);
     this.releasedRoots.add(key);
     this.releaseRootSignalAcks(key);
+    this.cancelRootHostTtyReads(key);
     this.rootUnreferenced(key);
+  }
+
+  private cancelRootHostTtyReads(root: number): void {
+    for (const [id, entry] of Array.from(this.hostTtyReads)) {
+      if (entry.root !== root) continue;
+      this.hostTtyReads.delete(id);
+      entry.cancel();
+    }
+  }
+
+  private postHostTtyReadResult(id: number, result: number, payload?: Uint8Array): void {
+    if (result < 0) {
+      this.postPageMessage({ type: "host-tty-read-reply", id, ok: false, errno: -result });
+      return;
+    }
+    this.postPageMessage({
+      type: "host-tty-read-reply",
+      id,
+      ok: true,
+      bytes: payload ?? EMPTY_TTY_REPLY,
+      eof: result === 0,
+    });
+  }
+
+  private createHostTtyReadPark(id: number, root: number): TtyParkContext {
+    let settled = false;
+    let cancelled = false;
+    const cancel = (): void => {
+      if (settled) return;
+      cancelled = true;
+      settled = true;
+      this.postHostTtyReadResult(id, 0);
+    };
+    return {
+      onPark: () => {
+        this.hostTtyReads.set(id, { root, cancel });
+      },
+      tryClaim: () => !settled && !cancelled,
+      isCancelled: () => cancelled,
+      complete: (result, payload) => {
+        if (settled) return;
+        settled = true;
+        this.hostTtyReads.delete(id);
+        this.postHostTtyReadResult(id, result, payload);
+      },
+    };
+  }
+
+  private handleHostTtyOpen(
+    message: Extract<OwnerControlMessage, { type: "host-tty-open" }>,
+  ): void {
+    const root = this.roots.get(message.root);
+    if (!root) {
+      this.postPageMessage({
+        type: "host-tty-opened",
+        id: message.id,
+        ok: false,
+        errno: ProcessErrno.SRCH,
+      });
+      return;
+    }
+    try {
+      const opened = root.ttys.openHostMaster(message.cols, message.rows);
+      this.postPageMessage({
+        type: "host-tty-opened",
+        id: message.id,
+        ok: true,
+        slot: opened.slot,
+        generation: opened.generation,
+        endpointId: opened.endpointId,
+      });
+    } catch (error) {
+      this.postPageMessage({
+        type: "host-tty-opened",
+        id: message.id,
+        ok: false,
+        errno: spawnError(error).errno,
+      });
+    }
+  }
+
+  private handleHostTtyWrite(
+    message: Extract<OwnerControlMessage, { type: "host-tty-write" }>,
+  ): void {
+    const root = this.roots.get(message.root);
+    if (!root) {
+      this.postPageMessage({
+        type: "host-tty-written",
+        id: message.id,
+        ok: false,
+        consumed: 0,
+        errno: ProcessErrno.SRCH,
+      });
+      return;
+    }
+    try {
+      const op = root.ttys.write(HOST_TTY_CALLER, message.endpointId, message.bytes, true);
+      const consumed = op.kind === "done" && op.result >= 0 ? op.result : 0;
+      const ok = op.kind === "done" && op.result >= 0;
+      this.postPageMessage({
+        type: "host-tty-written",
+        id: message.id,
+        ok,
+        consumed,
+        ...(ok ? {} : { errno: op.kind === "done" ? -op.result : WASI_EIO }),
+      });
+    } catch (error) {
+      this.postPageMessage({
+        type: "host-tty-written",
+        id: message.id,
+        ok: false,
+        consumed: 0,
+        errno: spawnError(error).errno,
+      });
+    }
+  }
+
+  private handleHostTtyRead(
+    message: Extract<OwnerControlMessage, { type: "host-tty-read" }>,
+  ): void {
+    const root = this.roots.get(message.root);
+    if (!root) {
+      this.postHostTtyReadResult(message.id, 0);
+      return;
+    }
+    const park = this.createHostTtyReadPark(message.id, message.root);
+    try {
+      const op = root.ttys.read(
+        HOST_TTY_CALLER,
+        message.endpointId,
+        message.maxBytes,
+        false,
+        park,
+        true,
+      );
+      if (op.kind === "done") this.postHostTtyReadResult(message.id, op.result, op.payload);
+    } catch (error) {
+      this.hostTtyReads.delete(message.id);
+      this.postHostTtyReadResult(message.id, -spawnError(error).errno);
+    }
+  }
+
+  private handleHostTtyReadCancel(
+    message: Extract<OwnerControlMessage, { type: "host-tty-read-cancel" }>,
+  ): void {
+    const pending = this.hostTtyReads.get(message.id);
+    if (!pending) return;
+    this.hostTtyReads.delete(message.id);
+    pending.cancel();
+    this.roots.get(message.root)?.ttys.pruneCancelledWaiters();
+  }
+
+  private handleHostTtyResize(
+    message: Extract<OwnerControlMessage, { type: "host-tty-resize" }>,
+  ): void {
+    const root = this.roots.get(message.root);
+    if (!root) return;
+    try {
+      root.ttys.resizeHostMaster(message.endpointId, message.cols, message.rows);
+    } catch {
+      /* Ignore resize after host master close. */
+    }
   }
 
   private acknowledgeSignal(id: number, ok: boolean, errno?: number): void {
@@ -1073,6 +1326,7 @@ export class ProcessOwnerService {
     this.tick.stop();
     this.fence.changed();
     this.releaseAllSignalAcks();
+    this.hostTtyReads.clear();
     for (const root of this.roots.values()) root.ttys.dispose();
     this.reportFault(error);
   }

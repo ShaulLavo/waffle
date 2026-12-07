@@ -40,8 +40,7 @@ interface ProcessBindingOptions {
   fs: FilesystemClient;
   transport: WorkerProcessTransport;
   wasi: Wasi;
-  executor: Pick<WorkerExecutor, "resolveTerminal" | "spawnData">;
-  discardedStdio: Stream[];
+  executor: Pick<WorkerExecutor, "spawnData">;
   hostOutput: TerminalOutputWriter | undefined;
   output(type: "stdout" | "stderr", data: Uint8Array): number;
   cancellation: AbortController;
@@ -132,9 +131,6 @@ export function processBindingOptions(
     codec: createRuntimeTerminalCodec({
       fallback: pipes.codec(undefined, options.ttyTransport),
       descriptors,
-      resolveTerminal: executor.resolveTerminal
-        ? (target) => transferStdio(executor.resolveTerminal!(target), options.discardedStdio)
-        : undefined,
       output:
         options.hostOutput ??
         deliveredTerminalOutput((target, data) =>

@@ -39,8 +39,10 @@ import {
   checkInheritedDescriptor,
   inheritSpawnDescriptors,
   isMissingRecordError,
+  resolveSpawnCommandPrograms,
   signalWord,
   snapshot,
+  spawnIdentity,
   validFd,
   type RootProcessOptions,
   type SupervisorOptions,
@@ -78,7 +80,6 @@ import {
   type AdmittedSpawnReservation,
   type JobLifetime,
   type ProcessKind,
-  type LogicalProcessIdentity,
   type ChildExitEvent,
   type ProcessLifecycle,
   type ProcessExit,
@@ -644,7 +645,7 @@ export class ProcessSupervisor {
       ? inheritedCgroup(parent.cgroup, spec, processKind)
       : checkedCgroup(ownCgroup(spec));
     const pid = reservation.pid ?? this.table.identities.pid();
-    const processIdentity = this.spawnIdentity(pid, processKind, parent, capturedIdentity);
+    const processIdentity = spawnIdentity(pid, processKind, parent, capturedIdentity);
     this.table.checkPid(pid, admitted ? reservation.outcome : undefined);
     const observation = admitProcessObservation(pid, outcome, reservation.observation);
     const { job, createdJob } = this.resolveSpawnJob(
@@ -661,6 +662,13 @@ export class ProcessSupervisor {
     try {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
+      const commandPrograms = resolveSpawnCommandPrograms(
+        parent,
+        parentPid,
+        reservation.rootPid,
+        request,
+        this.options.commandPrograms,
+      );
       this.table.insert(
         {
           pid,
@@ -669,6 +677,7 @@ export class ProcessSupervisor {
           processIdentity,
           job,
           cgroup,
+          ...(commandPrograms === undefined ? {} : { commandPrograms }),
           image: createProcessImage(1, request.cwd, descriptors, request, revocations),
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
@@ -784,23 +793,6 @@ export class ProcessSupervisor {
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed");
   }
-  private spawnIdentity(
-    pid: number,
-    kind: ProcessKind,
-    parent: ProcessRecord | undefined,
-    captured: LogicalProcessIdentity | undefined,
-  ): LogicalProcessIdentity {
-    const pair =
-      captured ??
-      snapshotLogicalProcessIdentity(
-        kind === "thread"
-          ? parent!.processIdentity
-          : { pid, parentPid: parent!.processIdentity.pid },
-      );
-    if (kind === "process" && pair.pid !== pid)
-      throw new ProcessError(ProcessErrno.INVAL, "process leader must own its execution identity");
-    return pair;
-  }
   private admittedIdentity(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation) {
     const pair = snapshotLogicalProcessIdentity(reservation.processIdentity!);
     const observation = reservation.observation;
@@ -880,7 +872,7 @@ export class ProcessSupervisor {
             throw new Error("process exited before executable admission completed");
         },
         image.request!.argv,
-        this.options.commandPrograms?.(record.rootPid),
+        record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
         image.request!.searchPath,
         image.request!.cwdContext,
       );
@@ -1082,7 +1074,7 @@ export class ProcessSupervisor {
         replacement.request.unresolvedCwd ? null : replacement.request.cwd,
         active,
         replacement.request.argv,
-        this.options.commandPrograms?.(record.rootPid),
+        record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
         undefined,
         replacement.request.cwdContext,
       );

@@ -225,6 +225,10 @@ export class ProcessOwnerHost {
     number,
     { resolve(transfer: TtyTransferRecord): void; reject(error: unknown): void }
   >();
+  private readonly pendingHostTty = new Map<
+    number,
+    { resolve(value: unknown): void; reject(error: unknown): void }
+  >();
   /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
   private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
@@ -441,6 +445,62 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "tty-process-exit", root, logicalPid });
   }
 
+  hostTtyOpen(
+    root: number,
+    cols: number,
+    rows: number,
+  ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
+    return this.requestControl(this.pendingHostTty, root, (id) => ({
+      type: "host-tty-open",
+      id,
+      root,
+      cols,
+      rows,
+    })) as Promise<{
+      readonly slot: number;
+      readonly generation: number;
+      readonly endpointId: number;
+    }>;
+  }
+
+  hostTtyWrite(root: number, endpointId: number, bytes: Uint8Array): Promise<number> {
+    return this.requestControl(this.pendingHostTty, root, (id) => ({
+      type: "host-tty-write",
+      id,
+      root,
+      endpointId,
+      bytes,
+    })) as Promise<number>;
+  }
+
+  hostTtyRead(
+    root: number,
+    endpointId: number,
+    maxBytes: number,
+  ): {
+    readonly id: number;
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+  } {
+    let requestId = 0;
+    const promise = this.requestControl(this.pendingHostTty, root, (id) => {
+      requestId = id;
+      return { type: "host-tty-read", id, root, endpointId, maxBytes };
+    }) as Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+    return { id: requestId, promise };
+  }
+
+  hostTtyReadCancel(root: number, id: number): void {
+    this.postQuietly({ type: "host-tty-read-cancel", id, root });
+  }
+
+  hostTtyResize(root: number, endpointId: number, cols: number, rows: number): void {
+    this.postQuietly({ type: "host-tty-resize", root, endpointId, cols, rows });
+  }
+
+  hostTtyClose(root: number, endpointId: number): void {
+    this.postQuietly({ type: "host-tty-close", root, endpointId });
+  }
+
   private requestControl<T>(
     pending: Map<number, { resolve(value: T): void; reject(error: unknown): void }>,
     root: number,
@@ -509,6 +569,7 @@ export class ProcessOwnerHost {
       this.post(
         {
           ...this.image(key, root, transport, filesystem),
+          ...(holder === "command" ? { hostCommand: true } : {}),
           lane: area.lane,
           body: area.body,
         },
@@ -703,6 +764,9 @@ export class ProcessOwnerHost {
     const ttys = Array.from(this.pendingTtyRetains.values());
     this.pendingTtyRetains.clear();
     for (const pending of ttys) pending.reject(error);
+    const hostTtys = Array.from(this.pendingHostTty.values());
+    this.pendingHostTty.clear();
+    for (const pending of hostTtys) pending.reject(error);
   }
 
   /** The page's own termination of the owner is a fault like any other. */
@@ -876,6 +940,7 @@ export class ProcessOwnerHost {
       vfsPid: filesystem.pid,
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
+      ...(transport.hostPrograms === undefined ? {} : { hostPrograms: transport.hostPrograms }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
       ...(ttyTransfers.length ? { ttyTransfers } : {}),
     };
@@ -1018,6 +1083,15 @@ export class ProcessOwnerHost {
       const pending = this.pendingTtyRetains.get(message.id);
       this.pendingTtyRetains.delete(message.id);
       pending?.reject(new ProcessError(ProcessErrno.SRCH, "tty transfer request was not sent"));
+    }
+    if (
+      message.type === "host-tty-open" ||
+      message.type === "host-tty-write" ||
+      message.type === "host-tty-read"
+    ) {
+      const pending = this.pendingHostTty.get(message.id);
+      this.pendingHostTty.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "host tty request was not sent"));
     }
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
@@ -1198,7 +1272,43 @@ export class ProcessOwnerHost {
       case "tty-transfer-retained":
         this.settleTtyTransferRetain(message);
         return;
+      case "host-tty-opened":
+      case "host-tty-written":
+      case "host-tty-read-reply":
+        this.settleHostTty(message);
+        return;
     }
+  }
+
+  private settleHostTty(
+    message: Extract<
+      OwnerPageMessage,
+      { type: "host-tty-opened" | "host-tty-written" | "host-tty-read-reply" }
+    >,
+  ): void {
+    const pending = this.pendingHostTty.get(message.id);
+    if (!pending) return;
+    this.pendingHostTty.delete(message.id);
+    if (!message.ok) {
+      pending.reject(new ProcessError(message.errno ?? 29, "host tty request failed"));
+      return;
+    }
+    if (message.type === "host-tty-opened") {
+      pending.resolve({
+        slot: message.slot!,
+        generation: message.generation!,
+        endpointId: message.endpointId!,
+      });
+      return;
+    }
+    if (message.type === "host-tty-written") {
+      pending.resolve(message.consumed);
+      return;
+    }
+    pending.resolve({
+      bytes: message.bytes ?? new Uint8Array(0),
+      eof: message.eof === true,
+    });
   }
 
   private settleTtyTransferRetain(
