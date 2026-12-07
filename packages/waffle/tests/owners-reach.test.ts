@@ -14,12 +14,13 @@ import {
   formatReachReport,
   type ReachReport,
 } from "../tooling/owners/reach.ts";
-import { testCap } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
 
 /** Full-package Knip and TypeScript reachability CLIs contend for CPU under parallel test runs. */
 const CLI_ANALYSIS_LIMIT_MS = 110_000;
 const SINGLE_ANALYSIS_CAP_MS = testCap(1, CLI_ANALYSIS_LIMIT_MS);
 const DOUBLE_ANALYSIS_CAP_MS = testCap(2, CLI_ANALYSIS_LIMIT_MS);
+const KNIP_FIXTURE_CAP_MS = testCap(1, 2 * CLI_ANALYSIS_LIMIT_MS + CHILD_LIMIT_MS);
 const KNIP_SIGNAL_WAIT_MS = 45_000;
 const KNIP_SIGNAL_CAP_MS = testCap(2, KNIP_SIGNAL_WAIT_MS + 15_000);
 
@@ -226,6 +227,7 @@ async function assertKnipFixture(root: string, manifestPath: string): Promise<vo
   const jsonOutput = await runProductionKnip({
     manifestPath,
     extraArgs: ["--reporter", "json"],
+    signal: AbortSignal.timeout(CLI_ANALYSIS_LIMIT_MS),
   });
   const unusedFiles = knipUnusedFiles(JSON.parse(jsonOutput) as KnipJsonReport);
   expect(unusedFiles).toContain("core/orphan.ts");
@@ -255,7 +257,7 @@ async function assertKnipFixture(root: string, manifestPath: string): Promise<vo
 
   const cliFix = Bun.spawnSync(
     [process.execPath, "run", "report:unused:production", "--manifest", manifestPath, "--fix"],
-    { cwd: packageRoot, stdout: "pipe", stderr: "pipe" },
+    { cwd: packageRoot, stdout: "pipe", stderr: "pipe", timeout: CHILD_LIMIT_MS },
   );
   expect(cliFix.exitCode).not.toBe(0);
   expect(cliFix.stderr.toString()).toContain("disallowed or mutating option");
@@ -499,7 +501,7 @@ describe("production reachability discovery reports", () => {
       expect(realOutput).not.toContain("tests/");
       expect(realOutput).not.toContain("tooling/");
     },
-    { timeout: DOUBLE_ANALYSIS_CAP_MS },
+    { timeout: KNIP_FIXTURE_CAP_MS },
   );
 
   test(
