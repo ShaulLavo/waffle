@@ -74,11 +74,11 @@ import {
   okResponse as ok,
   postPageReply,
   reportPageReplyFailure,
+  toHostWatchEvents,
   type HandledRequest,
 } from "./page-replies.js";
 import {
   type HostResolvedPath,
-  type HostWatchNotification,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelEventSink,
@@ -130,21 +130,6 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
 
 function bytePathText(path: BytePath): string {
   return typeof path === "string" ? path : decodePathBytes(path);
-}
-
-function toHostWatchEvents(
-  batch: WatchBatch,
-  filterFile: string | undefined,
-): HostWatchNotification["events"] | undefined {
-  if (batch.kind !== "changes") return undefined;
-  const matched =
-    filterFile === undefined ? batch.changes : batch.changes.filter((ch) => ch.file === filterFile);
-  if (matched.length === 0) return undefined;
-  return matched.map((ch) => ({
-    type:
-      ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
-    name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
-  }));
 }
 
 function hasErrno(err: unknown, errno: number): boolean {
@@ -444,7 +429,8 @@ export class VfsKernelWorkerHost {
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
-        if (req.buffer) this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
+        if (req.buffer && !this.processTable.isRetired(req.pid))
+          this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
         else this.ttyTables.delete(req.pid);
         return { response: { id: req.id, ok: true } };
       case "exitProcess":

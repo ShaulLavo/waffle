@@ -758,6 +758,13 @@ export class KernelProcessTable {
     return proc !== undefined && proc.alive && proc.incarnation === incarnation;
   }
 
+  /** True once `pid` has been exited or context-retired (excludes discarded unattached records). */
+  isRetired(pid: number): boolean {
+    if (this.retired.has(pid) || this.retiredContexts.has(pid)) return true;
+    const proc = this.processes.get(pid);
+    return proc !== undefined && !proc.alive;
+  }
+
   requireProcess(pid: number, expectedIncarnation?: bigint): KernelProcessState {
     const proc = this.processes.get(pid);
     if (!proc || !proc.alive) {
@@ -1119,6 +1126,7 @@ export class KernelProcessTable {
     proc.alive = false;
     this.processes.delete(pid);
     this.contextsByKey.delete(proc.contextKey);
+    this.onContextRetired?.(pid);
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey);
     }

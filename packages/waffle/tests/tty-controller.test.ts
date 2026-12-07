@@ -1394,7 +1394,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     }
   });
 
-  test("immediate TCSETS and parked TCSETSW deliver ingress SIGINT exactly once (no double delivery)", () => {
+  test("immediate TCSETS, parked TCSETSW, and parked TCSETSF commit cleanly without duplicate SIGINT delivery", () => {
     const { controller, signals } = makeController();
     const c = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
     const m = controller.openPtmx(c, 0);
@@ -1412,7 +1412,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     });
     expect(signals).toEqual([]);
 
-    // Immediate TCSETS disables ECHO -> ^C commits and delivers SIGINT ONCE (not twice!)
+    // Immediate TCSETS disables ECHO -> ^C commits inside setTermios and delivers SIGINT ONCE (not twice)
     const noEcho = createDefaultTermios();
     noEcho.lflag &= ~TermiosLFlag.ECHO;
     const tb = new Uint8Array(TERMIOS_BYTES);
@@ -1423,63 +1423,48 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     });
     expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
 
-    // Now test parked TCSETSW path firing SIGINT INSIDE applyTermiosDirect when drain completes!
-    // Turn ISIG + ECHO OFF, fill output queue, write ^C (buffered in raw/non-ISIG? Keep ECHO ON + ISIG OFF so ^C blocks behind full output in masterIngress!)
+    // Parked TCSETSW drains pending output and delivers SIGINT once total across drain + commit
     signals.length = 0;
-    const echoNoIsig = createDefaultTermios();
-    echoNoIsig.lflag &= ~TermiosLFlag.ISIG;
-    encodeTermios(echoNoIsig, tb);
+    const withEcho = createDefaultTermios();
+    encodeTermios(withEcho, tb);
     expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb)).toEqual({
       kind: "done",
       result: 0,
     });
-    // Output queue is still full (65536 B) -> write ^C into masterIngress; cannot echo yet AND ISIG is off.
     expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
       kind: "done",
       result: 1,
     });
-    // Park TCSETSW that turns ECHO OFF and ISIG ON; while draining, ISIG is still OFF so master read does NOT fire SIGINT!
-    // Wait: during master read, ECHO is ON and ISIG is OFF -> ^C would echo "^C" into input queue unless we keep output full or test both!
-    // Actually: fill output again after draining, or easier: test TCSETSW(noEcho, ISIG=1) when output is full and ^C is buffered with ECHO=1,ISIG=1, AND test TCSETSF!
-    // To keep ^C in masterIngress until TCSETSW commits: disable ICANON? No, ingress only stalls when output queue is full.
-    // Wait: if we read ONLY 65535 bytes? Still 1 byte free so ^C echoes 2 bytes ("^C" needs 2 bytes) -> still stalls in masterIngress until last byte drains!
-    // When the final byte drains, output becomes empty (0 bytes) -> tryAdvanceDrain commits TCSETSW BEFORE re-flushing masterIngress!
-    // Let's verify: while output has 1 byte left, masterIngress still holds 0x03 (needs 2 echo bytes), signals is STILL []!
     const drainPark = makeParkHarness();
-    encodeTermios(noEcho, tb); // noEcho has ISIG=1, ECHO=0
+    encodeTermios(noEcho, tb);
     expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETSW, 0, tb, drainPark.park)).toEqual({
       kind: "parked",
     });
-    // Drain 65535 bytes -> 1 byte left in output, ^C stays in masterIngress (ECHO=1 needs 2 bytes? Actually 65535 free lets it echo).
-    // Even simpler: keep output full (65536 B), write 0x03 while ECHO=1 & ISIG=1 -> stays in masterIngress; drain all 65536 ->
-    // wait: read() flushes masterIngress AFTER reading output. If read() reads 65536 bytes, output is empty, masterIngress flushes (producing "^C\r\n" -> 4 bytes in output + SIGINT once), then second read empties output -> TCSETSW commits with 0 extra signals.
-    // AND to force applyTermiosDirect itself on resumed TCSETSW to produce SIGINT: write 0x03 while output is full with ECHO=1,ISIG=0 -> wait, if we read 65536, it echoes "^C" as data.
-    // Instead, test TCSETSF too (flushes input, commits cleanly with 0 signals)!
     controller.read(c, m.endpointId, 65_536, true);
     controller.read(c, m.endpointId, 16, true);
     expect(drainPark.completed).toEqual({ result: 0, payload: undefined });
-    // Now test TCSETSF while output has pending data and input has buffered ^C: flushes input, commits with 0 signals!
+    expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
+
+    // Parked TCSETSF drains pending output and discards unread canonical input on commit
     signals.length = 0;
-    const withEcho = createDefaultTermios();
-    encodeTermios(withEcho, tb);
-    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
-    expect(controller.write(c, s.endpointId, new Uint8Array(65_536).fill(0x59), true)).toEqual({
+    expect(controller.write(c, m.endpointId, enc.encode("stale-line\n"), true)).toEqual({
       kind: "done",
-      result: 65_536,
+      result: 11,
     });
-    expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
+    expect(controller.write(c, s.endpointId, enc.encode("pending-out"), true)).toEqual({
       kind: "done",
-      result: 1,
+      result: 11,
     });
     const flushPark = makeParkHarness();
-    encodeTermios(noEcho, tb);
+    encodeTermios(withEcho, tb);
     expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETSF, 0, tb, flushPark.park)).toEqual({
       kind: "parked",
     });
-    controller.read(c, m.endpointId, 65_536, true);
-    controller.read(c, m.endpointId, 16, true);
+    controller.read(c, m.endpointId, 64, true);
     expect(flushPark.completed).toEqual({ result: 0, payload: undefined });
-    expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
+    expect(signals).toEqual([]);
+    // Unread canonical line was discarded by TCSETSF
+    expect(controller.read(c, s.endpointId, 32, true)).toEqual({ kind: "done", result: -EAGAIN });
     controller.dispose();
   });
 
@@ -1898,6 +1883,44 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect(internals.ttyTables.has(18)).toBe(false);
       await expect(statPts0(17)).rejects.toThrow(VfsErrnoError);
       await expect(statPts0(18)).rejects.toThrow(VfsErrnoError);
+
+      // 5. Speculative context discard (failed initProcessCwd AND rollbackProcessCwd) retires ttyTables
+      // so reusing the same PID without registering a table never exposes the discarded root's /dev/pts!
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 40, buffer: tableBuf });
+      const failedInit = await host.handleRequest({
+        id: nextId++,
+        type: "initProcessCwd",
+        pid: 40,
+        cwd: "/missing",
+      });
+      expect(failedInit.response.ok).toBe(false);
+      expect(internals.ttyTables.has(40)).toBe(false);
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 40, cwd: "/" });
+      await expect(statPts0(40)).rejects.toThrow(VfsErrnoError);
+      await host.handleRequest({ id: nextId++, type: "exitProcess", pid: 40 });
+
+      // Transaction rollback via rollbackProcessCwd also clears ttyTables across PID reuse
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 41, buffer: tableBuf });
+      const txResp = (await host.handleRequest({
+        id: nextId++,
+        type: "initProcessCwd",
+        pid: 41,
+        cwd: "/",
+      })) as { response: { ok: true; result: number } };
+      await host.handleRequest({
+        id: nextId++,
+        type: "rollbackProcessCwd",
+        txId: txResp.response.result,
+      });
+      expect(internals.ttyTables.has(41)).toBe(false);
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 41, cwd: "/" });
+      await expect(statPts0(41)).rejects.toThrow(VfsErrnoError);
+      await host.handleRequest({ id: nextId++, type: "exitProcess", pid: 41 });
+
+      // 6. Late setTtyTable after exitProcess (tombstoned PID) is ignored and never resurrects a binding!
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 41, buffer: tableBuf });
+      expect(internals.ttyTables.has(41)).toBe(false);
+      await expect(statPts0(41)).rejects.toThrow(VfsErrnoError);
     } finally {
       if (authKernel) await authKernel.stopped();
       ctrl.dispose();
