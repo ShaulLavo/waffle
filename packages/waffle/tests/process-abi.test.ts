@@ -575,7 +575,7 @@ test("poll timeout, invalid subscriptions and filesystem completion do not corru
   f.sub(0, 0, f.pipe()[0]);
   expect(f.abi.imports.poll!(256, 1, 7, 512)).toBe(0);
   expect(tick).toBe(7);
-  f.sub(0, 9, 0);
+  f.sub(0, 10, 0);
   expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(-28);
   f.sub(0, 0, 99999);
   expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(-8);

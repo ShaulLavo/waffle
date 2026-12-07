@@ -34,12 +34,7 @@ import type { Preview1NetworkConnection } from "../preview1-network-types.js";
 import type { createRuntimeTerminalCodec } from "../runtime-terminals.js";
 import type { observePipePoll } from "../operations/guest.js";
 import { deliveredTerminalOutput, type TerminalOutputWriter } from "../terminal-output.js";
-import type {
-  RuntimeWorkerHost,
-  RuntimeWorkerRequest,
-  WorkerBindingsContext,
-  WorkerExecutor,
-} from "../worker.js";
+import type { RuntimeWorkerHost, WorkerExecutor } from "../worker.js";
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -57,6 +52,7 @@ interface ProcessBindingOptions {
   postMessage(message: WorkerProcessMessage): void;
   checkActive(): void;
   checkIoActive(): void;
+  parkIfStopped?(): void;
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
   processOwner?: WorkerProcessOwner;
@@ -92,6 +88,7 @@ export function processBindingOptions(
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
+    checkActive,
     ...(attachments ? { notice: (handle) => attachments.postPipe(handle) } : {}),
     fallback: createFilesystemDescriptorCodec(fs),
     registry: workerProcessPipeRegistry(transport),
@@ -161,6 +158,7 @@ export function processBindingOptions(
     },
     prepareExec,
     describeSpawn,
+    ...(options.parkIfStopped ? { parkIfStopped: options.parkIfStopped } : {}),
     ...(options.processOwner ? { processOwner: options.processOwner } : {}),
     ...(options.signalView ? { signalView: options.signalView } : {}),
   };
@@ -271,25 +269,6 @@ export async function installWorkerLibcProfile(
   const { installLibcProfile } = await import("../../core/wasi/libc-profile.js");
   checkActive();
   installLibcProfile(wasi);
-}
-
-export async function instantiateGuestModule<R extends RuntimeWorkerRequest>(
-  module: WebAssembly.Module,
-  instanceImports: WebAssembly.Imports,
-  executor: WorkerExecutor<R>,
-  bindingsContext: WorkerBindingsContext<R>,
-  bindMemory: (memory: WebAssembly.Memory) => void,
-  startupCancelled: Promise<void>,
-  checkActive: () => void,
-): Promise<WebAssembly.Instance> {
-  if (!executor.instantiate) return new WebAssembly.Instance(module, instanceImports);
-  return Promise.race([
-    executor.instantiate(instanceImports, { ...bindingsContext, bindMemory }),
-    startupCancelled.then(() => {
-      checkActive();
-      throw new Error("startup cancelled");
-    }),
-  ]);
 }
 
 export function detachTerminalListeners(

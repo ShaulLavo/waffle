@@ -6,14 +6,26 @@ import {
   descriptorKernelFd,
   type Descriptor,
 } from "../../core/descriptors.js";
-import { controlLoad, TaggedCells, type ControlCells } from "../control.js";
+import {
+  controlLoad,
+  controlNotify,
+  controlStore,
+  TaggedCells,
+  type ControlCells,
+} from "../control.js";
 import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
-import { outcomeWord } from "../outcome.js";
+import { outcomeWord, publishWaitStopEvent } from "../outcome.js";
 import type { ProcessRetirementOptions } from "./retirement.js";
 import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
-import { createSignalState, initializeSpawnSignals, signalMask } from "../signals.js";
+import {
+  createSignalState,
+  encodeJobStop,
+  initializeSpawnSignals,
+  resetImageSignalsWithStop,
+  signalMask,
+} from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
@@ -70,7 +82,7 @@ export interface RootProcessOptions extends SpawnReservation {
   foreground?: boolean;
 }
 
-export function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
+function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
     source instanceof TaggedCells || isInt32Array(source)
       ? source
@@ -168,8 +180,7 @@ export function prepareReservedControls(
   admitted: boolean,
   parent: ProcessRecord | undefined,
 ) {
-  const interrupt = signalWord(reservation.interrupt);
-  const requestedSignal = signalWord(reservation.requestedSignal);
+  const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(reservation);
   const outcome = outcomeWord(reservation.outcome);
   const signalState = createSignalState(reservation.signalState);
   // An admitted child's cells were initialized and published by its directory owner, and
@@ -186,7 +197,7 @@ export function prepareReservedControls(
       parent?.signalState,
     );
   }
-  return { interrupt, requestedSignal, outcome, signalState };
+  return { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState };
 }
 
 function descriptorForProcess(
@@ -319,6 +330,8 @@ export function admitPresetRecordInto(
     interrupt: state.signals.interrupt,
     requestedSignal: state.signals.requestedSignal,
     signalState: state.signals.signalState,
+    ...(state.signals.jobStop ? { jobStop: state.signals.jobStop } : {}),
+    ...(state.signals.jobStopAck ? { jobStopAck: state.signals.jobStopAck } : {}),
     outcome: state.signals.outcome,
     observation,
     nativeReturn: captureNativeReturn(observation),
@@ -338,4 +351,61 @@ export function admitPresetRecordInto(
     throw error;
   }
   return { record, state };
+}
+
+/** Standalone non-owner exec signal reset; applies any unblocked pending default stop locally. */
+export function commitStandaloneExecSignals(record: ProcessRecord): number {
+  const { fatal, stop } = resetImageSignalsWithStop(record.signalState, record.interrupt, record);
+  if (!fatal && stop) {
+    if (record.jobStop) {
+      controlStore(record.jobStop, 0, encodeJobStop(stop, 1));
+      controlNotify(record.jobStop, 0);
+    }
+    publishWaitStopEvent(record.outcome, stop);
+  }
+  return fatal;
+}
+
+/** Allocate the shared/local signal transport words for one supervisor process record. */
+export function allocateRecordSignals(
+  source: Pick<SpawnReservation, "interrupt" | "requestedSignal" | "jobStop" | "jobStopAck">,
+) {
+  return {
+    interrupt: signalWord(source.interrupt),
+    requestedSignal: signalWord(source.requestedSignal),
+    jobStop: signalWord(source.jobStop),
+    jobStopAck: signalWord(source.jobStopAck),
+  };
+}
+
+/** Build the ProcessRecord inserted by `ProcessSupervisor.createRoot`. */
+export function buildRootRecord(
+  pid: number,
+  jobId: number,
+  cwd: string,
+  options: RootProcessOptions,
+  signals: ReturnType<typeof allocateRecordSignals> & {
+    readonly signalState: ControlCells;
+    readonly outcome: ReturnType<typeof import("../outcome.js").outcomeWord>;
+  },
+  observation: ProcessRecord["observation"],
+): ProcessRecord {
+  return {
+    pid,
+    parentPid: 0,
+    processKind: "process",
+    processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
+    job: jobId,
+    cgroup: undefined,
+    image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
+    ...signals,
+    observation,
+    state: "running",
+    result: null,
+    jobSafe: false,
+    signal: 0,
+    revoked: false,
+    revocations: new Set(),
+    waiters: new Set(),
+  };
 }

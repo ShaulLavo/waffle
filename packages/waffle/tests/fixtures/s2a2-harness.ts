@@ -10,6 +10,7 @@ import { ProcessIdentityAllocator } from "../../proc/identity.js";
 import { OwnerPipeDirectory } from "../../proc/owner/pipe-directory.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../../proc/owner/service.js";
 import type { OwnerImage } from "../../proc/owner/spawn.js";
+import { createLogicalStopStore } from "../../proc/owner/stop.js";
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import { ProcessSupervisor } from "../../proc/supervisor.js";
@@ -99,6 +100,7 @@ export function makeS2a2OwnerEnv(
       vfsAllocator,
       ttyTable,
       ttys,
+      jobControl: createLogicalStopStore(),
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,

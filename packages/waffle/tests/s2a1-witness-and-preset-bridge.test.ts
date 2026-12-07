@@ -35,6 +35,7 @@ import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
 import { TtyController } from "../proc/tty/controller.js";
+import { createLogicalStopStore } from "../proc/owner/stop.js";
 import { allocateTtyTable } from "../proc/tty/table.js";
 import { ProcessErrno, ProcessError, type ProcessContext } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
@@ -45,7 +46,7 @@ import {
 } from "../proc/worker-client.js";
 import { guestRequest } from "./owner-page-helpers.js";
 
-const PROCESS_WORDS = 87 + START_DIAGNOSTIC_WORDS;
+const PROCESS_WORDS = 89 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 const minimalWasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -88,6 +89,7 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
       vfsAllocator: new SharedArrayBuffer(8),
       ttyTable,
       ttys,
+      jobControl: createLogicalStopStore(),
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,

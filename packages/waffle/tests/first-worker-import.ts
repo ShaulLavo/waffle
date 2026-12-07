@@ -7,6 +7,9 @@ import {
 } from "../browser/worker/memory.js";
 import * as workerProcessBindings from "../browser/worker/process-bindings.js";
 import * as workerForkController from "../browser/worker/fork-controller.js";
+import * as jobStopHelpers from "../browser/worker/job-stop.js";
+import { fatalInterrupt } from "../interrupt/check.js";
+import { defaultSignalTerminates, signalPending, stopsByDefault } from "../proc/signals.js";
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { ProcessReplaced } from "../proc/exec.js";
@@ -68,6 +71,11 @@ export async function failFirstWorkerImport(
     ...processIntrinsics,
     ...workerProcessBindings,
     ...workerForkController,
+    ...jobStopHelpers,
+    fatalInterrupt,
+    defaultSignalTerminates,
+    signalPending,
+    stopsByDefault,
     createWorkerMemorySampler,
     startStep,
     claimBootstrap,

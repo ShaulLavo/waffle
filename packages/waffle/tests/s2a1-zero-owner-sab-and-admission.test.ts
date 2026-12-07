@@ -95,6 +95,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
     const { initializeSpawnSignals } = await import(${JSON.stringify(`${procDir}/signals.ts`)});
     const { TtyController } = await import(${JSON.stringify(`${procDir}/tty/controller.ts`)});
     const { allocateTtyTable } = await import(${JSON.stringify(`${procDir}/tty/table.ts`)});
+    const { createLogicalStopStore } = await import(${JSON.stringify(`${procDir}/owner/stop.ts`)});
 
     // Positive control: raw new SharedArrayBuffer(4) and allocateSharedControl(4) MUST fail when blocking is active.
     blocking = true;
@@ -137,6 +138,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
         vfsAllocator,
         ttyTable,
         ttys,
+        jobControl: createLogicalStopStore(),
       },
       handle: { directory: root.directory, slot: root.slot, pid: root.pid },
       generation: 1,

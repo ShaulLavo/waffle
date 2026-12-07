@@ -39,6 +39,7 @@ import {
   SignalDisposition,
 } from "../proc/signals.js";
 import {
+  TTY_JOB_CONTROL_RETRY,
   TtyController,
   type TtyCaller,
   type TtyControllerHost,
@@ -106,18 +107,27 @@ function makeController() {
   const signals: { kind: "group" | "leader"; sid: number; pgid?: number; signal: number }[] = [];
   const liveGroups = new Set<string>(["100:100", "100:101", "200:200"]);
   let sigttouIgnored = false;
+  let sigttinIgnored = false;
+  let orphanedGroup = false;
+  let callerHandledSignal = false;
   let nextTimerId = 1;
   const timers = new Map<number, { cb: () => void; ms: number }>();
 
   const controller = new TtyController(tableBuf, {
     signalGroup(sessionId, pgid, signal) {
       signals.push({ kind: "group", sid: sessionId, pgid, signal });
+      return {
+        callerStopped: !callerHandledSignal,
+        callerHandled: callerHandledSignal,
+      };
     },
     signalSessionLeader(sessionId, signal) {
       signals.push({ kind: "leader", sid: sessionId, signal });
     },
     hasLiveGroupInSession: (sid, pgid) => liveGroups.has(`${sid}:${pgid}`),
     isSigttouIgnoredOrBlocked: () => sigttouIgnored,
+    isSigttinIgnoredOrBlocked: () => sigttinIgnored,
+    isOrphanedProcessGroup: () => orphanedGroup,
     setTimeout: ((cb: () => void, ms: number) => {
       const id = nextTimerId++;
       timers.set(id, { cb, ms });
@@ -147,6 +157,15 @@ function makeController() {
     fireNextTimer,
     setSigttouIgnored: (v: boolean) => {
       sigttouIgnored = v;
+    },
+    setSigttinIgnored: (v: boolean) => {
+      sigttinIgnored = v;
+    },
+    setOrphanedGroup: (v: boolean) => {
+      orphanedGroup = v;
+    },
+    setCallerHandledSignal: (v: boolean) => {
+      callerHandledSignal = v;
     },
   };
 }
@@ -453,8 +472,15 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     controller.dispose();
   });
 
-  test("pre-stop background group checks: read -> EIO, write(TOSTOP)/mutating ioctl -> EIO unless SIGTTOU ignored", () => {
-    const { controller, setSigttouIgnored } = makeController();
+  test("K8 background group matrix: SIGTTIN/SIGTTOU stop/retry, caught -> EINTR, ignored/blocked, and orphaned -> EIO", () => {
+    const {
+      controller,
+      signals,
+      setSigttouIgnored,
+      setSigttinIgnored,
+      setOrphanedGroup,
+      setCallerHandledSignal,
+    } = makeController();
     const leader = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
     const bg = makeCaller({ imageKey: 2, pid: 101, logicalPid: 101, pgid: 101, sid: 100 });
 
@@ -465,21 +491,59 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     const bgS = controller.adoptTransfer(bg.imageKey, bgTransfer.transferId);
     controller.onSpawnProcess(leader.logicalPid, bg.logicalPid, false);
 
-    // Background read always returns EIO
+    // 1. Non-orphaned background read with default SIGTTIN -> signals SIGTTIN and requests stop-retry.
+    try {
+      controller.read(bg, bgS.endpointId, 16, true);
+      throw new Error("expected TTY_JOB_CONTROL_RETRY");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(-TTY_JOB_CONTROL_RETRY);
+    }
+    expect(signals.splice(0)).toEqual([
+      { kind: "group", sid: 100, pgid: 101, signal: Signal.SIGTTIN },
+    ]);
+
+    // 2. Caught SIGTTIN -> delivers SIGTTIN and fails EINTR.
+    setCallerHandledSignal(true);
+    try {
+      controller.read(bg, bgS.endpointId, 16, true);
+      throw new Error("expected EINTR");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(EINTR);
+    }
+    expect(signals.splice(0)).toEqual([
+      { kind: "group", sid: 100, pgid: 101, signal: Signal.SIGTTIN },
+    ]);
+    setCallerHandledSignal(false);
+
+    // 3. Ignored/blocked SIGTTIN -> fails EIO without signaling.
+    setSigttinIgnored(true);
     try {
       controller.read(bg, bgS.endpointId, 16, true);
       throw new Error("expected EIO");
     } catch (e) {
       expect((e as ProcessError).errno).toBe(EIO);
     }
+    expect(signals).toEqual([]);
+    setSigttinIgnored(false);
 
-    // Background write succeeds when TOSTOP is clear
+    // 4. Orphaned background read -> fails EIO without signaling.
+    setOrphanedGroup(true);
+    try {
+      controller.read(bg, bgS.endpointId, 16, true);
+      throw new Error("expected EIO");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(EIO);
+    }
+    expect(signals).toEqual([]);
+    setOrphanedGroup(false);
+
+    // 5. Background write succeeds when TOSTOP is clear.
     expect(controller.write(bg, bgS.endpointId, enc.encode("ok"), true)).toEqual({
       kind: "done",
       result: 2,
     });
 
-    // Enable TOSTOP -> background write fails EIO
+    // 6. Enable TOSTOP -> non-orphaned background write/mutate signals SIGTTOU and requests stop-retry.
     const t = createDefaultTermios();
     t.lflag |= TermiosLFlag.TOSTOP;
     const tBuf = new Uint8Array(TERMIOS_BYTES);
@@ -490,11 +554,41 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     });
     try {
       controller.write(bg, bgS.endpointId, enc.encode("no"), true);
+      throw new Error("expected TTY_JOB_CONTROL_RETRY");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(-TTY_JOB_CONTROL_RETRY);
+    }
+    expect(signals.splice(0)).toEqual([
+      { kind: "group", sid: 100, pgid: 101, signal: Signal.SIGTTOU },
+    ]);
+
+    // 7. Caught SIGTTOU on mutating ioctl -> delivers SIGTTOU and fails EINTR.
+    setCallerHandledSignal(true);
+    try {
+      controller.ioctl(
+        bg,
+        bgS.endpointId,
+        TtyIoctl.TCFLSH,
+        TtyFlushSelector.TCIFLUSH,
+        new Uint8Array(0),
+      );
+      throw new Error("expected EINTR");
+    } catch (e) {
+      expect((e as ProcessError).errno).toBe(EINTR);
+    }
+    expect(signals.splice(0)).toEqual([
+      { kind: "group", sid: 100, pgid: 101, signal: Signal.SIGTTOU },
+    ]);
+    setCallerHandledSignal(false);
+
+    // 8. Orphaned background write(TOSTOP) and mutating ioctl -> fail EIO without signaling.
+    setOrphanedGroup(true);
+    try {
+      controller.write(bg, bgS.endpointId, enc.encode("no"), true);
       throw new Error("expected EIO");
     } catch (e) {
       expect((e as ProcessError).errno).toBe(EIO);
     }
-    // Mutating ioctl (TCFLSH) from bg fails EIO
     try {
       controller.ioctl(
         bg,
@@ -507,8 +601,10 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     } catch (e) {
       expect((e as ProcessError).errno).toBe(EIO);
     }
+    expect(signals).toEqual([]);
+    setOrphanedGroup(false);
 
-    // When SIGTTOU is ignored/blocked, both write(TOSTOP) and mutating ioctls succeed!
+    // 9. When SIGTTOU is ignored/blocked, both write(TOSTOP) and mutating ioctls succeed!
     setSigttouIgnored(true);
     expect(controller.write(bg, bgS.endpointId, enc.encode("yes"), true)).toEqual({
       kind: "done",
@@ -1026,8 +1122,12 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     expect(
       controller.ioctl(leader, unattached.endpointId, TtyIoctl.TIOCSPGRP, 101, new Uint8Array(0)),
     ).toEqual({ kind: "done", result: 0 });
-    // Old foreground reader wakes with -EIO and does NOT consume input written for pgid 101!
-    expect(oldFgRead.completed).toEqual({ result: -EIO, payload: undefined });
+    // Old foreground reader wakes with TTY_JOB_CONTROL_RETRY (-1024, after SIGTTIN) and does NOT consume input written for pgid 101!
+    expect(oldFgRead.completed).toEqual({
+      result: TTY_JOB_CONTROL_RETRY,
+      payload: undefined,
+    });
+    expect(signals.at(-1)).toEqual({ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGTTIN });
     expect(controller.write(leader, m.endpointId, enc.encode("for-child\n"), true)).toEqual({
       kind: "done",
       result: 10,

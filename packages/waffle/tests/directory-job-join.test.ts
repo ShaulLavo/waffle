@@ -23,6 +23,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { TtyController } from "../proc/tty/controller.js";
+import { createLogicalStopStore } from "../proc/owner/stop.js";
 import { allocateTtyTable } from "../proc/tty/table.js";
 import { allocateOwnerRequestArea, OwnerLaneView } from "../proc/owner/lane.js";
 import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
@@ -141,6 +142,7 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       pipeDirectory: new OwnerPipeDirectory(),
       ttyTable,
       ttys,
+      jobControl: createLogicalStopStore(),
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },

@@ -489,6 +489,8 @@ const supervisorCapabilities = {
   killJob: "method",
   wait: "method",
   childExited: "method",
+  childStopped: "method",
+  childContinued: "method",
   waitJob: "method",
   reapJob: "method",
   reconcileCollectedJob: "method",

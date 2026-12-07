@@ -347,6 +347,7 @@ export class BrowserProcessBroker {
         },
         processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
+        processOwnerGroupMemberStopped: (key) => this.owners.host.notifyImageStopped(key),
         processOwnerImageDrain: (key, fenced) => this.owners.host.imageDrain(key, fenced),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
@@ -1146,7 +1147,7 @@ export class BrowserProcessBroker {
       const root = this.options.table.get(pid)?.rootPid;
       if (root !== undefined && root !== rootPid) continue;
       this.rootDirectories.registryFor(rootPid)?.collectProcess(pid);
-      this.owners.notifyProcessExit(rootPid, pid, transport);
+      this.owners.notifyProcessExit(rootPid, pid, transport, this.images.has(pid));
     }
   }
   private quiesceProcess(pid: number): void | Promise<void> {

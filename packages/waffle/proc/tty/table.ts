@@ -189,8 +189,7 @@ export function createDefaultTermios(): Termios {
   cc[TermiosCC.VMIN] = 1;
   cc[TermiosCC.VSTART] = 0x11; // ^Q
   cc[TermiosCC.VSTOP] = 0x13; // ^S
-  // Pre-stop slices (2-4): VSUSP is disabled so ^Z is an ordinary byte until Slice 5.
-  cc[TermiosCC.VSUSP] = POSIX_VDISABLE;
+  cc[TermiosCC.VSUSP] = 0x1a; // ^Z
   cc[TermiosCC.VEOL] = POSIX_VDISABLE;
   cc[TermiosCC.VREPRINT] = 0x12;
   cc[TermiosCC.VDISCARD] = 0x0f;
@@ -526,4 +525,34 @@ export class TtyTableView {
     if (!snap.live || snap.generation !== expectedGeneration >>> 0) return DEAD_READINESS;
     return role === "master" ? snap.master : snap.slave;
   }
+}
+
+export function ttyIoctlOutputLength(req: number): number {
+  if (req === TtyIoctl.TCGETS) return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCGWINSZ) return WINSIZE_BYTES;
+  if (
+    req === TtyIoctl.TIOCGPGRP ||
+    req === TtyIoctl.TIOCGSID ||
+    req === TtyIoctl.TIOCGPTN ||
+    req === TtyIoctl.FIONREAD
+  )
+    return 4;
+  return 0;
+}
+
+export function ttyIoctlInputLength(req: number): number {
+  if (req === TtyIoctl.TCSETS || req === TtyIoctl.TCSETSW || req === TtyIoctl.TCSETSF)
+    return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCSWINSZ) return WINSIZE_BYTES;
+  return 0;
+}
+
+export function isTtyIntArgIoctl(req: number): boolean {
+  return (
+    req === TtyIoctl.TIOCSCTTY ||
+    req === TtyIoctl.TIOCNOTTY ||
+    req === TtyIoctl.TCFLSH ||
+    req === TtyIoctl.TCSBRK ||
+    req === TtyIoctl.TCXONC
+  );
 }

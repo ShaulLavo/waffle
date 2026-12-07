@@ -24,6 +24,8 @@ import {
   objectFreeze,
   objectHasOwn,
   reflectApply,
+  DataViewConstructor,
+  dataViewGetBigUint64,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   isInstance,
@@ -33,6 +35,8 @@ import {
   atomicsWait,
   atomicsWaitAsync,
   typedArrayBuffer,
+  typedArrayByteLength,
+  typedArrayByteOffset,
   MapConstructor,
   mapGet,
   mapSet,
@@ -40,13 +44,17 @@ import {
   mapClear,
   mapSize,
   mapForEach,
-  WeakMapConstructor,
-  weakMapGet,
-  weakMapSet,
 } from "./intrinsics.ts";
 import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
-import { OwnerRequestLane } from "./owner/lane.js";
+import {
+  isOwnerFaulted,
+  ownerLaneTurns,
+  publishOwnerSpawnTicket,
+  runOwnerReplyBlocking,
+  sampleDirectoryMembershipWord,
+  type OwnerLaneTurns,
+} from "./owner/client-lane.js";
 import {
   encodeOwnerKillGroup,
   encodeOwnerKillJob,
@@ -54,6 +62,8 @@ import {
   encodeOwnerRequest,
   encodeOwnerSetpgid,
   encodeOwnerSetsid,
+  encodeOwnerSignalDisposition,
+  encodeOwnerSignalMask,
 } from "./owner/request-codec.js";
 import {
   allocateForkCompletion,
@@ -79,8 +89,6 @@ import {
 import { MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
-  directoryLogicalMembers,
-  directoryMembershipEligible,
   directoryState,
   findDirectoryProcess,
   directorySlots,
@@ -116,6 +124,9 @@ import type { TtyEndpoint } from "./tty/endpoint.js";
 import { ProcessIdentityAllocator } from "./identity.js";
 import {
   claimOutcome,
+  claimWaitEvent,
+  hasWaitContEvent,
+  hasWaitStopEvent,
   readOutcome,
   markStarted,
   startStatus,
@@ -124,10 +135,15 @@ import {
 } from "./outcome.js";
 import { hasLiveDirectoryLeader, terminateDirectorySiblings } from "./owner/directory-siblings.js";
 import {
+  applySignalDisposition,
+  changeSignalMask,
   defaultSignalTerminates,
+  isJobControlSignal,
   registerLocalSignalScope,
   requestSignal,
   type ForkExecSignalInit,
+  signalMask,
+  stopsByDefault,
   type SignalTransport,
   type SignalView,
 } from "./signals.js";
@@ -139,6 +155,7 @@ import {
   checkedSignal,
   checkedKillSignal,
   checkedJobLifetime,
+  checkedWaitFlags,
   inheritedCgroup,
   checkedCgroup,
   ownCgroup,
@@ -148,6 +165,7 @@ import {
   type ProcessKind,
   type LogicalProcessIdentity,
   type ProcessExit,
+  type ProcessWaitResult,
   type SpawnRequest,
   type ExecRequest,
 } from "./types.js";
@@ -314,24 +332,6 @@ export interface WorkerSpawnDescription {
   /** The owner created the child. */
   spawned?(): void;
 }
-/**
- * One request is outstanding per owner lane. Every client over a lane in this realm shares one
- * id sequence and one queue, so concurrent page-root spawns wait their turn instead of failing
- * as busy. A guest image has one client and one blocking caller, so it never queues.
- */
-interface OwnerLaneTurns {
-  readonly lane: OwnerRequestLane;
-  tail: Promise<unknown>;
-}
-const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>();
-function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
-  const existing = weakMapGet(ownerLanes, owner.lane);
-  if (existing) return existing;
-  const area = { lane: owner.lane, body: owner.body };
-  const created = { lane: new OwnerRequestLane(area, owner.doorbell), tail: Promise.resolve() };
-  weakMapSet(ownerLanes, owner.lane, created);
-  return created;
-}
 /** A spawn read and described at call time, waiting for its turn on the owner lane. */
 interface DescribedSpawn {
   readonly owner: WorkerProcessOwner;
@@ -340,9 +340,6 @@ interface DescribedSpawn {
   readonly plan: OwnerSpawnPlan;
   /** The request's encoded body, encoded at call time: an oversized request fails there. */
   readonly body: Uint8Array;
-}
-function ownerFaulted(fault: SharedArrayBuffer): boolean {
-  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 export interface WorkerExecTransfer {
   data?: unknown;
@@ -371,21 +368,8 @@ export interface WorkerProcessClientOptions {
   signalView?: SignalView;
   createPipe?(): readonly [Stream, Stream];
   allocateShared?(length: number): SharedArrayBuffer;
+  parkIfStopped?(): void;
   onError?(error: unknown): void;
-}
-function readEligibleMembershipWord(
-  entry: ReturnType<typeof workerProcessState>,
-  rootPid: number,
-  index: 0 | 1,
-): number | undefined {
-  if (entry.rootPid !== rootPid || !directoryMembershipEligible(entry)) return undefined;
-  try {
-    const value = controlLoad(entry.membership, index);
-    return value !== 0 ? value : undefined;
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return undefined;
-  }
 }
 /**
  * Everything selection and completion read, captured once when the client is created. Later
@@ -782,36 +766,15 @@ export class WorkerProcessClient {
     plan,
     body,
   }: DescribedSpawn): OwnerSpawnTicket {
-    if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
-    const admission = workerProcessState(this.options.transport).imageAdmission;
-    this.checkImage(admission);
-    const lane = turns.lane;
-    // Every fallible step precedes the attachment: a failure never leaves one posted with no
-    // publication or withdrawal behind it.
-    lane.checkIdle();
-    const attachment = plan.attachment;
-    const attachments = attachment ? ownerAttachmentPort(owner) : undefined;
-    const id = lane.publish(
+    return publishOwnerSpawnTicket(
+      owner,
+      turns.lane,
+      workerProcessState(this.options.transport).imageAdmission,
+      this.options.transport.generation,
       body,
-      attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
+      plan.attachment,
+      description?.spawned ? () => description.spawned!() : undefined,
     );
-    const withdraw = () => {
-      if (lane.cancel(id)) attachments?.postWithdrawn(id);
-    };
-    return {
-      poll: () => {
-        const result = lane.result(id);
-        if (result === undefined) {
-          if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
-          this.checkImage(admission);
-          return undefined;
-        }
-        if (result < 0) throw new ProcessError(-result, "spawn refused");
-        description?.spawned?.();
-        return result;
-      },
-      cancel: withdraw,
-    };
   }
   private ownerTurns(): OwnerLaneTurns | undefined {
     const owner = this.options.processOwner;
@@ -953,20 +916,32 @@ export class WorkerProcessClient {
     const target = this.child(parentPid, pid);
     return controlLoad(target.confirmed) !== 0 && controlLoad(target.jobConfirmed) !== 0;
   }
-  wait(parentPid: number, pid: number): ProcessExit | null {
+  childStopped(parentPid: number, pid: number): boolean {
+    return hasWaitStopEvent(this.child(parentPid, pid).signals.outcome);
+  }
+  childContinued(parentPid: number, pid: number): boolean {
+    return hasWaitContEvent(this.child(parentPid, pid).signals.outcome);
+  }
+  wait(parentPid: number, pid: number): ProcessExit | null;
+  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
+  wait(parentPid: number, pid: number, flags = 0): ProcessWaitResult | null {
+    const checked = checkedWaitFlags(flags);
     const target = this.child(parentPid, pid);
-    if (!controlLoad(target.confirmed) || !controlLoad(target.jobConfirmed)) return null;
-    const result = collectDirectoryProcess({
-      directory: this.options.transport.directory,
-      slot: target.slot,
-      pid,
-    });
-    this.options.postMessage({
-      type: "runtime-proc",
-      operation: "reap-process",
-      transport: this.options.transport,
-    });
-    return result;
+    if (controlLoad(target.confirmed) && controlLoad(target.jobConfirmed)) {
+      const result = collectDirectoryProcess({
+        directory: this.options.transport.directory,
+        slot: target.slot,
+        pid,
+      });
+      this.options.postMessage({
+        type: "runtime-proc",
+        operation: "reap-process",
+        transport: this.options.transport,
+      });
+      return result;
+    }
+    if (checked !== 0) return claimWaitEvent(target.signals.outcome, checked);
+    return null;
   }
   private requireJob(callerPid: number, job: number) {
     this.admit();
@@ -1079,7 +1054,10 @@ export class WorkerProcessClient {
       throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
     if (sig === 0) return;
     const target = this.find(pid);
-    if (this.isSameImage(target) || sig === Signal.SIGKILL) {
+    if (
+      sig === Signal.SIGKILL ||
+      (this.isSameImage(target) && (!isJobControlSignal(sig) || !this.options.processOwner))
+    ) {
       this.deliverDirect(target, sig);
       return;
     }
@@ -1091,11 +1069,55 @@ export class WorkerProcessClient {
       throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
     if (sig === 0) return;
     const target = this.find(pid);
-    if (this.isSameImage(target) || sig === Signal.SIGKILL) {
+    if (
+      sig === Signal.SIGKILL ||
+      (this.isSameImage(target) && (!isJobControlSignal(sig) || !this.options.processOwner))
+    ) {
       this.deliverDirect(target, sig);
       return;
     }
     await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused");
+  }
+  signalDisposition(pid: number, signal: number, mode: number): void {
+    this.admit();
+    if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    if (this.options.processOwner) {
+      this.runOwnerBlocking(
+        encodeOwnerSignalDisposition(signal, mode),
+        "signal disposition refused",
+      );
+      return;
+    }
+    const outcome = applySignalDisposition(
+      this.signals.signalState,
+      signal,
+      mode,
+      this.signals.interrupt,
+    );
+    if (outcome === "fatal") this.defaultSignal(pid, signal);
+    else if (outcome === "stop") this.deliverDirect(this.find(pid), signal);
+  }
+  signalMask(pid: number, how: number, set?: bigint): bigint {
+    this.admit();
+    if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    if (this.options.processOwner) {
+      const reply = this.runOwnerReplyBlocking(
+        encodeOwnerSignalMask(how, set),
+        "signal mask refused",
+      );
+      if (typedArrayByteLength(reply) < 8)
+        throw new ProcessError(29, "malformed signal mask reply");
+      return dataViewGetBigUint64(
+        new DataViewConstructor(typedArrayBuffer(reply), typedArrayByteOffset(reply), 8),
+        0,
+        true,
+      );
+    }
+    if (set === undefined) return signalMask(this.signals.signalState);
+    const change = changeSignalMask(this.signals.signalState, how, set, this.signals.interrupt);
+    if (change.fatal) this.defaultSignal(pid, change.fatal);
+    else if (change.stop) this.deliverDirect(this.find(pid), change.stop);
+    return change.previous;
   }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal);
@@ -1176,34 +1198,16 @@ export class WorkerProcessClient {
     const owner = this.options.processOwner;
     const onRetry = () => {
       this.admit();
-      if (owner && ownerFaulted(owner.fault))
+      if (owner && isOwnerFaulted(owner.fault))
         throw new ProcessError(29, "process owner has faulted");
     };
     const value = readDirectoryMembership(
       directory,
-      () => this.sampleMembershipWord(directory, self, pid, index),
+      () => sampleDirectoryMembershipWord(directory, self, this.processIdentity.pid, pid, index),
       onRetry,
     );
     if (value === undefined) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
     return value;
-  }
-  private sampleMembershipWord(
-    directory: SharedArrayBuffer,
-    self: ReturnType<typeof workerProcessState>,
-    pid: number,
-    index: 0 | 1,
-  ): number | undefined {
-    if (pid === 0 || pid === this.processIdentity.pid) {
-      if (!directoryMembershipEligible(self)) return undefined;
-      const own = controlLoad(self.membership, index);
-      return own !== 0 ? own : undefined;
-    }
-    const rows = directoryLogicalMembers(directory, pid);
-    for (let row = 0; row < rows.length; row++) {
-      const found = readEligibleMembershipWord(rows[row]!, self.rootPid, index);
-      if (found !== undefined) return found;
-    }
-    return undefined;
   }
   getpgid(callerPid: number, pid: number): number {
     return this.membership(callerPid, pid, 0);
@@ -1306,12 +1310,30 @@ export class WorkerProcessClient {
   private runOwnerBlocking(body: Uint8Array, failureMessage?: string): number {
     return runOwnerFrameBlocking(this.forkLaneContext(true), body, failureMessage);
   }
+  private runOwnerReplyBlocking(body: Uint8Array, failureMessage: string): Uint8Array {
+    this.admit();
+    const owner = this.options.processOwner;
+    const turns = this.ownerTurns();
+    if (!owner || !turns)
+      throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+    return runOwnerReplyBlocking(
+      owner,
+      turns.lane,
+      workerProcessState(this.options.transport).imageAdmission,
+      this.options.transport.generation,
+      this.wake,
+      body,
+      failureMessage,
+      () => this.checkAlive(),
+    );
+  }
   private runOwnerResultBlocking(body: Uint8Array): number {
     return this.runOwnerBlocking(body);
   }
   private runOwnerAsync(body: Uint8Array, failureMessage?: string): Promise<number> {
+    const owner = this.options.processOwner;
     const turns = this.ownerTurns();
-    if (!turns)
+    if (!owner || !turns)
       return Promise.reject(new ProcessError(ProcessErrno.NOTSUP, "process has no process owner"));
     const turn = turns.tail.then(() =>
       runOwnerFrameAsync(this.forkLaneContext(true), body, failureMessage),
@@ -1326,6 +1348,17 @@ export class WorkerProcessClient {
     if (pid !== this.completion.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid default signal process");
     checkedSignal(signal);
+    if (stopsByDefault(signal)) {
+      if (
+        !readOutcome(this.completion.outcome) &&
+        controlLoad(this.completion.requestedSignal, 0) !== Signal.SIGKILL
+      ) {
+        if (!this.options.processOwner)
+          throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
+        this.runOwnerBlocking(encodeOwnerKillPid(pid, signal), "signal refused");
+        return;
+      }
+    }
     this.complete(() => this.defaultSignalWinner(signal));
   }
   /** Null when the signal's default action leaves an unsettled, unkilled process running. */
@@ -1492,6 +1525,7 @@ export class WorkerProcessClient {
       () => this.options.signalView?.signals ?? this.signals,
       () => this.checkAlive(),
       this.options.allocateShared,
+      this.options.parkIfStopped,
     );
     return this.ttyTransportCache;
   }

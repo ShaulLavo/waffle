@@ -14,7 +14,7 @@ import {
   type PipePublicationRegistryHandle,
   type PipeSharedHandle,
 } from "../pipes.js";
-import { SIGNAL_BLOCKED, SignalDisposition } from "../signals.js";
+import { SIGNAL_BLOCKED, SignalDisposition, signalPending } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
   HOST_TTY_CALLER,
@@ -33,6 +33,7 @@ import {
   deliverTtySessionLeaderSignal,
   hasLiveSessionGroup,
   readOwnerCallerMembership,
+  reconcileOwnerGroupLifecycles,
   serveGuestKillGroup,
   serveGuestSetpgid,
   serveGuestSetsid,
@@ -46,6 +47,7 @@ import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js";
 import { OwnerPipeDirectory } from "./pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
 import {
+  checkSignalCaller,
   serveExecCommit,
   serveGuestKillJob,
   serveGuestKillPid,
@@ -71,6 +73,16 @@ import {
   type OwnerRoot,
   type OwnerSpawnStep,
 } from "./spawn.js";
+import {
+  addLogicalMember,
+  createLogicalStopStore,
+  isLogicalProcessStopped,
+  isOrphanedProcessGroupLive,
+  reconcilePendingLogicalStops,
+  removeLogicalMember,
+  serveGuestSignalDisposition,
+  serveGuestSignalMask,
+} from "./stop.js";
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
@@ -179,6 +191,14 @@ export type OwnerControlMessage =
       readonly ttyTransfers?: readonly number[];
     }
   | { readonly type: "retire-image"; readonly key: number }
+  /** Positive physical-stop proof for a guest image (or irrevocable pre-launch rollback). */
+  | {
+      readonly type: "image-stopped";
+      readonly root: number;
+      readonly logicalPid: number;
+      readonly pid: number;
+      readonly generation: number;
+    }
   /** Page retains a TTY transfer hold for an exec successor from `imageKey`. */
   | {
       readonly type: "tty-retain-transfer";
@@ -390,7 +410,7 @@ export class ProcessOwnerService {
           (key, request) => this.serve(key, request),
           this.tick,
           undefined,
-          () => this.pruneCancelledTtyWaiters(),
+          () => this.onDoorbellWake(),
         );
         return;
       case "kernel":
@@ -404,11 +424,15 @@ export class ProcessOwnerService {
       case "root": {
         const ttyTable = message.ttyTable ?? allocateTtyTable();
         const ttys = new TtyController(ttyTable, {
-          signalGroup: (sessionId, pgid, signal) => {
+          signalGroup: (sessionId, pgid, signal, caller) => {
             const root = this.roots.get(message.key);
-            if (!root) return;
-            const outcome = deliverTtyGroupSignal(root, sessionId, pgid, signal);
+            if (!root) return undefined;
+            const outcome = deliverTtyGroupSignal(root, sessionId, pgid, signal, caller);
             if (outcome.pids.length > 0) this.postSignalNotice(root.key, outcome);
+            return {
+              callerStopped: outcome.callerStopped,
+              callerHandled: outcome.callerHandled,
+            };
           },
           signalSessionLeader: (sessionId, signal) => {
             const root = this.roots.get(message.key);
@@ -418,17 +442,19 @@ export class ProcessOwnerService {
           },
           hasLiveGroupInSession: (sessionId, pgid) =>
             hasLiveSessionGroup(message.directory, sessionId, pgid),
-          isSigttouIgnoredOrBlocked: (caller) => {
-            if (caller.forkChild) return caller.forkChildSigttouSuppressed === true;
-            const image = this.images.get(caller.imageKey);
-            if (!image) return false;
-            try {
-              const cell = controlLoad(directoryState(image.handle).signals.signalState, 22);
-              return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
-            } catch {
-              return false;
-            }
+          isSigttinIgnoredOrBlocked: (caller) =>
+            this.isCallerSignalIgnoredOrBlocked(caller, Signal.SIGTTIN),
+          isSigttouIgnoredOrBlocked: (caller) =>
+            caller.forkChild
+              ? caller.forkChildSigttouSuppressed === true
+              : this.isCallerSignalIgnoredOrBlocked(caller, Signal.SIGTTOU),
+          isOrphanedProcessGroup: (sessionId, pgid) =>
+            isOrphanedProcessGroupLive(message.directory, sessionId, pgid),
+          isCallerStopped: (caller) => {
+            const root = this.roots.get(message.key);
+            return root ? isLogicalProcessStopped(root, caller.logicalPid) : false;
           },
+          isCallerInterrupted: (caller) => this.isCallerSignalPending(caller),
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
         });
@@ -442,6 +468,7 @@ export class ProcessOwnerService {
           pipeDirectory: new OwnerPipeDirectory(),
           ttyTable,
           ttys,
+          jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
           vfsAllocator: message.vfsAllocator,
           ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
@@ -479,6 +506,13 @@ export class ProcessOwnerService {
       case "retire-image":
         this.retire(message.key);
         return;
+      case "image-stopped": {
+        const root = this.roots.get(message.root);
+        if (!root) return;
+        removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
+        this.reconcileRootLifecycles(root);
+        return;
+      }
       case "pipe-register":
         this.roots.get(message.root)?.pipeDirectory.register(message.pipe);
         this.fence.changed();
@@ -500,12 +534,20 @@ export class ProcessOwnerService {
       case "tty-release-transfer":
         this.roots.get(message.root)?.ttys.releaseTransfer(message.transferId);
         return;
-      case "tty-session-leader-exit":
-        this.roots.get(message.root)?.ttys.onSessionLeaderExit(message.sessionId);
+      case "tty-session-leader-exit": {
+        const root = this.roots.get(message.root);
+        if (!root) return;
+        const detached = root.ttys.onSessionLeaderExit(message.sessionId);
+        this.reconcileRootLifecycles(root, detached);
         return;
-      case "tty-process-exit":
-        this.roots.get(message.root)?.ttys.onProcessExit(message.logicalPid);
+      }
+      case "tty-process-exit": {
+        const root = this.roots.get(message.root);
+        if (!root) return;
+        root.ttys.onProcessExit(message.logicalPid);
+        this.reconcileRootLifecycles(root);
         return;
+      }
       case "host-tty-open":
         this.handleHostTtyOpen(message);
         return;
@@ -559,6 +601,21 @@ export class ProcessOwnerService {
     }
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
+    try {
+      const row = directoryState(image.handle);
+      if (row.parentPid !== 0) {
+        addLogicalMember(
+          root,
+          row.processIdentity.pid,
+          message.slot,
+          message.pid,
+          message.generation,
+          row,
+        );
+      }
+    } catch {
+      /* Row already collected before registration arrived. */
+    }
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane);
   }
@@ -599,9 +656,52 @@ export class ProcessOwnerService {
     }
   }
 
-  private pruneCancelledTtyWaiters(): void {
+  private onDoorbellWake(): void {
     for (const root of this.roots.values()) {
       if (root.ttys.parkedWaiterCount > 0) root.ttys.pruneCancelledWaiters();
+      reconcilePendingLogicalStops(root);
+    }
+  }
+
+  private reconcileRootLifecycles(
+    root: OwnerRoot,
+    preDetached?: { readonly sid: number; readonly pgid: number },
+  ): void {
+    reconcileOwnerGroupLifecycles(
+      root,
+      (outcome) => this.postSignalNotice(root.key, outcome),
+      preDetached,
+    );
+  }
+
+  private resolveLiveImageRow(imageKey: number): ReturnType<typeof directoryState> | undefined {
+    const image = this.images.get(imageKey);
+    if (!image || !this.isImageCurrent(image)) return undefined;
+    try {
+      return directoryState(image.handle);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isCallerSignalIgnoredOrBlocked(caller: TtyCaller, signal: number): boolean {
+    const row = this.resolveLiveImageRow(caller.imageKey);
+    if (!row) return false;
+    try {
+      const cell = controlLoad(row.signals.signalState, signal);
+      return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private isCallerSignalPending(caller: TtyCaller): boolean {
+    const row = this.resolveLiveImageRow(caller.imageKey);
+    if (!row) return false;
+    try {
+      return signalPending(row.signals);
+    } catch {
+      return false;
     }
   }
 
@@ -863,6 +963,7 @@ export class ProcessOwnerService {
     let reply: Extract<OwnerPageMessage, { type: "exec-committed" }>;
     try {
       const outcome = serveExecCommit(root, message.slot, message.pid, message.generation);
+      if (outcome.fatal !== 0) this.reconcileRootLifecycles(root);
       reply = {
         type: "exec-committed",
         id: message.id,
@@ -909,6 +1010,7 @@ export class ProcessOwnerService {
     let reply: Extract<OwnerPageMessage, { type: "signal-result" }>;
     try {
       const outcome = run(root);
+      if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(root);
       reply = {
         type: "signal-result",
         id,
@@ -986,11 +1088,10 @@ export class ProcessOwnerService {
     try {
       const state = directoryState(image.handle);
       if (!readOutcome(state.signals.outcome)) return;
-      if (state.processKind === "thread") return;
-      const logicalPid = state.processIdentity.pid;
-      const sid = controlLoad(state.membership, 1);
-      if (sid === logicalPid) image.root.ttys.onSessionLeaderExit(logicalPid);
-      image.root.ttys.onProcessExit(logicalPid);
+      if (state.processKind !== "thread") {
+        image.root.ttys.onProcessExit(state.processIdentity.pid);
+      }
+      this.reconcileRootLifecycles(image.root);
     } catch {
       /* Process already collected; exit cleanup already ran or root is retiring. */
     }
@@ -1040,6 +1141,17 @@ export class ProcessOwnerService {
             serveGuestKillGroup(image, frame.pgid, frame.signal),
           );
           break;
+        case OwnerRequestKind.SIGNAL_DISPOSITION:
+          emitRefused = false;
+          result = await this.claimedSignalDisposition(image, frame.signal, frame.mode);
+          break;
+        case OwnerRequestKind.SIGNAL_MASK: {
+          emitRefused = false;
+          const outcome = await this.claimedSignalMask(image, frame.how, frame.set);
+          result = outcome.result;
+          replyPayload = encodeSignalMaskReply(outcome.previous);
+          break;
+        }
         case OwnerRequestKind.TTY_OPENPT: {
           emitRefused = false;
           isTtyOp = true;
@@ -1287,11 +1399,47 @@ export class ProcessOwnerService {
         signal: Signal.SIGKILL,
       }));
     }
+    this.reconcileRootLifecycles(image.root);
     return outcome.result;
+  }
+
+  private async claimedSignalDisposition(
+    image: OwnerImage,
+    signal: number,
+    mode: number,
+  ): Promise<number> {
+    const preSwept = checkSignalCaller(image);
+    const outcome = serveGuestSignalDisposition(image, signal, mode, preSwept);
+    if (outcome.fatalPids.length > 0) {
+      await this.claimedSignal(image, () => ({
+        pids: outcome.fatalPids,
+        fatalPids: outcome.fatalPids,
+        signal: outcome.fatalSignal,
+      }));
+    }
+    return outcome.result;
+  }
+
+  private async claimedSignalMask(
+    image: OwnerImage,
+    how: number,
+    set: bigint | undefined,
+  ): Promise<{ readonly result: number; readonly previous: bigint }> {
+    const preSwept = checkSignalCaller(image);
+    const outcome = serveGuestSignalMask(image, how, set, preSwept);
+    if (outcome.fatalPids.length > 0) {
+      await this.claimedSignal(image, () => ({
+        pids: outcome.fatalPids,
+        fatalPids: outcome.fatalPids,
+        signal: outcome.fatalSignal,
+      }));
+    }
+    return { result: outcome.result, previous: outcome.previous };
   }
 
   private async claimedSignal(image: OwnerImage, run: () => GuestSignalOutcome): Promise<number> {
     const outcome = run();
+    if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(image.root);
     if (outcome.pids.length === 0) return 0;
     const waitAck = image.root.acknowledgeSignals === true && outcome.fatalPids.length > 0;
     if (!waitAck) {
@@ -1434,6 +1582,12 @@ export class ProcessOwnerService {
     }
     reportError(error);
   }
+}
+
+function encodeSignalMaskReply(mask: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, mask, true);
+  return out;
 }
 
 function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {

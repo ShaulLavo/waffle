@@ -1,7 +1,7 @@
-diff --git i/libc-bottom-half/sources/waffle-process.c w/libc-bottom-half/sources/waffle-process.c
-index a69ae41..acb4b3d 100644
---- i/libc-bottom-half/sources/waffle-process.c
-+++ w/libc-bottom-half/sources/waffle-process.c
+diff --git a/libc-bottom-half/sources/waffle-process.c b/libc-bottom-half/sources/waffle-process.c
+index bce5f31..5379ef4 100644
+--- a/libc-bottom-half/sources/waffle-process.c
++++ b/libc-bottom-half/sources/waffle-process.c
 @@ -7,6 +7,7 @@
  #endif
  #include <errno.h>
@@ -24,7 +24,7 @@ index a69ae41..acb4b3d 100644
  RUNTIME_PROC("probe_process") extern int32_t
      __waffle_rp_probe_process(int32_t pid);
  RUNTIME_PROC("signal") extern int32_t __waffle_rp_signal(int32_t signal,
-@@ -141,12 +149,33 @@ pid_t getpid(void) { return __waffle_rp_process_id(); }
+@@ -145,12 +153,33 @@ pid_t getpid(void) { return __waffle_rp_process_id(); }
  
  pid_t getppid(void) { return __waffle_rp_parent_process_id(); }
  
@@ -61,7 +61,7 @@ index a69ae41..acb4b3d 100644
    int32_t result =
        sig == 0 ? __waffle_rp_probe_process(pid) : __waffle_rp_kill(pid, sig);
    if (result < 0)
-@@ -160,6 +189,26 @@ int kill(pid_t pid, int sig) {
+@@ -164,6 +193,26 @@ int kill(pid_t pid, int sig) {
    return 0;
  }
  
@@ -88,10 +88,10 @@ index a69ae41..acb4b3d 100644
  struct wait_result {
    uint32_t kind;
    int32_t value;
-diff --git i/libc-top-half/musl/include/signal.h w/libc-top-half/musl/include/signal.h
+diff --git a/libc-top-half/musl/include/signal.h b/libc-top-half/musl/include/signal.h
 index a3951f0..65bed1d 100644
---- i/libc-top-half/musl/include/signal.h
-+++ w/libc-top-half/musl/include/signal.h
+--- a/libc-top-half/musl/include/signal.h
++++ b/libc-top-half/musl/include/signal.h
 @@ -267,9 +267,13 @@ void psignal(int, const char *);
  
  #endif
@@ -107,10 +107,10 @@ index a3951f0..65bed1d 100644
  int sigaltstack(const stack_t *__restrict, stack_t *__restrict);
  int sighold(int);
  int sigignore(int);
-diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
-index 3dee06b..2a2a94d 100644
---- i/libc-top-half/musl/include/unistd.h
-+++ w/libc-top-half/musl/include/unistd.h
+diff --git a/libc-top-half/musl/include/unistd.h b/libc-top-half/musl/include/unistd.h
+index ba1e5cf..f7b3e0b 100644
+--- a/libc-top-half/musl/include/unistd.h
++++ b/libc-top-half/musl/include/unistd.h
 @@ -143,17 +143,15 @@ int fexecve(int, char *const [], char *const []);
  #endif
  _Noreturn void _exit(int);

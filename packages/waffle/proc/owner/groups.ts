@@ -3,6 +3,7 @@ import {
   directoryGroupMembers,
   directoryLogicalMembers,
   directoryMembershipEligible,
+  directoryProcesses,
   directoryState,
   isCollectedProcess,
   updateDirectoryMembership,
@@ -10,6 +11,7 @@ import {
   type DirectoryMembership,
 } from "../directory.js";
 import { readOutcome } from "../outcome.js";
+import type { TtyCaller } from "../tty/controller.js";
 import {
   checkedKillSignal,
   checkedSpawnAttributes,
@@ -22,10 +24,16 @@ import {
 import {
   checkSignalCaller,
   deliverOwnerGroupTargets,
+  type GroupSignalDeliveryOutcome,
   type GuestSignalOutcome,
   type LogicalGroupTarget,
 } from "./signals.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
+import {
+  cancelIncompleteCatchableStop,
+  hasCompletedLogicalStop,
+  isOrphanedProcessGroupLive,
+} from "./stop.js";
 
 /**
  * POSIX process groups and sessions, serialized on the process owner. Every write to a row's
@@ -221,6 +229,7 @@ export function serveGuestSetpgid(
   if (pgid !== pid && !groupExists(image.root.directory, pgid, scope))
     return { result: -ProcessErrno.PERM, swept };
   assign(image.root.directory, rows, pgid, sidOf(target));
+  recordGroupIfNonOrphaned(image.root, sidOf(target), pgid);
   return { result: 0, swept };
 }
 
@@ -237,7 +246,80 @@ export function serveGuestSetsid(image: OwnerImage): GroupChangeOutcome {
     caller.pid,
   );
   image.root.ttys.onSetsid(caller.pid);
+  recordGroupIfNonOrphaned(image.root, caller.pid, caller.pid);
   return { result: caller.pid, swept };
+}
+
+/** Record `(sid, pgid)` in the owner's orphan-edge tracking set whenever it is currently non-orphaned. */
+function recordGroupIfNonOrphaned(root: OwnerRoot, sid: number, pgid: number): void {
+  if (sid <= 0 || pgid <= 0) return;
+  if (!isOrphanedProcessGroupLive(root.directory, sid, pgid)) {
+    root.jobControl.nonOrphanedGroups.add(`${sid}:${pgid}`);
+  }
+}
+
+function collectLiveLogicalPids(directory: SharedArrayBuffer): Set<number> {
+  const live = new Set<number>();
+  for (const row of directoryProcesses(directory)) {
+    if (rowUnexited(row)) live.add(row.processIdentity.pid);
+  }
+  return live;
+}
+
+function liveLogicalPidsInGroup(
+  directory: SharedArrayBuffer,
+  sid: number,
+  pgid: number,
+  liveLogicalPids: ReadonlySet<number>,
+): number[] {
+  const seen = new Set<number>();
+  for (const row of directoryGroupMembers(directory, pgid)) {
+    if (row.parentPid === 0 || sidOf(row) !== sid) continue;
+    const logicalPid = row.processIdentity.pid;
+    if (liveLogicalPids.has(logicalPid)) seen.add(logicalPid);
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Top-level, non-reentrant post-turn reconciliation for POSIX session-leader exit hangup and
+ * newly-orphaned process group `SIGHUP` + `SIGCONT`. Computes one `liveLogicalPids` snapshot
+ * shared by both steps so Step 2 never double-signals a foreground group already hung up in Step 1.
+ */
+export function reconcileOwnerGroupLifecycles(
+  root: OwnerRoot,
+  onSignalNotice?: (outcome: GuestSignalOutcome) => void,
+  preDetached?: { readonly sid: number; readonly pgid: number },
+): void {
+  const liveLogicalPids = collectLiveLogicalPids(root.directory);
+  const signalledFgGroups = new Set<string>();
+  if (preDetached && preDetached.pgid > 0) {
+    signalledFgGroups.add(`${preDetached.sid}:${preDetached.pgid}`);
+  }
+  for (const sid of root.ttys.attachedSessionIds()) {
+    if (liveLogicalPids.has(sid)) continue;
+    const detached = root.ttys.onSessionLeaderExit(sid);
+    if (detached && detached.pgid > 0) {
+      signalledFgGroups.add(`${detached.sid}:${detached.pgid}`);
+    }
+  }
+  for (const key of Array.from(root.jobControl.nonOrphanedGroups)) {
+    const sep = key.indexOf(":");
+    const sid = Number(key.slice(0, sep));
+    const pgid = Number(key.slice(sep + 1));
+    if (!isOrphanedProcessGroupLive(root.directory, sid, pgid, liveLogicalPids)) continue;
+    root.jobControl.nonOrphanedGroups.delete(key);
+    const members = liveLogicalPidsInGroup(root.directory, sid, pgid, liveLogicalPids);
+    if (members.length === 0) continue;
+    const anyCompleted = members.some((pid) => hasCompletedLogicalStop(root, pid));
+    if (anyCompleted && !signalledFgGroups.has(key)) {
+      const hup = deliverTtyGroupSignal(root, sid, pgid, Signal.SIGHUP);
+      if (hup.pids.length > 0) onSignalNotice?.(hup);
+      const cont = deliverTtyGroupSignal(root, sid, pgid, Signal.SIGCONT);
+      if (cont.pids.length > 0) onSignalNotice?.(cont);
+    }
+    for (let i = 0; i < members.length; i++) cancelIncompleteCatchableStop(root, members[i]!);
+  }
 }
 
 /** Caller's authoritative POSIX `(logicalPid, pgid, sid, rootPid)` from the shared directory. */
@@ -270,13 +352,14 @@ export function hasLiveSessionGroup(
   return false;
 }
 
-/** Deliver an owner-originated TTY signal (ISIG/SIGWINCH/SIGHUP/SIGCONT) to `(sessionId, pgid)`. */
+/** Deliver an owner-originated TTY signal (ISIG/SIGWINCH/SIGHUP/SIGCONT/SIGTTIN/SIGTTOU) to `(sessionId, pgid)`. */
 export function deliverTtyGroupSignal(
   root: OwnerRoot,
   sessionId: number,
   pgid: number,
   signal: number,
-): GuestSignalOutcome {
+  caller?: TtyCaller,
+): GroupSignalDeliveryOutcome {
   const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>();
   for (const row of directoryGroupMembers(root.directory, pgid)) {
     if (row.parentPid === 0 || sidOf(row) !== sessionId) continue;
@@ -293,8 +376,23 @@ export function deliverTtyGroupSignal(
     }
   }
   const targets = Array.from(grouped.values(), ({ primary, members }) => ({ primary, members }));
-  if (targets.length === 0) return { pids: [], fatalPids: [], signal };
-  return deliverOwnerGroupTargets(root, targets, signal, []);
+  if (targets.length === 0) {
+    return {
+      delivered: false,
+      pids: [],
+      fatalPids: [],
+      signal,
+      callerStopped: false,
+      callerHandled: false,
+    };
+  }
+  return deliverOwnerGroupTargets(
+    root,
+    targets,
+    signal,
+    [],
+    caller ? { callerImageKey: caller.imageKey, callerLogicalPid: caller.logicalPid } : undefined,
+  );
 }
 
 /** Deliver an owner-originated TTY hangup/continue signal to the leader of `sessionId`. */

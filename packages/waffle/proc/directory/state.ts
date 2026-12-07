@@ -15,6 +15,8 @@ import {
   PROCESS_PGID,
   PROCESS_EXEC_COMMITTED,
   STAMP_WITNESS,
+  PROCESS_JOB_STOP,
+  PROCESS_JOB_STOP_ACK,
   PROCESS_WORDS,
   JOB_WORDS,
   directoryCapacity,
@@ -302,6 +304,8 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
         liveCells(raw, pid, 79, START_DIAGNOSTIC_WORDS),
       ),
       signalState: liveCells(raw, pid, 6, 65),
+      jobStop: liveCells(raw, pid, PROCESS_JOB_STOP),
+      jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
     } satisfies SignalTransport,
     wake: new Int32ArrayConstructor(handle.directory, 4, 1),
   };

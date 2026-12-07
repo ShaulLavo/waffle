@@ -31,7 +31,7 @@ import type {
   PipeReservation,
   SharedPipe,
 } from "../pipes.js";
-import type { SpawnSignalInit } from "../signals.js";
+import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
   checkedCgroup,
@@ -71,6 +71,7 @@ import {
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
 import type { TtyController } from "../tty/controller.js";
+import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -86,6 +87,8 @@ export interface OwnerRoot {
   readonly ttyTable: SharedArrayBuffer;
   /** Single owner of this root's PTY state, queues, holds, and controlling terminals. */
   readonly ttys: TtyController;
+  /** Owner-local job-control state (logical stop records, execution members, orphan edge set). */
+  readonly jobControl: LogicalStopStore;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
   /** Optional virtual `/etc/machine-id` configured on the root's filesystem. */
@@ -1269,6 +1272,19 @@ function commit(
     bindings,
     resources,
   );
+  const childRow = directoryState({
+    directory: reserved.directory,
+    slot: reserved.slot,
+    pid: reserved.pid,
+  });
+  if (prepared.processKind === "thread") {
+    copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
+  }
+  const logicalPid = prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
+  addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
+  if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
+    image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
+  }
   return { transport, stamp: reserved.stamp };
 }
 

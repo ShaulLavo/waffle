@@ -30,9 +30,39 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "primitive",
   },
   {
+    file: "proc/signals.ts",
+    callee: "publishSignal",
+    enclosure: "requestStandaloneJobControl",
+    category: "primitive",
+  },
+  {
+    file: "proc/signals.ts",
+    callee: "publishSignal",
+    enclosure: "requestStandaloneJobControl",
+    category: "primitive",
+  },
+  {
     file: "proc/owner/signals.ts",
     callee: "requestSignal",
     enclosure: "deliverOne",
+    category: "owner-worker",
+  },
+  {
+    file: "proc/owner/stop.ts",
+    callee: "publishSignal",
+    enclosure: "deliverLogicalContinue",
+    category: "owner-worker",
+  },
+  {
+    file: "proc/owner/stop.ts",
+    callee: "publishSignal",
+    enclosure: "deliverLogicalContinue",
+    category: "owner-worker",
+  },
+  {
+    file: "proc/owner/stop.ts",
+    callee: "publishSignal",
+    enclosure: "deliverLogicalJobControlSignal",
     category: "owner-worker",
   },
   {
@@ -105,6 +135,24 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     file: "proc/abi.ts",
     callee: "requestSignal",
     enclosure: "signal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "jobControlSignal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "jobControlSignal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "signalMask",
     category: "self-delivery-or-fallback",
   },
   {

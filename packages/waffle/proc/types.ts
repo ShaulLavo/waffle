@@ -239,6 +239,8 @@ export interface SpawnReservation {
   interrupt?: ControlCells | SharedArrayBuffer;
   requestedSignal?: ControlCells | SharedArrayBuffer;
   signalState?: ControlCells | SharedArrayBuffer;
+  jobStop?: ControlCells | SharedArrayBuffer;
+  jobStopAck?: ControlCells | SharedArrayBuffer;
   outcome?: OutcomeWord | SharedArrayBuffer;
 }
 export interface AdmittedSpawnReservation extends SpawnReservation {
@@ -293,12 +295,25 @@ export interface ChildExitEvent {
   readonly job: number;
   readonly result: ProcessExit;
 }
+export interface ProcessWaitStateEvent {
+  readonly kind: "stopped" | "continued";
+  readonly code: number;
+}
+export type ProcessWaitResult = ProcessExit | ProcessWaitStateEvent;
+export const WaitFlag = {
+  UNTRACED: 2,
+  CONTINUED: 8,
+} as const;
+const WAIT_FLAGS_MASK = WaitFlag.UNTRACED | WaitFlag.CONTINUED;
+export function checkedWaitFlags(flags: number): number {
+  if (!Number.isInteger(flags) || (flags & ~WAIT_FLAGS_MASK) !== 0) {
+    throw new ProcessError(ProcessErrno.INVAL, `invalid wait flags ${flags}`);
+  }
+  return flags;
+}
 export function checkedSignal(signal: number): ProcessSignal {
   if (!Number.isInteger(signal) || signal < 1 || signal > 64 || signal === 32 || signal === 33) {
     throw new ProcessError(ProcessErrno.INVAL, `invalid signal ${signal}`);
-  }
-  if (signal >= Signal.SIGSTOP && signal <= Signal.SIGTTOU) {
-    throw new ProcessError(ProcessErrno.NOTSUP, `stop signal ${signal} is not supported`);
   }
   return signal;
 }

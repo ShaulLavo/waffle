@@ -279,16 +279,23 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     if (res.kind === "data") expect(Array.from(res.bytes)).toEqual([0x68, 0x69, 0x03]);
   });
 
-  test("VSUSP is clamped to POSIX_VDISABLE (0) so Ctrl-Z never delivers SIGTSTP", () => {
+  test("VSUSP defaults to 0x1a (^Z), delivers SIGTSTP with ISIG, and can be disabled with POSIX_VDISABLE", () => {
     const d = openDiscipline();
     const t = d.getTermios();
-    expect(t.cc[TermiosCC.VSUSP]).toBe(POSIX_VDISABLE);
-    t.cc[TermiosCC.VSUSP] = 0x1a;
+    expect(t.cc[TermiosCC.VSUSP]).toBe(0x1a);
+
+    const w = d.writeMaster(new Uint8Array([0x1a]));
+    expect(w.signals).toEqual([Signal.SIGTSTP]);
+    expect(readAllMaster(d)).toBe("^Z\r\n");
+    expect(d.readSlave(16)).toEqual({ kind: "would-block" });
+
+    // Setting VSUSP to POSIX_VDISABLE (0) disables Ctrl-Z and passes 0x1a through.
+    t.cc[TermiosCC.VSUSP] = POSIX_VDISABLE;
     d.setTermiosNow(t);
     expect(d.getTermios().cc[TermiosCC.VSUSP]).toBe(POSIX_VDISABLE);
 
-    const w = d.writeMaster(new Uint8Array([0x1a, 0x0a]));
-    expect(w.signals).toEqual([]);
+    const w2 = d.writeMaster(new Uint8Array([0x1a, 0x0a]));
+    expect(w2.signals).toEqual([]);
     const res = d.readSlave(16);
     expect(res.kind).toBe("data");
     if (res.kind === "data") expect(Array.from(res.bytes)).toEqual([0x1a, 0x0a]);

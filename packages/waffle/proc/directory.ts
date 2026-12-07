@@ -1,5 +1,11 @@
 import { TaggedCells, packedControl, controlCas, controlLoad, controlStore } from "./control.js";
-import { OutcomeCell, claimOutcome, decodeOutcome, readOutcome } from "./outcome.js";
+import {
+  OutcomeCell,
+  OUTCOME_LIVE_FLAGS_MASK,
+  claimOutcome,
+  decodeOutcome,
+  readOutcome,
+} from "./outcome.js";
 import {
   PROCESS_ID,
   PROCESS_PARENT,
@@ -768,7 +774,7 @@ function readTaggedProcessOutcome(
     const after = atomicsLoad(ownerRaw, 0);
     if (after !== live && after !== retiring) continue;
     if ((encoded & 3n) !== 0n) return { found: true, outcome: decodeOutcome(encoded) };
-    if ((encoded & ~4n) !== BigInt(pid) << 3n) continue;
+    if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigInt(pid) << 3n) continue;
     return { found: true, outcome: null };
   }
   return { found: false };

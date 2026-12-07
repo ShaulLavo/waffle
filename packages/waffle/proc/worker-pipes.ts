@@ -1,6 +1,12 @@
 import { OpenDescription } from "../core/descriptors.js";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
-import { isInstance, isSharedArrayBuffer, sharedArrayBufferByteLength } from "./intrinsics.ts";
+import {
+  isInstance,
+  isSharedArrayBuffer,
+  sharedArrayBufferByteLength,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+} from "./intrinsics.ts";
 import { allocatePipeBuffer } from "./pipe/control.js";
 import {
   PipeController,
@@ -44,7 +50,10 @@ export function isWorkerPipeDescriptorToken(token: unknown): token is WorkerPipe
 export function isWorkerTtyDescriptorToken(token: unknown): token is WorkerTtyDescriptorToken {
   return typeof token === "object" && token !== null && "kind" in token && token.kind === "tty";
 }
-export interface WorkerPipeCodecOptions extends Pick<PipeOptions, "allocateShared"> {
+export interface WorkerPipeCodecOptions extends Pick<
+  PipeOptions,
+  "allocateShared" | "checkActive" | "sharedDirectoryWake"
+> {
   /** Filesystem and terminal resources remain owned by their own transfer adapters. */
   fallback?: WorkerDescriptorCodec;
   /** Controller imports register the shared pipe with their one responsive relay owner. */
@@ -174,6 +183,7 @@ interface WorkerPipeHostBaseOptions {
   postMessage?: never;
   fallback?: WorkerDescriptorCodec;
   pipe?: Pick<PipeOptions, "capacity" | "maxWriters" | "maxReaders">;
+  checkActive?(): void;
 }
 
 type WorkerPipeRegistry = PipePublicationRegistry | PipePublicationRegistryHandle;
@@ -190,6 +200,7 @@ export type WorkerPipeHostOptions = WorkerPipeHostBaseOptions &
 export class WorkerPipeHost {
   readonly registry: PipePublicationRegistry;
   private readonly pid: number;
+  private readonly sharedDirectoryWake: boolean;
   constructor(private readonly options: WorkerPipeHostOptions) {
     if (options.allocateShared && !options.registry)
       throw new TypeError("tracked pipe allocation requires a supplied registry");
@@ -198,6 +209,9 @@ export class WorkerPipeHost {
     if (isInstance(options.registry, PipePublicationRegistry)) this.registry = options.registry;
     else if (options.registry) this.registry = attachPipePublicationRegistry(options.registry);
     else this.registry = new PipePublicationRegistry({ wake: state.wake });
+    this.sharedDirectoryWake =
+      typedArrayBuffer(this.registry.wake) === typedArrayBuffer(state.wake) &&
+      typedArrayByteOffset(this.registry.wake) === typedArrayByteOffset(state.wake);
     if (!options.registry) this.registry.registerProcess(this.pid);
     else if (this.registry.isRevoked(this.pid)) throw new Error("pipe process is revoked");
   }
@@ -208,6 +222,8 @@ export class WorkerPipeHost {
     return createWorkerPipeCodec({
       fallback,
       allocateShared: this.options.allocateShared,
+      checkActive: this.options.checkActive,
+      sharedDirectoryWake: this.sharedDirectoryWake,
       ...(ttyTransport ? { ttyTransport } : {}),
     });
   }
@@ -216,6 +232,8 @@ export class WorkerPipeHost {
       ...this.options.pipe,
       registry: this.registry,
       allocateShared: this.options.allocateShared,
+      checkActive: this.options.checkActive,
+      sharedDirectoryWake: this.sharedDirectoryWake,
       bootstrapClaim: this.options.transport.bootstrapClaim,
       relay: "manual",
     });

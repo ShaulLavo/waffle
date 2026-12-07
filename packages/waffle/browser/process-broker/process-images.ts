@@ -210,6 +210,7 @@ interface ImageHost {
   processOwnerImageStopSettled(key: number): void;
   /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void;
+  processOwnerGroupMemberStopped(key: number): void;
   /** What its Worker's terminate waits for on the image's attachment port. */
   processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
   launchState(context: ProcessContext): ImageLaunch;
@@ -1454,8 +1455,13 @@ export class ProcessImages {
       if (child.replacementAcknowledged)
         child.reaped = this.options.filesystem.reap(child.filesystem);
       if (child.reaped) await child.reaped.catch(() => {});
-      child.group?.stopped();
-      if (child.ownerImage !== undefined) this.host.processOwnerImageStopSettled(child.ownerImage);
+      const ownerImage = child.ownerImage;
+      child.group?.stopped(
+        ownerImage !== undefined
+          ? () => this.host.processOwnerGroupMemberStopped(ownerImage)
+          : undefined,
+      );
+      if (ownerImage !== undefined) this.host.processOwnerImageStopSettled(ownerImage);
       const unmapped = this.settleUnmapping(child);
       if (replacing && unmapped) child.unmapping = unmapped;
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
@@ -1496,7 +1502,14 @@ export class ProcessImages {
       if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
     };
     if (child.group || !detached) {
-      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      // A group member's stop is no exit proof for SAB unmapping: its Worker may still map lanes.
+      // When the platform still provides a trusted Worker close observer (e.g. Bun without WebLocks),
+      // forward positive execution stop to the process owner once the observer confirms exit.
+      if (child.group && detached && ownerImage !== undefined) {
+        detached.observer.whenExited((proven) => {
+          if (proven) this.host.processOwnerGroupMemberStopped(ownerImage);
+        });
+      }
       settle(!child.group);
       return;
     }

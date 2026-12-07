@@ -2,6 +2,7 @@ import { commandTransferFailed } from "../command-transfer.js";
 import { controlLoad, controlStore } from "../control.js";
 import {
   directoryControls,
+  directoryLogicalMembers,
   directoryProcesses,
   directoryState,
   findDirectoryJob,
@@ -15,13 +16,20 @@ import { hasLiveDirectoryLeader } from "./directory-siblings.js";
 import { readOutcome } from "../outcome.js";
 import {
   checkedSignalNumber,
+  isJobControlSignal,
   requestSignal,
-  resetImageSignals,
+  resetImageSignalsWithStop,
   terminateSignal,
   type SignalRequestResult,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
+import {
+  addLogicalMember,
+  deliverLogicalJobControlSignal,
+  isOrphanedProcessGroupLive,
+  requestLogicalStop,
+} from "./stop.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
 
@@ -164,6 +172,45 @@ function isFatalTarget(target: DirectoryProcess, collective: boolean): boolean {
   }
 }
 
+function finalizeJobControlDelivery(
+  root: OwnerRoot,
+  pidSet: Set<number>,
+  preSwept: readonly number[],
+): { readonly pids: number[]; readonly fatalPids: number[] } {
+  const postSwept = sweepRoot(root);
+  const fatalSet = new Set<number>(preSwept);
+  for (const pid of postSwept) fatalSet.add(pid);
+  const fatalPids = Array.from(fatalSet);
+  for (const pid of fatalPids) {
+    root.pipes.revoke(pid);
+    pidSet.add(pid);
+  }
+  wakeDirectory(root.directory);
+  return { pids: Array.from(pidSet), fatalPids };
+}
+
+function deliverJobControlTargets(
+  root: OwnerRoot,
+  targets: readonly DirectoryProcess[],
+  signal: number,
+  preSwept: readonly number[],
+): GuestSignalOutcome & { readonly delivered: boolean } {
+  const seen = new Set<number>();
+  const pidSet = new Set<number>();
+  let delivered = false;
+  for (const target of targets) {
+    const logicalPid = target.processIdentity.pid;
+    if (seen.has(logicalPid)) continue;
+    seen.add(logicalPid);
+    const members = directoryLogicalMembers(root.directory, logicalPid);
+    const result = deliverLogicalJobControlSignal(root, logicalPid, members, signal);
+    if (result.delivered) delivered = true;
+    for (const pid of result.pids) pidSet.add(pid);
+  }
+  const { pids, fatalPids } = finalizeJobControlDelivery(root, pidSet, preSwept);
+  return { delivered, pids, fatalPids, signal };
+}
+
 function deliverOwnerTargets(
   root: OwnerRoot,
   targets: readonly DirectoryProcess[],
@@ -171,6 +218,9 @@ function deliverOwnerTargets(
   collective: boolean,
   preSwept: readonly number[],
 ): GuestSignalOutcome & { readonly delivered: boolean } {
+  if (isJobControlSignal(signal)) {
+    return deliverJobControlTargets(root, targets, signal, preSwept);
+  }
   const pids: number[] = [];
   let delivered = false;
   for (const target of targets) {
@@ -216,22 +266,74 @@ function deliverLogicalTarget(
   return false;
 }
 
+export interface GroupSignalDeliveryOptions {
+  readonly callerImageKey?: number;
+  readonly callerLogicalPid?: number;
+  readonly isOrphaned?: boolean;
+}
+
+export interface GroupSignalDeliveryOutcome extends GuestSignalOutcome {
+  readonly delivered: boolean;
+  readonly callerStopped: boolean;
+  readonly callerHandled: boolean;
+}
+
+function deliverOwnerGroupJobControl(
+  root: OwnerRoot,
+  targets: readonly LogicalGroupTarget[],
+  signal: number,
+  preSwept: readonly number[],
+  options?: GroupSignalDeliveryOptions,
+): GroupSignalDeliveryOutcome {
+  const pidSet = new Set<number>();
+  let delivered = false;
+  let callerStopped = false;
+  let callerHandled = false;
+  for (const target of targets) {
+    const logicalPid = target.primary.processIdentity.pid;
+    const isCaller = options?.callerLogicalPid === logicalPid;
+    const result = deliverLogicalJobControlSignal(root, logicalPid, target.members, signal, {
+      ...(isCaller && options?.callerImageKey !== undefined
+        ? { callerImageKey: options.callerImageKey }
+        : {}),
+      ...(options?.isOrphaned !== undefined ? { isOrphaned: options.isOrphaned } : {}),
+    });
+    if (result.delivered) delivered = true;
+    if (isCaller) {
+      callerStopped = result.stopped;
+      callerHandled = result.handled;
+    }
+    for (const pid of result.pids) pidSet.add(pid);
+  }
+  const { pids, fatalPids } = finalizeJobControlDelivery(root, pidSet, preSwept);
+  return { delivered, pids, fatalPids, signal, callerStopped, callerHandled };
+}
+
 /**
  * Group signal delivery: SIGKILL retires every execution row of every targeted logical process;
- * catchable signals deliver once to each logical process's first unexited candidate row (falling
- * back to another member if the primary settled or was collected after selection), and when that
- * delivery claims a fatal signaled outcome, retire every remaining unexited execution row of that
- * logical process too (including reserved or running typed threads in independent jobs).
+ * job-control signals (18..22) route through `deliverLogicalJobControlSignal`; other catchable
+ * signals deliver once to each logical process's first unexited candidate row (falling back to
+ * another member if the primary settled or was collected after selection), and when that delivery
+ * claims a fatal signaled outcome, retire every remaining unexited execution row of that logical
+ * process too (including reserved or running typed threads in independent jobs).
  */
 export function deliverOwnerGroupTargets(
   root: OwnerRoot,
   targets: readonly LogicalGroupTarget[],
   signal: number,
   preSwept: readonly number[],
-): GuestSignalOutcome & { readonly delivered: boolean } {
+  options?: GroupSignalDeliveryOptions,
+): GroupSignalDeliveryOutcome {
   if (signal === Signal.SIGKILL) {
     const allMembers = targets.flatMap((target) => target.members);
-    return deliverOwnerTargets(root, allMembers, Signal.SIGKILL, true, preSwept);
+    return {
+      ...deliverOwnerTargets(root, allMembers, Signal.SIGKILL, true, preSwept),
+      callerStopped: false,
+      callerHandled: false,
+    };
+  }
+  if (isJobControlSignal(signal)) {
+    return deliverOwnerGroupJobControl(root, targets, signal, preSwept, options);
   }
   const pids: number[] = [];
   const fatalSet = new Set<number>(preSwept);
@@ -247,7 +349,7 @@ export function deliverOwnerGroupTargets(
   for (const pid of fatalPids) root.pipes.revoke(pid);
   for (const pid of fatalPids) if (!pids.includes(pid)) pids.push(pid);
   wakeDirectory(root.directory);
-  return { delivered, pids, fatalPids, signal };
+  return { delivered, pids, fatalPids, signal, callerStopped: false, callerHandled: false };
 }
 
 /** Guest `kill(pid, sig)` serialized on the process owner. */
@@ -397,15 +499,26 @@ export function serveExecCommit(
     if (preSwept.length) wakeDirectory(root.directory);
     return { ok: false, fatal: 0, errno: ProcessErrno.SRCH };
   }
-  const fatal = resetImageSignals(
+  const { fatal, stop } = resetImageSignalsWithStop(
     state.signals.signalState,
     state.signals.interrupt,
     state.signals,
   );
   controlStore(state.execCommitted, 0, 1);
+  if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0);
   if (fatal) {
     root.pipes.revoke(pid);
     sweepRoot(root);
+  } else {
+    const logicalPid = state.processIdentity.pid;
+    addLogicalMember(root, logicalPid, slot, pid, generation + 1, state);
+    if (stop) {
+      const sid = controlLoad(state.membership, 1);
+      const pgid = controlLoad(state.membership, 0);
+      if (stop === Signal.SIGSTOP || !isOrphanedProcessGroupLive(root.directory, sid, pgid)) {
+        requestLogicalStop(root, logicalPid, stop);
+      }
+    }
   }
   wakeDirectory(root.directory);
   return { ok: true, fatal };

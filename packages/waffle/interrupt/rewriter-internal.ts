@@ -1,7 +1,7 @@
 import { decodeWasmLimits } from "../memory/limits.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 17;
+export const INTERRUPT_REWRITER_REVISION = 18;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -73,6 +73,7 @@ const runtimeProcSignatures = new Map<string, FunctionSignature>([
   ["read", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["write", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["wait", { params: [0x7f, 0x7f], results: [0x7f] }],
+  ["wait_pid", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["wait_job", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
   ["kill", { params: [0x7f, 0x7f], results: [0x7f] }],
   ["kill_job", { params: [0x7f, 0x7f], results: [0x7f] }],
@@ -719,7 +720,28 @@ function valueTypes(reader: Reader): number[] {
   return values;
 }
 
-function rewriteTypeSection(reader: Reader, supervised: boolean) {
+function appendStartWrapper(code: Writer, fatalImport: number, targetImport: number): void {
+  const writer = new Writer();
+  writer.byte(0); // 0 locals
+  writer.bytes(hostCheck(fatalImport));
+  writer.byte(0x10);
+  writer.u32(targetImport);
+  writer.byte(0x0b);
+  const body = writer.finish();
+  code.u32(body.length);
+  code.bytes(body);
+}
+
+function readOriginalStart(sections: Sections): number | undefined {
+  const start = sections.get(8);
+  if (!start) return undefined;
+  const reader = new Reader(start);
+  const index = reader.u32();
+  reader.done();
+  return index;
+}
+
+function rewriteTypeSection(reader: Reader, supervised: boolean, needVoidType: boolean) {
   const count = reader.u32();
   const start = reader.position;
   const functionTypes: FunctionSignature[] = [];
@@ -728,15 +750,18 @@ function rewriteTypeSection(reader: Reader, supervised: boolean) {
     functionTypes.push({ params: valueTypes(reader), results: valueTypes(reader) });
   }
   reader.done();
+  const extra = (supervised ? 3 : 1) + (needVoidType ? 1 : 0);
   const writer = new Writer();
-  writer.u32(count + (supervised ? 3 : 1));
+  writer.u32(count + extra);
   writer.bytes(reader.bytes.subarray(start));
   writer.bytes(new Uint8Array([0x60, 0, 1, 0x7f]));
   if (supervised) {
     writer.bytes(new Uint8Array([0x60, 4, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f]));
     writer.bytes(new Uint8Array([0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f]));
   }
-  return { bytes: writer.finish(), functionTypes };
+  const voidTypeIndex = count + (supervised ? 3 : 1);
+  if (needVoidType) writer.bytes(new Uint8Array([0x60, 0, 0]));
+  return { bytes: writer.finish(), functionTypes, voidTypeIndex };
 }
 
 function rewriteImportSection(
@@ -803,18 +828,23 @@ function rewriteFunctionSection(
   sections: Sections,
   supervised: boolean,
   typeCount: number,
+  startWrapperType?: number,
 ): number {
   const functionReader = sectionReader(sections, 3);
   const functionCount = functionReader.u32();
   const functionStart = functionReader.position;
   for (let i = 0; i < functionCount; i++) functionReader.u32();
   functionReader.done();
-  if (supervised) {
+  const added = (supervised ? 2 : 0) + (startWrapperType === undefined ? 0 : 1);
+  if (added > 0) {
     const writer = new Writer();
-    writer.u32(functionCount + 2);
+    writer.u32(functionCount + added);
     writer.bytes(functionReader.bytes.subarray(functionStart));
-    writer.u32(typeCount + 1);
-    writer.u32(typeCount + 2);
+    if (supervised) {
+      writer.u32(typeCount + 1);
+      writer.u32(typeCount + 2);
+    }
+    if (startWrapperType !== undefined) writer.u32(startWrapperType);
     sections.set(3, writer.finish());
   }
   return functionCount;
@@ -885,13 +915,18 @@ function rewriteExportSection(sections: Sections, context: InstructionContext): 
   if (sections.has(7)) sections.set(7, exportWriter.finish());
 }
 
-function rewriteStartSection(sections: Sections, context: InstructionContext): void {
+function rewriteStartSection(
+  sections: Sections,
+  context: InstructionContext,
+  startWrapperIndex?: number,
+): void {
   const start = sections.get(8);
   if (!start) return;
   const reader = new Reader(start);
-  const writer = new Writer();
-  writer.u32(shifted(reader.u32(), context));
+  const target = reader.u32();
   reader.done();
+  const writer = new Writer();
+  writer.u32(startWrapperIndex ?? shifted(target, context));
   sections.set(8, writer.finish());
 }
 
@@ -940,6 +975,8 @@ function rewriteCodeSection(
   context: InstructionContext,
   functionCount: number,
   settings: ReturnType<typeof rewriteSettings>,
+  definedStartBodyIndex: number | undefined,
+  importedStartIndex: number | undefined,
 ): void {
   const { policy, supervised } = settings;
   const { importedFunctions } = context;
@@ -947,17 +984,20 @@ function rewriteCodeSection(
   const codeWriter = new Writer(sections.get(10)?.length);
   const bodies = codeReader.u32();
   if (bodies !== functionCount) fail("function/code count mismatch");
-  codeWriter.u32(bodies + (supervised ? 2 : 0));
+  const addedBodies = (supervised ? 2 : 0) + (importedStartIndex === undefined ? 0 : 1);
+  codeWriter.u32(bodies + addedBodies);
   const entry = policy === "entry" ? hostCheck(importedFunctions) : context.checkpoint;
+  const startGate = hostCheck(importedFunctions);
   for (let i = 0; i < bodies; i++) {
     const body = new Reader(codeReader.take(codeReader.u32()));
-    const writer = new Writer(body.bytes.length + entry.length + 32);
+    const writer = new Writer(body.bytes.length + entry.length + startGate.length + 32);
     const locals = body.u32();
     for (let j = 0; j < locals; j++) {
       body.u32();
       valueType(body);
     }
     writer.bytes(body.bytes.subarray(0, body.position));
+    if (i === definedStartBodyIndex) writer.bytes(startGate);
     writer.bytes(entry);
     instructions(body, writer, context, false);
     body.done();
@@ -970,7 +1010,10 @@ function rewriteCodeSection(
     appendWaitWrapper(codeWriter, importedFunctions + 1);
     appendWaitWrapper(codeWriter, importedFunctions + 2);
   }
-  if (sections.has(10) || supervised) sections.set(10, codeWriter.finish());
+  if (importedStartIndex !== undefined) {
+    appendStartWrapper(codeWriter, importedFunctions, importedStartIndex);
+  }
+  if (sections.has(10) || addedBodies > 0) sections.set(10, codeWriter.finish());
 }
 
 function rewriteDataSection(sections: Sections, context: InstructionContext): void {
@@ -1026,15 +1069,37 @@ export function rewriteInterruptsOwned(
   if (!WebAssembly.validate(bytes)) fail("original module is not valid WebAssembly");
   const sections = readSections(bytes);
 
-  const { functionTypes, bytes: types } = rewriteTypeSection(
-    sectionReader(sections, 1),
+  const originalStart = readOriginalStart(sections);
+  const originalTypes = rewriteTypeSection(sectionReader(sections, 1), supervised, false);
+  const imports = rewriteImportSection(
+    sectionReader(sections, 2),
+    originalTypes.functionTypes,
     supervised,
   );
+  const importedStartIndex =
+    originalStart !== undefined && originalStart < imports.importedFunctions
+      ? originalStart
+      : undefined;
+  const definedStartBodyIndex =
+    originalStart !== undefined && originalStart >= imports.importedFunctions
+      ? originalStart - imports.importedFunctions
+      : undefined;
+  const {
+    functionTypes,
+    bytes: types,
+    voidTypeIndex,
+  } = importedStartIndex === undefined
+    ? originalTypes
+    : rewriteTypeSection(sectionReader(sections, 1), supervised, true);
   sections.set(1, types);
-  const imports = rewriteImportSection(sectionReader(sections, 2), functionTypes, supervised);
   sections.set(2, imports.bytes);
 
-  const functionCount = rewriteFunctionSection(sections, supervised, functionTypes.length);
+  const functionCount = rewriteFunctionSection(
+    sections,
+    supervised,
+    functionTypes.length,
+    importedStartIndex === undefined ? undefined : voidTypeIndex,
+  );
   validateTables(sectionReader(sections, 4));
   validateMemories(sectionReader(sections, 5), imports, supervised);
   const tags = imports.tags + tagSection(sectionReader(sections, 13), functionTypes);
@@ -1043,6 +1108,8 @@ export function rewriteInterruptsOwned(
   const definedGlobals = globalReader.u32();
   const { importedFunctions } = imports;
   const firstWaitWrapper = importedFunctions + addedImports + functionCount;
+  const startWrapperIndex =
+    importedStartIndex === undefined ? undefined : firstWaitWrapper + (supervised ? 2 : 0);
   const context: InstructionContext = {
     importedFunctions,
     addedImports,
@@ -1052,9 +1119,16 @@ export function rewriteInterruptsOwned(
   };
   sections.set(6, rewriteGlobalSection(globalReader, definedGlobals, context, interval));
   rewriteExportSection(sections, context);
-  rewriteStartSection(sections, context);
+  rewriteStartSection(sections, context, startWrapperIndex);
   rewriteElementSection(sections, context);
-  rewriteCodeSection(sections, context, functionCount, settings);
+  rewriteCodeSection(
+    sections,
+    context,
+    functionCount,
+    settings,
+    definedStartBodyIndex,
+    importedStartIndex,
+  );
   rewriteDataSection(sections, context);
   return writeModule(sections, bytes.length + 256);
 }

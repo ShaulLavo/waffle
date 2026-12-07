@@ -282,6 +282,8 @@ describe("owner request codec", () => {
       "FORK_CANCEL",
       "FORK_EXEC",
       "FORK_EXIT",
+      "SIGNAL_DISPOSITION",
+      "SIGNAL_MASK",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

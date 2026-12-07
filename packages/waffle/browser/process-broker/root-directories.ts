@@ -238,6 +238,8 @@ export class RootDirectories {
       outcome: outcomeWord(root.outcome),
       interrupt: rootControlWord(root.interrupt),
       requestedSignal: rootControlWord(root.requestedSignal),
+      jobStop: root.jobStop ? rootControlWord(root.jobStop) : undefined,
+      jobStopAck: root.jobStopAck ? rootControlWord(root.jobStopAck) : undefined,
       processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
     };
     const observation = admitProcessObservation(pid, reserved.outcome, root.observation);

@@ -544,7 +544,7 @@ test("ABI default_signal returns the exit notice's errno when the hook and the n
 test("exit validates its request before selecting anything", () => {
   const f = childClient();
   try {
-    for (const code of [0, 19, 65])
+    for (const code of [0, 32, 33, 65])
       expect(() => f.client.exit({ kind: "signaled", code })).toThrow(ProcessError);
     expect(() =>
       f.client.exit({ kind: "start-failed", code: 0 } as unknown as WorkerExitRequest),
