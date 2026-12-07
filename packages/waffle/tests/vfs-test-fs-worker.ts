@@ -1,3 +1,4 @@
+import { DevfsDriver } from "../vfs/devfs.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -24,6 +25,7 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
+      readonly ttyTable?: SharedArrayBuffer;
       readonly cwd?: string;
       readonly port: MessagePort;
     }
@@ -96,6 +98,14 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
           gid: 1000,
         }),
         type: "tmpfs",
+      });
+    }
+    if (msg.ttyTable) {
+      await engine.mount({
+        at: "/dev",
+        driver: new DevfsDriver({ ttyTable: msg.ttyTable }),
+        type: "devfs",
+        createMountPoint: true,
       });
     }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);

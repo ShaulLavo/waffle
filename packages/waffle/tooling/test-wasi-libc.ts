@@ -506,6 +506,39 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   );
   await run(
     wasm.concat([
+      "-D_GNU_SOURCE",
+      join(repo, "tests/fixtures/tty-libc-guest.c"),
+      commandCwdObject,
+      processObject,
+      "-o",
+      join(root, "tty-libc.wasm"),
+    ]),
+  );
+  await run([
+    process.env.RUSTC ?? "rustc",
+    "--edition=2024",
+    "--target=wasm32-wasip1",
+    "-O",
+    "-C",
+    "link-self-contained=no",
+    "-C",
+    "linker-flavor=gcc",
+    "-C",
+    `linker=${join(sdk, "bin/clang")}`,
+    "-C",
+    "link-arg=--target=wasm32-wasip1",
+    "-C",
+    `link-arg=--sysroot=${sysroot}`,
+    "-C",
+    "link-arg=-Wl,--max-memory=268435456",
+    "-C",
+    `link-arg=${commandCwdObject}`,
+    join(repo, "tests/fixtures/tty-rust-layout.rs"),
+    "-o",
+    join(root, "tty-rust-layout.wasm"),
+  ]);
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-cloexec-stock.c"),
       "-o",
       join(root, "libc-cloexec-stock.wasm"),
@@ -991,6 +1024,7 @@ async function runHostVerification(): Promise<void> {
           "./tests/signal-libc.test.ts",
           "./tests/posix-modes-libc.test.ts",
           "./tests/process-groups-libc.test.ts",
+          "./tests/tty-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
@@ -1136,6 +1170,8 @@ async function runMain(): Promise<void> {
     "libc-process.wasm",
     "libc-process-native",
     "process-groups.wasm",
+    "tty-libc.wasm",
+    "tty-rust-layout.wasm",
     "libc-cloexec-stock.wasm",
     "kill-only.wasm",
     "kill-only-reordered.wasm",

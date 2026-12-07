@@ -39,6 +39,7 @@ export interface TtyCaller {
   readonly sid: number;
   readonly uid: number;
   readonly gid: number;
+  readonly groups?: readonly number[];
 }
 
 export interface TtyEndpointDescriptor {
@@ -46,6 +47,7 @@ export interface TtyEndpointDescriptor {
   readonly generation: number;
   readonly endpointId: number;
   readonly role: TtyRole;
+  readonly viaCtty?: boolean;
 }
 
 export interface TtyTransferRecord extends TtyEndpointDescriptor {
@@ -169,14 +171,37 @@ function encodeU32(value: number): Uint8Array {
   return out;
 }
 
+function encodeEndpointRoleWord(info: TtyEndpointDescriptor): number {
+  if (info.role === "master") return 0;
+  return info.viaCtty ? 3 : 1;
+}
+
 function encodeEndpointInfo(info: TtyEndpointDescriptor): Uint8Array {
   const out = new Uint8Array(16);
   const view = new DataView(out.buffer);
   view.setUint32(0, info.slot >>> 0, true);
   view.setUint32(4, info.generation >>> 0, true);
   view.setUint32(8, info.endpointId >>> 0, true);
-  view.setUint32(12, info.role === "master" ? 0 : 1, true);
+  view.setUint32(12, encodeEndpointRoleWord(info), true);
   return out;
+}
+
+function checkSlaveAccess(
+  caller: TtyCaller,
+  pair: { readonly uid: number; readonly gid: number; readonly mode: number },
+  flags: number,
+): void {
+  if (caller.uid === 0) return;
+  const rdonly = (flags & TtyOpenFlag.RDONLY) !== 0;
+  const wronly = (flags & TtyOpenFlag.WRONLY) !== 0;
+  const wantRead = !wronly || rdonly;
+  const wantWrite = !rdonly || wronly;
+  let shift = 0;
+  if (caller.uid === pair.uid) shift = 6;
+  else if (caller.gid === pair.gid || caller.groups?.includes(pair.gid)) shift = 3;
+  const granted = (pair.mode >>> shift) & 0o7;
+  const requested = (wantRead ? 4 : 0) | (wantWrite ? 2 : 0);
+  if ((granted & requested) !== requested) throw fail(EACCES, "permission denied");
 }
 
 /**
@@ -309,6 +334,7 @@ export class TtyController {
     if (!pair || pair.generation !== expectedGeneration || !pair.openable) {
       throw fail(ENOENT, "PTY slave generation is not openable");
     }
+    checkSlaveAccess(caller, pair, flags);
     return this.openSlavePair(caller, pair, flags);
   }
 
@@ -317,7 +343,7 @@ export class TtyController {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) throw fail(EINVAL, "invalid /dev/tty open flags");
     const pair = this.controllingPairFor(caller);
     if (!pair || !pair.openable) throw fail(ENXIO, "process has no controlling terminal");
-    return this.openSlavePair(caller, pair, flags | TtyOpenFlag.NOCTTY);
+    return { ...this.openSlavePair(caller, pair, flags | TtyOpenFlag.NOCTTY), viaCtty: true };
   }
 
   /** Check whether `caller` currently holds a controlling terminal (for tests & `/dev/tty`). */

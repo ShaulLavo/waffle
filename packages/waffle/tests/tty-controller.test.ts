@@ -6,9 +6,12 @@ import {
   EINTR,
   EINVAL,
   EIO,
+  ENOENT,
   ENOSPC,
+  ENOTCAPABLE,
   ENOTDIR,
   ENOTTY,
+  ENXIO,
   EPERM,
   ESRCH,
 } from "../core/control/errno.ts";
@@ -19,7 +22,9 @@ import { allocateOwnerRequestArea, OwnerLaneView, OwnerRequestLane } from "../pr
 import {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenCtty,
   encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
@@ -54,6 +59,7 @@ import {
   decodeWinsize,
   encodeTermios,
   encodeWinsize,
+  ensureTtyTableBootTime,
   MAX_PTYS,
   MAX_TTY_GENERATION,
   TERMIOS_BYTES,
@@ -67,6 +73,10 @@ import {
 import { DevfsDriver } from "../vfs/devfs.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { createRuntime } from "../runtime.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { inProcessOwner } from "./owner-page-helpers.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
@@ -812,13 +822,16 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         return { result: result!, payload: lane.reply(id) };
       };
 
+      // No controlling terminal yet -> /dev/tty open returns -ENXIO
+      expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO);
+
       // Open master
       const opened = await call(encodeOwnerTtyOpenpt(0));
       expect(opened.result).toBe(0);
       const master = decodeTtyEndpointReply(opened.payload);
       expect(master.role).toBe("master");
 
-      // Unlock + open peer
+      // Unlock + open slave by checked (slot, generation) with O_NOCTTY
       expect(
         (
           await call(
@@ -826,10 +839,36 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           )
         ).result,
       ).toBe(0);
+      expect(
+        (
+          await call(
+            encodeOwnerTtyOpenSlave(master.slot, master.generation + 1, TtyOpenFlag.NOCTTY),
+          )
+        ).result,
+      ).toBe(-ENOENT);
+      const bySlotReply = await call(
+        encodeOwnerTtyOpenSlave(master.slot, master.generation, TtyOpenFlag.NOCTTY),
+      );
+      expect(bySlotReply.result).toBe(0);
+      const slaveBySlot = decodeTtyEndpointReply(bySlotReply.payload);
+      expect(slaveBySlot.role).toBe("slave");
+      expect(slaveBySlot.slot).toBe(master.slot);
+      expect(slaveBySlot.generation).toBe(master.generation);
+      // O_NOCTTY kept the session without a controlling terminal
+      expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO);
+
+      // Open peer without O_NOCTTY -> acquires controlling terminal -> TTY_OPEN_CTTY succeeds
       const peerReply = await call(encodeOwnerTtyOpenPeer(master.endpointId, 0));
       expect(peerReply.result).toBe(0);
       const slave = decodeTtyEndpointReply(peerReply.payload);
       expect(slave.role).toBe("slave");
+      const cttyReply = await call(encodeOwnerTtyOpenCtty(0));
+      expect(cttyReply.result).toBe(0);
+      const ctty = decodeTtyEndpointReply(cttyReply.payload);
+      expect(ctty.role).toBe("slave");
+      expect(ctty.viaCtty).toBe(true);
+      expect(ctty.slot).toBe(master.slot);
+      expect(ctty.generation).toBe(master.generation);
 
       // Write from master -> read from slave + echo on master
       expect(
@@ -848,7 +887,9 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       ).toBe(-EBADF);
       expect(errors).toEqual([]);
 
-      // Close both endpoints
+      // Close all endpoints
+      expect((await call(encodeOwnerTtyClose(ctty.endpointId))).result).toBe(0);
+      expect((await call(encodeOwnerTtyClose(slaveBySlot.endpointId))).result).toBe(0);
       expect((await call(encodeOwnerTtyClose(slave.endpointId))).result).toBe(0);
       expect((await call(encodeOwnerTtyClose(master.endpointId))).result).toBe(0);
       expect(errors).toEqual([]);
@@ -1995,5 +2036,515 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
     descriptors.dispose();
     controller.dispose();
+  });
+
+  test("openSlaveBySlot enforces POSIX uid/gid/groups/mode permissions and TIOCGPTPEER honors RDONLY/WRONLY rights", () => {
+    const { tableBuf, controller } = makeController();
+    const owner = makeCaller({
+      imageKey: 1,
+      pid: 100,
+      logicalPid: 100,
+      pgid: 100,
+      sid: 100,
+      uid: 1000,
+      gid: 1000,
+    });
+    const grp = makeCaller({
+      imageKey: 2,
+      pid: 101,
+      logicalPid: 101,
+      pgid: 101,
+      sid: 101,
+      uid: 2000,
+      gid: 1000,
+    });
+    const suppGrp = makeCaller({
+      imageKey: 3,
+      pid: 102,
+      logicalPid: 102,
+      pgid: 102,
+      sid: 102,
+      uid: 2001,
+      gid: 2001,
+      groups: [1000],
+    });
+    const other = makeCaller({
+      imageKey: 4,
+      pid: 103,
+      logicalPid: 103,
+      pgid: 103,
+      sid: 103,
+      uid: 3000,
+      gid: 3000,
+    });
+    const root = makeCaller({
+      imageKey: 5,
+      pid: 104,
+      logicalPid: 104,
+      pgid: 104,
+      sid: 104,
+      uid: 0,
+      gid: 0,
+    });
+
+    const m = controller.openPtmx(owner, 0);
+    controller.ioctl(owner, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+
+    // Owner (0620) can open RDWR; group & supplementary group can open WRONLY only; other denied; root allowed.
+    expect(controller.openSlaveBySlot(owner, m.slot, m.generation, TtyOpenFlag.NOCTTY).role).toBe(
+      "slave",
+    );
+    expect(() => controller.openSlaveBySlot(grp, m.slot, m.generation, TtyOpenFlag.NOCTTY)).toThrow(
+      ProcessError,
+    );
+    expect(() =>
+      controller.openSlaveBySlot(
+        grp,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.RDONLY,
+      ),
+    ).toThrow(ProcessError);
+    expect(
+      controller.openSlaveBySlot(grp, m.slot, m.generation, TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY)
+        .role,
+    ).toBe("slave");
+    expect(
+      controller.openSlaveBySlot(
+        suppGrp,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+      ).role,
+    ).toBe("slave");
+    expect(() =>
+      controller.openSlaveBySlot(
+        other,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+      ),
+    ).toThrow(ProcessError);
+    expect(controller.openSlaveBySlot(root, m.slot, m.generation, TtyOpenFlag.NOCTTY).role).toBe(
+      "slave",
+    );
+
+    // ProcessABI TIOCGPTPEER with RDONLY strips WRITE right; WRONLY strips READ right.
+    const { abi, memory, descriptors } = createDirectAbi(controller, tableBuf, owner);
+    const view = new DataView(memory.buffer);
+    expect(abi.imports.tty_openpt!(0, 1024)).toBe(0);
+    const mFd = view.getUint32(1024, true);
+    view.setInt32(1032, 0, true);
+    expect(abi.imports.tty_ioctl!(mFd, TtyIoctl.TIOCSPTLCK, 1032)).toBe(0);
+
+    const roFd = abi.imports.tty_ioctl!(
+      mFd,
+      TtyIoctl.TIOCGPTPEER,
+      TtyOpenFlag.NOCTTY | TtyOpenFlag.RDONLY,
+    );
+    expect(roFd).toBeGreaterThanOrEqual(0);
+    expect(abi.imports.write!(roFd, 2048, 1)).toBe(-ENOTCAPABLE);
+
+    const woFd = abi.imports.tty_ioctl!(
+      mFd,
+      TtyIoctl.TIOCGPTPEER,
+      TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+    );
+    expect(woFd).toBeGreaterThanOrEqual(0);
+    expect(abi.imports.read!(woFd, 2048, 1)).toBe(-ENOTCAPABLE);
+
+    descriptors.dispose();
+    controller.dispose();
+  });
+
+  test("shared devfs mount enforces one mount timestamp across roots, endpoints, and callback tables, and rejects unstamped or foreign tables", async () => {
+    // 1. Direct callback-form DevfsDriver: tables attached via attachTtyTable share the mount timestamp
+    // across /dev/ptmx, /dev/tty, /dev/pts/N, and TtyEndpoint.stat(); unstamped and foreign tables fail closed.
+    const mountBootNs = 1_700_000_000_000_000_000n;
+    const tableA = allocateTtyTable();
+    const tableUnstamped = allocateTtyTable();
+    const tableForeign = allocateTtyTable();
+    ensureTtyTableBootTime(tableForeign, 1_700_000_060_000_000_000n);
+
+    const viewUnstamped = new TtyTableView(tableUnstamped);
+    const viewForeign = new TtyTableView(tableForeign);
+    const tablesByPid = new Map<number, TtyTableView>([
+      [20, viewUnstamped],
+      [30, viewForeign],
+    ]);
+    const devfs = new DevfsDriver({
+      bootTimeNs: mountBootNs,
+      ttyTable: (caller) => tablesByPid.get(caller.pid),
+    });
+    const viewA = devfs.attachTtyTable(tableA);
+    tablesByPid.set(10, viewA);
+    expect(viewA.bootTimeNs).toBe(mountBootNs);
+    expect(Atomics.load(new Int32Array(tableA), 14)).toBe(2);
+    // Re-attaching the same table is a read-only no-op; attaching a foreign-mount table throws without writing.
+    expect(devfs.attachTtyTable(tableA).bootTimeNs).toBe(mountBootNs);
+    expect(Atomics.load(new Int32Array(tableA), 14)).toBe(2);
+    expect(() => devfs.attachTtyTable(tableForeign)).toThrow(RangeError);
+    expect(() => new DevfsDriver({ bootTimeNs: mountBootNs, ttyTable: tableForeign })).toThrow(
+      RangeError,
+    );
+    expect(Atomics.load(new Int32Array(tableForeign), 14)).toBe(2);
+
+    const ctrlA = new TtyController(tableA);
+    const ctrlUnstamped = new TtyController(tableUnstamped);
+    const ctrlForeign = new TtyController(tableForeign);
+    try {
+      const ttyCaller = makeCaller();
+      const masterA = ctrlA.openPtmx(ttyCaller, 0);
+      ctrlA.ioctl(ttyCaller, masterA.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+      const masterUnstamped = ctrlUnstamped.openPtmx(ttyCaller, 0);
+      ctrlUnstamped.ioctl(
+        ttyCaller,
+        masterUnstamped.endpointId,
+        TtyIoctl.TIOCSPTLCK,
+        0,
+        new Uint8Array(0),
+      );
+      const masterForeign = ctrlForeign.openPtmx(ttyCaller, 0);
+      ctrlForeign.ioctl(
+        ttyCaller,
+        masterForeign.endpointId,
+        TtyIoctl.TIOCSPTLCK,
+        0,
+        new Uint8Array(0),
+      );
+
+      const callerA = { pid: 10, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerUnstamped = { pid: 20, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerForeign = { pid: 30, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerNone = { pid: 40, uid: 1000, gid: 1000, umask: 0o022 };
+      for (const ino of [5n, 7n]) {
+        const a = await devfs.getattr(callerA, ino);
+        const n = await devfs.getattr(callerNone, ino);
+        expect(a.mtimeNs).toBe(mountBootNs);
+        expect(n.mtimeNs).toBe(mountBootNs);
+        expect(a.atimeNs).toBe(n.atimeNs);
+        expect(a.ctimeNs).toBe(n.ctimeNs);
+      }
+
+      const ptsLookup = await devfs.lookup(callerA, 6n, enc.encode("0"));
+      expect(ptsLookup).toBeDefined();
+      expect(ptsLookup!.inode.mtimeNs).toBe(mountBootNs);
+      const ptsAttr = await devfs.getattr(callerA, ptsLookup!.inode.ino);
+      expect(ptsAttr.mtimeNs).toBe(mountBootNs);
+      const epDirectA = createOwnerTtyTransport(viewA, () => {
+        throw new Error("unused");
+      }).wrapEndpoint(
+        {
+          slot: masterA.slot,
+          generation: masterA.generation,
+          endpointId: masterA.endpointId,
+          role: "master",
+        },
+        0,
+      );
+      expect(epDirectA.stat().mtime).toBe(mountBootNs);
+
+      // Unstamped and differently stamped callback tables are rejected with EINVAL on both lookup and getattr.
+      for (const badCaller of [callerUnstamped, callerForeign]) {
+        await expect(devfs.lookup(badCaller, 6n, enc.encode("0"))).rejects.toMatchObject({
+          errno: Errno.EINVAL,
+        });
+        await expect(devfs.getattr(badCaller, ptsLookup!.inode.ino)).rejects.toMatchObject({
+          errno: Errno.EINVAL,
+        });
+      }
+    } finally {
+      ctrlForeign.dispose();
+      ctrlUnstamped.dispose();
+      ctrlA.dispose();
+    }
+
+    // 2. VfsKernelWorkerHost stamps unstamped roots to the mount timestamp on setTtyTable and rejects foreign timestamps.
+    const host = new VfsKernelWorkerHost();
+    let nextId = 1;
+    try {
+      await host.handleRequest({
+        id: nextId++,
+        type: "init",
+        config: {
+          mounts: [
+            { at: "/", type: "tmpfs" },
+            { at: "/dev", type: "devfs", createMountPoint: true },
+          ],
+        },
+      });
+      const rootA = allocateTtyTable();
+      const rootB = allocateTtyTable();
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 101, buffer: rootA });
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 202, buffer: rootB });
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 101, cwd: "/" });
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 202, cwd: "/" });
+
+      const foreignReject = await host.handleRequest({
+        id: nextId++,
+        type: "setTtyTable",
+        pid: 303,
+        buffer: tableForeign,
+      });
+      expect(foreignReject.response.ok).toBe(false);
+      expect(Atomics.load(new Int32Array(tableForeign), 14)).toBe(2);
+
+      const vA = new TtyTableView(rootA);
+      const vB = new TtyTableView(rootB);
+      expect(vA.bootTimeNs).toBe(vB.bootTimeNs);
+      expect(vA.bootTimeNs).toBeGreaterThan(0n);
+
+      const internals = host as unknown as {
+        engine: {
+          statPath(
+            path: Uint8Array,
+            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+        };
+      };
+      const ptmxStatA = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 101, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      const ptmxStatB = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 202, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      const ptmxStatNone = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 999, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      expect(ptmxStatA.mtimeNs).toBe(vA.bootTimeNs);
+      expect(ptmxStatB.mtimeNs).toBe(vB.bootTimeNs);
+      expect(ptmxStatNone.mtimeNs).toBe(vA.bootTimeNs);
+
+      // Wrapped endpoints (including inherited child wrapping the same root TtyTable) report the exact mount timestamp.
+      const epA = createOwnerTtyTransport(vA, () => {
+        throw new Error("unused");
+      }).wrapEndpoint({ slot: 0, generation: 1, endpointId: 1, role: "slave", viaCtty: true }, 0);
+      const epB = createOwnerTtyTransport(vB, () => {
+        throw new Error("unused");
+      }).wrapEndpoint({ slot: 0, generation: 1, endpointId: 2, role: "master" }, 0);
+      expect(epA.stat().mtime).toBe(ptmxStatA.mtimeNs);
+      expect(epB.stat().mtime).toBe(ptmxStatB.mtimeNs);
+
+      // 3. Deterministic interleaving: TtyController / TtyTableWriter never overwrites or races the devfs-owned bootTimeNs.
+      const zeroRoot = allocateTtyTable();
+      const viewZero = new TtyTableView(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(0n);
+      // Owner initializes TtyController BEFORE devfs stamps the mount timestamp.
+      const ctrlBefore = new TtyController(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(0n);
+      const stampedNs = 0x18e2_3456_789a_bc00n;
+      ensureTtyTableBootTime(zeroRoot, stampedNs);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      // Owner publishes slot 0 updates AND creates another TtyController AFTER devfs stamped it -> timestamp stays intact!
+      const owner = makeCaller();
+      const master = ctrlBefore.openPtmx(owner, 0);
+      expect(master.slot).toBe(0);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      const ctrlAfter = new TtyController(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      ctrlAfter.dispose();
+      ctrlBefore.dispose();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("root registration stamps TTY boot time synchronously before owner or guest sees the table, even while VFS setTtyTable is held", async () => {
+    const KernelWorker = kernelWorkerClass();
+    let fakeFsWorker: InstanceType<typeof KernelWorker> | undefined;
+    let releaseSetTtyTable!: () => void;
+    const setTtyTableGate = new Promise<void>((resolve) => {
+      releaseSetTtyTable = resolve;
+    });
+    const heldSetTtyPids: number[] = [];
+    let markSetTtySeen!: () => void;
+    const firstSetTtySeen = new Promise<void>((resolve) => {
+      markSetTtySeen = resolve;
+    });
+    let markRootSetTtyDone!: () => void;
+    const rootSetTtyDone = new Promise<void>((resolve) => {
+      markRootSetTtyDone = resolve;
+    });
+
+    const ownerHelper = inProcessOwner();
+    let ownerSeenBootNs: bigint | undefined;
+    let ownerSeenSeq: number | undefined;
+    let rootPidForDone: number | undefined;
+
+    const recordRootPost = (msg: unknown): void => {
+      if (!msg || typeof msg !== "object") return;
+      if ((msg as { type?: string }).type !== "root") return;
+      const buf = (msg as { ttyTable?: SharedArrayBuffer }).ttyTable;
+      if (!buf) return;
+      ownerSeenBootNs = new TtyTableView(buf).bootTimeNs;
+      ownerSeenSeq = Atomics.load(new Int32Array(buf), 14);
+    };
+
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: () => {
+          fakeFsWorker = new KernelWorker();
+          const kernel = fakeFsWorker.kernel;
+          const origHandle = kernel.handleRequest.bind(kernel);
+          kernel.handleRequest = async (req, deliver) => {
+            if (req.type !== "setTtyTable") return origHandle(req, deliver);
+            heldSetTtyPids.push(req.pid);
+            if (heldSetTtyPids.length === 1) markSetTtySeen();
+            await setTtyTableGate;
+            const res = await origHandle(req, deliver);
+            if (req.pid === rootPidForDone) markRootSetTtyDone();
+            return res;
+          };
+          return fakeFsWorker as unknown as Worker;
+        },
+        processOwner: () => {
+          const worker = ownerHelper.source();
+          const origPost = worker.postMessage.bind(worker);
+          worker.postMessage = ((msg: unknown, transfer?: StructuredSerializeOptions) => {
+            recordRootPost(msg);
+            origPost(msg, transfer as Transferable[]);
+          }) as Worker["postMessage"];
+          return worker;
+        },
+      },
+    });
+
+    const controllerToDispose: TtyController[] = [];
+    try {
+      await runtime.filesystem.ready;
+      const service = await runtime.processes();
+      const rootIdentity = runtime.filesystem.createIdentity();
+      rootPidForDone = rootIdentity.pid;
+      const transport = createWorkerProcessTransport({
+        pid: runtime.identities.pid(),
+        job: runtime.identities.job(),
+        identity: runtime.identities.buffer,
+        cwd: "/",
+      });
+      transport.data = { filesystem: rootIdentity };
+      await service.adoptRuntimeRoot(transport, { memory: [] });
+      await firstSetTtySeen;
+      // Starting the owner channel flushes `{ type: "root", ttyTable }` to the process-owner worker
+      // while the VFS worker's `setTtyTable` request is still blocked on `setTtyTableGate`.
+      service.processOwner(transport.pid);
+
+      const tableBuf = (
+        transport.data as { readonly ttyTable: { readonly buffer: SharedArrayBuffer } }
+      ).ttyTable.buffer;
+      const tableWords = new Int32Array(tableBuf);
+      const tableView = new TtyTableView(tableBuf);
+
+      // Process owner already observed the final devfs mount timestamp on `{ type: "root" }`
+      // while the VFS worker's `setTtyTable` request is still blocked on `setTtyTableGate`.
+      expect(ownerSeenBootNs).toBeDefined();
+      expect(ownerSeenBootNs!).toBeGreaterThan(0n);
+      expect(ownerSeenSeq).toBe(2);
+      expect(tableView.bootTimeNs).toBe(ownerSeenBootNs!);
+      expect(heldSetTtyPids).toContain(rootIdentity.pid);
+
+      const internals = fakeFsWorker!.kernel as unknown as {
+        engine: {
+          statPath(
+            path: Uint8Array,
+            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+        };
+      };
+      const caller = { pid: rootIdentity.pid, uid: 1000, gid: 1000, umask: 0o022 };
+      const ptmxStat = await internals.engine.statPath(enc.encode("/dev/ptmx"), { caller });
+      const ttyStat = await internals.engine.statPath(enc.encode("/dev/tty"), { caller });
+      expect(ptmxStat.mtimeNs).toBe(tableView.bootTimeNs);
+      expect(ttyStat.mtimeNs).toBe(tableView.bootTimeNs);
+
+      // Drive PTY opens and endpoint stats BEFORE the VFS worker processes `setTtyTable`:
+      // master, peer-opened slave, and inherited /dev/tty endpoints all report the mount timestamp.
+      const ctrl = new TtyController(tableBuf);
+      controllerToDispose.push(ctrl);
+      const ttyCaller = makeCaller({ pid: rootIdentity.pid, sid: rootIdentity.pid });
+      const master = ctrl.openPtmx(ttyCaller, 0);
+      ctrl.ioctl(ttyCaller, master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+      const slave = ctrl.openPeerByMaster(ttyCaller, master.endpointId, 0);
+      const endpointTransport = createOwnerTtyTransport(tableView, () => {
+        throw new Error("unused");
+      });
+      const masterEp = endpointTransport.wrapEndpoint(
+        {
+          slot: master.slot,
+          generation: master.generation,
+          endpointId: master.endpointId,
+          role: "master",
+        },
+        0,
+      );
+      const slaveEp = endpointTransport.wrapEndpoint(
+        {
+          slot: slave.slot,
+          generation: slave.generation,
+          endpointId: slave.endpointId,
+          role: "slave",
+        },
+        0,
+      );
+      const inheritedCttyEp = endpointTransport.wrapEndpoint(
+        {
+          slot: slave.slot,
+          generation: slave.generation,
+          endpointId: slave.endpointId,
+          role: "slave",
+          viaCtty: true,
+        },
+        0,
+      );
+
+      for (const ep of [masterEp, slaveEp, inheritedCttyEp]) {
+        const st = ep.stat();
+        expect(st.atime).toBe(ptmxStat.mtimeNs);
+        expect(st.mtime).toBe(ptmxStat.mtimeNs);
+        expect(st.ctime).toBe(ptmxStat.mtimeNs);
+      }
+
+      // Release VFS `setTtyTable` and wait for it to finish; VFS skips rewriting because the timestamp matches.
+      releaseSetTtyTable();
+      await rootSetTtyDone;
+      expect(Atomics.load(tableWords, 14)).toBe(2);
+      expect(tableView.bootTimeNs).toBe(ptmxStat.mtimeNs);
+
+      const ptsStat = await internals.engine.statPath(enc.encode(`/dev/pts/${master.slot}`), {
+        caller,
+      });
+      expect(ptsStat.mtimeNs).toBe(ptmxStat.mtimeNs);
+      expect(masterEp.stat().mtime).toBe(ptsStat.mtimeNs);
+      expect(slaveEp.stat().mtime).toBe(ptsStat.mtimeNs);
+      expect(inheritedCttyEp.stat().mtime).toBe(ptsStat.mtimeNs);
+
+      // Direct SharedFilesystem.setTtyTable stamps synchronously once per buffer even across child PIDs.
+      const directFs = new SharedFilesystem({
+        storage: "memory",
+        worker: () => new KernelWorker() as unknown as Worker,
+      });
+      try {
+        await directFs.ready;
+        const sharedBuf = allocateTtyTable();
+        const sharedWords = new Int32Array(sharedBuf);
+        directFs.setTtyTable(10, sharedBuf);
+        const stamped = new TtyTableView(sharedBuf).bootTimeNs;
+        expect(stamped).toBeGreaterThan(0n);
+        expect(Atomics.load(sharedWords, 14)).toBe(2);
+        directFs.setTtyTable(11, sharedBuf);
+        expect(Atomics.load(sharedWords, 14)).toBe(2);
+        expect(new TtyTableView(sharedBuf).bootTimeNs).toBe(stamped);
+        const foreignBuf = allocateTtyTable();
+        ensureTtyTableBootTime(foreignBuf, stamped + 60_000_000_000n);
+        expect(() => directFs.setTtyTable(12, foreignBuf)).toThrow(RangeError);
+        expect(Atomics.load(new Int32Array(foreignBuf), 14)).toBe(2);
+      } finally {
+        await directFs.dispose();
+      }
+    } finally {
+      releaseSetTtyTable();
+      for (const ctrl of controllerToDispose) ctrl.dispose();
+      await runtime.dispose();
+    }
   });
 });

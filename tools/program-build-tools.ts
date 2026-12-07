@@ -96,6 +96,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/posix-modes.patch",
   "patches/wasi-libc/kernel-cwd.patch",
   "patches/wasi-libc/process-groups.patch",
+  "patches/wasi-libc/tty.patch",
 ] as const;
 
 /**

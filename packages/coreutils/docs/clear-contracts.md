@@ -6,9 +6,8 @@
 
 Provenance, archive SHA-256, `COPYING` (`X11-distribute-modifications-variant`) digest, and local file hashes live in [clear.source.json](../provenance/clear.source.json).
 
-Local WASI adaptations are bounded to two files:
+Local WASI adaptations are bounded to one patch file; POSIX `<termios.h>` comes directly from Waffle's patched `wasi-libc` sysroot:
 
-- [clear/compat/termios.h](../clear/compat/termios.h) supplies non-tty POSIX `<termios.h>` stubs (`ENOTTY`, `B0`) so `libtinfo` and `progs/tty_settings.c` compile unchanged on `wasm32-wasip1`.
 - [clear/patches/clear-wasi.patch](../clear/patches/clear-wasi.patch) adds the `xterm-ghostty` alias to the `ghostty` entry in `misc/terminfo.src` before `MKfallback.sh` generates `fallback.c`, and adds `check_stdout()` in `progs/clear.c` after `-V` and after `clear_cmd(opt_x)` (before evaluating `ERR`) so `fflush(stdout)` and `ferror(stdout)` failures exit 1 with a stderr diagnostic even when `clear_cmd` emits `E3` without a `clear` capability.
 
 ## Qualification matrix

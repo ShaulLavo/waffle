@@ -637,7 +637,11 @@ function retainResources(
     if (resource.kind === "tty") {
       const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
       into.ttyTransfers.push(transfer.transferId);
-      into.resources.push({ kind: "tty", ...transfer });
+      into.resources.push({
+        kind: "tty",
+        ...transfer,
+        ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+      });
       continue;
     }
     into.resources.push(resource);
@@ -1132,6 +1136,8 @@ function checkedResource(value: unknown): WireResource {
     case "tty":
       if (
         (resource.role !== "master" && resource.role !== "slave") ||
+        (resource.viaCtty !== undefined &&
+          (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
         !Number.isInteger(resource.slot) ||
         resource.slot < 0 ||
         !Number.isInteger(resource.generation) ||
@@ -1146,6 +1152,7 @@ function checkedResource(value: unknown): WireResource {
         generation: resource.generation,
         endpointId: resource.endpointId,
         role: resource.role,
+        ...(resource.viaCtty ? { viaCtty: true } : {}),
       };
     case "machine-id-file":
       if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))

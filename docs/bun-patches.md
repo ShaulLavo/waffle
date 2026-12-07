@@ -32,6 +32,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `patches/wasi-libc/posix-modes.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half` stat, access (`faccessat.c`), open, mkdir and command-startup sources and musl `include/{stdlib.h,sys/stat.h,unistd.h}` and `src/temp/{__randname,mkdtemp,mkostemps,mktemp}.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), compiles musl's unmodified `src/temp` sources and installs its unmodified `pwd.h`, and adds original Waffle units for the profile hooks, umask, chmod and the virtual principal. See [Shared libc file modes](#shared-libc-file-modes). |
 | `patches/wasi-libc/kernel-cwd.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half/{crt/waffle-command-cwd.c,headers/private/wasi/waffle_posix.h,sources/{chdir.c,getcwd.c,posix.c}}` and musl `libc-top-half/musl/include/unistd.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0). Exposes `fchdir`, routes `chdir`, `fchdir`, `getcwd`, and `posix.c` relative lookups (when a `/` preopen is present) through `AT_FDCWD` to Waffle's inode-pinned kernel working directory via weak `runtime_fs` profile hooks, keeps public `__wasilibc_find_relpath(_alloc)` returning real preopen descriptors (`>= 0`), and preserves scoped-preopen and stock Preview 1 fallbacks. See [Kernel working directory in shared libc](#kernel-working-directory-in-shared-libc). |
 | `patches/wasi-libc/process-groups.patch` | Adaptation | Adapts musl `include/{signal.h,unistd.h}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) to declare `killpg`, `getpgrp`, `getpgid`, `setpgid`, `setsid` and `getsid`, and extends original Waffle unit `libc-bottom-half/sources/waffle-process.c` with group `kill`, `killpg`, and process-group/session wrappers over `runtime_proc`. See [Shared libc process groups](#shared-libc-process-groups). |
+| `patches/wasi-libc/tty.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,cloudlibc/src/libc/{fcntl/openat.c,sys/ioctl/ioctl.c},headers/public/{__header_fcntl.h,__header_sys_ioctl.h}}` and vendored musl `libc-top-half/{CMakeLists.txt,musl/include/{pty.h,stdlib.h,unistd.h}}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), builds unmodified musl `src/termios` and `ctermid.c` units, installs unmodified musl `termios.h`, `sys/termios.h` and `bits/termios.h`, and adds original Waffle units `sources/waffle-tty.c`, `sources/waffle-tty-hooks.c` and `headers/private/wasi/waffle_tty.h`. See [Shared libc TTY and PTY support](#shared-libc-tty-and-pty-support). |
 | `tools/wasi-command-startup-inventory.ts`                                                                                                                | Original adapter      | Waffle build-route and linked-admission inventory and source/binary verifier for shared Preview 1 command-cwd startup. No upstream code copied. See [WASI Preview 1 command cwd startup](#wasi-preview-1-command-cwd-startup).                                                                                                                                                                                                                                                                                                                                                    |
 | `network/src/{lib,queue,native}.rs`, `network/tests/`                                                                                                    | Adaptation            | bun-wasm PR116 `crates/bunwasm-host/src/net/{tcp,mod}.rs` at `4a734933901f5ff4c403925d1589afc2a4ce2e71`; retain dual-stack bind, fallback, byte queue, graceful output drain, FIN completion and input discard; replace native threads with bounded progress turns and interruptible Unix wait-many.                                                                                                                                                                                                                                                                              |
 | `network/src/{abi,module,virtual_net}.rs`, `browser/net/module.ts`                                                                                       | Original adapter      | Waffle binary ABI, virtual-only namespace, explicit loader and per-runtime module ownership. No Bun API facade copied.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -824,17 +825,12 @@ archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff1
 under the `X11-distribute-modifications-variant` license. The upstream paths are `progs/clear.c`,
 `progs/clear_cmd.c`, `progs/tty_settings.c`, `ncurses/tinfo/`, `misc/terminfo.src`,
 and `COPYING` (SHA-256 `708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226`).
-`packages/coreutils/provenance/clear.source.json` pins the archive, license, patch,
-and shim digests, and `packages/coreutils/clear/LICENSE.ncurses` retains the exact
+`packages/coreutils/provenance/clear.source.json` pins the archive, license, and patch
+digests, and `packages/coreutils/clear/LICENSE.ncurses` retains the exact
 upstream `COPYING` text for `dist/THIRD_PARTY_NOTICES.txt`.
 
-Local changes are limited to two files:
+Local changes are limited to one file:
 
-- `packages/coreutils/clear/compat/termios.h` supplies minimal WASI-only non-tty
-  POSIX `<termios.h>` stubs (`ENOTTY` for `tcgetattr`/`tcsetattr`, `B0` for
-  `cfgetospeed`). `wasi-libc` omits `<termios.h>`, while `ncurses` `configure` and
-  `progs/clear_cmd.c` require `TERMIOS`. Keeping this shim in a private include
-  directory lets `libtinfo` and `progs/tty_settings.c` compile unmodified.
 - `packages/coreutils/clear/patches/clear-wasi.patch` edits two upstream files:
   it adds the `xterm-ghostty` alias to the `ghostty` entry in `misc/terminfo.src`
   before `MKfallback.sh` generates `fallback.c` so `TERM=xterm-ghostty` resolves
@@ -844,7 +840,8 @@ Local changes are limited to two files:
   diagnostic, including when `clear_cmd` emits `E3` without a `clear` capability.
 
 `clear` builds against Waffle's common patched `wasi-libc` profile
-(`tools/program-build-tools.ts`) and links Waffle's shared `waffle-command-cwd.o`
+(`tools/program-build-tools.ts`, including `<termios.h>` and `tcgetattr`/`tcsetattr`
+from `tty.patch`) and links Waffle's shared `waffle-command-cwd.o`
 startup object without a private `cwd` or `PWD` hook.
 
 Original adapters: `packages/coreutils/scripts/build-clear.ts` (source verification,
@@ -995,6 +992,20 @@ Original Waffle code:
 - `libc-bottom-half/sources/waffle-process.c` (added by `process-descriptors.patch`): extends `kill(pid_t, int)` to route `pid == 0` and `pid < -1` through `runtime_proc.kill_group` (returning `ENOSYS` for `-1` and `ESRCH` for `INT_MIN`), dispatches fatal/handled self-group signals before returning, and adds `killpg`, `setsid`, `setpgid`, `getpgid`, `getsid` and `getpgrp` over `runtime_proc`.
 
 `packages/waffle/tests/fixtures/process-groups-guest.c` and `packages/waffle/tests/process-groups-libc.test.ts` are original test code.
+
+## Shared libc TTY and PTY support
+
+`packages/waffle/patches/wasi-libc/tty.patch` applies after `process-groups.patch` to [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; musl files MIT).
+
+Adapted upstream files:
+
+- `libc-bottom-half/headers/public/__header_fcntl.h` and `libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c`: defines `O_NOCTTY` (`0x40000000`) and passes `__WAFFLE_OFLAGS_NOCTTY` (`16`) through `__waffle_path_open_hook`, falling back to Preview 1 `__wasi_path_open` on `ENOSYS`.
+- `libc-bottom-half/headers/public/__header_sys_ioctl.h` and `libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c`: defines `struct winsize` and Linux generic TTY ioctl constants alongside WASI `FIONREAD = 1` / `FIONBIO = 2`, dispatches TTY ioctls through weak `__waffle_tty_ioctl_hook`, translates `TIOCGPTPEER` flags, and falls back to stock WASI `FIONREAD` on `ENOTTY`/`ENOSYS`.
+- `libc-top-half/CMakeLists.txt` and `libc-top-half/musl/include/{pty.h,stdlib.h,unistd.h}`: installs unmodified musl `termios.h`, `sys/termios.h` and `arch/generic/bits/termios.h`, compiles unmodified musl `src/termios/{cf*,tc*}.c` and `src/unistd/ctermid.c`, exposes `openpty` and `login_tty` in `<pty.h>` (leaving `forkpty` omitted), and exposes `posix_openpt`, `grantpt`, `unlockpt`, `ptsname(_r)`, `ttyname(_r)`, `tcgetpgrp` and `tcsetpgrp`.
+
+Original Waffle code:
+
+- `libc-bottom-half/headers/private/wasi/waffle_tty.h`, `libc-bottom-half/sources/waffle-tty.c` and `libc-bottom-half/sources/waffle-tty-hooks.c` (plus hidden link pointers in `crt/waffle-command-cwd.c` and `sources/waffle-process.c`): weak/strong `runtime_proc.tty_*` hooks and POSIX wrappers (`posix_openpt`, `grantpt`, `unlockpt`, `ptsname(_r)`, `ttyname(_r)`, `tcgetpgrp`, `tcsetpgrp`, `tcdrain`, `tcgetwinsize`, `tcsetwinsize`, `openpty`, `login_tty`).
 
 ## Native Git line endings and work-tree cleanup
 

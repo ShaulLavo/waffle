@@ -1,8 +1,8 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
+import { stampTtyTableBootTimeOnce } from "../core/tty-table-boot.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
-import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
 import {
   bytes,
@@ -64,7 +64,6 @@ import {
   type Entry,
   type FileMatchResult,
   type HostResolvedExecutable,
-  type KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
@@ -78,6 +77,7 @@ import {
   createSocketScopeClient,
   createWatchHandle,
   initProcessCwdOnHost,
+  kernelMounts,
   listFilesOnHost,
   machineIdFor,
   mkdirpOnHost,
@@ -242,44 +242,6 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   return worker ? createPageOpfsIo(worker) : undefined;
 }
 
-/** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
-const TMP_MOUNT: KernelWorkerMountConfig = {
-  at: "/tmp",
-  type: "tmpfs",
-  rootMode: 0o1777,
-  createMountPoint: true,
-};
-
-const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
-  TMP_MOUNT,
-  { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
-  { at: "/proc", type: "procfs", createMountPoint: true },
-  { at: "/dev", type: "devfs", createMountPoint: true },
-];
-
-/**
- * The kernel mount list: the named storage root plus the default layout, or the caller's
- * explicit Spec §12 mount list, whose diskfs volumes are catalog-issued workspace ids.
- */
-function kernelMounts(
-  options: SharedFilesystemOptions,
-  storage: "opfs" | "indexeddb" | "memory",
-  workspace: string,
-  opfsIo: PageOpfsIo["mount"] | undefined,
-): readonly KernelWorkerMountConfig[] {
-  if (options.mounts) return options.mounts.map(kernelMount);
-  const root: KernelWorkerMountConfig =
-    storage === "memory"
-      ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
-  return [root].concat(DEFAULT_SUPPORT_MOUNTS);
-}
-
-function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
-  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
-  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
-}
-
 /**
  * The page's answer to a kernel release request. A request delivered after the kernel's deadline
  * declines without calling the handler, and the handler gets only the time the kernel has left;
@@ -425,6 +387,8 @@ export class SharedFilesystem {
    * to end its parked waits. Disposal reports this, since the final sync may never have run.
    */
   private shutdownLoss: VfsOwnerLostError | undefined;
+  private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>();
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -473,7 +437,7 @@ export class SharedFilesystem {
     const opfsIo =
       storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
     this.opfsIo = opfsIo;
-    const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
+    const mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
@@ -489,6 +453,7 @@ export class SharedFilesystem {
       VfsWorkerHostClient.createForOwner(
         {
           mounts,
+          devfsBootTimeNs: this.devfsBootTimeNs,
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
@@ -926,6 +891,10 @@ export class SharedFilesystem {
 
   setTtyTable(pid: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return;
+    if (buffer && !this.stampedTtyTables.has(buffer)) {
+      stampTtyTableBootTimeOnce(buffer, this.devfsBootTimeNs);
+      this.stampedTtyTables.add(buffer);
+    }
     void this.host.setTtyTable(pid, buffer).catch(() => {});
   }
 

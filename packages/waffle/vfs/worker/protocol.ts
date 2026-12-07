@@ -49,6 +49,8 @@ export interface KernelWorkerMountConfig {
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
+  /** Shared devfs mount boot timestamp (ns) so page-stamped TTY tables match devfs. */
+  readonly devfsBootTimeNs?: bigint;
   readonly onBusy?: "error" | "wait";
   /**
    * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a

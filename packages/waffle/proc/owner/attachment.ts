@@ -46,6 +46,7 @@ export type WireResource =
       readonly generation: number;
       readonly endpointId: number;
       readonly role: TtyRole;
+      readonly viaCtty?: boolean;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   /** A description with no shared state, such as a terminal or the null device. */
@@ -70,6 +71,7 @@ export type CommittedResource =
       readonly generation: number;
       readonly endpointId: number;
       readonly role: TtyRole;
+      readonly viaCtty?: boolean;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "plain"; readonly token: unknown }
@@ -315,6 +317,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       generation: number;
       endpointId: number;
       role: TtyRole;
+      viaCtty?: boolean;
       fdflags: SharedArrayBuffer;
     };
     return {
@@ -324,6 +327,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
         generation: tty.generation,
         endpointId: tty.endpointId,
         role: tty.role,
+        ...(tty.viaCtty ? { viaCtty: true } : {}),
       },
       entry: { kind: "tty", fdflags: tty.fdflags },
     };
@@ -483,6 +487,7 @@ function joinResource(
     generation: resource.generation,
     endpointId: resource.endpointId,
     role: resource.role,
+    ...(resource.viaCtty ? { viaCtty: true } : {}),
     transferId: resource.transferId,
     fdflags,
   };

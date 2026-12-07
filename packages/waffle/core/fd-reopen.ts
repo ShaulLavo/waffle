@@ -7,7 +7,13 @@ import {
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createMachineIdFile } from "./devices.js";
-import type { FileStat, FileSystem, ResolvedPath, RetainIntent } from "./filesystem.js";
+import type {
+  FileStat,
+  FileSystem,
+  ResolvedPath,
+  RetainIntent,
+  TtyDeviceIdentity,
+} from "./filesystem.js";
 import { releaseOriginOfd } from "./open-file.js";
 import { normalize } from "./path.js";
 import {
@@ -43,6 +49,7 @@ export type DescriptorPath =
   | { source: number }
   | { device: "null" }
   | { virtualFile: "machine-id" }
+  | { ttyDevice: TtyDeviceIdentity; readonly mode?: number }
   | { resolved: ResolvedPath };
 
 function resolveNonFileRights(
@@ -278,7 +285,9 @@ export function sameInode(fs: FileSystem, a: number, b: number): boolean {
   if (a === b) return true;
   const left = fs.stat(a);
   const right = fs.stat(b);
-  return left.ino === right.ino && deviceOf(left) === deviceOf(right);
+  const leftIno = left.ino64 ?? BigInt(left.ino);
+  const rightIno = right.ino64 ?? BigInt(right.ino);
+  return leftIno === rightIno && deviceOf(left) === deviceOf(right);
 }
 
 /** The directories whose entry `name` the virtual namespace replaces. */

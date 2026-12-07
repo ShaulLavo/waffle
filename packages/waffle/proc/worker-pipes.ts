@@ -34,6 +34,7 @@ export interface WorkerTtyDescriptorToken extends BootstrapClaimed {
   generation: number;
   endpointId: number;
   role: TtyRole;
+  viaCtty?: boolean;
   fdflags: SharedArrayBuffer;
   transferId?: number;
 }
@@ -68,6 +69,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
           generation: tty.generation,
           endpointId: tty.endpointId,
           role: tty.role,
+          ...(tty.viaCtty ? { viaCtty: true } : {}),
           fdflags: tty.fdflagsBuffer,
         } satisfies WorkerTtyDescriptorToken;
       }
@@ -117,6 +119,8 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
           token.role,
           transport,
           token.fdflags,
+          0,
+          token.viaCtty === true,
         );
         return new OpenDescription(endpoint, () => endpoint.close());
       }

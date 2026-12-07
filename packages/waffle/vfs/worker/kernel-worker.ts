@@ -1,7 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
-import { TtyTableView } from "../../proc/tty/table.js";
+import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -156,6 +156,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
+  private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
@@ -429,9 +430,11 @@ export class VfsKernelWorkerHost {
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
-        if (req.buffer && !this.processTable.isRetired(req.pid))
-          this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
-        else this.ttyTables.delete(req.pid);
+        if (req.buffer && !this.processTable.isRetired(req.pid)) {
+          this.ttyTables.set(req.pid, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs));
+        } else {
+          this.ttyTables.delete(req.pid);
+        }
         return { response: { id: req.id, ok: true } };
       case "exitProcess":
         await this.spawns.handle(req, 0);
@@ -715,6 +718,12 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
     }
     this.config = config;
+    if (config.devfsBootTimeNs !== undefined) {
+      if (config.devfsBootTimeNs <= 0n) {
+        throw new VfsErrnoError(Errno.EINVAL, "devfs boot timestamp must be positive");
+      }
+      this.devfsBootTimeNs = config.devfsBootTimeNs;
+    }
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts;
     for (const spec of mounts) {
@@ -761,7 +770,10 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver({ ttyTable: (caller) => this.ttyTables.get(caller.pid) });
+          : new DevfsDriver({
+              bootTimeNs: this.devfsBootTimeNs,
+              ttyTable: (caller) => this.ttyTables.get(caller.pid),
+            });
       return this.engine.mount({
         at: spec.at,
         driver,

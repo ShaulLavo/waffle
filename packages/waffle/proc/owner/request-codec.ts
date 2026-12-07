@@ -94,6 +94,8 @@ export const OwnerRequestKind = objectFreeze({
   TTY_WRITE: TtyOwnerRequestKind.TTY_WRITE,
   TTY_IOCTL: TtyOwnerRequestKind.TTY_IOCTL,
   TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
+  TTY_OPEN_SLAVE: TtyOwnerRequestKind.TTY_OPEN_SLAVE,
+  TTY_OPEN_CTTY: TtyOwnerRequestKind.TTY_OPEN_CTTY,
 } as const);
 
 /** Decoded request frame from an image's `OwnerRequestLane`. */
@@ -151,6 +153,16 @@ export type DecodedOwnerRequest =
   | {
       readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
       readonly endpointId: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_SLAVE;
+      readonly slot: number;
+      readonly generation: number;
+      readonly flags: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_CTTY;
+      readonly flags: number;
     };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -498,7 +510,10 @@ function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind !== "tty" || (resource.role !== "master" && resource.role !== "slave"))
     throw malformed();
   writer.u8(RESOURCE_TTY);
-  writer.u8(resource.role === "master" ? 0 : 1);
+  let roleByte = 1;
+  if (resource.role === "master") roleByte = 0;
+  else if (resource.viaCtty) roleByte = 3;
+  writer.u8(roleByte);
   writer.u32(resource.slot);
   writer.u32(resource.generation);
   writer.u32(resource.endpointId);
@@ -533,10 +548,11 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
-  if (role > 1) throw malformed();
+  if (role !== 0 && role !== 1 && role !== 3) throw malformed();
   return {
     kind: "tty",
     role: role === 0 ? "master" : "slave",
+    ...(role === 3 ? { viaCtty: true } : {}),
     slot: reader.u32(),
     generation: reader.u32(),
     endpointId: reader.u32(),
@@ -897,7 +913,9 @@ export function encodeOwnerKillGroup(pgid: number, signal: number): Uint8Array {
 export {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenCtty,
   encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
@@ -988,6 +1006,18 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
       const endpointId = reader.u32();
       reader.end();
       return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
+    }
+    case OwnerRequestKind.TTY_OPEN_SLAVE: {
+      const slot = reader.u32();
+      const generation = reader.u32();
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_SLAVE, slot, generation, flags };
+    }
+    case OwnerRequestKind.TTY_OPEN_CTTY: {
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_CTTY, flags };
     }
     default:
       throw malformed();
