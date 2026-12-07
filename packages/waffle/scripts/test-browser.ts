@@ -45,6 +45,7 @@ const runners = [
   "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
   "tests/process-groups-browser-runner.ts",
+  "tests/tty-browser-runner.ts",
   gpuRunner,
 ];
 const splitEngines = new Set([

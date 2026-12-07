@@ -3,6 +3,7 @@ import {
   OWNER_DOORBELL_BYTES,
   OWNER_LANE_BYTES,
 } from "../proc/owner/lane.js";
+import { TTY_TABLE_BYTES } from "../proc/tty/table.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
@@ -141,7 +142,15 @@ test("group reply refusal aborts the unlaunched member while retaining its poole
   // image's request area (its lane and its body region at the region's maximum) at adoption.
   const ownerFault = 4;
   const ownerArea = OWNER_DOORBELL_BYTES + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
-  const budget = controlQuota + 8 + ownerFault + ownerArea + registryBytes + 2 * 65_536 + 16_400;
+  const budget =
+    controlQuota +
+    8 +
+    ownerFault +
+    ownerArea +
+    TTY_TABLE_BYTES +
+    registryBytes +
+    2 * 65_536 +
+    16_400;
   const f = fixture(budget);
   try {
     await f.broker.adoptRuntimeRoot(f.root, { memory: [], stop() {} });

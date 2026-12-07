@@ -85,6 +85,8 @@ export interface ProcessFilesystem {
     identity: FilesystemIdentity,
     cwd: string,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
+  /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
+  setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void;
   /**
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.

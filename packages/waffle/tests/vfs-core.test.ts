@@ -13,7 +13,6 @@ import {
   VfsErrnoError,
   VfsLockManager,
   type CallerContext,
-  type DevfsPtyHandle,
   type ErrnoCode,
   type FilesystemDriver,
   type ProcfsProcessSnapshot,
@@ -486,30 +485,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       getProcess: (pid) => procs.get(pid),
     });
 
-    const ptyWrites: Uint8Array[] = [];
-    const devfs = new DevfsDriver({
-      hooks: {
-        listPts: () => [{ id: 0, uid: 1000, gid: 1000, mode: 0o620, generation: 3n }],
-        openPtmx: async (): Promise<DevfsPtyHandle> => ({
-          id: 0,
-          read: async () => 0,
-          write: async (bytes) => {
-            ptyWrites.push(new Uint8Array(bytes));
-            return bytes.byteLength;
-          },
-          close: async () => {},
-        }),
-        openPts: async (_ctx, id): Promise<DevfsPtyHandle> => ({
-          id,
-          read: async () => 0,
-          write: async (bytes) => {
-            ptyWrites.push(new Uint8Array(bytes));
-            return bytes.byteLength;
-          },
-          close: async () => {},
-        }),
-      },
-    });
+    const devfs = new DevfsDriver();
 
     await vfs.mount({ at: "/proc", driver: procfs, createMountPoint: true });
     await vfs.mount({ at: "/dev", driver: devfs, createMountPoint: true });
@@ -528,11 +504,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const devRoot = await vfs.openRoot("/dev");
     await expectErrno(devRoot.stat(bomNull), Errno.ENOENT);
     await devRoot.close();
-
-    // Non-root PTS slave owner passes permission check and opens /dev/pts/0!
-    const ptsFd = await vfs.openPath("/dev/pts/0", { access: "readwrite" }, caller42);
-    expect(await ptsFd.write(enc.encode("pts"))).toBe(3);
-    await ptsFd.close();
 
     const procRoot = await vfs.openRoot("/proc", {}, caller42);
     // Rooted IDE walk refuses magic link /proc/self/exe with EACCES!
@@ -562,11 +533,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(await devRand.read(rand)).toBe(70_000);
     expect(rand.some((b) => b !== 0)).toBe(true);
     await devRand.close();
-
-    const ptmx = await vfs.openPath("/dev/ptmx", { access: "readwrite" });
-    expect(await ptmx.write(enc.encode("hi"))).toBe(2);
-    expect(ptyWrites.length).toBe(2);
-    await ptmx.close();
 
     await procRoot.close();
     await rootCap.close();
@@ -827,24 +793,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await dupA.close();
     await dupB.close();
 
-    // Rejecting PTY close still releases mount & inode refs cleanly (mount can unmount without EBUSY)
-    const badPtyDev = new DevfsDriver({
-      hooks: {
-        openPtmx: async () => ({
-          id: 9,
-          read: async () => 0,
-          write: async (b) => b.byteLength,
-          close: async () => {
-            throw new Error("pty close boom");
-          },
-        }),
-      },
-    });
-    const devMnt = await vfs.mount({ at: "/baddev", driver: badPtyDev, createMountPoint: true });
-    const ptyFd = await vfs.openPath("/baddev/ptmx", { access: "readwrite" });
-    await expect(ptyFd.close()).rejects.toThrow("pty close boom");
-    await vfs.unmount(devMnt.id);
-
     await root.close();
   });
 
@@ -1103,44 +1051,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(bindInfo.id);
     await srcCap.close();
 
-    // Parked PTY read does NOT block PTY write, and close settles parked read + mount!
-    let resolveParkedRead!: (n: number) => void;
-    let ptyClosed = false;
-    const ptyWrites: Uint8Array[] = [];
-    const duplexDev = new DevfsDriver({
-      hooks: {
-        listPts: () => [{ id: 1, uid: 1000, gid: 1000, generation: 1n }],
-        openPtmx: async () => ({
-          id: 1,
-          read: () =>
-            new Promise<number>((resolve) => {
-              resolveParkedRead = resolve;
-            }),
-          write: async (b) => {
-            ptyWrites.push(new Uint8Array(b));
-            return b.byteLength;
-          },
-          close: async () => {
-            ptyClosed = true;
-            resolveParkedRead(0);
-          },
-        }),
-      },
-    });
-    const dupDevMnt = await vfs.mount({
-      at: "/duplexdev",
-      driver: duplexDev,
-      createMountPoint: true,
-    });
-    const ptyFd = await vfs.openPath("/duplexdev/ptmx", { access: "readwrite" });
-    const parkedRead = ptyFd.read(new Uint8Array(16));
-    expect(await ptyFd.write(enc.encode("ping"))).toBe(4);
-    expect(ptyWrites.length).toBe(1);
-    await ptyFd.close();
-    expect(ptyClosed).toBe(true);
-    expect(await parkedRead).toBe(0);
-    await vfs.unmount(dupDevMnt.id);
-
     // Two independent tmpfs drivers with the SAME volumeId do NOT collide on locks!
     const dupVolA = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
     const dupVolB = new TmpfsDriver({ budget: vfs.tmpfsBudget, volumeId: "same-vol" });
@@ -1225,47 +1135,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect((await d2Cap.stat("null")).kind).toBe("device");
     await d2Cap.close();
     await vfs.unmount(dm2.id);
-
-    // Parked PTY read settling during ptyHandle.close() must NOT release mount early!
-    let ptyReleaseGuard = false;
-    let finishClose!: () => void;
-    let driverReleasedEarly = false;
-    let parkedResolve2!: (n: number) => void;
-    const shutdownDev = new DevfsDriver({
-      hooks: {
-        openPtmx: async () => ({
-          id: 2,
-          read: () =>
-            new Promise<number>((resolve) => {
-              parkedResolve2 = resolve;
-            }),
-          write: async (b) => b.byteLength,
-          close: async () => {
-            parkedResolve2(0); // settle parked read BEFORE close finishes!
-            await new Promise<void>((resolve) => {
-              finishClose = resolve;
-            });
-            ptyReleaseGuard = true;
-          },
-        }),
-      },
-    });
-    const origShutdownRel = shutdownDev.release.bind(shutdownDev);
-    shutdownDev.release = async () => {
-      if (!ptyReleaseGuard) driverReleasedEarly = true;
-      await origShutdownRel();
-    };
-    const sdMnt = await vfs.mount({ at: "/sddev", driver: shutdownDev, createMountPoint: true });
-    const sdFd = await vfs.openPath("/sddev/ptmx", { access: "readwrite" });
-    const sdRead = sdFd.read(new Uint8Array(8));
-    await vfs.unmount(sdMnt.id, { detach: true });
-    const sdClose = sdFd.close();
-    await sdRead;
-    expect(driverReleasedEarly).toBe(false);
-    finishClose();
-    await sdClose;
-    expect(ptyReleaseGuard).toBe(true);
-    expect(driverReleasedEarly).toBe(false);
 
     // Bind watcher does NOT receive metadata changes on a covered directory itself!
     await root.mkdir("mview/covered", { recursive: true });
@@ -1361,71 +1230,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const bpMnt = await vfs.mount({ at: "/badproc", driver: badProc, createMountPoint: true });
     await expectErrno(vfs.statPath("/badproc/5"), Errno.EINVAL);
     await vfs.unmount(bpMnt.id);
-
-    let ptsGen = 1n;
-    let releasePausedPts!: () => void;
-    const manyPts: { id: number; generation: bigint; uid: number; gid: number; mode: number }[] =
-      Array.from({ length: 260 }, (_, idx) => ({
-        id: idx,
-        generation: idx === 0 ? ptsGen : 10n + BigInt(idx),
-        uid: 0,
-        gid: 0,
-        mode: 0o620,
-      }));
-    const boundedDev = new DevfsDriver({
-      hooks: {
-        listPts: () =>
-          manyPts.map((item) => (item.id === 0 ? { ...item, generation: ptsGen } : item)),
-        statPts: (id) => {
-          const item = manyPts[id];
-          if (!item) return undefined;
-          return id === 0 ? { ...item, generation: ptsGen } : item;
-        },
-        openPts: async (_ctx, id) => {
-          if (id === 1) {
-            await new Promise<void>((resolve) => {
-              releasePausedPts = resolve;
-            });
-          }
-          return {
-            id,
-            read: async () => 0,
-            write: async (b) => b.byteLength,
-            close: async () => {},
-          };
-        },
-      },
-    });
-    const bdMnt = await vfs.mount({ at: "/bdev", driver: boundedDev, createMountPoint: true });
-    // 260 live PTYs: listing and lookup return identical stable inodes without eviction.
-    const ptsRoot = await vfs.openRoot("/bdev");
-    let listedPts1Ino: bigint | undefined;
-    for await (const page of ptsRoot.readdir("pts", { pageEntries: 32 })) {
-      const hit = page.find((entry) => dec.decode(entry.name) === "1");
-      if (hit) listedPts1Ino = hit.ino;
-    }
-    const lookedUpPts1 = await vfs.statPath("/bdev/pts/1");
-    expect(listedPts1Ino).toBe(lookedUpPts1.ino);
-
-    // Pause openPts(1) while statting 259 other live PTS IDs -> returned FD stat() succeeds!
-    const pausedOpen = vfs.openPath("/bdev/pts/1", { access: "readwrite" });
-    for (let i = 2; i < 260; i++) {
-      await vfs.statPath(`/bdev/pts/${i}`);
-    }
-    releasePausedPts();
-    const pausedPtsFd = await pausedOpen;
-    expect((await pausedPtsFd.stat()).ino).toBe(lookedUpPts1.ino);
-    await pausedPtsFd.close();
-
-    // 320 rapid generations stay collision-free with zero table growth
-    for (let i = 0; i < 320; i++) {
-      ptsGen = BigInt(i + 1);
-      await vfs.statPath("/bdev/pts/0");
-    }
-    const latestPts = await vfs.statPath("/bdev/pts/0");
-    expect(latestPts.kind).toBe("device");
-    await ptsRoot.close();
-    await vfs.unmount(bdMnt.id);
 
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
     const manyProc = new ProcfsDriver({

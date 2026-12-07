@@ -13,6 +13,7 @@ import {
   weakMapSet,
 } from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
+import type { TtyRole } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 
 /**
@@ -40,10 +41,11 @@ export type WireResource =
   | { readonly kind: "socket"; readonly kernelFd: number; readonly slotIncarnation?: number }
   | ({ readonly kind: "pipe" } & WirePipe)
   | {
-      readonly kind: "pty";
-      readonly role: "master" | "slave";
-      readonly read: WirePipe;
-      readonly write: WirePipe;
+      readonly kind: "tty";
+      readonly slot: number;
+      readonly generation: number;
+      readonly endpointId: number;
+      readonly role: TtyRole;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   /** A description with no shared state, such as a terminal or the null device. */
@@ -62,10 +64,12 @@ export type CommittedResource =
     }
   | { readonly kind: "pipe"; readonly reservation: PipeReservation }
   | {
-      readonly kind: "pty";
-      readonly role: "master" | "slave";
-      readonly read: PipeReservation;
-      readonly write: PipeReservation;
+      readonly kind: "tty";
+      readonly transferId: number;
+      readonly slot: number;
+      readonly generation: number;
+      readonly endpointId: number;
+      readonly role: TtyRole;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "plain"; readonly token: unknown }
@@ -75,12 +79,7 @@ export type CommittedResource =
 export type AttachmentEntry =
   | { readonly kind: "vfs"; readonly fdflags?: number; readonly ofd?: SharedArrayBuffer }
   | { readonly kind: "pipe"; readonly fdflags: SharedArrayBuffer }
-  | {
-      readonly kind: "pty";
-      readonly geometry: SharedArrayBuffer;
-      readonly read: SharedArrayBuffer;
-      readonly write: SharedArrayBuffer;
-    }
+  | { readonly kind: "tty"; readonly fdflags: SharedArrayBuffer }
   | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer }
   | { readonly kind: "plain"; readonly token: unknown };
 
@@ -214,7 +213,7 @@ function isSharedBuiltInKind(kind: unknown): boolean {
     kind === "filesystem" ||
     kind === "socket" ||
     kind === "pipe" ||
-    kind === "pty" ||
+    kind === "tty" ||
     kind === "machine-id-file"
   );
 }
@@ -310,26 +309,23 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       entry: { kind: "pipe", fdflags: endpoint.fdflags },
     };
   }
-  if (kind === "pty") {
-    const pty = token as {
-      role: "master" | "slave";
-      read: DescribedPipe;
-      write: DescribedPipe;
-      geometry: SharedArrayBuffer;
+  if (kind === "tty") {
+    const tty = token as {
+      slot: number;
+      generation: number;
+      endpointId: number;
+      role: TtyRole;
+      fdflags: SharedArrayBuffer;
     };
     return {
       resource: {
-        kind: "pty",
-        role: pty.role,
-        read: wirePipe(pty.read),
-        write: wirePipe(pty.write),
+        kind: "tty",
+        slot: tty.slot,
+        generation: tty.generation,
+        endpointId: tty.endpointId,
+        role: tty.role,
       },
-      entry: {
-        kind: "pty",
-        geometry: pty.geometry,
-        read: pty.read.fdflags,
-        write: pty.write.fdflags,
-      },
+      entry: { kind: "tty", fdflags: tty.fdflags },
     };
   }
   if (kind === "machine-id-file") {
@@ -479,21 +475,33 @@ function joinResource(
     const fdflags = checkedCell(pipe.fdflags, 4, "pipe flags");
     return { kind: "pipe", endpoint: bind(resource.reservation, fdflags) };
   }
-  const pty = requireEntry(entry, "pty");
-  const geometry = checkedCell(pty.geometry, 16, "pty geometry");
-  const readFlags = checkedCell(pty.read, 4, "pty read flags");
-  const writeFlags = checkedCell(pty.write, 4, "pty write flags");
-  const read = bind(resource.read, readFlags);
-  const write = bind(resource.write, writeFlags);
-  return { kind: "pty", role: resource.role, read, write, geometry };
+  const tty = requireEntry(entry, "tty");
+  const fdflags = checkedCell(tty.fdflags, 4, "tty flags");
+  return {
+    kind: "tty",
+    slot: resource.slot,
+    generation: resource.generation,
+    endpointId: resource.endpointId,
+    role: resource.role,
+    transferId: resource.transferId,
+    fdflags,
+  };
 }
 
-/** Every reservation a committed resource list holds, in order. */
+/** Every pipe reservation a committed resource list holds, in order. */
 export function committedReservations(committed: readonly CommittedResource[]): PipeReservation[] {
   const reservations: PipeReservation[] = [];
   for (const resource of committed) {
     if (resource.kind === "pipe") reservations.push(resource.reservation);
-    if (resource.kind === "pty") reservations.push(resource.read, resource.write);
   }
   return reservations;
+}
+
+/** Every TTY transfer hold id a committed resource list holds, in order. */
+export function committedTtyTransfers(committed: readonly CommittedResource[]): number[] {
+  const transfers: number[] = [];
+  for (const resource of committed) {
+    if (resource.kind === "tty") transfers.push(resource.transferId);
+  }
+  return transfers;
 }

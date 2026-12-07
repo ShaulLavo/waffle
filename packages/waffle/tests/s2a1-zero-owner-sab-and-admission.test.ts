@@ -93,6 +93,8 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
     const { serveSpawn } = await import(${JSON.stringify(`${procDir}/owner/spawn.ts`)});
     const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
     const { initializeSpawnSignals } = await import(${JSON.stringify(`${procDir}/signals.ts`)});
+    const { TtyController } = await import(${JSON.stringify(`${procDir}/tty/controller.ts`)});
+    const { allocateTtyTable } = await import(${JSON.stringify(`${procDir}/tty/table.ts`)});
 
     // Positive control: raw new SharedArrayBuffer(4) and allocateSharedControl(4) MUST fail when blocking is active.
     blocking = true;
@@ -112,6 +114,15 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
     const pipes = new PipePublicationRegistry();
     const pipeDirectory = new OwnerPipeDirectory();
     const vfsAllocator = new RealSAB(8);
+    const ttyTable = allocateTtyTable();
+    const ttys = new TtyController(ttyTable, {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => false,
+      isSigttouIgnoredOrBlocked: () => false,
+      allocateTransferId: () => 1,
+      resolveCaller: () => undefined,
+    });
     const area = allocateOwnerRequestArea();
     const image = {
       key: 1,
@@ -124,6 +135,8 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
         pipeRegistry: pipes.handle(),
         pipeDirectory,
         vfsAllocator,
+        ttyTable,
+        ttys,
       },
       handle: { directory: root.directory, slot: root.slot, pid: root.pid },
       generation: 1,

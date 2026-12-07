@@ -93,6 +93,13 @@ import {
 } from "../core/descriptors.js";
 import { installWorkerBindings } from "./filesystem-codec.js";
 export { installWorkerBindings } from "./filesystem-codec.js";
+import {
+  createWorkerTtyClientTransport,
+  workerProcessTtyTable,
+  type OwnerTtyClientTransport,
+} from "./tty/client.js";
+export { workerProcessTtyTable } from "./tty/client.js";
+import type { TtyEndpoint } from "./tty/endpoint.js";
 import { ProcessIdentityAllocator } from "./identity.js";
 import {
   claimOutcome,
@@ -414,7 +421,7 @@ export interface WorkerProcessClientOptions {
    */
   revokeProcess?(pid: number, transport: WorkerProcessTransport): void;
   createPipe?(): readonly [Stream, Stream];
-  createPty?(cols: number, rows: number): readonly [Stream, Stream];
+  allocateShared?(length: number): SharedArrayBuffer;
   onError?(error: unknown): void;
 }
 function snapshotSpawnRequest(
@@ -553,6 +560,7 @@ export class WorkerProcessClient {
   private nextAccess = 1;
   /** Resolved at construction; a page root may attach its owner channel later. */
   private ownerLane?: OwnerLaneTurns;
+  private ttyTransportCache?: OwnerTtyClientTransport;
   constructor(readonly options: WorkerProcessClientOptions) {
     if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner);
     const state = workerProcessState(options.transport);
@@ -1552,9 +1560,39 @@ export class WorkerProcessClient {
     if (!this.options.createPipe) throw new ProcessError(58, "worker pipe factory is unavailable");
     return this.options.createPipe();
   }
-  createPty(cols: number, rows: number): readonly [Stream, Stream] {
-    if (!this.options.createPty) throw new ProcessError(58, "worker pty factory is unavailable");
-    return this.options.createPty(cols, rows);
+  ttyTransport(): OwnerTtyClientTransport {
+    if (this.ttyTransportCache) return this.ttyTransportCache;
+    const tableBuffer = workerProcessTtyTable(this.options.transport);
+    this.ttyTransportCache = createWorkerTtyClientTransport(
+      tableBuffer,
+      () => {
+        const owner = this.options.processOwner;
+        const turns = this.ownerTurns();
+        if (!owner || !turns)
+          throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+        return {
+          owner,
+          lane: turns.lane,
+          admission: workerProcessState(this.options.transport).imageAdmission,
+          generation: this.options.transport.generation,
+          wake: this.wake,
+          signals: this.signals,
+          checkAlive: () => this.checkAlive(),
+        };
+      },
+      this.options.allocateShared,
+    );
+    return this.ttyTransportCache;
+  }
+  ttyOpenpt(callerPid: number, flags: number): TtyEndpoint {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.ttyTransport().openpt(flags);
+  }
+  ttyOpenPeer(callerPid: number, masterEndpointId: number, flags: number): TtyEndpoint {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.ttyTransport().openPeer(masterEndpointId, flags);
   }
   private report(error: unknown): void {
     try {

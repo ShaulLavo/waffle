@@ -63,7 +63,6 @@ import {
   LaneState,
   MAX_FUSED_READ_BYTES,
   OpenFlagBit,
-  PtyIoctlCmd,
   RenameFlagBit,
   SockFlagBit,
   StatFlagBit,
@@ -1001,19 +1000,6 @@ export class VfsGuestClient {
     return decodeRecvMsgPayload(res.payload);
   }
 
-  ptyIoctlSync(
-    fd: number,
-    cmd: number,
-    arg1 = 0n,
-    arg2 = 0n,
-    payload: Uint8Array = EMPTY,
-  ): { readonly res: bigint; readonly payload: Uint8Array } {
-    const out = this.unwrapSimple(
-      this.runSimpleSync(VfsOpcode.PTY_IOCTL, cmd, BigInt(fd), arg1, arg2, payload),
-    );
-    return { res: out.res, payload: out.payload.slice() };
-  }
-
   async socket(options?: {
     readonly type?: "stream" | "dgram";
     readonly cloexec?: boolean;
@@ -1123,22 +1109,8 @@ export class VfsGuestClient {
     );
   }
 
-  async ptyIoctl(
-    fd: number,
-    cmd: number,
-    arg1 = 0n,
-    arg2 = 0n,
-    payload: Uint8Array = EMPTY,
-  ): Promise<{ readonly res: bigint; readonly payload: Uint8Array }> {
-    const out = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.PTY_IOCTL, cmd, BigInt(fd), arg1, arg2, payload),
-    );
-    return { res: out.res, payload: out.payload.slice() };
-  }
-
-  /** Helper exposing FcntlFdCmd / PtyIoctlCmd constants cleanly. */
+  /** Helper exposing FcntlFdCmd constants cleanly. */
   static readonly fcntlCmd = FcntlFdCmd;
-  static readonly ptyCmd = PtyIoctlCmd;
 
   // ---- Exclusive Lane Lock & Protocol Helpers ----
 

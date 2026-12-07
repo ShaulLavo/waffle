@@ -31,6 +31,7 @@ import {
   type WirePipe,
   type WireResource,
 } from "./attachment.ts";
+import { TtyOwnerRequestKind } from "../tty/endpoint.ts";
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 
 /**
@@ -87,6 +88,12 @@ export const OwnerRequestKind = objectFreeze({
   SETPGID: 4,
   SETSID: 5,
   KILL_GROUP: 6,
+  TTY_OPENPT: TtyOwnerRequestKind.TTY_OPENPT,
+  TTY_OPEN_PEER: TtyOwnerRequestKind.TTY_OPEN_PEER,
+  TTY_READ: TtyOwnerRequestKind.TTY_READ,
+  TTY_WRITE: TtyOwnerRequestKind.TTY_WRITE,
+  TTY_IOCTL: TtyOwnerRequestKind.TTY_IOCTL,
+  TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
 } as const);
 
 /** Decoded request frame from an image's `OwnerRequestLane`. */
@@ -112,6 +119,38 @@ export type DecodedOwnerRequest =
       readonly kind: typeof OwnerRequestKind.KILL_GROUP;
       readonly pgid: number;
       readonly signal: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPENPT;
+      readonly flags: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_PEER;
+      readonly masterEndpointId: number;
+      readonly flags: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_READ;
+      readonly endpointId: number;
+      readonly maxBytes: number;
+      readonly nonBlock: boolean;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_WRITE;
+      readonly endpointId: number;
+      readonly nonBlock: boolean;
+      readonly bytes: Uint8Array;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_IOCTL;
+      readonly endpointId: number;
+      readonly request: number;
+      readonly argInt: number;
+      readonly payload: Uint8Array;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
+      readonly endpointId: number;
     };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -177,7 +216,7 @@ const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
 const RESOURCE_VFS = 1;
 const RESOURCE_PIPE = 2;
-const RESOURCE_PTY = 3;
+const RESOURCE_TTY = 3;
 const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
@@ -256,6 +295,12 @@ class Writer {
     const at = this.reserve(count);
     typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), at, count), encoded);
   }
+  rawBytes(value: Uint8Array): void {
+    const count = typedArrayByteLength(value);
+    this.u32(count);
+    const at = this.reserve(count);
+    typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), at, count), value);
+  }
   finish(): Uint8Array {
     return new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), 0, this.length);
   }
@@ -308,6 +353,16 @@ class Reader {
     } catch {
       throw malformed();
     }
+  }
+  rawBytes(): Uint8Array {
+    const count = this.u32();
+    const at = this.take(count);
+    const out = new Uint8ArrayConstructor(count);
+    typedArraySet(
+      out,
+      new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), this.byteOffset + at, count),
+    );
+    return out;
   }
   end(): void {
     if (this.at !== this.byteLength) throw malformed();
@@ -440,12 +495,13 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
   }
-  if (resource.kind !== "pty" || (resource.role !== "master" && resource.role !== "slave"))
+  if (resource.kind !== "tty" || (resource.role !== "master" && resource.role !== "slave"))
     throw malformed();
-  writer.u8(RESOURCE_PTY);
+  writer.u8(RESOURCE_TTY);
   writer.u8(resource.role === "master" ? 0 : 1);
-  writePipe(writer, resource.read);
-  writePipe(writer, resource.write);
+  writer.u32(resource.slot);
+  writer.u32(resource.generation);
+  writer.u32(resource.endpointId);
 }
 
 function readResource(reader: Reader): WireResource {
@@ -475,14 +531,15 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
-  if (kind !== RESOURCE_PTY) throw malformed();
+  if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
   if (role > 1) throw malformed();
   return {
-    kind: "pty",
+    kind: "tty",
     role: role === 0 ? "master" : "slave",
-    read: readPipe(reader),
-    write: readPipe(reader),
+    slot: reader.u32(),
+    generation: reader.u32(),
+    endpointId: reader.u32(),
   };
 }
 
@@ -837,6 +894,15 @@ export function encodeOwnerKillGroup(pgid: number, signal: number): Uint8Array {
   return writer.finish();
 }
 
+export {
+  encodeOwnerTtyClose,
+  encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenpt,
+  encodeOwnerTtyRead,
+  encodeOwnerTtyWrite,
+} from "../tty/endpoint.ts";
+
 /** Decode any versioned request frame from the owner's private copy. */
 export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest {
   if (typedArrayByteLength(bytes) > OWNER_BODY_MAX_BYTES) throw tooBig();
@@ -872,6 +938,56 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
       const signal = reader.i32();
       reader.end();
       return { kind: OwnerRequestKind.KILL_GROUP, pgid, signal };
+    }
+    case OwnerRequestKind.TTY_OPENPT: {
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPENPT, flags };
+    }
+    case OwnerRequestKind.TTY_OPEN_PEER: {
+      const masterEndpointId = reader.u32();
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_PEER, masterEndpointId, flags };
+    }
+    case OwnerRequestKind.TTY_READ: {
+      const endpointId = reader.u32();
+      const maxBytes = reader.u32();
+      const nonBlockByte = reader.u8();
+      if (nonBlockByte > 1) throw malformed();
+      reader.end();
+      return {
+        kind: OwnerRequestKind.TTY_READ,
+        endpointId,
+        maxBytes,
+        nonBlock: nonBlockByte === 1,
+      };
+    }
+    case OwnerRequestKind.TTY_WRITE: {
+      const endpointId = reader.u32();
+      const nonBlockByte = reader.u8();
+      if (nonBlockByte > 1) throw malformed();
+      const data = reader.rawBytes();
+      reader.end();
+      return {
+        kind: OwnerRequestKind.TTY_WRITE,
+        endpointId,
+        nonBlock: nonBlockByte === 1,
+        bytes: data,
+      };
+    }
+    case OwnerRequestKind.TTY_IOCTL: {
+      const endpointId = reader.u32();
+      const request = reader.u32();
+      const argInt = reader.i32();
+      const payload = reader.rawBytes();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_IOCTL, endpointId, request, argInt, payload };
+    }
+    case OwnerRequestKind.TTY_CLOSE: {
+      const endpointId = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
     }
     default:
       throw malformed();

@@ -3,8 +3,11 @@ import type { WorkerSource } from "./worker/source.js";
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
 import {
   clearDisposedMaps,
+  closeDisposedObservationOwners,
   collectPendingFences,
+  collectSettledStopErrors,
   createControllerRevocation,
+  finalizeDisposedStops,
   findRuntimeProcessLifetime,
   getOrCreateLaunchState,
   processLifetimeKey,
@@ -197,6 +200,7 @@ export class BrowserProcessBroker {
         register: (rootPid, pipe) => this.owners.pipeRegistered(rootPid, pipe),
         retire: (rootPid, id) => this.owners.pipeRetired(rootPid, id),
       },
+      onReleaseTtyTransfer: (transferId) => this.owners.releaseTtyTransfer(transferId),
     });
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
@@ -233,7 +237,12 @@ export class BrowserProcessBroker {
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });
-    const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
+    const staging = new ExecStaging(
+      options.filesystem,
+      this.pipes,
+      this.descriptors,
+      this.owners.execTtyHooks(() => this.images),
+    );
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
       onTransportChanged: (pid) => this.images.transportChanged(pid),
@@ -1106,6 +1115,7 @@ export class BrowserProcessBroker {
       const root = this.options.table.get(pid)?.rootPid;
       if (root !== undefined && root !== rootPid) continue;
       this.rootDirectories.registryFor(rootPid)?.collectProcess(pid);
+      this.owners.notifyProcessExit(rootPid, pid, transport);
     }
   }
   private quiesceProcess(pid: number): void | Promise<void> {
@@ -1515,20 +1525,13 @@ export class BrowserProcessBroker {
       ),
     );
     if (physicalHandles) stops.push(physicalHandles);
-    for (const result of await Promise.allSettled(stops))
-      if (result.status === "rejected") errors.push(result.reason);
+    await collectSettledStopErrors(stops, errors);
     try {
       this.pipes.dispose();
     } catch (error) {
       errors.push(error);
     }
-    for (const pid of Array.from(this.images.stops())) {
-      try {
-        await this.finalizeProcess(pid);
-      } catch (error) {
-        if (!errors.includes(error)) errors.push(error);
-      }
-    }
+    await finalizeDisposedStops(this.images.stops(), (pid) => this.finalizeProcess(pid), errors);
     await stopObservationOwners(this.observationOwners.values(), errors);
     this.retireDisposedControllers(failedControllers, errors);
     const unsettled = this.membership.unsettled();
@@ -1563,16 +1566,13 @@ export class BrowserProcessBroker {
       this.acquiredProcesses,
       this.terminalLifetimes,
       this.signals,
+      this.controllerStops,
+      this.launches,
+      this.pendingLaunches,
     ]);
     this.preparations.clearRoots();
-    this.controllerStops?.clear();
-    this.launches?.clear();
-    this.pendingLaunches?.clear();
     this.membership.closeWatches();
-    for (const owner of this.observationOwners.values()) {
-      if (owner.deferred) owner.abandon();
-      else owner.close();
-    }
+    closeDisposedObservationOwners(this.observationOwners.values());
     this.stopTrackingConsumers();
   }
   private report(error: unknown): void {

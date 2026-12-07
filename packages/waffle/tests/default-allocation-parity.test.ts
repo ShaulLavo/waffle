@@ -210,6 +210,12 @@ function give(events: string[], purposes: readonly string[], descriptor: Descrip
   for (const purpose of purposes)
     for (const outcome of outcomes) events.push(allocation(purpose, descriptor, outcome));
 }
+/** Each adopted runtime root allocates one fixed 4 KiB shared TTY slot table. */
+function withRootTtyTables(expected: string[]) {
+  const events = expected.slice();
+  give(events, ["connection"], fixed(4096));
+  return events.sort();
+}
 /**
  * The VFS kernel Worker owns all filesystem state. Each page identity (the startup root, two
  * connections, a fork, a group and a guest) now allocates one fixed 68 KiB kernel lane and one
@@ -304,22 +310,24 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withKernelSlotTables(
-          withOwnerRequestAreas(
-            withOwnerLaneWatermarks(
-              withKernelLanes(
-                withProcessOwner(
-                  withPublisherFilesystemWorker(
-                    withReusableRegistryCells(
-                      withGroupMemberCells(
-                        withBootstrapClaims(
-                          withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withRootTtyTables(
+          withKernelSlotTables(
+            withOwnerRequestAreas(
+              withOwnerLaneWatermarks(
+                withKernelLanes(
+                  withProcessOwner(
+                    withPublisherFilesystemWorker(
+                      withReusableRegistryCells(
+                        withGroupMemberCells(
+                          withBootstrapClaims(
+                            withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                          ),
                         ),
                       ),
                     ),
                   ),
+                  mode === "fallback",
                 ),
-                mode === "fallback",
               ),
             ),
           ),

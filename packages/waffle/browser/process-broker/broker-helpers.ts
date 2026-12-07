@@ -119,8 +119,38 @@ export async function settleNoWorkerFinalizers(
   }
 }
 
-export function clearDisposedMaps(maps: readonly { clear(): void }[]): void {
-  for (const map of maps) map.clear();
+export function clearDisposedMaps(maps: readonly ({ clear(): void } | undefined)[]): void {
+  for (const map of maps) map?.clear();
+}
+
+export function closeDisposedObservationOwners(owners: Iterable<NativeObservationOwner>): void {
+  for (const owner of owners) {
+    if (owner.deferred) owner.abandon();
+    else owner.close();
+  }
+}
+
+export async function collectSettledStopErrors(
+  stops: readonly Promise<void>[],
+  errors: unknown[],
+): Promise<void> {
+  for (const result of await Promise.allSettled(stops)) {
+    if (result.status === "rejected") errors.push(result.reason);
+  }
+}
+
+export async function finalizeDisposedStops(
+  pids: Iterable<number>,
+  finalize: (pid: number) => Promise<void>,
+  errors: unknown[],
+): Promise<void> {
+  for (const pid of Array.from(pids)) {
+    try {
+      await finalize(pid);
+    } catch (error) {
+      if (!errors.includes(error)) errors.push(error);
+    }
+  }
 }
 
 export async function quiesceUnstartedTransport(

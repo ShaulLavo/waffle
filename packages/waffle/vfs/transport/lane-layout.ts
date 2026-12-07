@@ -108,7 +108,7 @@ export const VfsOpcode = {
   SOCK_SEND: 39,
   SOCK_RECV: 40,
   SOCK_SHUTDOWN: 41,
-  PTY_IOCTL: 42,
+  // 42 (PTY_IOCTL) was retired in favor of proc/tty/.
   // Phase 3 capability-relative directory preopen syscalls (§11.3)
   OPENAT: 43,
   READDIR_FD: 44,
@@ -255,17 +255,6 @@ export const FcntlLockCmd = {
   OFD_SETLK: 3,
   OFD_SETLKW: 4,
   OFD_GETLK: 5,
-} as const;
-
-export const PtyIoctlCmd = {
-  TCGETS: 1,
-  TCSETS: 2,
-  TIOCGWINSZ: 3,
-  TIOCSWINSZ: 4,
-  TIOCGPGRP: 5,
-  TIOCSPGRP: 6,
-  TIOCGPTN: 7,
-  TIOCSCTTY: 8,
 } as const;
 
 export const SockFlagBit = {

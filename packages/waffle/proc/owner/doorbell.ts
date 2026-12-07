@@ -51,6 +51,7 @@ export class OwnerDoorbell {
     private readonly serve: (key: number, request: OwnerRequestCopy) => void,
     private readonly tick = new WakeTick(DOORBELL_RECHECK_MS),
     private readonly barrier?: (step: DoorbellStep) => Promise<void> | void,
+    private readonly onScan?: () => void,
   ) {
     if (doorbell.byteLength !== OWNER_DOORBELL_BYTES) throw new TypeError("invalid owner doorbell");
     this.seq = new Int32ArrayConstructor(doorbell);
@@ -94,6 +95,7 @@ export class OwnerDoorbell {
       while (!this.stopped && this.lanes.size > 0) {
         const observed = atomicsLoad(this.seq, 0);
         const found = this.scan();
+        this.onScan?.();
         if (backstop && found) this.stats.backstopFinds++;
         if (this.barrier) await this.barrier("scanned");
         if (this.stopped || this.lanes.size === 0) return;

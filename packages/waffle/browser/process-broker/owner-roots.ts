@@ -1,10 +1,12 @@
 import { bytes } from "../../memory/reservations.js";
+import { controlLoad } from "../../proc/control.js";
 import {
   findDirectoryProcess,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
   PipeEndpointHandle,
   PipePublicationRegistry,
@@ -17,6 +19,7 @@ import {
   type ProcessExit,
   type SpawnRequest,
 } from "../../proc/types.js";
+import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import {
   ownerAttachmentPort,
@@ -135,6 +138,8 @@ export class OwnerRoots {
     number,
     { readonly key: number; readonly channel: ProcessOwnerChannel }
   >();
+  /** Owner-minted TTY transfer holds mapped to their root key until released or root retires. */
+  private readonly ttyTransferRoots = new Map<number, number>();
   private failure?: unknown;
   private disposal?: Promise<void>;
   private disposalFenced = false;
@@ -161,6 +166,11 @@ export class OwnerRoots {
       join: (payload) => this.join(payload),
       bindPipe: (reservation, fdflags) => broker.bindPipe(reservation, fdflags),
       releasePipe: (reservation) => broker.releasePipe(reservation),
+      trackTtyTransfers: (root, ids) => this.trackTtyTransfers(root, ids),
+      releaseTtyTransfer: (root, transferId) => {
+        this.ttyTransferRoots.delete(transferId);
+        this.host.releaseTtyTransfer(root, transferId);
+      },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),
       report: (error) => broker.report(error),
@@ -212,6 +222,49 @@ export class OwnerRoots {
   /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
   rootKey(rootPid: number): number | undefined {
     return this.roots.get(rootPid)?.key;
+  }
+
+  /** The owner's image key for a root image `pid`, if registered. */
+  imageKey(pid: number): number | undefined {
+    return this.images.get(pid)?.key;
+  }
+
+  trackTtyTransfers(rootKey: number, transferIds: readonly number[]): void {
+    for (const id of transferIds) this.ttyTransferRoots.set(id, rootKey);
+  }
+
+  async retainTtyTransfer(
+    rootPid: number,
+    imageKey: number,
+    endpointId: number,
+  ): Promise<TtyTransferRecord> {
+    const root = this.roots.get(rootPid);
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
+    const transfer = await this.host.retainTtyTransfer(root.key, imageKey, endpointId);
+    this.ttyTransferRoots.set(transfer.transferId, root.key);
+    return transfer;
+  }
+
+  releaseTtyTransfer(transferId: number): void {
+    const rootKey = this.ttyTransferRoots.get(transferId);
+    if (rootKey === undefined) return;
+    this.ttyTransferRoots.delete(transferId);
+    this.host.releaseTtyTransfer(rootKey, transferId);
+  }
+
+  notifyProcessExit(rootPid: number, pid: number, rootTransport: WorkerProcessTransport): void {
+    const root = this.roots.get(rootPid);
+    if (!root) return;
+    try {
+      const state = findDirectoryProcess(rootTransport, pid);
+      if (!state || state.processKind === "thread") return;
+      const logicalPid = state.processIdentity.pid;
+      const sid = controlLoad(state.membership, 1);
+      if (sid === logicalPid) this.host.notifyTtySessionLeaderExit(root.key, logicalPid);
+      this.host.notifyTtyProcessExit(root.key, logicalPid);
+    } catch {
+      /* Already collected or owner retired. */
+    }
   }
 
   async commitExec(pid: number, generation: number): Promise<number> {
@@ -409,6 +462,10 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
+    const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
+    if (data?.ttyTable?.buffer) {
+      this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
+    }
     const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
       this.deliverTerminalSignal(transport.pid, targets, signal),
     );
@@ -476,7 +533,19 @@ export class OwnerRoots {
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
-    return this.host.registerImage(root.key, transport, filesystem, "guest");
+    const rootData = root.transport.data as {
+      readonly ttyTable?: { readonly buffer: SharedArrayBuffer };
+    };
+    if (rootData?.ttyTable?.buffer) {
+      this.broker.options.filesystem.setTtyTable?.(filesystem.pid, rootData.ttyTable.buffer);
+    }
+    const registered = this.host.registerImage(root.key, transport, filesystem, "guest");
+    for (const resource of transport.resources) {
+      if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined) {
+        this.ttyTransferRoots.delete(resource.transferId);
+      }
+    }
+    return registered;
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
@@ -489,7 +558,11 @@ export class OwnerRoots {
     this.roots.delete(pid);
     this.rootKeyToPid.delete(root.key);
     this.templates.delete(root.key);
+    for (const [transferId, ownerRoot] of this.ttyTransferRoots) {
+      if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
+    }
     root.unregisterTerminalSignals();
+    this.broker.options.filesystem.setTtyTable?.(root.template.pid, null);
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);
@@ -547,6 +620,23 @@ export class OwnerRoots {
       for (const pid of registry.enrolledPids())
         this.sweepEnrollment(registry, rootPid, transport, pid);
     }
+  }
+
+  /** Build exec TTY transfer hooks bound to `images` for `ExecStaging`. */
+  execTtyHooks(images: () => { ownerImageKey(pid: number): number | undefined }) {
+    return {
+      retainTransfer: (source: WorkerProcessTransport, endpointId: number) => {
+        const state = workerProcessState(source);
+        const imageKey = images().ownerImageKey(source.pid) ?? this.imageKey(source.pid);
+        if (imageKey === undefined) {
+          return Promise.reject(
+            new ProcessError(ProcessErrno.SRCH, "exec source image is not registered"),
+          );
+        }
+        return this.retainTtyTransfer(state.rootPid, imageKey, endpointId);
+      },
+      releaseTransfer: (transferId: number) => this.releaseTtyTransfer(transferId),
+    };
   }
 
   private sweepEnrollment(

@@ -34,6 +34,8 @@ import { ExecutableRegistry } from "../proc/registry.js";
 import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
+import { TtyController } from "../proc/tty/controller.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import { ProcessErrno, ProcessError, type ProcessContext } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
@@ -64,6 +66,15 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
   const pipes = new PipePublicationRegistry();
   pipes.registerProcess(root.pid);
   const pipeDirectory = new OwnerPipeDirectory();
+  const ttyTable = allocateTtyTable();
+  const ttys = new TtyController(ttyTable, {
+    signalGroup() {},
+    signalSessionLeader() {},
+    hasLiveGroupInSession: () => false,
+    isSigttouIgnoredOrBlocked: () => false,
+    allocateTransferId: () => 1,
+    resolveCaller: () => undefined,
+  });
   const image: OwnerImage = {
     key: 1,
     root: {
@@ -75,6 +86,8 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
       pipeRegistry: pipes.handle(),
       pipeDirectory,
       vfsAllocator: new SharedArrayBuffer(8),
+      ttyTable,
+      ttys,
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,
@@ -381,6 +394,7 @@ function createTestReceipts(
       throw new Error("unused");
     },
     releasePipe() {},
+    releaseTtyTransfer() {},
     rollback: async () => {},
     handedOut: () => false,
     report: (error) => {
@@ -522,6 +536,7 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
       throw new Error("unused");
     },
     releasePipe: (reservation) => void releasedPipes.push(reservation),
+    releaseTtyTransfer() {},
     rollback: async () => {},
     handedOut: () => false,
     report: (error) => {
@@ -762,6 +777,7 @@ function createNoLifetimeReceipts(
       throw new Error("unused");
     },
     releasePipe: options.releasePipe,
+    releaseTtyTransfer() {},
     rollback: async () => {},
     handedOut: () => false,
     report: options.report,

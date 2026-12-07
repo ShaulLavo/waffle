@@ -1,6 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
+import { TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -68,10 +69,16 @@ import {
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { mainThreadGrace } from "./main-thread-grace.js";
-import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
+import {
+  formatErrorResponse,
+  okResponse as ok,
+  postPageReply,
+  reportPageReplyFailure,
+  toHostWatchEvents,
+  type HandledRequest,
+} from "./page-replies.js";
 import {
   type HostResolvedPath,
-  type HostWatchNotification,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelEventSink,
@@ -125,21 +132,6 @@ function bytePathText(path: BytePath): string {
   return typeof path === "string" ? path : decodePathBytes(path);
 }
 
-function toHostWatchEvents(
-  batch: WatchBatch,
-  filterFile: string | undefined,
-): HostWatchNotification["events"] | undefined {
-  if (batch.kind !== "changes") return undefined;
-  const matched =
-    filterFile === undefined ? batch.changes : batch.changes.filter((ch) => ch.file === filterFile);
-  if (matched.length === 0) return undefined;
-  return matched.map((ch) => ({
-    type:
-      ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
-    name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
-  }));
-}
-
 function hasErrno(err: unknown, errno: number): boolean {
   return isVfsErrnoError(err) && err.errno === errno;
 }
@@ -163,6 +155,7 @@ export class VfsKernelWorkerHost {
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
+  private readonly ttyTables = new Map<number, TtyTableView>();
   private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
@@ -224,6 +217,13 @@ export class VfsKernelWorkerHost {
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
+      onContextInherited: (sourcePid, childPid) => {
+        const parentTable = this.ttyTables.get(sourcePid);
+        if (parentTable) this.ttyTables.set(childPid, parentTable);
+      },
+      onContextRetired: (pid) => {
+        this.ttyTables.delete(pid);
+      },
     });
     this.socketReservations = new SocketReservationTracker({
       processTable: this.processTable,
@@ -420,14 +420,19 @@ export class VfsKernelWorkerHost {
       case "commitProcessCwd":
       case "rollbackProcessCwd":
         return ok(req.id, await this.spawns.handle(req, 0));
-      case "spawnFds":
-        return ok(req.id, await this.spawns.handle(req, 0), () =>
-          this.processTable.exitProcess(req.childPid),
-        );
+      case "spawnFds": {
+        const result = await this.spawns.handle(req, 0);
+        return ok(req.id, result, () => this.processTable.exitProcess(req.childPid));
+      }
       case "attachSpawnedLane":
       case "publishProcess":
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
+      case "setTtyTable":
+        if (req.buffer && !this.processTable.isRetired(req.pid))
+          this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
+        else this.ttyTables.delete(req.pid);
+        return { response: { id: req.id, ok: true } };
       case "exitProcess":
         await this.spawns.handle(req, 0);
         // The acknowledgement proves no request of the process can still write its lanes.
@@ -785,7 +790,7 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver();
+          : new DevfsDriver({ ttyTable: (caller) => this.ttyTables.get(caller.pid) });
       return this.engine.mount({
         at: spec.at,
         driver,
@@ -1653,6 +1658,7 @@ export class VfsKernelWorkerHost {
     await attempt(() => this.socketScopes.closeAll());
     this.socketReservations.dispose();
     await attempt(() => this.dispatcher.close());
+    this.ttyTables.clear();
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
     failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)));
@@ -1662,16 +1668,6 @@ export class VfsKernelWorkerHost {
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed");
   }
-}
-
-function ok(
-  id: number,
-  result?: unknown,
-  onUndelivered?: () => void | Promise<void>,
-): HandledRequest {
-  const response = { id, ok: true, result } as const;
-  if (!onUndelivered) return { response };
-  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
@@ -1688,11 +1684,4 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
       .catch(reportPageReplyFailure);
   });
   return host;
-}
-
-function reportPageReplyFailure(error: unknown): void {
-  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
-  queueMicrotask(() => {
-    throw error;
-  });
 }
