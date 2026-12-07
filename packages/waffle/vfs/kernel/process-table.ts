@@ -1134,6 +1134,52 @@ export class KernelProcessTable {
     await proc.fds.releaseDetachedEntries(detached);
   }
 
+  /** Clone `pid`'s retained cwd directory ref (including unlinked/renamed directories) for transactional rollback. */
+  snapshotCwdRef(pid: number): RetainedDirRef | undefined {
+    const proc = this.processes.get(pid);
+    if (!proc || !proc.alive || !proc.cwdRef) return undefined;
+    return this.engine.cloneRetainedDirectory(proc.cwdRef);
+  }
+
+  /** Read `pid`'s current cwd identity `(mountId, dirIno)` without cloning a reference. */
+  peekCwdRef(pid: number): RetainedDirRef | undefined {
+    const proc = this.processes.get(pid);
+    if (!proc || !proc.alive || !proc.cwdRef) return undefined;
+    return { mountId: proc.cwdRef.mountId, dirIno: proc.cwdRef.dirIno };
+  }
+
+  /** Check whether `pid`'s live cwd still points at `expected` (undefined = root default). */
+  cwdMatches(pid: number, expected: RetainedDirRef | undefined): boolean {
+    const proc = this.processes.get(pid);
+    if (!proc || !proc.alive) return false;
+    if (!expected) return proc.cwdRef === undefined;
+    return (
+      proc.cwdRef !== undefined &&
+      proc.cwdRef.mountId === expected.mountId &&
+      proc.cwdRef.dirIno === expected.dirIno
+    );
+  }
+
+  /** Release a cloned cwd snapshot returned by `snapshotCwdRef`. */
+  async releaseCwdSnapshot(ref: RetainedDirRef | undefined): Promise<void> {
+    if (ref) await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+  }
+
+  /**
+   * Atomically restore `pid`'s `cwdRef` to an already-retained `nextRef` (taking ownership of
+   * `nextRef` and releasing the replaced ref). If `pid` is no longer alive, releases `nextRef`.
+   */
+  async restoreCwdRef(pid: number, nextRef: RetainedDirRef | undefined): Promise<void> {
+    const proc = this.processes.get(pid);
+    if (!proc || !proc.alive) {
+      await this.releaseCwdSnapshot(nextRef);
+      return;
+    }
+    const prevRef = proc.cwdRef;
+    proc.cwdRef = nextRef;
+    await this.releaseCwdSnapshot(prevRef);
+  }
+
   /**
    * Roll back a process record created speculatively (for example during `initProcessCwd` before
    * root admission committed) without tombstoning `pid`, so a retry with the same identity works.

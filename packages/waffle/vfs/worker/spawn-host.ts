@@ -1,4 +1,4 @@
-import { decodePathBytes } from "../../core/path-bytes.js";
+import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
@@ -18,9 +18,17 @@ type SpawnRequest =
           | "attachAuthorityLane"
           | "fenceSpawnLane"
           | "initProcessCwd"
+          | "commitProcessCwd"
           | "rollbackProcessCwd";
       }
     >;
+
+interface PendingCwdTx {
+  readonly pid: number;
+  readonly created: boolean;
+  readonly prevRef: RetainedDirRef | undefined;
+  readonly appliedRef: RetainedDirRef | undefined;
+}
 
 interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
@@ -37,6 +45,8 @@ interface SpawnKernel {
 export class SpawnHost {
   /** Clones and exits served, by where they came from: the page's host port or an authority lane. */
   readonly calls = { port: 0, lane: 0 };
+  private readonly pendingCwdTx = new Map<number, PendingCwdTx>();
+  private nextCwdTxId = 1;
 
   constructor(private readonly kernel: SpawnKernel) {}
 
@@ -91,55 +101,77 @@ export class SpawnHost {
         return this.fenceSpawnLane(req.laneId);
       case "initProcessCwd":
         return this.initProcessCwd(req);
+      case "commitProcessCwd":
+        return this.commitProcessCwd(req.txId);
       case "rollbackProcessCwd":
-        return this.rollbackProcessCwd(req);
+        return this.rollbackProcessCwd(req.txId);
+    }
+  }
+
+  /** Release any unsettled transactional cwd snapshots during kernel teardown. */
+  async releasePendingCwdTx(): Promise<void> {
+    const txs = Array.from(this.pendingCwdTx.values());
+    this.pendingCwdTx.clear();
+    for (const tx of txs) {
+      await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
     }
   }
 
   private async initProcessCwd(
     req: Extract<SpawnRequest, { type: "initProcessCwd" }>,
-  ): Promise<{ readonly created: boolean; readonly previousCwd?: string }> {
+  ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
     const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
     const existing = processTable.getProcess(req.pid);
     const created = !existing;
-    let previousCwd: string | undefined;
-    if (existing) {
-      previousCwd = await processTable
-        .getcwd(req.pid)
-        .then((bytes) => decodePathBytes(bytes))
-        .catch(() => undefined);
-    } else {
-      processTable.createProcess({ pid: req.pid, caller });
-    }
+    const prevRef = existing ? processTable.snapshotCwdRef(req.pid) : undefined;
+    if (!existing) processTable.createProcess({ pid: req.pid, caller });
     try {
       if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
       else await processTable.chdir(req.pid, req.cwd);
     } catch (err) {
+      await processTable.releaseCwdSnapshot(prevRef);
       if (created && !dispatcher.hasAttachedLaneForPid(req.pid)) {
         await processTable.discardUnattachedProcess(req.pid);
       }
       throw err;
     }
-    return { created, ...(previousCwd !== undefined ? { previousCwd } : {}) };
+    const txId = this.nextCwdTxId++;
+    this.pendingCwdTx.set(txId, {
+      pid: req.pid,
+      created,
+      prevRef,
+      appliedRef: processTable.peekCwdRef(req.pid),
+    });
+    return txId;
   }
 
-  private async rollbackProcessCwd(
-    req: Extract<SpawnRequest, { type: "rollbackProcessCwd" }>,
-  ): Promise<void> {
+  private async commitProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
+    await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
+  }
+
+  private async rollbackProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
     const { processTable, dispatcher } = this.kernel;
-    if (req.created) {
-      if (!dispatcher.hasAttachedLaneForPid(req.pid)) {
-        await processTable.discardUnattachedProcess(req.pid);
-      } else {
-        await processTable.resetCwdToRoot(req.pid);
+    if (tx.created) {
+      await processTable.releaseCwdSnapshot(tx.prevRef);
+      if (!dispatcher.hasAttachedLaneForPid(tx.pid)) {
+        await processTable.discardUnattachedProcess(tx.pid);
+      } else if (processTable.cwdMatches(tx.pid, tx.appliedRef)) {
+        await processTable.resetCwdToRoot(tx.pid);
       }
       return;
     }
-    if (req.previousCwd !== undefined && processTable.getProcess(req.pid)) {
-      if (req.previousCwd === "/") await processTable.resetCwdToRoot(req.pid);
-      else await processTable.chdir(req.pid, req.previousCwd);
+    if (processTable.cwdMatches(tx.pid, tx.appliedRef)) {
+      await processTable.restoreCwdRef(tx.pid, tx.prevRef);
+      return;
     }
+    await processTable.releaseCwdSnapshot(tx.prevRef);
   }
 
   private count(tag: number): void {

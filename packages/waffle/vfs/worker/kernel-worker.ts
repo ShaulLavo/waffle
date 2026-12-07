@@ -396,6 +396,7 @@ export class VfsKernelWorkerHost {
         const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
         return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
       }
+      case "commitProcessCwd":
       case "rollbackProcessCwd":
         return ok(req.id, await this.spawns.handle(req, 0));
       case "spawnFds":
@@ -1615,6 +1616,7 @@ export class VfsKernelWorkerHost {
     };
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
     await this.endParkedWaits();
+    await attempt(() => this.spawns.releasePendingCwdTx());
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
     await takeoverClosed;
     // The page's own work is done. A guest still waiting on a pipe, terminal or socket waits on

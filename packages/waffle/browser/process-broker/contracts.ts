@@ -77,10 +77,13 @@ export interface ProcessFilesystem {
   ): Promise<StagedSuccessor>;
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
-   * Returns a rollback callback that undoes the initialization if root admission fails.
-   * Subsequent lane attaches preserve the live kernel working directory.
+   * Returns transactional commit/rollback callbacks so failed adoption restores the exact retained
+   * directory inode or discards a speculative process record.
    */
-  initProcessCwd?(identity: FilesystemIdentity, cwd: string): Promise<() => Promise<void>>;
+  initProcessCwd?(
+    identity: FilesystemIdentity,
+    cwd: string,
+  ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
   /**
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.

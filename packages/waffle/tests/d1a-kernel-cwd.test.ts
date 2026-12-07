@@ -42,10 +42,12 @@ import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
-import { swapGlobalWorker } from "./helpers/test-worker.js";
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { guestRequest, ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
 import { TestVfs } from "./vfs-test-fs.js";
+
+useGlobalWorkerRestore();
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -879,6 +881,57 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     ).rejects.toThrow("late failure on existing process");
     expect(processTable.getProcess(id3.pid)).toBeDefined();
     expect(decoder.decode(await guest3.getcwd())).toBe("/before");
+
+    // 4. Pre-existing process whose cwd is unlinked: late failure restores the unlinked inode ref
+    //    (so getcwd still fails ENOENT rather than silently pointing at "/work").
+    await runtime.filesystem.remove("/before");
+    await expect(guest3.getcwd()).rejects.toThrow();
+
+    const unlinkedFailTransport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/work",
+    });
+    unlinkedFailTransport.data = { filesystem: id3 };
+    await expect(
+      service.adoptRuntimeRoot(unlinkedFailTransport, {
+        memory: [],
+        get stop(): never {
+          throw new Error("late failure on unlinked cwd");
+        },
+      }),
+    ).rejects.toThrow("late failure on unlinked cwd");
+    expect(processTable.getProcess(id3.pid)).toBeDefined();
+    await expect(guest3.getcwd()).rejects.toThrow();
+  });
+
+  test("AT_FDCWD chmod and setTimes accept '.', './', 'sub/.', and '/' (tar -p cwd restore)", async () => {
+    const { engine, attachGuest } = await createKernelHarness();
+    const client = attachGuest(1, 610);
+    await client.mkdir("/tar-out", 0o755);
+    await client.mkdir("/tar-out/sub", 0o755);
+    await client.chdir("/tar-out");
+
+    await client.setTimes("./", 111_000n, 222_000n);
+    const dotSlashStat = await engine.statPath(encoder.encode("/tar-out"));
+    expect(dotSlashStat.atimeNs).toBe(111_000n);
+    expect(dotSlashStat.mtimeNs).toBe(222_000n);
+
+    await client.chmod("./", 0o750);
+    expect((await engine.statPath(encoder.encode("/tar-out"))).mode & 0o777).toBe(0o750);
+
+    await client.setTimes("sub/.", 333_000n, 444_000n);
+    await client.chmod("sub/.", 0o700);
+    const subStat = await engine.statPath(encoder.encode("/tar-out/sub"));
+    expect(subStat.atimeNs).toBe(333_000n);
+    expect(subStat.mtimeNs).toBe(444_000n);
+    expect(subStat.mode & 0o777).toBe(0o700);
+
+    await client.setTimes("/", 555_000n, 666_000n);
+    const rootStat = await engine.statPath(encoder.encode("/"));
+    expect(rootStat.atimeNs).toBe(555_000n);
+    expect(rootStat.mtimeNs).toBe(666_000n);
   });
 
   test("R1-F3: SpawnHost.attach rejects invalid explicit cwd and rolls back the lane", async () => {

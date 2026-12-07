@@ -139,10 +139,13 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly type: "commitProcessCwd";
+      readonly txId: number;
+    }
+  | {
+      readonly id: number;
       readonly type: "rollbackProcessCwd";
-      readonly pid: number;
-      readonly created: boolean;
-      readonly previousCwd?: string;
+      readonly txId: number;
     }
   | {
       readonly id: number;

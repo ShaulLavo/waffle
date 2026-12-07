@@ -398,7 +398,9 @@ export class RootDirectories {
     const previousData = transport.data;
     let changedData = false;
     let registeredRegistry: PipePublicationRegistry | undefined;
-    let rollbackCwd: (() => Promise<void>) | undefined;
+    let cwdTx:
+      | { readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }
+      | undefined;
     try {
       const output = rootOutput(options);
       // Capture fallible embedding getters before touching kernel state or publishing this root.
@@ -416,7 +418,7 @@ export class RootDirectories {
               }),
           });
       if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
-        rollbackCwd = await this.options.filesystem.initProcessCwd(identity, cwd);
+        cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd);
       }
       if (this.host.suspended()) throw new Error("Process broker is disposed");
       const bootstrap = { ...data, pipeRegistry: registry.handle() };
@@ -441,11 +443,12 @@ export class RootDirectories {
       this.#rootAdmissions.set(state.pid, ticket);
       this.#rootTickets.set(state.pid, ticket.launched());
       if (guestControls) this.#rootGrants.set(state.pid, ticket.control);
+      if (cwdTx) await cwdTx.commit();
     } catch (error) {
       if (changedData) transport.data = previousData;
       registeredRegistry?.collectProcess(state.pid);
       ticket.abort();
-      if (rollbackCwd) await rollbackCwd();
+      if (cwdTx) await cwdTx.rollback();
       throw error;
     }
   }

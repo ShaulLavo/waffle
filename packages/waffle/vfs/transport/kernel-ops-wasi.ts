@@ -1,13 +1,16 @@
+import { isDot, isDotDot, parseBytePath } from "../bytes.js";
 import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
   accessAt,
+  chmodDirAt,
   fchmodOpenFile,
   fsetTimesOpenFile,
   probeAt,
   readlinkAt,
   realpathAt,
+  setTimesDirAt,
   statAtWithCacheability,
 } from "../engine-wasi-ops.js";
 import { decodeTwoPaths, encodePathStat } from "./codec.js";
@@ -445,12 +448,28 @@ async function handleReadlinkAt(
   host.finishOk(BigInt(target.byteLength), target.byteLength);
 }
 
+function isSelfOrRootPath(rawPath: Uint8Array): boolean {
+  if (rawPath.byteLength === 0) return false;
+  const parsed = parseBytePath(rawPath);
+  if (parsed.components.length === 0) return true;
+  const last = parsed.components[parsed.components.length - 1]!;
+  return isDot(last) || isDotDot(last);
+}
+
 async function handleChmodAt(
   host: Phase2DispatchHost,
   pid: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const mode = Number(req.arg1) & 0o7777;
+  if (isSelfOrRootPath(req.payload)) {
+    const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
+    await withDirFd(host, pid, Number(req.arg0), (cwd) =>
+      chmodDirAt(host.engine, req.payload, mode, req.caller, cwd, rooted),
+    );
+    host.finishOk(0n, 0);
+    return;
+  }
   await withParentAt(host, pid, req, req.payload, async (parent) => {
     await parent.parentRoot.chmod(mutationLeaf(parent), mode);
   });
@@ -472,6 +491,14 @@ async function handleSetTimesAt(
     ...(hasAtime ? { atimeNs: decodeTime(req.arg1) } : {}),
     ...(hasMtime ? { mtimeNs: decodeTime(req.arg2) } : {}),
   };
+  if (isSelfOrRootPath(req.payload)) {
+    const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
+    await withDirFd(host, pid, Number(req.arg0), (cwd) =>
+      setTimesDirAt(host.engine, req.payload, times, req.caller, cwd, rooted),
+    );
+    host.finishOk(0n, 0);
+    return;
+  }
   await withParentAt(host, pid, req, req.payload, async (parent) => {
     // A trailing slash names the directory the final link reaches, as path resolution does.
     await parent.parentRoot.setTimes(mutationLeaf(parent), times, { follow });
