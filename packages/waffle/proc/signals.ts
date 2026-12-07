@@ -256,6 +256,26 @@ function claimExecResetOutcome(transport: SignalTransport, signal: number): void
   if (winner.kind === "signaled") publishWake(transport, winner.code);
 }
 /**
+ * Forcefully claim a fatal signaled outcome on an unexited sibling execution row when its
+ * logical process is terminated by a group signal, bypassing per-row signal masks/handlers.
+ * Returns true if this row transitioned to a signaled outcome (or already needed a KILL wake).
+ */
+export function terminateSignal(transport: SignalTransport, signal: number): boolean {
+  checkedSignalNumber(signal);
+  const settled = readOutcome(transport.outcome);
+  if (settled) {
+    if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
+      publishWake(transport, Signal.SIGKILL);
+    return false;
+  }
+  const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
+  const code = killed ? Signal.SIGKILL : signal;
+  const winner = claimOutcome(transport.outcome, { kind: "signaled", code });
+  if (winner.kind !== "signaled") return false;
+  publishWake(transport, winner.code);
+  return true;
+}
+/**
  * Exec's step for one handled signal: its disposition becomes the default and its blocked bit
  * stays. A pending delivery stays while it is blocked, as on Linux, and otherwise only when the
  * default terminates; unblocking later applies the default then. The caller claims the outcome

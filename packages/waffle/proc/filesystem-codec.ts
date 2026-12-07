@@ -224,15 +224,7 @@ export function installWorkerBindings(
   } catch (error) {
     failed = true;
     failure = error;
-    for (let index = installed.length - 1; index >= 0; index--) {
-      const fd = installed[index]!;
-      const entry = mapGet(previous, fd);
-      if (entry) cleanup(() => descriptors.restore(fd, entry));
-      else
-        cleanup(() => {
-          descriptors.close(fd);
-        });
-    }
+    rollbackInstalledBindings(descriptors, installed, previous, cleanup);
   }
 
   cleanup(() => staged.dispose());
@@ -244,4 +236,17 @@ export function installWorkerBindings(
   if (failed) throw failure;
   if (cleanupErrors.length)
     throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
+}
+
+function rollbackInstalledBindings(
+  descriptors: DescriptorTable,
+  installed: readonly number[],
+  previous: ReadonlyMap<number, Descriptor | undefined>,
+  cleanup: (step: () => void) => void,
+): void {
+  for (let index = installed.length - 1; index >= 0; index--) {
+    const fd = installed[index]!;
+    const entry = mapGet(previous, fd);
+    cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd));
+  }
 }

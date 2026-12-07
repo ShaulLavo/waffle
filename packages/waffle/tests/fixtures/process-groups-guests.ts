@@ -55,11 +55,14 @@ class Strings {
 }
 
 const imports = `
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (import "runtime_proc" "process_id" (func $self (result i32)))
   (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
   (import "runtime_proc" "exec" (func $exec (param i32 i32) (result i32)))
+  (import "runtime_proc" "pipe" (func $pipe (param i32) (result i32)))
   (import "runtime_proc" "job_of" (func $job_of (param i32) (result i32)))
   (import "runtime_proc" "wait_job" (func $wait_job (param i32 i32 i32) (result i32)))
   (import "runtime_proc" "kill" (func $kill (param i32 i32) (result i32)))
@@ -69,12 +72,23 @@ const imports = `
   (import "runtime_proc" "getsid" (func $getsid (param i32) (result i32)))
   (import "runtime_proc" "kill_group" (func $kill_group (param i32 i32) (result i32)))`;
 
-/** Shared helpers: record, emit, marker, wait-for-status and spawn-into-group. */
+/** Shared helpers: record, emit, marker, pipe read/write, wait-for-status and spawn-into-group. */
 const helpers = `
   (global $out (mut i32) (i32.const ${OUT}))
   (func $rec (param $value i32)
     (i32.store (global.get $out) (local.get $value))
     (global.set $out (i32.add (global.get $out) (i32.const 4))))
+  (func $read_all (param $fd i32) (param $ptr i32) (param $left i32)
+    (block $done (loop $more
+      (br_if $done (i32.eqz (local.get $left)))
+      (i32.store (i32.const 16) (local.get $ptr))
+      (i32.store (i32.const 20) (local.get $left))
+      (if (call $fd_read (local.get $fd) (i32.const 16) (i32.const 1) (i32.const 24))
+        (then unreachable))
+      (if (i32.eqz (i32.load (i32.const 24))) (then unreachable))
+      (local.set $ptr (i32.add (local.get $ptr) (i32.load (i32.const 24))))
+      (local.set $left (i32.sub (local.get $left) (i32.load (i32.const 24))))
+      (br $more))))
   (func $write_all (param $fd i32) (param $ptr i32) (param $left i32)
     (block $done (loop $more
       (br_if $done (i32.eqz (local.get $left)))
@@ -152,7 +166,10 @@ const children: Record<string, string> = {
 
 function scenarios(): Record<string, string> {
   const execOk = new Strings().add("target", execRequest(PG.gatedSpin));
-  const execBad = new Strings().add("target", execRequest("/bin/pg-missing"));
+  const execBad = new Strings()
+    .add("missing", execRequest("/bin/pg-missing"))
+    .add("thread", request(PG.spin, { processKind: "thread" }))
+    .add("valid", execRequest(PG.gatedSpin));
   const host = new Strings();
   const attrs = new Strings()
     .add("leader", request(PG.spin, { pgroup: 0 }))
@@ -163,20 +180,47 @@ function scenarios(): Record<string, string> {
     .add("leader", request(PG.spin, { pgroup: 0 }))
     .add("into", spinPrefix(request(PG.gatedTrue)))
     .add("gated", request(PG.gatedSpin, { pgroup: 0 }));
-  const execRace = new Strings().add("child", request(PG.execOk));
-  const execFail = new Strings().add("child", request(PG.execBad));
+  const execRace = new Strings().add(
+    "child",
+    request(PG.execOk, { fds: [{ parent: 4, child: 0 }] }),
+  );
+  const execFail = new Strings().add(
+    "child",
+    request(PG.execBad, {
+      fds: [
+        { parent: 4, child: 0 },
+        { parent: 7, child: 1 },
+      ],
+    }),
+  );
   const mover = new Strings().add("gated", request(PG.gatedSpin));
   const move = new Strings().add("mover", request(PG.mover, {}, true));
   const threads = new Strings().add("member", request(PG.thread, { processKind: "thread" }, true));
   const thread = new Strings();
   return {
+    // Waits on fd 0 (pipe from parent) before calling exec so the parent deterministically
+    // completes its pre-commit setpgid before exec-commit can run.
     [PG.execOk]: program(
       execOk,
-      `(drop (call $exec ${execOk.ref("target")})) (call $exit (i32.const 99))`,
+      `(call $read_all (i32.const 0) (i32.const 48) (i32.const 1))
+    (drop (call $exec ${execOk.ref("target")}))
+    (call $exit (i32.const 99))`,
     ),
+    // Exercises pre-fence exec failure (-ENOENT) AND post-fence admission rollback (-ENOTSUP
+    // after commitReplacement closes imageAdmission and hasProcessSibling rejects), reports both
+    // return values over fd 1, then waits on fd 0 while the parent moves its group on the
+    // reopened generation 1.
     [PG.execBad]: program(
       execBad,
-      `(drop (call $exec ${execBad.ref("target")})) (call $exit (i32.const 9))`,
+      `(i32.store (i32.const 48) (call $exec ${execBad.ref("missing")}))
+    (local.set $t (call $spawn ${execBad.ref("thread")}))
+    (i32.store (i32.const 52) (call $exec ${execBad.ref("valid")}))
+    (call $write_all (i32.const 1) (i32.const 48) (i32.const 8))
+    (call $read_all (i32.const 0) (i32.const 60) (i32.const 1))
+    (drop (call $kill (local.get $t) (i32.const ${SIGTERM})))
+    (drop (call $wait (local.get $t)))
+    (call $exit (i32.const 9))`,
+      "(local $t i32)",
     ),
     // A host launch inherits its runtime root's session and group, then starts its own.
     [PG.host]: program(
@@ -237,48 +281,69 @@ function scenarios(): Record<string, string> {
     (call $emit)`,
       "(local $a i32) (local $b i32) (local $c i32)",
     ),
-    // setpgid on a child succeeds until its exec commits the successor image, then EACCES,
-    // while the successor's launch is still held.
+    // Gate child before exec-commit via pipe: parent setpgid deterministically succeeds first,
+    // then unblocks the child and observes -EACCES after exec-commit while successor launch is held.
     [PG.execRace]: program(
       execRace,
-      `(local.set $a (call $spawn ${execRace.ref("child")}))
+      `(if (call $pipe (i32.const 64)) (then unreachable))
+    (if (i32.or (i32.ne (i32.load (i32.const 64)) (i32.const 4))
+                (i32.ne (i32.load (i32.const 68)) (i32.const 5))) (then unreachable))
+    (local.set $a (call $spawn ${execRace.ref("child")}))
+    (drop (call $fd_close (i32.const 4)))
     (local.set $job (call $job_of (local.get $a)))
+    ;; Child is blocked on fd_read(0): pre-commit setpgid must succeed deterministically.
+    (local.set $pre (call $setpgid (local.get $a) (i32.const 0)))
+    (call $rec (local.get $pre))
+    (call $rec (i32.eq (call $getpgid (local.get $a)) (local.get $a)))
+    ;; Unblock child so it calls exec(PG.gatedSpin) and hits exec-commit while launch is held.
+    (i32.store8 (i32.const 72) (i32.const 1))
+    (call $write_all (i32.const 5) (i32.const 72) (i32.const 1))
+    (drop (call $fd_close (i32.const 5)))
     (block $done (loop $race
       (local.set $result (call $setpgid (local.get $a) (i32.const 0)))
       (br_if $done (local.get $result))
-      (local.set $ok (i32.add (local.get $ok) (i32.const 1)))
       ;; An exec that failed ends the child instead; report its status.
       (local.set $wait (call $wait_job (local.get $job) (i32.const 1) (i32.const 0)))
       (br_if $race (i32.eq (local.get $wait) (i32.const -6)))))
     (call $marker)
     (call $rec (local.get $result))
-    (call $rec (i32.gt_u (local.get $ok) (i32.const 0)))
     (if (i32.eqz (local.get $result))
       (then (call $rec (i32.load (i32.const 4))) (call $emit) (return)))
     (call $rec (call $kill (local.get $a) (i32.const ${SIGTERM})))
     (call $rec (call $wait (local.get $a)))
     (call $emit)`,
-      "(local $a i32) (local $job i32) (local $result i32) (local $ok i32) (local $wait i32)",
+      "(local $a i32) (local $job i32) (local $pre i32) (local $result i32) (local $wait i32)",
     ),
-    // A failed exec never makes setpgid on the child return EACCES.
+    // Both pre-fence failure (-ENOENT) and post-fence admission rollback (-ENOTSUP) reopen
+    // generation 1 with the parent still able to change the child's process group.
     [PG.execFail]: program(
       execFail,
-      `(local.set $a (call $spawn ${execFail.ref("child")}))
-    (local.set $job (call $job_of (local.get $a)))
-    (loop $race
-      (local.set $result (call $setpgid (local.get $a) (i32.const 0)))
-      (if (i32.eq (local.get $result) (i32.const -2))
-        (then (local.set $denied (i32.add (local.get $denied) (i32.const 1)))))
-      (if (i32.and (i32.ne (local.get $result) (i32.const 0)) (i32.ne (local.get $result) (i32.const -2)))
-        (then (local.set $other (local.get $result))))
-      (local.set $wait (call $wait_job (local.get $job) (i32.const 1) (i32.const 0)))
-      (br_if $race (i32.eq (local.get $wait) (i32.const -6))))
-    (call $rec (local.get $denied))
-    (call $rec (local.get $other))
-    (call $rec (local.get $wait))
-    (call $rec (i32.add (i32.mul (i32.load (i32.const 0)) (i32.const 1000)) (i32.load (i32.const 4))))
+      `(if (call $pipe (i32.const 64)) (then unreachable))
+    (if (call $pipe (i32.const 72)) (then unreachable))
+    (if (i32.or (i32.ne (i32.load (i32.const 64)) (i32.const 4))
+                (i32.ne (i32.load (i32.const 68)) (i32.const 5))) (then unreachable))
+    (if (i32.or (i32.ne (i32.load (i32.const 72)) (i32.const 6))
+                (i32.ne (i32.load (i32.const 76)) (i32.const 7))) (then unreachable))
+    (local.set $a (call $spawn ${execFail.ref("child")}))
+    (drop (call $fd_close (i32.const 4)))
+    (drop (call $fd_close (i32.const 7)))
+    ;; Block until the child has completed both failed execs (pre-fence ENOENT and post-fence ENOTSUP).
+    (call $read_all (i32.const 6) (i32.const 80) (i32.const 8))
+    (drop (call $fd_close (i32.const 6)))
+    (call $rec (i32.load (i32.const 80)))
+    (call $rec (i32.load (i32.const 84)))
+    ;; Generation 1 is reopened: parent setpgid moves the child into its own group and back.
+    (call $rec (call $setpgid (local.get $a) (i32.const 0)))
+    (call $rec (i32.eq (call $getpgid (local.get $a)) (local.get $a)))
+    (call $rec (call $setpgid (local.get $a) (call $getpgid (i32.const 0))))
+    (call $rec (i32.eq (call $getpgid (local.get $a)) (call $getpgid (i32.const 0))))
+    ;; Release child to stop its sibling thread and exit 9.
+    (i32.store8 (i32.const 88) (i32.const 1))
+    (call $write_all (i32.const 5) (i32.const 88) (i32.const 1))
+    (drop (call $fd_close (i32.const 5)))
+    (call $rec (call $wait (local.get $a)))
     (call $emit)`,
-      "(local $a i32) (local $job i32) (local $result i32) (local $denied i32) (local $other i32) (local $wait i32)",
+      "(local $a i32)",
     ),
     // The mover's children keep the group fixed by their spawn turn while launch is held,
     // even though the mover changes groups between the two spawns.

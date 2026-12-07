@@ -54,6 +54,9 @@ import {
 } from "./intrinsics.ts";
 
 const HEADER_BYTES = 32;
+/** Header Int32 word at byte 0: seqlock bumped before (even -> odd) and after (odd -> even)
+ * every process-owner membership write so lock-free readers always see a coherent snapshot. */
+const MEMBERSHIP_SEQ_OFFSET = 0;
 /** Header word whose low and high halves are one past the highest process and job slot ever
  * claimed. Both halves only grow. */
 const SLOTS_USED = 3;
@@ -65,7 +68,9 @@ const IMAGE_ADMISSION = PROCESS_ID + 3;
 // Only proc/owner/ writes them; guests only read them for getpgid and getsid.
 const PROCESS_PGID = PROCESS_ID + 4;
 const PROCESS_SID = PROCESS_ID + 5;
-const PROCESS_WORDS = PROCESS_ID + 6;
+// Set to 1 by proc/owner/ when exec-commit succeeds; zeroed automatically on row reuse.
+const PROCESS_EXEC_COMMITTED = PROCESS_ID + 6;
+const PROCESS_WORDS = PROCESS_ID + 7;
 const JOB_WORDS = 10;
 const INTENT_STEP = 0x100000000n;
 
@@ -349,6 +354,10 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get membership() {
       return liveCells(raw, pid, PROCESS_PGID, 2);
     },
+    /** Set to 1 by proc/owner/ on exec-commit; cleared on row publication/reuse. */
+    get execCommitted() {
+      return liveCells(raw, pid, PROCESS_EXEC_COMMITTED);
+    },
     job,
     jobSlot,
     rootPid: data.load(74),
@@ -500,6 +509,51 @@ export function directoryGroupMembers(
   pgid: number,
 ): ReturnType<typeof directoryState>[] {
   return directoryRowsByWord(directory, PROCESS_PGID, pgid);
+}
+/**
+ * Whether a process row participates in POSIX process groups and sessions.
+ * In-flight reservations (`outcome === null`), running processes, and unreaped exited/signaled
+ * zombies are eligible; `start-failed` rows never became a process and join no group.
+ */
+export function directoryMembershipEligible(row: ReturnType<typeof directoryState>): boolean {
+  try {
+    return readOutcome(row.signals.outcome)?.kind !== "start-failed";
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return false;
+  }
+}
+/** Shared Int32 seqlock word guarding multi-word POSIX membership writes. */
+export function directoryMembershipSequence(directory: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(directory, MEMBERSHIP_SEQ_OFFSET, 1);
+}
+/** Bracket a single-writer (process-owner) membership mutation with an odd->even seqlock. */
+export function updateDirectoryMembership(directory: SharedArrayBuffer, mutate: () => void): void {
+  const seq = directoryMembershipSequence(directory);
+  atomicsAdd(seq, 0, 1);
+  try {
+    mutate();
+  } finally {
+    atomicsAdd(seq, 0, 1);
+  }
+}
+/** Read a coherent membership snapshot from a completed owner turn without locking the writer. */
+export function readDirectoryMembership<T>(
+  directory: SharedArrayBuffer,
+  read: () => T,
+  onRetry?: () => void,
+): T {
+  const seq = directoryMembershipSequence(directory);
+  for (;;) {
+    const before = atomicsLoad(seq, 0);
+    if ((before & 1) !== 0) {
+      onRetry?.();
+      continue;
+    }
+    const value = read();
+    if (atomicsLoad(seq, 0) === before) return value;
+    onRetry?.();
+  }
 }
 function readUnsealedDirectoryProcess(
   process: DirectoryHandle,

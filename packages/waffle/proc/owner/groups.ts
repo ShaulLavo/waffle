@@ -2,8 +2,10 @@ import { controlLoad, controlStore } from "../control.js";
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
+  directoryMembershipEligible,
   directoryState,
   isCollectedProcess,
+  updateDirectoryMembership,
   type DirectoryHandle,
   type DirectoryMembership,
 } from "../directory.js";
@@ -17,8 +19,13 @@ import {
   type ProcessKind,
   type SpawnRequest,
 } from "../types.js";
-import { checkSignalCaller, deliverOwnerTargets, type GuestSignalOutcome } from "./signals.js";
-import type { OwnerImage, OwnerRoot } from "./spawn.js";
+import {
+  checkSignalCaller,
+  deliverOwnerGroupTargets,
+  type GuestSignalOutcome,
+  type LogicalGroupTarget,
+} from "./signals.js";
+import type { OwnerImage } from "./spawn.js";
 
 /**
  * POSIX process groups and sessions, serialized on the process owner. Every write to a row's
@@ -49,18 +56,8 @@ function sidOf(row: Row): number {
   return controlLoad(row.membership, 1);
 }
 
-/** A start that failed never became a process, so it joins no group. */
-function started(row: Row): boolean {
-  try {
-    return readOutcome(row.signals.outcome)?.kind !== "start-failed";
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return false;
-  }
-}
-
 function admitted(row: Row, scope: GroupScope): boolean {
-  if (row.rootPid !== scope.rootPid || !started(row)) return false;
+  if (row.rootPid !== scope.rootPid || !directoryMembershipEligible(row)) return false;
   return scope.sid === undefined || sidOf(row) === scope.sid;
 }
 
@@ -79,15 +76,24 @@ function leaderOf(rows: readonly Row[]): Row {
   return rows[0]!;
 }
 
-/** Threads share their process's identity, so every row of it moves together. */
-function assign(rows: readonly Row[], pgid: number, sid: number): void {
-  for (const row of rows) {
-    try {
-      controlStore(row.membership, 0, pgid);
-      controlStore(row.membership, 1, sid);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+/** Threads share their process's identity, so every row of it moves together under the seqlock. */
+function assign(
+  directory: SharedArrayBuffer,
+  rows: readonly Row[],
+  pgid: number,
+  sid: number,
+): void {
+  updateDirectoryMembership(directory, () => {
+    for (const row of rows) writeRowMembership(row, pgid, sid);
+  });
+}
+
+function writeRowMembership(row: Row, pgid: number, sid: number): void {
+  try {
+    controlStore(row.membership, 0, pgid);
+    controlStore(row.membership, 1, sid);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
   }
 }
 
@@ -102,8 +108,8 @@ function groupExists(directory: SharedArrayBuffer, pgid: number, scope: GroupSco
  * True once the process's exec has irrevocably committed on the owner (`exec-commit`), or once
  * a replacement image generation (`>= 2`) is installed in `imageAdmission`.
  */
-function execd(root: OwnerRoot, row: Row): boolean {
-  return Math.abs(controlLoad(row.imageAdmission)) >= 2 || root.execCommitted.has(row.pid);
+function execd(row: Row): boolean {
+  return controlLoad(row.execCommitted) !== 0 || Math.abs(controlLoad(row.imageAdmission)) >= 2;
 }
 
 /** The caller's own membership, never unassigned for an admitted image. */
@@ -114,21 +120,48 @@ function callerOf(sender: DirectoryHandle): { row: Row; pid: number; pgid: numbe
   return { row, pid: row.processIdentity.pid, pgid, sid: sidOf(row) };
 }
 
+function rowUnexited(row: Row): boolean {
+  try {
+    return readOutcome(row.signals.outcome) === null;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return false;
+  }
+}
+
+function rowPriority(row: Row): number {
+  const live = rowUnexited(row) ? 2 : 0;
+  return live + (row.processKind === "process" ? 1 : 0);
+}
+
 /**
- * One row per logical process of group `pgid`: the process's own row when it has one, so a
- * process with several worker threads receives one delivery. Reserved children published by
- * Turn C are included immediately; their signal transport works before launch. A runtime root
- * is the embedder's bookkeeping owner and the authorization boundary, never a target.
+ * Group rows by logical process of `pgid`. Catchable delivery targets one primary row per logical
+ * process — preferring a live/unexited execution row (main before thread) before falling back to
+ * an unreaped zombie row — while retaining all execution rows so terminating deliveries retire the
+ * whole logical process including typed threads in independent jobs. A runtime root is never a
+ * target.
  */
-function selectProcessGroup(directory: SharedArrayBuffer, pgid: number, scope: GroupScope): Row[] {
-  const chosen = new Map<number, Row>();
+function selectProcessGroup(
+  directory: SharedArrayBuffer,
+  pgid: number,
+  scope: GroupScope,
+): LogicalGroupTarget[] {
+  const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>();
   for (const row of directoryGroupMembers(directory, pgid)) {
     if (row.parentPid === 0 || !admitted(row, scope)) continue;
-    const existing = chosen.get(row.processIdentity.pid);
-    if (!existing || (existing.processKind !== "process" && row.processKind === "process"))
-      chosen.set(row.processIdentity.pid, row);
+    const priority = rowPriority(row);
+    const existing = grouped.get(row.processIdentity.pid);
+    if (!existing) {
+      grouped.set(row.processIdentity.pid, { primary: row, priority, members: [row] });
+      continue;
+    }
+    existing.members.push(row);
+    if (priority > existing.priority) {
+      existing.primary = row;
+      existing.priority = priority;
+    }
   }
-  return Array.from(chosen.values());
+  return Array.from(grouped.values(), ({ primary, members }) => ({ primary, members }));
 }
 
 /**
@@ -181,13 +214,13 @@ export function serveGuestSetpgid(
     if (target.processIdentity.parentPid !== caller.pid)
       return { result: -ProcessErrno.SRCH, swept };
     if (sidOf(target) !== caller.sid) return { result: -ProcessErrno.PERM, swept };
-    if (execd(image.root, target)) return { result: -ProcessErrno.ACCES, swept };
+    if (execd(target)) return { result: -ProcessErrno.ACCES, swept };
   }
   if (sidOf(target) === pid) return { result: -ProcessErrno.PERM, swept };
   const scope: GroupScope = { rootPid: caller.row.rootPid, sid: caller.sid };
   if (pgid !== pid && !groupExists(image.root.directory, pgid, scope))
     return { result: -ProcessErrno.PERM, swept };
-  assign(rows, pgid, sidOf(target));
+  assign(image.root.directory, rows, pgid, sidOf(target));
   return { result: 0, swept };
 }
 
@@ -197,7 +230,12 @@ export function serveGuestSetsid(image: OwnerImage): GroupChangeOutcome {
   const caller = callerOf(image.handle);
   if (groupExists(image.root.directory, caller.pid, { rootPid: caller.row.rootPid }))
     return { result: -ProcessErrno.PERM, swept };
-  assign(logicalRows(image.root.directory, caller.pid, caller.row.rootPid), caller.pid, caller.pid);
+  assign(
+    image.root.directory,
+    logicalRows(image.root.directory, caller.pid, caller.row.rootPid),
+    caller.pid,
+    caller.pid,
+  );
   return { result: caller.pid, swept };
 }
 
@@ -228,5 +266,5 @@ export function serveGuestKillGroup(
       signal: preSwept.length > 0 ? Signal.SIGKILL : 0,
     };
   }
-  return deliverOwnerTargets(image.root, targets, sig, true, preSwept);
+  return deliverOwnerGroupTargets(image.root, targets, sig, preSwept);
 }

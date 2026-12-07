@@ -126,26 +126,38 @@ runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
 
 - `setpgid(pid, pgid)`: `pid == 0` names the caller's logical PID; `pgid == 0` names the
   target's logical PID. Returns `0` on success, `-EINVAL` (`-28`) for negative arguments,
-  `-ESRCH` (`-71`) when `pid` is neither the caller nor a live child of the caller, `-EACCES`
+  `-ESRCH` (`-71`) when `pid` is neither the caller nor a retained child of the caller, `-EACCES`
   (`-2`) when a parent targets a child whose `exec` has committed, and `-EPERM` (`-63`) when
-  moving a session leader, a child in another session, or into a group that has no live member
-  in the caller's session.
+  moving a session leader, a child in another session, or into a group that has no eligible
+  member in the caller's session.
 - `setsid()`: creates a new session and process group led by the caller's logical PID and
-  returns that PID, or `-EPERM` (`-63`) if any live process in the directory already has
+  returns that PID, or `-EPERM` (`-63`) if any eligible process in the directory already has
   `pgid == caller`.
-- `getpgid(pid)` / `getsid(pid)`: `pid == 0` names the caller's logical PID. Returns the live
-  `pgid` or `sid` directly from the shared directory, `-EINVAL` (`-28`) for negative `pid`, or
-  `-ESRCH` (`-71`) when no live process with that logical PID exists in the caller's directory.
+- `getpgid(pid)` / `getsid(pid)`: `pid == 0` names the caller's logical PID. Returns the
+  `pgid` or `sid` directly from the shared directory via its coherence seqlock, `-EINVAL` (`-28`)
+  for negative `pid` on `getpgid` (POSIX permits `EINVAL`), `-ESRCH` (`-71`) for negative `pid`
+  on `getsid` (matching POSIX/Linux), or `-ESRCH` (`-71`) when no eligible process with that
+  logical PID exists in the caller's directory.
 - `kill_group(pgid, signal)`: `pgid == 0` targets the caller's current process group. Delivers
-  `signal` (or probes when `signal == 0`) once per live logical process in the group, excluding
-  the runtime root itself. Returns `0` when at least one eligible target matched, `-EINVAL`
-  (`-28`) for negative `pgid` or invalid signal, `-ENOTSUP` (`-58`) for unsupported stop
-  signals, or `-ESRCH` (`-71`) when no eligible live member exists in the group.
+  `signal` (or probes when `signal == 0`) once per logical process in the group, preferring an
+  unexited execution row before falling back to an unreaped zombie row and excluding the runtime
+  root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
+  each targeted logical process (including typed threads in independent jobs). Returns `0` when
+  at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
+  `-ENOTSUP` (`-58`) for unsupported stop signals, or `-ESRCH` (`-71`) when no eligible member
+  exists in the group.
+- Membership visibility: in-flight reservations, running processes, and unreaped exited or
+  signaled zombies retain their `(pgid, sid)` membership and keep their process group alive
+  until reaped; `start-failed` rows never join a group and are invisible to `getpgid`, `getsid`,
+  `setpgid`, `setsid`, and `kill_group` while keeping their wait status. Like `kill`,
+  `probe_process`, and `process_id`, these five imports are provided by `ProcessABI` (for
+  managed runtime processes); a custom `ProcessService` that omits them returns `-ENOSYS` (`-52`).
 - Spawn attributes: `SpawnRequest` accepts optional `pgroup?: number` (`0` makes the child lead
   its own group in the parent's session; a positive integer joins an existing group in the
   parent's session) and `setsid?: boolean` (`true` makes the child lead a new session and
-  group). Supplying both returns `-EPERM`; supplying either on `processKind: "thread"` returns
-  `-EINVAL`; invalid or foreign-session `pgroup` returns `-EPERM` (or `-EINVAL` if negative or
+  group; `setsid: false` normalizes to unset). Supplying both effective attributes returns
+  `-EPERM`; supplying either effective attribute on `processKind: "thread"` returns `-EINVAL`;
+  invalid or foreign-session `pgroup` returns `-EPERM` (or `-EINVAL` if negative or
   non-integer). Validation runs before `SPAWN_FDS` and is re-checked atomically at directory
   commit so concurrent group changes and exits never publish an invalid membership.
 

@@ -73,6 +73,8 @@ int main(int argc, char **argv) {
   CHECK(setsid() == -1 && errno == EPERM);
   CHECK(setpgid(0, 0) == -1 && errno == EPERM);
   CHECK(getpgid(999999) == -1 && errno == ESRCH);
+  CHECK(getpgid(-1) == -1 && errno == EINVAL);
+  CHECK(getsid(-1) == -1 && errno == ESRCH);
 
   // Signal-zero probes of the caller's own group and boundary pids.
   CHECK(kill(0, 0) == 0);

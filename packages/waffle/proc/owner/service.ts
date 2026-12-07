@@ -283,7 +283,6 @@ export class ProcessOwnerService {
           pipeDirectory: new OwnerPipeDirectory(),
           vfsAllocator: message.vfsAllocator,
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
-          execCommitted: new Set<number>(),
         });
         return;
       case "release-root":
@@ -344,7 +343,6 @@ export class ProcessOwnerService {
   private register(message: Extract<OwnerControlMessage, { type: "image" }>): void {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) return;
-    if (message.generation >= 2) root.execCommitted.delete(message.pid);
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
     const image = {
       key: message.key,
@@ -635,12 +633,13 @@ export class ProcessOwnerService {
   ): Promise<number> {
     const outcome = run();
     if (outcome.swept.length > 0) {
-      const ack = await this.claimedSignal(image, () => ({
+      // Wait for host reconciliation of unrelated swept jobs, without overwriting an
+      // already-committed membership mutation or POSIX error with an unrelated ack failure.
+      await this.claimedSignal(image, () => ({
         pids: outcome.swept,
         fatalPids: outcome.swept,
         signal: Signal.SIGKILL,
       }));
-      if (ack < 0) return ack;
     }
     return outcome.result;
   }

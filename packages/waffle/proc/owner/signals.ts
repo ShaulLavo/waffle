@@ -1,5 +1,5 @@
 import { commandTransferFailed } from "../command-transfer.js";
-import { controlLoad } from "../control.js";
+import { controlLoad, controlStore } from "../control.js";
 import {
   directoryControls,
   directoryProcesses,
@@ -12,8 +12,14 @@ import {
   type DirectoryHandle,
 } from "../directory.js";
 import { readOutcome } from "../outcome.js";
-import { checkedSignalNumber, requestSignal, resetImageSignals } from "../signals.js";
-import { ProcessErrno, ProcessError } from "../types.js";
+import {
+  checkedSignalNumber,
+  requestSignal,
+  resetImageSignals,
+  terminateSignal,
+  type SignalRequestResult,
+} from "../signals.js";
+import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
@@ -105,12 +111,45 @@ function loadCapturedTarget(
   }
 }
 
-function deliverOne(target: DirectoryProcess, signal: number, collective: boolean): boolean {
+export interface LogicalGroupTarget {
+  readonly primary: DirectoryProcess;
+  readonly members: readonly DirectoryProcess[];
+}
+
+function deliverOne(
+  target: DirectoryProcess,
+  signal: number,
+  collective: boolean,
+): SignalRequestResult | undefined {
   try {
-    return requestSignal(target.signals, signal).action !== "settled";
+    return requestSignal(target.signals, signal);
   } catch (error) {
     if (!collective || !isCollectedProcess(error)) throw error;
+    return undefined;
+  }
+}
+
+function terminateMember(target: DirectoryProcess, signal: number): boolean {
+  try {
+    return terminateSignal(target.signals, signal) || isFatalTarget(target, true);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
     return false;
+  }
+}
+
+function terminateLogicalSiblings(
+  members: readonly DirectoryProcess[],
+  primaryPid: number,
+  signal: number,
+  pids: number[],
+  fatalSet: Set<number>,
+): void {
+  for (const member of members) {
+    if (member.pid === primaryPid) continue;
+    if (!terminateMember(member, signal)) continue;
+    fatalSet.add(member.pid);
+    if (!pids.includes(member.pid)) pids.push(member.pid);
   }
 }
 
@@ -123,7 +162,7 @@ function isFatalTarget(target: DirectoryProcess, collective: boolean): boolean {
   }
 }
 
-export function deliverOwnerTargets(
+function deliverOwnerTargets(
   root: OwnerRoot,
   targets: readonly DirectoryProcess[],
   signal: number,
@@ -134,11 +173,58 @@ export function deliverOwnerTargets(
   let delivered = false;
   for (const target of targets) {
     pids.push(target.pid);
-    delivered = deliverOne(target, signal, collective) || delivered;
+    const result = deliverOne(target, signal, collective);
+    if (result && result.action !== "settled") delivered = true;
   }
   const postSwept = sweepRoot(root);
   const fatalSet = new Set<number>(preSwept);
   for (const target of targets) if (isFatalTarget(target, collective)) fatalSet.add(target.pid);
+  for (const pid of postSwept) fatalSet.add(pid);
+  const fatalPids = Array.from(fatalSet);
+  for (const pid of fatalPids) root.pipes.revoke(pid);
+  for (const pid of fatalPids) if (!pids.includes(pid)) pids.push(pid);
+  wakeDirectory(root.directory);
+  return { delivered, pids, fatalPids, signal };
+}
+
+/**
+ * Group signal delivery: SIGKILL retires every execution row of every targeted logical process;
+ * catchable signals deliver once to each logical process's primary row, and when that delivery
+ * claims a fatal signaled outcome, retire every remaining unexited execution row of that logical
+ * process too (including reserved or running typed threads in independent jobs).
+ */
+export function deliverOwnerGroupTargets(
+  root: OwnerRoot,
+  targets: readonly LogicalGroupTarget[],
+  signal: number,
+  preSwept: readonly number[],
+): GuestSignalOutcome & { readonly delivered: boolean } {
+  if (signal === Signal.SIGKILL) {
+    const allMembers = targets.flatMap((target) => target.members);
+    return deliverOwnerTargets(root, allMembers, Signal.SIGKILL, true, preSwept);
+  }
+  const pids: number[] = [];
+  const fatalSet = new Set<number>(preSwept);
+  let delivered = false;
+  for (const target of targets) {
+    pids.push(target.primary.pid);
+    const result = deliverOne(target.primary, signal, true);
+    if (!result) continue;
+    if (result.action !== "settled") delivered = true;
+    if (result.action === "default" && result.outcome?.kind === "signaled") {
+      fatalSet.add(target.primary.pid);
+      terminateLogicalSiblings(
+        target.members,
+        target.primary.pid,
+        result.outcome.code,
+        pids,
+        fatalSet,
+      );
+    }
+  }
+  const postSwept = sweepRoot(root);
+  for (const target of targets)
+    if (isFatalTarget(target.primary, true)) fatalSet.add(target.primary.pid);
   for (const pid of postSwept) fatalSet.add(pid);
   const fatalPids = Array.from(fatalSet);
   for (const pid of fatalPids) root.pipes.revoke(pid);
@@ -299,7 +385,7 @@ export function serveExecCommit(
     state.signals.interrupt,
     state.signals,
   );
-  if (generation === 1) root.execCommitted.add(pid);
+  controlStore(state.execCommitted, 0, 1);
   if (fatal) {
     root.pipes.revoke(pid);
     sweepRoot(root);

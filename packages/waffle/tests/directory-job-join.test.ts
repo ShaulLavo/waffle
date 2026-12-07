@@ -131,7 +131,6 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       pipeRegistry: pipes.handle(),
       pipeDirectory: new OwnerPipeDirectory(),
       vfsAllocator: new SharedArrayBuffer(8),
-      execCommitted: new Set(),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },
     generation: caller.generation,

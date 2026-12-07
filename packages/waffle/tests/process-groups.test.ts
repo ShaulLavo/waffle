@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createNullDevice } from "../core/devices.js";
+import type { FileSystem } from "../core/filesystem.js";
+import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import {
   collectDirectoryProcess,
   confirmDirectoryProcess,
+  directoryMembershipSequence,
   directorySlots,
+  readDirectoryMembership,
   returnDirectoryProcess,
 } from "../proc/directory.js";
-import { claimOutcome, readOutcome } from "../proc/outcome.js";
+import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
 import {
   decodeOwnerRequest,
   decodeOwnerRequestFrame,
@@ -20,7 +24,12 @@ import {
   type OwnerRequestBody,
 } from "../proc/owner/request-codec.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
-import { SIGNAL_PENDING, SignalDisposition, setSignalDisposition } from "../proc/signals.js";
+import {
+  SIGNAL_PENDING,
+  SignalDisposition,
+  createSignalState,
+  setSignalDisposition,
+} from "../proc/signals.js";
 import { ProcessErrno, Signal, type SpawnRequest } from "../proc/types.js";
 import type { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
@@ -81,6 +90,10 @@ async function errnoAsync(operation: () => Promise<unknown>): Promise<number | u
 interface TreeOptions {
   readonly identity?: SharedArrayBuffer;
   readonly kernel?: FakeKernel;
+  readonly onSignalAck?: (
+    notice: Extract<OwnerPageMessage, { type: "signal-notice" }>,
+    ack: (ok: boolean, errno?: number) => void,
+  ) => void;
 }
 
 /** Post-C2b process tree backed by the production `ProcessOwnerService` harness. */
@@ -96,6 +109,7 @@ function createProcessTree(options: TreeOptions = {}) {
     kernel: options.kernel,
     acknowledgeSignals: true,
     onSignalNotice: (notice) => notices.push(notice),
+    onSignalAck: options.onSignalAck,
   });
   harness.hold();
   cleanup.push(() => harness.dispose());
@@ -222,6 +236,41 @@ test("setpgid on a child is EACCES after exec-commit even before generation 2 in
   expect(tree.membership(child).pgid).toBe(root);
 });
 
+test("execCommitted lives on the directory row and resets when a child dies post-commit without gen 2", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const first = await tree.spawn(root);
+  const firstTransport = tree.transport(first);
+  const firstState = workerProcessState(firstTransport);
+  expect(controlLoad(firstState.execCommitted)).toBe(0);
+
+  controlStore(firstState.imageAdmission, 0, -1);
+  tree.harness.service!.handle({
+    type: "exec-commit",
+    id: 1,
+    root: 1,
+    slot: firstTransport.slot,
+    pid: first,
+    generation: 1,
+  });
+  expect(controlLoad(firstState.execCommitted)).toBe(1);
+  expect(await tree.client(root).setpgidAsync(root, first, 0)).toBe(-ProcessErrno.ACCES);
+
+  // Child dies after exec-commit without ever registering generation 2; reap frees its slot.
+  claimOutcome(firstState.signals.outcome, { kind: "signaled", code: SIGTERM });
+  returnDirectoryProcess(firstTransport);
+  confirmDirectoryProcess(firstTransport);
+  collectDirectoryProcess(firstTransport);
+
+  // A new child reusing the lowest free slot starts clean (execCommitted === 0).
+  const second = await tree.spawn(root);
+  const secondTransport = tree.transport(second);
+  expect(secondTransport.slot).toBe(firstTransport.slot);
+  expect(controlLoad(workerProcessState(secondTransport).execCommitted)).toBe(0);
+  expect(await tree.client(root).setpgidAsync(root, second, 0)).toBe(0);
+  expect(tree.membership(second).pgid).toBe(second);
+});
+
 test("spawn attributes take effect in the reservation turn", async () => {
   const tree = createProcessTree();
   const root = tree.root.pid;
@@ -340,6 +389,267 @@ test("a group SIGKILL immediately after Turn C reconciles via signal-notice and 
   expect(killNotice?.ack).toBeDefined();
 });
 
+test("group SIGKILL and fatal catchable signals retire typed threads in independent jobs", async () => {
+  // Variant A: live main row + reserved/running typed thread in an independent job (SIGKILL).
+  const treeKill = createProcessTree();
+  const rootKill = treeKill.root.pid;
+  const mainKill = await treeKill.spawn(rootKill, { pgroup: 0 });
+  const threadKill = await treeKill.spawn(mainKill, { processKind: "thread", job: -1 });
+  const beforeKillNotices = treeKill.notices.length;
+  expect(await treeKill.client(rootKill).killGroupAsync(rootKill, mainKill, SIGKILL)).toBe(0);
+  expect(
+    readOutcome(workerProcessState(treeKill.transport(mainKill)).signals.outcome),
+  ).toMatchObject({ kind: "signaled", code: SIGKILL });
+  expect(
+    readOutcome(workerProcessState(treeKill.transport(threadKill)).signals.outcome),
+  ).toMatchObject({ kind: "signaled", code: SIGKILL });
+  const killNotice = treeKill.notices[beforeKillNotices];
+  expect(killNotice?.pids.toSorted((a, b) => a - b)).toEqual(
+    [mainKill, threadKill].toSorted((a, b) => a - b),
+  );
+  expect(killNotice?.fatalPids.toSorted((a, b) => a - b)).toEqual(
+    [mainKill, threadKill].toSorted((a, b) => a - b),
+  );
+  expect(killNotice?.ack).toBeDefined();
+
+  // Variant B: live main row + typed thread in an independent job (fatal catchable SIGTERM).
+  const treeTerm = createProcessTree();
+  const rootTerm = treeTerm.root.pid;
+  const mainTerm = await treeTerm.spawn(rootTerm, { pgroup: 0 });
+  const threadTerm = await treeTerm.spawn(mainTerm, { processKind: "thread", job: -1 });
+  // Even if the thread row has SIGTERM handled, fatal termination of the logical process retires it.
+  setSignalDisposition(
+    workerProcessState(treeTerm.transport(threadTerm)).signals.signalState,
+    SIGTERM,
+    SignalDisposition.HANDLE,
+  );
+  const beforeTermNotices = treeTerm.notices.length;
+  expect(await treeTerm.client(rootTerm).killGroupAsync(rootTerm, mainTerm, SIGTERM)).toBe(0);
+  expect(
+    readOutcome(workerProcessState(treeTerm.transport(mainTerm)).signals.outcome),
+  ).toMatchObject({ kind: "signaled", code: SIGTERM });
+  expect(
+    readOutcome(workerProcessState(treeTerm.transport(threadTerm)).signals.outcome),
+  ).toMatchObject({ kind: "signaled", code: SIGTERM });
+  const termNotice = treeTerm.notices[beforeTermNotices];
+  expect(termNotice?.pids.toSorted((a, b) => a - b)).toEqual(
+    [mainTerm, threadTerm].toSorted((a, b) => a - b),
+  );
+  expect(termNotice?.fatalPids.toSorted((a, b) => a - b)).toEqual(
+    [mainTerm, threadTerm].toSorted((a, b) => a - b),
+  );
+  expect(termNotice?.ack).toBeDefined();
+});
+
+test("group signals prefer a running thread over an unreaped exited main row and retire it", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const main = await tree.spawn(root, { pgroup: 0 });
+  const threadA = await tree.spawn(main, { processKind: "thread", job: -1 });
+  const threadB = await tree.spawn(main, { processKind: "thread", job: -1 });
+  // Main row has exited and sits unreaped while both typed threads remain running.
+  claimOutcome(workerProcessState(tree.transport(main)).signals.outcome, {
+    kind: "exited",
+    code: 0,
+  });
+
+  // Handled catchable signal picks a running thread (not the zombie main) and stays deduplicated.
+  for (const pid of [threadA, threadB]) {
+    setSignalDisposition(
+      workerProcessState(tree.transport(pid)).signals.signalState,
+      SIGUSR1,
+      SignalDisposition.HANDLE,
+    );
+  }
+  const hasUsr1 = (pid: number) =>
+    (controlLoad(workerProcessState(tree.transport(pid)).signals.signalState, SIGUSR1) &
+      SIGNAL_PENDING) !==
+    0;
+  expect(await tree.client(root).killGroupAsync(root, main, SIGUSR1)).toBe(0);
+  expect(Number(hasUsr1(threadA)) + Number(hasUsr1(threadB))).toBe(1);
+
+  // Group SIGKILL retires BOTH running threads and reports them in fatalPids/signal-notice.
+  const beforeNotices = tree.notices.length;
+  expect(await tree.client(root).killGroupAsync(root, main, SIGKILL)).toBe(0);
+  expect(readOutcome(workerProcessState(tree.transport(main)).signals.outcome)).toMatchObject({
+    kind: "exited",
+    code: 0,
+  });
+  expect(readOutcome(workerProcessState(tree.transport(threadA)).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: SIGKILL,
+  });
+  expect(readOutcome(workerProcessState(tree.transport(threadB)).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: SIGKILL,
+  });
+  const notice = tree.notices[beforeNotices];
+  expect(notice?.fatalPids.toSorted((a, b) => a - b)).toEqual(
+    [threadA, threadB].toSorted((a, b) => a - b),
+  );
+  expect(notice?.pids).toContain(threadA);
+  expect(notice?.pids).toContain(threadB);
+  expect(notice?.ack).toBeDefined();
+});
+
+test("start-failed rows are excluded from getpgid/getsid while keeping wait status, and getsid(-1) is ESRCH", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const own = tree.client(root);
+
+  // Negative PID split: POSIX permits EINVAL for getpgid(-1), while getsid(-1) is ESRCH.
+  expect(errnoSync(() => own.getpgid(root, -1))).toBe(ProcessErrno.INVAL);
+  expect(errnoSync(() => own.getsid(root, -1))).toBe(ProcessErrno.SRCH);
+
+  // An in-flight reserved child is visible to getpgid, getsid, and kill_group(0).
+  const child = await tree.spawn(root, { pgroup: 0 });
+  expect(own.getpgid(root, child)).toBe(child);
+  expect(own.getsid(root, child)).toBe(root);
+  expect(await own.killGroupAsync(root, child, 0)).toBe(0);
+
+  // Once marked start-failed (and left uncollected/waitable), membership queries match kill_group: ESRCH.
+  const childState = workerProcessState(tree.transport(child));
+  claimOutcome(childState.signals.outcome, { kind: "start-failed", code: 2 });
+  expect(errnoSync(() => own.getpgid(root, child))).toBe(ProcessErrno.SRCH);
+  expect(errnoSync(() => own.getsid(root, child))).toBe(ProcessErrno.SRCH);
+  expect(await own.killGroupAsync(root, child, 0)).toBe(-ProcessErrno.SRCH);
+  // Wait/start-status remains intact for the parent to observe and reap.
+  expect(readOutcome(childState.signals.outcome)).toMatchObject({
+    kind: "start-failed",
+    error: "ENOENT",
+  });
+  expect(own.startStatus(root, child)).toBe(44);
+});
+
+test("directory seqlock prevents shared readers from observing a half-applied setsid mutation", async () => {
+  const tree = createProcessTree();
+  const root = tree.root.pid;
+  const child = await tree.spawn(root);
+  const childState = workerProcessState(tree.transport(child));
+  const seq = directoryMembershipSequence(tree.root.directory);
+
+  // Deterministic interleaving: hold writer mid-setsid (odd seqlock, new pgid stored, old sid still there).
+  Atomics.add(seq, 0, 1);
+  controlStore(childState.membership, 0, child);
+  let spins = 0;
+  const observed = readDirectoryMembership(
+    tree.root.directory,
+    () => ({
+      pgid: controlLoad(childState.membership, 0),
+      sid: controlLoad(childState.membership, 1),
+    }),
+    () => {
+      spins++;
+      if (spins === 1) {
+        // Complete the second store and release the seqlock.
+        controlStore(childState.membership, 1, child);
+        Atomics.add(seq, 0, 1);
+      }
+    },
+  );
+  expect(spins).toBe(1);
+  expect(observed).toEqual({ pgid: child, sid: child });
+
+  // Cross-thread test with the real WorkerProcessClient: a Worker holds the seqlock odd mid-setsid.
+  const second = await tree.spawn(root);
+  const secondState = workerProcessState(tree.transport(second));
+  const gate = new SharedArrayBuffer(12);
+  const gateWords = new Int32Array(gate);
+  const workerSource = `
+    self.onmessage = ({ data }) => {
+      const seq = new Int32Array(data.directory, 0, 1);
+      const row = new BigInt64Array(data.directory, data.membershipOffset, 2);
+      const gate = new Int32Array(data.gate);
+      const pack = (id, value) => (BigInt(id) << 32n) | BigInt(value >>> 0);
+      Atomics.add(seq, 0, 1);
+      Atomics.store(row, 0, pack(data.pid, data.pid));
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+      Atomics.wait(gate, 1, 0, 20);
+      Atomics.store(row, 1, pack(data.pid, data.pid));
+      Atomics.add(seq, 0, 1);
+      Atomics.store(gate, 2, 1);
+      self.postMessage("done");
+    };
+  `;
+  const url = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
+  const writer = new Worker(url, { type: "module" });
+  const done = Promise.withResolvers<void>();
+  writer.onmessage = () => done.resolve();
+  try {
+    writer.postMessage({
+      directory: tree.root.directory,
+      membershipOffset: secondState.membership.byteOffset,
+      pid: second,
+      gate,
+    });
+    // Wait until writer is paused mid-setsid (odd seqlock, new pgid written, old sid still intact).
+    Atomics.wait(gateWords, 0, 0, 5000);
+    expect(Atomics.load(gateWords, 0)).toBe(1);
+    const pgid = tree.client(root).getpgid(root, second);
+    const sid = tree.client(root).getsid(root, second);
+    // Reader could not return the new pgid before the writer finished both stores & evened seq.
+    expect(Atomics.load(gateWords, 2)).toBe(1);
+    expect(pgid).toBe(second);
+    expect(sid).toBe(second);
+    await done.promise;
+  } finally {
+    writer.terminate();
+    URL.revokeObjectURL(url);
+  }
+});
+
+test("failed unrelated pre-turn sweep signal-ack never turns committed setpgid/setsid into EIO", async () => {
+  const heldAcks: {
+    readonly notice: Extract<OwnerPageMessage, { type: "signal-notice" }>;
+    readonly ack: (ok: boolean, errno?: number) => void;
+  }[] = [];
+  const tree = createProcessTree({
+    onSignalAck: (notice, ack) => {
+      heldAcks.push({ notice, ack });
+    },
+  });
+  const root = tree.root.pid;
+
+  // Scenario 1: committed setpgid survives a failed ack for an unrelated swept caller-fatal job.
+  const doomedOwner1 = await tree.spawn(root);
+  const doomedChild1 = await tree.spawn(doomedOwner1, { job: -1, jobLifetime: "caller-fatal" });
+  const mover1 = await tree.spawn(root);
+  claimOutcome(workerProcessState(tree.transport(doomedOwner1)).signals.outcome, {
+    kind: "signaled",
+    code: SIGKILL,
+  });
+
+  const pendingSetpgid = tree.client(root).setpgidAsync(root, mover1, 0);
+  await tree.harness.settle();
+  expect(heldAcks).toHaveLength(1);
+  expect(heldAcks[0]!.notice.fatalPids).toContain(doomedChild1);
+  // Membership is already committed while the unrelated sweep ack is still held.
+  expect(tree.membership(mover1)).toEqual({ pgid: mover1, sid: root });
+  // Fail the unrelated sweep ack with EIO (29): setpgid must still return committed 0.
+  heldAcks.shift()!.ack(false, 29);
+  expect(await pendingSetpgid).toBe(0);
+  expect(tree.membership(mover1)).toEqual({ pgid: mover1, sid: root });
+
+  // Scenario 2: committed setsid survives a failed ack for an unrelated swept caller-fatal job.
+  const doomedOwner2 = await tree.spawn(root);
+  const doomedChild2 = await tree.spawn(doomedOwner2, { job: -1, jobLifetime: "caller-fatal" });
+  const mover2 = await tree.spawn(root);
+  claimOutcome(workerProcessState(tree.transport(doomedOwner2)).signals.outcome, {
+    kind: "signaled",
+    code: SIGKILL,
+  });
+
+  const pendingSetsid = tree.client(mover2).setsidAsync(mover2);
+  await tree.harness.settle();
+  expect(heldAcks).toHaveLength(1);
+  expect(heldAcks[0]!.notice.fatalPids).toContain(doomedChild2);
+  expect(tree.membership(mover2)).toEqual({ pgid: mover2, sid: mover2 });
+  heldAcks.shift()!.ack(false, 29);
+  expect(await pendingSetsid).toBe(mover2);
+  expect(tree.membership(mover2)).toEqual({ pgid: mover2, sid: mover2 });
+});
+
 test("a group signal never targets the runtime root that bounds it", async () => {
   const tree = createProcessTree();
   const root = tree.root.pid;
@@ -405,6 +715,7 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     const root = tree.root.pid;
     const leader = await tree.spawn(root, { pgroup: 0 });
     const sibling = await tree.spawn(root);
+    const probe = await tree.spawn(root);
     const fd = tree.openVfsFd(sibling);
     const leaderTransport = tree.transport(leader);
     const slotsBefore = directorySlots(tree.root.directory).length;
@@ -415,13 +726,18 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
       .spawnAsync(sibling, spawnBody({ pgroup: leader, fds: [{ parent: fd, child: 3 }] }));
     await parked.promise;
 
-    // While parked, finish and reap `leader`, emptying its process group.
+    // While Turn P is parked and `leader`'s group still exists, a non-session-leader can join it.
+    expect(await tree.client(probe).setpgidAsync(probe, 0, leader)).toBe(0);
+    expect(tree.membership(probe).pgid).toBe(leader);
+    expect(await tree.client(probe).setpgidAsync(probe, 0, root)).toBe(0);
+
+    // Now finish and reap `leader` (the group's last member) while Turn P remains parked.
     claimOutcome(workerProcessState(leaderTransport).signals.outcome, { kind: "exited", code: 0 });
     returnDirectoryProcess(leaderTransport);
     confirmDirectoryProcess(leaderTransport);
     collectDirectoryProcess(leaderTransport);
-    expect(await tree.client(root).setpgidAsync(root, 0, leader)).toBe(-ProcessErrno.PERM);
-    expect(await tree.client(root).killGroupAsync(root, leader, 0)).toBe(-ProcessErrno.SRCH);
+    expect(await tree.client(probe).setpgidAsync(probe, 0, leader)).toBe(-ProcessErrno.PERM);
+    expect(await tree.client(probe).killGroupAsync(probe, leader, 0)).toBe(-ProcessErrno.SRCH);
 
     // Release SPAWN_FDS: Turn C re-validates, fails EPERM, and rolls back the child's kernel process.
     release.resolve();
@@ -518,4 +834,30 @@ describe("owner request codec for process groups and sessions", () => {
       expect(errnoSync(() => decodeOwnerRequestFrame(padded))).toBe(ProcessErrno.INVAL);
     }
   });
+});
+
+test("ProcessABI returns -ENOSYS for all five group/session imports when ProcessService omits them", () => {
+  const descriptors = new DescriptorTable();
+  cleanup.push(() => descriptors.dispose());
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const abi = new ProcessABI({
+    pid: 7,
+    processIdentity: { pid: 7, parentPid: 1 },
+    memory,
+    descriptors,
+    fs: {} as unknown as FileSystem,
+    service: {} as unknown as ProcessService,
+    signals: {
+      signalState: createSignalState(),
+      interrupt: new Int32Array(new SharedArrayBuffer(4)),
+      requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
+      outcome: outcomeWord(),
+    },
+    wake: new Int32Array(new SharedArrayBuffer(4)),
+  });
+  expect(abi.imports.setpgid!(0, 0)).toBe(-52);
+  expect(abi.imports.setsid!()).toBe(-52);
+  expect(abi.imports.getpgid!(0)).toBe(-52);
+  expect(abi.imports.getsid!(0)).toBe(-52);
+  expect(abi.imports.kill_group!(0, 0)).toBe(-52);
 });

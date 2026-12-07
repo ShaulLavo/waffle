@@ -76,6 +76,8 @@ export async function runProcessGroupScenarios(
 }
 
 const ACCES = -2;
+const NOENT = -44;
+const NOTSUP = -58;
 const PERM = -63;
 const SRCH = -71;
 const signaled = (signal: number) => 1000 + signal;
@@ -138,8 +140,16 @@ export function processGroupFailures(reports: ProcessGroupReports): string[] {
     signaled(15),
   ]);
 
-  expectEqual(found, "exec racing setpgid", reports[PG.execRace], [ACCES, 1, 0, signaled(15)]);
-  expectEqual(found, "failed exec racing setpgid", reports[PG.execFail], [0, 0, 0, 9]);
+  expectEqual(found, "exec racing setpgid", reports[PG.execRace], [0, 1, ACCES, 0, signaled(15)]);
+  expectEqual(found, "failed exec rollback reopens generation 1", reports[PG.execFail], [
+    NOENT,
+    NOTSUP,
+    0,
+    1,
+    0,
+    1,
+    9,
+  ]);
 
   // The mover records first; its parent, the scenario root, records last.
   const [mover = 0] = reports[PG.move] ?? [];

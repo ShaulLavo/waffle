@@ -392,7 +392,7 @@ for (const query of ["directory", "wait"] as const)
       if (
         view.buffer !== raw.buffer ||
         view.byteOffset !== raw.byteOffset ||
-        index !== raw.length - 4
+        index !== raw.length - 7
       )
         return;
       f.hook();

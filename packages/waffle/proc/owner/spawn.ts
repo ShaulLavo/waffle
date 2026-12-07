@@ -111,8 +111,6 @@ export interface OwnerRoot {
   readonly vfsAllocator: SharedArrayBuffer;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
   readonly acknowledgeSignals?: boolean;
-  /** Processes whose generation-1 exec has committed on the owner before generation-2 installation. */
-  readonly execCommitted: Set<number>;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
@@ -879,11 +877,6 @@ function snapshotRequest(
   cwd: string,
   cgroup: string | undefined,
 ): SpawnRequest {
-  const attributes = checkedSpawnAttributes({
-    processKind,
-    pgroup: request.pgroup,
-    setsid: request.setsid,
-  });
   return {
     executable: request.executable,
     processKind,
@@ -895,7 +888,8 @@ function snapshotRequest(
     fds: request.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
-    ...attributes,
+    ...(request.pgroup === undefined ? {} : { pgroup: request.pgroup }),
+    ...(request.setsid ? { setsid: true } : {}),
   };
 }
 

@@ -64,6 +64,7 @@ import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
   directoryLogicalMembers,
+  directoryMembershipEligible,
   directoryState,
   findDirectoryProcess,
   directorySlots,
@@ -73,6 +74,7 @@ import {
   probeDirectoryLogicalPid,
   directoryControls,
   isCollectedProcess,
+  readDirectoryMembership,
   reserveDirectoryProcess,
   confirmDirectoryProcess,
   collectDirectoryProcess,
@@ -413,13 +415,16 @@ function snapshotSpawnRequest(
   jobLifetime: JobLifetime | undefined,
   cwd: string,
   cgroup?: string,
+  validatedAttributes?: Pick<SpawnRequest, "pgroup" | "setsid">,
 ): SpawnRequest {
   const processKind = checkedProcessKind(request.processKind);
-  const attributes = checkedSpawnAttributes({
-    processKind,
-    pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
-    setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
-  });
+  const attributes =
+    validatedAttributes ??
+    checkedSpawnAttributes({
+      processKind,
+      pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
+      setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
+    });
   return {
     executable: request.executable,
     processKind,
@@ -433,6 +438,20 @@ function snapshotSpawnRequest(
     ...(cgroup === undefined ? {} : { cgroup }),
     ...attributes,
   };
+}
+function readEligibleMembershipWord(
+  entry: ReturnType<typeof workerProcessState>,
+  rootPid: number,
+  index: 0 | 1,
+): number | undefined {
+  if (entry.rootPid !== rootPid || !directoryMembershipEligible(entry)) return undefined;
+  try {
+    const value = controlLoad(entry.membership, index);
+    return value !== 0 ? value : undefined;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
 }
 /**
  * Everything selection and completion read, captured once when the client is created. Later
@@ -885,7 +904,7 @@ export class WorkerProcessClient {
     checkedJobLifetime(request.job, request.jobLifetime);
     const cwd = checkedProcessCwd(request.cwd);
     inheritedCgroup(this.cgroup, request, processKind);
-    checkedSpawnAttributes({
+    const attributes = checkedSpawnAttributes({
       processKind,
       pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
       setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
@@ -897,6 +916,7 @@ export class WorkerProcessClient {
       request.jobLifetime,
       cwd,
       checkedCgroup(ownCgroup(request)),
+      attributes,
     );
     const described: WorkerProcessTransport = {
       ...this.options.transport,
@@ -1210,26 +1230,48 @@ export class WorkerProcessClient {
     if (!Number.isInteger(pgid) || pgid < 0) return Promise.resolve(-ProcessErrno.INVAL);
     return this.runOwnerResultAsync(encodeOwnerKillGroup(pgid, sig));
   }
-  /** Reads the owner-written membership word; zero selects the caller. */
+  /** Reads the owner-written membership word coherently via the directory seqlock; 0 selects caller. */
   private membership(callerPid: number, pid: number, index: 0 | 1): number {
     this.admit();
     if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
-    if (!Number.isInteger(pid) || pid < 0)
+    if (!Number.isInteger(pid)) throw new ProcessError(ProcessErrno.INVAL, "invalid process id");
+    if (pid < 0) {
+      if (index === 1) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
       throw new ProcessError(ProcessErrno.INVAL, "invalid process id");
-    const self = workerProcessState(this.options.transport);
-    if (pid === 0 || pid === this.processIdentity.pid) return controlLoad(self.membership, index);
-    const rows = directoryLogicalMembers(this.options.transport.directory, pid);
-    for (let row = 0; row < rows.length; row++) {
-      try {
-        const entry = rows[row]!;
-        if (entry.rootPid !== self.rootPid) continue;
-        const value = controlLoad(entry.membership, index);
-        if (value !== 0) return value;
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error;
-      }
     }
-    throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+    const self = workerProcessState(this.options.transport);
+    const directory = this.options.transport.directory;
+    const owner = this.options.processOwner;
+    const onRetry = () => {
+      this.admit();
+      if (owner && ownerFaulted(owner.fault))
+        throw new ProcessError(29, "process owner has faulted");
+    };
+    const value = readDirectoryMembership(
+      directory,
+      () => this.sampleMembershipWord(directory, self, pid, index),
+      onRetry,
+    );
+    if (value === undefined) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+    return value;
+  }
+  private sampleMembershipWord(
+    directory: SharedArrayBuffer,
+    self: ReturnType<typeof workerProcessState>,
+    pid: number,
+    index: 0 | 1,
+  ): number | undefined {
+    if (pid === 0 || pid === this.processIdentity.pid) {
+      if (!directoryMembershipEligible(self)) return undefined;
+      const own = controlLoad(self.membership, index);
+      return own !== 0 ? own : undefined;
+    }
+    const rows = directoryLogicalMembers(directory, pid);
+    for (let row = 0; row < rows.length; row++) {
+      const found = readEligibleMembershipWord(rows[row]!, self.rootPid, index);
+      if (found !== undefined) return found;
+    }
+    return undefined;
   }
   getpgid(callerPid: number, pid: number): number {
     return this.membership(callerPid, pid, 0);
