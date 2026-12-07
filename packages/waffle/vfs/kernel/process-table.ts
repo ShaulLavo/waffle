@@ -3,15 +3,19 @@ import type { RetainedDirRef, VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
 import { ROOT_CALLER, type BytePath, type CallerContext } from "../types.js";
-import { ProcessFdTable } from "./ofd.js";
+import { ProcessFdTable, type LastRefDrop } from "./ofd.js";
 import { KernelPtyManager } from "./pty.js";
+import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
 const utf8Encoder = new TextEncoder();
 const ROOT_BYTES = new Uint8Array([0x2f]);
+const DOT_BYTES = new Uint8Array([0x2e]);
 
 export interface KernelProcessState {
+  readonly contextKey: bigint;
   readonly pid: number;
+  readonly taskPid: number;
   readonly ppid: number;
   readonly incarnation: bigint;
   readonly pgid: number;
@@ -34,6 +38,7 @@ export interface KernelProcessState {
 
 export interface CreateProcessOptions {
   readonly pid: number;
+  readonly taskPid?: number;
   readonly ppid?: number;
   readonly pgid?: number;
   readonly sid?: number;
@@ -42,6 +47,15 @@ export interface CreateProcessOptions {
   readonly cmdline?: readonly string[];
   readonly exePath?: BytePath;
   readonly cttyPtyId?: number;
+  readonly cwdRef?: RetainedDirRef;
+  readonly slotTable?: SharedSlotTableWriter;
+  readonly pinRegistry?: PinWordRegistry;
+  readonly onLastRef?: (drop: LastRefDrop) => void;
+}
+
+export interface KernelProcessTableOptions {
+  readonly pinRegistry?: PinWordRegistry;
+  readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
 function cloneCaller(caller: CallerContext, pid: number): CallerContext {
@@ -90,16 +104,21 @@ export class KernelProcessTable {
   readonly sockets = new UnixSocketRegistry();
 
   private readonly processes = new Map<number, KernelProcessState>();
+  private readonly contextsByKey = new Map<bigint, KernelProcessState>();
   /**
    * Pids retired before any record existed, kept like tombstones: a successor's cleanup can
    * reach the kernel before its create-mode attach does, and that late attach must refuse.
    */
   private readonly retired = new Set<number>();
+  /** Context PIDs permanently fenced by `retireContext` (distinct from ordinary task PID reuse). */
+  private readonly retiredContexts = new Set<number>();
   /**
-   * Exits still dropping descriptors, by record: a repeated exit or a fence joins that record's
-   * release, even after its pid is reused by a new record.
+   * Exits and context retirements still dropping descriptors, by record: a repeated exit,
+   * retirement, or fence joins that record's release.
    */
   private readonly exiting = new Map<KernelProcessState, Promise<void>>();
+  /** In-flight retirements indexed by monotonic `contextKey` for joinable teardown by key. */
+  private readonly retiringByKey = new Map<bigint, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
   /** Published members per session: only these hold the session's controlling terminal. */
@@ -107,10 +126,18 @@ export class KernelProcessTable {
   private readonly livePgidCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
+  private readonly pinRegistry: PinWordRegistry | undefined;
+  private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
+  private nextContextKey = 1n;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
 
-  constructor(private readonly engine: VfsEngine) {
+  constructor(
+    private readonly engine: VfsEngine,
+    options?: KernelProcessTableOptions,
+  ) {
+    this.pinRegistry = options?.pinRegistry;
+    this.onLastRef = options?.onLastRef;
     this.ptyManager = new KernelPtyManager(
       (sid, pgid, sig) => {
         this.deliverSignalToGroup(pgid, sig, sid);
@@ -148,9 +175,18 @@ export class KernelProcessTable {
 
   private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     this.assertPidAvailable(options.pid);
+    const taskPid = options.taskPid ?? fds?.lockOwnerPid ?? options.pid;
+    if (fds && fds.lockOwnerPid !== taskPid) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `Supplied FD table lock owner ${fds.lockOwnerPid} disagrees with taskPid ${taskPid}`,
+      );
+    }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
+      contextKey: this.nextContextKey++,
       pid: options.pid,
+      taskPid,
       ppid: options.ppid ?? 0,
       incarnation: this.nextIncarnation++,
       pgid: options.pgid ?? options.pid,
@@ -160,9 +196,16 @@ export class KernelProcessTable {
       cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
       exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
       caller,
-      cwdRef: undefined,
+      cwdRef: options.cwdRef,
       cttyPtyId: options.cttyPtyId,
-      fds: fds ?? new ProcessFdTable(options.pid, this.engine.locks),
+      fds:
+        fds ??
+        new ProcessFdTable(options.pid, this.engine.locks, {
+          lockOwnerPid: taskPid,
+          slotTable: options.slotTable,
+          pinRegistry: options.pinRegistry ?? this.pinRegistry,
+          onLastRef: options.onLastRef ?? this.onLastRef,
+        }),
       threadCancels: new Map(),
       alive: true,
     };
@@ -179,17 +222,33 @@ export class KernelProcessTable {
     childPid: number,
     fds: readonly number[],
     port: number,
+    taskPid?: number,
   ): number[] {
     const parent = this.requireProcess(parentPid);
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
-    const table = parent.fds.cloneSelected(childPid, fds);
-    const child = this.createStaged(
-      { pid: childPid, ppid: parentPid, caller: parent.caller, ...this.membership(parent) },
-      table,
-    );
-    child.pendingPort = port;
-    return Array.from(fds, (_fd, index) => index);
+    const childTaskPid = taskPid ?? childPid;
+    const table = parent.fds.cloneSelected(childPid, fds, { lockOwnerPid: childTaskPid });
+    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
+    try {
+      const child = this.createStaged(
+        {
+          pid: childPid,
+          taskPid: childTaskPid,
+          ppid: parentPid,
+          caller: parent.caller,
+          cwdRef: childCwd,
+          ...this.membership(parent),
+        },
+        table,
+      );
+      child.pendingPort = port;
+      return Array.from(fds, (_fd, index) => index);
+    } catch (err) {
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
+      void table.closeAll().catch(() => {});
+      throw err;
+    }
   }
 
   /**
@@ -201,6 +260,7 @@ export class KernelProcessTable {
     mode: "adopt" | "create",
     ppid: number,
     caller: CallerContext,
+    taskPid?: number,
   ): KernelProcessState {
     const proc = this.processes.get(pid);
     if (mode === "adopt") {
@@ -209,14 +269,22 @@ export class KernelProcessTable {
     }
     this.assertUnusedPid(pid);
     const parent = this.processes.get(ppid);
-    // The child starts with its parent's live mask, as a fork child does.
+    // The child starts with its parent's live mask and working directory, as a fork child does.
     const umask = parent?.caller.umask ?? caller.umask;
-    return this.createStaged({
-      pid,
-      ppid,
-      caller: { ...caller, umask },
-      ...this.membership(parent),
-    });
+    const childCwd = parent?.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
+    try {
+      return this.createStaged({
+        pid,
+        taskPid,
+        ppid,
+        caller: { ...caller, umask },
+        cwdRef: childCwd,
+        ...this.membership(parent),
+      });
+    } catch (err) {
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
+      throw err;
+    }
   }
 
   /**
@@ -274,6 +342,11 @@ export class KernelProcessTable {
 
   getProcess(pid: number): KernelProcessState | undefined {
     const proc = this.processes.get(pid);
+    return proc?.alive ? proc : undefined;
+  }
+
+  getByContextKey(key: bigint): KernelProcessState | undefined {
+    const proc = this.contextsByKey.get(key);
     return proc?.alive ? proc : undefined;
   }
 
@@ -427,6 +500,38 @@ export class KernelProcessTable {
     }
   }
 
+  /** Change process current working directory to the directory referenced by `dirFd`. */
+  async fchdir(pid: number, dirFd: number): Promise<void> {
+    const proc = this.requireProcess(pid);
+    const entry = proc.fds.get(dirFd);
+    if (!entry || entry.ofd.isClosed) {
+      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${dirFd}`);
+    }
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
+    }
+    const file = entry.ofd.resource.file;
+    entry.ofd.pinIo();
+    let nextRef: RetainedDirRef;
+    try {
+      nextRef = await this.engine.retainDirectory(DOT_BYTES, proc.caller, {
+        mountId: file.mountId,
+        dirIno: file.inode,
+      });
+    } finally {
+      await entry.ofd.unpinIo();
+    }
+    if (!proc.alive) {
+      await this.engine.releaseRetainedDirectory(nextRef);
+      throw new VfsErrnoError(Errno.ESRCH, `Process ${pid} exited during fchdir`);
+    }
+    const prevRef = proc.cwdRef;
+    proc.cwdRef = nextRef;
+    if (prevRef) {
+      await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
+    }
+  }
+
   /** Reconstruct the current canonical absolute pathname of `pid`'s retained working directory. */
   async getcwd(pid: number): Promise<Uint8Array> {
     const proc = this.requireProcess(pid);
@@ -478,15 +583,22 @@ export class KernelProcessTable {
    * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
    * synchronously before yielding (POSIX record locks are NOT inherited).
    */
-  async forkProcess(parentPid: number, childPid: number): Promise<KernelProcessState> {
+  async forkProcess(
+    parentPid: number,
+    childPid: number,
+    taskPid?: number,
+  ): Promise<KernelProcessState> {
     const parent = this.requireProcess(parentPid);
     this.assertPidAvailable(childPid);
+    const childTaskPid = taskPid ?? childPid;
     const childCaller = cloneCaller(parent.caller, childPid);
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
-      const childFds = parent.fds.cloneForFork(childPid);
+      const childFds = parent.fds.cloneForFork(childPid, { lockOwnerPid: childTaskPid });
       const child: KernelProcessState = {
+        contextKey: this.nextContextKey++,
         pid: childPid,
+        taskPid: childTaskPid,
         ppid: parentPid,
         incarnation: this.nextIncarnation++,
         pgid: parent.pgid,
@@ -507,6 +619,67 @@ export class KernelProcessTable {
       if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
     }
+  }
+
+  /**
+   * Stage an exec successor context with a fresh `contextKey` sharing `oldPid`'s `taskPid`,
+   * cloned `cwdRef` and `caller`, and every non-`FD_CLOEXEC` descriptor across all kinds (I5).
+   */
+  stageExecSuccessor(
+    oldPid: number,
+    newPid: number,
+    opts?: { readonly slotTable?: SharedSlotTableWriter },
+  ): KernelProcessState {
+    const prev = this.requireProcess(oldPid);
+    this.assertUnusedPid(newPid);
+    this.assertPidAvailable(newPid);
+    const nextFds = prev.fds.cloneForExec(newPid, prev.taskPid, opts?.slotTable);
+    const nextCwd = prev.cwdRef ? this.engine.cloneRetainedDirectory(prev.cwdRef) : undefined;
+    try {
+      const successor = this.createStaged(
+        {
+          pid: newPid,
+          taskPid: prev.taskPid,
+          ppid: prev.ppid,
+          pgid: prev.pgid,
+          sid: prev.sid,
+          caller: prev.caller,
+          comm: prev.comm,
+          exePath: prev.exePath,
+          cttyPtyId: prev.cttyPtyId,
+          cwdRef: nextCwd,
+          slotTable: opts?.slotTable,
+        },
+        nextFds,
+      );
+      successor.cmdline = new Uint8Array(prev.cmdline);
+      return successor;
+    } catch (err) {
+      if (nextCwd) void this.engine.releaseRetainedDirectory(nextCwd).catch(() => {});
+      void nextFds.retireContext().catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Retire a superseded context (exec predecessor on commit, or staged successor on rollback):
+   * fences the old identity immediately, keeps a joinable tombstone while OFDs drain, releases
+   * `FD_CLOEXEC` POSIX record locks when retiring an active predecessor, and preserves `taskPid`'s
+   * inherited locks (I5).
+   */
+  retireContext(pid: number): Promise<void> {
+    this.retired.add(pid);
+    this.retiredContexts.add(pid);
+    const proc = this.processes.get(pid);
+    if (!proc) return Promise.resolve();
+    return this.startRelease(proc, "retire");
+  }
+
+  /** Retire or join an in-flight retirement by monotonic `contextKey`. */
+  retireContextByKey(contextKey: bigint): Promise<void> {
+    const proc = this.contextsByKey.get(contextKey);
+    if (proc) return this.retireContext(proc.pid);
+    return this.retiringByKey.get(contextKey) ?? Promise.resolve();
   }
 
   /**
@@ -540,21 +713,40 @@ export class KernelProcessTable {
    */
   exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
-    if (!proc) this.retired.add(pid);
-    if (!proc) return Promise.resolve();
-    const pending = this.exiting.get(proc);
-    if (pending || !proc.alive) return pending ?? Promise.resolve();
-    const released = this.release(proc).finally(() => this.exiting.delete(proc));
-    this.exiting.set(proc, released);
-    return released;
+    if (!proc) {
+      this.retired.add(pid);
+      return Promise.resolve();
+    }
+    return this.startRelease(proc, "exit");
   }
 
-  private async release(proc: KernelProcessState): Promise<void> {
+  /** Register the teardown promise before running synchronous release hooks so listeners join it. */
+  private startRelease(proc: KernelProcessState, mode: "exit" | "retire"): Promise<void> {
+    const pending = this.exiting.get(proc);
+    if (pending || !proc.alive) return pending ?? Promise.resolve();
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const tracked = promise.finally(() => {
+      this.exiting.delete(proc);
+      if (this.retiringByKey.get(proc.contextKey) === tracked) {
+        this.retiringByKey.delete(proc.contextKey);
+      }
+    });
+    this.exiting.set(proc, tracked);
+    this.retiringByKey.set(proc.contextKey, tracked);
+    void this.release(proc, mode).then(resolve, reject);
+    return tracked;
+  }
+
+  private async release(proc: KernelProcessState, mode: "exit" | "retire"): Promise<void> {
     const pid = proc.pid;
     proc.alive = false;
+    this.contextsByKey.delete(proc.contextKey);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
-    const detachedFds = proc.fds.detachAllForExit();
+    const detachedFds =
+      mode === "exit"
+        ? proc.fds.detachAllForExit()
+        : proc.fds.detachAllForContextRetire({ releaseCloexecLocks: !proc.staged });
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
@@ -572,9 +764,8 @@ export class KernelProcessTable {
   }
 
   async exitAll(): Promise<void> {
-    for (const pid of Array.from(this.processes.keys())) {
-      await this.exitProcess(pid);
-    }
+    const exits = Array.from(this.processes.keys(), (pid) => this.exitProcess(pid));
+    await Promise.all(exits.concat(Array.from(this.exiting.values())));
   }
 
   /** Wire `DevfsDriver` hooks for `/dev/ptmx`, `/dev/pts/<n>`, and `/dev/tty`. */
@@ -617,6 +808,7 @@ export class KernelProcessTable {
   /** Publish a fully built record: shared by create, fork and spawn. */
   private commitChild(proc: KernelProcessState): KernelProcessState {
     this.processes.set(proc.pid, proc);
+    this.contextsByKey.set(proc.contextKey, proc);
     this.incrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, 1);
     return proc;
@@ -628,8 +820,11 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
   }
 
-  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
+  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while live, referenced, or context-retired. */
   private assertPidAvailable(pid: number): void {
+    if (this.retiredContexts.has(pid)) {
+      throw new VfsErrnoError(Errno.EEXIST, `Context PID ${pid} has been retired`);
+    }
     const existing = this.processes.get(pid);
     if (existing?.alive) {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
