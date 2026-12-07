@@ -1,6 +1,6 @@
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
@@ -24,7 +24,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 function launchReservations(bounded: boolean) {
   if (!bounded) return testReservations();

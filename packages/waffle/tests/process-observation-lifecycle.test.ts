@@ -2,7 +2,7 @@ import {
   observationModule,
   awaitObservationBarrier,
 } from "./fixtures/process-observation-controls.ts";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.ts";
 import type { RuntimeWorkerRequest } from "../browser/worker.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
@@ -34,7 +34,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 async function settleDisposal(disposal: Promise<void>, expectedFailure: boolean): Promise<void> {
   try {

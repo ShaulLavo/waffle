@@ -14,7 +14,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 let runtime: Runtime | undefined;
 let tables: DescriptorTable[] = [];
 afterEach(async () => {

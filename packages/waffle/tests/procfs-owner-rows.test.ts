@@ -16,7 +16,7 @@ import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 // docs/architecture/owners.md), the test must open `/proc/<owner pid>/status` and require it to
 // equal the owner's row.
 setDefaultTimeout(30_000);
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const decoder = new TextDecoder();
 const fixtures: OwnerVfsFixture[] = [];

@@ -516,6 +516,35 @@ test("external roots cannot promise physical retirement or enter caller-fatal jo
   expect(() => s.jobCleanupReady(root, job)).toThrow(/external root/);
   expect(s.waitJob(root, job)).toMatchObject({ kind: "exited", code: 0 });
 });
+// The shared broker publishes a job's retirement status from ProcessError.errno, so the first
+// failed stop must keep errno 29 even when an external root joins the job after it.
+test("a failed stop keeps its errno and cause ahead of a later external root", async () => {
+  const failure = new Error("worker refused termination");
+  const { supervisor: s, root } = fixture({
+    launch: () => ({
+      terminate() {
+        throw failure;
+      },
+    }),
+    onError: () => {},
+  });
+  const child = s.reserveSpawn(root, spec());
+  const job = s.jobOf(child);
+  await s.start(child);
+  const external = s.createRoot({ job });
+  s.exit(child, 0);
+  s.exit(external, 0);
+  await turn();
+  await turn();
+  let thrown: unknown;
+  try {
+    s.jobCleanupReady(root, job);
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown).toMatchObject({ errno: 29, message: "process physical retirement failed" });
+  expect((thrown as Error).cause).toBe(failure);
+});
 test("CLEANUP reacquires growing guest memory before consuming the job", async () => {
   const { supervisor: s, root } = fixture();
   const pid = s.reserveSpawn(root, spec());
@@ -1295,4 +1324,64 @@ test("a page pump mirrors a shared ordinary disarm into the host job record", as
   expect(controlLoad(findDirectoryJob(f.transport.directory, job)!.lifetime)).toBe(2);
   expect(f.s.job(job)?.lifetimeState).toBe("disarmed");
   expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull();
+});
+test("the default browser broker console report lists a failed physical stop cause and redacts URL secrets", async () => {
+  const identities = new ProcessIdentityAllocator();
+  const registry = new ExecutableRegistry();
+  registry.register("fixture", { module, adapter: "fixture" });
+  const stopError = new Error(
+    "worker refused stop at https://agent:hunter2@stop.example/v1?token=s1#f1",
+  );
+  let child = 0;
+  const broker = new BrowserProcessBroker({
+    reservations: testReservations(),
+    identities,
+    table: new ProcessTable(identities),
+    registry,
+    filesystem: {
+      connect(): never {
+        throw new Error("unused");
+      },
+      revoke() {},
+      reap() {},
+      async quiesce() {},
+    },
+    launch: (context) => ({
+      terminate() {
+        if (context.pid === child) return Promise.reject(stopError);
+      },
+    }),
+  });
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const root = await broker.adoptRoot({ memory: [] });
+    const s = await broker.ready();
+    const owner = s.reserveSpawn(root, spec());
+    await s.start(owner);
+    child = s.reserveSpawn(owner, spec(true));
+    await s.start(child);
+    s.kill(owner, 9);
+    await turn();
+    await turn();
+    const report = spy.mock.calls.find(
+      (args) =>
+        args.length === 1 &&
+        typeof args[0] === "string" &&
+        args[0].includes("process physical retirement failed"),
+    )?.[0] as string | undefined;
+    expect(report).toBeDefined();
+    expect(report).toContain(
+      "caused by Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
+    );
+    const serializedCalls = spy.mock.calls.map((args) => args.map(String).join(" "));
+    expect(serializedCalls.length).toBeGreaterThan(0);
+    for (const line of serializedCalls) {
+      for (const secret of ["agent", "hunter2", "token=s1", "#f1"])
+        expect(line).not.toContain(secret);
+    }
+  } finally {
+    await broker.dispose().catch(() => {});
+    await turn();
+    spy.mockRestore();
+  }
 });

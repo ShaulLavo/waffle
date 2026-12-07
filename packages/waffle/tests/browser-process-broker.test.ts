@@ -51,7 +51,7 @@ import {
 import { revokeVfsIdentity as revokeFilesystem, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createSignalState, type SignalTransport } from "../proc/signals.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 import {
   OutcomeCell,
   claimOutcome,

@@ -321,6 +321,15 @@ test("page shutdown: a fence rejecting after the physical stop completed still f
   fence.reject(failure);
   await turn();
   expect(record.retirement).toMatchObject({ kind: "failed" });
-  expect(() => supervisor.jobRetired(job)).toThrow("process physical retirement failed");
+  let retired: unknown;
+  try {
+    supervisor.jobRetired(job);
+  } catch (error) {
+    retired = error;
+  }
+  expect(retired).toBeInstanceOf(Error);
+  expect((retired as Error).message).toBe("process physical retirement failed");
+  // The report names what failed, not only that something did.
+  expect((retired as Error).cause).toBe(failure);
   expect(errors).toContain(failure);
 });

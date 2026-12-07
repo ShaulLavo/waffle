@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime } from "../index.js";
 import { WORKSPACE_CATALOG_NAME } from "../vfs/diskfs/workspace-catalog.js";
@@ -15,7 +15,7 @@ import type { FakeIndexedDb } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testCap } from "./subprocess-caps.ts";
 
-const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
+const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness(afterEach);
 
 test.each(["unknown", "busy"])(
   "a failed %s mount leaves no directories after reopen",
