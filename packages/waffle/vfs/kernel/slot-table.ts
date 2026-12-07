@@ -235,6 +235,7 @@ export function unpinSharedSlot(pinWords: Int32Array, pinIndex: number): void {
 interface LanePinBinding {
   readonly pinWords: Int32Array;
   readonly pinIndex: number;
+  readonly byteOffset: number;
 }
 
 interface PinWaitGroup {
@@ -254,15 +255,22 @@ export class PinWordRegistry {
     if (!Number.isInteger(pinIndex) || pinIndex < 0 || pinIndex >= pinWords.length) {
       throw new RangeError(`Pin word index ${pinIndex} out of bounds`);
     }
-    const binding: LanePinBinding = { pinWords, pinIndex };
+    if (this.lanes.has(laneId)) {
+      throw new RangeError(`Pin word lane ${laneId} is already registered`);
+    }
+    const byteOffset = pinWords.byteOffset + pinIndex * Int32Array.BYTES_PER_ELEMENT;
+    for (const existing of this.lanes.values()) {
+      if (existing.pinWords.buffer === pinWords.buffer && existing.byteOffset === byteOffset) {
+        throw new RangeError(`Pin word at byte offset ${byteOffset} is already registered`);
+      }
+    }
+    const binding: LanePinBinding = { pinWords, pinIndex, byteOffset };
     this.lanes.set(laneId, binding);
     let active = true;
     return () => {
-      if (!active) return;
+      if (!active || this.lanes.get(laneId) !== binding) return;
       active = false;
-      if (this.lanes.get(laneId) === binding) {
-        this.lanes.delete(laneId);
-      }
+      this.lanes.delete(laneId);
       const prev = Atomics.exchange(pinWords, pinIndex, 0);
       if (prev !== 0) {
         this.notifyReleased(prev);

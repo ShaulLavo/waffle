@@ -25,6 +25,7 @@ import {
   SharedSlotTableWriter,
   SlotAccess,
   SlotKind,
+  createKernelPipe,
   pinSharedSlot,
   readSharedSlot,
   rightsToSlotAccess,
@@ -184,6 +185,44 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       descriptionId: killedOfd.id,
       slotDescId: killedOfd.slotDescId,
     });
+
+    // Duplicate live lane ID or backing pin-word address must be rejected without losing active pins.
+    const dupPinWords = makePinBuffer(2);
+    const liveUnreg = pinRegistry.register(42, dupPinWords, 0);
+    const liveOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 99, direction: "write" });
+    const liveFd = tableP.install(liveOfd);
+    expect(
+      pinSharedSlot(slotsP.cells, liveFd, dupPinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+    ).toBeDefined();
+    expect(() => pinRegistry.register(42, dupPinWords, 1)).toThrow(RangeError);
+    expect(() => pinRegistry.register(43, dupPinWords, 0)).toThrow(RangeError);
+    expect(pinRegistry.isPinned(liveOfd.slotDescId)).toBe(true);
+    unpinSharedSlot(dupPinWords, 0);
+    liveUnreg();
+    // Re-registering after unregister succeeds cleanly and a stale unregister cannot clear it.
+    const nextUnreg = pinRegistry.register(42, dupPinWords, 0);
+    Atomics.store(dupPinWords, 0, liveOfd.slotDescId);
+    liveUnreg();
+    expect(Atomics.load(dupPinWords, 0)).toBe(liveOfd.slotDescId);
+    expect(pinRegistry.isPinned(liveOfd.slotDescId)).toBe(true);
+    nextUnreg();
+    await tableP.close(liveFd);
+
+    // Kernel-only pipe/socket variants stay out of direct-plane resolution (SlotKind.VFS),
+    // preventing a pinned write end from hitting premature EOF on kernel close.
+    const { read: kRead, write: kWrite } = createKernelPipe();
+    const kWriteOfd = new CanonicalOfd({ kind: "pipe", end: kWrite });
+    const kReadOfd = new CanonicalOfd({ kind: "pipe", end: kRead });
+    const kWriteFd = tableP.install(kWriteOfd);
+    const kReadFd = tableP.install(kReadOfd);
+    expect(readSharedSlot(slotsP.cells, kWriteFd)?.kind).toBe(SlotKind.VFS);
+    expect(
+      pinSharedSlot(slotsP.cells, kWriteFd, dupPinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+    ).toBeUndefined();
+    expect(Atomics.load(dupPinWords, 0)).toBe(0);
+    await tableP.close(kWriteFd);
+    expect(await kRead.read(new Uint8Array(16))).toBe(0);
+    await tableP.close(kReadFd);
   });
 
   test("I2: slot access bits reject read-only writes and rights narrowing bumps SLOT_GEN", async () => {
@@ -294,6 +333,16 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(readSharedSlot(childSlots.cells, fdMaster)?.endpointId).toBe(12);
     expect(readSharedSlot(childSlots.cells, fdSock)?.endpointId).toBe(505);
 
+    // Shared status flags (`O_NONBLOCK`) stay coherent across inherited slot tables in both directions.
+    const childSockBefore = readSharedSlot(childSlots.cells, fdSock)!;
+    expect(childSockBefore.nonBlock).toBe(false);
+    parent.setStatusFlags(fdSock, STATUS_FLAG_NONBLOCK);
+    const childSockAfter = readSharedSlot(childSlots.cells, fdSock)!;
+    expect(childSockAfter.nonBlock).toBe(true);
+    expect(childSockAfter.generation).toBeGreaterThan(childSockBefore.generation);
+    child.setStatusFlags(fdSock, 0);
+    expect(readSharedSlot(parentSlots.cells, fdSock)!.nonBlock).toBe(false);
+
     // Closing parent's descriptors must NOT fire onLastRef while child retains them.
     await parent.close(fdMaster);
     await parent.close(fdSlave);
@@ -380,8 +429,15 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         start: 0n,
         length: 64n,
       });
+      await clientA.fcntlLock(fdCloexec, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 64n,
+      });
 
       const fdB = await clientB.open("/task-lock.txt", { access: "readwrite" });
+      const fdBCloexec = await clientB.open("/cloexec-only.txt", { access: "readwrite" });
       const conflictBeforeExec = await clientB.fcntlGetLock(fdB, {
         style: "posix",
         type: "exclusive",
@@ -390,6 +446,40 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       });
       expect(conflictBeforeExec).toBeDefined();
       expect(conflictBeforeExec!.pid).toBe(100);
+      expect(
+        (
+          await clientB.fcntlGetLock(fdBCloexec, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 64n,
+          })
+        )?.pid,
+      ).toBe(100);
+
+      // Rolling back a staged exec successor must NOT release either inherited or CLOEXEC locks!
+      env.processTable.stageExecSuccessor(7, 80);
+      await env.processTable.retireContext(80);
+      expect(
+        (
+          await clientB.fcntlGetLock(fdB, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 64n,
+          })
+        )?.pid,
+      ).toBe(100);
+      expect(
+        (
+          await clientB.fcntlGetLock(fdBCloexec, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 64n,
+          })
+        )?.pid,
+      ).toBe(100);
 
       // Stage exec successor Context A2 sharing taskPid=100 with a fresh contextKey.
       const ctxA2 = env.processTable.stageExecSuccessor(7, 8, { slotTable: slotsA2 });
@@ -404,13 +494,30 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
       env.processTable.publishProcess(8);
 
-      // Retire predecessor Context A: must drop A's descriptors WITHOUT releasing taskPid=100's lock!
+      // Retire predecessor Context A on exec commit: releases FD_CLOEXEC locks while preserving
+      // inherited descriptors' taskPid=100 record locks!
       await env.processTable.retireContext(7);
       expect(env.processTable.getProcess(7)).toBeUndefined();
       expect(env.processTable.getByContextKey(ctxA.contextKey)).toBeUndefined();
       expect(readSharedSlot(slotsA.cells, fdLock)).toBeUndefined();
       expect(sockCloexecOfd.isClosed).toBe(true);
       expect(ttyOfd.isClosed).toBe(false);
+
+      // CLOEXEC lock was released on exec commit; rival can now acquire it immediately.
+      expect(
+        await clientB.fcntlGetLock(fdBCloexec, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 64n,
+        }),
+      ).toBeUndefined();
+      await clientB.fcntlLock(fdBCloexec, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 64n,
+      });
 
       const conflictAfterRetire = await clientB.fcntlGetLock(fdB, {
         style: "posix",
@@ -432,6 +539,72 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         length: 64n,
       });
       expect(conflictAfterExit).toBeUndefined();
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  test("retireContext fences immediately, stays joinable across repeated retireContext/exitAll, and blocks ensureProcess recreation", async () => {
+    const pinRegistry = new PinWordRegistry();
+    const drops: LastRefDrop[] = [];
+    const env = await createKernelEnv({
+      pinRegistry,
+      onLastRef: (drop) => drops.push(drop),
+    });
+    try {
+      const slots = makeSlotTable(16);
+      const pinWords = makePinBuffer(2);
+      const unregister = pinRegistry.register(70, pinWords, 0);
+      const parent = env.processTable.createProcess({ pid: 70, taskPid: 700 });
+      const child = env.processTable.createProcess({
+        pid: 71,
+        taskPid: 701,
+        ppid: 70,
+        pgid: parent.pgid,
+        sid: parent.sid,
+        slotTable: slots,
+      });
+      const pipeOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 303, direction: "write" });
+      const pipeFd = child.fds.install(pipeOfd);
+      expect(
+        pinSharedSlot(slots.cells, pipeFd, pinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+      ).toBeDefined();
+
+      let retire1Done = false;
+      let retire2Done = false;
+      let exitAllDone = false;
+      const retire1 = env.processTable.retireContext(71).then(() => {
+        retire1Done = true;
+      });
+      // Immediately fenced: lookup hides it and ensureProcess must refuse to recreate the non-leader PID.
+      expect(env.processTable.getProcess(71)).toBeUndefined();
+      expect(env.processTable.getByContextKey(child.contextKey)).toBeUndefined();
+      expect(() =>
+        env.processTable.ensureProcess({ pid: 71, uid: 0, gid: 0, umask: 0o022 }),
+      ).toThrow(VfsErrnoError);
+
+      // Second retireContext and exitAll must BOTH join the in-flight pin-blocked teardown.
+      const retire2 = env.processTable.retireContext(71).then(() => {
+        retire2Done = true;
+      });
+      const exitAllPromise = env.processTable.exitAll().then(() => {
+        exitAllDone = true;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(retire1Done).toBe(false);
+      expect(retire2Done).toBe(false);
+      expect(exitAllDone).toBe(false);
+      expect(drops).toHaveLength(0);
+
+      unpinSharedSlot(pinWords, 0);
+      await Promise.all([retire1, retire2, exitAllPromise]);
+      expect(retire1Done).toBe(true);
+      expect(retire2Done).toBe(true);
+      expect(exitAllDone).toBe(true);
+      expect(drops).toHaveLength(1);
+      expect(drops[0]?.endpointId).toBe(303);
+      unregister();
     } finally {
       await env.dispose();
     }
@@ -478,17 +651,35 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       await env.processTable.fchdir(50, dirFd);
       expect(dec.decode(await env.processTable.getcwd(50))).toBe("/workspace/nested");
 
-      // Both spawnProcess and claimSpawned("create") inherit parent's cwdRef.
-      env.processTable.spawnProcess(50, 51, [regFd], 1);
+      // Both spawnProcess and claimSpawned("create") inherit parent's cwdRef and propagate explicit taskPid.
+      env.processTable.spawnProcess(50, 51, [regFd], 1, 501);
       expect(dec.decode(await env.processTable.getcwd(51))).toBe("/workspace/nested");
 
-      env.processTable.claimSpawned(52, "create", 50, {
-        pid: 52,
-        uid: 0,
-        gid: 0,
-        umask: 0o022,
-      });
+      const child52Caller: CallerContext = { pid: 52, uid: 0, gid: 0, umask: 0o022 };
+      env.processTable.claimSpawned(52, "create", 50, child52Caller, 502);
       expect(dec.decode(await env.processTable.getcwd(52))).toBe("/workspace/nested");
+
+      // Live F_GETLK on spawned children reports explicit taskPid (501), not VFS context PID (51).
+      const child51Client = env.attachClient({ pid: 51, uid: 0, gid: 0, umask: 0o022 });
+      const child52Client = env.attachClient(child52Caller);
+      await child51Client.fcntlLock(0, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 32n,
+      });
+      const child52Fd = await child52Client.open("/workspace/nested/note.txt", {
+        access: "readwrite",
+      });
+      const lockConflict = await child52Client.fcntlGetLock(child52Fd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 32n,
+      });
+      expect(lockConflict?.pid).toBe(501);
+      await child51Client.closeFd(0);
+      await child52Client.closeFd(child52Fd);
 
       // Changing parent cwd afterwards does not disturb inherited child cwdRefs.
       await env.processTable.chdir(50, "/");
@@ -517,6 +708,16 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(copiedEntry.fd).toBe(10);
       expect(copiedEntry.cloexec).toBe(false);
       expect(readSharedSlot(parentSlots.cells, 10)?.descId).toBe(clearedEntry.ofd.slotDescId);
+
+      // Shared VFS O_APPEND / O_NONBLOCK updates propagate to inherited child slot tables.
+      const vfsChildSlots = makeSlotTable(32);
+      const vfsChildFds = parent.fds.cloneForFork(53, { slotTable: vfsChildSlots });
+      expect(readSharedSlot(vfsChildSlots.cells, regFd)?.append).toBe(false);
+      parent.fds.setStatusFlags(regFd, STATUS_FLAG_APPEND | STATUS_FLAG_NONBLOCK);
+      const vfsChildSnap = readSharedSlot(vfsChildSlots.cells, regFd)!;
+      expect(vfsChildSnap.append).toBe(true);
+      expect(vfsChildSnap.nonBlock).toBe(true);
+      await vfsChildFds.closeAll();
     } finally {
       await env.dispose();
     }

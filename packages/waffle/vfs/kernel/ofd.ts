@@ -284,8 +284,10 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         accessMask: accessMaskForVfs(resource.file.access),
       };
     case "pipe":
+      // Kernel-lane-only pipe end: keep out of direct-plane resolution so its immediate
+      // close-wakeup path cannot race with direct-plane hazard-pointer pins (I1/I3).
       return {
-        kind: SlotKind.PIPE,
+        kind: SlotKind.VFS,
         endpointId: 0,
         append: false,
         accessMask: accessMaskForDirection(resource.end.role),
@@ -298,9 +300,10 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         accessMask: accessMaskForDirection(resource.direction),
       };
     case "socket":
+      // Kernel-lane-only Unix socket: keep out of direct-plane resolution (I1/I3).
       return {
-        kind: SlotKind.SOCKET,
-        endpointId: Number(resource.socket.socketId & 0xffffffffn),
+        kind: SlotKind.VFS,
+        endpointId: 0,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
       };
@@ -348,6 +351,7 @@ export class CanonicalOfd {
   private onLastRef: ((drop: LastRefDrop) => void) | undefined;
   private ioPinsZeroResolvers: (() => void)[] = [];
   private directPlaneClosePromise: Promise<void> | undefined;
+  private readonly boundTables = new Map<ProcessFdTable, number>();
 
   constructor(resource: CanonicalOfdResource, options?: CanonicalOfdOptions) {
     this.resource = resource;
@@ -367,6 +371,30 @@ export class CanonicalOfd {
   ): void {
     if (!this.pinRegistry && pinRegistry) this.pinRegistry = pinRegistry;
     if (!this.onLastRef && onLastRef) this.onLastRef = onLastRef;
+  }
+
+  /** Track a slot-table-backed descriptor entry referencing this OFD for shared flag updates. */
+  bindSlotTable(table: ProcessFdTable): void {
+    if (!table.slotTable) return;
+    this.boundTables.set(table, (this.boundTables.get(table) ?? 0) + 1);
+  }
+
+  /** Untrack a slot-table-backed descriptor entry when closed, replaced, or detached. */
+  unbindSlotTable(table: ProcessFdTable): void {
+    const count = this.boundTables.get(table);
+    if (count === undefined) return;
+    if (count <= 1) {
+      this.boundTables.delete(table);
+      return;
+    }
+    this.boundTables.set(table, count - 1);
+  }
+
+  /** Republish every shared slot referencing this OFD across all bound context tables. */
+  syncBoundSlotTables(): void {
+    for (const table of this.boundTables.keys()) {
+      table.syncAllSlotsForOfd(this);
+    }
   }
 
   get refCount(): number {
@@ -643,6 +671,7 @@ export class ProcessFdTable {
           rights: options?.rights ?? FD_RIGHTS_ALL,
         };
         this.entries.set(fd, entry);
+        ofd.bindSlotTable(this);
         this.syncSlot(entry);
         return fd;
       },
@@ -731,6 +760,8 @@ export class ProcessFdTable {
       rights: options?.rights ?? FD_RIGHTS_ALL,
     };
     this.entries.set(targetFd, next);
+    if (prev) prev.ofd.unbindSlotTable(this);
+    ofd.bindSlotTable(this);
     this.syncSlot(next);
     if (prev) {
       await this.releaseEntry(prev);
@@ -816,7 +847,7 @@ export class ProcessFdTable {
     if (ofd.resource.kind === "vfs") {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
     }
-    this.syncAllSlotsForOfd(ofd);
+    ofd.syncBoundSlotTables();
   }
 
   /** Retain OFDs and their attenuated rights for `SCM_RIGHTS` sendmsg before enqueueing. */
@@ -955,6 +986,7 @@ export class ProcessFdTable {
         rights: entry.rights,
       };
       child.entries.set(fd, cloned);
+      entry.ofd.bindSlotTable(child);
       child.syncSlot(cloned);
     });
     return child;
@@ -965,6 +997,7 @@ export class ProcessFdTable {
     const detached = Array.from(this.entries.values()).filter((entry) => entry.cloexec);
     for (const entry of detached) {
       this.entries.delete(entry.fd);
+      entry.ofd.unbindSlotTable(this);
       this.slotTable?.clearSlot(entry.fd);
     }
     return detached;
@@ -990,6 +1023,7 @@ export class ProcessFdTable {
     const entry = this.entries.get(fd);
     if (!entry) throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
     this.entries.delete(fd);
+    entry.ofd.unbindSlotTable(this);
     this.slotTable?.clearSlot(fd);
     await this.releaseEntry(entry);
   }
@@ -1001,29 +1035,42 @@ export class ProcessFdTable {
     this.entries.clear();
     this.reserved.clear();
     this.slotTable?.clearAll();
+    for (const entry of all) {
+      entry.ofd.unbindSlotTable(this);
+    }
     this.locks?.releaseAllForProcess(this.lockOwnerPid);
     return all;
   }
 
   /**
    * Synchronously detach all descriptors when retiring a superseded context (e.g. exec predecessor).
-   * Cancels pending lock waiters for detached slots without releasing the task's POSIX record locks (I5).
+   * Cancels pending lock waiters for all detached slots; when `releaseCloexecLocks` is set (exec
+   * commit), releases POSIX record locks for `FD_CLOEXEC` descriptors while preserving locks held
+   * through inherited descriptors (I5).
    */
-  detachAllForContextRetire(): ProcessFdEntry[] {
+  detachAllForContextRetire(options?: {
+    readonly releaseCloexecLocks?: boolean;
+  }): ProcessFdEntry[] {
     this.exited = true;
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
     this.slotTable?.clearAll();
     for (const entry of all) {
+      entry.ofd.unbindSlotTable(this);
       this.cancelWaitersForEntry(entry);
+    }
+    if (options?.releaseCloexecLocks) {
+      for (const entry of all) {
+        if (entry.cloexec) this.releasePosixLocksForEntry(entry);
+      }
     }
     return all;
   }
 
-  /** Retire this context without releasing task-owned POSIX record locks (I5). */
-  async retireContext(): Promise<void> {
-    const all = this.detachAllForContextRetire();
+  /** Retire this context without releasing task-owned POSIX record locks on inherited descriptors (I5). */
+  async retireContext(options?: { readonly releaseCloexecLocks?: boolean }): Promise<void> {
+    const all = this.detachAllForContextRetire(options);
     for (const entry of all) {
       await entry.ofd.drop();
     }
@@ -1034,6 +1081,14 @@ export class ProcessFdTable {
     const all = this.detachAllForExit();
     for (const entry of all) {
       await entry.ofd.drop();
+    }
+  }
+
+  /** Republish every slot in this table that references `ofd` after shared status flags change. */
+  syncAllSlotsForOfd(ofd: CanonicalOfd): void {
+    if (!this.slotTable) return;
+    for (const entry of this.entries.values()) {
+      if (entry.ofd === ofd) this.syncSlot(entry);
     }
   }
 
@@ -1049,13 +1104,6 @@ export class ProcessFdTable {
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       endpointId: meta.endpointId,
     });
-  }
-
-  private syncAllSlotsForOfd(ofd: CanonicalOfd): void {
-    if (!this.slotTable) return;
-    for (const entry of this.entries.values()) {
-      if (entry.ofd === ofd) this.syncSlot(entry);
-    }
   }
 
   private findFreeFd(minFd: number): number {

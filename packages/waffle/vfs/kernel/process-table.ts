@@ -212,16 +212,19 @@ export class KernelProcessTable {
     childPid: number,
     fds: readonly number[],
     port: number,
+    taskPid?: number,
   ): number[] {
     const parent = this.requireProcess(parentPid);
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
-    const table = parent.fds.cloneSelected(childPid, fds);
+    const childTaskPid = taskPid ?? childPid;
+    const table = parent.fds.cloneSelected(childPid, fds, { lockOwnerPid: childTaskPid });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
       const child = this.createStaged(
         {
           pid: childPid,
+          taskPid: childTaskPid,
           ppid: parentPid,
           caller: parent.caller,
           cwdRef: childCwd,
@@ -247,6 +250,7 @@ export class KernelProcessTable {
     mode: "adopt" | "create",
     ppid: number,
     caller: CallerContext,
+    taskPid?: number,
   ): KernelProcessState {
     const proc = this.processes.get(pid);
     if (mode === "adopt") {
@@ -261,6 +265,7 @@ export class KernelProcessTable {
     try {
       return this.createStaged({
         pid,
+        taskPid,
         ppid,
         caller: { ...caller, umask },
         cwdRef: childCwd,
@@ -568,17 +573,22 @@ export class KernelProcessTable {
    * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
    * synchronously before yielding (POSIX record locks are NOT inherited).
    */
-  async forkProcess(parentPid: number, childPid: number): Promise<KernelProcessState> {
+  async forkProcess(
+    parentPid: number,
+    childPid: number,
+    taskPid?: number,
+  ): Promise<KernelProcessState> {
     const parent = this.requireProcess(parentPid);
     this.assertPidAvailable(childPid);
+    const childTaskPid = taskPid ?? childPid;
     const childCaller = cloneCaller(parent.caller, childPid);
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
-      const childFds = parent.fds.cloneForFork(childPid);
+      const childFds = parent.fds.cloneForFork(childPid, { lockOwnerPid: childTaskPid });
       const child: KernelProcessState = {
         contextKey: this.nextContextKey++,
         pid: childPid,
-        taskPid: childPid,
+        taskPid: childTaskPid,
         ppid: parentPid,
         incarnation: this.nextIncarnation++,
         pgid: parent.pgid,
@@ -641,12 +651,17 @@ export class KernelProcessTable {
   }
 
   /**
-   * Retire a superseded context (such as an exec predecessor): releases `cwdRef` and drops all
-   * OFDs while preserving `taskPid`'s POSIX record locks (I5), removing the context from lookup maps.
+   * Retire a superseded context (exec predecessor on commit, or staged successor on rollback):
+   * fences the old identity immediately, keeps a joinable tombstone while OFDs drain, releases
+   * `FD_CLOEXEC` POSIX record locks when retiring an active predecessor, and preserves `taskPid`'s
+   * inherited locks (I5).
    */
   retireContext(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
-    if (!proc) return Promise.resolve();
+    if (!proc) {
+      this.retired.add(pid);
+      return Promise.resolve();
+    }
     const pending = this.exiting.get(proc);
     if (pending || !proc.alive) return pending ?? Promise.resolve();
     const released = this.release(proc, "retire").finally(() => this.exiting.delete(proc));
@@ -698,11 +713,13 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.contextsByKey.delete(proc.contextKey);
-    if (mode === "retire") this.processes.delete(pid);
+    if (mode === "retire") this.retired.add(pid);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const detachedFds =
-      mode === "exit" ? proc.fds.detachAllForExit() : proc.fds.detachAllForContextRetire();
+      mode === "exit"
+        ? proc.fds.detachAllForExit()
+        : proc.fds.detachAllForContextRetire({ releaseCloexecLocks: !proc.staged });
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
@@ -720,9 +737,8 @@ export class KernelProcessTable {
   }
 
   async exitAll(): Promise<void> {
-    for (const pid of Array.from(this.processes.keys())) {
-      await this.exitProcess(pid);
-    }
+    const exits = Array.from(this.processes.keys(), (pid) => this.exitProcess(pid));
+    await Promise.all(exits.concat(Array.from(this.exiting.values())));
   }
 
   /** Wire `DevfsDriver` hooks for `/dev/ptmx`, `/dev/pts/<n>`, and `/dev/tty`. */
