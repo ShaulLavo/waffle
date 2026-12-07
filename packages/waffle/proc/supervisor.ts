@@ -598,8 +598,8 @@ export class ProcessSupervisor {
     const processKind = checkedProcessKind(spec.processKind);
     if (!admitted && reservation.processIdentity !== undefined)
       throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity");
-    if (!admitted && spec.fileActions?.length)
-      throw new ProcessError(ProcessErrno.NOTSUP, "spawn fileActions require owner staging");
+    if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
+      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
     const capturedIdentity = admitted
       ? this.admittedIdentity(parentPid, spec, reservation)
       : undefined;

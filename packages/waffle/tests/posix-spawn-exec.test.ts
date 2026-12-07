@@ -61,6 +61,8 @@ import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { PipeController, pipeSharedHandle } from "../proc/pipes.js";
 import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
+import { ProcessTable } from "../proc/table.js";
 import {
   SignalDisposition,
   SignalMaskHow,
@@ -99,6 +101,8 @@ import { LANE_TOTAL_BYTES, MAX_SPAWN_FDS, WORD_OWNER_EPOCH } from "../vfs/transp
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext, type ExecutableCwdContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
+import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
+import { FilesystemError } from "../core/filesystem.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -4105,5 +4109,71 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
     } finally {
       await h.dispose();
     }
+  });
+
+  test("non-owner ProcessSupervisor rejects exactDescriptors without fileActions with ENOTSUP", () => {
+    const identities = new ProcessIdentityAllocator();
+    const table = new ProcessTable(identities);
+    const registry = new ExecutableRegistry();
+    const supervisor = new ProcessSupervisor({
+      table,
+      registry,
+      launch: () => ({ terminate() {} }),
+    });
+    const descriptors = new DescriptorTable();
+    const s0 = makeDummyStream("in");
+    descriptors.inherit(0, {
+      resource: s0,
+      description: new OpenDescription(s0),
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: 0n,
+    });
+    const rootPid = supervisor.createRoot({
+      descriptors,
+      cwd: "/",
+    });
+    let caught: unknown;
+    try {
+      supervisor.spawn(rootPid, {
+        executable: "/bin/true",
+        argv: ["/bin/true"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        exactDescriptors: true,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessError);
+    expect((caught as ProcessError).errno).toBe(ProcessErrno.NOTSUP);
+    descriptors.dispose();
+  });
+
+  test("VfsWasiFileSystem.isRootDirectory handles attenuated root handles lacking FD_RIGHT_STAT without throwing EACCES", () => {
+    const fakeClient = {
+      view: { sab: makeLaneSab(1) },
+      openSync() {
+        return 3;
+      },
+      readSlot() {
+        return undefined;
+      },
+      fstatSync() {
+        throw new FilesystemError(EACCES, "no stat right");
+      },
+      statSync() {
+        throw new FilesystemError(EACCES, "no stat right");
+      },
+      closeFdSync() {},
+    };
+    const adapter = new VfsWasiFileSystem(fakeClient as never);
+    const rootPreopen = adapter.preopen("/");
+    const adoptedRoot = adapter.adoptKernelFd(4, "directory");
+    // Exact cached "/" preopen matches without calling stat().
+    expect(adapter.isRootDirectory(rootPreopen)).toBe(true);
+    // Adopted directory whose rights lack FD_RIGHT_STAT returns false conservatively instead of throwing EACCES.
+    expect(adapter.isRootDirectory(adoptedRoot)).toBe(false);
   });
 });

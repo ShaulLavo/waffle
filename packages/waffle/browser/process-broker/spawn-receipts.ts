@@ -778,10 +778,18 @@ export class SpawnReceipts {
     entry.transport = undefined;
   }
 
+  private forgetReceived(root: number, pid: number): void {
+    const pids = this.receivedByRoot.get(root);
+    if (!pids) return;
+    pids.delete(pid);
+    if (pids.size === 0) this.receivedByRoot.delete(root);
+  }
+
   private settleStamp(entry: Received): void {
     if (entry.released) return;
     entry.released = true;
     releaseDirectoryStampUnit(entry.payload.stamp);
+    this.forgetReceived(entry.payload.root, entry.pid);
   }
 
   private untrack(entry: Received): void {
@@ -790,6 +798,7 @@ export class SpawnReceipts {
 
   private markSettledAndUntrack(entry: Received): void {
     entry.released = true;
+    this.forgetReceived(entry.payload.root, entry.pid);
     this.untrack(entry);
   }
 

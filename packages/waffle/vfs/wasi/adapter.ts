@@ -249,16 +249,17 @@ export class VfsWasiFileSystem implements FileSystem {
    * `STAT("/")` so worker bootstrap never opens a second root kernel descriptor.
    */
   isRootDirectory(handle: FileHandle): boolean {
-    const st = this.stat(handle);
-    if (st.kind !== "directory") return false;
     const cachedRoot = this.preopens.get("/");
-    if (cachedRoot !== undefined && this.handles.has(cachedRoot)) {
-      if (handle === cachedRoot) return true;
-      const rootSt = this.stat(cachedRoot);
-      return st.ino === rootSt.ino && st.dev === rootSt.dev;
+    if (cachedRoot !== undefined && this.handles.has(cachedRoot) && handle === cachedRoot) {
+      return true;
     }
     try {
-      const rootSt = pathStatToFileStat(this.client.statSync(encodePathBytes("/")));
+      const st = this.stat(handle);
+      if (st.kind !== "directory") return false;
+      const rootSt =
+        cachedRoot !== undefined && this.handles.has(cachedRoot)
+          ? this.stat(cachedRoot)
+          : pathStatToFileStat(this.client.statSync(encodePathBytes("/")));
       return st.ino === rootSt.ino && st.dev === rootSt.dev;
     } catch {
       return false;
