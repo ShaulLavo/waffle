@@ -19,7 +19,8 @@ const workflow = record(
 const jobs = record(workflow.jobs);
 const core = record(jobs.core);
 const programsJob = record(jobs.programs);
-const browserJob = record(jobs.browser);
+const browserParallelJob = record(jobs["browser-parallel"]);
+const browserWebkitJob = record(jobs["browser-webkit"]);
 const gate = record(jobs.gate);
 const relayServer = record(jobs["relay-server"]);
 const sharedArtifacts = record(jobs.artifacts);
@@ -27,13 +28,15 @@ const packageTestsStepName = "Run package tests";
 if (!Array.isArray(sharedArtifacts.steps)) throw new Error("expected artifacts steps");
 if (!Array.isArray(core.steps)) throw new Error("expected core steps");
 if (!Array.isArray(programsJob.steps)) throw new Error("expected programs steps");
-if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
+if (!Array.isArray(browserParallelJob.steps)) throw new Error("expected browser-parallel steps");
+if (!Array.isArray(browserWebkitJob.steps)) throw new Error("expected browser-webkit steps");
 if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");
 const artifactSteps = sharedArtifacts.steps.map(record);
 const coreSteps = core.steps.map(record);
 const programsSteps = programsJob.steps.map(record);
-const browserSteps = browserJob.steps.map(record);
+const browserParallelSteps = browserParallelJob.steps.map(record);
+const browserWebkitSteps = browserWebkitJob.steps.map(record);
 const serverSteps = relayServer.steps.map(record);
 const gateSteps = gate.steps.map(record);
 const paths = artifactSteps.find((step) => step.id === "paths");
@@ -55,30 +58,52 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core, programs, browser and relay-server in parallel after shared artifacts, behind one Complete CI gate", () => {
+test("CI runs core, programs, browser shards and relay-server in parallel after shared artifacts, behind one Complete CI gate", () => {
   expect(Object.keys(jobs)).toEqual([
     "artifacts",
     "core",
     "programs",
-    "browser",
+    "browser-parallel",
+    "browser-webkit",
     "relay-server",
     "gate",
   ]);
-  for (const job of [sharedArtifacts, core, programsJob, browserJob, relayServer, gate])
+  for (const job of [
+    sharedArtifacts,
+    core,
+    programsJob,
+    browserParallelJob,
+    browserWebkitJob,
+    relayServer,
+    gate,
+  ])
     expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(sharedArtifacts.needs).toBeUndefined();
   expect(core.needs).toBe("artifacts");
   expect(programsJob.needs).toBe("artifacts");
-  expect(browserJob.needs).toBe("artifacts");
+  expect(browserParallelJob.needs).toBe("artifacts");
+  expect(browserWebkitJob.needs).toBe("artifacts");
   expect(relayServer.needs).toBe("artifacts");
   expect(gate.name).toBe("Complete CI gate");
-  expect(gate.needs).toEqual(["artifacts", "core", "programs", "browser", "relay-server"]);
+  expect(gate.needs).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+  ]);
   expect(gate.if).toBe("always()");
   const readyGuard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
   expect(sharedArtifacts.if).toBe(readyGuard);
   expect(core.if).toBe(readyGuard);
   expect(programsJob.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.any_program == 'true'`);
-  expect(browserJob.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.runtime_prep == 'true'`);
+  expect(browserParallelJob.if).toBe(
+    `(${readyGuard}) && needs.artifacts.outputs.browser_or_git == 'true'`,
+  );
+  expect(browserWebkitJob.if).toBe(
+    `(${readyGuard}) && needs.artifacts.outputs.libc_or_browser == 'true'`,
+  );
   expect(relayServer.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.relay_server == 'true'`);
   expect(gateSteps[0]?.name).toBe("Require a ready PR");
   expect(gateSteps[0]?.if).toBe(
@@ -96,7 +121,7 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
     LIBC: "false",
     GIT_BROWSER: "false",
     LIBC_OR_BROWSER: "false",
-    RUNTIME_PREP: "false",
+    BROWSER_OR_GIT: "false",
     NEED_BROWSER_WASI_SDK: "false",
     PROGRAMS_SELECTED: "false",
     COREUTILS: "false",
@@ -128,37 +153,35 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
         SELECTION_VALID: "true",
         CORE: "success",
         PROGRAMS: "success",
-        BROWSER: "success",
+        BROWSER_PARALLEL: "success",
+        BROWSER_WEBKIT: "success",
         RELAY_SERVER: "success",
         ...baseFlags,
         ...overrides,
       },
     }).exitCode;
-  // Valid routes: full run, docs-only, gh-only, Git-only, relay-only.
+  const allSkippedJobs = {
+    PROGRAMS: "skipped",
+    BROWSER_PARALLEL: "skipped",
+    BROWSER_WEBKIT: "skipped",
+    RELAY_SERVER: "skipped",
+  };
+  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, relay-only.
   expect(runGate({})).toBe(0);
-  expect(
-    runGate({ PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped" }, allFalseFlags),
-  ).toBe(0);
+  expect(runGate(allSkippedJobs, allFalseFlags)).toBe(0);
   expect(
     runGate(
-      {
-        PROGRAMS: "success",
-        BROWSER: "skipped",
-        RELAY_SERVER: "skipped",
-        GH: "true",
-        ANY_PROGRAM: "true",
-      },
+      { ...allSkippedJobs, PROGRAMS: "success", GH: "true", ANY_PROGRAM: "true" },
       allFalseFlags,
     ),
   ).toBe(0);
   expect(
     runGate(
       {
-        PROGRAMS: "skipped",
-        BROWSER: "success",
-        RELAY_SERVER: "skipped",
+        ...allSkippedJobs,
+        BROWSER_PARALLEL: "success",
         GIT_BROWSER: "true",
-        RUNTIME_PREP: "true",
+        BROWSER_OR_GIT: "true",
       },
       allFalseFlags,
     ),
@@ -166,8 +189,19 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   expect(
     runGate(
       {
-        PROGRAMS: "skipped",
-        BROWSER: "skipped",
+        ...allSkippedJobs,
+        BROWSER_WEBKIT: "success",
+        LIBC: "true",
+        LIBC_OR_BROWSER: "true",
+        NEED_BROWSER_WASI_SDK: "true",
+      },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  expect(
+    runGate(
+      {
+        ...allSkippedJobs,
         RELAY_SERVER: "success",
         RELAY: "true",
         RELAY_SERVER_SELECTED: "true",
@@ -185,44 +219,25 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   for (const leaf of ["GH", "COREUTILS", "LIBC", "NETWORK", "RELAY", "NEED_WASI_SDK"])
     for (const bad of ["", "maybe"]) expect(runGate({ [leaf]: bad }), `${leaf}=${bad}`).toBe(1);
   expect(
-    runGate(
-      {
-        PROGRAMS: "success",
-        BROWSER: "skipped",
-        RELAY_SERVER: "skipped",
-        GH: "",
-        ANY_PROGRAM: "true",
-      },
-      allFalseFlags,
-    ),
+    runGate({ ...allSkippedJobs, PROGRAMS: "success", GH: "", ANY_PROGRAM: "true" }, allFalseFlags),
   ).toBe(1);
   // Derived flags must match the leaf flags received across the job boundary.
   expect(
-    runGate(
-      { PROGRAMS: "success", BROWSER: "skipped", RELAY_SERVER: "skipped", ANY_PROGRAM: "true" },
-      allFalseFlags,
-    ),
+    runGate({ ...allSkippedJobs, PROGRAMS: "success", ANY_PROGRAM: "true" }, allFalseFlags),
   ).toBe(1);
-  expect(
-    runGate(
-      { PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped", GH: "true" },
-      allFalseFlags,
-    ),
-  ).toBe(1);
+  expect(runGate({ ...allSkippedJobs, GH: "true" }, allFalseFlags)).toBe(1);
   // Conditional jobs must succeed when selected, skip when unselected, and reject invalid flags.
   for (const [resultField, flagField] of [
     ["PROGRAMS", "ANY_PROGRAM"],
-    ["BROWSER", "RUNTIME_PREP"],
+    ["BROWSER_PARALLEL", "BROWSER_OR_GIT"],
+    ["BROWSER_WEBKIT", "LIBC_OR_BROWSER"],
     ["RELAY_SERVER", "RELAY_SERVER_SELECTED"],
   ] as const) {
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(runGate({ [resultField]: bad }), `${flagField}=true ${resultField}=${bad}`).toBe(1);
     for (const bad of ["success", "failure", "cancelled", ""])
       expect(
-        runGate(
-          { PROGRAMS: "skipped", BROWSER: "skipped", RELAY_SERVER: "skipped", [resultField]: bad },
-          allFalseFlags,
-        ),
+        runGate({ ...allSkippedJobs, [resultField]: bad }, allFalseFlags),
         `${flagField}=false ${resultField}=${bad}`,
       ).toBe(1);
     for (const badFlag of ["", "maybe"])
@@ -233,7 +248,8 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   for (const [label, steps] of [
     ["core", coreSteps],
     ["programs", programsSteps],
-    ["browser", browserSteps],
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
     ["relay-server", serverSteps],
     ["gate", gateSteps],
   ] as const) {
@@ -244,7 +260,10 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   }
   expect(coreSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(programsSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
-  expect(browserSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(browserParallelSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(
+    1,
+  );
+  expect(browserWebkitSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(serverSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
   expect(paths?.["continue-on-error"]).toBe(true);
@@ -289,7 +308,7 @@ test("CI runs core, programs, browser and relay-server in parallel after shared 
   }
 });
 
-test("Git's Chromium backend-loading check runs in the browser job only for Git or runtime changes", () => {
+test("Git's Chromium backend-loading check runs in browser-parallel only for Git or runtime changes", () => {
   const patterns = filters.git_browser as string[];
   const gitSelected = (path: string) => patterns.some((pattern) => new Glob(pattern).match(path));
   for (const path of [
@@ -301,21 +320,25 @@ test("Git's Chromium backend-loading check runs in the browser job only for Git 
     expect(gitSelected(path), path).toBe(true);
   expect(gitSelected("packages/git/docs/git-local.md")).toBe(false);
   expect(gitSelected("packages/grep/src/index.ts")).toBe(false);
-  const named = (name: string) => browserSteps.find((step) => step.name === name);
-  // Playwright and the shared runtime preparation run unconditionally inside the runtime_prep-gated browser job.
-  const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
-    browserSteps.filter(
-      (step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright",
-    ),
-    browserSteps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
-    [record(named("Install Playwright browsers and system dependencies"))],
-  );
-  // Key, cache, archive and install: each must exist, once, with no redundant per-step guard.
-  expect(playwrightSteps).toHaveLength(4);
-  for (const step of playwrightSteps)
-    expect(step.if, String(step.name ?? step.uses)).toBeUndefined();
-  expect(browserSteps.map((step) => step.run).filter(Boolean)).toContain("bun run prepare:package");
-  // Git-only changes never select the SDK, Wasmtime or compiled fixtures.
+  // Playwright and shared runtime preparation run unconditionally inside each gated browser shard.
+  for (const [label, steps] of [
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
+  ] as const) {
+    const named = (name: string) => steps.find((step) => step.name === name);
+    const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
+      steps.filter((step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright"),
+      steps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
+      [record(named("Install Playwright browsers and system dependencies"))],
+    );
+    expect(playwrightSteps, label).toHaveLength(4);
+    for (const step of playwrightSteps)
+      expect(step.if, `${label}: ${String(step.name ?? step.uses)}`).toBeUndefined();
+    expect(steps.map((step) => step.run).filter(Boolean), label).toContain(
+      "bun run prepare:package",
+    );
+  }
+  // Git-only changes run only browser-parallel and never select the SDK, Wasmtime or compiled fixtures.
   const libcOrBrowser = "needs.artifacts.outputs.libc_or_browser == 'true'";
   const fixturePredicates: Record<string, string> = {
     sdk: "needs.artifacts.outputs.need_browser_wasi_sdk == 'true'",
@@ -333,21 +356,27 @@ test("Git's Chromium backend-loading check runs in the browser job only for Git 
     "Test the compiled GPU fixture without rebuilding it": libcOrBrowser,
   };
   for (const [key, predicate] of Object.entries(fixturePredicates)) {
-    const matches = browserSteps.filter((step) => step.name === key || step.id === key);
+    const matches = browserWebkitSteps.filter((step) => step.name === key || step.id === key);
     expect(matches, key).toHaveLength(1);
     expect(matches[0]?.if, key).toBe(predicate);
   }
-  expect(browserSteps.find((step) => step.uses === "./.github/actions/setup-wasmtime")?.if).toBe(
-    `${libcOrBrowser} && steps.wasmtime.outputs.cache-hit != 'true'`,
+  expect(
+    browserWebkitSteps.find((step) => step.uses === "./.github/actions/setup-wasmtime")?.if,
+  ).toBe(`${libcOrBrowser} && steps.wasmtime.outputs.cache-hit != 'true'`);
+  const parallelNamed = (name: string) => browserParallelSteps.find((step) => step.name === name);
+  const install = browserParallelSteps.indexOf(
+    record(parallelNamed("Install Playwright browsers and system dependencies")),
   );
-  const install = browserSteps.indexOf(
-    record(named("Install Playwright browsers and system dependencies")),
+  const check = browserParallelSteps.indexOf(
+    record(parallelNamed("Check Git's lazy backend loading in Chromium")),
   );
-  const check = browserSteps.indexOf(record(named("Check Git's lazy backend loading in Chromium")));
   expect(check).toBeGreaterThan(install);
-  expect(browserSteps[check]?.if).toBe("needs.artifacts.outputs.git_browser == 'true'");
+  expect(browserParallelSteps[check]?.if).toBe("needs.artifacts.outputs.git_browser == 'true'");
+  expect(
+    browserWebkitSteps.find((step) => step.name === "Check Git's lazy backend loading in Chromium"),
+  ).toBeUndefined();
   // Building the bundles is enough; release notices are not part of this check.
-  expect(String(browserSteps[check]?.run).trim().split("\n")).toEqual([
+  expect(String(browserParallelSteps[check]?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/git build",
     "bun run --cwd packages/git test:browser:api",
   ]);
@@ -397,38 +426,38 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
   }
 }
 
-test("browser job selection runs Playwright for libc-only, browser and Git changes", () => {
+test("browser shard selection runs browser-webkit for libc-only, browser-parallel for Git-only, and both for browser changes", () => {
   const docsOnly = runCentralSelect({});
   expect({
     browser: docsOnly.browser,
     git_browser: docsOnly.git_browser,
     libc: docsOnly.libc,
     libc_or_browser: docsOnly.libc_or_browser,
-    runtime_prep: docsOnly.runtime_prep,
+    browser_or_git: docsOnly.browser_or_git,
     need_browser_wasi_sdk: docsOnly.need_browser_wasi_sdk,
   }).toEqual({
     browser: "false",
     git_browser: "false",
     libc: "false",
     libc_or_browser: "false",
-    runtime_prep: "false",
+    browser_or_git: "false",
     need_browser_wasi_sdk: "false",
   });
-  // The libc gate runs its fixture in all three engines, so Playwright setup must run.
+  // The libc gate runs its fixture in all three engines, so browser-webkit runs and browser-parallel skips.
   const libcOnly = runCentralSelect({ P_LIBC: "true" });
   expect({
     browser: libcOnly.browser,
     git_browser: libcOnly.git_browser,
     libc: libcOnly.libc,
     libc_or_browser: libcOnly.libc_or_browser,
-    runtime_prep: libcOnly.runtime_prep,
+    browser_or_git: libcOnly.browser_or_git,
     need_browser_wasi_sdk: libcOnly.need_browser_wasi_sdk,
   }).toEqual({
     browser: "false",
     git_browser: "false",
     libc: "true",
     libc_or_browser: "true",
-    runtime_prep: "true",
+    browser_or_git: "false",
     need_browser_wasi_sdk: "true",
   });
   const gitOnly = runCentralSelect({ P_GIT_BROWSER: "true" });
@@ -437,19 +466,20 @@ test("browser job selection runs Playwright for libc-only, browser and Git chang
     git_browser: gitOnly.git_browser,
     libc: gitOnly.libc,
     libc_or_browser: gitOnly.libc_or_browser,
-    runtime_prep: gitOnly.runtime_prep,
+    browser_or_git: gitOnly.browser_or_git,
     need_browser_wasi_sdk: gitOnly.need_browser_wasi_sdk,
   }).toEqual({
     browser: "false",
     git_browser: "true",
     libc: "false",
     libc_or_browser: "false",
-    runtime_prep: "true",
+    browser_or_git: "true",
     need_browser_wasi_sdk: "false",
   });
   const browserOnly = runCentralSelect({ P_BROWSER: "true" });
   expect(browserOnly.git_browser).toBe("true");
-  expect(browserOnly.runtime_prep).toBe("true");
+  expect(browserOnly.browser_or_git).toBe("true");
+  expect(browserOnly.libc_or_browser).toBe("true");
 });
 
 test("selection step resolves path filters, workflow dispatch and filter-failure fallbacks", () => {
@@ -460,7 +490,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(docsOnly.any_program).toBe("false");
   expect(docsOnly.browser).toBe("false");
   expect(docsOnly.libc_or_browser).toBe("false");
-  expect(docsOnly.runtime_prep).toBe("false");
+  expect(docsOnly.browser_or_git).toBe("false");
   expect(docsOnly.need_wasi_sdk).toBe("false");
   expect(docsOnly.need_rust_wasip1).toBe("false");
 
@@ -472,7 +502,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(echoOnly.need_wasi_sdk).toBe("true");
   expect(echoOnly.need_rust_wasip1).toBe("true");
   expect(echoOnly.browser).toBe("false");
-  expect(echoOnly.runtime_prep).toBe("false");
+  expect(echoOnly.browser_or_git).toBe("false");
   expect(echoOnly.relay_server).toBe("false");
 
   const searchOnly = runCentralSelect({ P_SEARCH: "true" });
@@ -504,13 +534,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(ghOnly.need_wasi_sdk).toBe("false");
   expect(ghOnly.need_optimizer).toBe("false");
   expect(ghOnly.need_rust_wasip1).toBe("false");
-  expect(ghOnly.runtime_prep).toBe("false");
+  expect(ghOnly.browser_or_git).toBe("false");
   expect(ghOnly.relay_server).toBe("false");
 
   const browserOnly = runCentralSelect({ P_BROWSER: "true" });
   expect(browserOnly.browser).toBe("true");
   expect(browserOnly.libc).toBe("false");
   expect(browserOnly.libc_or_browser).toBe("true");
+  expect(browserOnly.browser_or_git).toBe("true");
   expect(browserOnly.any_program).toBe("false");
   expect(browserOnly.need_wasi_sdk).toBe("false");
   expect(browserOnly.need_browser_wasi_sdk).toBe("true");
@@ -519,12 +550,12 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(relayOnly.relay).toBe("true");
   expect(relayOnly.relay_server).toBe("true");
   expect(relayOnly.any_program).toBe("false");
-  expect(relayOnly.runtime_prep).toBe("false");
+  expect(relayOnly.browser_or_git).toBe("false");
 
   // Missing or empty filter outputs fail closed instead of silently skipping checks.
   expect(runCentralSelect({ P_COREUTILS: "" }).any_program).toBe("true");
   expect(runCentralSelect({ P_RELAY_SERVER: "" }).relay_server).toBe("true");
-  expect(runCentralSelect({ P_GIT_BROWSER: "" }).runtime_prep).toBe("true");
+  expect(runCentralSelect({ P_GIT_BROWSER: "" }).browser_or_git).toBe("true");
 
   const fallbacks: readonly Record<string, string>[] = [
     { EVENT_NAME: "workflow_dispatch" },
@@ -541,7 +572,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "libc",
       "git_browser",
       "libc_or_browser",
-      "runtime_prep",
+      "browser_or_git",
       "need_browser_wasi_sdk",
       "any_program",
       "programs",
@@ -583,7 +614,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
-  const fixturesCache = browserSteps.find((step) => step.id === "fixtures");
+  const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
   const fixturesKey = String(record(fixturesCache?.with).key);
   for (const input of [
     "packages/waffle/tests/fixtures/libc-process.c",
@@ -647,7 +678,8 @@ test("relay consumers download one executable fixture before their gates", () =>
     expect(selected("browser", path), path).toBe(true);
   for (const [job, steps, command] of [
     [core, coreSteps, "bun run relay:check"],
-    [browserJob, browserSteps, "bun run test:browser"],
+    [browserParallelJob, browserParallelSteps, "bun run test:browser"],
+    [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
   ] as const) {
     expect(job.needs).toBe("artifacts");
     const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
@@ -886,33 +918,62 @@ test("reusable threads-fixture workflow keeps its standalone producer contract",
   );
 });
 
-const browserProtocolPath = "${{ runner.temp }}/waffle-browser-protocol.log";
+const parallelProtocolPath = "${{ runner.temp }}/waffle-browser-parallel-protocol.log";
+const webkitProtocolPath = "${{ runner.temp }}/waffle-browser-webkit-protocol.log";
 
-test("browser runs the complete suite once and retains evidence", () => {
-  const browserTest = browserSteps.find(
+test("browser shards partition the complete matrix into parallel and serial groups and retain distinct evidence", () => {
+  const parallelTest = browserParallelSteps.find(
     (step) =>
-      step.run === 'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-protocol.log"',
+      step.run ===
+      'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-parallel-protocol.log"',
   );
-  expect(browserTest?.id).toBe("browser-tests");
-  expect(browserTest?.if).toBe("needs.artifacts.outputs.browser == 'true'");
-  expect(browserTest?.shell).toBe("bash");
-  expect(browserTest?.["continue-on-error"]).toBeUndefined();
-  expect(record(browserTest?.env).DEBUG).toBeUndefined();
-  expect(record(browserTest?.env).WAFFLE_BROWSER_GROUP).toBeUndefined();
-  expect(record(browserTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
-  expect(record(browserTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
+  expect(parallelTest?.id).toBe("browser-tests");
+  expect(parallelTest?.if).toBe("needs.artifacts.outputs.browser == 'true'");
+  expect(parallelTest?.shell).toBe("bash");
+  expect(parallelTest?.["continue-on-error"]).toBeUndefined();
+  expect(record(parallelTest?.env).DEBUG).toBeUndefined();
+  expect(record(parallelTest?.env).WAFFLE_BROWSER_GROUP).toBe("parallel");
+  expect(record(parallelTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
+  expect(record(parallelTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   );
-  expect(record(browserTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
-  const result = "${{ runner.temp }}/browser-controls-results.json";
-  expect(record(browserTest?.env).BROWSER_CONTROLS_RESULT).toBe(result);
+  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
+  const parallelUpload = artifactStep(browserParallelSteps, parallelProtocolPath);
+  expect(parallelUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'");
+  expect(record(parallelUpload.with).name).toBe(
+    "browser-protocol-parallel-${{ github.run_id }}-${{ github.run_attempt }}",
+  );
 
-  const controlsUpload = artifactStep(browserSteps, `${result}*`);
-  const protocolUpload = artifactStep(browserSteps, browserProtocolPath);
+  const webkitTest = browserWebkitSteps.find(
+    (step) =>
+      step.run ===
+      'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-webkit-protocol.log"',
+  );
+  expect(webkitTest?.id).toBe("browser-tests");
+  expect(webkitTest?.if).toBe("needs.artifacts.outputs.browser == 'true'");
+  expect(webkitTest?.shell).toBe("bash");
+  expect(webkitTest?.["continue-on-error"]).toBeUndefined();
+  expect(record(webkitTest?.env).DEBUG).toBeUndefined();
+  expect(record(webkitTest?.env).WAFFLE_BROWSER_GROUP).toBe("serial");
+  expect(record(webkitTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
+  expect(record(webkitTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/memory-group-fixture",
+  );
+  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
+  const result = "${{ runner.temp }}/browser-controls-results.json";
+  expect(record(webkitTest?.env).BROWSER_CONTROLS_RESULT).toBe(result);
+
+  const controlsUpload = artifactStep(browserWebkitSteps, `${result}*`);
+  const protocolUpload = artifactStep(browserWebkitSteps, webkitProtocolPath);
   expect(controlsUpload.if).toBe("always() && needs.artifacts.outputs.browser == 'true'");
   expect(record(controlsUpload.with)["if-no-files-found"]).toBe("warn");
   expect(protocolUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'");
-  expect(browserSteps.indexOf(controlsUpload)).toBeLessThan(browserSteps.indexOf(protocolUpload));
+  expect(record(protocolUpload.with).name).toBe(
+    "browser-protocol-webkit-${{ github.run_id }}-${{ github.run_attempt }}",
+  );
+  expect(browserWebkitSteps.indexOf(controlsUpload)).toBeLessThan(
+    browserWebkitSteps.indexOf(protocolUpload),
+  );
 });
 
 test("site runs independently before network preparation and blocks Complete CI gate on failure", () => {
@@ -1107,7 +1168,8 @@ test("network producer shares its exact cache key with release, echo and xargs w
   for (const [label, steps] of [
     ["core", coreSteps],
     ["programs", programsSteps],
-    ["browser", browserSteps],
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
     ["relay-server", serverSteps],
   ] as const) {
     const installed = steps.find((step) => step.id === "network-artifact");
@@ -1296,8 +1358,11 @@ test("programs, program leaves and oracles preserve path selection and ordering"
 
   const rustCache = programsSteps.find((step) => step.id === "shared-rust-cache");
   expect(String(record(rustCache?.with).key)).toContain("p1-true-thr-false-v1-");
-  const browserRustCache = browserSteps.find((step) => step.id === "browser-rust-cache");
+  const browserRustCache = browserWebkitSteps.find((step) => step.id === "browser-rust-cache");
   expect(String(record(browserRustCache?.with).key)).toContain("p1-false-thr-true-v1-");
+  const parallelRustCache = browserParallelSteps.find((step) => step.id === "browser-rust-cache");
+  expect(parallelRustCache?.uses).toBe("actions/cache/restore@v4");
+  expect(record(parallelRustCache?.with).key).toBe(record(browserRustCache?.with).key);
 
   const echoArtifact = artifactStep(programsSteps, ".build/echo-artifact");
   expect(echoArtifact.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
@@ -1695,7 +1760,8 @@ test("artifacts stages one relay binary for every consumer when relay inputs cha
     relay: "${{ steps.select.outputs.relay }}",
     relay_server: "${{ steps.select.outputs.relay_server }}",
     any_program: "${{ steps.select.outputs.any_program }}",
-    runtime_prep: "${{ steps.select.outputs.runtime_prep }}",
+    browser_or_git: "${{ steps.select.outputs.browser_or_git }}",
+    libc_or_browser: "${{ steps.select.outputs.libc_or_browser }}",
     network_built: "${{ steps.network-artifact.outputs.cache-hit != 'true' }}",
   });
   expect(binaryCache?.uses).toBe("actions/cache@v4");
@@ -1871,6 +1937,7 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
   }
   const docsSelection = runCentralSelect({});
   expect(docsSelection.any_program).toBe("false");
-  expect(docsSelection.runtime_prep).toBe("false");
+  expect(docsSelection.browser_or_git).toBe("false");
+  expect(docsSelection.libc_or_browser).toBe("false");
   expect(docsSelection.relay_server).toBe("false");
 });

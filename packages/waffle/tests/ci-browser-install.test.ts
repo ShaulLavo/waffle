@@ -14,7 +14,9 @@ const workflow = readFileSync(
   "utf8",
 );
 const archiveAction = "./.github/actions/ubuntu-main-archive";
-const installCommand = "bunx playwright install --with-deps chromium firefox webkit";
+const fullInstallCommand = "bunx playwright install --with-deps chromium firefox webkit";
+const parallelInstallCommand = "bunx playwright install --with-deps chromium firefox";
+const browserJobNames = ["browser-parallel", "browser-webkit"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -25,10 +27,13 @@ function record(value: unknown): Record<string, unknown> {
   return value;
 }
 
-function browserSteps() {
-  const parsed = record(YAML.parse(workflow));
-  const browser = record(record(parsed.jobs).browser);
-  if (!Array.isArray(browser.steps)) throw new Error("expected browser steps");
+function browserJob(name: (typeof browserJobNames)[number]) {
+  return record(record(record(YAML.parse(workflow)).jobs)[name]);
+}
+
+function browserSteps(name: (typeof browserJobNames)[number]) {
+  const browser = browserJob(name);
+  if (!Array.isArray(browser.steps)) throw new Error(`expected ${name} steps`);
   return browser.steps.map(record);
 }
 
@@ -122,14 +127,23 @@ function jobSteps(name: string) {
   return Array.isArray(job.steps) ? job.steps.map(record) : [];
 }
 
-test("the main-archive action immediately precedes the unchanged complete Playwright install", () => {
-  const steps = browserSteps();
-  const install = steps.findIndex((step) => step.run === installCommand);
-  expect(install).toBeGreaterThan(0);
-  expect(steps[install - 1]?.uses).toBe(archiveAction);
-  expect(steps[install - 1]?.if).toBe(steps[install]?.if);
-  expect(steps[install]?.run).toBe(installCommand);
-  expect(steps.filter((step) => step.run === installCommand)).toHaveLength(1);
+test("the main-archive action immediately precedes the Playwright install in every browser shard", () => {
+  const expected: readonly [(typeof browserJobNames)[number], string][] = [
+    ["browser-parallel", parallelInstallCommand],
+    ["browser-webkit", fullInstallCommand],
+  ];
+  for (const [name, command] of expected) {
+    const steps = browserSteps(name);
+    const install = steps.findIndex((step) => step.run === command);
+    expect(install, name).toBeGreaterThan(0);
+    expect(steps[install - 1]?.uses, name).toBe(archiveAction);
+    expect(steps[install - 1]?.if, name).toBe(steps[install]?.if);
+    expect(steps[install]?.run, name).toBe(command);
+    expect(
+      steps.filter((step) => step.run === command),
+      name,
+    ).toHaveLength(1);
+  }
 });
 
 test("every workflow apt-get install runs right after the main-archive action", () => {
@@ -150,13 +164,9 @@ test("every workflow apt-get install runs right after the main-archive action", 
 const cacheKeyName = "Resolve the Playwright browser cache key";
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
-function browserJob() {
-  return record(record(record(YAML.parse(workflow)).jobs).browser);
-}
-
-function cacheKeyCommand(): string {
-  const matches = browserSteps().filter((step) => step.name === cacheKeyName);
-  expect(matches).toHaveLength(1);
+function cacheKeyCommand(name: (typeof browserJobNames)[number] = "browser-webkit"): string {
+  const matches = browserSteps(name).filter((step) => step.name === cacheKeyName);
+  expect(matches, name).toHaveLength(1);
   const command = matches[0]?.run;
   if (typeof command !== "string") throw new Error("expected a cache key command");
   expect(command).not.toContain("${{");
@@ -197,32 +207,41 @@ function installedBrowsersHash(): string {
   return new Bun.CryptoHasher("sha256").update(browsers).digest("hex");
 }
 
-test("browser job pins the runner image its cached Playwright browsers were proven on", () => {
-  const runsOn = browserJob()["runs-on"];
-  expect(runsOn).toBe("ubuntu-24.04");
-  expect(String(runsOn)).not.toContain("latest");
+test("browser shards pin the runner image their cached Playwright browsers were proven on", () => {
+  for (const name of browserJobNames) {
+    const runsOn = browserJob(name)["runs-on"];
+    expect(runsOn, name).toBe("ubuntu-24.04");
+    expect(String(runsOn), name).not.toContain("latest");
+  }
 });
 
 test("Playwright cache key comes from the resolved browser revisions and OS release", () => {
-  const steps = browserSteps();
-  const resolve = steps.findIndex((step) => step.name === cacheKeyName);
-  const cache = steps.findIndex(
-    (step) => record(step.with ?? {}).path === "~/.cache/ms-playwright",
-  );
-  const packages = steps.findIndex(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  const install = steps.findIndex((step) => step.run === installCommand);
-  expect(packages).toBeGreaterThanOrEqual(0);
-  expect(resolve).toBeGreaterThan(packages);
-  expect(cache).toBe(resolve + 1);
-  expect(install).toBeGreaterThan(cache);
-  expect(steps[resolve]?.id).toBe("playwright-cache");
-  expect(steps[cache]?.uses).toBe("actions/cache@v4");
-  expect(record(steps[cache]?.with)).toEqual({
-    path: "~/.cache/ms-playwright",
-    key: "${{ steps.playwright-cache.outputs.key }}",
-  });
+  expect(cacheKeyCommand("browser-parallel")).toBe(cacheKeyCommand("browser-webkit"));
+  const expectations: readonly [(typeof browserJobNames)[number], string, string][] = [
+    ["browser-parallel", parallelInstallCommand, "actions/cache/restore@v4"],
+    ["browser-webkit", fullInstallCommand, "actions/cache@v4"],
+  ];
+  for (const [name, installCommand, cacheAction] of expectations) {
+    const steps = browserSteps(name);
+    const resolve = steps.findIndex((step) => step.name === cacheKeyName);
+    const cache = steps.findIndex(
+      (step) => record(step.with ?? {}).path === "~/.cache/ms-playwright",
+    );
+    const packages = steps.findIndex(
+      (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+    );
+    const install = steps.findIndex((step) => step.run === installCommand);
+    expect(packages, name).toBeGreaterThanOrEqual(0);
+    expect(resolve, name).toBeGreaterThan(packages);
+    expect(cache, name).toBe(resolve + 1);
+    expect(install, name).toBeGreaterThan(cache);
+    expect(steps[resolve]?.id, name).toBe("playwright-cache");
+    expect(steps[cache]?.uses, name).toBe(cacheAction);
+    expect(record(steps[cache]?.with), name).toEqual({
+      path: "~/.cache/ms-playwright",
+      key: "${{ steps.playwright-cache.outputs.key }}",
+    });
+  }
   expect(workflow).not.toContain("hashFiles('node_modules/playwright-core/browsers.json')");
 });
 

@@ -545,6 +545,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     JSON.stringify([listenerRunner, "webkit"]),
   ]);
   expect(runtime.commands.concat(reporter.commands).toSorted()).toEqual(full.commands.toSorted());
+  expect(parallel.commands.concat(serial.commands).toSorted()).toEqual(full.commands.toSorted());
   expect(parallel.peakConcurrency).toBeGreaterThan(1);
   expect(parallel.peakConcurrency).toBeLessThanOrEqual(6);
   expect(serial.peakConcurrency).toBeGreaterThan(1);
