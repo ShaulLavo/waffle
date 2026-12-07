@@ -29,6 +29,21 @@ export interface ImportEdge {
   readonly workerEntry: boolean;
 }
 
+/** Pure text-derived import specifier before filesystem path resolution. */
+export interface RawImportSpecifier {
+  readonly specifier: string;
+  readonly line: number;
+  readonly names: readonly string[];
+  readonly typeOnly: boolean;
+  readonly workerEntry: boolean;
+}
+
+/** Top-level declaration extracted purely from one parsed module's text. */
+export interface ParsedDeclaration {
+  readonly name: string;
+  readonly line: number;
+}
+
 /** Resolves a relative specifier to a package-relative `.ts` path. */
 function resolveSpecifier(from: string, specifier: string, root = packageRoot): string | undefined {
   if (!specifier.startsWith(".")) return undefined;
@@ -39,11 +54,11 @@ function resolveSpecifier(from: string, specifier: string, root = packageRoot): 
   return join(target, "index.ts");
 }
 
-export function lineAt(source: string, offset: number): number {
+function lineAt(source: string, offset: number): number {
   return source.slice(0, offset).split("\n").length;
 }
 
-export type Parsed = ReturnType<typeof parseSync>;
+type Parsed = ReturnType<typeof parseSync>;
 type ImportName = { readonly kind: string; readonly name?: string | null };
 
 /** A named import or re-export loads that name; anything else loads the whole module. */
@@ -116,13 +131,38 @@ function qualifierName(node: unknown): string {
   return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
 }
 
-export function importEdges(
-  path: string,
-  source: string,
-  parsed: Parsed,
-  root = packageRoot,
-): ImportEdge[] {
-  const edges: ImportEdge[] = [];
+const declarationTypes = new Set([
+  "ClassDeclaration",
+  "TSInterfaceDeclaration",
+  "TSTypeAliasDeclaration",
+  "TSEnumDeclaration",
+]);
+
+type Statement = Parsed["program"]["body"][number];
+
+/** Top-level classes, interfaces, type aliases, enums and exported constants. */
+function declaredNames(statement: Statement): { name: string; start: number }[] {
+  const exported = statement.type === "ExportNamedDeclaration";
+  const declaration = exported ? statement.declaration : statement;
+  if (!declaration) return [];
+  if (exported && declaration.type === "VariableDeclaration")
+    return declaration.declarations.flatMap((item) =>
+      item.id.type === "Identifier" ? [{ name: item.id.name, start: item.start }] : [],
+    );
+  if (!declarationTypes.has(declaration.type) || !("id" in declaration)) return [];
+  const id = declaration.id as { name?: string } | null;
+  return id?.name ? [{ name: id.name, start: declaration.start }] : [];
+}
+
+function extractDeclarations(source: string, parsed: Parsed): ParsedDeclaration[] {
+  return parsed.program.body.flatMap((statement) =>
+    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(source, start) })),
+  );
+}
+
+/** Pure text-derived import specifiers; path resolution stays uncached so filesystem changes show up. */
+function extractRawImports(source: string, parsed: Parsed): RawImportSpecifier[] {
+  const raw: RawImportSpecifier[] = [];
   const add = (
     specifier: string,
     start: number,
@@ -130,9 +170,7 @@ export function importEdges(
     typeOnly: boolean,
     workerEntry = false,
   ) => {
-    const target = resolveSpecifier(path, specifier, root);
-    if (target?.endsWith(".ts"))
-      edges.push({ target, line: lineAt(source, start), names, typeOnly, workerEntry });
+    raw.push({ specifier, line: lineAt(source, start), names, typeOnly, workerEntry });
   };
   for (const item of parsed.module.staticImports) {
     const names = item.entries.map((entry) => loaded(entry.importName));
@@ -149,6 +187,28 @@ export function importEdges(
     const typeOnly = node.type === "TSImportType";
     const names = typeOnly ? [qualifierName(node.qualifier)] : ["*"];
     if (specifier) add(specifier, node.start, names, typeOnly, workerEntry);
+  }
+  return raw;
+}
+
+/** Resolves text-derived import specifiers fresh against the current filesystem. */
+export function resolveImportEdges(
+  path: string,
+  rawImports: readonly RawImportSpecifier[],
+  root = packageRoot,
+): ImportEdge[] {
+  const edges: ImportEdge[] = [];
+  for (const raw of rawImports) {
+    const target = resolveSpecifier(path, raw.specifier, root);
+    if (target?.endsWith(".ts")) {
+      edges.push({
+        target,
+        line: raw.line,
+        names: raw.names,
+        typeOnly: raw.typeOnly,
+        workerEntry: raw.workerEntry,
+      });
+    }
   }
   return edges;
 }
@@ -207,15 +267,22 @@ export interface ReachableGraph {
   readonly workers: string[];
 }
 
+export interface CachedParsedModule {
+  readonly text: string;
+  readonly parsed: Parsed;
+  readonly rawImports: readonly RawImportSpecifier[];
+  readonly declarations: readonly ParsedDeclaration[];
+}
+
 export interface ParsedContentCache {
-  readonly parsed: Map<string, { readonly text: string; readonly parsed: Parsed }>;
+  readonly parsed: Map<string, CachedParsedModule>;
 }
 
 export function parseCached(
   path: string,
   root: string,
   contentCache?: ParsedContentCache,
-): { readonly text: string; readonly parsed: Parsed } | undefined {
+): CachedParsedModule | undefined {
   const fullPath = join(root, path);
   if (!existsSync(fullPath)) {
     contentCache?.parsed.delete(fullPath);
@@ -225,7 +292,12 @@ export function parseCached(
   const entry = contentCache?.parsed.get(fullPath);
   if (entry?.text === text) return entry;
   const parsed = parseSync(path, text);
-  const next = { text, parsed };
+  const next: CachedParsedModule = {
+    text,
+    parsed,
+    rawImports: extractRawImports(text, parsed),
+    declarations: extractDeclarations(text, parsed),
+  };
   contentCache?.parsed.set(fullPath, next);
   return next;
 }
@@ -240,7 +312,7 @@ function readEdges(
   if (cached) return cached;
   const loaded = parseCached(path, root, contentCache);
   if (!loaded) return undefined;
-  const edges = importEdges(path, loaded.text, loaded.parsed, root);
+  const edges = resolveImportEdges(path, loaded.rawImports, root);
   cache.set(path, edges);
   return edges;
 }

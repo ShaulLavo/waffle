@@ -255,7 +255,7 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "check:tooling": "tsc -p tsconfig.tooling.json",
-    "check:source": "bun test tooling/typescript-source.test.ts && bun test tooling/owners/git-base.test.ts && bun test scripts/quality.test.ts && bun tooling/typescript-source.ts && bun ../../tools/waffle-family-metadata.ts",
+    "check:source": "bun tooling/typescript-source.ts && bun ../../tools/waffle-family-metadata.ts && bun test tooling/typescript-source.test.ts tooling/owners/git-base.test.ts scripts/quality.test.ts",
     "unused": "standards knip",
     "duplicates": "standards dupes",
     "quality": "bun scripts/quality.ts",
