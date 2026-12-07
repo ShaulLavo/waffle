@@ -169,6 +169,7 @@ export type DecodedOwnerRequest =
       readonly kind: typeof OwnerRequestKind.TTY_WRITE;
       readonly endpointId: number;
       readonly nonBlock: boolean;
+      readonly sigttouSuppressed: boolean;
       readonly bytes: Uint8Array;
     }
   | {
@@ -176,6 +177,7 @@ export type DecodedOwnerRequest =
       readonly endpointId: number;
       readonly request: number;
       readonly argInt: number;
+      readonly sigttouSuppressed: boolean;
       readonly payload: Uint8Array;
     }
   | {
@@ -1185,14 +1187,15 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
     }
     case OwnerRequestKind.TTY_WRITE: {
       const endpointId = reader.u32();
-      const nonBlockByte = reader.u8();
-      if (nonBlockByte > 1) throw malformed();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~3) !== 0) throw malformed();
       const data = reader.rawBytes();
       reader.end();
       return {
         kind: OwnerRequestKind.TTY_WRITE,
         endpointId,
-        nonBlock: nonBlockByte === 1,
+        nonBlock: (flagsByte & 1) !== 0,
+        sigttouSuppressed: (flagsByte & 2) !== 0,
         bytes: data,
       };
     }
@@ -1200,9 +1203,18 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       const endpointId = reader.u32();
       const request = reader.u32();
       const argInt = reader.i32();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~1) !== 0) throw malformed();
       const payload = reader.rawBytes();
       reader.end();
-      return { kind: OwnerRequestKind.TTY_IOCTL, endpointId, request, argInt, payload };
+      return {
+        kind: OwnerRequestKind.TTY_IOCTL,
+        endpointId,
+        request,
+        argInt,
+        sigttouSuppressed: (flagsByte & 1) !== 0,
+        payload,
+      };
     }
     case OwnerRequestKind.TTY_CLOSE: {
       const endpointId = reader.u32();

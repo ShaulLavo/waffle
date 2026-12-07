@@ -419,6 +419,7 @@ export class ProcessOwnerService {
           hasLiveGroupInSession: (sessionId, pgid) =>
             hasLiveSessionGroup(message.directory, sessionId, pgid),
           isSigttouIgnoredOrBlocked: (caller) => {
+            if (caller.forkChild) return caller.forkChildSigttouSuppressed === true;
             const image = this.images.get(caller.imageKey);
             if (!image) return false;
             try {
@@ -1105,7 +1106,7 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const op = image.root.ttys.write(
-            this.ttyCallerOf(image),
+            this.ttyCallerOf(image, frame.sigttouSuppressed),
             frame.endpointId,
             frame.bytes,
             frame.nonBlock,
@@ -1119,7 +1120,7 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const op = image.root.ttys.ioctl(
-            this.ttyCallerOf(image),
+            this.ttyCallerOf(image, frame.sigttouSuppressed),
             frame.endpointId,
             frame.request,
             frame.argInt,
@@ -1235,7 +1236,7 @@ export class ProcessOwnerService {
     else holds.delete(endpointId);
   }
 
-  private ttyCallerOf(image: OwnerImage): TtyCaller {
+  private ttyCallerOf(image: OwnerImage, forkChildSigttouSuppressed = false): TtyCaller {
     if (!this.isImageCurrent(image))
       throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
     const member = readOwnerCallerMembership(image.handle);
@@ -1251,7 +1252,7 @@ export class ProcessOwnerService {
       uid: image.caller.uid,
       gid: image.caller.gid,
       groups: image.caller.groups,
-      ...(forkChild ? { forkChild: true as const } : {}),
+      ...(forkChild ? { forkChild: true as const, forkChildSigttouSuppressed } : {}),
     };
   }
 

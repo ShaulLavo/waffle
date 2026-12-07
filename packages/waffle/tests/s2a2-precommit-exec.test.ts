@@ -628,3 +628,106 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await kenv.dispose();
   }
 });
+
+test("S2a-2 R2-P2 #1: retiring a waiter blocked in registered script prepare() settles immediately while sibling finishes", async () => {
+  const registry = new ExecutableRegistry();
+  const interpMod = buildWasmFixture("valid");
+  registry.register("/bin/interp", { adapter: "preview1", module: interpMod });
+  const gate = Promise.withResolvers<void>();
+  let prepareCalls = 0;
+  registry.register("/bin/script", {
+    adapter: "preview1",
+    script: {
+      interpreter: "/bin/interp",
+      prepare: () => {
+        prepareCalls++;
+        return gate.promise;
+      },
+    },
+  });
+
+  const cache = new ForkPrecommitCache();
+  const senderA = createWorkerProcessTransport({ capacity: 4, pid: 10 });
+  const senderB = createWorkerProcessTransport({ capacity: 4, pid: 11 });
+  const msgA = makeResolveMessage(senderA, "/bin/script", 1, 100);
+  const msgB = makeResolveMessage(senderB, "/bin/script", 1, 101);
+  let activeA = true;
+  let aSettled = false;
+
+  const pA = cache
+    .handleResolve(msgA, senderA, 1, {
+      registry,
+      executableName: "/bin/script",
+      active: () => activeA,
+    })
+    .then(() => {
+      aSettled = true;
+    });
+  const pB = cache.handleResolve(msgB, senderB, 2, {
+    registry,
+    executableName: "/bin/script",
+    active: () => true,
+  });
+
+  for (let i = 0; i < 20 && prepareCalls < 2; i++) await Promise.resolve();
+  expect(prepareCalls).toBe(2);
+  expect(aSettled).toBe(false);
+
+  // Retire image A while shared script prepare() is still held: A's handler settles immediately.
+  activeA = false;
+  cache.retirePending(1, senderA.pid);
+  await pA;
+  expect(aSettled).toBe(true);
+  expect(readExecCompletion(msgA.completion)?.result).toBe(-ESRCH);
+
+  // Release shared prepare(): sibling B resolves cleanly without being cancelled.
+  gate.resolve();
+  await pB;
+  expect(readExecCompletion(msgB.completion)?.result).toBe(0);
+  expect(cache.consume(2, 1, 101)?.module).toBe(interpMod);
+});
+
+test("S2a-2 R2-P2 #2: failed shared module load after sole waiter aborts is evicted so the next resolve retries", async () => {
+  const registry = new ExecutableRegistry();
+  const goodMod = buildWasmFixture("valid");
+  const firstAttempt = Promise.withResolvers<WebAssembly.Module>();
+  let loadCalls = 0;
+  registry.register("/bin/flaky", {
+    adapter: "preview1",
+    module: () => {
+      loadCalls++;
+      if (loadCalls === 1) return firstAttempt.promise;
+      return Promise.resolve(goodMod);
+    },
+  });
+
+  const cache = new ForkPrecommitCache();
+  const senderA = createWorkerProcessTransport({ capacity: 4, pid: 20 });
+  const msgA = makeResolveMessage(senderA, "/bin/flaky", 1, 200);
+  let activeA = true;
+  const pA = cache.handleResolve(msgA, senderA, 1, {
+    registry,
+    executableName: "/bin/flaky",
+    active: () => activeA,
+  });
+
+  for (let i = 0; i < 20 && loadCalls === 0; i++) await Promise.resolve();
+  expect(loadCalls).toBe(1);
+
+  // Sole waiter aborts before the shared loader fails.
+  activeA = false;
+  cache.retirePending(1, senderA.pid);
+  await pA;
+  expect(readExecCompletion(msgA.completion)?.result).toBe(-ESRCH);
+
+  // Now reject the abandoned first load and flush microtasks.
+  firstAttempt.reject(new Error("transient network error"));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // The very next live resolve must retry the loader and succeed (no stale cached failure).
+  const resolved = await registry.resolve("/bin/flaky", "/");
+  expect(loadCalls).toBe(2);
+  expect(resolved.kind).toBe("module");
+  if (resolved.kind === "module") expect(resolved.module).toBe(goodMod);
+});

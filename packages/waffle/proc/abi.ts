@@ -1023,6 +1023,7 @@ export class ProcessABI {
       : undefined;
     try {
       for (;;) {
+        this.checkFatal();
         const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         const result = this.tryWaitJob(job, ptr);
@@ -1030,8 +1031,8 @@ export class ProcessABI {
           this.writeWaitResult(ptr, result);
           return 0;
         }
-        if (flags === 1) return -ProcessErrno.AGAIN;
         this.checkFatal();
+        if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
         if (this.options.wait) this.options.wait(10, word, sequence);
         else controlWait(word, 0, sequence, 10);
@@ -1042,6 +1043,7 @@ export class ProcessABI {
   }
   private tryWaitJob(job: number, ptr: number): ProcessExit | null {
     if (!this.options.service.jobEmpty(this.options.pid, job)) return null;
+    this.checkFatal();
     // A host readiness callback may grow memory. Validate again before consuming the job.
     this.span(ptr, 8);
     return this.options.service.waitJob(this.options.pid, job);

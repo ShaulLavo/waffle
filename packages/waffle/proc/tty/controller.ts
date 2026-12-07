@@ -43,6 +43,8 @@ export interface TtyCaller {
   readonly groups?: readonly number[];
   /** True while executing inside a Phase 1 fork child sharing the parent's image/lane. */
   readonly forkChild?: true;
+  /** Child-mode request snapshot of whether `SIGTTOU` is ignored or blocked in the active child. */
+  readonly forkChildSigttouSuppressed?: boolean;
 }
 
 export interface TtyEndpointDescriptor {
@@ -1173,7 +1175,13 @@ export class TtyController {
   private resolveWaiterCaller(waiter: TtyWaiter): TtyCaller | undefined {
     if (waiter.imageKey === HOST_TTY_IMAGE_KEY) return HOST_TTY_CALLER;
     if (!this.host.resolveCaller) return waiter.caller;
-    return this.host.resolveCaller(waiter.imageKey);
+    const current = this.host.resolveCaller(waiter.imageKey);
+    if (!current) return undefined;
+    if (!current.forkChild || !waiter.caller.forkChild) return current;
+    return {
+      ...current,
+      forkChildSigttouSuppressed: waiter.caller.forkChildSigttouSuppressed === true,
+    };
   }
 
   private checkWaiterAccess(check: () => void): number {

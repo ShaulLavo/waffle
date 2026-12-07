@@ -13,7 +13,13 @@ import {
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
 } from "../intrinsics.ts";
-import { signalPending, type SignalTransport } from "../signals.js";
+import {
+  SIGNAL_BLOCKED,
+  SignalDisposition,
+  signalPending,
+  type SignalTransport,
+} from "../signals.js";
+import { Signal } from "../types.js";
 import type { WorkerProcessOwner, WorkerProcessTransport } from "../worker-client.js";
 import { createOwnerTtyTransport, type OwnerTtyRequestReply } from "./endpoint.js";
 import { TTY_TABLE_BYTES, TtyTableView } from "./table.js";
@@ -114,16 +120,23 @@ export function runOwnerTtyLaneBlocking(
 
 export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
 
+function isSigttouIgnoredOrBlocked(signals: SignalTransport): boolean {
+  const cell = controlLoad(signals.signalState, Signal.SIGTTOU);
+  return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
+}
+
 function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
+  isSigttouSuppressed?: () => boolean,
 ): OwnerTtyClientTransport {
   const table = new TtyTableView(tableBuffer);
   return createOwnerTtyTransport(
     table,
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
+    isSigttouSuppressed,
   );
 }
 
@@ -154,6 +167,7 @@ export function bindWorkerTtyTransport(
       };
     },
     allocateShared,
+    () => isSigttouIgnoredOrBlocked(getSignals()),
   );
 }
 

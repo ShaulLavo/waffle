@@ -123,11 +123,12 @@ export function encodeOwnerTtyWrite(
   endpointId: number,
   payload: Uint8Array,
   nonBlock: boolean,
+  sigttouSuppressed = false,
 ): Uint8Array {
   const count = typedArrayByteLength(payload);
   const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_WRITE, 9 + count);
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
-  bytes[6] = nonBlock ? 1 : 0;
+  bytes[6] = (nonBlock ? 1 : 0) | (sigttouSuppressed ? 2 : 0);
   dataViewSetUint32(view, 7, count, true);
   typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 11, count), payload);
   return bytes;
@@ -139,15 +140,17 @@ export function encodeOwnerTtyIoctl(
   request: number,
   argInt: number,
   payload: Uint8Array,
+  sigttouSuppressed = false,
 ): Uint8Array {
   if (!isInt(request) || !isInt(argInt)) throw badTtyFrame();
   const count = typedArrayByteLength(payload);
-  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_IOCTL, 16 + count);
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_IOCTL, 17 + count);
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
   dataViewSetUint32(view, 6, request >>> 0, true);
   dataViewSetUint32(view, 10, (argInt | 0) >>> 0, true);
-  dataViewSetUint32(view, 14, count, true);
-  typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 18, count), payload);
+  bytes[14] = sigttouSuppressed ? 1 : 0;
+  dataViewSetUint32(view, 15, count, true);
+  typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 19, count), payload);
   return bytes;
 }
 
@@ -486,6 +489,7 @@ export function createOwnerTtyTransport(
   table: TtyTableView,
   run: OwnerTtyRunner,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
+  isSigttouSuppressed?: () => boolean,
 ): TtyEndpointTransport & {
   openpt(flags: number): TtyEndpoint;
   openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
@@ -559,10 +563,16 @@ export function createOwnerTtyTransport(
       return run(encodeOwnerTtyRead(endpointId, maxBytes, nonBlock), !nonBlock);
     },
     write(endpointId, bytes, nonBlock) {
-      return run(encodeOwnerTtyWrite(endpointId, bytes, nonBlock), !nonBlock).result;
+      return run(
+        encodeOwnerTtyWrite(endpointId, bytes, nonBlock, isSigttouSuppressed?.() === true),
+        !nonBlock,
+      ).result;
     },
     ioctl(endpointId, request, argInt, payload) {
-      return run(encodeOwnerTtyIoctl(endpointId, request, argInt, payload), true);
+      return run(
+        encodeOwnerTtyIoctl(endpointId, request, argInt, payload, isSigttouSuppressed?.() === true),
+        true,
+      );
     },
     close(endpointId) {
       try {

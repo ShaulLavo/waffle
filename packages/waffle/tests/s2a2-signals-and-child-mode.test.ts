@@ -3,7 +3,7 @@ import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { WorkerForkController, createWorkerSignalView } from "../browser/worker/fork-controller.js";
 import { attachTerminalOutput, createTerminalOutput } from "../browser/terminal-output.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
-import { EINTR } from "../core/control/errno.js";
+import { EINTR, EIO } from "../core/control/errno.js";
 import { Wasi } from "../core/index.js";
 import { ENOLCK, ENOSYS } from "../core/wasi/constants.js";
 import { RIGHTS_ALL } from "../core/rights.js";
@@ -19,6 +19,7 @@ import { serveForkExec, serveForkReserve } from "../proc/owner/fork.js";
 import { OWNER_DOORBELL_BYTES, allocateOwnerRequestArea } from "../proc/owner/lane.js";
 import {
   encodeOwnerForkExec,
+  encodeOwnerSetpgid,
   writeOwnerForkCancelFixed,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.js";
@@ -26,6 +27,7 @@ import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../proc/owner/
 import {
   LOCAL_SIGNAL_TRANSPORT_BYTES,
   SignalDisposition,
+  SignalMaskHow,
   changeSignalMask,
   copyForkChildSignals,
   createLocalSignalTransport,
@@ -45,7 +47,14 @@ import {
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
 } from "../proc/tty/endpoint.js";
-import { TtyIoctl, allocateTtyTable } from "../proc/tty/table.js";
+import {
+  TERMIOS_BYTES,
+  TermiosLFlag,
+  decodeTermios,
+  encodeTermios,
+  TtyIoctl,
+  allocateTtyTable,
+} from "../proc/tty/table.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import {
   WorkerProcessClient,
@@ -1478,4 +1487,200 @@ test("Gate 4 (#1114 integration): fork child cannot hijack pendingHostAttach and
   expect(launch?.request.hostPrograms).toBe("byte-backed");
   if (launch) releaseDirectoryStampUnit(launch.stamp);
   expect(messages.some((m) => m.type === "fault")).toBe(false);
+});
+
+test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor child SIGTTOU state in both directions", async () => {
+  const env = makeS2a2OwnerEnv();
+  const { service, messages } = mountS2a2OwnerService(env, { includeTtyTable: true });
+  const roots = Reflect.get(service, "roots") as Map<
+    number,
+    { ttys: import("../proc/tty/controller.js").TtyController }
+  >;
+  const awaitGuest = async (id: number): Promise<number> => {
+    const deadline = Date.now() + 5000;
+    while (env.guestLane.result(id) === undefined && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    return env.guestLane.result(id)!;
+  };
+  const sendFrame = async (bytes: Uint8Array) => {
+    const id = env.guestLane.publish(bytes);
+    const res = await awaitGuest(id);
+    return { res, payload: env.guestLane.reply(id) };
+  };
+  try {
+    const emptyPayload = new Uint8Array(0);
+    const enc = new TextEncoder();
+    const ttys = roots.get(1)!.ttys;
+    const masterOpen = await sendFrame(encodeOwnerTtyOpenpt(0));
+    expect(masterOpen.res).toBe(0);
+    const master = decodeTtyEndpointReply(masterOpen.payload);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, emptyPayload),
+        )
+      ).res,
+    ).toBe(0);
+    const slaveOpen = await sendFrame(encodeOwnerTtyOpenPeer(master.endpointId, 0));
+    expect(slaveOpen.res).toBe(0);
+    const slave = decodeTtyEndpointReply(slaveOpen.payload);
+    expect(ttys.controllingSlotOf(env.root.pid)).toBe(master.slot);
+
+    // Enable TOSTOP on the controlling terminal and switch foreground group to another live group
+    // in the same session so the parent/child process is in the background.
+    const gotTermios = await sendFrame(
+      encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCGETS, 0, emptyPayload),
+    );
+    expect(gotTermios.res).toBe(0);
+    const termios = decodeTermios(gotTermios.payload);
+    const withTostop = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios({ ...termios, lflag: termios.lflag | TermiosLFlag.TOSTOP }, withTostop);
+    expect(
+      (await sendFrame(encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, withTostop))).res,
+    ).toBe(0);
+
+    const fgPid = env.identities.pid();
+    const fgRow = reserveDirectoryProcess(
+      env.root,
+      fgPid,
+      env.root.pid,
+      directoryState(env.root).job,
+      env.root.pid,
+    );
+    expect(fgRow).toBeDefined();
+    expect((await sendFrame(encodeOwnerSetpgid(fgPid, fgPid))).res).toBe(0);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TIOCSPGRP, fgPid, emptyPayload),
+        )
+      ).res,
+    ).toBe(0);
+
+    const parentSignals = directoryState(env.image.handle).signals.signalState;
+
+    // Non-fork parent ignores the wire flag: with parent SIGTTOU default/unblocked, wire=true still fails EIO.
+    expect(
+      (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("x"), false, true))).res,
+    ).toBe(-EIO);
+
+    // Enter fork child mode.
+    const reserveId = env.guestLane.publishFixed(
+      writeOwnerForkReserveFixed(env.guestLane.scratch),
+      false,
+    );
+    const childPid = await awaitGuest(reserveId);
+    expect(childPid).toBeGreaterThan(0);
+
+    // Direction A: parent blocks SIGTTOU, but child leaves SIGTTOU unblocked/default (suppressed=false).
+    // Child background TOSTOP write and slave TCSETS must fail with -EIO!
+    changeSignalMask(parentSignals, SignalMaskHow.BLOCK, 1n << BigInt(Signal.SIGTTOU - 1));
+    expect(
+      (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("a"), false, false))).res,
+    ).toBe(-EIO);
+    expect(
+      (
+        await sendFrame(
+          encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, withTostop, false),
+        )
+      ).res,
+    ).toBe(-EIO);
+
+    // Direction B: parent unblocks SIGTTOU (default), but child blocks/ignores SIGTTOU (suppressed=true).
+    // Child background TOSTOP write, immediate TCSETS, AND parked TCSETSW drain must all SUCCEED!
+    changeSignalMask(parentSignals, SignalMaskHow.UNBLOCK, 1n << BigInt(Signal.SIGTTOU - 1));
+    expect(
+      (await sendFrame(encodeOwnerTtyWrite(slave.endpointId, enc.encode("ok"), false, true))).res,
+    ).toBe(2);
+    expect(
+      (await sendFrame(encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, withTostop, true)))
+        .res,
+    ).toBe(0);
+
+    // Parked TCSETSW drain waits for master to drain "ok", then re-checks child's suppressed=true!
+    const drainId = env.guestLane.publish(
+      encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETSW, 0, withTostop, true),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(env.guestLane.result(drainId)).toBeUndefined();
+    const drained = ttys.read(
+      {
+        imageKey: 2,
+        pid: env.root.pid,
+        logicalPid: env.root.pid,
+        pgid: env.root.pid,
+        sid: env.root.pid,
+        uid: 0,
+        gid: 0,
+      },
+      master.endpointId,
+      16,
+      true,
+    );
+    expect(drained.kind).toBe("done");
+    expect(await awaitGuest(drainId)).toBe(0);
+
+    const cancelId = env.guestLane.publishFixed(
+      writeOwnerForkCancelFixed(env.guestLane.scratch, env.guestLane.scratchView, childPid),
+      true,
+    );
+    expect(await awaitGuest(cancelId)).toBe(0);
+    expect(messages.some((m) => m.type === "fault")).toBe(false);
+  } finally {
+    service.stop();
+  }
+});
+
+test("S2a-2 R2-P2 #4: wait_job checks physical cancellation before consuming a job or returning EAGAIN", () => {
+  for (const flags of [0, 1]) {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const outView = new Int32Array(memory.buffer, 64, 2);
+    outView[0] = 0x11111111;
+    outView[1] = 0x22222222;
+    const physical = createLocalSignalTransport();
+    const childLocal = createLocalSignalTransport();
+    const view = createWorkerSignalView(physical)!;
+    view.signals = childLocal;
+
+    let waitJobCalls = 0;
+    const abi = new ProcessABI({
+      memory: () => memory,
+      descriptors: new DescriptorTable(),
+      fs: createDummyFs(),
+      pid: 10,
+      processIdentity: { pid: 10, parentPid: 1 },
+      signals: physical,
+      signalView: view,
+      service: {
+        jobEmpty() {
+          // Physical fatal signal lands during the readiness callback!
+          claimOutcome(physical.outcome, { kind: "signaled", code: Signal.SIGKILL });
+          // Return ready for blocking (flags=0) to prove tryWaitJob refuses collection,
+          // and not-ready for nonblocking (flags=1) to prove -EAGAIN is not returned.
+          return flags === 0;
+        },
+        waitJob() {
+          waitJobCalls++;
+          return { kind: "exited", code: 0 };
+        },
+      } as never,
+    });
+    const waitJobImport = abi.imports.wait_job as (
+      job: number,
+      flags: number,
+      ptr: number,
+    ) => number;
+    let caught: unknown;
+    try {
+      waitJobImport(1, flags, 64);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessSignalExit);
+    expect((caught as ProcessSignalExit).signal).toBe(Signal.SIGKILL);
+    expect(waitJobCalls).toBe(0);
+    expect(outView[0]).toBe(0x11111111);
+    expect(outView[1]).toBe(0x22222222);
+  }
 });
