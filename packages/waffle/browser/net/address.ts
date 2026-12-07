@@ -101,6 +101,20 @@ export function isPeerAddr(value: unknown, allowZeroPort = false): value is Peer
 
 /** The URL parser's serialization of an IPv4 host in 127.0.0.0/8. Domains never match. */
 const IPV4_LOOPBACK = /^127(?:\.\d{1,3}){3}$/;
+const IPV4_MAPPED_LOOPBACK = /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/;
+
+/** True when `host` parses as an IPv4-mapped IPv6 loopback literal (compressed or expanded). */
+export function isIpv4MappedLoopback(host: string): boolean {
+  const normalized = host.toLowerCase();
+  const literal =
+    normalized.startsWith("[") && normalized.endsWith("]") ? normalized.slice(1, -1) : normalized;
+  if (!literal.includes(":") || !/^[\da-fx:.]+$/.test(literal)) return false;
+  try {
+    return IPV4_MAPPED_LOOPBACK.test(new URL(`http://[${literal}]/`).hostname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The one rule for hosts that name this machine: `localhost` and `localhost.`, 127.0.0.0/8, ::1,
@@ -123,8 +137,7 @@ export function tcpAddress(host: string): TcpAddress | undefined {
     if (IPV4_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
     if (address === "[::]" || address === "[::1]")
       return { address: address.slice(1, -1), family: "IPv6" };
-    if (/^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(address))
-      return { address: "::1", family: "IPv6" };
+    if (IPV4_MAPPED_LOOPBACK.test(address)) return { address: "::1", family: "IPv6" };
   } catch {
     return undefined;
   }

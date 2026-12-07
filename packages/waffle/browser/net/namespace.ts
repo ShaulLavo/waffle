@@ -5,7 +5,7 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { tcpAddress } from "./address.js";
+import { isIpv4MappedLoopback, tcpAddress } from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
@@ -43,6 +43,48 @@ export interface SocketKey {
   readonly mountKey: number;
   readonly ino: number;
 }
+/** FIFO waiter queue shared by `KernelSocketEndpoint` and `NetHelper` Unix listeners. */
+export class BacklogWaitQueue {
+  private readonly waiters: Array<{
+    readonly wake: (outcome: "space" | "closed") => void;
+    settled: boolean;
+  }> = [];
+
+  get size(): number {
+    return this.waiters.length;
+  }
+
+  wait(wake: (outcome: "space" | "closed") => void): () => void {
+    const entry = { wake, settled: false };
+    this.waiters.push(entry);
+    return () => {
+      if (entry.settled) return;
+      entry.settled = true;
+      const idx = this.waiters.indexOf(entry);
+      if (idx >= 0) this.waiters.splice(idx, 1);
+    };
+  }
+
+  wake(count: number): void {
+    this.drain("space", count);
+  }
+
+  close(): void {
+    this.drain("closed", Number.POSITIVE_INFINITY);
+  }
+
+  private drain(outcome: "space" | "closed", limit: number): void {
+    let woken = 0;
+    while (woken < limit && this.waiters.length > 0) {
+      const entry = this.waiters.shift()!;
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.wake(outcome);
+      woken++;
+    }
+  }
+}
+
 export interface PathListener {
   owner: object;
   handle: number;
@@ -53,6 +95,8 @@ export interface PathListener {
   /** Connections announced to the guest and not accepted yet (including claimed-uncommitted). */
   pending(): number;
   accept(socket: LoopbackSocket): void;
+  /** Subscribe to backlog space or listener close notifications (returns unsubscribe callback). */
+  waitForBacklogSpace?(wake: (outcome: "space" | "closed") => void): () => void;
 }
 /** Runtime-wide caps shared by pathname and abstract sockets. Unaccepted connections count as
  * pairs. */
@@ -84,6 +128,7 @@ function kind(local: Omit<PeerAddr, "port">): number {
 }
 function target(host: string | undefined, local: PeerAddr): number {
   if (host === undefined) return local.family === "IPv4" ? 4 : 6;
+  if (isIpv4MappedLoopback(host)) return 4;
   const address = tcpAddress(host);
   if (!address) return 0;
   return address.family === "IPv4" ? 4 : 6;
@@ -483,6 +528,7 @@ export class NetNamespace {
     port: number,
     sink: SocketSink,
     host?: string,
+    sourcePort?: number,
   ): { socket: LoopbackSocket; port: number; local: PeerAddr; peer: PeerAddr } | number {
     const listener = this.listeners.get(port);
     if (!listener || listener.generation === undefined) return TCP_REFUSED;
@@ -510,10 +556,14 @@ export class NetNamespace {
       };
     }, TCP_REFUSED);
     if (typeof opened === "number") return opened;
+    const clientLocal =
+      sourcePort !== undefined ? { ...opened.local, port: sourcePort } : opened.local;
+    const serverRemote =
+      sourcePort !== undefined ? { ...opened.remote, port: sourcePort } : opened.remote;
     const [client, server] = this.pair(opened.ids, () => {});
     client.receive(sink);
-    listener.accept(opened.remote, opened.accepted, server);
-    return { socket: client, port: opened.local.port, local: opened.local, peer: opened.accepted };
+    listener.accept(serverRemote, opened.accepted, server);
+    return { socket: client, port: clientLocal.port, local: clientLocal, peer: opened.accepted };
   }
   dispose(): void {
     try {

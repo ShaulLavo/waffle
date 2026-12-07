@@ -23,6 +23,8 @@ type State =
 /** Sink receiving lifecycle and byte events from a Page-owned `OutboundSocket`. */
 export interface OutboundSink {
   open(local: PeerAddr, peer: PeerAddr): void | Promise<void>;
+  /** Invoked after `open` resolves and the transport transitions to `"open"` (accepting writes). */
+  ready?(): void;
   data(bytes: Uint8Array): void | Promise<void>;
   end(): void | Promise<void>;
   writable(): void | Promise<void>;
@@ -94,6 +96,7 @@ export class OutboundSocket {
     if (this.state.kind !== "opening") return;
     this.state = { kind: "open", io };
     if (this.writeEnded) void this.finishWrite(io).catch((error) => this.fail(error));
+    this.sink.ready?.();
     void this.read(io).catch((error) => this.fail(error));
   }
 

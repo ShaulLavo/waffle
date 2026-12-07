@@ -302,9 +302,11 @@ export class SocketScopeRegistry {
         true,
         0o777,
       );
-      if (!proc.alive || proc.incarnation !== contextIncarnation) {
+      try {
+        this.requireRootedContext(contextKey, contextIncarnation);
+      } catch (err) {
         await unlinkSocketEntry(parentRoot, parent.leaf, created.ino).catch(() => {});
-        throw new VfsErrnoError(Errno.ESRCH, `Context ${contextKey} exited during socket bind`);
+        throw err;
       }
       const rollbackId = this.nextRollbackId++;
       this.posixBindings.set(rollbackId, {
@@ -348,7 +350,7 @@ export class SocketScopeRegistry {
     contextIncarnation: bigint,
     rawPath: string,
   ): Promise<PosixSocketKey> {
-    const { proc, rootIno } = this.requireRootedContext(contextKey, contextIncarnation);
+    const { proc } = this.requireRootedContext(contextKey, contextIncarnation);
     const bytes = validatePosixSocketPath(rawPath);
     const pinnedCwd = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
     try {
@@ -359,7 +361,8 @@ export class SocketScopeRegistry {
         false,
         ACCESS_WRITE,
       );
-      return { rootIno, mountKey: resolved.mountKey, ino: Number(resolved.ino) };
+      const live = this.requireRootedContext(contextKey, contextIncarnation);
+      return { rootIno: live.rootIno, mountKey: resolved.mountKey, ino: Number(resolved.ino) };
     } finally {
       if (pinnedCwd) await this.engine.releaseRetainedDirectory(pinnedCwd).catch(() => {});
     }

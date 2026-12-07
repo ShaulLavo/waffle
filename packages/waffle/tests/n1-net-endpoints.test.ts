@@ -8,8 +8,11 @@ import {
   NetType,
   SOCKET_RECEIVE_WINDOW,
 } from "../browser/net/endpoints.js";
-import { BACKLOG_FULL, NetNamespace } from "../browser/net/namespace.js";
+import { NetHelper } from "../browser/net/helper.js";
+import { BACKLOG_FULL, NetNamespace, TCP_REFUSED } from "../browser/net/namespace.js";
 import type { NetConnect } from "../browser/net/outbound.js";
+import { Kind } from "../browser/net/protocol.js";
+import { createRing, RingReader } from "../browser/net/ring.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   EADDRINUSE,
@@ -19,16 +22,22 @@ import {
   ENOPROTOOPT,
   EPIPE,
 } from "../core/control/errno.js";
+import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
+  CanonicalOfd,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_WRITE,
+  KernelProcessTable,
   pinSharedSlot,
   readSharedSlot,
   unpinSharedSlot,
 } from "../vfs/kernel/index.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { ROOT_CALLER } from "../vfs/types.js";
+import { SocketScopeRegistry } from "../vfs/worker/socket-scopes.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -158,7 +167,7 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
     expect(v4Client.takeSoError()).toBe(ECONNREFUSED);
     expect(v4Client.takeSoError()).toBe(0);
 
-    // 2. IPV6_V6ONLY = 1 rejects IPv4 and IPv4-mapped IPv6 connects while accepting ::1.
+    // 2. IPV6_V6ONLY = 1 rejects IPv4 and compressed/expanded IPv4-mapped IPv6 connects (POSIX & NetHelper).
     const v6Only = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
     expect(v6Only.setV6Only(true)).toBe(0);
     expect(table.bindTcp(v6Only, { domain: 2, address: "::", port: 0, scopeId: 0 })).toBe(0);
@@ -170,20 +179,38 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
       kind: "error",
       errno: ECONNREFUSED,
     });
-    const v4MappedBlocked = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
-    expect(
-      table.connectTcp(v4MappedBlocked, {
-        domain: 2,
-        address: "::ffff:127.0.0.1",
-        port: v6Port,
-        scopeId: 0,
-      }),
-    ).toEqual({ kind: "error", errno: ECONNREFUSED });
+    for (const mapped of [
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "0000:0000:0000:0000:0000:ffff:127.0.0.1",
+    ]) {
+      const blocked = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
+      expect(
+        table.connectTcp(blocked, { domain: 2, address: mapped, port: v6Port, scopeId: 0 }),
+      ).toEqual({ kind: "error", errno: ECONNREFUSED });
+      expect(ns.connect(v6Port, { data() {}, end() {} }, mapped)).toBe(TCP_REFUSED);
+    }
 
     const v6Ok = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
     expect(table.connectTcp(v6Ok, { domain: 2, address: "::1", port: v6Port, scopeId: 0 })).toEqual(
       { kind: "connected" },
     );
+
+    // Dual-stack `::` (IPV6_V6ONLY = 0) accepts expanded IPv4-mapped IPv6 connects.
+    const v6Dual = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
+    expect(table.bindTcp(v6Dual, { domain: 2, address: "::", port: 0, scopeId: 0 })).toBe(0);
+    const dualPort = v6Dual.localAddr?.domain === 2 ? v6Dual.localAddr.port : 0;
+    expect(table.listen(v6Dual, 4)).toBe(0);
+    const mappedDual = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0));
+    expect(
+      table.connectTcp(mappedDual, {
+        domain: 2,
+        address: "0:0:0:0:0:ffff:7f00:1",
+        port: dualPort,
+        scopeId: 0,
+      }),
+    ).toEqual({ kind: "connected" });
   });
 });
 
@@ -208,7 +235,7 @@ test("lossless EMFILE & claim-to-publication cancel preserve exact peer; shared 
     // 2nd POSIX connect AND NetHelper-level namespace.connectAbstract both observe BACKLOG_FULL!
     const c2 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
     const res2 = table.connectUnixAbstract(c2, "\0n1-backlog-one");
-    expect(res2).toEqual({ kind: "backlog-full", listener });
+    expect(res2.kind).toBe("backlog-full");
     expect(
       ns.connectAbstract("\0n1-backlog-one", {
         data() {},
@@ -221,10 +248,7 @@ test("lossless EMFILE & claim-to-publication cancel preserve exact peer; shared 
     expect(claimed1).toBeDefined();
     expect(listener.pendingCount()).toBe(1);
     expect(listener.claimNextAccept(102)).toBeUndefined();
-    expect(table.connectUnixAbstract(c2, "\0n1-backlog-one")).toEqual({
-      kind: "backlog-full",
-      listener,
-    });
+    expect(table.connectUnixAbstract(c2, "\0n1-backlog-one").kind).toBe("backlog-full");
 
     // Simulate EMFILE / cancellation before commitSocketSlot: release puts EXACT same peer back!
     expect(listener.releaseClaimedAccept(101)).toBe(true);
@@ -272,7 +296,7 @@ test("lossless EMFILE & claim-to-publication cancel preserve exact peer; shared 
   });
 });
 
-test("AF_UNIX backlogWaiters with waitingOnListener back-pointer: commit wake, listener close, and connecting socket close", async () => {
+test("AF_UNIX backlog waiters: commit wake, re-listen increase/decrease, listener close, and connecting close", async () => {
   await withSocketTable((table) => {
     const listener = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
     expect(table.bindUnixAbstract(listener, "\0n1-waiters")).toBe(0);
@@ -282,34 +306,57 @@ test("AF_UNIX backlogWaiters with waitingOnListener back-pointer: commit wake, l
     const c1 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
     expect(table.connectUnixAbstract(c1, "\0n1-waiters")).toEqual({ kind: "connected" });
 
-    // Park c2 and c3 on backlogWaiters.
+    // Park c2, c3, c4 on the shared PathListener backlog queue.
     const c2 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
     const c3 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
     const c4 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
+    const full = table.connectUnixAbstract(c2, "\0n1-waiters");
+    if (full.kind !== "backlog-full") throw new Error("expected backlog-full");
     const wakes: string[] = [];
-    listener.parkBacklogWaiter(c2, (reason) => wakes.push(`c2:${reason}`));
-    listener.parkBacklogWaiter(c3, (reason) => wakes.push(`c3:${reason}`));
-    listener.parkBacklogWaiter(c4, (reason) => wakes.push(`c4:${reason}`));
-    expect(listener.backlogWaiters.length).toBe(3);
+    c2.parkOnBacklogListener(full.listener, (reason) => wakes.push(`c2:${reason}`));
+    c3.parkOnBacklogListener(full.listener, (reason) => wakes.push(`c3:${reason}`));
+    c4.parkOnBacklogListener(full.listener, (reason) => wakes.push(`c4:${reason}`));
+    expect(listener.backlogWaiterCount()).toBe(3);
 
     // Closing c2 while parked cancels waitingOnListener -> wakes c2 with ebadf & removes from listener!
     table.onLastFdClosed(c2.id);
     expect(wakes).toEqual(["c2:ebadf"]);
     expect(c2.waitingOnListener).toBeUndefined();
-    expect(listener.backlogWaiters.length).toBe(2);
+    expect(listener.backlogWaiterCount()).toBe(2);
 
-    // Committing c1's accept wakes next waiter (c3) with "space"!
-    expect(listener.claimNextAccept(1)).toBeDefined();
-    expect(listener.commitClaimedAccept(1)).toBe(true);
+    // Increasing backlog from 1 to 2 wakes exactly 1 eligible waiter (c3)!
+    expect(table.listen(listener, 2)).toBe(0);
     expect(wakes).toEqual(["c2:ebadf", "c3:space"]);
     expect(c3.waitingOnListener).toBeUndefined();
-    expect(listener.backlogWaiters.length).toBe(1);
+    expect(listener.backlogWaiterCount()).toBe(1);
+    expect(table.connectUnixAbstract(c3, "\0n1-waiters")).toEqual({ kind: "connected" });
+    expect(listener.pendingCount()).toBe(2);
 
-    // Closing listener fails remaining waiter (c4) with "closed" (ECONNREFUSED)!
-    table.onLastFdClosed(listener.id);
-    expect(wakes).toEqual(["c2:ebadf", "c3:space", "c4:closed"]);
+    // Decreasing backlog from 2 to 1 while 2 are pending keeps c4 parked until pending drops < 1!
+    expect(table.listen(listener, 1)).toBe(0);
+    expect(wakes).toEqual(["c2:ebadf", "c3:space"]);
+    expect(listener.claimNextAccept(1)).toBeDefined();
+    expect(listener.commitClaimedAccept(1)).toBe(true);
+    expect(listener.pendingCount()).toBe(1);
+    expect(wakes).toEqual(["c2:ebadf", "c3:space"]);
+
+    // Accepting the 2nd pending drops pending to 0 < 1 -> wakes c4 with "space"!
+    expect(listener.claimNextAccept(2)).toBeDefined();
+    expect(listener.commitClaimedAccept(2)).toBe(true);
+    expect(wakes).toEqual(["c2:ebadf", "c3:space", "c4:space"]);
     expect(c4.waitingOnListener).toBeUndefined();
-    expect(listener.backlogWaiters.length).toBe(0);
+    expect(listener.backlogWaiterCount()).toBe(0);
+
+    // Park a new waiter and close listener -> wakes with "closed"!
+    const c5 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
+    expect(table.connectUnixAbstract(c4, "\0n1-waiters")).toEqual({ kind: "connected" });
+    const full2 = table.connectUnixAbstract(c5, "\0n1-waiters");
+    if (full2.kind !== "backlog-full") throw new Error("expected backlog-full");
+    c5.parkOnBacklogListener(full2.listener, (reason) => wakes.push(`c5:${reason}`));
+    table.onLastFdClosed(listener.id);
+    expect(wakes).toEqual(["c2:ebadf", "c3:space", "c4:space", "c5:closed"]);
+    expect(c5.waitingOnListener).toBeUndefined();
+    expect(listener.backlogWaiterCount()).toBe(0);
   });
 });
 
@@ -610,14 +657,26 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
       };
     };
 
+    // First connect notification must already be writable and accept an immediate write!
     const ep = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
-    expect(
-      table.connectTcp(ep, { domain: 1, address: "93.184.216.34", port: 443 }, echoConnect),
-    ).toEqual({ kind: "pending" });
-    await waitUntil(() => ep.state === "connected");
+    let firstWritable: boolean | undefined;
+    let firstWriteResult: ReturnType<KernelSocketEndpoint["writeBytes"]> | undefined;
+    const unsub = ep.onStateChange(() => {
+      if (ep.state !== "connected" || firstWriteResult !== undefined) return;
+      firstWritable = ep.readiness().writable;
+      firstWriteResult = ep.writeBytes(enc.encode("ping"));
+    });
+    try {
+      expect(
+        table.connectTcp(ep, { domain: 1, address: "93.184.216.34", port: 443 }, echoConnect),
+      ).toEqual({ kind: "pending" });
+      await waitUntil(() => ep.state === "connected");
+    } finally {
+      unsub();
+    }
     expect(ep.peerAddr).toEqual({ domain: 1, address: "93.184.216.34", port: 443 });
-
-    expect(ep.writeBytes(enc.encode("ping"))).toEqual({ kind: "sent", count: 4 });
+    expect(firstWritable).toBe(true);
+    expect(firstWriteResult).toEqual({ kind: "sent", count: 4 });
     await waitUntil(() => ep.queuedBytes >= 9);
     expect(dec.decode(ep.consumeBytes(64))).toBe("echo:ping");
     expect(ep.shutdown(NetShutdownHow.WR)).toBe(0);
@@ -638,6 +697,219 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
     expect(epFail.takeSoError()).toBe(ECONNREFUSED);
     expect(epFail.takeSoError()).toBe(0);
   });
+});
+
+test("bound TCP sockets preserve source address and port reservation across loopback/outbound connect, failure, and close", async () => {
+  await withSocketTable(async (table) => {
+    const server = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(server, { domain: 1, address: "127.0.0.1", port: 0 })).toBe(0);
+    const serverPort = server.localAddr?.domain === 1 ? server.localAddr.port : 0;
+    expect(table.listen(server, 4)).toBe(0);
+
+    // 1. Loopback: bind explicit port 49155, fail connect -> still bound & reserved; connect -> both peers see 49155.
+    const boundPort = 49155;
+    const client = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(client, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(0);
+    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: 49999 })).toEqual({
+      kind: "error",
+      errno: ECONNREFUSED,
+    });
+    expect(client.state).toBe("bound");
+    expect(client.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort });
+    const contender = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(contender, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(
+      EADDRINUSE,
+    );
+
+    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: serverPort })).toEqual(
+      { kind: "connected" },
+    );
+    expect(client.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort });
+    const accepted = server.claimNextAccept(1)!;
+    expect(accepted.peerAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort });
+    expect(server.commitClaimedAccept(1)).toBe(true);
+    expect(table.bindTcp(contender, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(
+      EADDRINUSE,
+    );
+
+    // Closing connected client releases port 49155 for reuse.
+    table.onLastFdClosed(client.id);
+    expect(table.bindTcp(contender, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(0);
+
+    // 2. Outbound: bound port 49157 survives failed outbound connect and stays reserved through open until close.
+    const outPort = 49157;
+    const outClient = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(outClient, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(0);
+    const failConnect: NetConnect = async () => {
+      const err = new Error("refused") as Error & { code: string };
+      err.code = "ECONNREFUSED";
+      throw err;
+    };
+    expect(
+      table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 80 }, failConnect),
+    ).toEqual({ kind: "pending" });
+    await waitUntil(() => outClient.state === "bound");
+    expect(outClient.takeSoError()).toBe(ECONNREFUSED);
+    expect(outClient.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: outPort });
+    const outContender = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
+    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(
+      EADDRINUSE,
+    );
+
+    const okConnect: NetConnect = async (target) => ({
+      remote: { address: target.host, family: "IPv4", port: target.port },
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+      writable: new WritableStream<Uint8Array>({ write() {} }),
+    });
+    expect(
+      table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 443 }, okConnect),
+    ).toEqual({ kind: "pending" });
+    await waitUntil(() => outClient.state === "connected");
+    expect(outClient.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: outPort });
+    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(
+      EADDRINUSE,
+    );
+    table.onLastFdClosed(outClient.id);
+    expect(table.bindTcp(outContender, { domain: 1, address: "127.0.0.1", port: outPort })).toBe(0);
+  });
+});
+
+test("blocking POSIX AF_UNIX connect parks on a full NetHelper listener and wakes on accept or close", async () => {
+  await withSocketTable(async (table, ns) => {
+    const ring = createRing();
+    const reader = new RingReader(ring);
+    const helper = new NetHelper(
+      ring,
+      async () => {
+        throw new Error("no fetch");
+      },
+      {},
+      ns,
+    );
+    try {
+      const name = "\0n1-nethelper-backlog";
+      const listenerId = 10;
+      const listenReply = new Int32Array(new SharedArrayBuffer(12));
+      helper.handle({
+        type: "unix-listen",
+        id: listenerId,
+        path: name,
+        unlinkOnClose: false,
+        reply: listenReply.buffer,
+      });
+      await waitUntil(() => Atomics.load(listenReply, 0) === 1);
+      expect(listenReply[2]).toBe(0);
+
+      // Fill NetHelper's full 64-entry Unix backlog.
+      for (let i = 0; i < 64; i++) {
+        const ep = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
+        expect(table.connectUnixAbstract(ep, name)).toEqual({ kind: "connected" });
+      }
+
+      // 65th POSIX connect hits backlog-full with NetHelper's shared PathListener!
+      const waiter1 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
+      const waiter2 = mustEndpoint(table.createSocket(NetDomain.UNIX, NetType.STREAM, 0));
+      const res1 = table.connectUnixAbstract(waiter1, name);
+      if (res1.kind !== "backlog-full") throw new Error(`expected backlog-full, got ${res1.kind}`);
+      const wakes: string[] = [];
+      waiter1.parkOnBacklogListener(res1.listener, (reason) => wakes.push(`w1:${reason}`));
+      waiter2.parkOnBacklogListener(res1.listener, (reason) => wakes.push(`w2:${reason}`));
+
+      // Pull the first announced connection from the ring and notify NetHelper of tcp-accept!
+      let rec: ReturnType<RingReader["drain"]>[number] | undefined;
+      await waitUntil(() => {
+        rec = reader.drain()[0];
+        return rec !== undefined;
+      });
+      expect(rec?.kind).toBe(Kind.Conn);
+      const { conn } = JSON.parse(dec.decode(rec!.payload)) as { conn: number };
+      helper.handle({ type: "tcp-accept", listener: listenerId, id: conn });
+      expect(wakes).toEqual(["w1:space"]);
+      expect(table.connectUnixAbstract(waiter1, name)).toEqual({ kind: "connected" });
+
+      // Closing NetHelper listener wakes remaining waiter2 with "closed"!
+      const closeReply = new Int32Array(new SharedArrayBuffer(12));
+      helper.handle({ type: "unix-close", id: listenerId, reply: closeReply.buffer });
+      await waitUntil(() => Atomics.load(closeReply, 0) === 1);
+      expect(closeReply[2]).toBe(0);
+      expect(wakes).toEqual(["w1:space", "w2:closed"]);
+    } finally {
+      helper.dispose();
+    }
+  });
+});
+
+test("connectProcessSocketPath rejects with ESRCH when context retires while path resolution is suspended", async () => {
+  const engine = new VfsEngine();
+  const processTable = new KernelProcessTable(engine);
+  const scopes = new SocketScopeRegistry(engine, processTable);
+  const baseDriver = new TmpfsDriver();
+  let lookupPaused!: () => void;
+  const pausedReady = new Promise<void>((resolve) => {
+    lookupPaused = resolve;
+  });
+  let releaseLookup!: () => void;
+  const lookupGate = new Promise<void>((resolve) => {
+    releaseLookup = resolve;
+  });
+  let pauseNextTarget = false;
+  const slowDriver = new Proxy(baseDriver, {
+    get(target, prop, receiver) {
+      if (prop === "lookup") {
+        return async (
+          caller: Parameters<TmpfsDriver["lookup"]>[0],
+          dirIno: Parameters<TmpfsDriver["lookup"]>[1],
+          name: Parameters<TmpfsDriver["lookup"]>[2],
+        ) => {
+          if (pauseNextTarget && dec.decode(name) === "app.sock") {
+            pauseNextTarget = false;
+            lookupPaused();
+            await lookupGate;
+          }
+          return target.lookup(caller, dirIno, name);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  await engine.mount({ at: "/", driver: slowDriver, type: "tmpfs" });
+  const proc = processTable.createProcess({ pid: 1, caller: ROOT_CALLER });
+  const rootOfd = await engine.openPath("/", { access: "read", directory: true }, ROOT_CALLER);
+  await proc.fds.installAt(3, new CanonicalOfd({ kind: "vfs", file: rootOfd }), {
+    rights: FD_RIGHT_READ,
+  });
+
+  try {
+    const bound = await scopes.bindProcessSocketPath(
+      proc.contextKey,
+      proc.incarnation,
+      "/app.sock",
+    );
+    await scopes.commitProcessSocketPath(bound.rollbackId);
+
+    pauseNextTarget = true;
+    const pendingConnect = scopes.connectProcessSocketPath(
+      proc.contextKey,
+      proc.incarnation,
+      "/app.sock",
+    );
+    await pausedReady;
+    await processTable.retireContext(proc.pid);
+    releaseLookup();
+
+    let caught: unknown;
+    try {
+      await pendingConnect;
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(VfsErrnoError);
+    expect((caught as VfsErrnoError).errno).toBe(Errno.ESRCH);
+  } finally {
+    await scopes.closeAll();
+  }
 });
 
 test("socketpair(AF_UNIX, SOCK_STREAM, 0) bidirectional I/O and shutdown", async () => {

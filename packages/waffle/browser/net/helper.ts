@@ -51,7 +51,13 @@ import {
   type RuntimeNetworkLookupOptions,
   type RuntimeNetworkLookupResult,
 } from "./address.js";
-import { BACKLOG_FULL, NetNamespace, LoopbackSocket, tcpReply } from "./namespace.js";
+import {
+  BACKLOG_FULL,
+  BacklogWaitQueue,
+  NetNamespace,
+  LoopbackSocket,
+  tcpReply,
+} from "./namespace.js";
 export { NetNamespace } from "./namespace.js";
 
 const encoder = new TextEncoder();
@@ -151,6 +157,8 @@ export class NetHelper {
   private pathListeners = new Map<number, PathBinding>();
   /** Abstract listener handle -> name. The namespace holds the binding; nothing to unlink. */
   private abstractListeners = new Map<number, string>();
+  /** Shared backlog waiter queues for Unix pathname and abstract listeners. */
+  private pathBacklog = new Map<number, BacklogWaitQueue>();
   /** Path requests in flight, by guest handle. Close or disposal drops the token. */
   private pathOperations = new Map<number, object>();
   private fileWrites: Promise<void> = Promise.resolve();
@@ -191,7 +199,9 @@ export class NetHelper {
         if (!this.claimed(req.id)) this.listen(req.id, req.port, req.host);
         return;
       case "tcp-accept":
-        this.pending.get(req.listener)?.delete(req.id);
+        if (this.pending.get(req.listener)?.delete(req.id)) {
+          this.pathBacklog.get(req.listener)?.wake(1);
+        }
         return;
       case "tcp-read":
         this.sockets.get(req.id)?.consumed(req.bytes);
@@ -220,8 +230,10 @@ export class NetHelper {
     const connections = Array.from(this.connections.values());
     const ports = Array.from(this.listeners.values(), ({ port }) => port);
     const bindings = Array.from(this.pathListeners.values());
+    const backlogs = Array.from(this.pathBacklog.values());
     this.pathListeners.clear();
     this.abstractListeners.clear();
+    this.pathBacklog.clear();
     this.pathOperations.clear();
     this.sockets.clear();
     this.outbound.clear();
@@ -247,6 +259,7 @@ export class NetHelper {
     }
     for (const conn of connections) attempt(() => conn.error("the server stopped"));
     for (const port of ports) attempt(() => this.hooks.stopped?.(port));
+    for (const queue of backlogs) attempt(() => queue.close());
     // The runtime owner retains and joins these; helper disposal itself stays synchronous.
     for (const { scope, lease, unlink } of bindings)
       attempt(() => void this.paths?.cleanup.unbind(scope, lease, unlink));
@@ -736,17 +749,20 @@ export class NetHelper {
     }
     const id = req.id;
     const local: SocketAddr = { family: "Unix", path: lease.path };
+    const backlog = new BacklogWaitQueue();
     const bound = this.namespace.listenPath(lease.key, {
       owner: this,
       handle: id,
       pending: () => this.pending.get(id)?.size ?? 0,
       accept: (socket) => this.acceptSocket(id, { family: "Unix", path: null }, local, socket),
+      waitForBacklogSpace: (wake) => backlog.wait(wake),
     });
     if (bound) {
       void paths.cleanup.unbind(scope, lease, true);
       return bound;
     }
     this.pathListeners.set(id, { scope, lease, unlink: req.unlinkOnClose });
+    this.pathBacklog.set(id, backlog);
     this.pending.set(id, new Set());
     return 0;
   }
@@ -772,6 +788,8 @@ export class NetHelper {
     if (!binding || !this.paths) return undefined;
     this.pathListeners.delete(id);
     this.namespace.unlistenPath(this, id);
+    this.pathBacklog.get(id)?.close();
+    this.pathBacklog.delete(id);
     this.endPending(id);
     return this.paths.cleanup.unbind(binding.scope, binding.lease, binding.unlink);
   }
@@ -785,14 +803,17 @@ export class NetHelper {
     if (req.type === "unix-connect") return this.connectAbstract(req.id, req.path);
     const id = req.id;
     const local: SocketAddr = { family: "Unix", path: req.path };
+    const backlog = new BacklogWaitQueue();
     const bound = this.namespace.listenAbstract(req.path, {
       owner: this,
       handle: id,
       pending: () => this.pending.get(id)?.size ?? 0,
       accept: (socket) => this.acceptSocket(id, { family: "Unix", path: null }, local, socket),
+      waitForBacklogSpace: (wake) => backlog.wait(wake),
     });
     if (bound) return bound;
     this.abstractListeners.set(id, req.path);
+    this.pathBacklog.set(id, backlog);
     this.pending.set(id, new Set());
     return 0;
   }
@@ -808,6 +829,8 @@ export class NetHelper {
   private closeAbstract(id: number): boolean {
     if (!this.abstractListeners.delete(id)) return false;
     this.namespace.unlistenAbstract(this, id);
+    this.pathBacklog.get(id)?.close();
+    this.pathBacklog.delete(id);
     this.endPending(id);
     return true;
   }

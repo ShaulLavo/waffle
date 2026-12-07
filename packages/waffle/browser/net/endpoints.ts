@@ -20,9 +20,10 @@ import {
   EPROTONOSUPPORT,
   ETIMEDOUT,
 } from "../../core/control/errno.js";
-import { tcpAddress } from "./address.js";
+import { isIpv4MappedLoopback, tcpAddress } from "./address.js";
 import {
   BACKLOG_FULL,
+  BacklogWaitQueue,
   LoopbackSocket,
   NetNamespace,
   TCP_INVALID,
@@ -102,21 +103,16 @@ export interface PendingAcceptEntry {
   claimedBy?: number;
 }
 
-export interface BacklogWaiter {
-  readonly endpoint: KernelSocketEndpoint;
-  readonly wake: (reason: "space" | "closed" | "ebadf") => void;
-  settled: boolean;
-}
+export type BacklogWaitOutcome = "space" | "closed" | "ebadf";
 
 interface WaitingOnListener {
-  readonly listener: KernelSocketEndpoint;
-  readonly waiter: BacklogWaiter;
+  cancel(notifyEbadf: boolean): void;
 }
 
 export type ConnectResult =
   | { readonly kind: "connected" }
   | { readonly kind: "pending" }
-  | { readonly kind: "backlog-full"; readonly listener: KernelSocketEndpoint }
+  | { readonly kind: "backlog-full"; readonly listener: PathListener }
   | { readonly kind: "error"; readonly errno: number };
 
 export type SendResult =
@@ -238,16 +234,13 @@ function peerAddrToKernel(domain: NetDomainValue, addr: PeerAddr): KernelSocketA
 }
 
 function normalizeLoopbackConnectHost(domain: NetDomainValue, address: string): string | undefined {
-  if (address === "0.0.0.0") return "127.0.0.1";
-  if (address === "::") return "::1";
-  if (domain === NetDomain.INET6 && /^::ffff:/i.test(address)) {
-    const parsedMapped = tcpAddress(address);
-    return parsedMapped ? "127.0.0.1" : undefined;
-  }
+  if (domain === NetDomain.INET6 && isIpv4MappedLoopback(address)) return "127.0.0.1";
   const parsed = tcpAddress(address);
   if (!parsed) return undefined;
   if (domain === NetDomain.INET4 && parsed.family !== "IPv4") return undefined;
-  return address;
+  if (parsed.address === "0.0.0.0") return "127.0.0.1";
+  if (parsed.address === "::") return "::1";
+  return parsed.address;
 }
 
 function normalizeBindHost(
@@ -297,9 +290,9 @@ export class KernelSocketEndpoint {
   destroyed = false;
 
   readonly pendingAccepts: PendingAcceptEntry[] = [];
-  readonly backlogWaiters: BacklogWaiter[] = [];
   waitingOnListener: WaitingOnListener | undefined;
 
+  private readonly backlogQueue = new BacklogWaitQueue();
   private readonly recvQueue = new ReceiveQueue();
   private readonly observers = new Set<() => void>();
   private transport: ActiveTransport | undefined;
@@ -448,11 +441,22 @@ export class KernelSocketEndpoint {
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
   createOutboundSink(): OutboundSink {
+    let pendingLocal: PeerAddr | undefined;
+    let pendingPeer: PeerAddr | undefined;
     return {
       open: (local, peer) => {
         if (this.fdsClosed || this.state !== "connecting") return;
-        this.localAddr = peerAddrToKernel(this.domain, local);
-        this.peerAddr = peerAddrToKernel(this.domain, peer);
+        pendingLocal = local;
+        pendingPeer = peer;
+      },
+      ready: () => {
+        if (this.fdsClosed || this.state !== "connecting") return;
+        if (!this.localAddr && pendingLocal) {
+          this.localAddr = peerAddrToKernel(this.domain, pendingLocal);
+        }
+        if (pendingPeer) {
+          this.peerAddr = peerAddrToKernel(this.domain, pendingPeer);
+        }
         this.state = "connected";
         this.notifyChange();
       },
@@ -476,7 +480,7 @@ export class KernelSocketEndpoint {
         const errno = mapNetErrorCode(failure.code);
         this.setSoError(errno);
         if (this.state === "connecting") {
-          this.state = "unbound";
+          this.state = this.registration ? "bound" : "unbound";
           this.transport = undefined;
         } else {
           this.peerReset = true;
@@ -534,7 +538,9 @@ export class KernelSocketEndpoint {
     const idx = this.pendingAccepts.findIndex((entry) => entry.claimedBy === claimId);
     if (idx < 0) return false;
     this.pendingAccepts.splice(idx, 1);
-    this.drainBacklogWaiters("space", 1);
+    if (this.pendingCount() < this.backlogLimit) {
+      this.backlogQueue.wake(1);
+    }
     this.notifyChange();
     return true;
   }
@@ -558,50 +564,54 @@ export class KernelSocketEndpoint {
     return true;
   }
 
-  /** Park a connecting `AF_UNIX` endpoint on this listener's backlog queue with a back-pointer. */
-  parkBacklogWaiter(
-    connecting: KernelSocketEndpoint,
-    wake: (reason: "space" | "closed" | "ebadf") => void,
-  ): () => void {
-    connecting.cancelWaitingOnListener();
-    const waiter: BacklogWaiter = { endpoint: connecting, wake, settled: false };
-    this.backlogWaiters.push(waiter);
-    connecting.waitingOnListener = { listener: this, waiter };
-    return () => {
-      if (waiter.settled) return;
-      waiter.settled = true;
-      const idx = this.backlogWaiters.indexOf(waiter);
-      if (idx >= 0) this.backlogWaiters.splice(idx, 1);
-      if (connecting.waitingOnListener?.waiter === waiter) {
-        connecting.waitingOnListener = undefined;
-      }
-    };
+  /** Number of parked FIFO backlog waiters on this listener endpoint. */
+  backlogWaiterCount(): number {
+    return this.backlogQueue.size;
   }
 
-  private drainBacklogWaiters(outcome: "space" | "closed", limit: number): void {
-    let woken = 0;
-    while (woken < limit && this.backlogWaiters.length > 0) {
-      const waiter = this.backlogWaiters.shift()!;
-      if (waiter.settled) continue;
-      waiter.settled = true;
-      if (waiter.endpoint.waitingOnListener?.waiter === waiter) {
-        waiter.endpoint.waitingOnListener = undefined;
-      }
-      waiter.wake(outcome);
-      woken++;
-    }
+  /** Subscribe to backlog space or listener close notifications on this listener endpoint. */
+  waitForBacklogSpace(wake: (outcome: "space" | "closed") => void): () => void {
+    return this.backlogQueue.wait(wake);
+  }
+
+  /** Wake up to `count` FIFO backlog waiters when capacity increases (e.g. re-listen). */
+  wakeBacklogWaiters(count: number): void {
+    if (count > 0) this.backlogQueue.wake(count);
+  }
+
+  /** Park this connecting `AF_UNIX` endpoint on any `PathListener` (POSIX or `NetHelper`). */
+  parkOnBacklogListener(
+    listener: PathListener,
+    wake: (reason: BacklogWaitOutcome) => void,
+  ): () => void {
+    this.cancelWaitingOnListener();
+    let settled = false;
+    const unsubscribe = listener.waitForBacklogSpace?.((outcome) => {
+      if (settled) return;
+      settled = true;
+      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
+      wake(outcome);
+    });
+    const handle: WaitingOnListener = {
+      cancel: (notifyEbadf: boolean) => {
+        if (settled) return;
+        settled = true;
+        unsubscribe?.();
+        if (notifyEbadf) wake("ebadf");
+      },
+    };
+    this.waitingOnListener = handle;
+    return () => {
+      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
+      handle.cancel(false);
+    };
   }
 
   cancelWaitingOnListener(notifyEbadf = false): void {
     const waiting = this.waitingOnListener;
     if (!waiting) return;
     this.waitingOnListener = undefined;
-    const { listener, waiter } = waiting;
-    if (waiter.settled) return;
-    waiter.settled = true;
-    const idx = listener.backlogWaiters.indexOf(waiter);
-    if (idx >= 0) listener.backlogWaiters.splice(idx, 1);
-    if (notifyEbadf) waiter.wake("ebadf");
+    waiting.cancel(notifyEbadf);
   }
 
   /** Capture an immutable contiguous peek snapshot without removing bytes or releasing credit. */
@@ -667,7 +677,7 @@ export class KernelSocketEndpoint {
     this.state = "closed";
     this.cancelWaitingOnListener(true);
     this.unregisterListener(namespace);
-    this.drainBacklogWaiters("closed", Number.POSITIVE_INFINITY);
+    this.backlogQueue.close();
     this.closeUnclaimedAccepts();
     const transport = this.transport;
     this.transport = undefined;
@@ -687,11 +697,6 @@ export class KernelSocketEndpoint {
     }
     this.recvQueue.clear();
     this.observers.clear();
-  }
-
-  /** Release any unbound/listening registration held by this endpoint in `NetNamespace`. */
-  releaseListenerRegistration(namespace: NetNamespace): void {
-    this.unregisterListener(namespace);
   }
 
   private unregisterListener(namespace: NetNamespace): void {
@@ -730,7 +735,6 @@ export class KernelSocketEndpoint {
  */
 export class KernelSocketTable {
   private readonly endpoints = new Map<number, KernelSocketEndpoint>();
-  private readonly pathListenerOwners = new WeakMap<PathListener, KernelSocketEndpoint>();
   private nextEndpointId = 1;
   private disposed = false;
 
@@ -849,7 +853,6 @@ export class KernelSocketTable {
     const listener = this.createPathListener(endpoint, { domain: 3, path: name });
     const bound = this.namespace.listenAbstract(name, listener);
     if (bound !== 0) return bound;
-    this.pathListenerOwners.set(listener, endpoint);
     endpoint.localAddr = { domain: 3, path: name };
     endpoint.setRegistration({ kind: "unix-abstract", listener }, 0);
     endpoint.state = "bound";
@@ -873,7 +876,6 @@ export class KernelSocketTable {
     const listener = this.createPathListener(endpoint, localAddr);
     const bound = this.namespace.listenPath(key, listener);
     if (bound !== 0) return bound;
-    this.pathListenerOwners.set(listener, endpoint);
     endpoint.localAddr = localAddr;
     endpoint.setRegistration({ kind: "unix-path", listener }, 0);
     endpoint.state = "bound";
@@ -910,6 +912,8 @@ export class KernelSocketTable {
     reg.listener.accepting = true;
     endpoint.setRegistration(reg, limit);
     endpoint.state = "listening";
+    const capacity = limit - endpoint.pendingCount();
+    if (capacity > 0) endpoint.wakeBacklogWaiters(capacity);
     return 0;
   }
 
@@ -929,18 +933,25 @@ export class KernelSocketTable {
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
       return { kind: "error", errno: ECONNREFUSED };
     }
+    const boundReg = endpoint.getRegistration();
+    const sourceLocal = boundReg?.kind === "tcp" ? boundReg.local : undefined;
     const loopbackHost = normalizeLoopbackConnectHost(endpoint.domain, addr.address);
     if (loopbackHost !== undefined) {
+      if (
+        endpoint.domain === NetDomain.INET6 &&
+        sourceLocal?.address === "::1" &&
+        loopbackHost === "127.0.0.1"
+      ) {
+        return { kind: "error", errno: EADDRNOTAVAIL };
+      }
       const connected = this.namespace.connect(
         addr.port,
         endpoint.createLoopbackSink(),
         loopbackHost,
+        sourceLocal?.port,
       );
       if (typeof connected === "number") {
         return { kind: "error", errno: mapTcpConnectStatus(connected) };
-      }
-      if (endpoint.state === "bound") {
-        endpoint.releaseListenerRegistration(this.namespace);
       }
       endpoint.setTransport({ kind: "loopback", socket: connected.socket });
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local);
@@ -950,9 +961,6 @@ export class KernelSocketTable {
       return { kind: "connected" };
     }
     if (!outboundConnect) return { kind: "error", errno: ENETUNREACH };
-    if (endpoint.state === "bound") {
-      endpoint.releaseListenerRegistration(this.namespace);
-    }
     const outbound = new OutboundSocket(
       { host: addr.address, port: addr.port },
       endpoint.createOutboundSink(),
@@ -1011,9 +1019,9 @@ export class KernelSocketTable {
     }
     if (result === BACKLOG_FULL) {
       const pathListener = lookupListener();
-      const owner = pathListener ? this.pathListenerOwners.get(pathListener) : undefined;
-      if (owner) return { kind: "backlog-full", listener: owner };
-      // Non-POSIX listener (e.g. NetHelper) has no backlogWaiters queue: surface EAGAIN/ECONNREFUSED.
+      if (pathListener?.waitForBacklogSpace) {
+        return { kind: "backlog-full", listener: pathListener };
+      }
       return { kind: "error", errno: EAGAIN };
     }
     return { kind: "error", errno: result };
@@ -1052,6 +1060,7 @@ export class KernelSocketTable {
       accepting: false,
       backlogLimit: MAX_UNIX_BACKLOG,
       pending: () => listenerEndpoint.pendingCount(),
+      waitForBacklogSpace: (wake) => listenerEndpoint.waitForBacklogSpace(wake),
       accept: (socket) => {
         const peer = new KernelSocketEndpoint(
           this,
