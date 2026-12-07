@@ -11,7 +11,7 @@ import type { ServiceWorkerEntry } from "../storage-allocation.js";
 import { writeResult } from "./result-file.js";
 export { writeResult } from "./result-file.js";
 import { readReportBody, dispatchReports } from "./collector-fetch.js";
-import { HostDrive } from "./host-drive.js";
+import { HostDrive, type Every, type HostRun } from "./host-drive.js";
 import { HostConsumers } from "./owned-consumers.js";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -65,7 +65,7 @@ function cleanupFailureDetail(
 function selectedFixture(
   declaration: FixtureDeclaration | undefined,
   selected: readonly string[],
-  fail: (detail: string) => void,
+  fail: (detail: string, cause?: unknown) => void,
 ): FixtureOwner | undefined {
   if (!declaration || !selected.includes(declaration.caseId)) return;
   return new FixtureOwner(declaration, fail);
@@ -98,7 +98,7 @@ export function serveCollector(
           receive: (body) => collector.receive(body),
           heartbeat: (body) => collector.heartbeat(body),
           retirement: (url) => retirementCommand(collector, url),
-          fail: (category, detail) => collector.fail(category, detail),
+          fail: (category, detail, cause) => collector.fail(category, detail, undefined, cause),
         });
         if (report) return report;
         if (fixtures?.owner.has(url.pathname))
@@ -140,7 +140,8 @@ export function serveCollector(
       } catch (error) {
         if (error instanceof ObservationClosed)
           return Response.json({ error: error.message }, { status: 410, headers });
-        if (!(error instanceof ReportRejected)) collector.fail("collector", String(error));
+        if (!(error instanceof ReportRejected))
+          collector.fail("collector", String(error), collector.active, error);
         return Response.json({ error: String(error) }, { status: 409, headers });
       }
     },
@@ -212,7 +213,7 @@ function bindConsoleFailure(
   if (!declared) return;
   if (!observation) throw new Error("Console observation unavailable");
   void observation.failure.then((error) =>
-    collector.fail("browser-observation", error.message, state),
+    collector.fail("browser-observation", error.message, state, error),
   );
   if (!observation.console || !observation.settleConsole)
     throw new Error("Console observation unavailable");
@@ -304,8 +305,20 @@ export type RunOptions = {
 export type SuiteHost = {
   /** The deadline factory for driver startup and cleanup documents. */
   readonly timeout: (ms: number) => AbortSignal;
+  /** The run watchdog's and host case monitor's poll. */
+  readonly every: Every;
+  /** The wait between a document's state polls. */
+  readonly pause: (ms: number) => Promise<void>;
 };
-const processSuiteHost: SuiteHost = { timeout: (ms) => AbortSignal.timeout(ms) };
+/** The process's own facilities. Tests spread it and replace the one they step. */
+export const processSuiteHost: SuiteHost = {
+  timeout: (ms) => AbortSignal.timeout(ms),
+  every: (ms, tick) => {
+    const interval = setInterval(tick, ms);
+    return () => clearInterval(interval);
+  },
+  pause: (ms) => Bun.sleep(ms),
+};
 type FirstCommandFailure = NativeCommandFailure & {
   readonly hostNow: number;
   readonly lastHeartbeatAgeMs: number | null;
@@ -509,17 +522,17 @@ export async function runPageSuiteWith<R>(
   adapter: SuiteAdapter<R>,
   factory: DriverFactory,
   options: RunOptions,
-  { timeout }: SuiteHost,
+  { timeout, every, pause }: SuiteHost,
 ): Promise<SuiteResult> {
   const { started, port, page } = runConfiguration(adapter, options);
   const controller = new AbortController();
   let expire = () => {};
-  const watchdog = setInterval(() => expire(), 25);
+  const stopWatchdog = every(25, () => expire());
   let selection: ReturnType<typeof selectCases<R>>;
   try {
     selection = selectCases(adapter, options);
   } catch (error) {
-    clearInterval(watchdog);
+    stopWatchdog();
     throw error;
   }
   const { required, selectedCases, selected, run, collector, budgets } = selection;
@@ -566,10 +579,12 @@ export async function runPageSuiteWith<R>(
   let applicationCleanup = { fixture: absent(), callbacks: absent() };
   let workerEntry: Omit<ServiceWorkerEntry, "clientURL"> | undefined;
   let sealed = false;
+  let executing = true;
   let preparation: Promise<void> | undefined;
   let cleaning: Promise<void> | undefined;
   const interrupted = () => {
-    if (cleaning) return;
+    if (cleaning || !executing || collector.terminal) return;
+    collector.terminate("interrupted", "interrupted");
     collector.fail("interrupted", "Run interrupted");
     application?.revoke("interrupted");
     controller.abort("interrupted");
@@ -577,7 +592,7 @@ export async function runPageSuiteWith<R>(
   const stop = (): Promise<void> => (cleaning ??= Promise.resolve().then(teardown));
   const teardown = async (): Promise<void> => {
     collector.cancel();
-    application?.revoke("execution stopped");
+    application?.revoke(collector.terminal?.reason ?? "execution stopped");
     consumers.revoke();
     collector.abandon("execution stopped");
     controller.abort("execution stopped");
@@ -633,27 +648,62 @@ export async function runPageSuiteWith<R>(
   options.signal?.addEventListener("abort", interrupted, { once: true });
   if (options.signal?.aborted) interrupted();
   const signal = controller.signal;
-  const expireRun = () => {
-    if (signal.aborted) return;
+  const runDeadline = started + budgets.run;
+  let resultWait: { state: DocumentState; deadline: number } | undefined;
+  // The run's one terminal outcome is `collector.terminal`. Whichever poller first sees a passed
+  // deadline settles it from the deadlines' instants, so the earliest expiry wins and every later
+  // observer reads it. A run expiry is recorded and aborts here; a result expiry is recorded by
+  // the document awaiting it.
+  const decide = (): string | undefined => {
+    if (collector.terminal || !executing) return collector.terminal?.kind;
+    const now = performance.now();
+    const result = resultWait;
+    const resultAt =
+      result && (result.state.terminalAt ?? now) >= result.deadline ? result.deadline : Infinity;
+    if (now < runDeadline && resultAt === Infinity) return;
+    if (resultAt < runDeadline)
+      return collector.terminate("result-timeout", new Error("result-timeout")).kind;
+    collector.terminate("run-timeout", "run-timeout");
     collector.fail("run-timeout", "Absolute run deadline");
     controller.abort("run-timeout");
+    return "run-timeout";
   };
-  const checkDeadline = () => {
-    if (signal.aborted || performance.now() - started < budgets.run) return;
-    expireRun();
+  const execution: Execution = {
+    decide,
+    every,
+    conclude: (kind, reason = new Error(kind)) => {
+      if (executing) collector.terminate(kind, reason);
+      return collector.terminal?.kind;
+    },
+    awaitResult: (state, deadline) => {
+      const wait = { state, deadline };
+      resultWait = wait;
+      return () => {
+        if (resultWait === wait) resultWait = undefined;
+      };
+    },
+  };
+  // Execution ends before cleanup opens: the expiry is settled, and no later deadline can cancel
+  // the cleanup that follows.
+  const endExecution = () => {
+    if (!executing) return;
+    decide();
+    executing = false;
+    stopWatchdog();
   };
   const checkExecution = () => {
-    checkDeadline();
+    decide();
     signal.throwIfAborted();
   };
-  expire = checkDeadline;
-  checkDeadline();
+  expire = decide;
+  decide();
   async function document(
     group: Group,
     item: SuiteCase<R> | null,
     cleanupOnly = false,
   ): Promise<void> {
     const operationSignal = cleanupOnly ? timeout(15_000) : signal;
+    const documentExecution = cleanupOnly ? undefined : execution;
     let priorFailures = cleanupOnly ? collector.failures.length : 0;
     if (!driver || !fixture || driver.uncertain)
       throw new Error("Driver unavailable or command completion uncertain");
@@ -751,7 +801,7 @@ export async function runPageSuiteWith<R>(
             },
             fixture.assetOwner,
             observation,
-            expireRun,
+            documentExecution,
           )
         : undefined;
       if (host) hostCases.push(host);
@@ -765,6 +815,7 @@ export async function runPageSuiteWith<R>(
           budgets,
           started,
           operationSignal,
+          { pause, execution: documentExecution },
         );
         await host.admit();
         await host.drive(item.drive);
@@ -779,8 +830,12 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        priorFailures,
-        teardown.deadline,
+        {
+          pause,
+          priorFailures,
+          resultDeadline: teardown.deadline,
+          execution: documentExecution,
+        },
       );
       if (host?.uncontainedPageWork()) throw new Error("Uncontained page task or teardown");
       if (collector.reply(false, state).kind === "cancelled")
@@ -794,12 +849,16 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        priorFailures,
-        teardown.deadline,
+        {
+          pause,
+          priorFailures,
+          resultDeadline: teardown.deadline,
+          execution: documentExecution,
+        },
       );
-      await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures);
+      await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures, pause);
       operationSignal.throwIfAborted();
-      if (!cleanupOnly) checkDeadline();
+      if (!cleanupOnly) decide();
       operationSignal.throwIfAborted();
       fixture.configurations.delete(token);
       if (item?.id === adapter.fixture?.caseId) application?.revoke("case document retired");
@@ -821,7 +880,7 @@ export async function runPageSuiteWith<R>(
       )
     )
       return;
-    application?.revoke("interrupted finish");
+    application?.revoke(collector.terminal?.reason ?? "interrupted finish");
     collector.abandon(String(error));
     try {
       await document({ id: "cleanup-finish", role: "finish", caseIds: [] }, null, true);
@@ -836,12 +895,16 @@ export async function runPageSuiteWith<R>(
       process.env.STORAGE_SCRATCH_ROOT ??
       (process.platform === "darwin" ? join(homedir(), "tmp") : "/work/tmp");
     validateDeclarations(adapter, required, page);
-    application = selectedFixture(adapter.fixture, selected, (detail) => {
-      if (!sealed) collector.fail("fixture", detail);
+    application = selectedFixture(adapter.fixture, selected, (detail, cause) => {
+      if (!sealed) collector.fail("fixture", detail, undefined, cause);
     });
-    controller.signal.addEventListener("abort", () => application?.revoke("run cancelled"), {
-      once: true,
-    });
+    controller.signal.addEventListener(
+      "abort",
+      () => application?.revoke(controller.signal.reason),
+      {
+        once: true,
+      },
+    );
     if (port !== undefined && port !== 0) probePort(port);
     checkExecution();
     await mkdir(root, { recursive: true });
@@ -887,6 +950,7 @@ export async function runPageSuiteWith<R>(
     if (!selected.length) throw new Error("No selected suite cases");
     await document({ id: "list", role: "list", caseIds: [] }, null);
     for (const item of selectedCases) {
+      checkExecution();
       if (collector.failures.length) throw new Error("Sticky host failure stops case dispatch");
       await document(
         {
@@ -909,6 +973,7 @@ export async function runPageSuiteWith<R>(
       detail: "Finish document exact-ledger deletion and final acknowledgement",
     };
   } catch (error) {
+    endExecution();
     collector.fail(driver?.uncertain ? "driver-lost" : "host", String(error));
     await interruptedFinish(error);
     let status: CleanupStep["status"];
@@ -919,8 +984,7 @@ export async function runPageSuiteWith<R>(
       detail: "Run stopped; exact registered ledger retained in result",
     };
   } finally {
-    checkDeadline();
-    clearInterval(watchdog);
+    endExecution();
     await stop();
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
@@ -1032,6 +1096,18 @@ function overdueCategory(category: string, overdue: string): string {
   if (category !== "responsive") return category;
   return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
+/** The run's single terminal expiry decision, shared by every poller of an executing run. */
+type Execution = HostRun & {
+  /** Arms the awaited document's result deadline until the returned disarm. */
+  readonly awaitResult: (state: DocumentState, deadline: number) => () => void;
+};
+type AwaitLimits = {
+  pause: (ms: number) => Promise<void>;
+  priorFailures?: number;
+  resultDeadline?: number;
+  /** The executing run, whose aborted `signal` ends this wait. Absent for cleanup. */
+  execution?: Execution;
+};
 async function awaitState(
   state: DocumentState,
   done: () => boolean,
@@ -1040,23 +1116,66 @@ async function awaitState(
   budgets: Budgets,
   started: number,
   signal: AbortSignal,
-  priorFailures = 0,
-  resultDeadline?: number,
+  limits: AwaitLimits,
+): Promise<void> {
+  const { execution, resultDeadline } = limits;
+  const disarm =
+    execution && resultDeadline !== undefined
+      ? execution.awaitResult(state, resultDeadline)
+      : undefined;
+  try {
+    await awaitStateLoop(state, done, collector, driver, budgets, started, signal, limits);
+  } finally {
+    disarm?.();
+  }
+}
+async function awaitStateLoop(
+  state: DocumentState,
+  done: () => boolean,
+  collector: Collector,
+  driver: Omit<Driver, "press">,
+  budgets: Budgets,
+  started: number,
+  signal: AbortSignal,
+  { pause, priorFailures = 0, resultDeadline, execution }: AwaitLimits,
 ): Promise<void> {
   for (;;) {
     signal.throwIfAborted();
-    const resultOverdue =
-      resultDeadline !== undefined && (state.terminalAt ?? performance.now()) >= resultDeadline;
-    if (!resultOverdue && done()) return;
-    const overdue = resultOverdue ? "result-timeout" : collector.deadline(budgets, started);
+    const settled = settledExpiry(state, resultDeadline, execution);
+    // A run expiry or interruption has aborted `signal`.
+    signal.throwIfAborted();
+    // Another poller settled and recorded the run's outcome; this document only ends with it.
+    if (settled && settled !== "result-timeout") throw new Error(settled);
+    if (!settled && done()) return;
+    const overdue = settled ?? collector.deadline(budgets, started);
+    // The run deadline is the run's to settle against the result deadline, not this document's.
+    if (overdue === "run-timeout" && execution?.decide()) continue;
     if (overdue) {
+      execution?.conclude(overdue);
       const category = await probeDocument(state, driver, signal);
+      throwIfTerminal(collector, signal);
       collector.fail(overdueCategory(category, overdue), overdue, state);
       throw new Error(overdue);
     }
     if (collector.failures.length > priorFailures) throw new Error("Collector has sticky failure");
-    await Bun.sleep(25);
+    await pause(25);
   }
+}
+/**
+ * Rethrows the run's terminal reason when it aborted `signal`, so a probe that the run's end cut
+ * short is never recorded as a page or driver classification.
+ */
+function throwIfTerminal(collector: Collector, signal: AbortSignal): void {
+  if (signal.aborted && collector.consequence(signal.reason)) throw signal.reason;
+}
+function settledExpiry(
+  state: DocumentState,
+  resultDeadline: number | undefined,
+  execution: Execution | undefined,
+): string | undefined {
+  if (execution) return execution.decide();
+  if (resultDeadline !== undefined && (state.terminalAt ?? performance.now()) >= resultDeadline)
+    return "result-timeout";
 }
 export async function probeDocument(
   state: DocumentState,
@@ -1096,16 +1215,22 @@ export async function retireDocument(
   driver: Omit<Driver, "press">,
   signal: AbortSignal,
   priorFailures = 0,
+  pause = (ms: number) => Bun.sleep(ms),
 ): Promise<void> {
   const classification = await probeDocument(state, driver, signal);
+  throwIfTerminal(collector, signal);
   if (classification !== "responsive") {
     collector.fail(classification, "Document lost before retirement", state);
     throw new Error(classification);
   }
   const until = performance.now() + 5000;
   while (performance.now() < until) {
+    throwIfTerminal(collector, signal);
+    signal.throwIfAborted();
     const source = `const r = window.__pageRunner; if (!r || r.doc !== ${JSON.stringify(state.doc)} || r.pending !== 0 || r.failure || r.ackedThrough !== ${state.messages.length - 1}) return null; r.retired = true; return { doc: r.doc, ackedThrough: r.ackedThrough };`;
     const value = await driver.script(source, signal);
+    throwIfTerminal(collector, signal);
+    signal.throwIfAborted();
     if (record(value) && value.doc === state.doc && typeof value.ackedThrough === "number") {
       await collector.consoleObservation(state)?.settleConsole?.();
       collector.retire(state, value.ackedThrough);
@@ -1113,8 +1238,10 @@ export async function retireDocument(
     }
     if (collector.failures.length > priorFailures)
       throw new Error("Sticky failure before retirement");
-    await Bun.sleep(25);
+    await pause(25);
   }
+  throwIfTerminal(collector, signal);
+  signal.throwIfAborted();
   throw new Error("Retirement barrier missing final report acknowledgement");
 }
 

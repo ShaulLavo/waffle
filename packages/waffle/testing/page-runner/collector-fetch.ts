@@ -13,7 +13,7 @@ export type ReportSink = {
   receive(body: unknown, inspect?: (body: unknown) => void): { ackedThrough: number };
   heartbeat(body: unknown): HostReply;
   retirement(url: URL): HostReply;
-  fail(category: string, detail: string): void;
+  fail(category: string, detail: string, cause?: unknown): void;
 };
 export function reservedReportPath(path: string): boolean {
   return ["/report", "/heartbeat", "/retire"].includes(path);
@@ -59,7 +59,7 @@ export async function dispatchReports(
   } catch (error) {
     if (error instanceof ObservationClosed)
       return Response.json({ error: error.message }, { status: 410, headers: collectorHeaders });
-    if (!(error instanceof ReportRejected)) sink.fail("collector", String(error));
+    if (!(error instanceof ReportRejected)) sink.fail("collector", String(error), error);
     return Response.json({ error: String(error) }, { status: 409, headers: collectorHeaders });
   }
 }
