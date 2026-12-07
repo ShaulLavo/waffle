@@ -102,14 +102,33 @@ function expectedCommandLabel(entry: string): string {
 function expectedFailureMessage(entry: string): string {
   return `${expectedCommandLabel(entry)} failed`;
 }
+function expectedFullMatrixCommands(): string[] {
+  const entries: string[] = [
+    `${nativeGpu}:chromium`,
+    `${asyncGpu}:chromium,firefox`,
+    `${asyncGpu}:webkit`,
+    `${bootstrapArrival}:webkit`,
+  ];
+  for (const runner of runners) {
+    for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
+      entries.push(`${runner}:${phase}`);
+    }
+  }
+  for (const runner of isolatedRunners) {
+    entries.push(`${runner}:${isolatedEngines(runner)}`);
+  }
+  return entries.map((entry) => JSON.stringify(expectedCommandArgv(entry))).toSorted();
+}
+const expectedFullCommands = expectedFullMatrixCommands();
+
 function createLimiter(limit: number): <T>(work: () => Promise<T>) => Promise<T> {
   let active = 0;
   const waiters: (() => void)[] = [];
   return async <T>(work: () => Promise<T>): Promise<T> => {
     while (active >= limit) {
-      await new Promise<void>((resolve) => {
-        waiters.push(resolve);
-      });
+      const waiter = Promise.withResolvers<void>();
+      waiters.push(waiter.resolve);
+      await waiter.promise;
     }
     active += 1;
     try {
@@ -548,8 +567,7 @@ async function verifyMatrixBlocking(failing: readonly string[]): Promise<void> {
     }),
   );
   expect(result.failed).toBe(true);
-  expect(result.commands).toHaveLength(55);
-  expect(new Set(result.commands).size).toBe(55);
+  expect(result.commands.toSorted()).toEqual(expectedFullCommands);
   for (const argv of expectedArgvs) {
     expect(result.commands).toContain(JSON.stringify(argv));
   }

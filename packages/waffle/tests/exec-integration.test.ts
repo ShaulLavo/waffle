@@ -53,29 +53,46 @@ function assertPreparedExecResult(
   return result.stdout.trim();
 }
 
+interface PreparedRunState {
+  readonly budget: SubprocessBudget;
+  readonly controlPath: string;
+  readonly workerHref: string;
+  readonly results: Map<ExecIntegrationMode, string>;
+  next: number;
+  failed: boolean;
+}
+
+async function runPreparedWorker(state: PreparedRunState): Promise<void> {
+  while (!state.failed && state.next < modes.length) {
+    const mode = modes[state.next++]!;
+    try {
+      const ran = await state.budget.run(["node", state.controlPath, mode, state.workerHref], {
+        limitMs: CHILD_LIMIT_MS,
+      });
+      state.results.set(mode, assertPreparedExecResult(mode, ran));
+    } catch (error) {
+      state.failed = true;
+      throw error;
+    }
+  }
+}
+
 async function runPreparedModes(
   budget: SubprocessBudget,
   controlPath: string,
   workerHref: string,
 ): Promise<Map<ExecIntegrationMode, string>> {
-  const results = new Map<ExecIntegrationMode, string>();
-  let next = 0;
-  let failed = false;
-  const runWorker = async (): Promise<void> => {
-    while (!failed && next < modes.length) {
-      const mode = modes[next++]!;
-      try {
-        const ran = await budget.run(["node", controlPath, mode, workerHref], {
-          limitMs: CHILD_LIMIT_MS,
-        });
-        results.set(mode, assertPreparedExecResult(mode, ran));
-      } catch (error) {
-        failed = true;
-        throw error;
-      }
-    }
+  const state: PreparedRunState = {
+    budget,
+    controlPath,
+    workerHref,
+    results: new Map(),
+    next: 0,
+    failed: false,
   };
-  const settled = await Promise.allSettled(Array.from({ length: 5 }, () => runWorker()));
+  const settled = await Promise.allSettled(
+    Array.from({ length: 5 }, () => runPreparedWorker(state)),
+  );
   let cleanupError: CommandCleanupError | undefined;
   let firstError: unknown;
   let rejected = false;
@@ -89,7 +106,7 @@ async function runPreparedModes(
   }
   if (cleanupError) throw cleanupError;
   if (rejected) throw firstError;
-  return results;
+  return state.results;
 }
 
 test(
