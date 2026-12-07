@@ -3,7 +3,7 @@ import { relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import ts from "typescript-api";
 import { createReadOnlyProgram } from "./private-authority-program.ts";
-import { loadTimeTestHooks } from "./load-time-test-hooks.ts";
+import { loadTimeTestHooks } from "../scripts/load-time-test-hooks.ts";
 import { createNativeReferences } from "./private-authority-references.ts";
 
 export interface JavaScriptExceptions {
