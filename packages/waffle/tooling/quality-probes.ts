@@ -234,11 +234,14 @@ async function retiredImportProbes(): Promise<void> {
     {},
     `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
   );
-  await writeFile(kernelSeed, 'export const probe = () => import("../../pr\\u006fc/stub.js");\n');
+  await writeFile(
+    kernelSeed,
+    'export const probe = () => import("../../pr\\u006fc/node-wasi.js");\n',
+  );
   await ownersMustFail(
     "retired module through an escaped dynamic import literal",
     {},
-    `${seed}:1 loads proc/stub.ts`,
+    `${seed}:1 loads proc/node-wasi.ts`,
   );
   await writeFile(
     kernelSeed,
@@ -251,11 +254,11 @@ async function retiredImportProbes(): Promise<void> {
   );
   await rm(kernelSeed);
   await mkdir(nestedSeed);
-  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/stub.js";\n');
+  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/node-wasi.js";\n');
   await ownersMustFail(
     "retired module re-exported from a nested runtime.ts",
     {},
-    `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/stub.ts`,
+    `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/node-wasi.ts`,
   );
   await rm(nestedSeed, { recursive: true });
   // An exemption covers one importer and the names it lists, and nothing else.
@@ -287,12 +290,12 @@ async function retiredImportProbes(): Promise<void> {
   );
   await rm(kernelSeed);
   const stale = await seededMap({
-    "Retired import exemptions": "| `proc/abi.ts` | `proc/stub.ts` | |",
+    "Retired import exemptions": "| `proc/abi.ts` | `proc/node-wasi.ts` | |",
   });
   await ownersMustFail(
     "stale retired-import exemption",
     ownersOptions(stale),
-    "exemption matches no retired load; remove it: proc/abi.ts imports proc/stub.ts",
+    "exemption matches no retired load; remove it: proc/abi.ts imports proc/node-wasi.ts",
   );
 }
 
