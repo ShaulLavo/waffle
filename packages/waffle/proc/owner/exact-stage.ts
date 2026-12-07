@@ -54,20 +54,20 @@ import {
 } from "../../vfs/kernel/slot-table.js";
 import { socketKernelRightsToWasiMask } from "../../vfs/kernel/socket-rights.js";
 import type { OpenOptions } from "../../vfs/types.js";
-import type { PipeReservation, SharedPipe } from "../pipes.js";
+import type { PipeMode } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import type { WorkerDescriptorBinding } from "../worker-client.js";
-import type { CommittedResource, UntransferableReason } from "./attachment.js";
+import type { CommittedResource, UntransferableReason, WirePipe } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 
 const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
 const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
 
-/** Child-side pipe reservation held by a prepared spawn until commit or rollback. */
-export interface HeldPipeReservation {
-  readonly pipe: SharedPipe;
-  readonly reservation: PipeReservation;
-}
+/** Resource entry during exact-spawn staging before surviving non-VFS holds are allocated. */
+export type ExactStageResource =
+  | CommittedResource
+  | { readonly kind: "deferred-pipe"; readonly end: WirePipe }
+  | { readonly kind: "deferred-tty"; readonly endpointId: number };
 
 /**
  * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
@@ -165,9 +165,7 @@ export interface ExactStagePlan {
 
 export interface ExactStageFinalized {
   readonly bindings: WorkerDescriptorBinding[];
-  readonly resources: unknown[];
-  readonly unusedReservations: readonly HeldPipeReservation[];
-  readonly unusedTtyTransfers: readonly number[];
+  readonly resources: ExactStageResource[];
 }
 
 interface ExactPlanState {
@@ -184,7 +182,7 @@ interface ExactPlanState {
 
 function seedExactState(
   bindings: readonly OwnerWireBinding[],
-  resources: readonly CommittedResource[],
+  resources: readonly ExactStageResource[],
 ): ExactPlanState {
   const table = new Map<number, ExactSlot>();
   const kernelFdRefs = new Map<number, number>();
@@ -355,9 +353,15 @@ function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
   state.kernelActions.push({ kind: "close", fd: kernelFd });
 }
 
+function pipeModeOf(resource: ExactStageResource | undefined): PipeMode | undefined {
+  if (resource?.kind === "pipe") return resource.reservation.mode;
+  if (resource?.kind === "deferred-pipe") return resource.end.mode;
+  return undefined;
+}
+
 function buildInitialGuestFds(
   bindings: readonly OwnerWireBinding[],
-  resources: readonly CommittedResource[],
+  resources: readonly ExactStageResource[],
 ): StageGuestFdSpec[] {
   const specs: StageGuestFdSpec[] = [];
   for (let index = 0; index < bindings.length; index++) {
@@ -376,9 +380,9 @@ function buildInitialGuestFds(
       });
       continue;
     }
-    if (resource?.kind === "pipe") {
-      if (resource.reservation.mode === "read") rightsBase &= ~RIGHT_FD_WRITE;
-      else rightsBase &= ~RIGHT_FD_READ;
+    const pipeMode = pipeModeOf(resource);
+    if (pipeMode !== undefined) {
+      rightsBase &= pipeMode === "read" ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
     } else if (resource?.kind === "machine-id-file") {
       flags |= StageGuestFdFlag.IS_MACHINE_ID;
     } else if (resource?.kind === "untransferable") {
@@ -598,7 +602,7 @@ function lastOpenActionIndex(list: readonly StageFileAction[]): number {
  */
 export function planExactStage(
   bindings: readonly OwnerWireBinding[],
-  resources: readonly CommittedResource[],
+  resources: readonly ExactStageResource[],
   actions: readonly StageFileAction[] | undefined,
 ): ExactStagePlan {
   const state = seedExactState(bindings, resources);
@@ -690,36 +694,25 @@ function checkNamedPreopens(table: ReadonlyMap<number, ExactSlot>): void {
 }
 
 function collectDroppedResources(
-  originalResources: readonly CommittedResource[],
+  originalResources: readonly ExactStageResource[],
   usedOriginalIndices: ReadonlySet<number>,
-): {
-  readonly resources: unknown[];
-  readonly droppedReservations: Set<PipeReservation>;
-  readonly droppedTtyTransfers: number[];
-} {
-  const resources: unknown[] = [];
-  const droppedReservations = new Set<PipeReservation>();
-  const droppedTtyTransfers: number[] = [];
+): ExactStageResource[] {
+  const resources: ExactStageResource[] = [];
   for (let index = 0; index < originalResources.length; index++) {
-    const original = originalResources[index]!;
-    if (usedOriginalIndices.has(index)) {
-      resources.push(original);
-      continue;
-    }
-    resources.push({ kind: "dropped" });
-    if (original.kind === "pipe") droppedReservations.add(original.reservation);
-    else if (original.kind === "tty") droppedTtyTransfers.push(original.transferId);
+    resources.push(
+      usedOriginalIndices.has(index) ? originalResources[index]! : { kind: "dropped" },
+    );
   }
-  return { resources, droppedReservations, droppedTtyTransfers };
+  return resources;
 }
 
 interface ExactBindingContext {
   readonly vfsByFd: ReadonlyMap<number, StageVfsEntry>;
-  readonly originalResources: readonly CommittedResource[];
+  readonly originalResources: readonly ExactStageResource[];
   readonly usedOriginalIndices: ReadonlySet<number>;
   readonly stagedRefByKfd: Map<number, number>;
   readonly virtualRefByGroup: Map<number, number>;
-  readonly resources: unknown[];
+  readonly resources: ExactStageResource[];
   readonly rootMachineId: string | undefined;
 }
 
@@ -867,7 +860,7 @@ function buildExactBinding(
 
 function checkReopenedNonVfs(
   live: Extract<StageVfsEntry, { readonly resource: "reopen-non-vfs" }>,
-  originalResources: readonly CommittedResource[],
+  originalResources: readonly ExactStageResource[],
   usedOriginalIndices: Set<number>,
 ): void {
   const original = originalResources[live.sourceIndex];
@@ -889,14 +882,12 @@ function checkReopenedNonVfs(
 
 /**
  * Compact implicit preopens into holes >= 3, reject named preopens behind a hole, drop unused
- * original resources/reservations, reconcile against the checked kernel stage result (enforcing
- * strict set equality between planned and staged kernel fds), and emit the child's exact guest
- * bindings.
+ * original resources, reconcile against the checked kernel stage result (enforcing strict set
+ * equality between planned and staged kernel fds), and emit the child's exact guest bindings.
  */
 export function finalizeExactStage(
   plan: ExactStagePlan,
-  originalResources: readonly CommittedResource[],
-  reservations: readonly HeldPipeReservation[],
+  originalResources: readonly ExactStageResource[],
   staged: StageContextResult | undefined,
   rootMachineId?: string,
 ): ExactStageFinalized {
@@ -945,13 +936,7 @@ export function finalizeExactStage(
       );
     }
   }
-  const { resources, droppedReservations, droppedTtyTransfers } = collectDroppedResources(
-    originalResources,
-    usedOriginalIndices,
-  );
-  const unusedReservations = reservations.filter((held) =>
-    droppedReservations.has(held.reservation),
-  );
+  const resources = collectDroppedResources(originalResources, usedOriginalIndices);
   const ctx: ExactBindingContext = {
     vfsByFd,
     originalResources,
@@ -966,5 +951,5 @@ export function finalizeExactStage(
     bindings.push(buildExactBinding(fd, slot, ctx));
   }
   bindings.sort((a, b) => a.fd - b.fd);
-  return { bindings, resources, unusedReservations, unusedTtyTransfers: droppedTtyTransfers };
+  return { bindings, resources };
 }

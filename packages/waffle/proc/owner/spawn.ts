@@ -27,6 +27,7 @@ import type {
   PipePublicationRegistry,
   PipePublicationRegistryHandle,
   PipeReservation,
+  SharedPipe,
 } from "../pipes.js";
 import type { SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
@@ -62,7 +63,7 @@ import {
   kernelRightsToWasiMask,
   planExactStage,
   type ExactStagePlan,
-  type HeldPipeReservation,
+  type ExactStageResource,
 } from "./exact-stage.js";
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerWireBinding } from "./request-codec.js";
@@ -196,6 +197,12 @@ export interface OwnerRequestSource {
   readonly id: number;
 }
 
+/** Child-side pipe reservation held by a prepared spawn until commit or rollback. */
+interface HeldPipeReservation {
+  readonly pipe: SharedPipe;
+  readonly reservation: PipeReservation;
+}
+
 interface Prepared {
   readonly stamp: DirectoryStampUnit;
   readonly pipes: PipePublicationRegistry;
@@ -209,7 +216,7 @@ interface Prepared {
   readonly cgroup: string | undefined;
   readonly vfsPid: number;
   readonly bindings: OwnerWireBinding[];
-  readonly resources: unknown[];
+  readonly resources: readonly ExactStageResource[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
   readonly reservations: HeldPipeReservation[];
   /** Child-side TTY transfer holds this spawn holds until the child image adopts them. */
@@ -259,11 +266,7 @@ async function runStagePhase(
 ): Promise<void> {
   await host.barrier?.("prepared");
   if (prepared.exactDescriptors) {
-    const exactPlan = planExactStage(
-      prepared.bindings,
-      prepared.resources as CommittedResource[],
-      prepared.stageActions,
-    );
+    const exactPlan = planExactStage(prepared.bindings, prepared.resources, prepared.stageActions);
     out.exactPlan = exactPlan;
     if (forkChild !== undefined || exactPlan.needsKernelStage || host.kernel !== undefined) {
       out.staged = await stageKernelContext(
@@ -342,7 +345,7 @@ export async function serveSpawn(
     cwdStaged && staged !== undefined ? ({ pid: prepared.vfsPid } as const) : undefined;
   let transport: WorkerProcessTransport;
   try {
-    transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan, host);
+    transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan);
   } catch (error) {
     await rollback(
       prepared,
@@ -608,7 +611,58 @@ interface Retained {
   readonly kernelFds: number[];
   readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
-  readonly resources: CommittedResource[];
+  readonly resources: ExactStageResource[];
+}
+
+function retainResource(
+  image: OwnerImage,
+  pid: number,
+  index: number,
+  resource: WireResource,
+  deferExact: boolean,
+  into: Retained,
+): void {
+  if (resource.kind === "vfs" || resource.kind === "socket") {
+    // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
+    if (resource.kernelFd > MAX_WIRE_FD)
+      throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
+    const inc = resource.slotIncarnation ?? 0;
+    if (!Number.isInteger(inc) || inc < 0 || inc > 0xffff_ffff)
+      throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation");
+    into.kernelFds.push(resource.kernelFd);
+    into.kernelIncarnations.push(inc);
+    into.kernelResources.push(index);
+    into.resources.push(
+      resource.kind === "socket"
+        ? { kind: "socket", kernelFd: resource.kernelFd }
+        : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
+    );
+    return;
+  }
+  if (resource.kind === "pipe") {
+    if (deferExact) {
+      validatePipeHold(image, resource);
+      into.resources.push({ kind: "deferred-pipe", end: resource });
+      return;
+    }
+    into.resources.push({
+      kind: "pipe",
+      reservation: reserveChildEnd(image, pid, resource, into),
+    });
+    return;
+  }
+  if (resource.kind === "tty") {
+    if (deferExact) {
+      image.root.ttys.checkTransfer(image.key, resource.endpointId);
+      into.resources.push({ kind: "deferred-tty", endpointId: resource.endpointId });
+      return;
+    }
+    const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+    into.ttyTransfers.push(transfer.transferId);
+    into.resources.push({ kind: "tty", ...transfer });
+    return;
+  }
+  into.resources.push(resource);
 }
 
 /** Take each child-side description, filling `into` so the caller can release a partial run. */
@@ -618,40 +672,20 @@ function retainResources(
   request: OwnerSpawnRequest,
   into: Retained,
 ): void {
+  const deferExact = request.exactDescriptors === true;
   for (let index = 0; index < request.resources.length; index++) {
-    const resource = request.resources[index]!;
-    if (resource.kind === "vfs" || resource.kind === "socket") {
-      // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
-      if (resource.kernelFd > MAX_WIRE_FD)
-        throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
-      const inc = resource.slotIncarnation ?? 0;
-      if (!Number.isInteger(inc) || inc < 0 || inc > 0xffff_ffff)
-        throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation");
-      into.kernelFds.push(resource.kernelFd);
-      into.kernelIncarnations.push(inc);
-      into.kernelResources.push(index);
-      into.resources.push(
-        resource.kind === "socket"
-          ? { kind: "socket", kernelFd: resource.kernelFd }
-          : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
-      );
-      continue;
-    }
-    if (resource.kind === "pipe") {
-      into.resources.push({
-        kind: "pipe",
-        reservation: reserveChildEnd(image, pid, resource, into),
-      });
-      continue;
-    }
-    if (resource.kind === "tty") {
-      const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
-      into.ttyTransfers.push(transfer.transferId);
-      into.resources.push({ kind: "tty", ...transfer });
-      continue;
-    }
-    into.resources.push(resource);
+    retainResource(image, pid, index, request.resources[index]!, deferExact, into);
   }
+}
+
+function validatePipeHold(image: OwnerImage, end: WirePipe): SharedPipe {
+  const pipe = image.root.pipeDirectory.lookup(end.pipeId);
+  if (!pipe) throw fail(ProcessErrno.BADF, "pipe is not registered under this root");
+  if (end.slot >= pipe.ringCount(end.mode))
+    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
+  if (!pipe.holds(image.handle.pid, end.mode, end.slot, end.incarnation))
+    throw fail(ProcessErrno.BADF, "spawning process does not hold that pipe end");
+  return pipe;
 }
 
 /**
@@ -664,27 +698,48 @@ function reserveChildEnd(
   image: OwnerImage,
   pid: number,
   end: WirePipe,
-  into: Retained,
+  into: { readonly reservations: HeldPipeReservation[] },
 ): PipeReservation {
-  const pipe = image.root.pipeDirectory.lookup(end.pipeId);
-  if (!pipe) throw fail(ProcessErrno.BADF, "pipe is not registered under this root");
-  if (end.slot >= pipe.ringCount(end.mode))
-    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
-  const parent = image.handle.pid;
-  if (!pipe.holds(parent, end.mode, end.slot, end.incarnation))
-    throw fail(ProcessErrno.BADF, "spawning process does not hold that pipe end");
+  const pipe = validatePipeHold(image, end);
   let reservation: PipeReservation;
   try {
     reservation = pipe.reserve(pid, end.mode);
   } catch (error) {
     throw error instanceof ProcessError ? error : fail(ProcessErrno.BADF, String(error));
   }
-  if (!pipe.holds(parent, end.mode, end.slot, end.incarnation)) {
+  if (!pipe.holds(image.handle.pid, end.mode, end.slot, end.incarnation)) {
     pipe.release(reservation);
     throw fail(ProcessErrno.BADF, "spawning process closed that pipe end");
   }
   into.reservations.push({ pipe, reservation });
   return reservation;
+}
+
+/** Allocate child pipe slots and TTY transfer holds only for descriptors that survived staging. */
+function commitExactResources(
+  image: OwnerImage,
+  prepared: Prepared,
+  resources: readonly ExactStageResource[],
+): CommittedResource[] {
+  const committed: CommittedResource[] = [];
+  for (let index = 0; index < resources.length; index++) {
+    const resource = resources[index]!;
+    if (resource.kind === "deferred-pipe") {
+      committed.push({
+        kind: "pipe",
+        reservation: reserveChildEnd(image, prepared.pid, resource.end, prepared),
+      });
+      continue;
+    }
+    if (resource.kind === "deferred-tty") {
+      const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+      prepared.ttyTransfers.push(transfer.transferId);
+      committed.push({ kind: "tty", ...transfer });
+      continue;
+    }
+    committed.push(resource);
+  }
+  return committed;
 }
 
 interface InheritedWasiRights {
@@ -914,7 +969,6 @@ function commit(
   cloned: number[] | undefined,
   staged: StageContextResult | undefined,
   exactPlan: ExactStagePlan | undefined,
-  host: OwnerSpawnHost,
 ): WorkerProcessTransport {
   const parent = checkSource(image);
   const existing = joinedJob(image, prepared.request.job);
@@ -930,13 +984,10 @@ function commit(
     throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
   }
   const finalizedExact = exactPlan
-    ? finalizeExactStage(
-        exactPlan,
-        prepared.resources as CommittedResource[],
-        prepared.reservations,
-        staged,
-        image.root.machineId,
-      )
+    ? finalizeExactStage(exactPlan, prepared.resources, staged, image.root.machineId)
+    : undefined;
+  const exactResources = finalizedExact
+    ? commitExactResources(image, prepared, finalizedExact.resources)
     : undefined;
   const builtStaged =
     !finalizedExact && staged ? buildStagedBindingsAndResources(prepared, staged) : undefined;
@@ -952,16 +1003,10 @@ function commit(
     membership,
     spawnSignalInit(prepared),
   );
-  if (finalizedExact) {
-    for (const held of finalizedExact.unusedReservations) releaseQuietly(held, host);
-    for (const transferId of finalizedExact.unusedTtyTransfers) {
-      releaseTtyTransferQuietly(image.root.ttys, transferId, host);
-    }
-  }
   let resources: unknown[];
   let bindings: WorkerDescriptorBinding[];
-  if (finalizedExact) {
-    resources = finalizedExact.resources;
+  if (finalizedExact && exactResources) {
+    resources = exactResources;
     bindings = finalizedExact.bindings;
   } else if (builtStaged) {
     resources = builtStaged.resources;

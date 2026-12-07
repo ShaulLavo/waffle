@@ -1763,7 +1763,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
     );
     let reconcileErr: unknown;
     try {
-      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], [], {
+      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], {
         childContextKey: 1n,
         preopenFds: [],
         vfsEntries: [],
@@ -2167,7 +2167,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
     );
     let extraErr: unknown;
     try {
-      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], [], {
+      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], {
         childContextKey: 1n,
         preopenFds: [],
         vfsEntries: [
@@ -3485,7 +3485,46 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
   });
 });
 
-describe("S1c Round 4 review coverage (ordered alias export, attenuated socket reopen)", () => {
+describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred pipe reservation, attenuated socket reopen)", () => {
+  const installRootPreopen = (table: DescriptorTable, rootKfd: number) => {
+    table.addAt(3, new OpenDescription({ kind: "directory", handle: rootKfd }), {
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: RIGHTS_ALL,
+      preopen: "/",
+    });
+  };
+  const makeGuestClient = (
+    rootTransport: Awaited<ReturnType<typeof createExactOwnerHarness>>["rootTransport"],
+    descriptors: DescriptorTable,
+  ) => {
+    const codec = createWorkerPipeCodec({
+      fallback: {
+        export: (d) => {
+          if (d.resource.kind === "directory") {
+            return { kind: "filesystem", resource: "directory", kernelFd: d.resource.handle };
+          }
+          throw new Error(`unexpected descriptor kind ${d.resource.kind}`);
+        },
+        import: (token) => {
+          const obj = token as { kind?: string; kernelFd?: number };
+          if (obj.kind === "filesystem") {
+            return new OpenDescription({ kind: "directory", handle: obj.kernelFd ?? 0 });
+          }
+          return new OpenDescription(makeDummyStream(obj.kind ?? "other"));
+        },
+        discard: () => {},
+      },
+    });
+    const client = new WorkerProcessClient({
+      transport: rootTransport,
+      descriptors,
+      codec,
+      postMessage: () => {},
+      registerRevocation: () => () => {},
+    });
+    return { client, codec };
+  };
+
   test("R4-P1: guest-to-owner ordered alias open preserves inherited and FD_CLOEXEC pipes and TTYs while releasing unused TTYs and rejecting reopened legacy sockets", async () => {
     const h = await createExactOwnerHarness();
     const makeTtyTransport = (): TtyEndpointTransport => ({
@@ -3504,41 +3543,6 @@ describe("S1c Round 4 review coverage (ordered alias export, attenuated socket r
           fdflags,
         ),
     });
-    const installRootPreopen = (table: DescriptorTable, rootKfd: number) => {
-      table.addAt(3, new OpenDescription({ kind: "directory", handle: rootKfd }), {
-        rightsBase: RIGHTS_ALL,
-        rightsInheriting: RIGHTS_ALL,
-        preopen: "/",
-      });
-    };
-    const makeGuestClient = (descriptors: DescriptorTable) => {
-      const codec = createWorkerPipeCodec({
-        fallback: {
-          export: (d) => {
-            if (d.resource.kind === "directory") {
-              return { kind: "filesystem", resource: "directory", kernelFd: d.resource.handle };
-            }
-            throw new Error(`unexpected descriptor kind ${d.resource.kind}`);
-          },
-          import: (token) => {
-            const obj = token as { kind?: string; kernelFd?: number };
-            if (obj.kind === "filesystem") {
-              return new OpenDescription({ kind: "directory", handle: obj.kernelFd ?? 0 });
-            }
-            return new OpenDescription(makeDummyStream(obj.kind ?? "other"));
-          },
-          discard: () => {},
-        },
-      });
-      const client = new WorkerProcessClient({
-        transport: h.rootTransport,
-        descriptors,
-        codec,
-        postMessage: () => {},
-        registerRevocation: () => () => {},
-      });
-      return { client, codec };
-    };
     const openPty = async () => {
       const mRes = await h.submitRaw(encodeOwnerTtyOpenpt(0));
       expect(mRes.result).toBe(0);
@@ -3604,7 +3608,7 @@ describe("S1c Round 4 review coverage (ordered alias export, attenuated socket r
         rightsInheriting: 0n,
       });
       if (cloexecSource) parentTable.setCloexec(sourceFd, true);
-      const { client, codec } = makeGuestClient(parentTable);
+      const { client, codec } = makeGuestClient(h.rootTransport, parentTable);
       const plan = exportAliasOpen(client, sourceFd, path, closeAfterOpen);
       const childPid = await h.submitSpawn(plan.request);
       expect(childPid).toBeGreaterThan(0);
@@ -3670,7 +3674,7 @@ describe("S1c Round 4 review coverage (ordered alias export, attenuated socket r
         rightsInheriting: 0n,
       });
       if (cloexecSource) parentTable.setCloexec(sourceFd, true);
-      const { client } = makeGuestClient(parentTable);
+      const { client } = makeGuestClient(h.rootTransport, parentTable);
       const plan = exportAliasOpen(client, sourceFd, openPath, closeAfterOpen);
       const childPid = await h.submitSpawn(plan.request);
       expect(childPid).toBeGreaterThan(0);
@@ -3721,7 +3725,7 @@ describe("S1c Round 4 review coverage (ordered alias export, attenuated socket r
       installRootPreopen(sockTable, rootKfd);
       sockTable.inherit(6, makeSocketDescriptor());
       sockTable.setCloexec(6, true);
-      const { client: sockClient } = makeGuestClient(sockTable);
+      const { client: sockClient } = makeGuestClient(h.rootTransport, sockTable);
 
       const nullWithCloexecSocket = sockClient.ownerRequest(h.rootTransport.pid, {
         executable: "/bin/child",
@@ -3945,6 +3949,135 @@ describe("S1c Round 4 review coverage (ordered alias export, attenuated socket r
       }
 
       await h.parentVfs.closeFd(sockKfd);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R5-P1: one-slot pipe dropped by close or FD_CLOEXEC succeeds across unrelated open, and surviving reopen fails with rollback", async () => {
+    const h = await createExactOwnerHarness();
+    const runOneSlotCase = async (
+      rootKfd: number,
+      writeEnd: ReturnType<PipeController["retain"]>,
+      cloexec: boolean,
+      path: string,
+      closePipeFd: boolean,
+      extraWriteEnd?: ReturnType<PipeController["retain"]>,
+    ) => {
+      const parentTable = new DescriptorTable();
+      installRootPreopen(parentTable, rootKfd);
+      if (extraWriteEnd) {
+        parentTable.inherit(4, {
+          resource: extraWriteEnd,
+          description: new OpenDescription(extraWriteEnd),
+          rightsBase: RIGHTS_ALL,
+          rightsInheriting: 0n,
+        });
+      }
+      parentTable.inherit(5, {
+        resource: writeEnd,
+        description: new OpenDescription(writeEnd),
+        rightsBase: RIGHTS_ALL,
+        rightsInheriting: 0n,
+      });
+      if (cloexec) parentTable.setCloexec(5, true);
+      const { client } = makeGuestClient(h.rootTransport, parentTable);
+      const actions: NonNullable<SpawnRequest["fileActions"]>[number][] = [
+        {
+          kind: "open",
+          targetFd: 9,
+          path,
+          options: { access: "write" },
+          cloexec: false,
+          nonBlock: false,
+        },
+      ];
+      if (closePipeFd) actions.push({ kind: "close", fd: 5 });
+      const plan = client.ownerRequest(h.rootTransport.pid, {
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        fileActions: actions,
+      });
+      return h.submitSpawn(plan.request);
+    };
+
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const oneSlotPipe = new PipeController({
+        capacity: 1024,
+        maxWriters: 1,
+        registry: h.pipeRegistry,
+      });
+      const readEnd = oneSlotPipe.retain(h.rootTransport.pid, "read");
+      const writeEnd = oneSlotPipe.retain(h.rootTransport.pid, "write");
+      h.registerPipe(oneSlotPipe, writeEnd);
+
+      // (a) 1-slot writer pipe closed after unrelated open succeeds with zero ENFILE.
+      const closedPid = await runOneSlotCase(rootKfd, writeEnd, false, "/dev/null", true);
+      expect(closedPid).toBeGreaterThan(0);
+      const closedPayload = h.payloads.at(-1)!;
+      expect(closedPayload.transport.bindings.some((b) => b.fd === 5)).toBe(false);
+      const closedFd9 = closedPayload.transport.bindings.find((b) => b.fd === 9)!;
+      expect(closedFd9).toBeDefined();
+      const closedResources = closedPayload.transport.resources as CommittedResource[];
+      expect(closedResources[closedFd9.reference]).toMatchObject({ kind: "null-device-staged" });
+      expect(closedResources.some((r) => r.kind === "pipe")).toBe(false);
+
+      // (b) 1-slot writer pipe marked FD_CLOEXEC with unrelated open succeeds with zero ENFILE.
+      const cloexecPid = await runOneSlotCase(rootKfd, writeEnd, true, "/dev/null", false);
+      expect(cloexecPid).toBeGreaterThan(0);
+      const cloexecPayload = h.payloads.at(-1)!;
+      expect(cloexecPayload.transport.bindings.some((b) => b.fd === 5)).toBe(false);
+      const cloexecFd9 = cloexecPayload.transport.bindings.find((b) => b.fd === 9)!;
+      expect(cloexecFd9).toBeDefined();
+      const cloexecResources = cloexecPayload.transport.resources as CommittedResource[];
+      expect(cloexecResources[cloexecFd9.reference]).toMatchObject({ kind: "null-device-staged" });
+      expect(cloexecResources.some((r) => r.kind === "pipe")).toBe(false);
+
+      // (c) 1-slot writer pipe reopened via /dev/fd/5 + close(5) survives and fails at commit
+      //     (PipeErrno.NFILE -> spawnError ProcessErrno.AGAIN), rolling back the staged kernel
+      //     context, pipe registry enrollment, and an earlier surviving pipe reservation on fd 4.
+      const companionPipe = new PipeController({
+        capacity: 1024,
+        maxWriters: 2,
+        registry: h.pipeRegistry,
+      });
+      const companionRead = companionPipe.retain(h.rootTransport.pid, "read");
+      const companionWrite = companionPipe.retain(h.rootTransport.pid, "write");
+      h.registerPipe(companionPipe, companionWrite);
+
+      const payloadsBefore = h.payloads.length;
+      const rootRefsBefore = h.processTable.getProcess(100)!.fds.get(rootKfd)!.ofd.refCount;
+      const registeredBefore = h.pipeRegistry.processCount;
+
+      const failedResult = await runOneSlotCase(
+        rootKfd,
+        writeEnd,
+        false,
+        "/dev/fd/5",
+        true,
+        companionWrite,
+      );
+      expect(failedResult).toBe(-ProcessErrno.AGAIN);
+      expect(h.payloads.length).toBe(payloadsBefore);
+      expect(h.errors).toEqual([]);
+      expect(h.processTable.getProcess(cloexecPayload.vfsPid + 1)).toBeUndefined();
+      expect(h.processTable.getProcess(100)!.fds.get(rootKfd)!.ofd.refCount).toBe(rootRefsBefore);
+      expect(h.pipeRegistry.processCount).toBe(registeredBefore);
+
+      // Earlier companion pipe reservation rolled back cleanly: closing parent write hangs up reader.
+      companionWrite.close();
+      expect(companionRead.readiness().hangup).toBe(true);
+      companionRead.close();
+
+      writeEnd.close();
+      expect(readEnd.readiness().hangup).toBe(true);
+      readEnd.close();
     } finally {
       await h.dispose();
     }
