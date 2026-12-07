@@ -1,6 +1,9 @@
-import { SLOT_BYTES } from "../kernel/slot-table.js";
+import { Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
+import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
 import type { PathStat } from "../types.js";
 import { FcntlLockCmd, OpenFlagBit, SockFlagBit } from "./lane-layout.js";
+
+const NativeRangeError = RangeError;
 
 /** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
 export interface SyncWaitControl {
@@ -65,16 +68,13 @@ export function encodeOpenFlags(options: {
 
 export function createSlotTableCells(sab: SharedArrayBuffer | undefined): Int32Array | undefined {
   if (sab === undefined) return undefined;
-  if (
-    !(sab instanceof SharedArrayBuffer) ||
-    sab.byteLength < SLOT_BYTES ||
-    sab.byteLength % SLOT_BYTES !== 0
-  ) {
-    throw new RangeError(
+  const byteLength = sharedArrayBufferByteLength(sab);
+  if (byteLength === undefined || byteLength < SLOT_BYTES || byteLength % SLOT_BYTES !== 0) {
+    throw new NativeRangeError(
       `Shared slot table backing must be a non-empty multiple of ${SLOT_BYTES} bytes`,
     );
   }
-  return new Int32Array(sab);
+  return new Int32ArrayConstructor(sab);
 }
 
 export function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {

@@ -1077,10 +1077,11 @@ export class ProcessFdTable {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
-    this.slotTable?.clearAll();
+    this._slotTable?.clearAll();
     for (const entry of all) {
       entry.ofd.unbindSlotTable(this);
     }
+    this._slotTable = undefined;
     this.locks?.releaseAllForProcess(this.lockOwnerPid);
     return all;
   }
@@ -1098,11 +1099,12 @@ export class ProcessFdTable {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
-    this.slotTable?.clearAll();
+    this._slotTable?.clearAll();
     for (const entry of all) {
       entry.ofd.unbindSlotTable(this);
       this.cancelWaitersForEntry(entry);
     }
+    this._slotTable = undefined;
     if (options?.releaseCloexecLocks) {
       for (const entry of all) {
         if (entry.cloexec) this.releasePosixLocksForEntry(entry);

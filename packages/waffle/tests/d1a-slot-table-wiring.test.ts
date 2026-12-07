@@ -29,8 +29,20 @@ import {
 } from "../vfs/kernel/index.js";
 import { VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
-import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
-import { WORD_PIN_DESC_ID } from "../vfs/transport/lane-layout.js";
+import { createSlotTableCells } from "../vfs/transport/guest-client-encoding.js";
+import {
+  LaneSupervisor,
+  VfsGuestClient,
+  VfsKernelDispatcher,
+  VfsOwnerLostError,
+} from "../vfs/transport/index.js";
+import {
+  LaneState,
+  WORD_ATTACH_GENERATION,
+  WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
+  WORD_STATE,
+} from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
@@ -185,22 +197,31 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(updatedChild.append).toBe(true);
     expect(updatedChild.generation).toBeGreaterThan(childVfsSnap.generation);
 
-    // Re-attaching the exact same SAB (same writer or a second writer over the same SAB) is idempotent.
+    // Re-attaching the exact same SAB (same writer, second wrapper, or real structuredClone) is idempotent.
     const sameBackingGen = readSharedSlot(childWriter.cells, parentVfsFd)!.generation;
     staged.attachSlotTable(childWriter);
     staged.attachSlotTable(new SharedSlotTableWriter(childWriter.sab));
+    const clonedChildSab = structuredClone(childWriter.sab);
+    expect(clonedChildSab).not.toBe(childWriter.sab);
+    staged.attachSlotTable(new SharedSlotTableWriter(clonedChildSab));
     expect(readSharedSlot(childWriter.cells, parentVfsFd)!.generation).toBe(sameBackingGen);
 
-    // Re-attaching a different SAB fails EEXIST without mutating existing table or slot generation.
+    // Re-attaching an equal-sized different SAB fails EEXIST without mutating existing table or fd 0 generation.
     const conflicting = makeSlotWriter(16);
     expectErrnoSync(() => staged.attachSlotTable(conflicting), Errno.EEXIST);
     expect(staged.slotTable).toBe(childWriter);
     expect(readSharedSlot(childWriter.cells, parentVfsFd)!.generation).toBe(sameBackingGen);
     expect(readSharedSlot(conflicting.cells, parentVfsFd)).toBeUndefined();
 
-    // Attaching to an exited table fails ESRCH.
+    // Closing or retiring drops the slot-table writer reference so dead rows never retain 64 KiB SABs (I13).
     await staged.closeAll();
+    expect(staged.slotTable).toBeUndefined();
     expectErrnoSync(() => staged.attachSlotTable(makeSlotWriter(16)), Errno.ESRCH);
+
+    const retireChild = parent.cloneForFork(12, { slotTable: makeSlotWriter(16) });
+    expect(retireChild.slotTable).toBeDefined();
+    await retireChild.retireContext();
+    expect(retireChild.slotTable).toBeUndefined();
     await parent.closeAll();
   });
 
@@ -284,7 +305,34 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(drops).toHaveLength(2);
     expect(drops[1]).toMatchObject({ kind: "pipe-end", endpointId: 202 });
 
-    // 3. Re-attach the same laneId after retirement: old pin binding was unregistered cleanly.
+    // 3. Unadmitted sibling lane (WORD_ATTACH_GENERATION != target) cannot publish a pin (I1).
+    const unattachedSab = new SharedArrayBuffer(VFS_LANE_BYTES);
+    const unattachedCtrl = new Int32Array(unattachedSab, 0, 64);
+    Atomics.store(unattachedCtrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
+    Atomics.store(unattachedCtrl, WORD_ATTACH_GENERATION, 0);
+    const unattachedCh = new MessageChannel();
+    const unadmittedSibling = new VfsGuestClient({
+      laneId: 999,
+      sab: unattachedSab,
+      doorbellPort: unattachedCh.port2,
+      ownerEpoch: supervisor.ownerEpoch,
+      caller,
+      attachGeneration: 1,
+      slotTable: slotTableSab,
+    });
+    cleanups.push(() => {
+      unadmittedSibling.close();
+      unattachedCh.port1.close();
+    });
+    const probePipe = new CanonicalOfd({ kind: "pipe-end", endpointId: 250, direction: "write" });
+    const probeFd = proc.fds.install(probePipe, { rights: FD_RIGHT_WRITE });
+    expect(unadmittedSibling.pinSlot(probeFd, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
+    expect(Atomics.load(unattachedCtrl, WORD_PIN_DESC_ID)).toBe(0);
+    await proc.fds.close(probeFd);
+
+    // 4. Re-attach the same laneId after retirement (freshly re-initialized lane SAB): old pin binding was unregistered cleanly.
+    Atomics.store(lane.view.ctrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
+    Atomics.store(lane.view.ctrl, WORD_STATE, LaneState.IDLE);
     const reAdmitted = supervisor.registerExternalLane(lane.view.laneId, lane.view.sab);
     // Simulate a dirty pin word before re-attach to verify resetLaneControlForAttach clears it.
     Atomics.store(reAdmitted.view.ctrl, WORD_PIN_DESC_ID, 12345);
@@ -307,25 +355,128 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     });
     cleanups.push(() => client2.close());
 
+    // 5. Logical revocation (releasePin: false) fences RPCs WITHOUT clearing or unregistering an active pin (I1).
     const pipe3 = new CanonicalOfd({ kind: "pipe-end", endpointId: 303, direction: "write" });
     const fd3 = proc.fds.install(pipe3, { rights: FD_RIGHT_WRITE });
     expect(client2.pinSlot(fd3, SlotKind.PIPE, SlotAccess.WRITE)?.descId).toBe(pipe3.slotDescId);
     expect(pinRegistry.isPinned(pipe3.slotDescId)).toBe(true);
+    await dispatcher.detachLaneSettled(reAdmitted.view.laneId, { releasePin: false });
+    expect(Atomics.load(reAdmitted.view.ctrl, WORD_STATE)).toBe(LaneState.OWNER_LOST);
+    expect(Atomics.load(reAdmitted.view.ctrl, WORD_PIN_DESC_ID)).toBe(pipe3.slotDescId);
+    expect(pinRegistry.isPinned(pipe3.slotDescId)).toBe(true);
+    // New pin attempts after revocation are refused.
+    expect(client2.pinSlot(fd3, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
     const close3 = proc.fds.close(fd3);
     await flushMicrotasks();
-    expect(drops).toHaveLength(2);
-    // Re-attaching while active retires the previous lane state and clears its pin word too.
+    expect(drops).toHaveLength(3);
+    // Guest finishing direct I/O clears its pin and lets reclamation finish.
+    client2.unpinSlot();
+    expect(Atomics.load(reAdmitted.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
+    await close3;
+    expect(drops).toHaveLength(4);
+    expect(drops[3]).toMatchObject({ kind: "pipe-end", endpointId: 303 });
+
+    // 6. Logical revocation followed by quiescence/stop witness (releasePin: true) clears a stuck pin.
+    Atomics.store(lane.view.ctrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
+    Atomics.store(lane.view.ctrl, WORD_STATE, LaneState.IDLE);
+    const reAdmitted2 = supervisor.registerExternalLane(lane.view.laneId, lane.view.sab);
     const ch3 = new MessageChannel();
-    await dispatcher.attachLaneSettled(reAdmitted.view, ch3.port1, {
+    await dispatcher.attachLaneSettled(reAdmitted2.view, ch3.port1, {
       caller,
       generation: 3,
       slotTable: slotTableSab,
     });
-    cleanups.push(() => ch3.port2.close());
-    expect(Atomics.load(reAdmitted.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
-    await close3;
-    expect(drops).toHaveLength(3);
-    expect(drops[2]).toMatchObject({ kind: "pipe-end", endpointId: 303 });
+    const client3 = new VfsGuestClient({
+      laneId: reAdmitted2.view.laneId,
+      sab: reAdmitted2.view.sab,
+      doorbellPort: ch3.port2,
+      ownerEpoch: supervisor.ownerEpoch,
+      caller,
+      attachGeneration: 3,
+      slotTable: slotTableSab,
+    });
+    cleanups.push(() => client3.close());
+    const pipe4 = new CanonicalOfd({ kind: "pipe-end", endpointId: 404, direction: "write" });
+    const fd4 = proc.fds.install(pipe4, { rights: FD_RIGHT_WRITE });
+    expect(client3.pinSlot(fd4, SlotKind.PIPE, SlotAccess.WRITE)?.descId).toBe(pipe4.slotDescId);
+    await dispatcher.detachLaneSettled(reAdmitted2.view.laneId, { releasePin: false });
+    const close4 = proc.fds.close(fd4);
+    await flushMicrotasks();
+    expect(drops).toHaveLength(4);
+    await dispatcher.detachLaneSettled(reAdmitted2.view.laneId, { releasePin: true });
+    expect(Atomics.load(reAdmitted2.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
+    await close4;
+    expect(drops).toHaveLength(5);
+    expect(drops[4]).toMatchObject({ kind: "pipe-end", endpointId: 404 });
+  });
+
+  test("guest-reachable slot-table pin/unpin paths resist tampered Atomics and SharedArrayBuffer builtins", async () => {
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
+    const pinRegistry = new PinWordRegistry();
+    const processTable = new KernelProcessTable(engine, { pinRegistry });
+    const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable, pinRegistry });
+    const caller: CallerContext = { ...ROOT_CALLER, pid: 55 };
+    const slotTableSab = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
+    const lane = supervisor.admitLane();
+    const ch = new MessageChannel();
+    await dispatcher.attachLaneSettled(lane.view, ch.port1, {
+      caller,
+      generation: 1,
+      slotTable: slotTableSab,
+    });
+    const proc = processTable.requireProcess(55);
+    const pipe = new CanonicalOfd({ kind: "pipe-end", endpointId: 505, direction: "write" });
+    const fd = proc.fds.install(pipe, { rights: FD_RIGHT_WRITE });
+    const client = new VfsGuestClient({
+      laneId: lane.view.laneId,
+      sab: lane.view.sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: supervisor.ownerEpoch,
+      caller,
+      attachGeneration: 1,
+      slotTable: slotTableSab,
+    });
+
+    const origLoad = Atomics.load;
+    const origStore = Atomics.store;
+    const origCas = Atomics.compareExchange;
+    const origSabByteLength = Object.getOwnPropertyDescriptor(
+      SharedArrayBuffer.prototype,
+      "byteLength",
+    )!;
+    try {
+      Atomics.load = (() => {
+        throw new Error("tampered Atomics.load");
+      }) as typeof Atomics.load;
+      Atomics.store = (() => {
+        throw new Error("tampered Atomics.store");
+      }) as typeof Atomics.store;
+      Atomics.compareExchange = (() => {
+        throw new Error("tampered Atomics.compareExchange");
+      }) as typeof Atomics.compareExchange;
+      Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", {
+        configurable: true,
+        get() {
+          throw new Error("tampered SAB.byteLength");
+        },
+      });
+      const cells = createSlotTableCells(slotTableSab)!;
+      expect(readSharedSlot(cells, fd)?.descId).toBe(pipe.slotDescId);
+      const snap = client.pinSlot(fd, SlotKind.PIPE, SlotAccess.WRITE);
+      expect(snap?.descId).toBe(pipe.slotDescId);
+      expect(origLoad(lane.view.ctrl, WORD_PIN_DESC_ID)).toBe(pipe.slotDescId);
+      client.close();
+      expect(origLoad(lane.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
+    } finally {
+      Atomics.load = origLoad;
+      Atomics.store = origStore;
+      Atomics.compareExchange = origCas;
+      Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", origSabByteLength);
+      await dispatcher.close();
+      supervisor.terminateOwner("test cleanup");
+    }
   });
 
   test("I13: SharedFilesystem tickets filesystem-slot-table per context, shares across siblings, hydrates staged successors before attach settles, recycles on rollback, and releases strictly on witness", async () => {
@@ -409,10 +560,15 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(spawnedSlot).toBeDefined();
     expect(spawnedSlot!.descId).toBe(parentSlot!.descId);
 
-    // Claim and exit spawned child: charge stays held until BOTH kernel exit AND releaseLanes witness!
+    // Claim and exit spawned child: kernel releases its slot-table writer BEFORE page refunds!
     const spawnedConn = fs.connect(spawned.identity);
     spawnedConn.port.close();
+    const deadSpawnedRow = (
+      Reflect.get(processTable, "processes") as Map<number, { fds: ProcessFdTable }>
+    ).get(spawned.identity.pid)!;
+    expect(deadSpawnedRow.fds.slotTable).toBeDefined();
     await fs.reapProcess(spawned.identity);
+    expect(deadSpawnedRow.fds.slotTable).toBeUndefined();
     expect(reservations.ownsBuffer("filesystem-slot-table", spawned.identity.slotTable)).toBe(true);
     fs.releaseLanes(spawned.identity);
     expect(reservations.ownsBuffer("filesystem-slot-table", spawned.identity.slotTable)).toBe(
@@ -494,5 +650,48 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(remainingSlots).toHaveLength(1);
     expect(remainingSlots[0]!.state).toBe("awaiting-collection");
     expect(external.slotTable.byteLength).toBe(VFS_SLOT_TABLE_BYTES);
+  });
+
+  test("I13: rollback whose kernel release fails (owner lost, stop unproven) neither zeroes nor pools a mapped slot table", async () => {
+    const { reservations, fs, processTable } = await createFilesystemFixture();
+    await fs.writeFile("/mapped.txt", "keep");
+    const parent = fs.createPrivateIdentity();
+    const parentConn = fs.connect(parent);
+    cleanups.push(() => parentConn.port.close());
+    await fs.drain();
+
+    const parentProc = processTable.requireProcess(parent.pid);
+    const engine = Reflect.get(processTable, "engine") as VfsEngine;
+    const file = await engine.openPath(
+      encodeBytePath("/mapped.txt"),
+      { access: "read" },
+      parent.caller,
+    );
+    const parentFd = parentProc.fds.install(new CanonicalOfd({ kind: "vfs", file }), {
+      rights: FD_RIGHT_READ,
+    });
+
+    const staged = await fs.stageSuccessor(parent, [parentFd]);
+    const slotSab = staged.identity.slotTable;
+    const beforeSnap = readSharedSlot(new Int32Array(slotSab), 0);
+    expect(beforeSnap).toBeDefined();
+
+    // Simulate owner-lost error on exitProcess while kernel stop is NOT yet proven.
+    const host = fs.host as { exitProcess(pid: number): Promise<void> };
+    const origExit = host.exitProcess.bind(host);
+    host.exitProcess = async () => {
+      throw new VfsOwnerLostError("owner lost before release proof");
+    };
+    try {
+      await staged.rollback();
+    } finally {
+      host.exitProcess = origExit;
+    }
+
+    // Must NOT have zeroed or pooled the potentially still-mapped buffer, and must keep its charge!
+    expect(readSharedSlot(new Int32Array(slotSab), 0)?.descId).toBe(beforeSnap!.descId);
+    const spareSlots = Reflect.get(fs, "spareSlotTables") as SharedArrayBuffer[];
+    expect(spareSlots).not.toContain(slotSab);
+    expect(reservations.ownsBuffer("filesystem-slot-table", slotSab)).toBe(true);
   });
 });

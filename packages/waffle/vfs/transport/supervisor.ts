@@ -46,7 +46,7 @@ export class LaneSupervisor {
   private namespaceEpoch: number;
   private terminated = false;
   private readonly terminationListeners = new Set<(reason: string) => void>();
-  private readonly releaseListeners = new Set<(laneId: number) => void>();
+  private readonly releaseListeners = new Set<(laneId: number, clearPin: boolean) => void>();
 
   constructor(options: SupervisorOptions = {}) {
     const limit = options.maxLanes ?? MAX_ADMITTED_LANES;
@@ -139,23 +139,24 @@ export class LaneSupervisor {
   }
 
   /** Release a lane, fencing its SAB epoch and waking any blocked guest waiter. */
-  releaseLane(laneId: number): void {
+  releaseLane(laneId: number, options?: { readonly clearPin?: boolean }): void {
     const view = this.lanes.get(laneId);
     if (!view) return;
+    const clearPin = options?.clearPin ?? true;
     this.lanes.delete(laneId);
     this.authorityLanes.delete(laneId);
     Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
     Atomics.store(view.ctrl, WORD_OWNER_EPOCH, 0);
-    Atomics.store(view.ctrl, WORD_PIN_DESC_ID, 0);
+    if (clearPin) Atomics.store(view.ctrl, WORD_PIN_DESC_ID, 0);
     Atomics.store(view.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
     Atomics.store(view.ctrl, WORD_STATE, LaneState.OWNER_LOST);
     wakeLaneWaiters(view.ctrl);
     for (const listener of this.releaseListeners) {
-      listener(laneId);
+      listener(laneId, clearPin);
     }
   }
 
-  onLaneReleased(listener: (laneId: number) => void): () => void {
+  onLaneReleased(listener: (laneId: number, clearPin: boolean) => void): () => void {
     this.releaseListeners.add(listener);
     return () => {
       this.releaseListeners.delete(listener);

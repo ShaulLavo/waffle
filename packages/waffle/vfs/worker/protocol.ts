@@ -129,7 +129,12 @@ export type KernelWorkerRequest =
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
     }
-  | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
+  | {
+      readonly id: number;
+      readonly type: "detachLane";
+      readonly laneId: number;
+      readonly releasePin?: boolean;
+    }
   | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
   /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
   | {

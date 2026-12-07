@@ -800,17 +800,13 @@ export class SharedFilesystem {
    * GC can collect it and return its receipt while `pid` lives; drop the entry altogether when
    * direct refund is impossible.
    */
-  private unpinLane(pid: number, laneId: number, unpinSlotTable = false): void {
+  private unpinLane(pid: number, laneId: number): void {
     const charged = this.chargedLanes.get(pid);
     if (!charged) return;
     const entry = charged.lanes.get(laneId);
     if (entry) {
       entry.pinned = undefined;
       if (!this.laneCanRefund(pid)) charged.lanes.delete(laneId);
-    }
-    if (unpinSlotTable && charged.slotTable) {
-      charged.slotTable.pinned = undefined;
-      if (!this.laneCanRefund(pid)) charged.slotTable = undefined;
     }
     if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
       this.chargedLanes.delete(pid);
@@ -952,7 +948,7 @@ export class SharedFilesystem {
           !(error instanceof VfsOwnerLostError)
         ) {
           this.lanes.delete(identity.laneId);
-          this.unpinLane(identity.pid, identity.laneId, !this.siblingLanes.has(identity.pid));
+          this.unpinLane(identity.pid, identity.laneId);
         }
       });
     return { ...identity, port: channel.port2, attachGeneration };
@@ -1205,16 +1201,27 @@ export class SharedFilesystem {
   }
 
   /**
-   * Keep a rolled-back lane for the next one, so its reservation is capacity this facade can
-   * use again at once. The ledger still charges it: the buffer stays reachable from here.
+   * Keep a rolled-back backing for the next one only when it was never posted to the kernel or
+   * the kernel confirmed release / physically stopped. Otherwise hold its charge until witness
+   * without zeroing or pooling a potentially still-mapped buffer (I13).
    */
   private recycleOrRelease(
     pool: SharedArrayBuffer[],
     sab: SharedArrayBuffer,
+    posted: boolean,
     charged: ChargedLanes | undefined,
     refund: () => void,
   ): void {
-    if (pool.length < SPARE_LANES) {
+    if (!posted) {
+      if (pool.length < SPARE_LANES) {
+        new Uint8Array(sab).fill(0);
+        pool.push(sab);
+        return;
+      }
+      refund();
+      return;
+    }
+    if ((this.kernelStopped || Boolean(charged?.kernelReleased)) && pool.length < SPARE_LANES) {
       new Uint8Array(sab).fill(0);
       pool.push(sab);
       return;
@@ -1238,12 +1245,20 @@ export class SharedFilesystem {
     // A spare belongs to the next identity that takes it; this pid had no other lane.
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
-    this.recycleOrRelease(this.spareLanes, identity.sab, charged, () => {
+    const lanePosted = Boolean(charged?.lanes.get(identity.laneId)?.pinned);
+    const slotTablePosted = Boolean(charged?.slotTable?.pinned);
+    this.recycleOrRelease(this.spareLanes, identity.sab, lanePosted, charged, () => {
       for (const lane of charged?.lanes.values() ?? []) lane.charge.release();
     });
-    this.recycleOrRelease(this.spareSlotTables, identity.slotTable, charged, () => {
-      charged?.slotTable?.charge.release();
-    });
+    this.recycleOrRelease(
+      this.spareSlotTables,
+      identity.slotTable,
+      slotTablePosted,
+      charged,
+      () => {
+        charged?.slotTable?.charge.release();
+      },
+    );
   }
 
   private dropStagedPort(laneId: number): void {
@@ -1303,7 +1318,7 @@ export class SharedFilesystem {
   detachSibling(sibling: VfsIdentity): void {
     const lane = this.forgetSibling(sibling) ?? sibling;
     wakeVfsLaneLost(lane);
-    const detach = this.track(this.host.detachGuestLane(lane.laneId));
+    const detach = this.track(this.host.detachGuestLane(lane.laneId, { releasePin: true }));
     void detach.then(
       () => this.unpinLane(lane.pid, lane.laneId),
       () => {},
@@ -1337,7 +1352,10 @@ export class SharedFilesystem {
     for (const sibling of this.siblingLanes.get(identity.pid)?.values() ?? []) {
       wakeVfsLaneLost(sibling);
     }
-    void this.track(this.host.detachGuestLane(identity.laneId)).catch(() => {});
+    // Logical revocation fences RPCs without proving direct-plane I/O stopped (I1).
+    void this.track(this.host.detachGuestLane(identity.laneId, { releasePin: false })).catch(
+      () => {},
+    );
   }
 
   reap(identity: VfsIdentity): void {
@@ -1373,9 +1391,11 @@ export class SharedFilesystem {
     if (this.ownershipLost || this._state.status !== "ready") return;
     const detach = async () => {
       await Promise.all(
-        Array.from(siblings, (sibling) => this.host.detachGuestLane(sibling.laneId)),
+        Array.from(siblings, (sibling) =>
+          this.host.detachGuestLane(sibling.laneId, { releasePin: true }),
+        ),
       );
-      await this.host.detachGuestLane(identity.laneId);
+      await this.host.detachGuestLane(identity.laneId, { releasePin: true });
       await this.host.exitProcess(identity.pid);
     };
     await this.released(this.kernelReleasing(identity.pid, detach()));

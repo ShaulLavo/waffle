@@ -390,7 +390,7 @@ export class VfsKernelWorkerHost {
         }
       }
       case "detachLane":
-        await this.dispatcher.detachLaneSettled(req.laneId);
+        await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
         return { response: { id: req.id, ok: true } };
       case "spawnFds":
         return ok(req.id, await this.spawns.handle(req, 0), () =>

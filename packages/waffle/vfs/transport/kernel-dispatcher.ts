@@ -285,6 +285,11 @@ export class VfsKernelDispatcher {
   private readonly retiring = new Map<number, Promise<void>>();
   /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
+  /** Pin-word registrations kept alive across logical revocation until stop/quiescence/exit (I1). */
+  private readonly retainedPins = new Map<
+    number,
+    { readonly pid: number; readonly processGeneration: bigint; readonly unsub: () => void }
+  >();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
   private readonly scratchBudget: ScratchByteBudget;
@@ -326,19 +331,20 @@ export class VfsKernelDispatcher {
     this.unsubTerminate = this.supervisor.onTerminate(() => {
       void this.handleOwnerTermination();
     });
-    this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId) => {
-      this.detachLane(laneId);
+    this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId, clearPin) => {
+      this.detachLane(laneId, { releasePin: clearPin });
     });
     this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
       this.wasiExt.closeProcessWatches(pid);
+      this.releaseRetainedPinsForProcess(pid, generation);
       const lanes = Array.from(this.attached.values()).concat(
         Array.from(this.pendingAttach.values()),
       );
       for (const state of lanes) {
         if (state.pid !== pid || state.processGeneration !== generation) continue;
-        this.retireLaneState(state, true);
+        this.retireLaneState(state, true, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
-        this.supervisor.releaseLane(state.view.laneId);
+        this.supervisor.releaseLane(state.view.laneId, { clearPin: true });
       }
     });
   }
@@ -383,8 +389,9 @@ export class VfsKernelDispatcher {
     const pending = this.pendingAttach.get(view.laneId);
     const hadPrevious = previous !== undefined || pending !== undefined;
     // The guest keeps the lane: retire only the old port, waiter and thread-cancel hook.
-    if (previous) this.retireLaneState(previous, false);
-    if (pending) this.retireLaneState(pending, false);
+    if (previous) this.retireLaneState(previous, false, true);
+    if (pending) this.retireLaneState(pending, false, true);
+    this.releaseRetainedPin(view.laneId);
     const attachGeneration =
       options.generation !== undefined
         ? options.generation | 0
@@ -508,20 +515,26 @@ export class VfsKernelDispatcher {
   }
 
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
-  detachLane(laneId: number): void {
+  detachLane(laneId: number, options?: { readonly releasePin?: boolean }): void {
+    const releasePin = options?.releasePin ?? true;
     const state = this.attached.get(laneId);
-    if (state) this.retireLaneState(state, true);
+    if (state) this.retireLaneState(state, true, releasePin);
     const pending = this.pendingAttach.get(laneId);
-    if (pending) this.retireLaneState(pending, true);
+    if (pending) this.retireLaneState(pending, true, releasePin);
+    if (releasePin) this.releaseRetainedPin(laneId);
   }
 
   /**
    * Release `laneId` and wait for every retired request on it, so an acknowledged detach
    * proves no earlier attachment can still write the lane or mutate kernel state.
    */
-  async detachLaneSettled(laneId: number): Promise<void> {
-    this.supervisor.releaseLane(laneId);
-    this.detachLane(laneId);
+  async detachLaneSettled(
+    laneId: number,
+    options?: { readonly releasePin?: boolean },
+  ): Promise<void> {
+    const releasePin = options?.releasePin ?? true;
+    this.supervisor.releaseLane(laneId, { clearPin: releasePin });
+    this.detachLane(laneId, { releasePin });
     const retiring = this.retiring.get(laneId);
     if (retiring) await retiring;
   }
@@ -603,14 +616,32 @@ export class VfsKernelDispatcher {
 
   private retireAllLanes(wakeGuest: boolean): void {
     for (const state of Array.from(this.attached.values())) {
-      this.retireLaneState(state, wakeGuest);
+      this.retireLaneState(state, wakeGuest, true);
     }
     for (const state of Array.from(this.pendingAttach.values())) {
-      this.retireLaneState(state, wakeGuest);
+      this.retireLaneState(state, wakeGuest, true);
+    }
+    for (const laneId of Array.from(this.retainedPins.keys())) {
+      this.releaseRetainedPin(laneId);
     }
   }
 
-  private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
+  private releaseRetainedPin(laneId: number): void {
+    const entry = this.retainedPins.get(laneId);
+    if (!entry) return;
+    this.retainedPins.delete(laneId);
+    entry.unsub();
+  }
+
+  private releaseRetainedPinsForProcess(pid: number, processGeneration: bigint): void {
+    for (const [laneId, entry] of Array.from(this.retainedPins.entries())) {
+      if (entry.pid !== pid || entry.processGeneration !== processGeneration) continue;
+      this.retainedPins.delete(laneId);
+      entry.unsub();
+    }
+  }
+
+  private retireLaneState(state: AttachedLaneState, wakeGuest: boolean, releasePin = true): void {
     // However the lane left, its pid's exit, lane re-attach and detach wait for its active request.
     if (state.activeTask) {
       this.joinOnExit(state.pid, state.activeTask);
@@ -621,8 +652,19 @@ export class VfsKernelDispatcher {
     if (this.pendingAttach.get(state.view.laneId) === state) {
       this.pendingAttach.delete(state.view.laneId);
     }
-    state.unsubPin?.();
-    state.unsubPin = undefined;
+    if (state.unsubPin) {
+      const unsubPin = state.unsubPin;
+      state.unsubPin = undefined;
+      if (releasePin) {
+        unsubPin();
+      } else {
+        this.retainedPins.set(state.view.laneId, {
+          pid: state.pid,
+          processGeneration: state.processGeneration,
+          unsub: unsubPin,
+        });
+      }
+    }
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);

@@ -1,3 +1,4 @@
+import { atomicsCompareExchange, atomicsLoad } from "../../proc/intrinsics/core.js";
 import {
   atomicsWaitAsync,
   atomicsWaitAsyncFor,
@@ -152,6 +153,7 @@ export class VfsGuestClient {
   private callerGeneration = 1;
   private nextIncarnation = 1;
   private activeIncarnation = 0;
+  private activePinDescId = 0;
   private inFlight = false;
   private readonly maxStatCacheEntries: number;
   private readonly statCache = new Map<string, CachedStatEntry>();
@@ -212,8 +214,8 @@ export class VfsGuestClient {
     requiredKind?: SlotKindValue,
     requiredAccess = 0,
   ): SharedSlotSnapshot | undefined {
-    if (!this.slotTableCells) return undefined;
-    return pinSharedSlot(
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    const snapshot = pinSharedSlot(
       this.slotTableCells,
       fd,
       this.pinCtrl,
@@ -221,11 +223,35 @@ export class VfsGuestClient {
       requiredKind,
       requiredAccess,
     );
+    if (!snapshot) return undefined;
+    if (!this.isLaneAdmitted()) {
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, snapshot.descId, 0);
+      return undefined;
+    }
+    this.activePinDescId = snapshot.descId;
+    return snapshot;
   }
 
   /** Clear this lane's direct-plane hazard-pointer pin in `WORD_PIN_DESC_ID`. */
   unpinSlot(): void {
-    unpinSharedSlot(this.pinCtrl, WORD_PIN_DESC_ID);
+    const active = this.activePinDescId;
+    this.activePinDescId = 0;
+    if (active !== 0) {
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, active, 0);
+      return;
+    }
+    if (this.isLaneAdmitted()) {
+      unpinSharedSlot(this.pinCtrl, WORD_PIN_DESC_ID);
+    }
+  }
+
+  private isLaneAdmitted(): boolean {
+    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
+    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
+    if (this.attachGeneration === 0) return true;
+    if (atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION) !== this.attachGeneration) return false;
+    this.attachReady = true;
+    return true;
   }
 
   close(): void {

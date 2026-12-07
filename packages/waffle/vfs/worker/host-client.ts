@@ -492,8 +492,12 @@ export class VfsWorkerHostClient {
     ) as Promise<void>;
   }
 
-  detachGuestLane(laneId: number): Promise<void> {
-    return this.call({ type: "detachLane", laneId }) as Promise<void>;
+  detachGuestLane(laneId: number, options?: { readonly releasePin?: boolean }): Promise<void> {
+    return this.call({
+      type: "detachLane",
+      laneId,
+      ...(options?.releasePin !== undefined ? { releasePin: options.releasePin } : {}),
+    }) as Promise<void>;
   }
 
   exitProcess(pid: number): Promise<void> {
