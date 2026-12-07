@@ -66,6 +66,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker exact-table spawn staging; guests never import it.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
+  "proc/owner/groups.ts":
+    "Process-owner Worker process-group and session turns; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor-helpers.ts":
@@ -214,6 +216,7 @@ export const enforcedModules = [
   "proc/owner/lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
+  "proc/owner/directory-siblings.ts",
   "proc/owner/exact-bindings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",

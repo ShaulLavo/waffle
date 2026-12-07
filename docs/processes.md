@@ -45,6 +45,15 @@ The process directory holds up to 1,024 simultaneously enrolled entries by defau
 - **Outcome tracking.** Every process terminates with a typed outcome: `exited` (code 0 to 255), `signaled` (signal number and wait status), or `start-failed` (`ENOENT`, `EACCES`, `ENOEXEC`, `EIO`, `ENOMEM`).
 - **Process observation.** Enabling `observeOperations: true` on `createRuntime()` captures bounded post-entry operation diagnostics, and `(await runtime.processes()).startStates()` inspects stuck launches. See [Process observation](process-observation.md) and [Process identity](process-context.md).
 
+## Process groups
+
+Every process carries a POSIX process group ID (`pgid`) and session ID (`sid`) in the shared process directory, serialized by the process owner Worker (`proc/owner/groups.ts`). Process groups are orthogonal to Waffle jobs: moving a process between groups leaves its job unchanged, so `wait_job` and `kill_job` stay on the job.
+
+- **Roots and host launches.** A runtime root leads its own session and group (`pgid = sid = root.pid`). Host launches (`runtime.run`, `runtime.spawn`) inherit the runtime root's session and group, so they are not leaders and may call `setsid()` or `setpgid(0, 0)`. Separate runtime roots have isolated process directories and never see each other's groups.
+- **Spawn attributes.** `SpawnRequest` accepts `pgroup` (`0` for a new group led by the child, or an existing `pgid` in the parent's session) or `setsid: true` (a new session and group led by the child; `setsid: false` normalizes to unset). Combining both effective attributes returns `EPERM`, and either effective attribute on a thread returns `EINVAL`. Membership is published atomically in the directory reservation turn before the child's Worker launches, and re-validated after `SPAWN_FDS` so an emptied group rolls back cleanly. Unreaped exited or signaled zombies keep their group alive until reaped; `start-failed` rows never join a group.
+- **Changes and exec races.** `setpgid` and `setsid` follow POSIX rules across the logical process and all its threads under a directory coherence seqlock. Once a child's `exec` commits on the process owner, parent `setpgid` on that child returns `EACCES`; a failed `exec` never triggers `EACCES`.
+- **Group signals.** `kill_group` (and patched libc `kill(0, sig)`, `kill(-pgid, sig)`, `killpg(pgid, sig)`) delivers catchable signals once per logical process in the group — preferring an unexited row over an unreaped zombie and including reserved children whose Workers have not launched yet — while never targeting the runtime root itself. `SIGKILL` and terminating catchable deliveries retire every execution row of each targeted logical process (including typed threads in independent jobs) and reconcile through the same `signal-notice`/`signal-ack` host teardown path as per-PID signals. See [Process groups and sessions](host-abi.md#process-groups-and-sessions).
+
 ## Signals and cooperative interruption
 
 Waffle supports Linux signal numbers 1 to 31 and 34 to 64 (stop signals 19 to 22 return `ENOTSUP`; there is no stopped state).

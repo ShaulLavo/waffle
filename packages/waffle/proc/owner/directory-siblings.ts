@@ -1,0 +1,64 @@
+import {
+  directoryLogicalMembers,
+  directoryState,
+  isCollectedProcess,
+  type DirectoryHandle,
+} from "../directory.js";
+import { arrayAppend } from "../intrinsics.ts";
+import { readOutcome, readOutcomeLocalSignal, type OutcomeWord } from "../outcome.js";
+import { terminateSignal } from "../signals.js";
+import type { ProcessKind } from "../types.js";
+
+/** True when a distinct `"process"` leader for `logicalPid` still has no terminal outcome. */
+export function hasLiveDirectoryLeader(
+  directory: SharedArrayBuffer,
+  logicalPid: number,
+  excludePid: number,
+): boolean {
+  const members = directoryLogicalMembers(directory, logicalPid);
+  for (let index = 0; index < members.length; index++) {
+    const member = members[index]!;
+    if (member.pid === excludePid || member.processKind !== "process") continue;
+    try {
+      if (readOutcome(member.signals.outcome) === null) return true;
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  }
+  return false;
+}
+
+/** Terminate live logical siblings unless `self` is a thread with an atomic row-local signal. */
+export function terminateDirectorySiblings(
+  self: DirectoryHandle,
+  logicalPid: number,
+  selfKind: ProcessKind,
+  signal: number,
+): number[] {
+  let selfOutcome: OutcomeWord;
+  try {
+    selfOutcome = directoryState(self).signals.outcome;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return [];
+  }
+  try {
+    if (selfKind === "thread" && readOutcomeLocalSignal(selfOutcome)) return [];
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return [];
+  }
+  const members = directoryLogicalMembers(self.directory, logicalPid);
+  const signaled: number[] = [];
+  for (let index = 0; index < members.length; index++) {
+    const member = members[index]!;
+    if (member.pid === self.pid) continue;
+    try {
+      if (readOutcome(member.signals.outcome) !== null) continue;
+      if (terminateSignal(member.signals, signal)) arrayAppend(signaled, member.pid);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  }
+  return signaled;
+}

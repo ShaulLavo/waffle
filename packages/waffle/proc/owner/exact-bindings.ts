@@ -16,6 +16,7 @@ import {
   mapGet,
   mapHas,
   mapSet,
+  objectHasOwn,
   setAdd,
   setHas,
 } from "../intrinsics.ts";
@@ -23,6 +24,7 @@ import {
   ProcessErrno,
   ProcessError,
   checkedProcessKind,
+  checkedSpawnAttributes,
   snapshotSpawnWorker,
   type JobLifetime,
   type SpawnRequest,
@@ -41,10 +43,19 @@ export function snapshotSpawnRequest(
   jobLifetime: JobLifetime | undefined,
   cwd: string,
   cgroup?: string,
+  validatedAttributes?: Pick<SpawnRequest, "pgroup" | "setsid">,
 ): SpawnRequest {
+  const processKind = checkedProcessKind(request.processKind);
+  const attributes =
+    validatedAttributes ??
+    checkedSpawnAttributes({
+      processKind,
+      pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
+      setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
+    });
   return {
     executable: request.executable,
-    processKind: checkedProcessKind(request.processKind),
+    processKind,
     argv: request.argv.slice(),
     env: { ...request.env },
     cwd,
@@ -58,6 +69,7 @@ export function snapshotSpawnRequest(
     ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
+    ...attributes,
   };
 }
 

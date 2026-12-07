@@ -6,7 +6,7 @@ import {
 } from "./directory.js";
 import { packedControl } from "./control.js";
 import {
-  processOutcome,
+  decodeOutcome,
   OutcomeCell,
   reviveOutcome,
   serializeOutcome,
@@ -136,13 +136,9 @@ function readDirectorySource(
     if ((encoded & ~4n) !== BigIntConstructor(pid) << 3n) return invalid();
     return { kind: "pending" };
   }
-  const nonExitKind = tag === 2n ? "signaled" : "start-failed";
   return {
     kind: "selected",
-    result: processOutcome({
-      kind: tag === 1n ? "exited" : nonExitKind,
-      code: NumberConstructor(encoded >> 3n),
-    }),
+    result: decodeOutcome(encoded),
   };
 }
 /** Read authority outlives logical collection, but never native termination return. */

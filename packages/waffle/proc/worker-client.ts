@@ -52,9 +52,12 @@ import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
 import {
+  encodeOwnerKillGroup,
   encodeOwnerKillJob,
   encodeOwnerKillPid,
   encodeOwnerRequest,
+  encodeOwnerSetpgid,
+  encodeOwnerSetsid,
 } from "./owner/request-codec.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import {
@@ -67,6 +70,8 @@ import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
+  directoryLogicalMembers,
+  directoryMembershipEligible,
   directoryState,
   findDirectoryProcess,
   directorySlots,
@@ -76,6 +81,7 @@ import {
   probeDirectoryLogicalPid,
   directoryControls,
   isCollectedProcess,
+  readDirectoryMembership,
   reserveDirectoryProcess,
   confirmDirectoryProcess,
   collectDirectoryProcess,
@@ -88,9 +94,10 @@ import {
   MAX_DESCRIPTOR,
   OpenDescription,
   type Descriptor,
-  type Resource,
   type Stream,
 } from "../core/descriptors.js";
+import { installWorkerBindings } from "./filesystem-codec.js";
+export { installWorkerBindings } from "./filesystem-codec.js";
 import { ProcessIdentityAllocator } from "./identity.js";
 import {
   claimOutcome,
@@ -100,7 +107,13 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js";
-import { defaultSignalTerminates, requestSignal, type SignalTransport } from "./signals.js";
+import { hasLiveDirectoryLeader, terminateDirectorySiblings } from "./owner/directory-siblings.js";
+import {
+  defaultSignalTerminates,
+  registerLocalSignalScope,
+  requestSignal,
+  type SignalTransport,
+} from "./signals.js";
 import {
   ExitCompletionError,
   ProcessErrno,
@@ -115,6 +128,7 @@ import {
   type JobLifetime,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSpawnAttributes,
   type ProcessKind,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -407,6 +421,20 @@ export interface WorkerProcessClientOptions {
   createPty?(cols: number, rows: number): readonly [Stream, Stream];
   onError?(error: unknown): void;
 }
+function readEligibleMembershipWord(
+  entry: ReturnType<typeof workerProcessState>,
+  rootPid: number,
+  index: 0 | 1,
+): number | undefined {
+  if (entry.rootPid !== rootPid || !directoryMembershipEligible(entry)) return undefined;
+  try {
+    const value = controlLoad(entry.membership, index);
+    return value !== 0 ? value : undefined;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
+}
 /**
  * Everything selection and completion read, captured once when the client is created. Later
  * writes to `options`, to its transport object or to `signals` cannot redirect completion to
@@ -415,6 +443,8 @@ export interface WorkerProcessClientOptions {
  */
 interface CompletionContext {
   readonly pid: number;
+  readonly logicalPid: number;
+  readonly processKind: ProcessKind;
   readonly outcome: SignalTransport["outcome"];
   readonly requestedSignal: SignalTransport["requestedSignal"];
   /** Frozen identity fields that route the exit notice. */
@@ -449,6 +479,8 @@ function completionContext(
   const revoke = options.revokeProcess;
   return objectFreeze({
     pid: state.pid,
+    logicalPid: state.processIdentity.pid,
+    processKind: state.processKind,
     outcome: state.signals.outcome,
     requestedSignal: state.signals.requestedSignal,
     transport,
@@ -512,6 +544,14 @@ export class WorkerProcessClient {
         if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
         return options.registerRevocation!(hook);
       };
+    registerLocalSignalScope(this, (pid) => {
+      if (pid !== this.completion.pid || this.completion.processKind !== "thread") return false;
+      return hasLiveDirectoryLeader(
+        this.completion.transport.directory,
+        this.completion.logicalPid,
+        this.completion.pid,
+      );
+    });
   }
   cwd(pid: number): string {
     this.admit();
@@ -841,12 +881,18 @@ export class WorkerProcessClient {
     inheritedCgroup(this.cgroup, request, processKind);
     if (request.exactDescriptors && request.fds.length > 0)
       throw new ProcessError(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
+    const attributes = checkedSpawnAttributes({
+      processKind,
+      pgroup: objectHasOwn(request, "pgroup") ? request.pgroup : undefined,
+      setsid: objectHasOwn(request, "setsid") ? request.setsid : undefined,
+    });
     const snapshot = snapshotSpawnRequest(
       { ...request, processKind },
       request.job,
       request.jobLifetime,
       cwd,
       checkedCgroup(ownCgroup(request)),
+      attributes,
     );
     const codec = description?.codec ?? this.options.codec;
     let bindings: OwnerSpawnRequest["bindings"];
@@ -1135,17 +1181,113 @@ export class WorkerProcessClient {
       throw new ProcessError(ProcessErrno.PERM, "job is not owned by the caller");
     await this.runOwnerAsync(encodeOwnerKillJob(job, sig), "job signal refused");
   }
+  setpgid(callerPid: number, pid: number, pgid: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    if (!Number.isInteger(pid) || !Number.isInteger(pgid) || pid < 0 || pgid < 0)
+      return -ProcessErrno.INVAL;
+    return this.runOwnerResultBlocking(encodeOwnerSetpgid(pid, pgid));
+  }
+  setpgidAsync(callerPid: number, pid: number, pgid: number): Promise<number> {
+    if (callerPid !== this.pid)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "invalid process"));
+    if (!Number.isInteger(pid) || !Number.isInteger(pgid) || pid < 0 || pgid < 0)
+      return Promise.resolve(-ProcessErrno.INVAL);
+    return this.runOwnerResultAsync(encodeOwnerSetpgid(pid, pgid));
+  }
+  setsid(callerPid: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.runOwnerResultBlocking(encodeOwnerSetsid());
+  }
+  setsidAsync(callerPid: number): Promise<number> {
+    if (callerPid !== this.pid)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "invalid process"));
+    return this.runOwnerResultAsync(encodeOwnerSetsid());
+  }
+  killGroup(callerPid: number, pgid: number, signal: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    const sig = checkedKillSignal(signal);
+    if (!Number.isInteger(pgid) || pgid < 0) return -ProcessErrno.INVAL;
+    return this.runOwnerResultBlocking(encodeOwnerKillGroup(pgid, sig));
+  }
+  killGroupAsync(callerPid: number, pgid: number, signal: number): Promise<number> {
+    if (callerPid !== this.pid)
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "invalid process"));
+    let sig: number;
+    try {
+      sig = checkedKillSignal(signal);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (!Number.isInteger(pgid) || pgid < 0) return Promise.resolve(-ProcessErrno.INVAL);
+    return this.runOwnerResultAsync(encodeOwnerKillGroup(pgid, sig));
+  }
+  /** Reads the owner-written membership word coherently via the directory seqlock; 0 selects caller. */
+  private membership(callerPid: number, pid: number, index: 0 | 1): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    if (!Number.isInteger(pid)) throw new ProcessError(ProcessErrno.INVAL, "invalid process id");
+    if (pid < 0) {
+      if (index === 1) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+      throw new ProcessError(ProcessErrno.INVAL, "invalid process id");
+    }
+    const self = workerProcessState(this.options.transport);
+    const directory = this.options.transport.directory;
+    const owner = this.options.processOwner;
+    const onRetry = () => {
+      this.admit();
+      if (owner && ownerFaulted(owner.fault))
+        throw new ProcessError(29, "process owner has faulted");
+    };
+    const value = readDirectoryMembership(
+      directory,
+      () => this.sampleMembershipWord(directory, self, pid, index),
+      onRetry,
+    );
+    if (value === undefined) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+    return value;
+  }
+  private sampleMembershipWord(
+    directory: SharedArrayBuffer,
+    self: ReturnType<typeof workerProcessState>,
+    pid: number,
+    index: 0 | 1,
+  ): number | undefined {
+    if (pid === 0 || pid === this.processIdentity.pid) {
+      if (!directoryMembershipEligible(self)) return undefined;
+      const own = controlLoad(self.membership, index);
+      return own !== 0 ? own : undefined;
+    }
+    const rows = directoryLogicalMembers(directory, pid);
+    for (let row = 0; row < rows.length; row++) {
+      const found = readEligibleMembershipWord(rows[row]!, self.rootPid, index);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  getpgid(callerPid: number, pid: number): number {
+    return this.membership(callerPid, pid, 0);
+  }
+  getsid(callerPid: number, pid: number): number {
+    return this.membership(callerPid, pid, 1);
+  }
   /** True only when `target` names this exact image (never another thread sharing logical PID). */
   private isSameImage(target: { readonly slot: number; readonly pid: number }): boolean {
     return target.slot === this.options.transport.slot && target.pid === this.pid;
   }
   /** Direct self-delivery or direct single-PID SIGKILL to an already-identified target. */
-  private deliverDirect(
-    target: { slot: number; pid: number; parentPid: number; signals: SignalTransport },
-    signal: number,
-  ): void {
+  private deliverDirect(target: ReturnType<WorkerProcessClient["find"]>, signal: number): void {
     this.admit();
-    requestSignal(target.signals, signal);
+    const localSignal =
+      target.processKind === "thread" &&
+      hasLiveDirectoryLeader(
+        this.options.transport.directory,
+        target.processIdentity.pid,
+        target.pid,
+      );
+    requestSignal(target.signals, signal, localSignal);
     settleDirectoryJobLifetimes(this.options.transport.directory);
     if (readOutcome(target.signals.outcome)?.kind === "signaled")
       this.options.revokeProcess?.(target.pid, this.options.transport);
@@ -1157,7 +1299,7 @@ export class WorkerProcessClient {
       targets: [target.pid],
     });
   }
-  private publishOwnerFrame(body: Uint8Array, failureMessage: string): OwnerSpawnTicket {
+  private publishOwnerFrame(body: Uint8Array, failureMessage?: string): OwnerSpawnTicket {
     const owner = this.options.processOwner;
     const turns = this.ownerTurns();
     if (!owner || !turns)
@@ -1176,7 +1318,8 @@ export class WorkerProcessClient {
           this.checkImage(admission);
           return undefined;
         }
-        if (result < 0) throw new ProcessError(-result, failureMessage);
+        if (result < 0 && failureMessage !== undefined)
+          throw new ProcessError(-result, failureMessage);
         return result;
       },
       cancel: () => {
@@ -1184,7 +1327,7 @@ export class WorkerProcessClient {
       },
     };
   }
-  private runOwnerBlocking(body: Uint8Array, failureMessage: string): number {
+  private runOwnerBlocking(body: Uint8Array, failureMessage?: string): number {
     this.admit();
     const ticket = this.publishOwnerFrame(body, failureMessage);
     try {
@@ -1194,7 +1337,10 @@ export class WorkerProcessClient {
       throw error;
     }
   }
-  private runOwnerAsync(body: Uint8Array, failureMessage: string): Promise<number> {
+  private runOwnerResultBlocking(body: Uint8Array): number {
+    return this.runOwnerBlocking(body);
+  }
+  private runOwnerAsync(body: Uint8Array, failureMessage?: string): Promise<number> {
     const turns = this.ownerTurns();
     if (!turns)
       return Promise.reject(new ProcessError(ProcessErrno.NOTSUP, "process has no process owner"));
@@ -1202,7 +1348,10 @@ export class WorkerProcessClient {
     turns.tail = turn.catch(() => {});
     return turn;
   }
-  private async runOwnerOnLane(body: Uint8Array, failureMessage: string): Promise<number> {
+  private runOwnerResultAsync(body: Uint8Array): Promise<number> {
+    return this.runOwnerAsync(body);
+  }
+  private async runOwnerOnLane(body: Uint8Array, failureMessage?: string): Promise<number> {
     this.admit();
     const ticket = this.publishOwnerFrame(body, failureMessage);
     try {
@@ -1226,18 +1375,35 @@ export class WorkerProcessClient {
   }
   /** Null when the signal's default action leaves an unsettled, unkilled process running. */
   private defaultSignalWinner(signal: number): ProcessExit | null {
-    const { outcome, requestedSignal } = this.completion;
+    const { outcome, requestedSignal, transport, logicalPid, pid, processKind } = this.completion;
     const settled = readOutcome(outcome);
     const killed = controlLoad(requestedSignal, 0) === 9;
     if (!settled && !killed && !defaultSignalTerminates(signal)) return null;
-    return claimOutcome(outcome, {
-      kind: "signaled",
-      code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
-    });
+    const localSignal =
+      processKind === "thread" && hasLiveDirectoryLeader(transport.directory, logicalPid, pid);
+    return claimOutcome(
+      outcome,
+      {
+        kind: "signaled",
+        code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
+      },
+      undefined,
+      undefined,
+      localSignal,
+    );
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
-    const { pid, outcome, requestedSignal, transport, source, revokeProcess } = this.completion;
+    const {
+      pid,
+      logicalPid,
+      processKind,
+      outcome,
+      requestedSignal,
+      transport,
+      source,
+      revokeProcess,
+    } = this.completion;
     try {
       // These captured controls can be collected after the caller selected its winner.
       // Keep callback errors outside this catch, even when they use the same errno.
@@ -1249,6 +1415,10 @@ export class WorkerProcessClient {
       this.retireAccesses();
       return false;
     }
+    const siblings =
+      winner.kind === "signaled"
+        ? terminateDirectorySiblings(transport, logicalPid, processKind, winner.code)
+        : [];
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
     if (winner.kind !== "signaled" || !revokeProcess) {
@@ -1257,12 +1427,7 @@ export class WorkerProcessClient {
     }
     // A failing revocation hook still propagates, but only after the exit is announced. When the
     // notice fails too, both failures propagate together.
-    let revocation: { readonly error: unknown } | undefined;
-    try {
-      revokeProcess(pid, source);
-    } catch (error) {
-      revocation = { error };
-    }
+    const revocation = this.revokeTargets(revokeProcess, pid, siblings, source);
     if (!revocation) {
       this.announceExit();
       return true;
@@ -1273,6 +1438,27 @@ export class WorkerProcessClient {
       throw new ExitCompletionError(revocation.error, error);
     }
     throw revocation.error;
+  }
+  private revokeTargets(
+    revokeProcess: (pid: number, transport: WorkerProcessTransport) => void,
+    pid: number,
+    siblings: readonly number[],
+    source: WorkerProcessTransport,
+  ): { readonly error: unknown } | undefined {
+    let first: { readonly error: unknown } | undefined;
+    try {
+      revokeProcess(pid, source);
+    } catch (error) {
+      first = { error };
+    }
+    for (let index = 0; index < siblings.length; index++) {
+      try {
+        revokeProcess(siblings[index]!, source);
+      } catch (error) {
+        if (!first) first = { error };
+      }
+    }
+    return first;
   }
   private announceExit(): void {
     const { pid, transport, notify } = this.completion;
@@ -1291,7 +1477,14 @@ export class WorkerProcessClient {
    */
   exit(request: WorkerExitRequest): ProcessExit {
     const result = checkedExitRequest(request);
-    return this.complete(() => claimOutcome(this.completion.outcome, result))!;
+    return this.complete(() => {
+      const { outcome, transport, logicalPid, pid, processKind } = this.completion;
+      const localSignal =
+        result.kind === "signaled" &&
+        processKind === "thread" &&
+        hasLiveDirectoryLeader(transport.directory, logicalPid, pid);
+      return claimOutcome(outcome, result, undefined, undefined, localSignal);
+    })!;
   }
   /**
    * The one completion path behind `exit` and `defaultSignal`. Only selection runs inside the
@@ -1344,125 +1537,4 @@ export class WorkerProcessClient {
       /* Diagnostics never own cleanup. */
     }
   }
-}
-
-/** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport): void {
-  requireBootstrapClaim(transport);
-  const targets = new SetConstructor<number>();
-  for (let index = 0; index < transport.bindings.length; index++) {
-    const binding = transport.bindings[index]!;
-    if (
-      !Number.isInteger(binding.fd) ||
-      binding.fd < 0 ||
-      binding.fd > MAX_DESCRIPTOR ||
-      setHas(targets, binding.fd)
-    ) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
-    }
-    setAdd(targets, binding.fd);
-    if (binding.preopen !== undefined && typeof binding.preopen !== "string")
-      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name");
-    if (
-      !Number.isInteger(binding.reference) ||
-      binding.reference < 0 ||
-      binding.reference >= transport.resources.length
-    ) {
-      throw new TypeError("invalid transferred descriptor reference");
-    }
-  }
-}
-
-/** Group duplicate bindings by open description, retaining exactly one transferred lifetime. */
-export function installWorkerBindings(
-  transport: WorkerProcessTransport,
-  descriptors: DescriptorTable,
-  codec: WorkerDescriptorCodec,
-): void {
-  validateWorkerBindings(transport);
-  const imported = new MapConstructor<
-    number,
-    { description: OpenDescription; resource: Resource }
-  >();
-  const staged = new DescriptorTable();
-  const previous = new MapConstructor<number, Descriptor | undefined>();
-  const held: (() => void)[] = [];
-  const installed: number[] = [];
-  let failed = false;
-  let failure: unknown;
-  const cleanupErrors: unknown[] = [];
-  const cleanup = (action: () => void) => {
-    try {
-      action();
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-  };
-
-  // Import every token before changing the descriptor table. A malformed later token must not
-  // leave an earlier inherited descriptor live while the worker reports its typed startup error.
-  try {
-    for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
-      let source = mapGet(imported, binding.reference);
-      if (!source) {
-        const description = codec.import(
-          transport.resources[binding.reference],
-          workerProcessState(transport).pid,
-        );
-        staged.add(description, {
-          rightsBase: binding.rightsBase,
-          rightsInheriting: binding.rightsInheriting,
-        });
-        source = { description, resource: description.resource };
-        mapSet(imported, binding.reference, source);
-      }
-    }
-
-    // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
-    // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
-    for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
-      const entry = descriptors.get(binding.fd);
-      mapSet(previous, binding.fd, entry);
-      if (entry) {
-        arrayAppend(held, descriptors.holdBinding(entry));
-      }
-    }
-    for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
-      const source = mapGet(imported, binding.reference)!;
-      if (binding.preopen !== undefined && source.resource.kind !== "directory")
-        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
-      const target: Descriptor = {
-        ...source,
-        rightsBase: binding.rightsBase,
-        rightsInheriting: binding.rightsInheriting,
-      };
-      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target);
-      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen });
-      installed.push(binding.fd);
-    }
-  } catch (error) {
-    failed = true;
-    failure = error;
-    for (let index = installed.length - 1; index >= 0; index--) {
-      const fd = installed[index]!;
-      const entry = mapGet(previous, fd);
-      if (entry) cleanup(() => descriptors.restore(fd, entry));
-      else
-        cleanup(() => {
-          descriptors.close(fd);
-        });
-    }
-  }
-
-  cleanup(() => staged.dispose());
-  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!());
-  // Preserve the exact import error for startup classification, including non-Error throws.
-  // Teardown must still refuse a safe completion when any abandoned resource failed release.
-  for (const error of cleanupErrors) descriptors.recordCleanupFailure(error);
-  if (failed) throw failure;
-  if (cleanupErrors.length)
-    throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
 }

@@ -31,6 +31,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `patches/wasi-libc/posix-wiring.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,cloudlibc/src/libc/fcntl/{fcntl.c,openat.c}}` and its vendored musl `libc-top-half/{CMakeLists.txt,musl/include/{grp.h,time.h,unistd.h},musl/src/misc/syslog.c,musl/src/time/__tz.c}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), and adds original Waffle units `sources/waffle_group.c`, `sources/waffle_chown.c`, `sources/flock.c`, `sources/__waffle_locks_default.c`, `sources/waffle-locks.c` and `headers/private/wasi/waffle_locks.h`. Accepts Linux's access mode 0 as read, routes `fcntl` record locks and `flock` to Waffle's kernel through the opt-in `waffle-locks.o`, and gives Preview 1 programs `paths.h`, `syslog.h`, `tzset`, a minimal `grp.h` lookup stub, and `chown`-family declarations that fail with `ENOSYS`. See [WASI Preview 1 POSIX wiring](#wasi-preview-1-posix-wiring). |
 | `patches/wasi-libc/posix-modes.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half` stat, access (`faccessat.c`), open, mkdir and command-startup sources and musl `include/{stdlib.h,sys/stat.h,unistd.h}` and `src/temp/{__randname,mkdtemp,mkostemps,mktemp}.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), compiles musl's unmodified `src/temp` sources and installs its unmodified `pwd.h`, and adds original Waffle units for the profile hooks, umask, chmod and the virtual principal. See [Shared libc file modes](#shared-libc-file-modes). |
 | `patches/wasi-libc/kernel-cwd.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half/{crt/waffle-command-cwd.c,headers/private/wasi/waffle_posix.h,sources/{chdir.c,getcwd.c,posix.c}}` and musl `libc-top-half/musl/include/unistd.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0). Exposes `fchdir`, routes `chdir`, `fchdir`, `getcwd`, and `posix.c` relative lookups (when a `/` preopen is present) through `AT_FDCWD` to Waffle's inode-pinned kernel working directory via weak `runtime_fs` profile hooks, keeps public `__wasilibc_find_relpath(_alloc)` returning real preopen descriptors (`>= 0`), and preserves scoped-preopen and stock Preview 1 fallbacks. See [Kernel working directory in shared libc](#kernel-working-directory-in-shared-libc). |
+| `patches/wasi-libc/process-groups.patch` | Adaptation | Adapts musl `include/{signal.h,unistd.h}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) to declare `killpg`, `getpgrp`, `getpgid`, `setpgid`, `setsid` and `getsid`, and extends original Waffle unit `libc-bottom-half/sources/waffle-process.c` with group `kill`, `killpg`, and process-group/session wrappers over `runtime_proc`. See [Shared libc process groups](#shared-libc-process-groups). |
 | `patches/wasi-libc/posix-spawn-exec.patch` | Adaptation | Adapts wasi-libc `libc-bottom-half/sources/waffle-process.c` and its vendored musl `libc-top-half/{CMakeLists.txt,musl/include/{spawn.h,unistd.h},musl/src/process/{fdop.h,execv.c}}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), compiles musl's `posix_spawnattr_*`, `posix_spawn_file_actions_*`, `execl`, `execle`, `execlp` and `execv` sources plus an original `posix_spawn_file_actions_addclosefrom.c` into `libc.a`, and adds `posix_spawn`, `posix_spawnp`, `execve` and `execvp` over `runtime_proc` in `waffle-process.o`. See [POSIX spawn and exec in shared libc](#posix-spawn-and-exec-in-shared-libc). |
 | `tools/wasi-command-startup-inventory.ts`                                                                                                                | Original adapter      | Waffle build-route and linked-admission inventory and source/binary verifier for shared Preview 1 command-cwd startup. No upstream code copied. See [WASI Preview 1 command cwd startup](#wasi-preview-1-command-cwd-startup).                                                                                                                                                                                                                                                                                                                                                    |
 | `network/src/{lib,queue,native}.rs`, `network/tests/`                                                                                                    | Adaptation            | bun-wasm PR116 `crates/bunwasm-host/src/net/{tcp,mod}.rs` at `4a734933901f5ff4c403925d1589afc2a4ce2e71`; retain dual-stack bind, fallback, byte queue, graceful output drain, FIN completion and input discard; replace native threads with bounded progress turns and interruptible Unix wait-many.                                                                                                                                                                                                                                                                              |
@@ -981,9 +982,24 @@ Original Waffle additions:
 
 - `libc-bottom-half/headers/private/wasi/waffle_posix.h` and `libc-bottom-half/crt/waffle-command-cwd.c`: weak hook declarations and strong definitions for `__waffle_chdir_hook`, `__waffle_fchdir_hook` and `__waffle_getcwd_hook` over `runtime_fs.{chdir,fchdir,getcwd}`.
 
+## Shared libc process groups
+
+`packages/waffle/patches/wasi-libc/process-groups.patch` applies after `kernel-cwd.patch` to [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; musl files MIT).
+
+Adapted upstream files:
+
+- `libc-top-half/musl/include/signal.h`: exposes `killpg(pid_t, int)` under `_XOPEN_SOURCE || _BSD_SOURCE || _GNU_SOURCE`.
+- `libc-top-half/musl/include/unistd.h`: exposes `getpgrp`, `getpgid`, `setpgid`, `setsid` and `getsid` alongside `getpid` and `getppid`.
+
+Original Waffle code:
+
+- `libc-bottom-half/sources/waffle-process.c` (added by `process-descriptors.patch`): extends `kill(pid_t, int)` to route `pid == 0` and `pid < -1` through `runtime_proc.kill_group` (returning `ENOSYS` for `-1` and `ESRCH` for `INT_MIN`), dispatches fatal/handled self-group signals before returning, and adds `killpg`, `setsid`, `setpgid`, `getpgid`, `getsid` and `getpgrp` over `runtime_proc`.
+
+`packages/waffle/tests/fixtures/process-groups-guest.c` and `packages/waffle/tests/process-groups-libc.test.ts` are original test code.
+
 ## POSIX spawn and exec in shared libc
 
-`packages/waffle/patches/wasi-libc/posix-spawn-exec.patch` applies after `kernel-cwd.patch` to [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; musl files MIT).
+`packages/waffle/patches/wasi-libc/posix-spawn-exec.patch` applies after `process-groups.patch` to [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; musl files MIT).
 
 Adapted upstream files:
 
@@ -997,7 +1013,6 @@ Original Waffle additions:
 
 - `libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c`: records `FDOP_CLOSEFROM` in musl's `fdop` action list.
 - `libc-bottom-half/sources/waffle-process.c`: implements `posix_spawn`, `posix_spawnp`, `execve` and `execvp` over `runtime_proc.{spawn,exec,start_status,poll,wait,access_start,access_take,access_cancel,job_of,cwd}` using exact-table staging (`exactDescriptors: true`), startup observation via `CHILD_START` (kind 6) with `START_FAILED` reaping and `EINTR` signal dispatch, `PATH` search via `POLL_ACCESS` (kind 5) preserving `EACCES` over `ENOENT`, `POSIX_SPAWN_SETSIGMASK`/`POSIX_SPAWN_SETSIGDEF`, and `ENOSYS` for `POSIX_SPAWN_SETPGROUP`/scheduling/session flags.
-
 ## Native Git line endings and work-tree cleanup
 
 `packages/git/src/git-convert.ts`, `packages/git/src/git-wildmatch.ts` and `packages/git/src/git-worktree.ts` restate Git v2.56.0 (`a018953688f1b10bddf91bff8747068f5f4746a4`) behaviour in TypeScript. No Git source is copied.

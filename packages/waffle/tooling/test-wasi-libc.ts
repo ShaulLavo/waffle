@@ -500,6 +500,15 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   );
   await run(
     wasm.concat([
+      "-D_GNU_SOURCE",
+      join(repo, "tests/fixtures/process-groups-guest.c"),
+      processObject,
+      "-o",
+      join(root, "process-groups.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-posix-spawn-exec.c"),
       commandCwdObject,
       processObject,
@@ -1414,6 +1423,7 @@ async function runHostVerification(): Promise<void> {
           "./tests/preview1-socket-libc.test.ts",
           "./tests/signal-libc.test.ts",
           "./tests/posix-modes-libc.test.ts",
+          "./tests/process-groups-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
@@ -1558,6 +1568,7 @@ async function runMain(): Promise<void> {
     "abort-command.wasm",
     "libc-process.wasm",
     "libc-process-native",
+    "process-groups.wasm",
     "libc-posix-spawn-exec.wasm",
     "libc-posix-spawn-exec-native",
     "libc-spawn-startup-obs.wasm",

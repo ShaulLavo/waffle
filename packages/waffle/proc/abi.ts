@@ -51,6 +51,7 @@ import {
   changeSignalMask,
   checkedSignalNumber,
   defaultSignalTerminates,
+  isLocalSignalScopeFor,
   requestSignal,
   setSignalDisposition,
   signalDisposition,
@@ -69,6 +70,7 @@ import {
   checkedProcessCwd,
   checkedProcessKind,
   checkedSearchPath,
+  checkedSpawnAttributes,
   checkedCgroup,
   ownCgroup,
   snapshotLogicalProcessIdentity,
@@ -122,6 +124,12 @@ export interface ProcessService {
   canSignalJob?(callerPid: number, job: number): boolean;
   canProbeJob?(callerPid: number, job: number): boolean;
   canSignalProcess?(callerPid: number, processId: number): boolean;
+  /** POSIX groups and sessions; mutations are serialized on the process owner. */
+  setpgid?(callerPid: number, pid: number, pgid: number): number;
+  setsid?(callerPid: number): number;
+  getpgid?(callerPid: number, pid: number): number;
+  getsid?(callerPid: number, pid: number): number;
+  killGroup?(callerPid: number, pgid: number, signal: number): number;
   accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
   accessTake?(pid: number, request: number): number;
   accessCancel?(pid: number, request: number): number;
@@ -504,6 +512,16 @@ export class ProcessABI {
           options.service.killJob(job!, sig);
           return 0;
         }),
+      setpgid: (pid, pgid) =>
+        this.result(() => options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
+      setsid: () => this.result(() => options.service.setsid?.(options.pid) ?? -NOSYS),
+      getpgid: (pid) => this.result(() => options.service.getpgid?.(options.pid, pid!) ?? -NOSYS),
+      getsid: (pid) => this.result(() => options.service.getsid?.(options.pid, pid!) ?? -NOSYS),
+      kill_group: (pgid, signal) =>
+        this.result(
+          () =>
+            options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ?? -NOSYS,
+        ),
       probe_process: (pid) =>
         this.result(() => {
           if (!options.service.canSignalProcess) return -NOSYS;
@@ -651,6 +669,8 @@ export class ProcessABI {
       "worker",
       "processKind",
       "cgroup",
+      "pgroup",
+      "setsid",
       "fileActions",
       "signalMask",
       "signalDefault",
@@ -660,7 +680,7 @@ export class ProcessABI {
       if (objectHasOwn(request, disallowed[index]!)) {
         throw new ProcessError(
           ProcessErrno.INVAL,
-          "exec cannot select a job, worker, cgroup, fileActions or signal attributes",
+          "exec cannot select a job, worker, cgroup, process group, fileActions or signal attributes",
         );
       }
     }
@@ -739,6 +759,7 @@ export class ProcessABI {
     checkedProcessCwd(object!.cwd!);
     checkedProcessKind(object!.processKind);
     checkedCgroup(ownCgroup(object!));
+    checkedSpawnAttributes(object!);
     return {
       ...(object as SpawnRequest),
       fds,
@@ -1196,7 +1217,11 @@ export class ProcessABI {
       )
         return -ProcessErrno.INVAL;
       if (mode === 3) {
-        const result = requestSignal(this.options.signals, signal);
+        const result = requestSignal(
+          this.options.signals,
+          signal,
+          isLocalSignalScopeFor(this.options.service, this.options.pid),
+        );
         if (result.action === "default" && result.outcome?.kind === "signaled")
           this.defaultSignal(result.outcome.code);
       } else if (

@@ -10,9 +10,10 @@ index a69ae41..75d7f62 100644
  #include <wasi/api.h>
  #if !defined(__wasip1__)
  #error "waffle-process.c is only built for WASI preview 1"
-@@ -8,10 +9,14 @@
+@@ -8,11 +9,15 @@
  #include <errno.h>
  #include <fcntl.h>
+ #include <limits.h>
  #include <signal.h>
 +#include <spawn.h>
  #include <stdint.h>
@@ -25,7 +26,7 @@ index a69ae41..75d7f62 100644
  
  #define RUNTIME_PROC(name)                                                     \
    __attribute__((import_module("runtime_proc"), import_name(name)))
-@@ -36,6 +41,22 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
+@@ -44,6 +49,22 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
                                                       uint32_t count,
                                                       int32_t timeout,
                                                       void *events);
@@ -48,7 +49,7 @@ index a69ae41..75d7f62 100644
  
  // Defined in waffle-signal.c (libc.a). Strong reference ensures kill() pulls
  // in signal dispatch regardless of link order and runs deliverable handled
-@@ -48,9 +69,10 @@ __waffle_signal_dispatch(void);
+@@ -56,9 +77,10 @@ __waffle_signal_dispatch(void);
  #define RP_DUP_EXACT 2u
  // runtime_proc.signal mode 4 checks for a selected fatal outcome.
  #define RP_SIGNAL_CHECK_FATAL 4
@@ -61,7 +62,7 @@ index a69ae41..75d7f62 100644
  
  // WaitResult kinds.
  #define RP_WAIT_EXITED 0u
-@@ -234,3 +256,616 @@ pid_t waitpid(pid_t pid, int *status, int options) {
+@@ -283,3 +305,616 @@ pid_t waitpid(pid_t pid, int *status, int options) {
      }
    }
  }

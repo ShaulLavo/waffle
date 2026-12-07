@@ -9,6 +9,9 @@ import {
   objectFreeze,
   typedArrayBuffer,
   typedArrayLength,
+  WeakMapConstructor,
+  weakMapGet,
+  weakMapSet,
 } from "./intrinsics.ts";
 import {
   type ControlCells,
@@ -32,6 +35,23 @@ export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2
 export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
 const DISPOSITION_MASK = 3;
+const localSignalScopes = new WeakMapConstructor<object, (pid: number) => boolean>();
+const fatalSignalPruners = new WeakMapConstructor<object, () => void>();
+/** Register a process service's predicate for whether a self-signal on `pid` is row-local. */
+export function registerLocalSignalScope(service: object, check: (pid: number) => boolean): void {
+  weakMapSet(localSignalScopes, service, check);
+}
+export function isLocalSignalScopeFor(service: object, pid: number): boolean {
+  const check = weakMapGet(localSignalScopes, service);
+  return check ? check(pid) : false;
+}
+/** Register a supervisor's pruner for retired logical-process fatal entries. */
+export function registerSupervisorFatalPruner(supervisor: object, prune: () => void): void {
+  weakMapSet(fatalSignalPruners, supervisor, prune);
+}
+export function pruneSupervisorFatalSignals(supervisor: object): void {
+  weakMapGet(fatalSignalPruners, supervisor)?.();
+}
 /** 32 and 33 own no signal; mask scans skip them. */
 function signalCell(signal: number): boolean {
   return signal !== 32 && signal !== 33;
@@ -281,6 +301,26 @@ function claimExecResetOutcome(transport: SignalTransport, signal: number): void
   if (winner.kind === "signaled") publishWake(transport, winner.code);
 }
 /**
+ * Forcefully claim a fatal signaled outcome on an unexited sibling execution row when its
+ * logical process is terminated by a group signal, bypassing per-row signal masks/handlers.
+ * Returns true if this row transitioned to a signaled outcome (or already needed a KILL wake).
+ */
+export function terminateSignal(transport: SignalTransport, signal: number): boolean {
+  checkedSignalNumber(signal);
+  const settled = readOutcome(transport.outcome);
+  if (settled) {
+    if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
+      publishWake(transport, Signal.SIGKILL);
+    return false;
+  }
+  const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
+  const code = killed ? Signal.SIGKILL : signal;
+  const winner = claimOutcome(transport.outcome, { kind: "signaled", code });
+  if (winner.kind !== "signaled") return false;
+  publishWake(transport, winner.code);
+  return true;
+}
+/**
  * Exec's step for one handled signal: its disposition becomes the default and its blocked bit
  * stays. A pending delivery stays while it is blocked, as on Linux, and otherwise only when the
  * default terminates; unblocking later applies the default then. The caller claims the outcome
@@ -401,13 +441,19 @@ function publishWord(word: ControlCells, signal: number): number {
     if (controlCas(word, 0, previous, signal) === previous) return signal;
   }
 }
-function publishWake(transport: SignalTransport, signal: number): void {
+function publishWake(transport: SignalTransport, signal: number, localSignal = false): void {
   let delivered = publishWord(transport.requestedSignal, signal);
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) delivered = Signal.SIGKILL;
   delivered = publishWord(transport.interrupt, delivered);
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) delivered = Signal.SIGKILL;
   if (delivered === Signal.SIGKILL) {
-    claimOutcome(transport.outcome, { kind: "signaled", code: Signal.SIGKILL });
+    claimOutcome(
+      transport.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      localSignal,
+    );
     publishWord(transport.requestedSignal, Signal.SIGKILL);
     publishWord(transport.interrupt, Signal.SIGKILL);
   }
@@ -425,12 +471,16 @@ function reconcileHandledWake(transport: SignalTransport, signal: number): void 
 /** One authoritative delivery, usable before supervisor activation. No callbacks or teardown.
  * Publish all job members before observing outcomes to avoid reentrant sibling exits/spawns.
  */
-export function requestSignal(transport: SignalTransport, signal: number): SignalRequestResult {
+export function requestSignal(
+  transport: SignalTransport,
+  signal: number,
+  localSignal = false,
+): SignalRequestResult {
   checkedSignalNumber(signal);
   const settled = readOutcome(transport.outcome);
   if (settled) {
     if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
-      publishWake(transport, Signal.SIGKILL);
+      publishWake(transport, Signal.SIGKILL, localSignal);
     return { action: "settled", outcome: settled };
   }
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) signal = Signal.SIGKILL;
@@ -439,11 +489,17 @@ export function requestSignal(transport: SignalTransport, signal: number): Signa
   if (action === "ignore" || action === "blocked")
     return { action, outcome: readOutcome(transport.outcome) };
   if (action === "default") {
-    const outcome = claimOutcome(transport.outcome, { kind: "signaled", code: signal });
+    const outcome = claimOutcome(
+      transport.outcome,
+      { kind: "signaled", code: signal },
+      undefined,
+      undefined,
+      localSignal,
+    );
     if (outcome.kind !== "signaled" || outcome.code !== signal)
       return { action: "settled", outcome };
   }
-  publishWake(transport, signal);
+  publishWake(transport, signal, localSignal);
   if (action === "handled") reconcileHandledWake(transport, signal);
   return { action, outcome: readOutcome(transport.outcome) };
 }

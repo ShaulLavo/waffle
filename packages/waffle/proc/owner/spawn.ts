@@ -34,6 +34,7 @@ import {
   checkedProcessCwd,
   checkedProcessKind,
   checkedSearchPath,
+  checkedSpawnAttributes,
   inheritedCgroup,
   ProcessErrno,
   ProcessError,
@@ -45,6 +46,7 @@ import {
 } from "../types.js";
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
 import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
+import { resolveSpawnMembership } from "./groups.js";
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
 import {
@@ -136,6 +138,10 @@ export interface OwnerSpawnRequest {
   readonly stagePreopens?: readonly StagePreopenSpec[];
   /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
   readonly searchPath?: string;
+  /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
+  readonly pgroup?: number;
+  /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
+  readonly setsid?: boolean;
 }
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
@@ -463,7 +469,7 @@ function joinedJob(image: OwnerImage, selector: number) {
 
 /** Turn P. Nothing it takes is visible to process, job or group lookups. */
 function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Prepared {
-  checkSource(image);
+  const parent = checkSource(image);
   // Copy and check the whole request before enrolling anything, so no later read can throw.
   const request = checkedRequest(raw);
   const processKind = checkedProcessKind(request.processKind);
@@ -473,6 +479,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   const jobLifetime = checkedJobLifetime(selector, request.jobLifetime);
   const cwd = checkedProcessCwd(request.cwd);
   const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind);
+  resolveSpawnMembership(image.root.directory, parent, 1, processKind, request);
   const snapshot = snapshotRequest(request, processKind, cwd, cgroup);
   joinedJob(image, selector);
   const root = image.root;
@@ -828,8 +835,15 @@ function commit(
   exactPlan: ExactStagePlan | undefined,
   host: OwnerSpawnHost,
 ): WorkerProcessTransport {
-  checkSource(image);
+  const parent = checkSource(image);
   const existing = joinedJob(image, prepared.request.job);
+  const membership = resolveSpawnMembership(
+    image.root.directory,
+    parent,
+    prepared.pid,
+    prepared.processKind,
+    prepared.request,
+  );
   const stagePreopens = prepared.stagePreopens;
   if (staged && stagePreopens?.length && staged.preopenFds.length !== stagePreopens.length) {
     throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
@@ -853,6 +867,7 @@ function commit(
     prepared.request.job === 0,
     prepared.jobLifetime,
     prepared.processKind,
+    membership,
     spawnSignalInit(prepared),
   );
   if (finalizedExact) {
@@ -914,6 +929,8 @@ function snapshotRequest(
     ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
+    ...(request.pgroup === undefined ? {} : { pgroup: request.pgroup }),
+    ...(request.setsid ? { setsid: true } : {}),
   };
 }
 
@@ -1162,6 +1179,11 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     request.stagePreopens === undefined
       ? undefined
       : copiedArray(request.stagePreopens, checkedStagePreopen);
+  const attributes = checkedSpawnAttributes({
+    processKind: request.processKind,
+    pgroup: request.pgroup,
+    setsid: request.setsid,
+  });
   return {
     executable: request.executable,
     ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
@@ -1182,5 +1204,6 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(stageActions === undefined ? {} : { stageActions }),
     ...(stagePreopens === undefined ? {} : { stagePreopens }),
     ...(searchPath === undefined ? {} : { searchPath }),
+    ...attributes,
   };
 }

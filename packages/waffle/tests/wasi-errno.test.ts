@@ -72,6 +72,7 @@ describe("canonical WASI errno table and POSIX-to-WASI translation", () => {
   test("ProcessErrno, GroupErrno, PipeErrno, and WasiConstants agree with core/wasi/errno", () => {
     expect(ProcessErrno).toEqual({
       TOOBIG: WasiErrno.E2BIG,
+      ACCES: WasiErrno.EACCES,
       AGAIN: WasiErrno.EAGAIN,
       BADF: WasiErrno.EBADF,
       CANCELED: WasiErrno.ECANCELED,
