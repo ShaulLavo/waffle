@@ -10,7 +10,7 @@ import type { SharedLinkPlan } from "../link/image.js";
 import { type ProcessObservationTransfer } from "../proc/observation.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
-import { reportWithCauses } from "../core/control/error-causes.ts";
+import { reportWithCauses } from "../core/control/error-causes.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
 import { SenderAdmission } from "./process-broker/sender-admission.js";
