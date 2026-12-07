@@ -1,8 +1,16 @@
-import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { confirmsRetirement, retireCommandGroup, startOwned } from "./owned-command.ts";
+import { CommandCleanupError, startOwned } from "./owned-command.ts";
 
 export interface QualityStep {
   readonly gate: string;
@@ -43,7 +51,10 @@ const MAX_TAIL_CHARS = 2000;
 const MAX_SUMMARY_LINE_CHARS = 512;
 const DEFAULT_RECORD_TIMEOUT_MS = 15_000;
 const DEFAULT_CONCURRENCY = 6;
-const INTERRUPT_GRACE_MS = 2000;
+const DEFAULT_STEP_TIMEOUT_MS = 60 * 60 * 1000;
+const SPOOL_READ_CHUNK_BYTES = 64 * 1024;
+const STREAM_STDOUT = 0;
+const STREAM_STDERR = 1;
 
 export const defaultSteps: readonly QualityStep[] = [
   { gate: "check:gpu-stream", command: ["bun", "run", "check:gpu-stream"], standardsNative: false },
@@ -246,118 +257,151 @@ function stepEnv(step: QualityStep, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessE
   return env;
 }
 
-class BufferedOutput {
-  private readonly chunks: {
-    readonly stream: "stdout" | "stderr";
-    readonly data: Uint8Array | string;
-  }[] = [];
+function readExact(fd: number, target: Uint8Array): number {
+  let offset = 0;
+  while (offset < target.byteLength) {
+    const bytes = readSync(fd, target, offset, target.byteLength - offset, null);
+    if (bytes === 0) break;
+    offset += bytes;
+  }
+  return offset;
+}
+
+function pumpFrame(
+  readFd: number,
+  target: Pick<NodeJS.WriteStream, "write">,
+  length: number,
+  scratch: Uint8Array,
+): boolean {
+  let remaining = length;
+  while (remaining > 0) {
+    const slice = scratch.subarray(0, Math.min(remaining, scratch.byteLength));
+    const readBytes = readExact(readFd, slice);
+    if (readBytes === 0) return false;
+    target.write(slice.slice(0, readBytes));
+    remaining -= readBytes;
+  }
+  return true;
+}
+function writeAll(fd: number, bytes: Uint8Array): void {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    offset += writeSync(fd, bytes, offset, bytes.byteLength - offset);
+  }
+}
+
+/**
+ * Disk-backed ordered output spool for a single parallel step. Streams framed chunks straight to
+ * an owned temp file so noisy completed gates never hold unbounded output in heap memory while
+ * waiting for an earlier step to finish.
+ */
+class SpoolOutput {
+  private readonly header = new Uint8Array(5);
+  private readonly headerView = new DataView(this.header.buffer);
+  private fd: number | undefined;
+  private hasData = false;
+
+  constructor(private readonly path: string) {}
 
   readonly stdout: Pick<NodeJS.WriteStream, "write"> = {
     write: (data: Uint8Array | string): boolean => {
-      this.chunks.push({ stream: "stdout", data });
+      this.append(STREAM_STDOUT, data);
       return true;
     },
   };
 
   readonly stderr: Pick<NodeJS.WriteStream, "write"> = {
     write: (data: Uint8Array | string): boolean => {
-      this.chunks.push({ stream: "stderr", data });
+      this.append(STREAM_STDERR, data);
       return true;
     },
   };
+
+  close(): void {
+    if (this.fd === undefined) return;
+    closeSync(this.fd);
+    this.fd = undefined;
+  }
 
   flushTo(
     stdout: Pick<NodeJS.WriteStream, "write">,
     stderr: Pick<NodeJS.WriteStream, "write">,
   ): void {
-    for (const chunk of this.chunks) {
-      if (chunk.stream === "stdout") stdout.write(chunk.data);
-      else stderr.write(chunk.data);
+    this.close();
+    if (!this.hasData) return;
+    const readFd = openSync(this.path, "r");
+    const header = new Uint8Array(5);
+    const view = new DataView(header.buffer);
+    const scratch = new Uint8Array(SPOOL_READ_CHUNK_BYTES);
+    try {
+      for (;;) {
+        const readHeader = readExact(readFd, header);
+        if (readHeader < 5) break;
+        const target = header[0] === STREAM_STDOUT ? stdout : stderr;
+        if (!pumpFrame(readFd, target, view.getUint32(1, false), scratch)) break;
+      }
+    } finally {
+      closeSync(readFd);
+      unlinkSync(this.path);
+      this.hasData = false;
     }
-    this.chunks.length = 0;
+  }
+
+  private append(streamId: number, data: Uint8Array | string): void {
+    const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    if (bytes.byteLength === 0) return;
+    this.fd ??= openSync(this.path, "w");
+    this.header[0] = streamId;
+    this.headerView.setUint32(1, bytes.byteLength, false);
+    writeAll(this.fd, this.header);
+    writeAll(this.fd, bytes);
+    this.hasData = true;
   }
 }
 
-function signalProcess(pid: number, detached: boolean, signal: NodeJS.Signals): void {
-  try {
-    process.kill(detached ? -pid : pid, signal);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
-}
-
-function spawnStep(
+async function spawnStep(
   step: QualityStep,
   options: ResolvedOptions,
   capture: OutputCapture | undefined,
   signal: AbortSignal,
 ): Promise<number> {
-  return new Promise((resolve) => {
-    const command = step.command[0];
-    if (!command) {
-      capture?.pushError(`${step.gate}: empty command`);
-      resolve(1);
-      return;
-    }
-    if (signal.aborted) {
-      resolve(1);
-      return;
-    }
-    const detached = confirmsRetirement();
-    const child = spawn(command, step.command.slice(1), {
+  const command = step.command[0];
+  if (!command) {
+    capture?.pushError(`${step.gate}: empty command`);
+    return 1;
+  }
+  if (signal.aborted) return 1;
+  try {
+    const result = await startOwned(step.command, {
       cwd: options.cwd,
       env: stepEnv(step, options.env),
-      detached,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let settled = false;
-    let aborted = false;
-    let escalation: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = (): void => {
-      if (settled || aborted || child.pid === undefined) return;
-      aborted = true;
-      signalProcess(child.pid, detached, "SIGTERM");
-      escalation = setTimeout(() => {
-        if (child.pid !== undefined) signalProcess(child.pid, detached, "SIGKILL");
-      }, INTERRUPT_GRACE_MS);
-    };
-    const finish = (code: number): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(escalation);
-      signal.removeEventListener("abort", onAbort);
-      const pid = child.pid;
-      const done = (): void => {
-        capture?.flush();
-        resolve(aborted ? 1 : code);
-      };
-      if (aborted && detached && pid !== undefined) {
-        void retireCommandGroup(pid).then(done, done);
-        return;
-      }
-      done();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    child.stdout.on("data", (chunk: Uint8Array) => {
-      options.stdout.write(chunk);
-      capture?.pushStdout(chunk);
-    });
-    child.stderr.on("data", (chunk: Uint8Array) => {
-      options.stderr.write(chunk);
-      capture?.pushStderr(chunk);
-    });
-    child.on("error", (error: Error) => {
-      const detail = `${step.gate}: ${error.message}`;
-      options.stderr.write(`${detail}\n`);
-      capture?.pushError(detail);
-      finish(1);
-    });
-    child.on("close", (code, closeSignal) => {
-      const exitCode = closeSignal ? 128 + constants.signals[closeSignal] : (code ?? 1);
-      finish(exitCode);
-    });
-  });
+      output: "pipe",
+      timeoutMs: DEFAULT_STEP_TIMEOUT_MS,
+      signal,
+      onStdout: (chunk) => {
+        options.stdout.write(chunk);
+        capture?.pushStdout(chunk);
+      },
+      onStderr: (chunk) => {
+        options.stderr.write(chunk);
+        capture?.pushStderr(chunk);
+      },
+    }).result;
+    capture?.flush();
+    return result.stopped ? 1 : result.exitCode;
+  } catch (error) {
+    if (error instanceof CommandCleanupError) throw error;
+    if (signal.aborted) {
+      capture?.flush();
+      return 1;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    const detail = `${step.gate}: ${message}`;
+    options.stderr.write(`${detail}\n`);
+    capture?.pushError(detail);
+    capture?.flush();
+    return 1;
+  }
 }
 
 function cleanupExcerptDir(
@@ -437,7 +481,7 @@ async function recordCustomStep(
 
 interface StepOutcome {
   readonly exitCode: number;
-  readonly buffer?: BufferedOutput;
+  readonly spool?: SpoolOutput;
 }
 
 async function runSingleStep(
@@ -445,42 +489,85 @@ async function runSingleStep(
   options: ResolvedOptions,
   recording: boolean,
   signal: AbortSignal,
-  buffered: boolean,
+  spool: SpoolOutput | undefined,
+  onFailure: () => void,
 ): Promise<StepOutcome> {
-  const buffer = buffered ? new BufferedOutput() : undefined;
-  const stepOptions = buffer
-    ? { ...options, stdout: buffer.stdout, stderr: buffer.stderr }
-    : options;
-  if (!recording || step.standardsNative) {
-    const exitCode = await spawnStep(step, stepOptions, undefined, signal);
-    return { exitCode, buffer };
+  const stepOptions = spool ? { ...options, stdout: spool.stdout, stderr: spool.stderr } : options;
+  try {
+    if (!recording || step.standardsNative) {
+      const exitCode = await spawnStep(step, stepOptions, undefined, signal);
+      if (exitCode !== 0) onFailure();
+      return { exitCode, spool };
+    }
+    const startedAt = Date.now();
+    const capture = new OutputCapture();
+    const exitCode = await spawnStep(step, stepOptions, capture, signal);
+    if (exitCode !== 0) onFailure();
+    const durationMs = Date.now() - startedAt;
+    if (!signal.aborted) {
+      await recordCustomStep(step, exitCode, durationMs, capture, stepOptions, signal);
+    }
+    return { exitCode, spool };
+  } catch (error) {
+    onFailure();
+    throw error;
+  } finally {
+    spool?.close();
   }
-  const startedAt = Date.now();
-  const capture = new OutputCapture();
-  const exitCode = await spawnStep(step, stepOptions, capture, signal);
-  const durationMs = Date.now() - startedAt;
-  if (!signal.aborted) {
-    await recordCustomStep(step, exitCode, durationMs, capture, stepOptions, signal);
-  }
-  return { exitCode, buffer };
 }
 
 function partitionPhases(steps: readonly QualityStep[]): QualityStep[][] {
   const phases: QualityStep[][] = [];
   let current: QualityStep[] = [];
   for (const step of steps) {
-    if (step.exclusive) {
-      if (current.length > 0) {
-        phases.push(current);
-        current = [];
-      }
-      phases.push([step]);
+    if (!step.exclusive) {
+      current.push(step);
       continue;
     }
-    current.push(step);
+    if (current.length > 0) {
+      phases.push(current);
+      current = [];
+    }
+    phases.push([step]);
   }
   if (current.length > 0) phases.push(current);
   return phases;
+}
+
+function resolveConcurrency(value: number | undefined): number {
+  const raw = value ?? DEFAULT_CONCURRENCY;
+  if (!Number.isInteger(raw) || raw < 1) {
+    throw new RangeError(`Invalid quality concurrency: ${String(raw)}`);
+  }
+  return raw;
+}
+
+function cleanupSpoolDir(
+  spoolDir: string | undefined,
+  stderr: Pick<NodeJS.WriteStream, "write">,
+): void {
+  if (spoolDir === undefined) return;
+  try {
+    rmSync(spoolDir, { recursive: true, force: true });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    stderr.write(`quality: warning: failed to clean up output spool directory (${detail})\n`);
+  }
+}
+
+function firstWorkerError(settled: readonly PromiseSettledResult<void>[]): unknown {
+  let cleanupError: CommandCleanupError | undefined;
+  let firstError: unknown;
+  let hasError = false;
+  for (const item of settled) {
+    if (item.status === "fulfilled") continue;
+    if (item.reason instanceof CommandCleanupError) cleanupError ??= item.reason;
+    if (!hasError) {
+      hasError = true;
+      firstError = item.reason;
+    }
+  }
+  return cleanupError ?? (hasError ? firstError : undefined);
 }
 
 async function runPhase(
@@ -489,8 +576,10 @@ async function runPhase(
   recording: boolean,
   signal: AbortSignal,
 ): Promise<number> {
-  const limit = Math.max(1, Math.min(options.concurrency, steps.length));
-  const buffered = limit > 1;
+  const limit = Math.min(options.concurrency, steps.length);
+  const tempRoot = options.env.TMPDIR?.trim() || tmpdir();
+  const spoolDir = limit > 1 ? mkdtempSync(join(tempRoot, "waffle-quality-output-")) : undefined;
+  const spools: (SpoolOutput | undefined)[] = Array.from({ length: steps.length });
   const outcomes: (StepOutcome | undefined)[] = Array.from({ length: steps.length });
   let nextIndex = 0;
   let nextFlush = 0;
@@ -498,7 +587,7 @@ async function runPhase(
 
   const flushReady = (): void => {
     while (nextFlush < outcomes.length && outcomes[nextFlush] !== undefined) {
-      outcomes[nextFlush]!.buffer?.flushTo(options.stdout, options.stderr);
+      outcomes[nextFlush]!.spool?.flushTo(options.stdout, options.stderr);
       nextFlush += 1;
     }
   };
@@ -507,19 +596,31 @@ async function runPhase(
     while (!failed && !signal.aborted && nextIndex < steps.length) {
       const index = nextIndex;
       nextIndex += 1;
-      const outcome = await runSingleStep(steps[index]!, options, recording, signal, buffered);
+      const spool = spoolDir ? new SpoolOutput(join(spoolDir, `step-${index}.spool`)) : undefined;
+      spools[index] = spool;
+      const outcome = await runSingleStep(steps[index]!, options, recording, signal, spool, () => {
+        failed = true;
+      });
       outcomes[index] = outcome;
-      if (outcome.exitCode !== 0) failed = true;
       flushReady();
     }
   };
 
-  await Promise.all(Array.from({ length: limit }, () => worker()));
-  for (let index = nextFlush; index < outcomes.length; index += 1) {
-    outcomes[index]?.buffer?.flushTo(options.stdout, options.stderr);
+  try {
+    const settled = await Promise.allSettled(Array.from({ length: limit }, () => worker()));
+    for (let index = nextFlush; index < outcomes.length; index += 1) {
+      outcomes[index]?.spool?.flushTo(options.stdout, options.stderr);
+    }
+    const workerError = firstWorkerError(settled);
+    if (workerError !== undefined) throw workerError;
+    const firstFailure = outcomes.find(
+      (outcome) => outcome !== undefined && outcome.exitCode !== 0,
+    );
+    return firstFailure?.exitCode ?? 0;
+  } finally {
+    for (const spool of spools) spool?.close();
+    cleanupSpoolDir(spoolDir, options.stderr);
   }
-  const firstFailure = outcomes.find((outcome) => outcome !== undefined && outcome.exitCode !== 0);
-  return firstFailure?.exitCode ?? 0;
 }
 
 function interruptedExitCode(signal: NodeJS.Signals | undefined, fallback: number): number {
@@ -532,7 +633,7 @@ export async function runQualitySteps(options: RunQualityOptions = {}): Promise<
     env: options.env ?? process.env,
     standardsBin: options.standardsBin ?? defaultStandardsBin,
     recordTimeoutMs: options.recordTimeoutMs ?? DEFAULT_RECORD_TIMEOUT_MS,
-    concurrency: options.concurrency ?? DEFAULT_CONCURRENCY,
+    concurrency: resolveConcurrency(options.concurrency),
     stdout: options.stdout ?? process.stdout,
     stderr: options.stderr ?? process.stderr,
   };

@@ -1136,6 +1136,35 @@ async function assertOwnersParity(
   console.log(`PASS quality probe: parity (${label})`);
 }
 
+async function assertProjectionParity(
+  label: string,
+  projectedOptions: CheckOwnersOptions,
+  fullOptions: CheckOwnersOptions,
+  expectedExit: number,
+  evidence = "",
+): Promise<readonly string[]> {
+  checkStopped();
+  const projected = await checkOwners({ ...projectedOptions, session: ownersSession });
+  checkStopped();
+  const full = await checkOwners({ ...fullOptions, session: ownersSession });
+  checkStopped();
+  const same =
+    projected.exit === full.exit &&
+    JSON.stringify(projected.failures) === JSON.stringify(full.failures);
+  if (!same)
+    throw new Error(
+      `${label}: projected check differed from full check\nprojected:\n${projected.output}\nfull:\n${full.output}`,
+    );
+  if (projected.exit !== expectedExit)
+    throw new Error(
+      `${label}: expected exit ${expectedExit}, got ${projected.exit}\n${projected.output}`,
+    );
+  if (evidence && !projected.output.includes(evidence))
+    throw new Error(`${label}: expected output mentioning ${evidence}\n${projected.output}`);
+  console.log(`PASS quality probe: projection parity (${label})`);
+  return projected.failures;
+}
+
 async function fileMutationParityProbes(): Promise<void> {
   await writeFile(
     kernelSeed,
@@ -1211,9 +1240,18 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     join(transportSeed, "caller.ts"),
     'import type { DepClient } from "probe-dep";\nexport function reach(client: DepClient): number {\n  return client.sendA() + client.sendB();\n}\n',
   );
-  const map = await minimalProbeMap(
-    `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+  const probeRow = `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`;
+  const fullMapPath = join(directory, "owners-full.md");
+  await writeFile(
+    fullMapPath,
+    await readFile(await seededMap({ "Operation sets": probeRow }), "utf8"),
   );
+  const fullReachableManifest = join(directory, "package-full.json");
+  await writeFile(
+    fullReachableManifest,
+    await readFile(await manifestWith({ "./probe-caller": `./${seeded()}/caller.ts` }), "utf8"),
+  );
+  const map = await minimalProbeMap(probeRow);
   const reachableManifest = await minimalManifest({ "./probe-caller": `./${seeded()}/caller.ts` });
   await assertOwnersParity(
     "byte-identical importer with dep types -> ProbeClient",
@@ -1264,6 +1302,12 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
     0,
   );
+  await assertProjectionParity(
+    "projected vs full map/manifest under ESM export condition",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    { mapPath: fullMapPath, baseMapPath: realMap, manifestPath: fullReachableManifest },
+    0,
+  );
   await writeFile(
     join(modeDir, "package.json"),
     JSON.stringify({ name: "mode-dep", type: "commonjs", types: "./index.d.ts" }),
@@ -1271,6 +1315,13 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
   await assertOwnersParity(
     "byte-identical dependency switched to CommonJS resolution mode",
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    1,
+    "handles ProbeOp.A with no production sender",
+  );
+  await assertProjectionParity(
+    "projected vs full map/manifest under CommonJS export condition",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    { mapPath: fullMapPath, baseMapPath: realMap, manifestPath: fullReachableManifest },
     1,
     "handles ProbeOp.A with no production sender",
   );
@@ -1319,6 +1370,52 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
     0,
   );
+
+  // Chained-call diagnostic-order parity control: `client.early(ProbeOp.A).late(ProbeOp.B)` shares
+  // `node.pos`, and pre-order AST traversal visits outer `late` before inner `early`.
+  await writeFile(
+    join(transportSeed, "client.ts"),
+    [
+      'import { ProbeOp } from "./operations.ts";',
+      "export class ProbeClient {",
+      "  private send(op: ProbeOp): void { void op; }",
+      "  early(op: ProbeOp): this { this.send(op); return this; }",
+      "  late(op: ProbeOp): this { this.send(op); return this; }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(join(transportSeed, "dispatch.ts"), probeHandler(""));
+  await writeFile(
+    join(transportSeed, "caller.ts"),
+    [
+      'import { ProbeOp } from "./operations.ts";',
+      'import type { ProbeClient } from "./client.ts";',
+      "export function reach(client: ProbeClient): ProbeClient {",
+      "  return client.early(ProbeOp.A).late(ProbeOp.B);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const chainedFailures = await assertProjectionParity(
+    "chained client calls preserve pre-order diagnostic ordering across projected and full inputs",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    { mapPath: fullMapPath, baseMapPath: realMap, manifestPath: fullReachableManifest },
+    1,
+    "sends ProbeOp.B with no handler",
+  );
+  const lateIndex = chainedFailures.findIndex((line) =>
+    line.includes("sends ProbeOp.B with no handler"),
+  );
+  const earlyIndex = chainedFailures.findIndex((line) =>
+    line.includes("sends ProbeOp.A with no handler"),
+  );
+  if (lateIndex === -1 || earlyIndex === -1 || lateIndex >= earlyIndex)
+    throw new Error(
+      `chained call diagnostic order regressed (expected ProbeOp.B before ProbeOp.A):\n${chainedFailures.join("\n")}`,
+    );
+  await writeFile(join(transportSeed, "client.ts"), probeClient());
+  await writeFile(join(transportSeed, "dispatch.ts"), probeHandler(caseOf("A") + caseOf("B")));
 
   const emptyProbeManifest = await minimalManifest({});
   await assertOwnersParity(

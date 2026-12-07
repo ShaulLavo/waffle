@@ -9,10 +9,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import manifest from "../package.json" with { type: "json" };
-import { confirmsRetirement } from "./owned-command.ts";
+import { confirmsRetirement, retireCommandGroup } from "./owned-command.ts";
 import { runQualitySteps } from "./quality.ts";
 
 const packageRoot = join(import.meta.dir, "..");
@@ -456,35 +456,81 @@ test("knip.jsonc ignoreIssues matches all 26 manifest type targets in package.js
   }
 });
 
-test("parallel phase runs read-only steps concurrently, flushes output in step order, and matches serial reports", async () => {
+async function waitForFile(path: string, timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) {
+      const text = readFileSync(path, "utf8").trim();
+      if (text.length > 0) return text;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for ${path}`);
+}
+
+test("parallel phase overlaps read-only steps via barrier, spools large output in order, and matches serial reports", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-parallel-"));
   const parallelReport = join(scratch, "parallel-report");
   const serialReport = join(scratch, "serial-report");
+  const tempRoot = join(scratch, "tmp");
+  const slowReady = join(scratch, "slow.ready");
+  const fastReady = join(scratch, "fast.ready");
   const activeLog = join(scratch, "events.log");
   try {
-    const delayedStep = (gate: string, delayMs: number): string =>
-      [
-        'import { appendFileSync } from "node:fs";',
-        `appendFileSync(${JSON.stringify(activeLog)}, ${JSON.stringify(`start:${gate}\n`)});`,
-        `await Bun.sleep(${delayMs});`,
-        `console.log(${JSON.stringify(`out:${gate}`)});`,
-        `appendFileSync(${JSON.stringify(activeLog)}, ${JSON.stringify(`end:${gate}\n`)});`,
-      ].join("\n");
+    mkdirSync(tempRoot, { recursive: true });
+    const waitSnippet = (path: string): string =>
+      `while (!existsSync(${JSON.stringify(path)})) await Bun.sleep(5);`;
     const steps = [
       {
-        gate: "gate-slow",
-        command: [process.execPath, "-e", delayedStep("gate-slow", 180)],
+        gate: "gate-slow-custom",
+        command: [
+          process.execPath,
+          "-e",
+          [
+            'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
+            `appendFileSync(${JSON.stringify(activeLog)}, "start:gate-slow-custom\\n");`,
+            `writeFileSync(${JSON.stringify(slowReady)}, "1");`,
+            `if (process.env.EXPECT_OVERLAP === "1") { ${waitSnippet(fastReady)} }`,
+            'console.log("out:gate-slow-custom");',
+            `appendFileSync(${JSON.stringify(activeLog)}, "end:gate-slow-custom\\n");`,
+          ].join("\n"),
+        ],
         standardsNative: false,
       },
       {
-        gate: "gate-mid",
-        command: [process.execPath, "-e", delayedStep("gate-mid", 60)],
+        gate: "gate-noisy-custom",
+        command: [
+          process.execPath,
+          "-e",
+          [
+            'import { appendFileSync } from "node:fs";',
+            `appendFileSync(${JSON.stringify(activeLog)}, "start:gate-noisy-custom\\n");`,
+            'const line = "N".repeat(1024) + "\\n";',
+            "for (let i = 0; i < 2100; i += 1) process.stdout.write(line);",
+            'process.stdout.write("out:gate-noisy-custom\\n");',
+            `appendFileSync(${JSON.stringify(activeLog)}, "end:gate-noisy-custom\\n");`,
+          ].join("\n"),
+        ],
         standardsNative: false,
       },
       {
-        gate: "gate-fast",
-        command: [process.execPath, "-e", delayedStep("gate-fast", 10)],
-        standardsNative: false,
+        gate: "gate-fast-native",
+        command: [
+          process.execPath,
+          "-e",
+          [
+            'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
+            `appendFileSync(${JSON.stringify(activeLog)}, "start:gate-fast-native\\n");`,
+            `if (process.env.EXPECT_OVERLAP === "1") { ${waitSnippet(slowReady)} }`,
+            `writeFileSync(${JSON.stringify(fastReady)}, "1");`,
+            "const dir = process.env.STANDARDS_REPORT_DIR;",
+            `const recorded = Bun.spawnSync([${JSON.stringify(realStandardsBin)}, "report", "record", "--gate", "gate-fast-native", "--status", "pass", "--summary", "native ok", "--duration-ms", "1", "--exit-code", "0"], { env: { ...process.env, STANDARDS_REPORT_DIR: dir } });`,
+            "if (recorded.exitCode !== 0) process.exit(recorded.exitCode);",
+            'console.log("out:gate-fast-native");',
+            `appendFileSync(${JSON.stringify(activeLog)}, "end:gate-fast-native\\n");`,
+          ].join("\n"),
+        ],
+        standardsNative: true,
       },
       {
         gate: "gate-exclusive",
@@ -505,7 +551,7 @@ test("parallel phase runs read-only steps concurrently, flushes output in step o
     const parallelOut = sink();
     const parallelExit = await runQualitySteps({
       cwd: packageRoot,
-      env: baseEnv(parallelReport),
+      env: { ...baseEnv(parallelReport), TMPDIR: tempRoot, EXPECT_OVERLAP: "1" },
       standardsBin: realStandardsBin,
       concurrency: 3,
       stdout: parallelOut.stream,
@@ -513,23 +559,29 @@ test("parallel phase runs read-only steps concurrently, flushes output in step o
       steps,
     });
     expect(parallelExit).toBe(0);
-    // Output must flush in deterministic step order even though gate-fast finished before gate-slow.
-    expect(parallelOut.text()).toBe(
-      "out:gate-slow\nout:gate-mid\nout:gate-fast\nout:gate-exclusive\n",
-    );
+    expect(readdirSync(tempRoot)).toEqual([]);
+
+    const parallelText = parallelOut.text();
+    expect(parallelText.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(parallelText.startsWith("out:gate-slow-custom\n")).toBe(true);
+    expect(
+      parallelText.endsWith("out:gate-noisy-custom\nout:gate-fast-native\nout:gate-exclusive\n"),
+    ).toBe(true);
 
     const events = readFileSync(activeLog, "utf8").trim().split("\n");
-    expect(events.indexOf("start:gate-fast")).toBeLessThan(events.indexOf("end:gate-slow"));
+    expect(events.indexOf("start:gate-fast-native")).toBeLessThan(
+      events.indexOf("end:gate-slow-custom"),
+    );
     const exclusiveStart = events.indexOf("start:gate-exclusive");
     expect(exclusiveStart).toBeGreaterThan(-1);
-    for (const gate of ["gate-slow", "gate-mid", "gate-fast"]) {
+    for (const gate of ["gate-slow-custom", "gate-noisy-custom", "gate-fast-native"]) {
       expect(events.indexOf(`end:${gate}`)).toBeLessThan(exclusiveStart);
     }
 
     const serialOut = sink();
     const serialExit = await runQualitySteps({
       cwd: packageRoot,
-      env: baseEnv(serialReport),
+      env: { ...baseEnv(serialReport), TMPDIR: tempRoot },
       standardsBin: realStandardsBin,
       concurrency: 1,
       stdout: serialOut.stream,
@@ -537,7 +589,7 @@ test("parallel phase runs read-only steps concurrently, flushes output in step o
       steps,
     });
     expect(serialExit).toBe(0);
-    expect(serialOut.text()).toBe(parallelOut.text());
+    expect(serialOut.text()).toBe(parallelText);
 
     const normalize = (records: RecordedGate[]) =>
       records
@@ -550,44 +602,112 @@ test("parallel phase runs read-only steps concurrently, flushes output in step o
           excerpt,
         }))
         .toSorted((left, right) => left.gate.localeCompare(right.gate));
-    expect(normalize(readRecords(parallelReport))).toEqual(normalize(readRecords(serialReport)));
+    const parallelRows = normalize(readRecords(parallelReport));
+    expect(parallelRows).toEqual(normalize(readRecords(serialReport)));
+    expect(parallelRows).toEqual([
+      {
+        kind: "gate",
+        gate: "gate-exclusive",
+        status: "pass",
+        exitCode: 0,
+        summary: "out:gate-exclusive",
+        excerpt: undefined,
+      },
+      {
+        kind: "gate",
+        gate: "gate-fast-native",
+        status: "pass",
+        exitCode: 0,
+        summary: "native ok",
+        excerpt: undefined,
+      },
+      {
+        kind: "gate",
+        gate: "gate-noisy-custom",
+        status: "pass",
+        exitCode: 0,
+        summary: "out:gate-noisy-custom",
+        excerpt: undefined,
+      },
+      {
+        kind: "gate",
+        gate: "gate-slow-custom",
+        status: "pass",
+        exitCode: 0,
+        summary: "out:gate-slow-custom",
+        excerpt: undefined,
+      },
+    ]);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-});
+}, 20_000);
 
-test("phase 1 failure drains running siblings, preserves first failing exit code, and blocks exclusive phase 2", async () => {
+test("phase 1 failure closes admission before report recording finishes and returns first failing exit code in step order", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-fail-barrier-"));
-  const siblingDone = join(scratch, "sibling-done.txt");
+  const reportDir = join(scratch, "report");
+  const tempRoot = join(scratch, "tmp");
+  const recordStarted = join(scratch, "record-started.txt");
+  const recordRelease = join(scratch, "record-release.txt");
+  const step0Done = join(scratch, "step0-done.txt");
   const unstarted = join(scratch, "unstarted.txt");
   const phase2Marker = join(scratch, "phase2.txt");
+  const gatedRecorder = join(scratch, "gated-standards.sh");
   try {
+    mkdirSync(tempRoot, { recursive: true });
+    writeFileSync(
+      gatedRecorder,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'gate=""',
+        'args=("$@")',
+        "for ((i = 0; i < ${#args[@]}; i++)); do",
+        '  if [ "${args[$i]}" = "--gate" ]; then gate="${args[$((i + 1))]}"; break; fi',
+        "done",
+        'if [ "$gate" = "fail-second-declared" ]; then',
+        `  printf 'recording' > "${recordStarted}"`,
+        `  while [ ! -f "${recordRelease}" ]; do sleep 0.01; done`,
+        "fi",
+        `exec "${realStandardsBin}" "$@"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(gatedRecorder, 0o755);
+
     const out = sink();
-    const exitCode = await runQualitySteps({
+    const runPromise = runQualitySteps({
       cwd: packageRoot,
-      env: baseEnv(undefined),
+      env: { ...baseEnv(reportDir), TMPDIR: tempRoot },
+      standardsBin: gatedRecorder,
       concurrency: 2,
       stdout: out.stream,
       stderr: sink().stream,
       steps: [
         {
-          gate: "fail-fast",
-          command: [process.execPath, "-e", 'console.log("fail-fast"); process.exit(23);'],
-          standardsNative: true,
-        },
-        {
-          gate: "slow-sibling",
+          gate: "fail-first-declared",
           command: [
             process.execPath,
             "-e",
             [
-              'import { writeFileSync } from "node:fs";',
-              "await Bun.sleep(150);",
-              `writeFileSync(${JSON.stringify(siblingDone)}, "done");`,
-              'console.log("slow-sibling");',
+              'import { existsSync, writeFileSync } from "node:fs";',
+              `while (!existsSync(${JSON.stringify(recordStarted)})) await Bun.sleep(5);`,
+              'console.log("fail-first-declared");',
+              `writeFileSync(${JSON.stringify(step0Done)}, "done");`,
+              "process.exit(23);",
             ].join("\n"),
           ],
-          standardsNative: true,
+          standardsNative: false,
+        },
+        {
+          gate: "fail-second-declared",
+          command: [
+            process.execPath,
+            "-e",
+            'console.log("fail-second-declared"); process.exit(41);',
+          ],
+          standardsNative: false,
         },
         {
           gate: "never-started",
@@ -610,55 +730,208 @@ test("phase 1 failure drains running siblings, preserves first failing exit code
         },
       ],
     });
+
+    // Wait until step 1 is blocked inside report recording and step 0 has finished and freed its slot.
+    await waitForFile(step0Done, 10_000);
+    await Bun.sleep(50);
+    expect(existsSync(unstarted)).toBe(false);
+    writeFileSync(recordRelease, "go");
+
+    const exitCode = await runPromise;
+    // Declared step order wins: step 0 (exit 23) beats step 1 (exit 41) even though step 1 finished first.
     expect(exitCode).toBe(23);
-    // In-flight sibling drained cleanly before returning; unstarted phase-1 and phase-2 steps never ran.
-    expect(existsSync(siblingDone)).toBe(true);
     expect(existsSync(unstarted)).toBe(false);
     expect(existsSync(phase2Marker)).toBe(false);
-    expect(out.text()).toBe("fail-fast\nslow-sibling\n");
+    expect(out.text()).toBe("fail-first-declared\nfail-second-declared\n");
+    expect(readdirSync(tempRoot)).toEqual([]);
+    const gates = readRecords(reportDir)
+      .map((row) => ({ gate: row.gate, exitCode: row.exitCode, status: row.status }))
+      .toSorted((left, right) => left.gate.localeCompare(right.gate));
+    expect(gates).toEqual([
+      { gate: "fail-first-declared", exitCode: 23, status: "failed" },
+      { gate: "fail-second-declared", exitCode: 41, status: "failed" },
+    ]);
+  } finally {
+    writeFileSync(recordRelease, "go");
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("runQualitySteps rejects invalid concurrency values before running any gate", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-bad-concurrency-"));
+  const ranMarker = join(scratch, "ran.txt");
+  try {
+    for (const invalid of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      let caught: unknown;
+      try {
+        await runQualitySteps({
+          cwd: packageRoot,
+          env: baseEnv(undefined),
+          concurrency: invalid,
+          stdout: sink().stream,
+          stderr: sink().stream,
+          steps: [
+            {
+              gate: "must-not-run",
+              command: [
+                process.execPath,
+                "-e",
+                `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(ranMarker)}, "ran"); process.exit(23);`,
+              ],
+              standardsNative: true,
+            },
+          ],
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, String(invalid)).toBeInstanceOf(RangeError);
+    }
+    expect(existsSync(ranMarker)).toBe(false);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
 
-async function waitForPids(path: string, count: number, timeoutMs: number): Promise<number[]> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      const pids = readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number);
-      if (pids.length >= count) return pids;
-    }
-    await Bun.sleep(10);
-  }
-  return existsSync(path)
-    ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number)
-    : [];
+function writeNestedTermIgnoringFixture(
+  scratch: string,
+  leafPidFile: string,
+): { readonly nestedScript: string; readonly qualityModule: string } {
+  const nestedScript = join(scratch, "nested.ts");
+  const termIgnoringLeaf = join(scratch, "leaf.sh");
+  const qualityModule = join(import.meta.dir, "quality.ts");
+  writeFileSync(
+    termIgnoringLeaf,
+    [
+      "#!/usr/bin/env bash",
+      "trap '' TERM",
+      `printf '%s\\n' "$$" > "${leafPidFile}"`,
+      "while true; do sleep 60; done",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  chmodSync(termIgnoringLeaf, 0o755);
+  writeFileSync(
+    nestedScript,
+    [
+      `import { runQualitySteps } from ${JSON.stringify(qualityModule)};`,
+      "process.exitCode = await runQualitySteps({",
+      `  cwd: ${JSON.stringify(packageRoot)},`,
+      "  concurrency: 1,",
+      "  steps: [",
+      `    { gate: "term-ignoring-leaf", command: [${JSON.stringify(termIgnoringLeaf)}], standardsNative: true },`,
+      "  ],",
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return { nestedScript, qualityModule };
 }
 
-test("aborting runQualitySteps retires concurrent children and blocks exclusive phase 2", async () => {
+test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-ignoring grandchild and cleans spool scratch", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-signal-grandchild-"));
+  const tempRoot = join(scratch, "tmp");
+  const leafPidFile = join(scratch, "leaf.pid");
+  const peerPidFile = join(scratch, "peer.pid");
+  const phase2Marker = join(scratch, "phase2.txt");
+  const outerScript = join(scratch, "outer.ts");
+  let outerChild: Bun.Subprocess | undefined;
+  let leafPid: number | undefined;
+  let peerPid: number | undefined;
+  try {
+    mkdirSync(tempRoot, { recursive: true });
+    const { nestedScript, qualityModule } = writeNestedTermIgnoringFixture(scratch, leafPidFile);
+    writeFileSync(
+      outerScript,
+      [
+        `import { runQualitySteps } from ${JSON.stringify(qualityModule)};`,
+        "process.exitCode = await runQualitySteps({",
+        `  cwd: ${JSON.stringify(packageRoot)},`,
+        "  concurrency: 2,",
+        "  steps: [",
+        `    { gate: "nested-runner", command: [process.execPath, ${JSON.stringify(nestedScript)}], standardsNative: true },`,
+        `    { gate: "peer-hang", command: [process.execPath, "-e", 'import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(peerPidFile)}, String(process.pid)); await new Promise(() => {});'], standardsNative: true },`,
+        `    { gate: "exclusive-phase-2", command: [process.execPath, "-e", 'import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(phase2Marker)}, "ran");'], standardsNative: true, exclusive: true },`,
+        "  ],",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = { ...baseEnv(undefined), TMPDIR: tempRoot };
+    delete env.WAFFLE_OWNED_COMMAND;
+    outerChild = Bun.spawn([process.execPath, outerScript], {
+      cwd: packageRoot,
+      detached: true,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    leafPid = Number(await waitForFile(leafPidFile, 10_000));
+    peerPid = Number(await waitForFile(peerPidFile, 10_000));
+    expect(leafPid).toBeGreaterThan(0);
+    expect(peerPid).toBeGreaterThan(0);
+    expect(() => process.kill(leafPid!, 0)).not.toThrow();
+    expect(() => process.kill(peerPid!, 0)).not.toThrow();
+
+    outerChild.kill("SIGTERM");
+    const exitCode = await outerChild.exited;
+    expect(exitCode).toBe(128 + constants.signals.SIGTERM);
+    expect(existsSync(phase2Marker)).toBe(false);
+    // Both the TERM-ignoring grandchild and peer must already be retired before the runner returns.
+    expect(() => process.kill(leafPid!, 0)).toThrow();
+    expect(() => process.kill(peerPid!, 0)).toThrow();
+    expect(readdirSync(tempRoot)).toEqual([]);
+  } finally {
+    if (outerChild !== undefined) await retireCommandGroup(outerChild.pid);
+    if (leafPid !== undefined) {
+      try {
+        process.kill(leafPid, "SIGKILL");
+      } catch {
+        // Already retired.
+      }
+    }
+    if (peerPid !== undefined) {
+      try {
+        process.kill(peerPid, "SIGKILL");
+      } catch {
+        // Already retired.
+      }
+    }
+    if (confirmsRetirement()) rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("aborting runQualitySteps retires a nested TERM-ignoring grandchild and blocks exclusive phase 2", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-abort-"));
-  const pidsLog = join(scratch, "pids.log");
+  const tempRoot = join(scratch, "tmp");
+  const leafPidFile = join(scratch, "leaf.pid");
   const phase2Marker = join(scratch, "phase2.txt");
   const controller = new AbortController();
   let runPromise: Promise<number> | undefined;
   let settled = false;
+  let leafPid: number | undefined;
   try {
-    const hangScript = [
-      'import { appendFileSync } from "node:fs";',
-      `appendFileSync(${JSON.stringify(pidsLog)}, String(process.pid) + "\\n");`,
-      "await new Promise(() => {});",
-    ].join("\n");
+    mkdirSync(tempRoot, { recursive: true });
+    const { nestedScript } = writeNestedTermIgnoringFixture(scratch, leafPidFile);
 
     runPromise = runQualitySteps({
       cwd: packageRoot,
-      env: baseEnv(undefined),
+      env: { ...baseEnv(undefined), TMPDIR: tempRoot },
       concurrency: 2,
       signal: controller.signal,
       stdout: sink().stream,
       stderr: sink().stream,
       steps: [
-        { gate: "hang-1", command: [process.execPath, "-e", hangScript], standardsNative: true },
-        { gate: "hang-2", command: [process.execPath, "-e", hangScript], standardsNative: true },
+        {
+          gate: "nested-runner",
+          command: [process.execPath, nestedScript],
+          standardsNative: true,
+        },
         {
           gate: "exclusive-after-abort",
           command: [
@@ -672,23 +945,30 @@ test("aborting runQualitySteps retires concurrent children and blocks exclusive 
       ],
     });
 
-    const pids = await waitForPids(pidsLog, 2, 10_000);
-    expect(pids).toHaveLength(2);
+    leafPid = Number(await waitForFile(leafPidFile, 10_000));
+    expect(leafPid).toBeGreaterThan(0);
+    expect(() => process.kill(leafPid!, 0)).not.toThrow();
 
     controller.abort();
     const exitCode = await runPromise;
     settled = true;
     expect(exitCode).not.toBe(0);
     expect(existsSync(phase2Marker)).toBe(false);
-    for (const pid of pids) {
-      expect(() => process.kill(pid, 0)).toThrow();
-    }
+    expect(() => process.kill(leafPid!, 0)).toThrow();
+    expect(readdirSync(tempRoot)).toEqual([]);
   } finally {
     controller.abort();
     if (runPromise !== undefined && !settled) {
       await runPromise.catch(() => undefined);
       settled = true;
     }
+    if (leafPid !== undefined) {
+      try {
+        process.kill(leafPid, "SIGKILL");
+      } catch {
+        // Already retired.
+      }
+    }
     if (settled && confirmsRetirement()) rmSync(scratch, { recursive: true, force: true });
   }
-});
+}, 20_000);

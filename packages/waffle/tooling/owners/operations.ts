@@ -342,29 +342,36 @@ function encoderCallOpcodes(
   }));
 }
 
+interface IndexedPropertyCall {
+  readonly call: ts.CallExpression;
+  readonly ordinal: number;
+}
+
 /**
  * Syntactic index of `expr.method(...)` calls keyed by `method` name on each parsed `ts.SourceFile`.
  * Derived from the exact `ts.SourceFile` AST (matching `visitClientCalls` identically, including
- * UTF-16LE sources and ambient receivers) so repeated `opcodeSenders` scans avoid re-walking
- * every AST node across unchanged files.
+ * UTF-16LE sources, ambient receivers, and chained-call traversal order) so repeated `opcodeSenders`
+ * scans avoid re-walking every AST node across unchanged files.
  */
 const propertyCallIndex = new WeakMap<
   ts.SourceFile,
-  ReadonlyMap<string, readonly ts.CallExpression[]>
+  ReadonlyMap<string, readonly IndexedPropertyCall[]>
 >();
 
 function propertyCallsByName(
   file: ts.SourceFile,
-): ReadonlyMap<string, readonly ts.CallExpression[]> {
+): ReadonlyMap<string, readonly IndexedPropertyCall[]> {
   const cached = propertyCallIndex.get(file);
   if (cached) return cached;
-  const byName = new Map<string, ts.CallExpression[]>();
+  const byName = new Map<string, IndexedPropertyCall[]>();
+  let ordinal = 0;
   walkTs(file, (node) => {
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+    const entry: IndexedPropertyCall = { call: node, ordinal: ordinal++ };
     const name = node.expression.name.text;
     const bucket = byName.get(name);
-    if (bucket) bucket.push(node);
-    else byName.set(name, [node]);
+    if (bucket) bucket.push(entry);
+    else byName.set(name, [entry]);
   });
   propertyCallIndex.set(file, byName);
   return byName;
@@ -395,13 +402,13 @@ function visitFileClientCalls(
   onCall: (call: ts.CallExpression, methodName: string) => void,
 ): void {
   const byName = propertyCallsByName(file);
-  const matched: ts.CallExpression[] = [];
+  const matched: IndexedPropertyCall[] = [];
   for (const methodName of methodNames) {
     const calls = byName.get(methodName);
     if (calls) matched.push(...calls);
   }
-  if (matched.length > 1) matched.sort((left, right) => left.pos - right.pos);
-  for (const call of matched) {
+  if (matched.length > 1) matched.sort((left, right) => left.ordinal - right.ordinal);
+  for (const { call } of matched) {
     const expr = call.expression as ts.PropertyAccessExpression;
     const recvType = checker.getTypeAtLocation(expr.expression);
     if (!hasSymbol(recvType, clientSymbol)) continue;
