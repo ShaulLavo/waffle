@@ -1,4 +1,4 @@
-import { EAGAIN, EBADF, EINVAL, ENFILE, EPIPE } from "../../core/control/errno.js";
+import { EAGAIN, EBADF, EINVAL, ENFILE, EPIPE } from "../../core/control/errno.ts";
 import {
   Int32ArrayConstructor,
   SharedArrayBufferConstructor,

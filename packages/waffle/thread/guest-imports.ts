@@ -17,7 +17,7 @@ import {
   wasmModuleImports,
 } from "../proc/intrinsics.ts";
 import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
-import { EFAULT, EINVAL, EIO } from "../core/control/errno.js";
+import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
 import type { GuestSpan, ThreadOperation } from "./protocol.ts";

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
 import { unixCode } from "../browser/net/unix-status.js";
 import { ProcessErrno } from "../core/control/errors.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -98,5 +100,21 @@ describe("canonical WASI errno table and POSIX-to-WASI translation", () => {
     expect(WasiConstants.ENOTCAPABLE).toBe(WasiErrno.ENOTCAPABLE);
     expect(WasiConstants.ENOENT).toBe(WasiErrno.ENOENT);
     expect(WasiConstants.SUCCESS).toBe(WasiErrno.SUCCESS);
+  });
+
+  test("Node native TypeScript execution imports core/control/errors.ts and proc/pipe/control.ts cleanly", () => {
+    const errorsUrl = new URL("../core/control/errors.ts", import.meta.url).href;
+    const pipeUrl = new URL("../proc/pipe/control.ts", import.meta.url).href;
+    const out = execFileSync(
+      "node",
+      [
+        "--disable-warning=ExperimentalWarning",
+        "--input-type=module",
+        "-e",
+        `const [{ ProcessErrno }, { PipeErrno }] = await Promise.all([import(${JSON.stringify(errorsUrl)}), import(${JSON.stringify(pipeUrl)})]); console.log(JSON.stringify({ badf: ProcessErrno.BADF, pipe: PipeErrno.PIPE }));`,
+      ],
+      { cwd: resolve(import.meta.dir, ".."), encoding: "utf8" },
+    );
+    expect(JSON.parse(out.trim())).toEqual({ badf: WasiErrno.EBADF, pipe: WasiErrno.EPIPE });
   });
 });

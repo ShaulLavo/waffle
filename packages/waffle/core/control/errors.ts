@@ -10,7 +10,7 @@ import {
   ENOTTY,
   EPERM,
   ESRCH,
-} from "./errno.js";
+} from "./errno.ts";
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
 
 export class ProcessError extends Error {
