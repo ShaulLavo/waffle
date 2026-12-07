@@ -1,40 +1,96 @@
 import { mkdirSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, constants } from "node:os";
 import { join } from "node:path";
 
 const defaultPackageRoot = join(import.meta.dir, "..");
 const MIN_DEFAULT_PARALLEL = 2;
 const MAX_DEFAULT_PARALLEL = 12;
 
-const VALUE_FLAGS = new Set([
-  "-c",
-  "--config",
+/**
+ * Long flags accepted by pinned Bun 1.4.4 `bun test` that require a value and therefore consume
+ * the next argv token when written without `=`. Optional-value flags (`--bail`, `--changed`,
+ * `--config`, `--elide-lines`, `--filter`, `--inspect`, `--inspect-brk`, `--inspect-wait`,
+ * `--parallel`, `--shell`) require `=` in Bun and never consume a space-separated token.
+ */
+const LONG_VALUE_FLAGS = new Set([
+  "--conditions",
+  "--console-depth",
   "--coverage-dir",
   "--coverage-reporter",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--cron-period",
+  "--cron-title",
   "--cwd",
+  "--define",
+  "--disable-warning",
+  "--dns-result-order",
+  "--drop",
   "--env-file",
+  "--eval",
+  "--extension-order",
+  "--feature",
+  "--fetch-preconnect",
+  "--grep",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--import",
+  "--install",
+  "--jsx-factory",
+  "--jsx-fragment",
+  "--jsx-import-source",
+  "--jsx-runtime",
+  "--loader",
+  "--main-fields",
   "--max-concurrency",
-  "-p",
+  "--max-http-header-size",
+  "--origin",
   "--parallel-delay",
   "--path-ignore-patterns",
+  "--port",
   "--preload",
+  "--print",
+  "--redirect-warnings",
   "--reporter",
   "--reporter-outfile",
+  "--require",
   "--rerun-each",
   "--retry",
   "--seed",
   "--shard",
-  "-t",
   "--test-name-pattern",
   "--timeout",
   "--timings",
+  "--title",
+  "--tsconfig-override",
+  "--unhandled-rejections",
+  "--user-agent",
+  "--watch-kill-signal",
 ]);
 
-const SIGNAL_EXIT: Readonly<Record<string, number>> = {
-  SIGHUP: 129,
-  SIGINT: 130,
-  SIGTERM: 143,
-};
+/** Short flags accepted by `bun test` that require a value (inline or next argv token). */
+const SHORT_VALUE_FLAGS = new Set(["d", "e", "l", "p", "r", "t"]);
+
+/** Boolean short flags accepted by `bun test` that may precede another short flag in a cluster. */
+const SHORT_BOOL_FLAGS = new Set(["h", "i", "u"]);
+
+function signalNumber(signal: number | NodeJS.Signals): number {
+  return typeof signal === "number" ? signal : constants.signals[signal];
+}
+
+function shortFlagConsumesNext(arg: string): boolean {
+  if (arg.startsWith("--") || arg.length < 2) return false;
+  for (let index = 1; index < arg.length; index += 1) {
+    const ch = arg[index]!;
+    if (SHORT_BOOL_FLAGS.has(ch)) continue;
+    if (SHORT_VALUE_FLAGS.has(ch)) return index === arg.length - 1;
+    // Optional-value short flags (e.g. `-c`) consume only inline characters or `=`, never next argv.
+    return false;
+  }
+  return false;
+}
 
 export interface UnitTestOptions {
   readonly packageRoot?: string;
@@ -68,7 +124,11 @@ export function hasPositionalArg(args: readonly string[]): boolean {
     const arg = args[index]!;
     if (arg === "--") return index + 1 < args.length;
     if (!arg.startsWith("-") || arg === "-") return true;
-    if (!arg.includes("=") && VALUE_FLAGS.has(arg)) index += 1;
+    if (arg.startsWith("--")) {
+      if (!arg.includes("=") && LONG_VALUE_FLAGS.has(arg)) index += 1;
+      continue;
+    }
+    if (shortFlagConsumesNext(arg)) index += 1;
   }
   return false;
 }
@@ -130,7 +190,8 @@ export async function runUnitTests(
   process.on("SIGTERM", onTerm);
   try {
     const exitCode = await child.exited;
-    if (child.signalCode !== null) return SIGNAL_EXIT[child.signalCode] ?? 1;
+    const signal = child.signalCode;
+    if (signal !== null) return 128 + signalNumber(signal);
     return exitCode;
   } finally {
     process.removeListener("SIGINT", onInt);
