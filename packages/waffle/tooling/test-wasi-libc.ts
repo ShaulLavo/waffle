@@ -466,7 +466,7 @@ async function runProcessFixtures(): Promise<void> {
       );
       const path = `/bin/${name}`;
       runtime.registerProgram(path, { adapter: "kill-only", source });
-      await runtime.filesystem.writeFile(path, source);
+      await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
       const runResult = await runtime.run(path, [], { deadlineMs: 30_000 });
       assert.equal(new TextDecoder().decode(runResult.stdout.bytes), "probe 0\n", name);
       assert.deepEqual(runResult.exit, { kind: "signaled", code: 15, status: 143 }, name);
