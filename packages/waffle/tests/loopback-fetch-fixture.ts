@@ -79,6 +79,8 @@ function peer(
     throw error;
   }
   const ready = Promise.withResolvers<void>();
+  // Observe rejections up front so teardown of a partially built pair cannot emit an unhandled rejection.
+  ready.promise.catch(() => {});
   const pending = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>();
   let next = 0;
   worker.onmessage = ({ data }: MessageEvent<FetchMessage>) => {

@@ -13,7 +13,19 @@ useGlobalWorkerRestore(afterEach);
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  let firstError: unknown;
+  let failed = false;
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) {
+        firstError = error;
+        failed = true;
+      }
+    }
+  }
+  if (failed) throw firstError;
 });
 
 function registerCleanup(cleanup: () => void): void {
@@ -174,25 +186,89 @@ test("a scope ending while pair Workers are starting terminates them and dispose
   expectEndedError(result);
 });
 
-test("a throwing helper disposer still rejects held listen calls, terminates the other Worker, and disposes the namespace", async () => {
+test.each([
+  { label: "client", failOnAttempt: 1 },
+  { label: "server", failOnAttempt: 2 },
+])(
+  "a throwing $label helper disposer still rejects held listen calls, terminates both Workers, and disposes the namespace",
+  async ({ failOnAttempt }) => {
+    let live = 0;
+    const disposed = { count: 0 };
+    const listenHeld = Promise.withResolvers<void>();
+    class HeldListenWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      private terminated = false;
+      constructor() {
+        live++;
+      }
+      postMessage(message: unknown): void {
+        if (typeof message === "object" && message !== null && "ring" in message) {
+          queueMicrotask(() => {
+            this.onmessage?.(new MessageEvent("message", { data: { kind: "ready" } }));
+          });
+          return;
+        }
+        listenHeld.resolve();
+      }
+      terminate(): void {
+        if (this.terminated) return;
+        this.terminated = true;
+        live--;
+      }
+    }
+    swapGlobalWorker(HeldListenWorker);
+    spyNamespaceDispose(disposed);
+
+    let disposeAttempts = 0;
+    const realDispose = NetHelper.prototype.dispose;
+    const disposeSpy = spyOn(NetHelper.prototype, "dispose").mockImplementation(function (
+      this: NetHelper,
+    ) {
+      disposeAttempts++;
+      realDispose.call(this);
+      if (disposeAttempts === failOnAttempt) throw Error("helper dispose failed");
+    });
+    registerCleanup(() => disposeSpy.mockRestore());
+
+    const { openPairs, startTest, endTest } = createHarness();
+    startTest();
+    const pair = openPairs();
+    const pending = pair().catch((error: unknown) => error);
+    await listenHeld.promise;
+    expect(live).toBe(2);
+
+    expect(() => endTest()).toThrow("helper dispose failed");
+    const result = await pending;
+    expectEndedError(result);
+    expect(live).toBe(0);
+    expect(disposeAttempts).toBe(2);
+    expect(disposed.count).toBe(1);
+  },
+);
+
+test("a failing second Worker constructor tears down the first Worker and namespace without an unhandled rejection", async () => {
   let live = 0;
+  let attempts = 0;
   const disposed = { count: 0 };
-  const listenHeld = Promise.withResolvers<void>();
-  class HeldListenWorker {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  registerCleanup(() => process.off("unhandledRejection", onUnhandled));
+
+  class SecondFailsWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     private terminated = false;
     constructor() {
+      attempts++;
+      if (attempts === 2) throw Error("second worker failed");
       live++;
     }
-    postMessage(message: unknown): void {
-      if (typeof message === "object" && message !== null && "ring" in message) {
-        queueMicrotask(() => {
-          this.onmessage?.(new MessageEvent("message", { data: { kind: "ready" } }));
-        });
-        return;
-      }
-      listenHeld.resolve();
+    postMessage(): void {
+      // Leave the first worker's ready promise unsettled until teardown closes it.
     }
     terminate(): void {
       if (this.terminated) return;
@@ -200,31 +276,20 @@ test("a throwing helper disposer still rejects held listen calls, terminates the
       live--;
     }
   }
-  swapGlobalWorker(HeldListenWorker);
+  swapGlobalWorker(SecondFailsWorker);
   spyNamespaceDispose(disposed);
-
-  let disposeAttempts = 0;
-  const realDispose = NetHelper.prototype.dispose;
-  const disposeSpy = spyOn(NetHelper.prototype, "dispose").mockImplementation(function (
-    this: NetHelper,
-  ) {
-    disposeAttempts++;
-    realDispose.call(this);
-    if (disposeAttempts === 1) throw Error("helper dispose failed");
-  });
-  registerCleanup(() => disposeSpy.mockRestore());
 
   const { openPairs, startTest, endTest } = createHarness();
   startTest();
   const pair = openPairs();
-  const pending = pair().catch((error: unknown) => error);
-  await listenHeld.promise;
-  expect(live).toBe(2);
+  const result = await pair().catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(Error);
+  expect(result instanceof Error ? result.message : "").toBe("second worker failed");
+  expect(live).toBe(1);
 
-  expect(() => endTest()).toThrow("helper dispose failed");
-  const result = await pending;
-  expectEndedError(result);
+  endTest();
+  await Bun.sleep(0);
   expect(live).toBe(0);
-  expect(disposeAttempts).toBe(2);
   expect(disposed.count).toBe(1);
+  expect(unhandled).toEqual([]);
 });
