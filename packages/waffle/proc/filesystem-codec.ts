@@ -3,6 +3,7 @@ import {
   MAX_DESCRIPTOR,
   OpenDescription,
   descriptorKernelFd,
+  descriptorSlotIncarnation,
   type Descriptor,
   type Resource,
   type Stream,
@@ -34,8 +35,19 @@ export interface FilesystemKernelFdToken {
   readonly kind: "filesystem";
   readonly resource: "file" | "directory";
   readonly kernelFd: number;
+  readonly slotIncarnation?: number;
   readonly fdflags?: number;
   readonly ofd?: SharedArrayBuffer;
+}
+
+function isOptionalSlotIncarnation(token: object): boolean {
+  if (!("slotIncarnation" in token) || token.slotIncarnation === undefined) return true;
+  return (
+    typeof token.slotIncarnation === "number" &&
+    Number.isInteger(token.slotIncarnation) &&
+    token.slotIncarnation >= 0 &&
+    token.slotIncarnation <= 0xffff_ffff
+  );
 }
 
 export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKernelFdToken {
@@ -48,13 +60,15 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
     (token.resource === "file" || token.resource === "directory") &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
-    (token.kernelFd as number) >= 0
+    (token.kernelFd as number) >= 0 &&
+    isOptionalSlotIncarnation(token)
   );
 }
 
 export interface SocketKernelFdToken {
   readonly kind: "socket";
   readonly kernelFd: number;
+  readonly slotIncarnation?: number;
 }
 
 export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdToken {
@@ -65,7 +79,8 @@ export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdTo
     token.kind === "socket" &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
-    (token.kernelFd as number) >= 0
+    (token.kernelFd as number) >= 0 &&
+    isOptionalSlotIncarnation(token)
   );
 }
 
@@ -102,7 +117,12 @@ export function createFilesystemDescriptorCodec(
       if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
         if (!client) throw new TypeError("socket export requires a client");
         const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle);
-        return { kind: "socket", kernelFd };
+        const slotIncarnation = descriptorSlotIncarnation(descriptor);
+        return {
+          kind: "socket",
+          kernelFd,
+          ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
+        };
       }
       if (resource.kind !== "file" && resource.kind !== "directory") {
         throw new TypeError("not a filesystem descriptor");
@@ -120,10 +140,12 @@ export function createFilesystemDescriptorCodec(
       const dirOfd =
         resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
       const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle);
+      const slotIncarnation = descriptorSlotIncarnation(descriptor);
       return {
         kind: "filesystem",
         resource: resource.kind,
         kernelFd,
+        ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
         ...(fdflags !== undefined ? { fdflags } : {}),
         ...(dirOfd ? { ofd: dirOfd } : {}),
       };

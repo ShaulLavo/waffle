@@ -338,12 +338,16 @@ export class KernelProcessTable {
     fds: readonly number[],
     port: number,
     taskPid?: number,
+    expectedIncarnations?: readonly number[],
   ): number[] {
     const parent = this.requireProcess(parentPid);
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
     const childTaskPid = taskPid ?? childPid;
-    const table = parent.fds.cloneSelected(childPid, fds, { lockOwnerPid: childTaskPid });
+    const table = parent.fds.cloneSelected(childPid, fds, {
+      lockOwnerPid: childTaskPid,
+      ...(expectedIncarnations ? { expectedIncarnations } : {}),
+    });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
       const child = this.createStaged(

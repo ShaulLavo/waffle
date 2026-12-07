@@ -259,8 +259,8 @@ describe("owner request codec", () => {
     expect(errno(() => encodeOwnerRequest(bad))).toBe(ProcessErrno.INVAL);
     const bytes = encodeOwnerRequest(body());
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // The resource list (count, vfs tag, kind, fd) follows the last binding's rights.
-    const offset = bytes.byteLength - 4 - 1 - 1 - 8 - 16;
+    // The resource list (count, vfs tag, kind, fd, slotIncarnation) follows the last binding's rights.
+    const offset = bytes.byteLength - 4 - 1 - 1 - 8 - 4 - 16;
     view.setBigUint64(offset, 1n << 40n, true);
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });

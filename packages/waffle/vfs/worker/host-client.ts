@@ -544,8 +544,19 @@ export class VfsWorkerHostClient {
   }
 
   /** Clone `fds` of `parentPid` into new staged record `childPid`; resolves to its fds. */
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
-    return this.call({ type: "spawnFds", parentPid, childPid, fds }) as Promise<number[]>;
+  spawnFds(
+    parentPid: number,
+    childPid: number,
+    fds: readonly number[],
+    expectedIncarnations?: readonly number[],
+  ): Promise<number[]> {
+    return this.call({
+      type: "spawnFds",
+      parentPid,
+      childPid,
+      fds,
+      ...(expectedIncarnations ? { expectedIncarnations } : {}),
+    }) as Promise<number[]>;
   }
 
   attachSpawnedLane(

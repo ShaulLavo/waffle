@@ -190,6 +190,7 @@ export type KernelWorkerRequest =
       readonly parentPid: number;
       readonly childPid: number;
       readonly fds: readonly number[];
+      readonly expectedIncarnations?: readonly number[];
     }
   /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
   | {

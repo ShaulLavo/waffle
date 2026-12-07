@@ -31,8 +31,13 @@ export interface WirePipe {
 }
 
 export type WireResource =
-  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
-  | { readonly kind: "socket"; readonly kernelFd: number }
+  | {
+      readonly kind: "vfs";
+      readonly resource: "file" | "directory";
+      readonly kernelFd: number;
+      readonly slotIncarnation?: number;
+    }
+  | { readonly kind: "socket"; readonly kernelFd: number; readonly slotIncarnation?: number }
   | ({ readonly kind: "pipe" } & WirePipe)
   | {
       readonly kind: "pty";
@@ -269,11 +274,17 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     const file = token as {
       resource: "file" | "directory";
       kernelFd: number;
+      slotIncarnation?: number;
       fdflags?: number;
       ofd?: SharedArrayBuffer;
     };
     return {
-      resource: { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
+      resource: {
+        kind: "vfs",
+        resource: file.resource,
+        kernelFd: file.kernelFd,
+        ...(file.slotIncarnation !== undefined ? { slotIncarnation: file.slotIncarnation } : {}),
+      },
       entry: {
         kind: "vfs",
         ...(file.fdflags !== undefined ? { fdflags: file.fdflags } : {}),
@@ -282,9 +293,13 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     };
   }
   if (kind === "socket") {
-    const sock = token as { kernelFd: number };
+    const sock = token as { kernelFd: number; slotIncarnation?: number };
     return {
-      resource: { kind: "socket", kernelFd: sock.kernelFd },
+      resource: {
+        kind: "socket",
+        kernelFd: sock.kernelFd,
+        ...(sock.slotIncarnation !== undefined ? { slotIncarnation: sock.slotIncarnation } : {}),
+      },
       entry: null,
     };
   }

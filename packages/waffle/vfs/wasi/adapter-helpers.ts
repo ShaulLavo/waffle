@@ -555,6 +555,7 @@ export function createVfsDescriptorControl(
       try {
         const newFd = client.dup2Sync(src.fd, dst.fd, {
           cloexec,
+          expectedSrcIncarnation: src.slotIncarnation,
           expectedDestIncarnation: dst.slotIncarnation,
         });
         const handle = host.replaceAfterDup2(dstHandle, newFd, src.nodeKind);

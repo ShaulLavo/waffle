@@ -12,6 +12,7 @@ import {
   LANE_PAYLOAD_BYTES,
   MAX_SPAWN_FDS,
   OpenFlagBit,
+  SpawnFdsFlagBit,
   StageContextFlagBit,
 } from "./lane-layout.js";
 
@@ -34,6 +35,7 @@ export type AuthorityRequest =
       readonly parentPid: number;
       readonly childPid: number;
       readonly fds: readonly number[];
+      readonly expectedIncarnations?: readonly number[];
     }
   | {
       readonly type: "exitProcess";
@@ -448,15 +450,35 @@ export async function serveAuthorityFrame(
       await serve({ type: "exitProcess", pid: Number(frame.arg0) });
       return { res: 0n, replyBytes: 0 };
     case AuthorityOpcode.SPAWN_FDS: {
-      const count = frame.frameLen / 4;
+      const withIncarnations = (frame.flags & SpawnFdsFlagBit.WITH_INCARNATIONS) !== 0;
+      const stride = withIncarnations ? 8 : 4;
+      const count = frame.frameLen / stride;
       if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS");
       // Checked before anything changes: the reply must fit the payload too.
       if (count > MAX_SPAWN_FDS) throw new VfsErrnoError(Errno.E2BIG, "Too many SPAWN_FDS fds");
       const { payload } = frame;
-      const fds = Array.from(new Int32Array(payload.buffer, payload.byteOffset, count));
+      const words = new Int32Array(payload.buffer, payload.byteOffset, count * (stride / 4));
+      let fds: number[];
+      let expectedIncarnations: number[] | undefined;
+      if (withIncarnations) {
+        fds = [];
+        expectedIncarnations = [];
+        for (let i = 0; i < count; i++) {
+          fds.push(words[i * 2]!);
+          expectedIncarnations.push(words[i * 2 + 1]! >>> 0);
+        }
+      } else {
+        fds = Array.from(words);
+      }
       const parentPid = Number(frame.arg0);
       const childPid = Number(frame.arg1);
-      const cloned = (await serve({ type: "spawnFds", parentPid, childPid, fds })) as number[];
+      const cloned = (await serve({
+        type: "spawnFds",
+        parentPid,
+        childPid,
+        fds,
+        ...(expectedIncarnations ? { expectedIncarnations } : {}),
+      })) as number[];
       reply.set(cloned);
       return { res: BigInt(count), replyBytes: count * 4 };
     }

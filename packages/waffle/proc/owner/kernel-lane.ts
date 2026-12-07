@@ -15,6 +15,7 @@ import {
   LANE_CONTROL_BYTES,
   LANE_PAYLOAD_BYTES,
   LaneState,
+  SpawnFdsFlagBit,
   StageContextFlagBit,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
@@ -149,14 +150,31 @@ export class LaneKernel {
     this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
   }
 
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+  spawnFds(
+    parentPid: number,
+    childPid: number,
+    fds: readonly number[],
+    expectedIncarnations?: readonly number[],
+  ): Promise<number[]> {
     return this.turn(async () => {
+      const hasIncarnations =
+        expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
+      let wireWords: readonly number[] = fds;
+      let flags = 0;
+      if (hasIncarnations) {
+        flags = SpawnFdsFlagBit.WITH_INCARNATIONS;
+        const interleaved: number[] = [];
+        for (let i = 0; i < fds.length; i++) {
+          interleaved.push(fds[i]!, (expectedIncarnations[i] ?? 0) | 0);
+        }
+        wireWords = interleaved;
+      }
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
-        flags: 0,
+        flags,
         arg0: BigInt(parentPid),
         arg1: BigInt(childPid),
         arg2: 0n,
-        fds,
+        fds: wireWords,
         readReply: "ints",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);

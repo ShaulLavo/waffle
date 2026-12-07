@@ -943,6 +943,7 @@ export class SharedFilesystem {
     source: VfsIdentity,
     keptFds: readonly number[],
     cwd?: string,
+    keptIncarnations?: readonly number[],
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
@@ -978,7 +979,7 @@ export class SharedFilesystem {
     };
     try {
       const kernelFds = keptFds.length
-        ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
+        ? await this.host.spawnFds(source.pid, identity.pid, keptFds, keptIncarnations)
         : [];
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);

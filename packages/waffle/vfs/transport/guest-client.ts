@@ -327,16 +327,20 @@ export class VfsGuestClient {
     options?: {
       readonly cloexec?: boolean;
       readonly isDup3?: boolean;
+      readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
   ): number {
     const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const packedInc =
+      (BigInt((options?.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
+      BigInt((options?.expectedDestIncarnation ?? 0) >>> 0);
     const res = this.runSimpleSync(
       VfsOpcode.DUP2,
       flags,
       BigInt(oldFd),
       BigInt(newFd),
-      BigInt(options?.expectedDestIncarnation ?? 0),
+      packedInc,
       EMPTY,
     );
     return Number(this.unwrapSimple(res).res);

@@ -229,8 +229,9 @@ interface Prepared {
   readonly resources: unknown[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
   readonly reservations: HeldReservation[];
-  /** Parent kernel fds to clone, with the resource index each clone replaces. */
+  /** Parent kernel fds to clone, with captured incarnations and the resource index each clone replaces. */
   readonly kernelFds: number[];
+  readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly needsAttachment: boolean;
   readonly stageActions?: readonly StageFileAction[];
@@ -355,7 +356,12 @@ function cloneKernelFds(
   kernel: LaneKernel | undefined,
 ): Promise<number[]> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
-  return kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);
+  return kernel.spawnFds(
+    image.vfsPid,
+    prepared.vfsPid,
+    prepared.kernelFds,
+    prepared.kernelIncarnations,
+  );
 }
 
 /**
@@ -460,6 +466,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   const retained: Retained = {
     reservations: [],
     kernelFds: [],
+    kernelIncarnations: [],
     kernelResources: [],
     resources: [],
   };
@@ -501,6 +508,7 @@ const MAX_WIRE_FD = 0x7fff_ffff;
 interface Retained {
   readonly reservations: HeldReservation[];
   readonly kernelFds: number[];
+  readonly kernelIncarnations: number[];
   readonly kernelResources: number[];
   readonly resources: CommittedResource[];
 }
@@ -518,9 +526,17 @@ function retainResources(
       // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
       if (resource.kernelFd > MAX_WIRE_FD)
         throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
+      const inc = resource.slotIncarnation ?? 0;
+      if (!Number.isInteger(inc) || inc < 0 || inc > 0xffff_ffff)
+        throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation");
       into.kernelFds.push(resource.kernelFd);
+      into.kernelIncarnations.push(inc);
       into.kernelResources.push(index);
-      into.resources.push(resource);
+      into.resources.push(
+        resource.kind === "socket"
+          ? { kind: "socket", kernelFd: resource.kernelFd }
+          : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
+      );
       continue;
     }
     if (resource.kind === "pipe") {

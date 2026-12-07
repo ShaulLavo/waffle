@@ -854,17 +854,22 @@ export class ProcessFdTable {
     });
   }
 
-  /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD. */
+  /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD, verifying source and optional dest incarnations. */
   async dup2(
     oldFd: number,
     newFd: number,
     options?: {
       readonly cloexec?: boolean;
       readonly isDup3?: boolean;
+      readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
   ): Promise<number> {
     const src = this.require(oldFd);
+    const expectedSrc = options?.expectedSrcIncarnation;
+    if (expectedSrc !== undefined && expectedSrc !== 0 && src.slotIncarnation !== expectedSrc) {
+      throw new VfsErrnoError(Errno.EBADF, `Source descriptor ${oldFd} slot incarnation mismatch`);
+    }
     if (oldFd === newFd) {
       if (options?.isDup3) {
         throw new VfsErrnoError(Errno.EINVAL, "dup3 forbids oldFd === newFd");
@@ -1032,7 +1037,7 @@ export class ProcessFdTable {
   cloneSelected(
     childPid: number,
     fds: readonly number[],
-    options?: ProcessFdTableOptions,
+    options?: ProcessFdTableOptions & { readonly expectedIncarnations?: readonly number[] },
   ): ProcessFdTable {
     const limit = options?.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
@@ -1040,8 +1045,13 @@ export class ProcessFdTable {
     if (fds.length > limit) {
       throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
     }
-    const entries = fds.map((fd) => {
+    const expectedIncarnations = options?.expectedIncarnations;
+    const entries = fds.map((fd, index) => {
       const entry = this.require(fd);
+      const expectedInc = expectedIncarnations?.[index];
+      if (expectedInc !== undefined && expectedInc !== 0 && entry.slotIncarnation !== expectedInc) {
+        throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
+      }
       const kind = entry.ofd.resource.kind;
       if (kind !== "vfs" && kind !== "socket-end") {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);

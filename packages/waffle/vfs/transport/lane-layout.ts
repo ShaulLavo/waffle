@@ -206,6 +206,10 @@ export const StageContextFlagBit = {
   BY_CONTEXT_KEY: 1 << 2,
 } as const;
 
+export const SpawnFdsFlagBit = {
+  WITH_INCARNATIONS: 1 << 0,
+} as const;
+
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
 export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
 

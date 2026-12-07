@@ -814,10 +814,14 @@ export class DescriptorTable {
       rightsInheriting: entry.rightsInheriting,
       cloexec,
     });
+    binding.resource = entry.resource;
     const srcHandle = resourceHandle(entry.resource);
     const bound = this.#bindKernelSlot(binding, true, false, srcHandle);
     if (bound < 0) {
-      if (bound === -8) this.#evictStale(fd, entry);
+      if (bound === -8 || bound === -72) {
+        this.#evictStale(fd, entry);
+        return -8;
+      }
       return bound;
     }
     try {
@@ -857,6 +861,7 @@ export class DescriptorTable {
       rightsInheriting: entry.rightsInheriting,
       cloexec,
     });
+    binding.resource = entry.resource;
     binding.description.retain();
     // Replace whatever holds `target` once retaining has run, so nothing is overwritten unreleased.
     const replaced = mapGet(this.entries, target);
@@ -869,7 +874,10 @@ export class DescriptorTable {
     }
     if (bound < 0) {
       binding.description.drop();
-      if (bound === -8) this.#evictStale(fd, entry);
+      if (bound === -8 || bound === -72) {
+        this.#evictStale(fd, entry);
+        return -8;
+      }
       return bound;
     }
     if (replaced) this.#untrackBinding(replaced);
