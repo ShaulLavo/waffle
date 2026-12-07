@@ -249,11 +249,6 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     controller.signal.throwIfAborted();
   } catch (error) {
     recordPrimaryFailure(error);
-  } finally {
-    clearTimeout(deadline);
-    process.removeListener("SIGINT", stop);
-    process.removeListener("SIGTERM", stop);
-    process.removeListener("SIGHUP", stop);
   }
   let cleanupError: unknown;
   let hasCleanupError = false;
@@ -263,6 +258,10 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
     hasCleanupError = true;
     cleanupError = error;
   } finally {
+    clearTimeout(deadline);
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGHUP", stop);
     run.signal?.removeEventListener("abort", onExternalAbort);
   }
   if (hasPrimaryError && hasCleanupError) {

@@ -449,6 +449,31 @@ test("page setup failure stops admission and starts shared cleanup before awaiti
   }
 });
 
+function createNestedFailureCases(
+  inFreshBrowser: <T>(callback: (fresh: Page) => Promise<T>) => Promise<T>,
+  stalledEntered: PromiseWithResolvers<void>,
+  caseFailure: Error,
+): (() => Promise<string[]>)[] {
+  const stallForever = async (): Promise<void> => {
+    stalledEntered.resolve();
+    await new Promise(() => {});
+  };
+  const throwFailure = async (): Promise<void> => {
+    throw caseFailure;
+  };
+  return [
+    async () => {
+      await inFreshBrowser(stallForever);
+      return [];
+    },
+    async () => {
+      await stalledEntered.promise;
+      await inFreshBrowser(throwFailure);
+      return [];
+    },
+  ];
+}
+
 test("inFreshBrowser callback failure starts shared cleanup before local close and survives a late abort", async () => {
   const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"));
   const stalledEntered = Promise.withResolvers<void>();
@@ -471,21 +496,8 @@ test("inFreshBrowser callback failure starts shared cleanup before local close a
     signal: lateAbort.signal,
     lifecycle,
     async evaluate(_page, context) {
-      const stalledCase = async (): Promise<string[]> => {
-        await context.inFreshBrowser(async () => {
-          stalledEntered.resolve();
-          await new Promise(() => {});
-        });
-        return [];
-      };
-      const failingCase = async (): Promise<string[]> => {
-        await stalledEntered.promise;
-        await context.inFreshBrowser(async () => {
-          throw caseFailure;
-        });
-        return [];
-      };
-      await runBoundedCases([stalledCase, failingCase], 2, context.signal);
+      const cases = createNestedFailureCases(context.inFreshBrowser, stalledEntered, caseFailure);
+      await runBoundedCases(cases, 2, context.signal);
       return "unreachable";
     },
   });
@@ -747,11 +759,21 @@ async function waitForOutputLine(
   }
 }
 
-test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sighup-"));
+async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void> {
+  const scratchRoot = await mkdtemp(join(tmpdir(), `waffle-isolated-sighup-${phase}-`));
   const markerPath = join(scratchRoot, "cleanup.marker");
+  const disposeMarkerPath = join(scratchRoot, "dispose.marker");
   const scratchPathFile = join(scratchRoot, "scratch.path");
   const runnerModule = join(import.meta.dir, "isolated-page-runner.ts");
+  const readyToken = phase === "evaluate" ? "SIGHUP_EVAL_READY" : "SIGHUP_DISPOSE_READY";
+  const evalBody =
+    phase === "evaluate"
+      ? `console.log(${JSON.stringify(readyToken)}); return await new Promise(() => {});`
+      : 'return "done";';
+  const disposeBody =
+    phase === "dispose"
+      ? `console.log(${JSON.stringify(readyToken)}); await Bun.sleep(100); writeFileSync(disposeMarkerPath, "disposed");`
+      : 'writeFileSync(disposeMarkerPath, "disposed");';
   const script = [
     'import { writeFileSync } from "node:fs";',
     'import { mkdir, mkdtemp, rm } from "node:fs/promises";',
@@ -759,6 +781,7 @@ test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", as
     `import { runIsolatedPages } from ${JSON.stringify(runnerModule)};`,
     `const scratchRoot = ${JSON.stringify(scratchRoot)};`,
     `const markerPath = ${JSON.stringify(markerPath)};`,
+    `const disposeMarkerPath = ${JSON.stringify(disposeMarkerPath)};`,
     `const scratchPathFile = ${JSON.stringify(scratchPathFile)};`,
     'let createdDir = "";',
     "let closed = false;",
@@ -787,14 +810,15 @@ test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", as
     "  },",
     "};",
     "await runIsolatedPages({",
-    '  label: "isolated-sighup-child",',
+    `  label: ${JSON.stringify(`isolated-sighup-${phase}`)},`,
     "  scratchRoot,",
     '  scratchPrefix: "wiso-",',
     "  port: 0,",
     "  sources: {},",
     '  names: ["chromium"],',
     "  lifecycle,",
-    "  async evaluate() { console.log('SIGHUP_READY'); return await new Promise(() => {}); },",
+    `  async evaluate() { ${evalBody} },`,
+    `  async dispose() { ${disposeBody} },`,
     "});",
   ].join("\n");
 
@@ -803,12 +827,14 @@ test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", as
     stderr: "pipe",
   });
   try {
-    await waitForOutputLine(child.stdout, "SIGHUP_READY");
+    await waitForOutputLine(child.stdout, readyToken);
     process.kill(child.pid, "SIGHUP");
     const exitCode = await child.exited;
     expect(exitCode).not.toBe(0);
     expect(existsSync(markerPath)).toBe(true);
     expect(readFileSync(markerPath, "utf8")).toBe("cleaned");
+    expect(existsSync(disposeMarkerPath)).toBe(true);
+    expect(readFileSync(disposeMarkerPath, "utf8")).toBe("disposed");
     const createdScratchDir = readFileSync(scratchPathFile, "utf8");
     expect(existsSync(createdScratchDir)).toBe(false);
   } finally {
@@ -819,4 +845,9 @@ test("SIGHUP triggers isolated-page runner lifecycle cleanup before exiting", as
     }
     await rm(scratchRoot, { recursive: true, force: true });
   }
+}
+
+test("SIGHUP triggers and completes isolated-page runner cleanup during evaluation and dispose", async () => {
+  await verifySighupCleanup("evaluate");
+  await verifySighupCleanup("dispose");
 });
