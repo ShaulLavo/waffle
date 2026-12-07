@@ -1101,7 +1101,8 @@ for (const kind of ["run-capped", "operation-only"] as const)
       try {
         const result = await runPageSuiteWith(a, () => d, options(root), host);
         expect(capture?.captured()).toBe(true);
-        expect(observed).toEqual({ aborted: true, reason: timeoutError });
+        expect(observed?.aborted).toBe(true);
+        expect(observed?.reason).toBe(timeoutError);
         expect(result.cleanup.session.status).toBe("confirmed");
         if (kind === "run-capped") {
           expect(failureList(result)).toEqual([
