@@ -2500,6 +2500,7 @@ test("typed thread published after leader fatal scan is signaled at admission ev
           spec: SpawnRequest,
           receipt: { attached: Promise<void>; registered(): void; open(): boolean },
         ): Promise<void>;
+        pump(): void;
       } = Reflect.get(f.broker, "transport");
       const makeTransport = (
         reserved: ReturnType<typeof reserveDirectorySpawn>,
@@ -2582,6 +2583,13 @@ test("typed thread published after leader fatal scan is signaled at admission ev
         expect(threadExits).toMatchObject([
           { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM, status: 143 } },
         ]);
+        // Leader was already collected and removed from table; releasing stamp + pump prunes fatal entry.
+        brokerProcesses.pump();
+        const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+          f.supervisor,
+          "retirement",
+        );
+        expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
       } finally {
         offExit();
       }
@@ -2679,6 +2687,75 @@ test("row-local thread kill followed by normal leader exit does not poison an in
     await until(() => f.workers.length === workersBefore + 1);
     expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
     expect(f.workers.length).toBe(workersBefore + 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("delayed host reconciliation of a guest thread-local exit after normal leader exit spares surviving and in-flight siblings", async () => {
+  const f = await fixture();
+  try {
+    const thread1 = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const thread2 = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    await f.flush(f.pid);
+    await until(() => f.workers.length === 3);
+    const thread1Client = f.client(f.workers[1]!.request.runtimeProcess!);
+
+    // Thread1 starts spawning thread3; launch notice stays in flight.
+    f.holdLaunches();
+    const thread3 = thread1Client.service.spawn(thread1, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+
+    // Guest-side exit on thread1 while leader is genuinely live records row-local scope.
+    const thread1Exits: { readonly pid: number; readonly result: unknown }[] = [];
+    const exitOrder: number[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === f.pid || event.pid === thread1) exitOrder.push(event.pid);
+      if (event.pid === thread1) thread1Exits.push(event);
+    });
+    try {
+      expect(thread1Client.service.exit({ kind: "signaled", code: Signal.SIGKILL })).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGKILL,
+      });
+      expect(thread1Exits).toEqual([]);
+      expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+
+      // Leader exits normally BEFORE the page reconciles thread1's delayed outcome.
+      f.workers[0]!.emit({ type: "exit", code: 0 });
+      await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+      // Delivering thread3 runs broker.pump(), reconciling thread1's delayed SIGKILL after leader exit.
+      await f.deliverLaunch(thread3);
+      await until(() => f.workers.length === workersBefore + 1);
+      await until(() => thread1Exits.length > 0);
+      expect(exitOrder).toEqual([f.pid, thread1]);
+      expect(thread1Exits).toMatchObject([
+        { pid: thread1, result: { kind: "signaled", code: Signal.SIGKILL } },
+      ]);
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread3).outcome)).toBeNull();
+      const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+        f.supervisor,
+        "retirement",
+      );
+      expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+    } finally {
+      offExit();
+    }
   } finally {
     await f.close();
   }

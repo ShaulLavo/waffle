@@ -7,7 +7,14 @@ import {
 } from "./directory.js";
 import { claimOutcome, readOutcome, startStatus, type OutcomeWord } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
-import { requestSignal, terminateSignal } from "./signals.js";
+import {
+  SIGNAL_SCOPE_LOCAL,
+  SIGNAL_SCOPE_PROCESS,
+  readSignalScope,
+  recordSignalScope,
+  requestSignal,
+  terminateSignal,
+} from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
   retainReplacementCleanup,
@@ -91,6 +98,23 @@ function terminateDirectoryRow(
   }
 }
 
+function readRecordSignalScope(record: ProcessRecord): number {
+  try {
+    return readSignalScope(record.signalState);
+  } catch (error) {
+    if (isCollectedProcess(error)) return 0;
+    throw error;
+  }
+}
+
+function recordSignalScopeSafe(state: ProcessRecord["signalState"], scope: number): void {
+  try {
+    recordSignalScope(state, scope);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+}
+
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
 export class ProcessRetirement {
   private readonly listeners = new Set<(event: ChildExitEvent) => void>();
@@ -124,7 +148,9 @@ export class ProcessRetirement {
     private readonly table: ProcessTable,
     private readonly options: ProcessRetirementOptions,
     private readonly host: RetirementHost,
-  ) {}
+  ) {
+    this.table.onRemove(() => this.pruneFatalLogicalSignals());
+  }
 
   registerOwnedJobCleanup(
     cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,
@@ -503,12 +529,18 @@ export class ProcessRetirement {
     return false;
   }
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
+    const scope = readRecordSignalScope(record);
+    if (record.processKind === "thread" && scope === SIGNAL_SCOPE_LOCAL) return [];
     const directory =
       record.observation.kind === "directory" ? record.observation.directory : undefined;
     const directoryMembers = directory
       ? directoryLogicalMembers(directory, record.processIdentity.pid)
       : [];
-    if (this.hasLiveProcessLeader(record, directoryMembers)) return [];
+    if (scope === 0 && this.hasLiveProcessLeader(record, directoryMembers)) {
+      recordSignalScopeSafe(record.signalState, SIGNAL_SCOPE_LOCAL);
+      return [];
+    }
+    recordSignalScopeSafe(record.signalState, SIGNAL_SCOPE_PROCESS);
     if (!this.fatalLogicalSignals.has(record.processIdentity.pid)) {
       this.fatalLogicalSignals.set(record.processIdentity.pid, { signal, directory });
     }
@@ -526,9 +558,13 @@ export class ProcessRetirement {
     }
     for (const member of directoryMembers) {
       if (member.pid === record.pid || !isAuthoritativelyLive(member.signals.outcome)) continue;
+      recordSignalScopeSafe(member.signals.signalState, SIGNAL_SCOPE_PROCESS);
       terminateDirectoryRow(member, signal);
     }
-    for (const sibling of siblings) terminateSignal(sibling, signal);
+    for (const sibling of siblings) {
+      recordSignalScopeSafe(sibling.signalState, SIGNAL_SCOPE_PROCESS);
+      terminateSignal(sibling, signal);
+    }
     return siblings;
   }
   private runRevocation(record: ProcessRecord, operation: () => void): void {
@@ -648,7 +684,7 @@ export class ProcessRetirement {
     }
     return false;
   }
-  private pruneFatalLogicalSignals(): void {
+  pruneFatalLogicalSignals(): void {
     if (this.fatalLogicalSignals.size === 0) return;
     for (const [logicalPid, entry] of Array.from(this.fatalLogicalSignals)) {
       if (this.hasLogicalConsumer(logicalPid)) continue;

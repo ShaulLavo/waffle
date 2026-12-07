@@ -31,7 +31,18 @@ import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } f
 export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2 });
 export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
+/** Reserved cell 0 records the sibling-termination scope decided when a thread's signaled outcome
+ * was chosen: 0 = undecided, 1 = row-local (leader was live), 2 = process-wide. */
+export const SIGNAL_SCOPE_LOCAL = 1;
+export const SIGNAL_SCOPE_PROCESS = 2;
 const DISPOSITION_MASK = 3;
+export function recordSignalScope(state: ControlCells, scope: number): number {
+  const previous = controlCas(state, 0, 0, scope);
+  return previous === 0 ? scope : previous;
+}
+export function readSignalScope(state: ControlCells): number {
+  return controlLoad(state, 0);
+}
 /** 32 and 33 own no signal; mask scans skip them. */
 function signalCell(signal: number): boolean {
   return signal !== 32 && signal !== 33;

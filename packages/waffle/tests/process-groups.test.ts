@@ -1252,4 +1252,19 @@ test("row-local thread kill does not poison later thread starts after leader exi
   expect(threadDExits).toMatchObject([
     { pid: threadD, result: { kind: "signaled", code: SIGTERM } },
   ]);
+
+  // Reaping the final retired record of a fatally-terminated leader prunes its fatal entry
+  // immediately without waiting for another reservation or supervisor disposal.
+  const doomed = supervisor.spawn(supRoot, workerSpawnSpec());
+  await supervisor.start(doomed);
+  const doomedJob = supervisor.jobOf(doomed);
+  supervisor.kill(doomed, SIGKILL);
+  while (!supervisor.jobRetired(doomedJob)) await Bun.sleep(1);
+  const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+    supervisor,
+    "retirement",
+  );
+  expect(retirement.fatalLogicalSignal(doomed)).toBe(SIGKILL);
+  expect(supervisor.wait(supRoot, doomed)).toMatchObject({ kind: "signaled", code: SIGKILL });
+  expect(retirement.fatalLogicalSignal(doomed)).toBeUndefined();
 });

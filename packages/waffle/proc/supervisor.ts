@@ -95,6 +95,12 @@ interface ProcessAccesses {
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
+const fatalPruners = new WeakMap<ProcessSupervisor, () => void>();
+/** Prune retired logical-process fatal entries whose directory admission is now idle. */
+export function pruneSupervisorFatalSignals(supervisor: ProcessSupervisor): void {
+  fatalPruners.get(supervisor)?.();
+}
+
 export class ProcessSupervisor {
   readonly table: ProcessTable;
   private readonly options: SupervisorOptions;
@@ -123,6 +129,7 @@ export class ProcessSupervisor {
       safely: (operation) => this.safely(operation),
       report: (error) => this.report(error),
     });
+    fatalPruners.set(this, () => this.retirement.pruneFatalLogicalSignals());
   }
   get(pid: number): ProcessRecord | undefined {
     return this.table.get(pid);

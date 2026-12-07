@@ -24,7 +24,7 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { requestSignal, type SignalTransport } from "./signals.js";
-import type { ProcessSupervisor } from "./supervisor.js";
+import { pruneSupervisorFatalSignals, type ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
   ProcessError,
@@ -945,6 +945,7 @@ export class WorkerProcessBroker {
         }
       }
     }
+    pruneSupervisorFatalSignals(supervisor);
   }
   /** A retired process has disposed its descriptors and stopped its worker, so the descriptor
    * tokens its spawn transferred are dead weight (each pipe token pins that pipe's shared

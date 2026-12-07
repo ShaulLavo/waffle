@@ -103,7 +103,11 @@ import {
   OutcomeCell,
 } from "./outcome.js";
 import {
+  SIGNAL_SCOPE_LOCAL,
+  SIGNAL_SCOPE_PROCESS,
   defaultSignalTerminates,
+  readSignalScope,
+  recordSignalScope,
   requestSignal,
   terminateSignal,
   type SignalTransport,
@@ -1420,7 +1424,7 @@ export class WorkerProcessClient {
     }
     const siblings =
       winner.kind === "signaled"
-        ? terminateDirectorySiblings(transport.directory, logicalPid, pid, processKind, winner.code)
+        ? terminateDirectorySiblings(transport, logicalPid, processKind, winner.code)
         : [];
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
@@ -1535,18 +1539,34 @@ export class WorkerProcessClient {
   }
 }
 
+function setDirectorySignalScope(state: ControlCells, scope: number): void {
+  try {
+    recordSignalScope(state, scope);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+}
+
 function terminateDirectorySiblings(
-  directory: SharedArrayBuffer,
+  self: WorkerProcessTransport,
   logicalPid: number,
-  excludePid: number,
   selfKind: ProcessKind,
   signal: number,
 ): number[] {
-  const members = directoryLogicalMembers(directory, logicalPid);
+  let selfSignals: SignalTransport | undefined;
+  try {
+    selfSignals = directoryState(self).signals;
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return [];
+  }
+  if (selfKind === "thread" && readSignalScope(selfSignals.signalState) === SIGNAL_SCOPE_LOCAL)
+    return [];
+  const members = directoryLogicalMembers(self.directory, logicalPid);
   const targets: ReturnType<typeof directoryState>[] = [];
   for (let index = 0; index < members.length; index++) {
     const member = members[index]!;
-    if (member.pid === excludePid) continue;
+    if (member.pid === self.pid) continue;
     let settled: ProcessExit | null;
     try {
       settled = readOutcome(member.signals.outcome);
@@ -1555,12 +1575,17 @@ function terminateDirectorySiblings(
       continue;
     }
     if (settled !== null) continue;
-    if (selfKind === "thread" && member.processKind === "process") return [];
+    if (selfKind === "thread" && member.processKind === "process") {
+      setDirectorySignalScope(selfSignals.signalState, SIGNAL_SCOPE_LOCAL);
+      return [];
+    }
     arrayAppend(targets, member);
   }
+  setDirectorySignalScope(selfSignals.signalState, SIGNAL_SCOPE_PROCESS);
   const signaled: number[] = [];
   for (let index = 0; index < targets.length; index++) {
     const target = targets[index]!;
+    setDirectorySignalScope(target.signals.signalState, SIGNAL_SCOPE_PROCESS);
     try {
       if (terminateSignal(target.signals, signal)) arrayAppend(signaled, target.pid);
     } catch (error) {
