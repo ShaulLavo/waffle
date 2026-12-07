@@ -27,7 +27,6 @@ import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
 import type { ProcessStartRecord } from "../process-start.js";
-import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
 
 /** An exec successor's filesystem, staged during exec admission before the commit. */
@@ -211,9 +210,6 @@ export interface RuntimeRootOptions {
   stop?(): void | Promise<void>;
   wake?(): void;
   retired?(): void;
-  /** The kernel waits for this exact root authority before invoking run once, then enters
-   * the adapter in the same continuation. Promises from run are invalid. */
-  prepareDescendant?: RootDescendantPreparation;
 }
 export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
   /** Module entry stays inert until its first request. A fresh worker is created on demand. */

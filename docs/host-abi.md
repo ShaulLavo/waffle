@@ -824,7 +824,7 @@ transport, the filesystem connection and the filesystem identity nested in the t
 the pipe registry handle, inherited pipe, TTY, and virtual machine-ID tokens, the startup stderr
 endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
 spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
-constructing `WorkerProcessClient`, `attachTerminal`,
+constructing `WorkerProcessClient`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
 `FilesystemSection`, importing a descriptor with the filesystem identity or a virtual
 machine-ID token, attaching the pipe registry or a pipe or TTY endpoint (including

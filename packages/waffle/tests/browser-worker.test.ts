@@ -1444,35 +1444,19 @@ test("beforeBindings can release default stdio while fd3 inheritance preserves t
         for (const fd of [0, 1, 2]) wasi.descriptors.close(fd);
         // Waffle reserved fd3 before constructing the root preopen, so the root is already at fd4.
       },
-      resolveTerminal(target) {
-        expect(target).toBe(0);
-        return {
-          kind: "terminal",
-          read: (chunks) => {
-            chunks[0]![0] = 65;
-            return 1;
-          },
-          write: () => 0,
-          readiness: () => ({ readable: true, writable: false, hangup: false }),
-          close() {
-            closed++;
-          },
-        };
-      },
       instantiated({ wasi }) {
         expect(closed).toBe(1);
         expect(wasi.descriptors.get(4)?.preopen).toBe("/");
         const terminal = wasi.descriptors.get(3)!.resource;
         if (terminal.kind !== "terminal") throw new Error("not terminal");
         const data = new Uint8Array(1);
-        expect(terminal.read([data])).toBe(1);
-        expect(data[0]).toBe(65);
+        expect(terminal.read([data])).toBe(0);
       },
       run: () => 0,
     },
     { runtimeProcess },
   );
-  expect(closed).toBe(2);
+  expect(closed).toBe(1);
   expect(result.messages.filter((message) => message.type === "exit")).toMatchObject([{ code: 0 }]);
 });
 
@@ -1702,20 +1686,8 @@ for (const inherited of [false, true])
       runtimeProcess.resources.push({ kind: "web-terminal", target: 1 });
       runtimeProcess.bindings.push({ fd: 1, reference: 0, rightsBase: 0n, rightsInheriting: 0n });
     }
-    let writes = 0;
     const result = await fixture(
       {
-        resolveTerminal() {
-          return {
-            kind: "terminal",
-            read: () => 0,
-            write() {
-              writes++;
-              return 1;
-            },
-            readiness: () => ({ readable: false, writable: true, hangup: false }),
-          };
-        },
         run({ wasi, post }) {
           if (!inherited) wasi.descriptors.get(1)!.rightsBase = 0n;
           expect(post("stdout", new Uint8Array([65]))).toBe(false);
@@ -1725,7 +1697,6 @@ for (const inherited of [false, true])
       },
       { runtimeProcess },
     );
-    expect(writes).toBe(0);
     expect(result.messages.some((message) => message.type === "stdout")).toBe(false);
   });
 
@@ -1764,37 +1735,6 @@ for (const moved of [false, true])
     );
     expect((await owner.spawned()).resources).toEqual([{ kind: "web-terminal", target: 1 }]);
   });
-
-test("terminal provenance outranks a real resolved PipeEndpoint when spawning the next generation", async () => {
-  const { PipeController } = await import("../proc/pipes.js");
-  const owner = await ownerSpawns();
-  const runtimeProcess = owner.runtimeProcess,
-    pipe = new PipeController({ relay: "manual" });
-  const pid = workerProcessState(runtimeProcess).pid,
-    reader = pipe.retain(pid, "read"),
-    writer = pipe.retain(pid, "write");
-  runtimeProcess.resources.push({ kind: "web-terminal", target: 1 });
-  runtimeProcess.bindings.push({ fd: 1, reference: 0, rightsBase: 1n << 6n, rightsInheriting: 0n });
-  try {
-    await fixture(
-      {
-        namespaces: () => ({ guest_extension: { value: () => 0 } }),
-        resolveTerminal: () => writer,
-        run({ instance }) {
-          expect(spawnWithFds(instance, [{ parent: 1, child: 1 }])).toBeGreaterThan(0);
-          return 0;
-        },
-      },
-      { module: extensionModule(), runtimeProcess, processOwner: owner.processOwner },
-    );
-    expect((await owner.spawned()).resources).toEqual([{ kind: "web-terminal", target: 1 }]);
-    expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
-  } finally {
-    writer.close();
-    reader.close();
-    pipe.dispose();
-  }
-});
 
 test("supplied class streams keep immediate I/O, process capabilities and prototype cleanup", async () => {
   const { PipeController, PipeEndpoint } = await import("../proc/pipes.js");
@@ -2298,210 +2238,6 @@ test("a kill after the ready hook but before entry prevents every guest instruct
   expect(startStatus(state.signals.outcome)).toBe(-11);
   expect(readOutcome(state.signals.outcome)).toEqual({ kind: "signaled", code: 9, status: 137 });
 });
-
-// Independent imported effects observe Wasm instantiation and _start, not terminal I/O.
-function terminalEntryModule(): WebAssembly.Module {
-  const text = (value: string) =>
-    [value.length].concat(Array.from(new TextEncoder().encode(value)));
-  const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
-  const imported = (field: string) => text("probe").concat(text(field), [0, 0]);
-  const exported = (field: string, kind: number, index: number) =>
-    text(field).concat([kind, index]);
-  return new WebAssembly.Module(
-    new Uint8Array(
-      [0, 97, 115, 109, 1, 0, 0, 0].concat(
-        section(1, [1, 96, 0, 0]),
-        section(2, [2].concat(imported("startSection"), imported("entry"))),
-        section(3, [2, 0, 0]),
-        section(5, [1, 0, 1]),
-        section(7, [2].concat(exported("memory", 2, 0), exported("_start", 0, 3))),
-        section(8, [2]),
-        section(10, [2, 4, 0, 16, 0, 11, 4, 0, 16, 1, 11]),
-      ),
-    ),
-  );
-}
-function terminalStartupWorker(): string {
-  const moduleURL = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  return `const {parentPort,workerData}=require('node:worker_threads');
-(async()=>{
- const {bootstrap}=await import(${moduleURL("../browser/worker.ts")});
- const {attachTerminal}=await import(${moduleURL("../browser/terminal-session.ts")});
- const {createTestVfsPair: createFilesystemConnection}=await import(${moduleURL("./vfs-test-fs.ts")});
- const cells=new Int32Array(workerData.effects), connection=createFilesystemConnection();
- let guard=()=>{throw Error('unarmed guard')};
- const terminal=attachTerminal({context:workerData.context,process:workerData.process,checkActive:()=>guard(),
- policy:{tryRead:()=>-6,inputReadiness:()=>({readable:false,nbytes:0}),transition:()=>({kind:'ok',value:undefined}),tryWrite:()=>0,outputReadiness:()=>({writable:true})}});
- try {
- await bootstrap({controlGrant:{kind:"unbounded"},module:workerData.module,args:[],env:{},filesystem:connection.client,runtimeProcess:workerData.process}, {
- setup(context){guard=()=>{context.checkActive();if(Atomics.load(cells,4)!==0)throw Error('Shell revoked')};Atomics.store(cells,2,1);parentPort.postMessage({phase:'setup'});
- const ready=workerData.runControl?{kind:'ok'}:terminal.ready();if(ready.kind==='error')throw Error(ready.code);
- context.fs.preopen=()=>1;context.fs.retain=()=>{};context.fs.release=()=>{};},
- namespaces(){return {probe:{startSection(){Atomics.add(cells,0,1)},entry(){Atomics.add(cells,1,1)}}}},
- resolveTerminal:target=>terminal.resolve(target), run:()=>{if(workerData.runControl){const ready=terminal.ready();if(ready.kind==='error')throw Error(ready.code)}return 0},
- beforeFinish(){terminal.dispose();Atomics.store(cells,3,1)}
- },{crossOriginIsolated:true,postMessage:message=>parentPort.postMessage(message)});
- } finally {terminal.dispose();connection.client.port.close();connection.server.port.close();}
- parentPort.postMessage({phase:'cleaned'});parentPort.close();
- })().catch(error=>{parentPort.postMessage({error:String(error)});parentPort.close()});`;
-}
-
-async function startupControl<T>(
-  operation: () => import("../browser/runtime-terminals.js").TerminalResult<T>,
-): Promise<T> {
-  for (let attempt = 0; attempt < 200; attempt++) {
-    const result = operation();
-    if (result.kind === "ok") return result.value;
-    if (result.code !== "AGAIN") throw Error(result.code);
-    await Bun.sleep(1);
-  }
-  throw Error("startup control gate-contention budget exhausted");
-}
-
-test("planned setup controls yield to gate contention without accepting terminal failures", async () => {
-  const { createTerminalSession } = await import("../browser/runtime-terminals.js");
-  const root = createWorkerProcessTransport({ capacity: 16 });
-  const display = createTerminalSession({
-    controller: root,
-    geometry: { columns: 127, rows: 39 },
-  });
-  let release: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const identity: unknown = display.identity;
-    if (typeof identity !== "object" || identity === null || !("buffer" in identity))
-      throw Error("missing terminal buffer");
-    if (!(identity.buffer instanceof SharedArrayBuffer)) throw Error("invalid terminal buffer");
-    const gate = new BigInt64Array(identity.buffer, 64, 1);
-    Atomics.store(gate, 0, 999n);
-    release = setTimeout(() => Atomics.store(gate, 0, 0n), 0);
-    let contended = false;
-    const snapshot = await startupControl(() => {
-      const result = display.snapshot();
-      if (result.kind === "error" && result.code === "AGAIN") contended = true;
-      return result;
-    });
-    expect(contended).toBe(true);
-    expect(Atomics.load(gate, 0)).toBe(0n);
-    expect(snapshot.geometry).toEqual({ columns: 127, rows: 39, revision: 1 });
-    display.close("disposed");
-    await expect(startupControl(() => display.snapshot())).rejects.toThrow("CLOSED");
-  } finally {
-    clearTimeout(release);
-    display.close("disposed");
-  }
-});
-
-for (const action of [
-  "bind",
-  "cancel",
-  "retire",
-  "plan-reuse",
-  "child-end",
-  "guard-revoke",
-  "root-end",
-  "gate-held-root-end",
-  "run-control",
-] as const)
-  test(`planned setup gate suppresses start-section and _start before ${action}`, async () => {
-    const { Worker } = await import("node:worker_threads");
-    const { createTerminalSession, claimTerminalAuthority } =
-      await import("../browser/runtime-terminals.js");
-    const root = createWorkerProcessTransport({ capacity: 16 });
-    const display = createTerminalSession({
-      controller: root,
-      geometry: { columns: 127, rows: 39 },
-    });
-    const policy = {
-      tryRead: () => -6,
-      inputReadiness: () => ({ readable: false, nbytes: 0 }),
-      transition: () => ({ kind: "ok" as const, value: undefined }),
-      tryWrite: () => 0,
-      outputReadiness: () => ({ writable: true }),
-    };
-    const must = <T>(result: import("../browser/runtime-terminals.js").TerminalResult<T>): T => {
-      if (result.kind === "error") throw Error(result.code);
-      return result.value;
-    };
-    const authority = must(
-      claimTerminalAuthority({
-        identity: display.identity,
-        process: root,
-        checkActive() {},
-        policy,
-      }),
-    );
-    const group = must(authority.createGroup({ initialMode: "cooked" }));
-    const parent = must(authority.admitExisting({ group, pid: root.pid }));
-    const lease = must(authority.acquire({ group, expected: null }));
-    const planned = must(authority.planMember({ group, parent: parent.member }));
-    const later = must(authority.planMember({ group, parent: parent.member }));
-    // The owner's commit turn reserves the child row in its own job, as a spawn does.
-    const child = reserveOwnerChild(root, { job: 0 });
-    const pid = child.pid;
-    const effects = new SharedArrayBuffer(32),
-      cells = new Int32Array(effects);
-    let worker: import("node:worker_threads").Worker | undefined;
-    const received: unknown[] = [];
-    try {
-      worker = new Worker(terminalStartupWorker(), {
-        eval: true,
-        workerData: {
-          process: standaloneRuntimeProcess(child),
-          context: planned.context,
-          effects,
-          module: terminalEntryModule(),
-          runControl: action === "run-control",
-        },
-      });
-      const exited = new Promise((resolve, reject) => {
-        worker!.once("exit", resolve);
-        worker!.once("error", reject);
-      });
-      worker.on("message", (message) => received.push(message));
-      await new Promise<void>((resolve, reject) =>
-        worker!.on("message", (data) => {
-          if (data.phase === "setup") resolve();
-          if (data.type === "error" || data.error) reject(new Error(JSON.stringify(data)));
-        }),
-      );
-      expect(Atomics.load(cells, 2)).toBe(1);
-      // Allow repeated admission rescans. This duration never decides process death.
-      await Bun.sleep(30);
-      expect(Atomics.load(cells, 0)).toBe(action === "run-control" ? 1 : 0);
-      expect(Atomics.load(cells, 1)).toBe(action === "run-control" ? 1 : 0);
-      if (action === "bind")
-        await startupControl(() => authority.bindMember({ planned: planned.member, pid }));
-      if (action === "guard-revoke") Atomics.store(cells, 4, 1);
-      if (action === "child-end")
-        claimOutcome(workerProcessState(child).signals.outcome, { kind: "exited", code: 1 });
-      if (action === "retire") {
-        await startupControl(() => authority.release({ lease, restore: null }));
-        await startupControl(() => authority.retireGroup({ group, reason: "cancelled" }));
-      }
-      if (action === "plan-reuse") {
-        await startupControl(() => authority.cancelPlan(planned.member));
-        await startupControl(() => authority.planMember({ group, parent: parent.member }));
-      }
-      if (action === "cancel" || action === "run-control")
-        await startupControl(() => authority.cancelPlan(planned.member));
-      if (action === "gate-held-root-end") {
-        const raw = display.identity as unknown as { buffer: SharedArrayBuffer };
-        Atomics.store(new BigInt64Array(raw.buffer, 64, 1), 0, 999n);
-      }
-      if (action === "root-end" || action === "gate-held-root-end")
-        claimOutcome(workerProcessState(root).signals.outcome, { kind: "exited", code: 0 });
-      await exited;
-      expect(Atomics.load(cells, 0)).toBe(action === "bind" || action === "run-control" ? 1 : 0);
-      expect(Atomics.load(cells, 1)).toBe(action === "bind" || action === "run-control" ? 1 : 0);
-      expect(Atomics.load(cells, 3)).toBe(1);
-      expect(received).toContainEqual({ phase: "cleaned" });
-      if (action === "bind" || action === "cancel" || action === "run-control")
-        must(authority.cancelPlan(later.member));
-    } finally {
-      display.close("disposed");
-      if (worker) await worker.terminate();
-    }
-  });
 
 test("async instantiate is cancelled promptly and late completion cannot bind released memory", async () => {
   const connection = createFilesystemConnection();

@@ -1,12 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createRuntime, type Runtime } from "../index.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
-import {
-  attachTerminal,
-  createRuntimeTerminalCodec,
-  createTerminalSession,
-  type TerminalPolicy,
-} from "../browser/runtime-terminals.js";
+import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import {
   attachTerminalOutput,
   createTerminalOutput,
@@ -394,50 +389,6 @@ describe("root terminal output budget", () => {
     expect(delivered).toEqual([1, 2]);
     expect(budget.available()).toBe(64);
   });
-});
-
-test("the resolved terminal session path reports exact accepted prefixes to a bounded policy", () => {
-  const root = createWorkerProcessTransport({ capacity: 4 });
-  const terminal = new BoundedTerminal();
-  const policy: TerminalPolicy = {
-    inputReadiness: () => ({ readable: false, nbytes: 0 }),
-    tryRead: () => -6,
-    transition: () => ({ kind: "ok", value: undefined }),
-    tryWrite: (_target, chunks) => terminal.tryWrite(Buffer.concat(chunks)) || -6,
-    outputReadiness: () => ({ writable: terminal.queuedBytes < RING }),
-  };
-  const display = createTerminalSession({ controller: root, geometry: { columns: 80, rows: 24 } });
-  const attachment = attachTerminal({
-    context: display.inherit(),
-    process: root,
-    checkActive() {},
-    policy,
-  });
-  try {
-    const output = attachment.resolve(1);
-    let written = 0,
-      refusals = 0;
-    while (written < SIZE) {
-      const count = output.tryWrite!([expected.subarray(written)]);
-      if (count === -6) {
-        refusals++;
-        expect(output.readiness().writable).toBe(false);
-        const seen = Atomics.load(output.notification!, 0);
-        terminal.drain();
-        display.outputDrained();
-        expect(Atomics.load(output.notification!, 0)).not.toBe(seen);
-        continue;
-      }
-      expect(count).toBeGreaterThan(0);
-      written += count;
-    }
-    expect(written).toBe(SIZE);
-    expect(refusals).toBe(1);
-    expect(terminal.bytes()).toEqual(expected);
-  } finally {
-    attachment.dispose();
-    display.close("disposed");
-  }
 });
 
 /** The broker's own bookkeeping, read by the retention regression. */

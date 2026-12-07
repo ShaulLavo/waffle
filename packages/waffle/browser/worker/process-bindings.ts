@@ -15,7 +15,6 @@ import {
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import type { SignalView } from "../../proc/signals.js";
 import { controlWait } from "../../proc/control.js";
-import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { ProcessError } from "../../proc/types.js";
 import type {
@@ -50,8 +49,7 @@ interface ProcessBindingOptions {
   fs: FilesystemClient;
   transport: WorkerProcessTransport;
   wasi: Wasi;
-  executor: Pick<WorkerExecutor, "resolveTerminal" | "spawnData">;
-  discardedStdio: Stream[];
+  executor: Pick<WorkerExecutor, "spawnData">;
   hostOutput: TerminalOutputWriter | undefined;
   output(type: "stdout" | "stderr", data: Uint8Array): number;
   cancellation: AbortController;
@@ -143,9 +141,6 @@ export function processBindingOptions(
     codec: createRuntimeTerminalCodec({
       fallback: pipes.codec(undefined, options.ttyTransport),
       descriptors,
-      resolveTerminal: executor.resolveTerminal
-        ? (target) => transferStdio(executor.resolveTerminal!(target), options.discardedStdio)
-        : undefined,
       output:
         options.hostOutput ??
         deliveredTerminalOutput((target, data) =>
@@ -260,7 +255,6 @@ export async function attachWorkerSockets(
   checkActive();
   const attached = attachPreview1Sockets(network, checkActive, (word, expected) => {
     checkActive();
-    assertTerminalWaitAllowed();
     controlWait(word, 0, expected, 10);
     checkActive();
   });

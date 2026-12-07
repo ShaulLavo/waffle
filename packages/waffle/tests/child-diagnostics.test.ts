@@ -27,8 +27,6 @@ async function diagnosticDeadline<T>(
 test("generic child error writes the complete diagnostic before closing inherited stderr", async () => {
   const connection = createFilesystemConnection();
   const runtimeProcess = createWorkerProcessTransport();
-  runtimeProcess.resources.push({ kind: "web-terminal", target: 2 });
-  runtimeProcess.bindings.push({ fd: 2, reference: 0, rightsBase: 1n << 6n, rightsInheriting: 0n });
   const chunks: Uint8Array[] = [],
     order: string[] = [],
     messages: RuntimeWorkerMessage[] = [];
@@ -51,23 +49,25 @@ test("generic child error writes the complete diagnostic before closing inherite
           fs.retain = () => {};
           fs.release = () => {};
         },
-        resolveTerminal: () => ({
-          kind: "terminal",
-          read: () => 0,
-          write() {
-            throw new Error("runtime diagnostics must never enter a blocking write");
+        stdio: {
+          2: {
+            kind: "terminal",
+            read: () => 0,
+            write() {
+              throw new Error("runtime diagnostics must never enter a blocking write");
+            },
+            tryWrite(data) {
+              order.push("write");
+              const part = data[0]!.slice(0, 7);
+              chunks.push(part);
+              return part.length;
+            },
+            close() {
+              order.push("close");
+            },
+            readiness: () => ({ readable: false, writable: true, hangup: false }),
           },
-          tryWrite(data) {
-            order.push("write");
-            const part = data[0]!.slice(0, 7);
-            chunks.push(part);
-            return part.length;
-          },
-          close() {
-            order.push("close");
-          },
-          readiness: () => ({ readable: false, writable: true, hangup: false }),
-        }),
+        },
         run() {
           throw error;
         },

@@ -102,6 +102,8 @@ export type {
 } from "./browser/net/listeners.js";
 export type {
   Runtime,
+  RuntimeTerminal,
+  OpenTerminalOptions,
   RuntimeDisplay,
   DisplaySurface,
   RuntimeOptions,

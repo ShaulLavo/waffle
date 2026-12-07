@@ -12,7 +12,7 @@ import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
 import { outcomeWord } from "../outcome.js";
 import type { ProcessRetirementOptions } from "./retirement.js";
-import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
 import { createSignalState, initializeSpawnSignals, signalMask } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
@@ -21,13 +21,16 @@ import {
   checkedProcessCwd,
   checkedProcessKind,
   checkedSearchPath,
+  snapshotLogicalProcessIdentity,
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
   type JobLifetime,
+  type LogicalProcessIdentity,
   type ProcessContext,
   type ProcessExit,
   type ProcessHandle,
+  type ProcessKind,
   type SharedJobIdentity,
   type SpawnRequest,
   type SpawnReservation,
@@ -81,6 +84,37 @@ function validFd(fd: number): boolean {
   return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR;
 }
 
+export function resolveSpawnCommandPrograms(
+  parent: ProcessRecord | undefined,
+  parentPid: number,
+  rootPid: number | undefined,
+  request: SpawnRequest,
+  rootPrograms: ((rootPid: number | undefined) => CommandPrograms | undefined) | undefined,
+): CommandPrograms | undefined {
+  const inherited = parent && parent.pid !== rootPid ? parent.commandPrograms : undefined;
+  return (
+    inherited ??
+    (!parent || parentPid === rootPid ? request.hostPrograms : undefined) ??
+    rootPrograms?.(rootPid)
+  );
+}
+
+export function spawnIdentity(
+  pid: number,
+  kind: ProcessKind,
+  parent: ProcessRecord | undefined,
+  captured: LogicalProcessIdentity | undefined,
+): LogicalProcessIdentity {
+  const pair =
+    captured ??
+    snapshotLogicalProcessIdentity(
+      kind === "thread" ? parent!.processIdentity : { pid, parentPid: parent!.processIdentity.pid },
+    );
+  if (kind === "process" && pair.pid !== pid)
+    throw new ProcessError(ProcessErrno.INVAL, "process leader must own its execution identity");
+  return pair;
+}
+
 export function snapshot(
   spec: SpawnRequest,
   selection: Pick<SpawnRequest, "job" | "jobLifetime">,
@@ -102,6 +136,7 @@ export function snapshot(
     ...(searchPath === undefined ? {} : { searchPath }),
     ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
     ...(spec.cwdContext === undefined ? {} : { cwdContext: { ...spec.cwdContext } }),
+    ...(spec.hostPrograms === undefined ? {} : { hostPrograms: spec.hostPrograms }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }

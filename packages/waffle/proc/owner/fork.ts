@@ -291,6 +291,15 @@ function prepareForkExec(image: OwnerImage, reservationPid: number, raw: unknown
   if (request.pgroup !== undefined || request.setsid) {
     throw fail(ProcessErrno.INVAL, "fork-exec cannot change process group or session");
   }
+  const hasHostTerminal =
+    request.hostTerminalMaster !== undefined ||
+    request.resources.some((resource) => resource.kind === "tty" && resource.hostTerminalSlave);
+  if (hasHostTerminal) {
+    throw fail(
+      image.hostCommand ? ProcessErrno.INVAL : ProcessErrno.PERM,
+      "fork-exec cannot attach a host terminal",
+    );
+  }
   const cwd = checkedProcessCwd(request.cwd);
   const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, "process");
   joinedJob(image, parent.job);

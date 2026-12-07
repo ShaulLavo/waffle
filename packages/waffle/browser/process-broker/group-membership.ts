@@ -18,7 +18,6 @@ import {
   workerProcessState,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
-import type { RootDescendantPreparations } from "../terminal/descendant-preparation.js";
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
@@ -63,7 +62,6 @@ export class GroupMembership {
       "table" | "reservations" | "memoryGroups"
     >,
     private readonly rootDirectories: RootDirectories,
-    private readonly preparations: RootDescendantPreparations,
     private readonly host: GroupHost,
   ) {}
 
@@ -200,7 +198,6 @@ export class GroupMembership {
       Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;
-    if (this.preparations.blocksAdmission(sameDirectory)) return false;
     for (const state of directoryProcesses(directory)) {
       const key = `directory:${domain}:${state.slot}:${state.pid}`;
       if (this.host.groupAcquisition(state.pid, key) === true) return false;
@@ -217,7 +214,6 @@ export class GroupMembership {
       Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;
-    if (this.preparations.blocksAdmission(sameDirectory)) return false;
     for (const state of directoryProcesses(directory)) {
       const key = `directory:${domain}:${state.slot}:${state.pid}`;
       const root = this.rootDirectories.transportFor(state.pid);
@@ -247,7 +243,7 @@ export class GroupMembership {
     );
   }
 
-  checkReplacement(pid: number, directory: string, buffer: SharedArrayBuffer): void {
+  checkReplacement(pid: number, _directory: string, buffer: SharedArrayBuffer): void {
     for (const state of directoryProcesses(buffer)) {
       if (state.pid === pid) continue;
       if (this.host.hasPendingLaunch(state.pid))
@@ -269,7 +265,5 @@ export class GroupMembership {
         continue;
       throw new ProcessError(ProcessErrno.NOTSUP, "same-directory group intent is unresolved");
     }
-    if (this.preparations.blocksReplacement(pid, directory))
-      throw new ProcessError(ProcessErrno.NOTSUP, "same-directory preparation is unresolved");
   }
 }

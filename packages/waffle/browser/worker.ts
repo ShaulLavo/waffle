@@ -34,7 +34,6 @@ import {
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
-import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import {
   WorkerForkController,
@@ -337,8 +336,6 @@ export interface WorkerExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRe
   initialize?(context: WorkerExecutionContext<R>): void;
   /** Structured-cloneable child metadata; filesystem and pipeRegistry are reserved. */
   spawnData?(): Record<string, unknown>;
-  /** Resolve inherited terminal provenance; undefined keeps default EOF input or host output. */
-  resolveTerminal?(target: 0 | 1 | 2): Stream | undefined;
   signal?(signal: number, mode: number): number;
   signalError?(signal: number): never;
   terminalSignal?(error: unknown): number | undefined;
@@ -1229,7 +1226,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       interruptPending: workerSignalProbe(signalView, executor),
       wait: (word, expected, ms) => {
         checkActive();
-        assertTerminalWaitAllowed();
         controlWait(word, 0, expected, ms);
         checkActive();
       },
@@ -1265,7 +1261,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           transport: req.runtimeProcess,
           wasi,
           executor,
-          discardedStdio,
           hostOutput,
           output,
           cancellation,
@@ -1295,10 +1290,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       const descriptors = clientOptions.descriptors;
       runtimeProcess = acquire(() => new runtime!.WorkerProcessClient(clientOptions));
       // Record original default-terminal destinations before the hook moves/closes any fd.
+      startStep(memorySampler, "installing-bindings");
       executor.beforeBindings?.(bindingsContext);
       if (done) return;
       adoptStdio(wasi.descriptors, discardedStdio);
-      startStep(memorySampler, "installing-bindings");
       runtimeProcess.installBindings();
       startStep(memorySampler, "bindings-installed");
       const { observedPoll, wait } = processPollWait(recording, {
@@ -1389,7 +1384,6 @@ function createWasiSleep(
   return (ms) => {
     checkActive();
     if (ms > 0) {
-      assertTerminalWaitAllowed();
       if (sleepCell) atomicsWait(sleepCell, 0, 0, ms);
       else {
         const end = perfNow() + ms;
@@ -1438,7 +1432,6 @@ function processPollWait(
       observedPoll?.wait ??
       ((ms: number, word: Int32Array, expected: number) => {
         checkActive();
-        assertTerminalWaitAllowed();
         controlWait(word, 0, expected, ms);
         checkActive();
       }),

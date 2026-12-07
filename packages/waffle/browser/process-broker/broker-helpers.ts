@@ -1,15 +1,16 @@
 import type { MemberLease } from "../../group/state.js";
 import { directoryProcesses } from "../../proc/directory.js";
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
-import {
-  captureTerminalLifetime,
-  type TerminalProcessLifetime,
-} from "../../proc/terminal-lifetime.js";
+import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { ProcessController, ProcessFilesystem, RuntimeLaunch } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
-import type { NativeObservationOwner, NativeStopHandle } from "./native-consumers.js";
+import {
+  nativeStopHandle,
+  type NativeObservationOwner,
+  type NativeStopHandle,
+} from "./native-consumers.js";
 
 export function processLifetimeKey(transport: WorkerProcessTransport): string {
   return `${workerProcessDirectoryId(transport)}:${transport.slot}:${transport.pid}`;
@@ -18,15 +19,10 @@ export function processLifetimeKey(transport: WorkerProcessTransport): string {
 export function findRuntimeProcessLifetime(
   roots: Iterable<WorkerProcessTransport>,
   pid: number,
-): { key: string; terminal: TerminalProcessLifetime } | undefined {
+): string | undefined {
   for (const root of roots) {
     const state = Array.from(directoryProcesses(root.directory)).find((entry) => entry.pid === pid);
-    if (state) {
-      return {
-        key: `${workerProcessDirectoryId(root)}:${state.slot}:${pid}`,
-        terminal: captureTerminalLifetime({ directory: root.directory, slot: state.slot, pid }),
-      };
-    }
+    if (state) return `${workerProcessDirectoryId(root)}:${state.slot}:${pid}`;
   }
   return undefined;
 }
@@ -153,19 +149,16 @@ export function stopManagedController(options: {
   readonly controller: ProcessController;
   readonly nativeStop: NativeStopHandle | undefined;
   readonly capturedStop: (() => void | Promise<void>) | undefined;
-  readonly terminal: TerminalProcessLifetime | undefined;
   readonly quiesce: () => void | Promise<void>;
   readonly settleRoot: (group: MemberLease) => void;
   readonly deleteStopping: () => void;
   readonly retireChild: () => void;
 }): Promise<void> {
   const stop = options.nativeStop?.terminate ?? options.capturedStop;
-  const terminal = stop ? options.terminal : undefined;
   const group = options.nativeStop?.membership();
   return Promise.resolve(options.quiesce())
     .then(() => stop?.())
     .then(() => {
-      terminal?.stopped();
       if (group) options.settleRoot(group);
       options.deleteStopping();
       options.retireChild();
@@ -173,8 +166,6 @@ export function stopManagedController(options: {
 }
 
 export function buildProcessFence(options: {
-  readonly preparation: void | Promise<void> | undefined;
-  readonly terminal: void | Promise<void> | undefined;
   readonly revokeController: () => void;
   readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined;
   readonly adapterQuiesce: () => void | Promise<void> | undefined;
@@ -183,8 +174,6 @@ export function buildProcessFence(options: {
   readonly joinCommandExec: () => void | Promise<void> | undefined;
 }): void | Promise<void> {
   const pending: Promise<void>[] = [];
-  if (options.preparation) pending.push(options.preparation);
-  if (options.terminal) pending.push(options.terminal);
   options.revokeController();
   const threadFence = options.threadFence(pending);
   if (threadFence) return threadFence;
@@ -362,10 +351,30 @@ export function retireBrokerChildController(
   }
 }
 
+export function captureBrokerConsumerStop(
+  owner: NativeObservationOwner | undefined,
+  stop: () => void | Promise<void>,
+  onReturned?: () => void,
+): NativeStopHandle {
+  if (!owner) throw new ProcessError(ProcessErrno.SRCH, "Root is not admitted");
+  const returned = owner.acquire();
+  const handle = nativeStopHandle(
+    { terminate: stop },
+    () => {
+      owner.removeStop(handle);
+      onReturned?.();
+      returned();
+    },
+    () => owner.close(),
+    (error) => owner.fail(error),
+  );
+  owner.addStop(handle);
+  return handle;
+}
+
 export function clearDisposedBrokerState(
   maps: readonly ({ clear(): void } | undefined)[],
   cleanup: {
-    readonly clearRoots: () => void;
     readonly disposeForkPrecommit: () => void;
     readonly closeWatches: () => void;
     readonly observationOwners: Iterable<NativeObservationOwner>;
@@ -373,7 +382,6 @@ export function clearDisposedBrokerState(
   },
 ): void {
   clearDisposedMaps(maps);
-  cleanup.clearRoots();
   cleanup.disposeForkPrecommit();
   cleanup.closeWatches();
   closeDisposedObservationOwners(cleanup.observationOwners);
@@ -386,7 +394,6 @@ export async function finalizeStoppedBrokerProcess(
   hooks: {
     readonly nativeLaunchReturns: Map<number, () => void>;
     readonly observationOwners: ReadonlyMap<number, NativeObservationOwner>;
-    readonly stopTerminal: () => void;
     readonly collect: () => void;
     readonly revoke: () => void;
     readonly forgetStop: () => void;
@@ -399,7 +406,6 @@ export async function finalizeStoppedBrokerProcess(
   hooks.nativeLaunchReturns.delete(pid);
   returned?.();
   hooks.observationOwners.get(pid)?.close();
-  hooks.stopTerminal();
   hooks.collect();
   hooks.revoke();
   hooks.forgetStop();
@@ -519,20 +525,17 @@ export function stopDisposalControllerRecord(options: {
   readonly nativeStop?: NativeStopHandle;
   readonly capturedStop?: () => void | Promise<void>;
   readonly ownsConsumer: boolean;
-  readonly terminal?: TerminalProcessLifetime;
   readonly settleRoot: (group: MemberLease) => void;
   readonly rootStopped: () => void;
   readonly allocationFailed: (error: unknown) => void;
 }): Promise<void> {
-  const { controller, failed, stopping, nativeStop, capturedStop, ownsConsumer, terminal } =
-    options;
+  const { controller, failed, stopping, nativeStop, capturedStop, ownsConsumer } = options;
   const pending = stopping?.controllerStop
     ? stopping.pending
     : Promise.resolve().then(() => capturedStop?.());
   const group = ownsConsumer ? nativeStop?.membership() : undefined;
   return pending
     .then(() => {
-      terminal?.stopped();
       if (group) options.settleRoot(group);
       if (ownsConsumer) options.rootStopped();
     })

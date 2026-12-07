@@ -287,7 +287,7 @@ export class ForkPrecommitCache {
     await this.handleResolve(message, sender, host.sourceImage, {
       registry: host.registry,
       executableName: host.executableName(senderPid, message.executable),
-      commandPrograms: host.commandPrograms(rootPid),
+      commandPrograms: sender.hostPrograms ?? host.commandPrograms(rootPid),
       cwdContext: { forkParentPid: fsIdentity.pid, childTaskPid: message.reservationPid },
       assertCoherent: host.assertCoherent,
       active: () => {

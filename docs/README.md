@@ -39,7 +39,6 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
 - [Directory pages](directory-pages.md): how WASI `fd_readdir` pages and cookies work.
 - [Permissions](permissions.md): POSIX mode bits (`0777` files, `01777` directories), umask, and effective access checks.
 - [Unix-domain stream sockets](unix-sockets.md): pathname and Linux abstract `AF_UNIX` sockets inside a runtime.
-- [Waiting terminal control](terminal-control.md) and [Terminal lifetime](terminal-lifetime.md): guest PTY sessions and page-side `TerminalAuthority`.
 - [Memory groups](memory-groups.md) and [Dynamic linking](linking.md): shared `WebAssembly.Memory` groups and position-independent shared libraries.
 - [Shared-memory reservations](shared-memory.md): page-wide ledger and Safari address-space sizing rules.
 - [Process identity](process-context.md) and [Process observation](process-observation.md): `hostIdentity`, start-state diagnostics, and operation observation.

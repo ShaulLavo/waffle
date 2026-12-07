@@ -18,6 +18,7 @@ import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { serveForkExec, serveForkReserve } from "../proc/owner/fork.js";
 import { OWNER_DOORBELL_BYTES, allocateOwnerRequestArea } from "../proc/owner/lane.js";
 import {
+  encodeOwnerForkExec,
   writeOwnerForkCancelFixed,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.js";
@@ -1327,4 +1328,154 @@ test("Gate 6 (P1 #4): child mode blocks TIOCSCTTY, TIOCNOTTY, TIOCSPGRP, and imp
 
     service.stop();
   }
+});
+
+test("Gate 4 (#1114 integration): fork child cannot hijack pendingHostAttach and FORK_EXEC inherits hostPrograms", async () => {
+  const env = makeS2a2OwnerEnv();
+  const { service, messages } = mountS2a2OwnerService(env, { includeTtyTable: true });
+  const roots = Reflect.get(service, "roots") as Map<
+    number,
+    { ttys: import("../proc/tty/controller.js").TtyController }
+  >;
+  const ttys = roots.get(1)!.ttys;
+  const hostMaster = ttys.openHostMaster(80, 24);
+  const reservedAttach = ttys.reserveHostSessionAttach(hostMaster.endpointId);
+  expect(ttys.isHostSessionAttachReady(reservedAttach.slot, reservedAttach.generation)).toBe(true);
+
+  const awaitGuest = async (id: number): Promise<number> => {
+    const deadline = Date.now() + 5000;
+    while (env.guestLane.result(id) === undefined && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    return env.guestLane.result(id)!;
+  };
+  const sendFrame = async (bytes: Uint8Array, withAttachment = false) => {
+    const id = env.guestLane.publish(bytes, withAttachment ? () => {} : undefined);
+    const res = await awaitGuest(id);
+    return { res, payload: env.guestLane.reply(id) };
+  };
+
+  // Enter fork child mode on a session-leader parent with no ctty.
+  const reserveId = env.guestLane.publishFixed(
+    writeOwnerForkReserveFixed(env.guestLane.scratch),
+    false,
+  );
+  const childPid = await awaitGuest(reserveId);
+  expect(childPid).toBeGreaterThan(0);
+
+  // Opening the host terminal's slave without O_NOCTTY succeeds for shared I/O but must NOT
+  // clear pendingHostAttach or attach ctty; TIOCSCTTY must fail with -EPERM.
+  const slaveOpen = await sendFrame(
+    encodeOwnerTtyOpenSlave(hostMaster.slot, hostMaster.generation, 0),
+  );
+  expect(slaveOpen.res).toBe(0);
+  const slave = decodeTtyEndpointReply(slaveOpen.payload);
+  expect(ttys.controllingSlotOf(env.root.pid)).toBeUndefined();
+  expect(ttys.isHostSessionAttachReady(reservedAttach.slot, reservedAttach.generation)).toBe(true);
+  expect(
+    (
+      await sendFrame(
+        encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TIOCSCTTY, 0, new Uint8Array(0)),
+      )
+    ).res,
+  ).toBe(-EPERM);
+  expect(ttys.isHostSessionAttachReady(reservedAttach.slot, reservedAttach.generation)).toBe(true);
+
+  // FORK_EXEC carrying hostTerminalMaster, hostTerminalSlave, or guest-specified hostPrograms
+  // must fail with -EPERM and keep both child mode and pendingHostAttach intact.
+  const baseBody = {
+    executable: "child",
+    argv: ["child"],
+    env: {},
+    cwd: "/",
+    job: 0,
+    fds: [],
+    bindings: [],
+    resources: [],
+    launchData: false,
+  };
+  const emptySignals = { signalMask: 0n, signalIgnore: 0n, signalPending: 0n };
+  expect(
+    (
+      await sendFrame(
+        encodeOwnerForkExec(childPid, emptySignals, {
+          ...baseBody,
+          hostTerminalMaster: hostMaster.endpointId,
+        }),
+      )
+    ).res,
+  ).toBe(-EPERM);
+  expect(
+    (
+      await sendFrame(
+        encodeOwnerForkExec(childPid, emptySignals, {
+          ...baseBody,
+          fds: [{ parent: 0, child: 0 }],
+          bindings: [{ fd: 0, reference: 0, rightsBase: 2n, rightsInheriting: 0n }],
+          resources: [
+            {
+              kind: "tty",
+              role: "slave",
+              hostTerminalSlave: true,
+              slot: hostMaster.slot,
+              generation: hostMaster.generation,
+              endpointId: hostMaster.endpointId,
+            },
+          ],
+        }),
+        true,
+      )
+    ).res,
+  ).toBe(-EPERM);
+  expect(
+    (
+      await sendFrame(
+        encodeOwnerForkExec(childPid, emptySignals, {
+          ...baseBody,
+          hostPrograms: "guest",
+        }),
+      )
+    ).res,
+  ).toBe(-EPERM);
+  expect(ttys.isHostSessionAttachReady(reservedAttach.slot, reservedAttach.generation)).toBe(true);
+
+  // Host session attachment still succeeds for the legitimate host command session.
+  expect(
+    ttys.attachSessionControllingTty(reservedAttach.slot, reservedAttach.generation, 999),
+  ).toBe(true);
+
+  // Cancel the reservation and test hostPrograms inheritance across FORK_EXEC directly.
+  const cancelId = env.guestLane.publishFixed(
+    writeOwnerForkCancelFixed(env.guestLane.scratch, env.guestLane.scratchView, childPid),
+    true,
+  );
+  expect(await awaitGuest(cancelId)).toBe(0);
+  service.stop();
+
+  const inheritEnv = makeS2a2OwnerEnv();
+  const inheritedImage = { ...inheritEnv.image, hostPrograms: "byte-backed" as const };
+  const launches: OwnerLaunchPayload[] = [];
+  const forkHost = {
+    launch: (payload: OwnerLaunchPayload) => launches.push(payload),
+    report: () => {},
+    fault: (error: unknown): never => {
+      throw error;
+    },
+  };
+  const reservedPid = await serveForkReserve(inheritedImage, forkHost);
+  expect(reservedPid).toBeGreaterThan(0);
+  const committed = await serveForkExec(
+    inheritedImage,
+    reservedPid,
+    emptySignals,
+    baseBody,
+    forkHost,
+    { id: 1 },
+  );
+  expect(committed).toBe(reservedPid);
+  const launch = launches.find((p): p is OwnerSpawnLaunchPayload => p.kind === "spawn");
+  expect(launch?.transport.hostPrograms).toBe("byte-backed");
+  expect(launch?.request.hostPrograms).toBe("byte-backed");
+  if (launch) releaseDirectoryStampUnit(launch.stamp);
+  expect(messages.some((m) => m.type === "fault")).toBe(false);
 });

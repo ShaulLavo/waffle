@@ -320,6 +320,7 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
+const W_MASTER_SPACE = 15;
 
 /**
  * Bind a root's shared `TtyTable` to its mounted devfs boot timestamp before publication.
@@ -367,6 +368,7 @@ export interface TtySlotSnapshot {
   readonly mode: number;
   readonly master: Readiness;
   readonly slave: Readiness;
+  readonly masterIngressSpace: number;
 }
 
 export interface TtySlotPublish {
@@ -379,6 +381,7 @@ export interface TtySlotPublish {
   readonly mode: number;
   readonly master: Readiness;
   readonly slave: Readiness;
+  readonly masterIngressSpace?: number;
 }
 
 export function allocateTtyTable(
@@ -409,6 +412,7 @@ export class TtyTableWriter {
     const base = checkedSlot(slot) * SLOT_WORDS;
     const prevMasterBits = atomicsLoad(this.words, base + W_MASTER_READY);
     const prevMasterNbytes = atomicsLoad(this.words, base + W_MASTER_NBYTES);
+    const prevMasterSpace = atomicsLoad(this.words, base + W_MASTER_SPACE);
     const prevSlaveBits = atomicsLoad(this.words, base + W_SLAVE_READY);
     const prevSlaveNbytes = atomicsLoad(this.words, base + W_SLAVE_NBYTES);
     const prevGen = atomicsLoad(this.words, base + W_GENERATION);
@@ -422,6 +426,7 @@ export class TtyTableWriter {
       (state.locked ? STATE_LOCKED : 0);
 
     const masterNbytes = (state.master.nbytes ?? 0) | 0;
+    const masterSpace = (state.masterIngressSpace ?? 0) | 0;
     const slaveNbytes = (state.slave.nbytes ?? 0) | 0;
     const seq = atomicsLoad(this.words, base + W_SEQ);
     atomicsStore(this.words, base + W_SEQ, (seq + 1) | 0);
@@ -429,6 +434,7 @@ export class TtyTableWriter {
     atomicsStore(this.words, base + W_STATE, nextState);
     atomicsStore(this.words, base + W_MASTER_READY, nextMasterBits);
     atomicsStore(this.words, base + W_MASTER_NBYTES, masterNbytes);
+    atomicsStore(this.words, base + W_MASTER_SPACE, masterSpace);
     atomicsStore(this.words, base + W_SLAVE_READY, nextSlaveBits);
     atomicsStore(this.words, base + W_SLAVE_NBYTES, slaveNbytes);
     atomicsStore(this.words, base + W_UID, state.uid | 0);
@@ -437,7 +443,12 @@ export class TtyTableWriter {
     atomicsStore(this.words, base + W_SEQ, (seq + 2) | 0);
 
     const slotChanged = prevGen !== (state.generation | 0) || prevState !== nextState;
-    if (slotChanged || prevMasterBits !== nextMasterBits || prevMasterNbytes !== masterNbytes) {
+    if (
+      slotChanged ||
+      prevMasterBits !== nextMasterBits ||
+      prevMasterNbytes !== masterNbytes ||
+      prevMasterSpace !== masterSpace
+    ) {
       atomicsAdd(this.words, base + W_MASTER_NOTIFY, 1);
       atomicsNotify(this.words, base + W_MASTER_NOTIFY);
     }
@@ -487,6 +498,7 @@ export class TtyTableView {
       const state = atomicsLoad(this.words, base + W_STATE);
       const masterBits = atomicsLoad(this.words, base + W_MASTER_READY);
       const masterNbytes = atomicsLoad(this.words, base + W_MASTER_NBYTES);
+      const masterIngressSpace = atomicsLoad(this.words, base + W_MASTER_SPACE) >>> 0;
       const slaveBits = atomicsLoad(this.words, base + W_SLAVE_READY);
       const slaveNbytes = atomicsLoad(this.words, base + W_SLAVE_NBYTES);
       const uid = atomicsLoad(this.words, base + W_UID) >>> 0;
@@ -505,6 +517,7 @@ export class TtyTableView {
         mode,
         master: unpackReadiness(masterBits, masterNbytes),
         slave: unpackReadiness(slaveBits, slaveNbytes),
+        masterIngressSpace,
       };
     }
   }

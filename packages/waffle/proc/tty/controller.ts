@@ -2,6 +2,7 @@ import {
   EACCES,
   EAGAIN,
   EBADF,
+  EBUSY,
   EINVAL,
   EIO,
   ENOENT,
@@ -96,6 +97,7 @@ interface ReadWaiter {
   readonly caller: TtyCaller;
   readonly role: TtyRole;
   readonly maxBytes: number;
+  readonly keepOpenOnSlaveHup: boolean;
   readonly park: TtyParkContext;
   timer?: ReturnType<typeof setTimeout>;
   timerStarted: boolean;
@@ -131,6 +133,18 @@ type TtyWaiter = ReadWaiter | WriteWaiter | DrainWaiter;
 
 const MAX_TTY_ENDPOINT_ID = 0xffff_ffff;
 
+/** Synthetic image key reserved for page-held host masters opened via `runtime.openTerminal()`. */
+export const HOST_TTY_IMAGE_KEY = -1;
+export const HOST_TTY_CALLER: TtyCaller = Object.freeze({
+  imageKey: HOST_TTY_IMAGE_KEY,
+  pid: 0,
+  logicalPid: 0,
+  pgid: 0,
+  sid: 0,
+  uid: 0,
+  gid: 0,
+});
+
 interface TtyPair {
   readonly slot: number;
   readonly generation: number;
@@ -142,6 +156,7 @@ interface TtyPair {
   readonly discipline: TtyDiscipline;
   locked: boolean;
   openable: boolean;
+  pendingHostAttach: boolean;
   sid: number;
   foregroundPgid: number;
   masterHolds: number;
@@ -296,6 +311,7 @@ export class TtyController {
       discipline: new TtyDiscipline(),
       locked: true,
       openable: true,
+      pendingHostAttach: false,
       sid: 0,
       foregroundPgid: 0,
       masterHolds: 0,
@@ -310,6 +326,117 @@ export class TtyController {
     this.addHold(caller.imageKey, pair, "master", masterEndpointId);
     this.publish(pair);
     return { slot, generation, endpointId: masterEndpointId, role: "master" };
+  }
+
+  /** Open an unlocked host-held PTY master with initial geometry (`runtime.openTerminal`). */
+  openHostMaster(cols: number, rows: number): TtyEndpointDescriptor {
+    const desc = this.openPtmx(HOST_TTY_CALLER, TtyOpenFlag.NOCTTY);
+    const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, desc.endpointId);
+    entry.pair.locked = false;
+    entry.pair.discipline.setWinsize({ rows, cols, xpixel: 0, ypixel: 0 });
+    this.publish(entry.pair);
+    return desc;
+  }
+
+  /** Resize a host-held PTY master and send `SIGWINCH` to its foreground process group if changed. */
+  resizeHostMaster(masterEndpointId: number, cols: number, rows: number): void {
+    const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
+    if (entry.role !== "master" || !entry.pair.discipline.masterOpen) {
+      throw fail(EIO, "host terminal is closed");
+    }
+    const pair = entry.pair;
+    const changed = pair.discipline.setWinsize({ rows, cols, xpixel: 0, ypixel: 0 });
+    if (changed && pair.sid > 0 && pair.foregroundPgid > 0) {
+      this.host.signalGroup(pair.sid, pair.foregroundPgid, Signal.SIGWINCH);
+    }
+    this.writer.notifySlot(pair.slot);
+  }
+
+  /** Retain a slave transfer hold from a live host-held master for `runtime.spawn(..., { terminal })`. */
+  retainHostSlaveTransfer(masterEndpointId: number): TtyTransferRecord {
+    const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
+    if (entry.role !== "master" || !entry.pair.openable || !entry.pair.discipline.masterOpen) {
+      throw fail(EIO, "host terminal is closed");
+    }
+    const transferId = this.host.allocateTransferId
+      ? this.host.allocateTransferId()
+      : this.nextTransferId++;
+    entry.pair.transferHolds++;
+    this.retainEndpointRef(entry.pair, "slave");
+    const record: TtyTransferRecord = {
+      transferId,
+      slot: entry.pair.slot,
+      generation: entry.pair.generation,
+      endpointId: entry.pair.slaveEndpointId,
+      role: "slave",
+    };
+    this.transfers.set(transferId, record);
+    this.publish(entry.pair);
+    return record;
+  }
+
+  /** Reserve exclusive controlling-TTY attachment for a host command spawn (throws EBUSY if live). */
+  reserveHostSessionAttach(masterEndpointId: number): {
+    readonly slot: number;
+    readonly generation: number;
+  } {
+    const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
+    const pair = entry.pair;
+    if (entry.role !== "master" || !pair.openable || !pair.discipline.masterOpen) {
+      throw fail(EIO, "host terminal is closed");
+    }
+    if (pair.sid !== 0) {
+      const stillLive =
+        this.host.hasLiveGroupInSession(pair.sid, pair.sid) ||
+        (pair.foregroundPgid > 0 && this.host.hasLiveGroupInSession(pair.sid, pair.foregroundPgid));
+      if (stillLive) throw fail(EBUSY, "terminal already has an active controlling session");
+      this.detachSessionFromPair(pair);
+    }
+    if (pair.pendingHostAttach) {
+      throw fail(EBUSY, "terminal already has an active controlling session");
+    }
+    pair.pendingHostAttach = true;
+    return { slot: pair.slot, generation: pair.generation };
+  }
+
+  /** Release an uncommitted host controlling-TTY reservation on spawn rollback. */
+  releaseHostSessionAttach(slot: number, generation: number): void {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    if (pair && pair.generation === generation) pair.pendingHostAttach = false;
+  }
+
+  /** Check whether a reserved host controlling-TTY attachment is still live before commit. */
+  isHostSessionAttachReady(slot: number, generation: number): boolean {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    return Boolean(
+      pair &&
+      pair.generation === generation &&
+      pair.openable &&
+      pair.discipline.masterOpen &&
+      pair.pendingHostAttach &&
+      pair.sid === 0,
+    );
+  }
+
+  /** Attach a freshly spawned session leader to a live PTY slot as its controlling terminal. */
+  attachSessionControllingTty(slot: number, generation: number, sessionId: number): boolean {
+    const pair = slot >= 0 && slot < MAX_PTYS ? this.slots[slot] : undefined;
+    if (!pair || pair.generation !== generation || !pair.openable || !pair.discipline.masterOpen) {
+      return false;
+    }
+    pair.pendingHostAttach = false;
+    if (pair.sid !== 0) {
+      const stillLive =
+        this.host.hasLiveGroupInSession(pair.sid, pair.sid) ||
+        (pair.foregroundPgid > 0 && this.host.hasLiveGroupInSession(pair.sid, pair.foregroundPgid));
+      if (stillLive) return false;
+      this.detachSessionFromPair(pair);
+    }
+    pair.sid = sessionId;
+    pair.foregroundPgid = sessionId;
+    this.processCtty.set(sessionId, pair.slot);
+    this.publish(pair);
+    return true;
   }
 
   /** Open the slave peer of an already-held master endpoint (`tty_open_peer` / `TIOCGPTPEER`). */
@@ -484,6 +611,7 @@ export class TtyController {
     maxBytes: number,
     nonBlock: boolean,
     park?: TtyParkContext,
+    keepOpenOnSlaveHup = false,
   ): TtyOpResult {
     const entry = this.requireHeldEndpoint(caller.imageKey, endpointId);
     if (maxBytes < 0 || maxBytes > 65_536) throw fail(EINVAL, "invalid TTY read length");
@@ -494,7 +622,10 @@ export class TtyController {
         ? entry.pair.discipline.readMaster(maxBytes)
         : entry.pair.discipline.readSlave(maxBytes, false, nonBlock);
 
-    if (immediate.kind === "eio") return { kind: "done", result: -EIO };
+    if (immediate.kind === "eio") {
+      if (!keepOpenOnSlaveHup || entry.role !== "master") return { kind: "done", result: -EIO };
+      if (!entry.pair.discipline.masterOpen) return { kind: "done", result: 0 };
+    }
     if (immediate.kind === "data") {
       this.afterIoProgress(entry.pair, immediate.signals);
       return { kind: "done", result: immediate.bytes.byteLength, payload: immediate.bytes };
@@ -508,6 +639,7 @@ export class TtyController {
       caller,
       role: entry.role,
       maxBytes,
+      keepOpenOnSlaveHup: keepOpenOnSlaveHup && entry.role === "master",
       park,
       timerStarted: false,
       timerExpired: false,
@@ -850,7 +982,7 @@ export class TtyController {
       this.processCtty.set(caller.logicalPid, pair.slot);
       return { kind: "done", result: 0 };
     }
-    if (pair.sid !== 0) {
+    if (pair.sid !== 0 || pair.pendingHostAttach) {
       throw fail(EPERM, "terminal is already controlled by another session");
     }
     const existing = this.controllingPairFor(caller);
@@ -895,6 +1027,7 @@ export class TtyController {
       (flags & TtyOpenFlag.NOCTTY) === 0 &&
       caller.logicalPid === caller.sid &&
       pair.sid === 0 &&
+      !pair.pendingHostAttach &&
       this.controllingPairFor(caller) === undefined
     ) {
       this.attachSessionToPair(pair, caller);
@@ -1038,6 +1171,7 @@ export class TtyController {
   }
 
   private resolveWaiterCaller(waiter: TtyWaiter): TtyCaller | undefined {
+    if (waiter.imageKey === HOST_TTY_IMAGE_KEY) return HOST_TTY_CALLER;
     if (!this.host.resolveCaller) return waiter.caller;
     return this.host.resolveCaller(waiter.imageKey);
   }
@@ -1125,7 +1259,7 @@ export class TtyController {
         ? pair.discipline.readMaster(waiter.maxBytes)
         : pair.discipline.readSlave(waiter.maxBytes, waiter.timerExpired, false);
     if (outcome.kind === "eio") {
-      waiter.park.complete(-EIO);
+      waiter.park.complete(waiter.keepOpenOnSlaveHup ? 0 : -EIO);
       return "removed";
     }
     if (outcome.kind === "data") {
@@ -1155,6 +1289,7 @@ export class TtyController {
   private isReadWaiterReady(pair: TtyPair, waiter: ReadWaiter): boolean {
     const d = pair.discipline;
     if (waiter.role === "master") {
+      if (waiter.keepOpenOnSlaveHup) return d.pendingOutputBytes > 0 || !d.masterOpen;
       return d.pendingOutputBytes > 0 || !d.masterOpen || (d.hadSlave && d.slaveHolds === 0);
     }
     if (!d.masterOpen) return true;
@@ -1255,6 +1390,7 @@ export class TtyController {
 
   private handleMasterLastClose(pair: TtyPair): void {
     pair.openable = false;
+    pair.pendingHostAttach = false;
     pair.discipline.onMasterClose();
     const prevSid = pair.sid;
     const prevFg = pair.foregroundPgid;
@@ -1277,7 +1413,7 @@ export class TtyController {
       this.clearWaiterTimer(waiter);
       if (!waiter.settled && waiter.park.tryClaim()) {
         waiter.settled = true;
-        waiter.park.complete(-EIO);
+        waiter.park.complete(waiter.kind === "read" && waiter.keepOpenOnSlaveHup ? 0 : -EIO);
       }
     }
     pair.waiters.length = 0;
@@ -1315,6 +1451,7 @@ export class TtyController {
       mode: pair.mode,
       master: pair.discipline.masterReadiness(),
       slave: pair.discipline.slaveReadiness(),
+      masterIngressSpace: pair.discipline.masterIngress.space,
     });
   }
 
@@ -1330,6 +1467,7 @@ export class TtyController {
       mode: 0,
       master: dead,
       slave: dead,
+      masterIngressSpace: 0,
     });
   }
 }
