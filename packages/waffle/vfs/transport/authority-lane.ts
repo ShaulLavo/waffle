@@ -156,8 +156,11 @@ class BinaryCursor {
     this.offset += 4;
   }
   writeU64(v: bigint): void {
+    if (v < 0n || v > 0xffff_ffff_ffff_ffffn) {
+      throw new VfsErrnoError(Errno.EINVAL, "STAGE_CONTEXT rights out of range");
+    }
     this.requireWrite(8);
-    this.view.setBigUint64(this.offset, BigInt.asUintN(64, v), true);
+    this.view.setBigUint64(this.offset, v, true);
     this.offset += 8;
   }
   writeString(value: string): void {
@@ -225,7 +228,9 @@ export function encodeStageContextPayload(
   for (let i = 0; i < preopens.length; i++) {
     const spec = preopens[i]!;
     cursor.writeI32(spec.minFd ?? 3);
-    cursor.writeU64(spec.rights ?? 0n);
+    const hasRights = spec.rights !== undefined;
+    cursor.writeU8(hasRights ? 1 : 0);
+    if (hasRights) cursor.writeU64(spec.rights);
     cursor.writeString(spec.path);
   }
   return cursor.offset;
@@ -233,14 +238,17 @@ export function encodeStageContextPayload(
 
 function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
   switch (action.kind) {
-    case "open":
+    case "open": {
       cursor.writeU8(StageActionTag.OPEN);
       cursor.writeI32(action.targetFd);
       cursor.writeU32(encodeOpenFlags(action.options, action.cloexec, action.nonBlock));
       cursor.writeU32(action.options.mode ?? 0o666);
-      cursor.writeU64(action.rights ?? 0n);
+      const hasRights = action.rights !== undefined;
+      cursor.writeU8(hasRights ? 1 : 0);
+      if (hasRights) cursor.writeU64(action.rights);
       cursor.writeString(action.path);
       return;
+    }
     case "close":
       cursor.writeU8(StageActionTag.CLOSE);
       cursor.writeI32(action.fd);
@@ -272,7 +280,14 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
       const targetFd = cursor.readI32();
       const flags = cursor.readU32();
       const mode = cursor.readU32();
-      const rawRights = cursor.readU64();
+      const hasRights = cursor.readU8();
+      if (hasRights > 1) {
+        throw new VfsErrnoError(
+          Errno.EINVAL,
+          `Invalid STAGE_CONTEXT open rights flag ${hasRights}`,
+        );
+      }
+      const rights = hasRights === 1 ? cursor.readU64() : undefined;
       const path = cursor.readString();
       const decoded = decodeOpenFlags(flags, mode);
       return {
@@ -282,7 +297,7 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         options: decoded.options,
         cloexec: decoded.cloexec,
         nonBlock: decoded.nonBlock,
-        ...(rawRights !== 0n ? { rights: rawRights } : {}),
+        ...(rights !== undefined ? { rights } : {}),
       };
     }
     case StageActionTag.CLOSE:
@@ -321,12 +336,19 @@ function decodeStageContextPayload(payload: Uint8Array): {
   const preopens: StagePreopenSpec[] = [];
   for (let i = 0; i < preopenCount; i++) {
     const minFd = cursor.readI32();
-    const rawRights = cursor.readU64();
+    const hasRights = cursor.readU8();
+    if (hasRights > 1) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `Invalid STAGE_CONTEXT preopen rights flag ${hasRights}`,
+      );
+    }
+    const rights = hasRights === 1 ? cursor.readU64() : undefined;
     const path = cursor.readString();
     preopens.push({
       path,
       minFd,
-      ...(rawRights !== 0n ? { rights: rawRights } : {}),
+      ...(rights !== undefined ? { rights } : {}),
     });
   }
   if (cursor.offset !== payload.byteLength) {

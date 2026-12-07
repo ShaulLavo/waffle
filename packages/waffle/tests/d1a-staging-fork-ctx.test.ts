@@ -1,11 +1,26 @@
 import { describe, expect, test } from "bun:test";
+import { RIGHTS_ALL, RIGHTS_SET_MODE } from "../core/rights.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
+import {
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+  allocateOwnerRequestArea,
+} from "../proc/owner/lane.js";
 import { LaneKernel, nextAuthorityIncarnation } from "../proc/owner/kernel-lane.js";
-import { ProcessError } from "../proc/types.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
+import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import { PipePublicationRegistry } from "../proc/pipe/registry.js";
+import { ProcessErrno, ProcessError } from "../proc/types.js";
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import { VfsEngine } from "../vfs/engine.js";
-import { Errno } from "../vfs/errno.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   CanonicalOfd,
   FD_FLAG_CLOEXEC,
+  FD_RIGHT_READ,
+  FD_RIGHT_STAT,
   KernelProcessTable,
   PinWordRegistry,
   STATUS_FLAG_APPEND,
@@ -19,11 +34,17 @@ import {
   AuthorityOpcode,
   DoorbellState,
   FcntlFdCmd,
+  LANE_CONTROL_BYTES,
   LANE_TOTAL_BYTES,
   LaneState,
+  MAX_SPAWN_FDS,
+  WORD_ARG0_HI,
   WORD_ARG0_LO,
+  WORD_ARG1_LO,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
+  WORD_FLAGS,
+  WORD_FRAME_LEN,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
   WORD_REPLY_INCARNATION,
@@ -42,6 +63,36 @@ function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
   const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
   Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, ownerEpoch);
   return sab;
+}
+
+async function sendRawAuthorityFrame(
+  sab: SharedArrayBuffer,
+  incarnation: number,
+  setup: (ctrl: Int32Array) => void,
+): Promise<number> {
+  const ctrl = new Int32Array(sab);
+  const waitSeq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+  setup(ctrl);
+  Atomics.store(ctrl, WORD_REQUEST_INCARNATION, incarnation);
+  Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
+  if (
+    Atomics.compareExchange(
+      ctrl,
+      WORD_DOORBELL_STATE,
+      DoorbellState.IDLE,
+      DoorbellState.SCHEDULED,
+    ) === DoorbellState.IDLE
+  ) {
+    Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
+  }
+  while (
+    Atomics.load(ctrl, WORD_WAIT_SEQ) === waitSeq ||
+    Atomics.load(ctrl, WORD_STATE) !== LaneState.DONE
+  ) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  expect(Atomics.load(ctrl, WORD_REPLY_INCARNATION)).toBe(incarnation);
+  return Atomics.load(ctrl, WORD_ERRNO);
 }
 
 async function createKernelEnv() {
@@ -681,32 +732,11 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       // 5. End-to-end dispatcher wrap test at 0x7fffffff -> 1 (rejecting duplicate 0x7fffffff and 0).
       const authWrap = await env.attachAuthority();
-      const ctrl = new Int32Array(authWrap.sab);
-      const sendRawExit = async (inc: number, pid: number): Promise<number> => {
-        const waitSeq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-        Atomics.store(ctrl, WORD_OPCODE, AuthorityOpcode.EXIT_PROCESS);
-        Atomics.store(ctrl, WORD_ARG0_LO, pid);
-        Atomics.store(ctrl, WORD_REQUEST_INCARNATION, inc);
-        Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
-        if (
-          Atomics.compareExchange(
-            ctrl,
-            WORD_DOORBELL_STATE,
-            DoorbellState.IDLE,
-            DoorbellState.SCHEDULED,
-          ) === DoorbellState.IDLE
-        ) {
-          Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
-        }
-        while (
-          Atomics.load(ctrl, WORD_WAIT_SEQ) === waitSeq ||
-          Atomics.load(ctrl, WORD_STATE) !== LaneState.DONE
-        ) {
-          await new Promise((r) => setTimeout(r, 1));
-        }
-        expect(Atomics.load(ctrl, WORD_REPLY_INCARNATION)).toBe(inc);
-        return Atomics.load(ctrl, WORD_ERRNO);
-      };
+      const sendRawExit = (inc: number, pid: number): Promise<number> =>
+        sendRawAuthorityFrame(authWrap.sab, inc, (ctrl) => {
+          Atomics.store(ctrl, WORD_OPCODE, AuthorityOpcode.EXIT_PROCESS);
+          Atomics.store(ctrl, WORD_ARG0_LO, pid);
+        });
 
       expect(await sendRawExit(AUTHORITY_INCARNATION_MAX, 9991)).toBe(0);
       // Duplicate at 0x7fffffff must fail EINVAL.
@@ -719,6 +749,587 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(await sendRawExit(2, 9995)).toBe(0);
       // Backwards replay 1 must fail EINVAL.
       expect(await sendRawExit(1, 9996)).toBe(Errno.EINVAL);
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  test("R2-F1: ProcessOwnerService carries stageActions and stagePreopens through request codec, stages kernel context, and binds preopenFds", async () => {
+    const env = await createKernelEnv();
+    const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+    const messages: OwnerPageMessage[] = [];
+    const launches: OwnerLaunchPayload[] = [];
+    const owner = new ProcessOwnerService({
+      postMessage(message) {
+        messages.push(message);
+        if (message.type === "launch") launches.push(message.payload);
+      },
+    });
+    try {
+      const parentCaller: CallerContext = { pid: 150, uid: 0, gid: 0, umask: 0o022 };
+      const parent = env.attachGuest(parentCaller);
+      await parent.client.mkdir("/sub", 0o755);
+      await parent.client.mkdir("/pre-ro", 0o755);
+      const seedFd = await parent.client.open("/sub/hello.txt", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      await parent.client.write(seedFd, enc.encode("from-owner-stage"));
+      await parent.client.closeFd(seedFd);
+      const keepParentFd = await parent.client.open("/keep-me.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const dropFd = await parent.client.open("/drop-me.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      expect([keepParentFd, dropFd]).toEqual([0, 1]);
+
+      // Attach a dedicated authority lane directly into ProcessOwnerService.
+      const authLaneId = 700;
+      const authSab = makeLaneSab(env.supervisor.ownerEpoch);
+      await env.spawns.handle(
+        { id: 0, type: "attachAuthorityLane", laneId: authLaneId, sab: authSab },
+        0,
+      );
+      owner.handle({ type: "doorbell", doorbell });
+      owner.handle({ type: "kernel", lane: authSab, epoch: env.supervisor.ownerEpoch });
+
+      const identities = new ProcessIdentityAllocator();
+      const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 8 });
+      const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 });
+      pipeRegistry.registerProcess(root.pid);
+      const vfsAllocator = new SharedArrayBuffer(8);
+      Atomics.store(new Int32Array(vfsAllocator), 1, 500);
+      owner.handle({
+        type: "root",
+        key: 1,
+        directory: root.directory,
+        identity: identities.buffer,
+        pipeRegistry: pipeRegistry.handle(),
+        vfsAllocator,
+      });
+
+      const area = allocateOwnerRequestArea();
+      const imageLane = new OwnerRequestLane(area, doorbell);
+      owner.handle({
+        type: "image",
+        key: 10,
+        root: 1,
+        directory: root.directory,
+        slot: workerProcessState(root).slot,
+        pid: root.pid,
+        generation: root.generation,
+        vfsPid: parentCaller.pid,
+        caller: parentCaller,
+        lane: area.lane,
+        body: area.body,
+      });
+
+      const publishAndAwait = async (req: OwnerSpawnRequest): Promise<number> => {
+        const id = imageLane.publish(encodeOwnerRequest(req));
+        const deadline = performance.now() + 5_000;
+        let reply: number | undefined;
+        while ((reply = imageLane.result(id)) === undefined) {
+          if (performance.now() > deadline) throw new Error("owner reply timed out");
+          await new Promise((r) => setTimeout(r, 1));
+        }
+        return reply;
+      };
+
+      // 1. Ordinary spawn carrying stageActions + stagePreopens over the binary request codec.
+      const childPid = await publishAndAwait({
+        executable: "app",
+        argv: ["app"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [],
+        launchData: false,
+        stageActions: [
+          { kind: "chdir", path: "/sub" },
+          { kind: "close", fd: dropFd },
+          {
+            kind: "open",
+            targetFd: 0,
+            path: "hello.txt",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          { kind: "dup2", oldFd: 0, newFd: 2 },
+        ],
+        stagePreopens: [
+          { path: "/sub", minFd: 4 },
+          { path: "/pre-ro", minFd: 6, rights: 0n },
+        ],
+      });
+      expect(childPid).toBeGreaterThan(0);
+      expect(launches.length).toBe(1);
+      const launch1 = launches[0]!;
+      expect(launch1.cloned).toBe(true);
+      expect(launch1.transport.bindings).toEqual([
+        {
+          fd: 4,
+          reference: 0,
+          rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+          rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
+          preopen: "/sub",
+        },
+        {
+          fd: 6,
+          reference: 1,
+          rightsBase: 0n,
+          rightsInheriting: 0n,
+          preopen: "/pre-ro",
+        },
+      ]);
+      const joined1 = joinSpawnResources(
+        launch1.transport.resources as CommittedResource[],
+        undefined,
+        () => ({}) as never,
+      );
+      expect(joined1).toEqual([
+        { kind: "filesystem", resource: "directory", kernelFd: 4 },
+        { kind: "filesystem", resource: "directory", kernelFd: 6 },
+      ]);
+      // Verify the actual staged kernel child executed every action & installed preopens!
+      const staged1 = env.processTable.requireProcess(launch1.vfsPid);
+      expect(staged1.fds.get(0)).toBeDefined();
+      expect(staged1.fds.get(2)?.ofd).toBe(staged1.fds.get(0)?.ofd);
+      expect(staged1.fds.get(dropFd)).toBeUndefined();
+      expect(staged1.fds.get(4)).toBeDefined();
+      expect(staged1.fds.get(6)?.rights).toBe(0n);
+      expect(dec.decode(await env.processTable.getcwd(launch1.vfsPid))).toBe("/sub");
+      await env.processTable.exitProcess(launch1.vfsPid);
+
+      // 2. Fork-child spawn carrying stageActions + stagePreopens executes in sameTask mode & retires forkChild.
+      const forkChildKey = await owner.enterForkChild(10, parent.laneId, 450, 450);
+      const forkExecPid = await publishAndAwait({
+        executable: "exec-app",
+        argv: ["exec-app"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [],
+        launchData: false,
+        stageActions: [{ kind: "chdir", path: "/sub" }],
+        stagePreopens: [{ path: "/sub", minFd: 5 }],
+      });
+      expect(forkExecPid).toBeGreaterThan(0);
+      expect(launches.length).toBe(2);
+      const launch2 = launches[1]!;
+      expect(launch2.retiresChildContextKey).toBe(forkChildKey);
+      expect(launch2.transport.bindings).toEqual([
+        {
+          fd: 5,
+          reference: 0,
+          rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+          rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
+          preopen: "/sub",
+        },
+      ]);
+      const staged2 = env.processTable.requireProcess(launch2.vfsPid);
+      expect(staged2.taskPid).toBe(450);
+      expect(dec.decode(await env.processTable.getcwd(launch2.vfsPid))).toBe("/sub");
+      await env.processTable.exitProcess(launch2.vfsPid);
+      expect(env.processTable.getByContextKey(forkChildKey)).toBeUndefined();
+
+      // 3. Oversized stagePreopens fails E2BIG cleanly before reaching the kernel.
+      const tooMany = Array.from({ length: MAX_SPAWN_FDS + 1 }, () => ({ path: "/" }));
+      const errReply = await publishAndAwait({
+        executable: "app",
+        argv: ["app"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [],
+        launchData: false,
+        stagePreopens: tooMany,
+      });
+      expect(errReply).toBe(-ProcessErrno.TOOBIG);
+    } finally {
+      owner.handle({ type: "kernel-stopped" });
+      await env.dispose();
+    }
+  });
+
+  test("R2-F2: refused committed successor releases dead task's non-CLOEXEC POSIX locks while uncommitted rollback preserves live task's locks", async () => {
+    const env = await createKernelEnv();
+    try {
+      const parentCaller: CallerContext = { pid: 160, uid: 0, gid: 0, umask: 0o022 };
+      const parent = env.attachGuest(parentCaller);
+      const observer = env.attachGuest({ pid: 161, uid: 0, gid: 0, umask: 0o022 });
+      const auth = await env.attachAuthority();
+
+      // Part A: Fork child acquires a non-CLOEXEC lock + CLOEXEC lock on taskPid=320.
+      const childKey = await auth.kernel.forkEnterChild(parent.laneId, 260, 320);
+      const keepFd = await parent.client.open("/refused-commit-keep.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const cloFd = await parent.client.open("/refused-commit-clo.txt", {
+        access: "readwrite",
+        create: true,
+        cloexec: true,
+      });
+      await parent.client.fcntlLock(keepFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 16n,
+      });
+      await parent.client.fcntlLock(cloFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 16n,
+      });
+
+      const obsKeep = await observer.client.open("/refused-commit-keep.txt", {
+        access: "readwrite",
+      });
+      const obsClo = await observer.client.open("/refused-commit-clo.txt", { access: "readwrite" });
+
+      // Stage sameTask successor 261 sharing taskPid=320.
+      await auth.kernel.stageContext({
+        parentContextKey: childKey,
+        childPid: 261,
+        sameTask: true,
+        dropCloexec: true,
+      });
+
+      // Trigger attachSpawnedLane failure AFTER retiring forkChild in exec-commit mode by passing a
+      // colliding laneId (parent.laneId is already attached -> EEXIST).
+      const collideCh = new MessageChannel();
+      let attachErr: unknown;
+      try {
+        await env.spawns.handle(
+          {
+            id: 0,
+            type: "attachSpawnedLane",
+            laneId: parent.laneId,
+            pid: 261,
+            sab: makeLaneSab(env.supervisor.ownerEpoch),
+            doorbellPort: collideCh.port1,
+            mode: "adopt",
+            parentPid: 160,
+            parentCaller,
+            retiresChildContextKey: childKey,
+          },
+          0,
+        );
+      } catch (err) {
+        attachErr = err;
+      } finally {
+        collideCh.port2.close();
+      }
+      expect(attachErr).toBeInstanceOf(VfsErrnoError);
+      expect((attachErr as VfsErrnoError).errno).toBe(Errno.EEXIST);
+      // Fork child is already retired (CLOEXEC lock released; non-CLOEXEC lock still held by staged 261).
+      expect(env.processTable.getByContextKey(childKey)).toBeUndefined();
+      expect(
+        await observer.client.fcntlGetLock(obsClo, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 16n,
+        }),
+      ).toBeUndefined();
+      expect(
+        (
+          await observer.client.fcntlGetLock(obsKeep, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 16n,
+          })
+        )?.pid,
+      ).toBe(320);
+
+      // Rollback exits the refused successor 261 (last live context for taskPid=320):
+      // dead task's non-CLOEXEC POSIX lock MUST now be released!
+      await env.spawns.handle(
+        { type: "exitProcess", pid: 261, retiresChildContextKey: childKey },
+        0,
+      );
+      expect(env.processTable.getProcess(261)).toBeUndefined();
+      expect(
+        await observer.client.fcntlGetLock(obsKeep, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 16n,
+        }),
+      ).toBeUndefined();
+      await observer.client.fcntlLock(obsKeep, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 16n,
+      });
+
+      // Part B: Contrast — abandoning an uncommitted staged snapshot via exitProcess while its
+      // live predecessor STILL holds taskPid=160 must NOT release the live task's locks!
+      const liveFd = await parent.client.open("/live-parent-lock.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      await parent.client.fcntlLock(liveFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 16n,
+      });
+      const obsLive = await observer.client.open("/live-parent-lock.txt", { access: "readwrite" });
+      await auth.kernel.stageContext({
+        parentPid: 160,
+        childPid: 262,
+        sameTask: true,
+        dropCloexec: true,
+      });
+      await env.spawns.handle({ type: "exitProcess", pid: 262 }, 0);
+      expect(
+        (
+          await observer.client.fcntlGetLock(obsLive, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 16n,
+          })
+        )?.pid,
+      ).toBe(160);
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  test("R2-F3: staged close, closefrom, and replacing dup2 preserve locks on rollback and release them on publishProcess commit", async () => {
+    const env = await createKernelEnv();
+    try {
+      const parent = env.attachGuest({ pid: 170, uid: 0, gid: 0, umask: 0o022 });
+      const observer = env.attachGuest({ pid: 171, uid: 0, gid: 0, umask: 0o022 });
+      const auth = await env.attachAuthority();
+
+      const fdKeep = await parent.client.open("/act-keep.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const fdOther = await parent.client.open("/act-other.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const fdClose = await parent.client.open("/act-close.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const fdDupTarget = await parent.client.open("/act-dup2.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      const fdCloseFrom = await parent.client.open("/act-closefrom.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      expect([fdKeep, fdOther, fdClose, fdDupTarget, fdCloseFrom]).toEqual([0, 1, 2, 3, 4]);
+
+      const lockSpec = { style: "posix", type: "exclusive", start: 0n, length: 16n } as const;
+      await parent.client.fcntlLock(fdKeep, lockSpec);
+      await parent.client.fcntlLock(fdClose, lockSpec);
+      await parent.client.fcntlLock(fdDupTarget, lockSpec);
+      await parent.client.fcntlLock(fdCloseFrom, lockSpec);
+
+      const obsKeep = await observer.client.open("/act-keep.txt", { access: "readwrite" });
+      const obsClose = await observer.client.open("/act-close.txt", { access: "readwrite" });
+      const obsDup = await observer.client.open("/act-dup2.txt", { access: "readwrite" });
+      const obsFrom = await observer.client.open("/act-closefrom.txt", { access: "readwrite" });
+
+      const actions = [
+        { kind: "close", fd: fdClose },
+        { kind: "dup2", oldFd: fdOther, newFd: fdDupTarget },
+        { kind: "closefrom", lowFd: fdCloseFrom },
+      ] as const;
+
+      // 1. Rollback path: stage sameTask successor, verify all 4 locks remain before and after retireContext.
+      const aborted = await auth.kernel.stageContext({
+        parentPid: 170,
+        childPid: 270,
+        sameTask: true,
+        dropCloexec: true,
+        actions,
+      });
+      for (const fd of [obsKeep, obsClose, obsDup, obsFrom]) {
+        expect((await observer.client.fcntlGetLock(fd, lockSpec))?.pid).toBe(170);
+      }
+      await auth.kernel.retireContext({ contextKey: aborted.childContextKey });
+      for (const fd of [obsKeep, obsClose, obsDup, obsFrom]) {
+        expect((await observer.client.fcntlGetLock(fd, lockSpec))?.pid).toBe(170);
+      }
+
+      // 2. Commit path: stage sameTask successor 271, retire predecessor 170, then publishProcess(271).
+      await auth.kernel.stageContext({
+        parentPid: 170,
+        childPid: 271,
+        sameTask: true,
+        dropCloexec: true,
+        actions,
+      });
+      await env.processTable.retireContext(170);
+      // Before publishProcess, deferred action closes have not committed yet.
+      for (const fd of [obsKeep, obsClose, obsDup, obsFrom]) {
+        expect((await observer.client.fcntlGetLock(fd, lockSpec))?.pid).toBe(170);
+      }
+
+      // Commit via publishProcess: close, replacing dup2, and closefrom locks release; untouched keep survives!
+      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 271 }, 0);
+      expect((await observer.client.fcntlGetLock(obsKeep, lockSpec))?.pid).toBe(170);
+      expect(await observer.client.fcntlGetLock(obsClose, lockSpec)).toBeUndefined();
+      expect(await observer.client.fcntlGetLock(obsDup, lockSpec)).toBeUndefined();
+      expect(await observer.client.fcntlGetLock(obsFrom, lockSpec)).toBeUndefined();
+
+      // Observer can immediately acquire exclusive locks on all three action-closed files.
+      await observer.client.fcntlLock(obsClose, lockSpec);
+      await observer.client.fcntlLock(obsDup, lockSpec);
+      await observer.client.fcntlLock(obsFrom, lockSpec);
+    } finally {
+      await env.dispose();
+    }
+  });
+
+  test("R2-F4: STAGE_CONTEXT authority codec preserves explicit rights: 0n vs omitted rights for open and preopens", async () => {
+    const env = await createKernelEnv();
+    try {
+      const parentCaller: CallerContext = { pid: 180, uid: 0, gid: 0, umask: 0o022 };
+      const parent = env.attachGuest(parentCaller);
+      await parent.client.mkdir("/zero-dir", 0o755);
+      await parent.client.mkdir("/def-dir", 0o755);
+      const f = await parent.client.open("/sample.txt", {
+        access: "readwrite",
+        create: true,
+        truncate: true,
+      });
+      await parent.client.write(f, enc.encode("secret"));
+      await parent.client.closeFd(f);
+
+      const auth = await env.attachAuthority();
+      const staged = await auth.kernel.stageContext({
+        parentPid: 180,
+        childPid: 280,
+        dropCloexec: true,
+        actions: [
+          {
+            kind: "open",
+            targetFd: 0,
+            path: "/sample.txt",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+            rights: 0n,
+          },
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/sample.txt",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        preopens: [
+          { path: "/zero-dir", minFd: 3, rights: 0n },
+          { path: "/def-dir", minFd: 4 },
+        ],
+      });
+      expect(staged.preopenFds).toEqual([3, 4]);
+
+      const childProc = env.processTable.requireProcess(280);
+      expect(childProc.fds.get(0)?.rights).toBe(0n);
+      expect((childProc.fds.get(1)!.rights & FD_RIGHT_READ) !== 0n).toBe(true);
+      expect(childProc.fds.get(3)?.rights).toBe(0n);
+      expect((childProc.fds.get(4)!.rights & (FD_RIGHT_READ | FD_RIGHT_STAT)) !== 0n).toBe(true);
+
+      // Attach a real guest lane to child 280 and verify EACCES vs success on rights-free vs default fds!
+      const childSab = makeLaneSab(env.supervisor.ownerEpoch);
+      const childSlots = new SharedArrayBuffer(slotTableByteLength(64));
+      const ch = new MessageChannel();
+      await env.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 980,
+          pid: 280,
+          sab: childSab,
+          doorbellPort: ch.port1,
+          mode: "adopt",
+          parentPid: 180,
+          parentCaller,
+          slotTable: childSlots,
+        },
+        0,
+      );
+      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 280 }, 0);
+      const childClient = new VfsGuestClient({
+        laneId: 980,
+        sab: childSab,
+        doorbellPort: ch.port2,
+        ownerEpoch: env.supervisor.ownerEpoch,
+        caller: { ...parentCaller, pid: 280 },
+        slotTable: childSlots,
+      });
+      try {
+        const buf = new Uint8Array(16);
+        let readErr: unknown;
+        try {
+          await childClient.read(0, buf, 0n);
+        } catch (err) {
+          readErr = err;
+        }
+        expect(readErr).toBeInstanceOf(VfsErrnoError);
+        expect((readErr as VfsErrnoError).errno).toBe(Errno.EACCES);
+
+        const n = await childClient.read(1, buf, 0n);
+        expect(dec.decode(buf.subarray(0, n))).toBe("secret");
+
+        let statErr: unknown;
+        try {
+          await childClient.fstat(3);
+        } catch (err) {
+          statErr = err;
+        }
+        expect(statErr).toBeInstanceOf(VfsErrnoError);
+        expect((statErr as VfsErrnoError).errno).toBe(Errno.EACCES);
+        expect((await childClient.fstat(4)).kind).toBe("directory");
+      } finally {
+        childClient.close();
+        ch.port2.close();
+      }
+
+      // Raw malformed hasRights=2 byte in STAGE_CONTEXT payload is refused with EINVAL.
+      const authBad = await env.attachAuthority();
+      const payload = new Uint8Array(authBad.sab, LANE_CONTROL_BYTES, 64);
+      const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      // 0 actions, 1 preopen: minFd=3, hasRights=2 (invalid!)
+      pv.setUint16(0, 0, true);
+      pv.setUint16(2, 1, true);
+      pv.setInt32(4, 3, true);
+      payload[8] = 2;
+      const badErrno = await sendRawAuthorityFrame(authBad.sab, 1, (ctrl) => {
+        Atomics.store(ctrl, WORD_OPCODE, AuthorityOpcode.STAGE_CONTEXT);
+        Atomics.store(ctrl, WORD_FLAGS, 0);
+        Atomics.store(ctrl, WORD_ARG0_LO, 180);
+        Atomics.store(ctrl, WORD_ARG0_HI, 0);
+        Atomics.store(ctrl, WORD_ARG1_LO, 281);
+        Atomics.store(ctrl, WORD_FRAME_LEN, 9);
+      });
+      expect(badErrno).toBe(Errno.EINVAL);
     } finally {
       await env.dispose();
     }

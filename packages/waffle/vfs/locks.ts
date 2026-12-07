@@ -175,6 +175,16 @@ export class VfsLockManager {
     this.pruneIfEmpty(key, state);
   }
 
+  /** Release all POSIX record locks held by `pid` on `target` (e.g. deferred staged close commit). */
+  releaseProcessLocksOnInode(target: LockIdentity, pid: number): void {
+    const key = inodeKeyOf(target);
+    const state = this.inodes.get(key);
+    if (!state) return;
+    const removed = this.removeOwnerRanges(state, `p:${pid}`);
+    if (removed > 0) this.wakeWaiters(key, state);
+    this.pruneIfEmpty(key, state);
+  }
+
   /** Cancel blocked waits belonging to one closing FD and release process POSIX locks on target. */
   releaseOnFdClose(target: LockIdentity, holder: LockHolder): void {
     const key = inodeKeyOf(target);

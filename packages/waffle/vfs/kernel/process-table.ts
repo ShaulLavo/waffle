@@ -202,6 +202,8 @@ export class KernelProcessTable {
   /** Published members per session: only these hold the session's controlling terminal. */
   private readonly publishedSidCounts = new Map<number, number>();
   private readonly livePgidCounts = new Map<number, number>();
+  /** Live contexts per POSIX `taskPid`: releasing the last live context drops all task locks. */
+  private readonly liveTaskCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
   private readonly pinRegistry: PinWordRegistry | undefined;
@@ -683,7 +685,7 @@ export class KernelProcessTable {
     const proc = this.processes.get(pid);
     if (!proc?.alive || !proc.staged) return;
     proc.staged = false;
-    proc.fds.setStaged(false);
+    proc.fds.commitStaged();
     adjustCount(this.publishedSidCounts, proc.sid, 1);
     if (this.sessionCtty.get(proc.sid) !== proc.cttyPtyId) proc.cttyPtyId = undefined;
   }
@@ -1125,12 +1127,14 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.contextsByKey.delete(proc.contextKey);
+    adjustCount(this.liveTaskCounts, proc.taskPid, -1);
+    const isLastLiveForTask = !this.liveTaskCounts.has(proc.taskPid);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged;
     const detachedFds =
-      mode === "exit"
-        ? proc.fds.detachAllForExit()
+      mode === "exit" || isLastLiveForTask
+        ? proc.fds.detachAllForExit({ releaseTaskLocks: isLastLiveForTask })
         : proc.fds.detachAllForContextRetire({ releaseCloexecLocks });
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
@@ -1198,6 +1202,7 @@ export class KernelProcessTable {
   private commitChild(proc: KernelProcessState): KernelProcessState {
     this.processes.set(proc.pid, proc);
     this.contextsByKey.set(proc.contextKey, proc);
+    adjustCount(this.liveTaskCounts, proc.taskPid, 1);
     this.incrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, 1);
     return proc;

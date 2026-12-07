@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { VfsLockManager } from "../locks.js";
+import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import {
@@ -621,6 +621,8 @@ export class ProcessFdTable {
   private dirtySlots: Set<number> | undefined;
   private maxFds: number;
   private staged = false;
+  /** Deferred POSIX lock release targets recorded while `staged === true` and flushed on commit. */
+  private readonly deferredLockReleases = new Map<string, LockIdentity>();
   private exited = false;
 
   constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
@@ -644,6 +646,19 @@ export class ProcessFdTable {
    */
   setStaged(staged: boolean): void {
     this.staged = staged;
+    if (!staged) this.deferredLockReleases.clear();
+  }
+
+  /** Commit a staged descriptor table: clear staged mode and flush deferred POSIX lock releases. */
+  commitStaged(): void {
+    this.staged = false;
+    if (this.deferredLockReleases.size === 0) return;
+    const targets = Array.from(this.deferredLockReleases.values());
+    this.deferredLockReleases.clear();
+    if (!this.locks) return;
+    for (let i = 0; i < targets.length; i++) {
+      this.locks.releaseProcessLocksOnInode(targets[i]!, this.lockOwnerPid);
+    }
   }
 
   private assertSlotTableFits(writer: SharedSlotTableWriter): void {
@@ -1197,19 +1212,22 @@ export class ProcessFdTable {
     await this.releaseEntry(entry);
   }
 
-  /** Synchronously detach all descriptors and release all task-scoped POSIX locks before yielding on exit. */
-  detachAllForExit(): ProcessFdEntry[] {
+  /** Synchronously detach all descriptors and release task-scoped POSIX locks when exiting the last live context. */
+  detachAllForExit(options?: { readonly releaseTaskLocks?: boolean }): ProcessFdEntry[] {
     this.exited = true;
+    this.deferredLockReleases.clear();
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
     this._slotTable?.clearAll();
     for (const entry of all) {
       entry.ofd.unbindSlotTable(this);
+      this.cancelWaitersForEntry(entry);
     }
     this._slotTable = undefined;
     this.dirtySlots = undefined;
-    if (!this.staged) this.locks?.releaseAllForProcess(this.lockOwnerPid);
+    const releaseTaskLocks = options?.releaseTaskLocks ?? !this.staged;
+    if (releaseTaskLocks) this.locks?.releaseAllForProcess(this.lockOwnerPid);
     return all;
   }
 
@@ -1223,6 +1241,7 @@ export class ProcessFdTable {
     readonly releaseCloexecLocks?: boolean;
   }): ProcessFdEntry[] {
     this.exited = true;
+    this.deferredLockReleases.clear();
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
@@ -1308,16 +1327,18 @@ export class ProcessFdTable {
   }
 
   private releasePosixLocksForEntry(entry: ProcessFdEntry): void {
-    if (this.staged) return;
+    if (!this.locks || entry.ofd.resource.kind !== "vfs") return;
+    const f = entry.ofd.resource.file;
+    if (this.staged) {
+      this.deferredLockReleases.set(`${f.fsId}:${f.inode}`, { fsId: f.fsId, ino: f.inode });
+      return;
+    }
     // POSIX rule: closing ANY fd referencing an inode releases ALL POSIX record locks of this task on that inode,
     // and cancels any blocked waiter registered by this exact FD slot!
-    if (this.locks && entry.ofd.resource.kind === "vfs") {
-      const f = entry.ofd.resource.file;
-      this.locks.releaseOnFdClose(
-        { fsId: f.fsId, ino: f.inode },
-        { pid: this.lockOwnerPid, ofdId: f.ofdId, fdId: entry.slotId },
-      );
-    }
+    this.locks.releaseOnFdClose(
+      { fsId: f.fsId, ino: f.inode },
+      { pid: this.lockOwnerPid, ofdId: f.ofdId, fdId: entry.slotId },
+    );
   }
 
   private async releaseEntry(entry: ProcessFdEntry): Promise<void> {

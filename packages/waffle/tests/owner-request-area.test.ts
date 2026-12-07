@@ -9,6 +9,7 @@ import {
   requestNeedsAttachment,
   splitSpawnResources,
   type CommittedResource,
+  type SpawnAttachment,
 } from "../proc/owner/attachment.ts";
 import { sharedSpawnBacking } from "../proc/owner/backing.ts";
 import { OwnerDoorbell, type DoorbellStep } from "../proc/owner/doorbell.ts";
@@ -98,6 +99,117 @@ describe("owner request codec", () => {
       launchData: true,
     });
     expect(decodeOwnerRequest(encodeOwnerRequest(request))).toEqual(request);
+  });
+
+  test("round-trips stageActions and stagePreopens (including explicit rights: 0n) and rejects malformed shapes", () => {
+    const request = body({
+      stageActions: [
+        {
+          kind: "open",
+          targetFd: 1,
+          path: "/out.txt",
+          options: { access: "write", create: true, truncate: true, mode: 0o640 },
+          cloexec: false,
+          nonBlock: true,
+          rights: 0n,
+        },
+        {
+          kind: "open",
+          targetFd: 2,
+          path: "/err.txt",
+          options: { access: "readwrite", append: true },
+          cloexec: true,
+          nonBlock: false,
+        },
+        { kind: "close", fd: 3 },
+        { kind: "dup2", oldFd: 1, newFd: 4 },
+        { kind: "chdir", path: "/work" },
+        { kind: "fchdir", fd: 5 },
+        { kind: "closefrom", lowFd: 6 },
+      ],
+      stagePreopens: [
+        { path: "/", minFd: 3 },
+        { path: "/ro", minFd: 7, rights: 0n },
+        { path: "/rw", rights: 0x1ffn },
+      ],
+    });
+    const encoded = encodeOwnerRequest(request);
+    const decoded = decodeOwnerRequest(encoded);
+    expect(decoded).toEqual(request);
+    expect(decoded.stageActions?.[0]).toHaveProperty("rights", 0n);
+    expect(decoded.stageActions?.[1]).not.toHaveProperty("rights");
+    expect(decoded.stagePreopens?.[1]).toHaveProperty("rights", 0n);
+    expect(decoded.stagePreopens?.[0]).not.toHaveProperty("rights");
+
+    for (let len = encoded.byteLength - 1; len >= encoded.byteLength - 12; len--) {
+      expect(errno(() => decodeOwnerRequest(encoded.slice(0, len)))).toBe(ProcessErrno.INVAL);
+    }
+
+    const badRequests: Partial<OwnerRequestBody>[] = [
+      { stageActions: "not-array" as never },
+      { stagePreopens: {} as never },
+      { stageActions: [{ kind: "bogus" } as never] },
+      { stageActions: [{ kind: "close", fd: -1 }] },
+      { stageActions: [{ kind: "dup2", oldFd: 1, newFd: 1.5 }] },
+      {
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/x",
+            options: { access: "invalid" as never },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+      },
+      {
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/x",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+            rights: -1n,
+          },
+        ],
+      },
+      { stagePreopens: [{ path: "/bad", minFd: -1 }] },
+      { stagePreopens: [{ path: "/bad", rights: 1n << 64n }] },
+    ];
+    for (const bad of badRequests) {
+      expect(errno(() => encodeOwnerRequest(body(bad)))).toBe(ProcessErrno.INVAL);
+    }
+  });
+
+  test("joinSpawnResources joins trailing vfs-staged entries with and without a launch attachment", () => {
+    const unusedBind = () => ({}) as never;
+    const noAttach: CommittedResource[] = [
+      { kind: "plain", token: { kind: "terminal", fd: 0 } },
+      { kind: "vfs-staged", resource: "directory", kernelFd: 3 },
+    ];
+    expect(joinSpawnResources(noAttach, undefined, unusedBind)).toEqual([
+      { kind: "terminal", fd: 0 },
+      { kind: "filesystem", resource: "directory", kernelFd: 3 },
+    ]);
+
+    const withAttach: CommittedResource[] = [
+      { kind: "vfs", resource: "file", kernelFd: 0 },
+      { kind: "vfs-staged", resource: "directory", kernelFd: 4 },
+    ];
+    const attachment: SpawnAttachment = { entries: [{ kind: "vfs", fdflags: 2 }] };
+    expect(joinSpawnResources(withAttach, attachment, unusedBind)).toEqual([
+      { kind: "filesystem", resource: "file", kernelFd: 0, fdflags: 2 },
+      { kind: "filesystem", resource: "directory", kernelFd: 4 },
+    ]);
+
+    expect(
+      errno(() =>
+        joinSpawnResources(withAttach, { entries: [{ kind: "vfs" }, { kind: "vfs" }] }, unusedBind),
+      ),
+    ).toBe(ProcessErrno.INVAL);
   });
 
   test("an environment variable named __proto__ survives as an own property", () => {

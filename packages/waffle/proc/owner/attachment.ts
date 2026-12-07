@@ -48,6 +48,11 @@ export type WireResource =
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
   | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
+  | {
+      readonly kind: "vfs-staged";
+      readonly resource: "file" | "directory";
+      readonly kernelFd: number;
+    }
   | { readonly kind: "pipe"; readonly reservation: PipeReservation }
   | {
       readonly kind: "pty";
@@ -367,11 +372,26 @@ export function joinSpawnResources(
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown[] {
   const entries = attachment?.entries;
-  if (entries !== undefined && (!Array.isArray(entries) || entries.length !== committed.length))
+  let attachedCount = 0;
+  for (let index = 0; index < committed.length; index++) {
+    if (committed[index]!.kind !== "vfs-staged") attachedCount++;
+  }
+  if (entries !== undefined && (!Array.isArray(entries) || entries.length !== attachedCount))
     throw malformed("malformed launch attachment: entry count");
   const tokens: unknown[] = [];
-  for (let index = 0; index < committed.length; index++)
-    tokens.push(joinResource(committed[index]!, entries?.[index] ?? null, bind));
+  let entryIndex = 0;
+  for (let index = 0; index < committed.length; index++) {
+    const resource = committed[index]!;
+    if (resource.kind === "vfs-staged") {
+      tokens.push({
+        kind: "filesystem",
+        resource: resource.resource,
+        kernelFd: resource.kernelFd,
+      });
+      continue;
+    }
+    tokens.push(joinResource(resource, entries?.[entryIndex++] ?? null, bind));
+  }
   return tokens;
 }
 
@@ -385,7 +405,7 @@ function requireEntry<K extends AttachmentEntry["kind"]>(
 }
 
 function joinResource(
-  resource: CommittedResource,
+  resource: Exclude<CommittedResource, { readonly kind: "vfs-staged" }>,
   entry: AttachmentEntry | null,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown {

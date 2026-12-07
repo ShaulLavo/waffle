@@ -1,4 +1,5 @@
-import type { CallerContext } from "../../vfs/types.js";
+import { RIGHTS_ALL, RIGHTS_SET_MODE } from "../../core/rights.js";
+import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
   StageFileAction,
@@ -236,7 +237,7 @@ export async function serveSpawn(
   }
   let transport: WorkerProcessTransport;
   try {
-    transport = commit(image, prepared, cloned);
+    transport = commit(image, prepared, cloned, staged);
   } catch (error) {
     await rollback(
       prepared,
@@ -407,6 +408,8 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     // One SPAWN_FDS carries at most this many: refused before anything reaches the kernel.
     if (retained.kernelFds.length > MAX_SPAWN_FDS)
       throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit");
+    if (request.stagePreopens && request.stagePreopens.length > MAX_SPAWN_FDS)
+      throw fail(ProcessErrno.TOOBIG, "too many staged preopens");
   } catch (error) {
     for (const held of retained.reservations) held.pipe.release(held.reservation);
     root.pipes.collectProcess(pid);
@@ -510,14 +513,22 @@ function reserveChildEnd(
   return reservation;
 }
 
+/** WASI rights granted to implicit runtime-managed preopens (unless explicitly 0n). */
+const STAGED_PREOPEN_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE;
+
 /** Turn C: recheck, then publish. After the reservation nothing here can fail. */
 function commit(
   image: OwnerImage,
   prepared: Prepared,
   cloned: number[] | undefined,
+  staged: StageContextResult | undefined,
 ): WorkerProcessTransport {
   checkSource(image);
   const existing = joinedJob(image, prepared.request.job);
+  const stagePreopens = prepared.stagePreopens;
+  if (staged && stagePreopens?.length && staged.preopenFds.length !== stagePreopens.length) {
+    throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
+  }
   const reserved = reserveDirectorySpawn(
     image.handle,
     prepared.pid,
@@ -529,6 +540,7 @@ function commit(
     prepared.processKind,
   );
   const resources: unknown[] = prepared.resources.slice();
+  const bindings: WorkerDescriptorBinding[] = prepared.bindings.slice();
   if (cloned) {
     for (let index = 0; index < prepared.kernelResources.length; index++) {
       const at = prepared.kernelResources[index]!;
@@ -536,11 +548,27 @@ function commit(
       resources[at] = { ...file, kernelFd: cloned[index]! };
     }
   }
+  if (staged && stagePreopens?.length) {
+    for (let index = 0; index < stagePreopens.length; index++) {
+      const spec = stagePreopens[index]!;
+      const fd = staged.preopenFds[index]!;
+      const reference = resources.length;
+      const rights = spec.rights === 0n ? 0n : STAGED_PREOPEN_RIGHTS;
+      resources.push({ kind: "vfs-staged", resource: "directory", kernelFd: fd });
+      bindings.push({
+        fd,
+        reference,
+        rightsBase: rights,
+        rightsInheriting: rights,
+        preopen: spec.path,
+      });
+    }
+  }
   const transport: WorkerProcessTransport = {
     ...reserved,
     generation: 1,
     identity: image.root.identity,
-    bindings: prepared.bindings,
+    bindings,
     resources,
     cwd: prepared.cwd,
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
@@ -688,12 +716,122 @@ function checkedEnv(value: unknown): Record<string, string> {
   );
 }
 
+const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn;
+
+function checkedStageFd(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_WIRE_FD)
+    throw malformed();
+  return value;
+}
+
+function checkedOptionalBool(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw malformed();
+  return value;
+}
+
+function checkedOptionalStageRights(value: unknown): bigint | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "bigint" || value < 0n || value > MAX_STAGE_RIGHTS) throw malformed();
+  return value;
+}
+
+function checkedOpenOptions(value: unknown): OpenOptions {
+  if (!value || typeof value !== "object") throw malformed();
+  const raw = value as OpenOptions;
+  if (
+    raw.access !== "read" &&
+    raw.access !== "write" &&
+    raw.access !== "readwrite" &&
+    raw.access !== "search"
+  )
+    throw malformed();
+  const mode = raw.mode;
+  if (mode !== undefined && (!Number.isInteger(mode) || mode < 0 || mode > 0xffff))
+    throw malformed();
+  const create = checkedOptionalBool(raw.create);
+  const exclusive = checkedOptionalBool(raw.exclusive);
+  const truncate = checkedOptionalBool(raw.truncate);
+  const append = checkedOptionalBool(raw.append);
+  const sync = checkedOptionalBool(raw.sync);
+  const noFollow = checkedOptionalBool(raw.noFollow);
+  const directory = checkedOptionalBool(raw.directory);
+  return {
+    access: raw.access,
+    ...(create === undefined ? {} : { create }),
+    ...(exclusive === undefined ? {} : { exclusive }),
+    ...(truncate === undefined ? {} : { truncate }),
+    ...(append === undefined ? {} : { append }),
+    ...(sync === undefined ? {} : { sync }),
+    ...(noFollow === undefined ? {} : { noFollow }),
+    ...(directory === undefined ? {} : { directory }),
+    ...(mode === undefined ? {} : { mode }),
+  };
+}
+
+function checkedStageAction(value: unknown): StageFileAction {
+  if (!value || typeof value !== "object") throw malformed();
+  const action = value as StageFileAction;
+  switch (action.kind) {
+    case "open": {
+      if (typeof action.cloexec !== "boolean" || typeof action.nonBlock !== "boolean")
+        throw malformed();
+      const rights = checkedOptionalStageRights(action.rights);
+      return {
+        kind: "open",
+        targetFd: checkedStageFd(action.targetFd),
+        path: checkedString(action.path),
+        options: checkedOpenOptions(action.options),
+        cloexec: action.cloexec,
+        nonBlock: action.nonBlock,
+        ...(rights === undefined ? {} : { rights }),
+      };
+    }
+    case "close":
+      return { kind: "close", fd: checkedStageFd(action.fd) };
+    case "dup2":
+      return {
+        kind: "dup2",
+        oldFd: checkedStageFd(action.oldFd),
+        newFd: checkedStageFd(action.newFd),
+      };
+    case "chdir":
+      return { kind: "chdir", path: checkedString(action.path) };
+    case "fchdir":
+      return { kind: "fchdir", fd: checkedStageFd(action.fd) };
+    case "closefrom":
+      return { kind: "closefrom", lowFd: checkedStageFd(action.lowFd) };
+    default:
+      throw malformed();
+  }
+}
+
+function checkedStagePreopen(value: unknown): StagePreopenSpec {
+  if (!value || typeof value !== "object") throw malformed();
+  const spec = value as StagePreopenSpec;
+  const minFd = spec.minFd === undefined ? undefined : checkedStageFd(spec.minFd);
+  const rights = checkedOptionalStageRights(spec.rights);
+  return {
+    path: checkedString(spec.path),
+    ...(minFd === undefined ? {} : { minFd }),
+    ...(rights === undefined ? {} : { rights }),
+  };
+}
+
 /** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */
 function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const request = raw as OwnerSpawnRequest;
   if (!request || typeof request !== "object" || typeof request.executable !== "string")
     throw malformed();
   const resources = copiedArray(request.resources, checkedResource);
+  const stageActions =
+    request.stageActions === undefined
+      ? undefined
+      : copiedArray(request.stageActions, checkedStageAction);
+  const stagePreopens =
+    request.stagePreopens === undefined
+      ? undefined
+      : copiedArray(request.stagePreopens, checkedStagePreopen);
   return {
     executable: request.executable,
     ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
@@ -708,5 +846,7 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
     launchData: request.launchData === true,
+    ...(stageActions === undefined ? {} : { stageActions }),
+    ...(stagePreopens === undefined ? {} : { stagePreopens }),
   };
 }
