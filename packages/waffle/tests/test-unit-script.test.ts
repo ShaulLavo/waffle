@@ -14,6 +14,7 @@ import {
   buildUnitTestArgs,
   defaultUnitParallelism,
   hasPositionalArg,
+  parallelChildEnv,
 } from "../scripts/test-unit.ts";
 import {
   CommandCleanupError,
@@ -579,4 +580,16 @@ test("fixture harness retains scratch on failure when running under a nested own
   }
   if (bodyFailed) throw bodyError;
   if (cleanupError) throw cleanupError;
+});
+
+test("parallelChildEnv defaults NO_COLOR=1 for parallel runs unless color is already configured", () => {
+  expect(parallelChildEnv(["test", "./tests", "--parallel=4"], {})).toEqual({ NO_COLOR: "1" });
+  expect(parallelChildEnv(["test", "./tests", "--parallel"], {})).toEqual({ NO_COLOR: "1" });
+  expect(parallelChildEnv(["test", "./tests/foo.test.ts"], {})).toEqual({});
+  expect(parallelChildEnv(["test", "./tests", "--parallel=4"], { FORCE_COLOR: "1" })).toEqual({
+    FORCE_COLOR: "1",
+  });
+  expect(parallelChildEnv(["test", "./tests", "--parallel=4"], { NO_COLOR: "" })).toEqual({
+    NO_COLOR: "",
+  });
 });

@@ -3,7 +3,12 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { retireCommandGroup } from "../scripts/owned-command.ts";
+import {
+  CommandCleanupError,
+  confirmsRetirement,
+  retireCommandGroup,
+  startOwned,
+} from "../scripts/owned-command.ts";
 import productionKnipConfig, {
   buildProductionKnipConfig,
   runProductionKnip,
@@ -15,6 +20,39 @@ import {
   type ReachReport,
 } from "../tooling/owners/reach.ts";
 
+/** Awaits every promise before rethrowing the first failure so siblings retire before cleanup. */
+async function settledAll<T extends readonly Promise<unknown>[]>(
+  promises: T,
+): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  const values: unknown[] = [];
+  let firstError: unknown;
+  let failed = false;
+  for (const item of results) {
+    if (item.status === "rejected") {
+      if (!failed) {
+        failed = true;
+        firstError = item.reason;
+      }
+      continue;
+    }
+    values.push(item.value);
+  }
+  if (failed) throw firstError;
+  return values as { [K in keyof T]: Awaited<T[K]> };
+}
+
+async function expectRejects(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as Error).message).toMatch(pattern);
+}
+
 async function withTempFixture<T>(
   files: Record<string, string>,
   run: (root: string, manifestPath: string) => Promise<T> | T,
@@ -22,6 +60,7 @@ async function withTempFixture<T>(
   const root = mkdtempSync(
     join(process.env.WAFFLE_SCRATCH_ROOT ?? tmpdir(), "waffle-owners-reach-"),
   );
+  let cleanupError: CommandCleanupError | undefined;
   try {
     for (const [relPath, content] of Object.entries(files)) {
       const fullPath = join(root, relPath);
@@ -29,8 +68,18 @@ async function withTempFixture<T>(
       writeFileSync(fullPath, content, "utf8");
     }
     return await run(root, join(root, "package.json"));
+  } catch (error) {
+    if (error instanceof CommandCleanupError) cleanupError = error;
+    throw error;
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    if (cleanupError || !confirmsRetirement()) {
+      console.error(
+        `Retained owners-reach fixture scratch: ${root}`,
+        cleanupError ?? "nested owner",
+      );
+    } else {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 
@@ -232,29 +281,33 @@ async function assertKnipFixture(root: string, manifestPath: string): Promise<vo
 
   const livePath = join(root, "core/live.ts");
   const beforeLive = readFileSync(livePath, "utf8");
-  await expect(runProductionKnip({ manifestPath, extraArgs: ["--fix"] })).rejects.toThrow(
+  await expectRejects(
+    runProductionKnip({ manifestPath, extraArgs: ["--fix"] }),
     /disallowed or mutating option/,
   );
-  await expect(
+  await expectRejects(
     runProductionKnip({ manifestPath, extraArgs: ["--allow-remove-files"] }),
-  ).rejects.toThrow(/disallowed or mutating option/);
-  await expect(
-    runProductionKnip({ manifestPath, extraArgs: ["--reporter", "./custom.ts"] }),
-  ).rejects.toThrow(/disallowed reporter/);
-  await expect(
-    runProductionKnip({ manifestPath, extraArgs: ["--reporter=./custom.ts"] }),
-  ).rejects.toThrow(/disallowed reporter/);
-
-  const cliFix = Bun.spawnSync(
-    [process.execPath, "run", "report:unused:production", "--manifest", manifestPath, "--fix"],
-    { cwd: packageRoot, stdout: "pipe", stderr: "pipe" },
+    /disallowed or mutating option/,
   );
+  await expectRejects(
+    runProductionKnip({ manifestPath, extraArgs: ["--reporter", "./custom.ts"] }),
+    /disallowed reporter/,
+  );
+  await expectRejects(
+    runProductionKnip({ manifestPath, extraArgs: ["--reporter=./custom.ts"] }),
+    /disallowed reporter/,
+  );
+
+  const cliFix = await startOwned(
+    [process.execPath, "run", "report:unused:production", "--manifest", manifestPath, "--fix"],
+    { cwd: packageRoot, output: "pipe", timeoutMs: SUBPROCESS_HANG_CAP_MS },
+  ).result;
   expect(cliFix.exitCode).not.toBe(0);
-  expect(cliFix.stderr.toString()).toContain("disallowed or mutating option");
+  expect(cliFix.stderr).toContain("disallowed or mutating option");
   expect(readFileSync(livePath, "utf8")).toBe(beforeLive);
 }
 
-function assertReachFixture(manifestPath: string): void {
+async function assertReachFixture(manifestPath: string): Promise<void> {
   const full = analyzeReachability({ manifestPath });
   expect(full.exportRoots).toEqual(["core/anon.ts", "index.ts"]);
   expect(full.workerEntries).toEqual(["browser/bg-worker.ts"]);
@@ -325,19 +378,21 @@ function assertReachFixture(manifestPath: string): void {
   expect(summaryText).toContain("testOnlyFn");
   expect(summaryText).toContain("unreferencedFn");
 
-  const fullCli = JSON.parse(
-    execFileSync(process.execPath, ["run", "report:reach", "--manifest", manifestPath, "--json"], {
+  const [fullRan, filteredRan] = await settledAll([
+    startOwned([process.execPath, "run", "report:reach", "--manifest", manifestPath, "--json"], {
       cwd: packageRoot,
-      encoding: "utf8",
-    }),
-  ) as ReachReport;
-  const filteredCli = JSON.parse(
-    execFileSync(
-      process.execPath,
-      ["run", "report:reach", "--manifest", manifestPath, "group/", "--json"],
-      { cwd: packageRoot, encoding: "utf8" },
-    ),
-  ) as ReachReport;
+      output: "pipe",
+      timeoutMs: SUBPROCESS_HANG_CAP_MS,
+    }).result,
+    startOwned(
+      [process.execPath, "run", "report:reach", "--manifest", manifestPath, "group/", "--json"],
+      { cwd: packageRoot, output: "pipe", timeoutMs: SUBPROCESS_HANG_CAP_MS },
+    ).result,
+  ] as const);
+  expect(fullRan.exitCode, fullRan.stderr).toBe(0);
+  expect(filteredRan.exitCode, filteredRan.stderr).toBe(0);
+  const fullCli = JSON.parse(fullRan.stdout) as ReachReport;
+  const filteredCli = JSON.parse(filteredRan.stdout) as ReachReport;
   expect(filteredCli.unreachableFiles).toEqual(
     fullCli.unreachableFiles.filter((file) => file.startsWith("group/")),
   );
@@ -461,7 +516,7 @@ async function assertInterruptedKnipCleansStage(signal: "SIGINT" | "SIGTERM"): P
 const SUBPROCESS_HANG_CAP_MS = 120_000;
 
 describe("production reachability discovery reports", () => {
-  test(
+  test.concurrent(
     "knip-production constrains Knip to resolved roots, rejects mutating flags and runs cleanly",
     async () => {
       const entries = productionKnipConfig.entry;
@@ -472,14 +527,18 @@ describe("production reachability discovery reports", () => {
       expect(entries.some((entry) => entry.startsWith("tests/"))).toBe(false);
       expect(entries.some((entry) => entry.startsWith("tooling/"))).toBe(false);
 
-      await withTempFixture(syntheticReachFiles(), (root, manifestPath) =>
-        assertKnipFixture(root, manifestPath),
-      );
-
-      const realOutput = execFileSync(process.execPath, ["run", "report:unused:production"], {
-        cwd: packageRoot,
-        encoding: "utf8",
-      });
+      const [, realRan] = await settledAll([
+        withTempFixture(syntheticReachFiles(), (root, manifestPath) =>
+          assertKnipFixture(root, manifestPath),
+        ),
+        startOwned([process.execPath, "run", "report:unused:production"], {
+          cwd: packageRoot,
+          output: "pipe",
+          timeoutMs: SUBPROCESS_HANG_CAP_MS,
+        }).result,
+      ] as const);
+      expect(realRan.exitCode, realRan.stderr).toBe(0);
+      const realOutput = realRan.stdout;
       expect(realOutput).toMatch(/Unused (files|exports|exported types)/);
       expect(realOutput).not.toContain("tests/");
       expect(realOutput).not.toContain("tooling/");
@@ -487,16 +546,18 @@ describe("production reachability discovery reports", () => {
     { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
-  test(
+  test.concurrent(
     "knip-production removes its staged directory on SIGTERM and SIGINT",
     async () => {
-      await assertInterruptedKnipCleansStage("SIGTERM");
-      await assertInterruptedKnipCleansStage("SIGINT");
+      await settledAll([
+        assertInterruptedKnipCleansStage("SIGTERM"),
+        assertInterruptedKnipCleansStage("SIGINT"),
+      ] as const);
     },
     { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
-  test(
+  test.concurrent(
     "reach.ts classifies files, initializers, heritage implements, overloads, defaults and preserves liveness under filters",
     async () => {
       const files = syntheticReachFiles();
@@ -507,7 +568,7 @@ describe("production reachability discovery reports", () => {
     { timeout: SUBPROCESS_HANG_CAP_MS },
   );
 
-  test("productionFiles keeps production target subdirectories and prunes only generated roots", async () => {
+  test.concurrent("productionFiles keeps production target subdirectories and prunes only generated roots", async () => {
     await withTempFixture(
       {
         "group/target/transport.ts": "export const transport = 1;\n",
@@ -523,15 +584,15 @@ describe("production reachability discovery reports", () => {
     );
   });
 
-  test(
+  test.concurrent(
     "report:reach runs cleanly on the real package and tracks inherited interface dispatch",
-    () => {
-      const stdout = execFileSync(
-        process.execPath,
-        ["run", "report:reach", "group/", "browser/preview1-socket.ts", "--json"],
-        { cwd: packageRoot, encoding: "utf8" },
-      );
-      const report = JSON.parse(stdout) as ReachReport;
+    async () => {
+      const ran = await startOwned(
+        [process.execPath, "run", "report:reach", "group/", "browser/preview1-socket.ts", "--json"],
+        { cwd: packageRoot, output: "pipe", timeoutMs: SUBPROCESS_HANG_CAP_MS },
+      ).result;
+      expect(ran.exitCode, ran.stderr).toBe(0);
+      const report = JSON.parse(ran.stdout) as ReachReport;
       expect(report.filters).toEqual(["group/", "browser/preview1-socket.ts"]);
       expect(report.exportRoots).toContain("index.ts");
       expect(report.workerEntries).toContain("browser/opfs-io-worker.ts");

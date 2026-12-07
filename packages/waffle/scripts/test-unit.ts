@@ -168,6 +168,18 @@ export function buildUnitTestArgs(
   return { bunArgs: ["test"].concat(args) };
 }
 
+export function parallelChildEnv(
+  bunArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  // Bun 1.4.4's `--parallel` coordinator injects `FORCE_COLOR=1` into worker environments when
+  // stdout is a TTY, causing ANSI escapes inside captured subprocess output (`bun pm pack`,
+  // `console.error`). Setting `NO_COLOR=1` keeps interactive TTY runs identical to piped/CI runs.
+  const parallel = bunArgs.some((arg) => arg === "--parallel" || arg.startsWith("--parallel="));
+  if (!parallel || env.NO_COLOR !== undefined || env.FORCE_COLOR !== undefined) return env;
+  return { ...env, NO_COLOR: "1" };
+}
+
 /** Runs `bun test` as a transparent child in the caller's process group, forwarding signals. */
 export async function runUnitTests(
   args: readonly string[],
@@ -179,7 +191,7 @@ export async function runUnitTests(
   if (timingsDir !== undefined) mkdirSync(timingsDir, { recursive: true });
   const child = Bun.spawn([process.execPath].concat(bunArgs), {
     cwd: root,
-    env,
+    env: parallelChildEnv(bunArgs, env),
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",

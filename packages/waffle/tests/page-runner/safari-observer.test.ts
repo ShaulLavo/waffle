@@ -17,6 +17,21 @@ import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { record } from "../../testing/page-runner/protocol.js";
 
 const bootstrapURL = "https://owned.test/_waffle_observation_bootstrap?token=unique";
+
+/**
+ * Awaits a promise that must reject without using `expect(p).rejects`, which Bun 1.4.4
+ * serializes across `test.concurrent` cases.
+ */
+async function expectRejects(promise: Promise<unknown>, pattern?: string): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  if (pattern !== undefined) expect((caught as Error).message).toContain(pattern);
+}
 function fixture(
   options: {
     console?: boolean;
@@ -547,18 +562,41 @@ for (const method of [
   "Worker.disable",
   "Page.disable",
 ]) {
-  test(`missing outer ${method} reply prevents successful completion`, async () => {
+  test.concurrent(`missing outer ${method} reply prevents successful completion`, async () => {
     const f = fixture({ omitOuter: method });
     if (method.endsWith(".disable")) {
       const ledger = await f.observer.attach();
-      await expect(ledger.stop()).rejects.toThrow("timed out");
+      await expectRejects(ledger.stop(), "timed out");
     } else {
-      await expect(f.observer.attach()).rejects.toThrow();
-      await expect(f.observer.close()).rejects.toThrow();
+      await expectRejects(f.observer.attach());
+      await expectRejects(f.observer.close());
     }
     expect(await f.consumers.join(100)).toBe(true);
   });
 }
+
+test.concurrent("worker Console missing reply is finite and owned through cleanup", async () => {
+  const f = fixture({ console: true, noWorkers: true, holdWorkerReply: true });
+  const ledger = await f.observer.attach();
+  f.event("Worker.workerCreated", { workerId: "silent", url: "https://owned.test/silent.js" });
+  await expectRejects(ledger.stop(), "timed out");
+  expect(ledger.console().loss).toContain("timed out");
+  expect(await f.consumers.join(100)).toBe(true);
+});
+
+test.concurrent("worker forwarding outer reply is owned even after worker and page-inner replies", async () => {
+  const f = fixture({ console: true, noWorkers: true, omitOuter: "Worker.sendMessageToWorker" });
+  const ledger = await f.observer.attach();
+  f.event("Worker.workerCreated", {
+    workerId: "missing-outer",
+    url: "https://owned.test/outer.js",
+  });
+  expect(ledger.console().workers[0]?.forwarded).toBeGreaterThan(0);
+  expect(ledger.console().workers[0]?.replied).toBeGreaterThan(0);
+  expect(ledger.console().workers[0]?.forwardingOuter).toBeUndefined();
+  await expectRejects(ledger.stop(), "timed out");
+  expect(await f.consumers.join(100)).toBe(true);
+});
 
 test("outer refusal after the inner answer still fails command completion", async () => {
   const f = fixture({ rejectOuter: "Network.disable" });
@@ -822,14 +860,6 @@ test("worker Console refusal cannot produce empty covered success", async () => 
   await expect(ledger.stop()).rejects.toThrow();
 });
 
-test("worker Console missing reply is finite and owned through cleanup", async () => {
-  const f = fixture({ console: true, noWorkers: true, holdWorkerReply: true });
-  const ledger = await f.observer.attach();
-  f.event("Worker.workerCreated", { workerId: "silent", url: "https://owned.test/silent.js" });
-  await expect(ledger.stop()).rejects.toThrow("timed out");
-  expect(ledger.console().loss).toContain("timed out");
-  expect(await f.consumers.join(100)).toBe(true);
-});
 test("unknown worker console envelopes are rejected", async () => {
   const f = fixture({ console: true, noWorkers: true });
   const ledger = await f.observer.attach();
@@ -865,18 +895,5 @@ test("worker reply on the page route cannot acknowledge worker Console", async (
   expect((await ledger.failure).message).toContain("Unowned Inspector reply route");
   expect(ledger.console().workers[0]?.replied).toBeUndefined();
   await expect(ledger.stop()).rejects.toThrow();
-  expect(await f.consumers.join(100)).toBe(true);
-});
-test("worker forwarding outer reply is owned even after worker and page-inner replies", async () => {
-  const f = fixture({ console: true, noWorkers: true, omitOuter: "Worker.sendMessageToWorker" });
-  const ledger = await f.observer.attach();
-  f.event("Worker.workerCreated", {
-    workerId: "missing-outer",
-    url: "https://owned.test/outer.js",
-  });
-  expect(ledger.console().workers[0]?.forwarded).toBeGreaterThan(0);
-  expect(ledger.console().workers[0]?.replied).toBeGreaterThan(0);
-  expect(ledger.console().workers[0]?.forwardingOuter).toBeUndefined();
-  await expect(ledger.stop()).rejects.toThrow("timed out");
   expect(await f.consumers.join(100)).toBe(true);
 });

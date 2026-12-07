@@ -27,17 +27,50 @@ import {
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
 import { holdMemberLifetime } from "../group/member.js";
-import { holdLifetimeArm, LifetimeAnchors } from "../core/lifetime.js";
+import {
+  holdLifetimeArm,
+  LifetimeAnchors,
+  RECHECK_MS,
+  useLifetimeRecheckClock,
+  type LifetimeRecheckClock,
+} from "../core/lifetime.js";
 import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
 import { FakeLocks } from "./fixtures/fake-locks.js";
 
 // Plan group-futex-retirement, gap 1. Bun has no Web Locks, so these tests install an in-memory
 // lock manager and check the owner's bookkeeping and its exit proof; the browser regression
 // tests (tests/running-member-reuse-browser-runner.ts) check real threads and a real guest.
+class FakeRecheckClock implements LifetimeRecheckClock {
+  private readonly timers = new Set<() => Promise<void>>();
+  readonly delays: number[] = [];
+
+  get pending(): number {
+    return this.timers.size;
+  }
+
+  schedule(run: () => Promise<void>, ms: number): () => void {
+    this.delays.push(ms);
+    this.timers.add(run);
+    return () => {
+      this.timers.delete(run);
+    };
+  }
+
+  async tick(): Promise<void> {
+    const due = Array.from(this.timers);
+    this.timers.clear();
+    await Promise.all(due.map((run) => run()));
+  }
+}
+
 let locks: FakeLocks;
+let recheckClock: FakeRecheckClock;
+let restoreRecheckClock: (() => void) | undefined;
 beforeEach(() => {
   locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
+  recheckClock = new FakeRecheckClock();
+  restoreRecheckClock = useLifetimeRecheckClock(locks, recheckClock);
 });
 /**
  * Exit waits the owner started in this case. Each one re-checks its proof every `RECHECK_MS` until
@@ -65,19 +98,29 @@ const pendingExitWaits = () => Array.from(exitWaits).filter((wait) => !Reflect.g
 /** Every other client exits, as at the end of a case, and each exit wait this case started ends. */
 async function settleExitWaits(): Promise<void> {
   locks.exitOthers();
-  await until(() => !pendingExitWaits().length, "every exit wait in this case ends");
+  await until(async () => {
+    if (pendingExitWaits().length && recheckClock.pending) await recheckClock.tick();
+    return !pendingExitWaits().length;
+  }, "every exit wait in this case ends");
+  expect(recheckClock.pending).toBe(0);
   exitWaits.clear();
 }
 
 afterEach(async () => {
   await settleExitWaits();
+  restoreRecheckClock?.();
+  restoreRecheckClock = undefined;
   Reflect.deleteProperty(globalThis.navigator, "locks");
 });
 
 /** Settles microtasks and timers until `done`; the cap only catches a hang. */
-async function until(done: () => boolean, what: string, capMs = 8_000): Promise<void> {
+async function until(
+  done: () => boolean | Promise<boolean>,
+  what: string,
+  capMs = 8_000,
+): Promise<void> {
   const cap = Date.now() + capMs;
-  while (!done()) {
+  while (!(await done())) {
     if (Date.now() > cap) throw new Error(`timed out waiting until ${what}`);
     await Bun.sleep(1);
   }
@@ -85,8 +128,8 @@ async function until(done: () => boolean, what: string, capMs = 8_000): Promise<
 
 /** Lets the owner act on a hint. */
 const settle = () => Bun.sleep(50);
-/** Longer than the owner's backstop re-check (2 s), so it re-read the proof at least once. */
-const rechecks = () => Bun.sleep(2_200);
+/** Fires every scheduled backstop re-check and waits for each proof query to complete. */
+const rechecks = () => recheckClock.tick();
 // Several cases wait out the backstop; these are hang caps, not durations.
 setDefaultTimeout(20_000);
 
@@ -338,6 +381,7 @@ test("a guest that steals the exit lock from a running member cannot free its pa
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   // The backstop proves the real exit, though no hint follows it.
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the busy member's real exit is proven");
   expect(op(keeper.lease, GroupOp.GROW, 2)[0]).toBe(page!);
   await retire(keeper);
@@ -362,10 +406,12 @@ test("a guest that keeps the exit lock delays a member's reuse but never causes 
   // The busy member's thread exits while the guest still holds its exit lock: no hint, but
   // the backstop re-reads the proof.
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 1, "the exited member is proven by the backstop");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(busyPage!);
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(alivePage);
   locks.exit(alive.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other member's real exit is proven");
   await retire(keeper);
   end();
@@ -385,6 +431,7 @@ test("one stolen anchor leaves the other to prove the exit", async () => {
   await settle();
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other anchor proves the exit");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
@@ -457,6 +504,7 @@ test("before the client id report, any queued request delays the proof", async (
   await Bun.sleep(150);
   expect(exiting(owner)).toBe(1);
   withdraw.abort();
+  await rechecks();
   await until(() => exiting(owner) === 0, "the exit is proven once the queues drain");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
@@ -687,6 +735,7 @@ test("a proof checks only anchors held both before and after its snapshot", asyn
   expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the other anchor proves the real exit");
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   await retire(keeper);
@@ -743,20 +792,24 @@ test("repeated forged hints keep the owner's lock state and checks bounded", asy
   await settle();
   // The owner holds or requests at most its two anchors and the exit lock per member.
   expect(locks.entries("page")).toBeLessThanOrEqual(page);
+  expect(recheckClock.pending).toBe(1);
+  expect(recheckClock.delays.every((ms) => ms === RECHECK_MS)).toBe(true);
   await rechecks();
   // One check for the first grant, which the owner then keeps until the next steal, and one
-  // backstop timer however many hints came. Each check is one query, and the window since the
-  // stop is longer than the backstop, so the backstop ran.
+  // backstop timer however many hints came. Each check is one query, and one backstop tick ran.
   expect(locks.queries - queries).toBeGreaterThanOrEqual(2);
   expect(locks.queries - queries).toBeLessThanOrEqual(3);
+  expect(recheckClock.pending).toBe(1);
   expect(exiting(owner)).toBe(1);
   locks.exit(busy.agent);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the real exit is proven");
   await retire(keeper);
   end();
   // The leader never ran, so its own proof needs one query.
   await until(() => owner.snapshot().ended && exiting(owner) === 0, "the leader is proven");
   const done = locks.queries;
+  expect(recheckClock.pending).toBe(0);
   await rechecks();
   expect(locks.queries).toBe(done);
   expect(locks.entries("page")).toBe(0);
@@ -791,6 +844,10 @@ test("a rejected proof query is retried by the backstop", async () => {
   stop(busy.lease);
   locks.exit(busy.agent);
   locks.queryFailures = 1;
+  await rechecks();
+  expect(exiting(owner)).toBe(1);
+  expect(owner.snapshot().exitFailures).toBe(0);
+  await rechecks();
   await until(() => exiting(owner) === 0, "the second backstop check proves the exit", 12_000);
   expect(owner.snapshot()).toMatchObject({ exitFailures: 0, quarantinedBytes: 0 });
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
@@ -810,13 +867,14 @@ test("proof queries that keep failing count the exit unprovable and keep its pag
   // Only the backstop checks, one query each; the exit counts on exactly the third rejection.
   const queries = locks.queries;
   for (const rejected of [1, 2]) {
-    await until(() => locks.queries - queries === rejected, `rejection ${rejected}`, 6_000);
-    await settle();
+    await rechecks();
+    expect(locks.queries - queries).toBe(rejected);
     expect(owner.snapshot().exitFailures).toBe(0);
   }
-  await until(() => locks.queries - queries === 3, "the third rejection", 6_000);
-  await settle();
+  await rechecks();
+  expect(locks.queries - queries).toBe(3);
   expect(owner.snapshot().exitFailures).toBe(1);
+  expect(recheckClock.pending).toBe(0);
   locks.queryFailures = 0;
   await rechecks();
   expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
@@ -1151,14 +1209,18 @@ function keepExitLock(anchors: LifetimeAnchors): void {
 test("a live Worker's wait reads no proof until its stop is requested", async () => {
   const { anchors, outcome } = await longLived();
   const queries = locks.queries;
+  expect(recheckClock.pending).toBe(0);
   await rechecks();
   expect(locks.queries).toBe(queries);
 
   keepExitLock(anchors);
   locks.exit("worker");
   anchors.expectExit();
+  expect(recheckClock.pending).toBe(1);
+  await rechecks();
   await until(() => outcome.exited !== undefined, "the backstop proves the exit");
   expect(outcome.exited).toBe(true);
+  expect(recheckClock.pending).toBe(0);
 });
 
 test("a grant whose check finds the Worker still live keeps re-reading the proof", async () => {
@@ -1167,12 +1229,27 @@ test("a grant whose check finds the Worker still live keeps re-reading the proof
   await locks.as("guest", () => locks.request(anchors.arm.exit, { steal: true }, () => {}));
   await until(() => locks.holder(anchors.arm.exit) === "page", "the page holds the exit lock");
   const queries = locks.queries;
+  expect(recheckClock.pending).toBe(1);
   await rechecks();
   expect(locks.queries).toBeGreaterThan(queries);
   expect(outcome.exited).toBeUndefined();
 
   // The page keeps the exit lock, so the Worker's later exit sends no grant.
   locks.exit("worker");
+  await rechecks();
   await until(() => outcome.exited !== undefined, "the backstop proves the exit");
+  expect(outcome.exited).toBe(true);
+  expect(recheckClock.pending).toBe(0);
+});
+
+test("the production RECHECK_MS backstop timer proves an exit without a grant", async () => {
+  restoreRecheckClock?.();
+  restoreRecheckClock = undefined;
+  expect(RECHECK_MS).toBe(2000);
+  const { anchors, outcome } = await longLived();
+  keepExitLock(anchors);
+  locks.exit("worker");
+  anchors.expectExit();
+  await until(() => outcome.exited !== undefined, "the real backstop timer proves the exit");
   expect(outcome.exited).toBe(true);
 });

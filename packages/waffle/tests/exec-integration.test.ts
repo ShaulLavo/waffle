@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
 import { runExecIntegration, type ExecIntegrationMode } from "./fixtures/exec-integration.js";
 import { installExecNodeWorkers } from "./fixtures/exec-node-host.js";
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
 
 useGlobalWorkerRestore();
@@ -46,6 +46,7 @@ test(
       join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-exec-node-"),
     );
     const root = resolve(import.meta.dir, "..");
+    const budget = new SubprocessBudget("exec-integration.test.ts", testCap(modes.length));
     try {
       const build = await Bun.build({
         entrypoints: [
@@ -77,18 +78,35 @@ test(
       });
       if (!build.success)
         throw new AggregateError(build.logs, "prepared exec fixture build failed");
+      const controlPath = join(scratch, "exec-node-control.mjs");
+      const workerHref = pathToFileURL(join(scratch, "exec-node-worker.mjs")).href;
+      const results = new Map<
+        ExecIntegrationMode,
+        { stdout: string; stderr: string; exitCode: number }
+      >();
+      let next = 0;
+      let failed = false;
+      const runWorker = async () => {
+        while (!failed && next < modes.length) {
+          const mode = modes[next++]!;
+          try {
+            const ran = await budget.run(["node", controlPath, mode, workerHref], {
+              limitMs: CHILD_LIMIT_MS,
+            });
+            results.set(mode, ran);
+          } catch (error) {
+            failed = true;
+            throw error;
+          }
+        }
+      };
+      const settled = await Promise.allSettled(Array.from({ length: 5 }, () => runWorker()));
+      const rejected = settled.find((item) => item.status === "rejected");
+      if (rejected?.status === "rejected") throw rejected.reason;
       for (const mode of modes) {
-        const result = spawnSync(
-          "node",
-          [
-            join(scratch, "exec-node-control.mjs"),
-            mode,
-            pathToFileURL(join(scratch, "exec-node-worker.mjs")).href,
-          ],
-          { encoding: "utf8", timeout: CHILD_LIMIT_MS },
-        );
+        const result = results.get(mode)!;
         expect(result.stderr).toBe("");
-        expect(result.status).toBe(0);
+        expect(result.exitCode).toBe(0);
         console.log(result.stdout.trim());
         expect(JSON.parse(result.stdout).result).toMatchObject({
           kind: "exited",
@@ -96,7 +114,7 @@ test(
         });
       }
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      await budget.removeScratch(scratch);
     }
   },
   testCap(modes.length),
