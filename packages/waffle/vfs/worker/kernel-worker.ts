@@ -1,7 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
-import { TtyTableView } from "../../proc/tty/table.js";
+import { setTtyTableBootTime, TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -156,6 +156,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
+  private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
@@ -429,9 +430,12 @@ export class VfsKernelWorkerHost {
       case "fenceSpawnLane":
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
-        if (req.buffer && !this.processTable.isRetired(req.pid))
+        if (req.buffer && !this.processTable.isRetired(req.pid)) {
+          setTtyTableBootTime(req.buffer, this.devfsBootTimeNs);
           this.ttyTables.set(req.pid, new TtyTableView(req.buffer));
-        else this.ttyTables.delete(req.pid);
+        } else {
+          this.ttyTables.delete(req.pid);
+        }
         return { response: { id: req.id, ok: true } };
       case "exitProcess":
         await this.spawns.handle(req, 0);
@@ -761,7 +765,10 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver({ ttyTable: (caller) => this.ttyTables.get(caller.pid) });
+          : new DevfsDriver({
+              bootTimeNs: this.devfsBootTimeNs,
+              ttyTable: (caller) => this.ttyTables.get(caller.pid),
+            });
       return this.engine.mount({
         at: spec.at,
         driver,

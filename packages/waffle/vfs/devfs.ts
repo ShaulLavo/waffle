@@ -1,4 +1,4 @@
-import { MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
+import { MAX_PTYS, setTtyTableBootTime, TtyTableView } from "../proc/tty/table.js";
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
@@ -150,7 +150,7 @@ export class DevfsDriver implements FilesystemDriver {
   readonly rootInode: InodeId = INO_ROOT;
   readonly readOnlyDriver = true;
 
-  private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  readonly bootTimeNs: bigint;
   private readonly dirCursors = new RetainedDirCursorTable();
   private readonly resolveTtyTable: (context: CallerContext) => TtyTableView | undefined;
 
@@ -158,6 +158,7 @@ export class DevfsDriver implements FilesystemDriver {
     options: {
       readonly volumeId?: VolumeId;
       readonly devId?: bigint;
+      readonly bootTimeNs?: bigint;
       readonly ttyTable?:
         | SharedArrayBuffer
         | ((context: CallerContext) => TtyTableView | undefined);
@@ -166,9 +167,11 @@ export class DevfsDriver implements FilesystemDriver {
     const seq = nextDevfsId++;
     this.volumeId = options.volumeId ?? `devfs-${seq}`;
     this.devId = options.devId ?? 0x4000n + BigInt(seq);
+    this.bootTimeNs = options.bootTimeNs ?? BigInt(Date.now()) * 1_000_000n;
     if (typeof options.ttyTable === "function") {
       this.resolveTtyTable = options.ttyTable;
     } else if (options.ttyTable) {
+      setTtyTableBootTime(options.ttyTable, this.bootTimeNs);
       const fixed = new TtyTableView(options.ttyTable);
       this.resolveTtyTable = () => fixed;
     } else {
@@ -181,7 +184,7 @@ export class DevfsDriver implements FilesystemDriver {
     directory: InodeId,
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
-    if (directory === INO_ROOT) return this.lookupRoot(context, name);
+    if (directory === INO_ROOT) return this.lookupRoot(name);
     if (directory === INO_PTS_DIR) return this.lookupPts(context, name);
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
@@ -190,28 +193,11 @@ export class DevfsDriver implements FilesystemDriver {
     if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
     if (def) {
-      const timeNs =
-        def.ino === INO_PTMX || def.ino === INO_TTY ? this.ttyTimestamp(context) : this.bootTimeNs;
-      return this.makeRecord(
-        def.ino,
-        def.kind,
-        def.mode,
-        0,
-        0,
-        def.nlink,
-        1n,
-        def.deviceId,
-        timeNs,
-      );
+      return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
     }
     const pts = decodePtsIno(inode);
     if (pts) return this.getattrPts(context, inode, pts);
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
-  }
-
-  private ttyTimestamp(context: CallerContext): bigint {
-    const tableTime = this.resolveTtyTable(context)?.bootTimeNs ?? 0n;
-    return tableTime > 0n ? tableTime : this.bootTimeNs;
   }
 
   private lookupPts(context: CallerContext, name: Uint8Array): LookupResult | undefined {
@@ -349,23 +335,11 @@ export class DevfsDriver implements FilesystemDriver {
     this.dirCursors.clear();
   }
 
-  private lookupRoot(context: CallerContext, name: Uint8Array): LookupResult | undefined {
+  private lookupRoot(name: Uint8Array): LookupResult | undefined {
     for (const def of STATIC_ROOT_ENTRIES) {
       if (!bytesEqual(name, def.nameBytes)) continue;
-      const timeNs =
-        def.ino === INO_PTMX || def.ino === INO_TTY ? this.ttyTimestamp(context) : this.bootTimeNs;
       return {
-        inode: this.makeRecord(
-          def.ino,
-          def.kind,
-          def.mode,
-          0,
-          0,
-          def.nlink,
-          1n,
-          def.deviceId,
-          timeNs,
-        ),
+        inode: this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId),
         entryVersion: def.versionTag,
       };
     }

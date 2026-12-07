@@ -61,6 +61,7 @@ import {
   encodeWinsize,
   MAX_PTYS,
   MAX_TTY_GENERATION,
+  setTtyTableBootTime,
   TERMIOS_BYTES,
   TermiosCC,
   TermiosLFlag,
@@ -2150,5 +2151,100 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
     descriptors.dispose();
     controller.dispose();
+  });
+
+  test("shared devfs mount keeps static /dev/ptmx and /dev/tty timestamps identical across roots and no-table callers, and syncs TtyEndpoint stat via setTtyTable", async () => {
+    // 1. Direct DevfsDriver with two roots initialized at different timestamps + a caller with no table.
+    const tableA = allocateTtyTable();
+    const tableB = allocateTtyTable();
+    setTtyTableBootTime(tableA, 1_700_000_000_000_000_000n);
+    setTtyTableBootTime(tableB, 1_700_000_060_000_000_000n);
+    const viewA = new TtyTableView(tableA);
+    const viewB = new TtyTableView(tableB);
+    const mountBootNs = 1_700_000_000_000_000_000n;
+    const devfs = new DevfsDriver({
+      bootTimeNs: mountBootNs,
+      ttyTable: (caller) => {
+        if (caller.pid === 10) return viewA;
+        if (caller.pid === 20) return viewB;
+        return undefined;
+      },
+    });
+    const callerA = { pid: 10, uid: 1000, gid: 1000, umask: 0o022 };
+    const callerB = { pid: 20, uid: 1000, gid: 1000, umask: 0o022 };
+    const callerNone = { pid: 30, uid: 1000, gid: 1000, umask: 0o022 };
+    for (const ino of [5n, 7n]) {
+      const a = await devfs.getattr(callerA, ino);
+      const b = await devfs.getattr(callerB, ino);
+      const n = await devfs.getattr(callerNone, ino);
+      expect(a.mtimeNs).toBe(mountBootNs);
+      expect(b.mtimeNs).toBe(mountBootNs);
+      expect(n.mtimeNs).toBe(mountBootNs);
+      expect(a.atimeNs).toBe(b.atimeNs);
+      expect(a.ctimeNs).toBe(n.ctimeNs);
+    }
+
+    // 2. VfsKernelWorkerHost syncs both independent roots' TtyTables to the mount timestamp on setTtyTable
+    // so both roots' TtyEndpoint.stat() (master, /dev/tty, slave, and inherited) agree with devfs stat!
+    const host = new VfsKernelWorkerHost();
+    let nextId = 1;
+    try {
+      await host.handleRequest({
+        id: nextId++,
+        type: "init",
+        config: {
+          mounts: [
+            { at: "/", type: "tmpfs" },
+            { at: "/dev", type: "devfs", createMountPoint: true },
+          ],
+        },
+      });
+      const rootA = allocateTtyTable();
+      const rootB = allocateTtyTable();
+      setTtyTableBootTime(rootA, 1_111_000_000_000_000_000n);
+      setTtyTableBootTime(rootB, 2_222_000_000_000_000_000n);
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 101, buffer: rootA });
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 202, buffer: rootB });
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 101, cwd: "/" });
+      await host.handleRequest({ id: nextId++, type: "initProcessCwd", pid: 202, cwd: "/" });
+
+      const vA = new TtyTableView(rootA);
+      const vB = new TtyTableView(rootB);
+      expect(vA.bootTimeNs).toBe(vB.bootTimeNs);
+      expect(vA.bootTimeNs).toBeGreaterThan(0n);
+
+      const internals = host as unknown as {
+        engine: {
+          statPath(
+            path: Uint8Array,
+            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+        };
+      };
+      const ptmxStatA = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 101, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      const ptmxStatB = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 202, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      const ptmxStatNone = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
+        caller: { pid: 999, uid: 1000, gid: 1000, umask: 0o022 },
+      });
+      expect(ptmxStatA.mtimeNs).toBe(vA.bootTimeNs);
+      expect(ptmxStatB.mtimeNs).toBe(vB.bootTimeNs);
+      expect(ptmxStatNone.mtimeNs).toBe(vA.bootTimeNs);
+
+      // Wrapped endpoints (including inherited child wrapping the same root TtyTable) report the exact mount timestamp.
+      const epA = createOwnerTtyTransport(vA, () => {
+        throw new Error("unused");
+      }).wrapEndpoint({ slot: 0, generation: 1, endpointId: 1, role: "slave", viaCtty: true }, 0);
+      const epB = createOwnerTtyTransport(vB, () => {
+        throw new Error("unused");
+      }).wrapEndpoint({ slot: 0, generation: 1, endpointId: 2, role: "master" }, 0);
+      expect(epA.stat().mtime).toBe(ptmxStatA.mtimeNs);
+      expect(epB.stat().mtime).toBe(ptmxStatB.mtimeNs);
+    } finally {
+      await host.dispose();
+    }
   });
 });

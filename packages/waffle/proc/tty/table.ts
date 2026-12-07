@@ -324,13 +324,21 @@ const W_TABLE_BOOT_HI = 13;
 const dateNow = Date.now;
 const bigInt = BigInt;
 
+function writeTableBootTime(words: Int32Array, ns: bigint): void {
+  atomicsStore(words, W_TABLE_BOOT_LO, Number(ns & 0xffff_ffffn) | 0);
+  atomicsStore(words, W_TABLE_BOOT_HI, Number((ns >> 32n) & 0xffff_ffffn) | 0);
+}
+
 function ensureTableBootTime(words: Int32Array): void {
   if (atomicsLoad(words, W_TABLE_BOOT_LO) !== 0 || atomicsLoad(words, W_TABLE_BOOT_HI) !== 0) {
     return;
   }
-  const ns = bigInt(dateNow()) * 1_000_000n;
-  atomicsStore(words, W_TABLE_BOOT_LO, Number(ns & 0xffff_ffffn) | 0);
-  atomicsStore(words, W_TABLE_BOOT_HI, Number((ns >> 32n) & 0xffff_ffffn) | 0);
+  writeTableBootTime(words, bigInt(dateNow()) * 1_000_000n);
+}
+
+/** Sync a root's shared `TtyTable` boot timestamp to its mounted devfs timestamp before guest start. */
+export function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
+  writeTableBootTime(checkedTtyTable(buffer), timeNs);
 }
 
 const STATE_LIVE = 1;
