@@ -435,14 +435,9 @@ export class ExecutableRegistry {
     if (!isAbsolute && cwdContext === undefined && cwd === null) throw new ExecutableNotFound(name);
     const activeCwdContext = isAbsolute ? undefined : cwdContext;
     const lookupPath = isAbsolute || activeCwdContext !== undefined ? name : `${cwd}/${name}`;
-    // Predict the key only to snapshot its exact registration before yielding. The
-    // filesystem must still walk the original path; lexical cancellation is not admission.
-    let predicted: string | undefined;
-    if (activeCwdContext === undefined) predicted = this.lookup ? normalize(lookupPath) : name;
-    const registered = predicted === undefined ? undefined : this.entries.get(predicted);
     if (!this.lookup)
       return this.admitEntry(
-        registered,
+        this.entries.get(name),
         name,
         cwd,
         assertActive,
@@ -454,6 +449,10 @@ export class ExecutableRegistry {
         scriptName,
         cwdContext,
       );
+    // Predict the key only to snapshot its exact registration before yielding. The
+    // filesystem must still walk the original path; lexical cancellation is not admission.
+    const predicted = activeCwdContext === undefined ? normalize(lookupPath) : undefined;
+    const registered = predicted === undefined ? undefined : this.entries.get(predicted);
     const file = await this.lookupFile(this.lookup, lookupPath, activeCwdContext, assertActive);
     assertActive();
     if (!file) throw new ExecutableNotFound(lookupPath);
