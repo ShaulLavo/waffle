@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -11,7 +11,7 @@ import {
   loopbackFetchPairs,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs(afterEach);
+const openPairs = loopbackFetchPairs(beforeEach, afterEach);
 
 const consumerRoot = process.env.BUN_WASM_SOURCE;
 const consumerTest = consumerRoot ? test : test.skip;
@@ -97,6 +97,7 @@ async function consumerFetch(wireHead: unknown, bytes: Uint8Array) {
 consumerTest.each([false, true])(
   "real Bun consumer bodyEncoding contract, external=%s",
   async (external) => {
+    const pair = openPairs();
     const text = "bodyEncoding is absent because Waffle already decoded this body";
     const { server, client, listener, url } = await pair(
       async () => new Response(text, { headers: { "content-encoding": "gzip" } }),

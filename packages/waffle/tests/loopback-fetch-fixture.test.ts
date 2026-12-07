@@ -1,5 +1,5 @@
-import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
-import { NetNamespace } from "../browser/net/helper.js";
+import { afterEach, type beforeEach, expect, spyOn, test } from "bun:test";
+import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import {
   realGlobalWorker,
   swapGlobalWorker,
@@ -7,15 +7,17 @@ import {
 } from "./helpers/test-worker.js";
 import { loopbackFetchPairs } from "./loopback-fetch-fixture.js";
 
-useGlobalWorkerRestore(afterEach);
-const pair = loopbackFetchPairs(afterEach);
+const ENDED_BEFORE_START = "The test ended before its loopback pair started";
 
-let started = 0;
-class CountingWorker extends realGlobalWorker {
-  constructor(...args: ConstructorParameters<typeof realGlobalWorker>) {
-    super(...args);
-    started++;
-  }
+useGlobalWorkerRestore(afterEach);
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+function registerCleanup(cleanup: () => void): void {
+  cleanups.push(cleanup);
 }
 
 function trackDispose(namespace: NetNamespace, counter: { count: number }): NetNamespace {
@@ -27,52 +29,115 @@ function trackDispose(namespace: NetNamespace, counter: { count: number }): NetN
   return namespace;
 }
 
-// Namespace creation waits for `release`, so it finishes only after the test that asked has ended.
-const release = Promise.withResolvers<void>();
-let created: Promise<NetNamespace> | undefined;
-const disposed = { count: 0 };
-let createSpy: ReturnType<typeof spyOn<typeof NetNamespace, "create">> | undefined;
-let setup: Promise<unknown> | undefined;
-
-afterAll(() => {
-  release.resolve();
-  createSpy?.mockRestore();
-  createSpy = undefined;
-});
-
-// The test ends, as a timed-out one does, while the pair's namespace is still being created.
-test("a test that ends during a pair's setup", () => {
+function countWorkers(): { readonly started: () => number } {
+  let started = 0;
+  class CountingWorker extends realGlobalWorker {
+    constructor(...args: ConstructorParameters<typeof realGlobalWorker>) {
+      super(...args);
+      started++;
+    }
+  }
   swapGlobalWorker(CountingWorker);
+  return { started: () => started };
+}
+
+function spyNamespaceDispose(disposed: { count: number }): void {
   const create = NetNamespace.create.bind(NetNamespace);
-  createSpy = spyOn(NetNamespace, "create").mockImplementation((...args) => {
+  const spy = spyOn(NetNamespace, "create").mockImplementation(async (...args) =>
+    trackDispose(await create(...args), disposed),
+  );
+  registerCleanup(() => spy.mockRestore());
+}
+
+function createHarness() {
+  let runBefore: (() => void) | undefined;
+  let runAfter: (() => void) | undefined;
+  const before: typeof beforeEach = (hook) => {
+    runBefore = () => {
+      void hook(() => {});
+    };
+  };
+  const after: typeof afterEach = (hook) => {
+    runAfter = () => {
+      void hook(() => {});
+    };
+  };
+  const openPairs = loopbackFetchPairs(before, after);
+  registerCleanup(() => runAfter?.());
+  return {
+    openPairs,
+    startTest: () => runBefore?.(),
+    endTest: () => runAfter?.(),
+  };
+}
+
+function expectEndedError(result: unknown): void {
+  expect(result).toBeInstanceOf(Error);
+  expect(result instanceof Error ? result.message : "").toBe(ENDED_BEFORE_START);
+}
+
+test("a test that ends during NetNamespace.create disposes the namespace and starts no Worker", async () => {
+  const workers = countWorkers();
+  const release = Promise.withResolvers<void>();
+  registerCleanup(() => release.resolve());
+  const disposed = { count: 0 };
+  let created: Promise<NetNamespace> | undefined;
+  const create = NetNamespace.create.bind(NetNamespace);
+  const createSpy = spyOn(NetNamespace, "create").mockImplementation((...args) => {
     created = release.promise.then(async () => trackDispose(await create(...args), disposed));
     return created;
   });
-  setup = pair().catch((error: unknown) => error);
+  registerCleanup(() => createSpy.mockRestore());
+
+  const { openPairs, startTest, endTest } = createHarness();
+  startTest();
+  const pair = openPairs();
+  const setup = pair().catch((error: unknown) => error);
+  endTest();
+
+  release.resolve();
+  await created;
+  const result = await setup;
+  expect(workers.started()).toBe(0);
+  expect(disposed.count).toBe(1);
+  expectEndedError(result);
 });
 
-test("a pair set up for an ended test disposes its namespace and starts no Worker", async () => {
-  swapGlobalWorker(CountingWorker);
-  try {
-    release.resolve();
-    await created;
-    const result = await setup;
-    expect(started).toBe(0);
-    expect(disposed.count).toBe(1);
-    expect(result).toBeInstanceOf(Error);
-    expect(result instanceof Error ? result.message : "").toBe(
-      "The test ended before its loopback pair started",
-    );
-  } finally {
-    createSpy?.mockRestore();
-    createSpy = undefined;
-  }
+test("a late pair() call after teardown rejects without allocating, even after the next test starts", async () => {
+  const workers = countWorkers();
+  let createCalls = 0;
+  const create = NetNamespace.create.bind(NetNamespace);
+  const createSpy = spyOn(NetNamespace, "create").mockImplementation((...args) => {
+    createCalls++;
+    return create(...args);
+  });
+  registerCleanup(() => createSpy.mockRestore());
+
+  const { openPairs, startTest, endTest } = createHarness();
+  startTest();
+  const firstTestPair = openPairs();
+  endTest();
+
+  // Calling the ended test's pair or binding outside any test must reject without allocating.
+  const betweenTests = await firstTestPair().catch((error: unknown) => error);
+  const outsideTest = await openPairs()().catch((error: unknown) => error);
+  expectEndedError(betweenTests);
+  expectEndedError(outsideTest);
+  expect(createCalls).toBe(0);
+  expect(workers.started()).toBe(0);
+
+  // Starting the next test must not let the first test's continuation borrow its scope.
+  startTest();
+  const lateAfterNextStart = await firstTestPair().catch((error: unknown) => error);
+  expectEndedError(lateAfterNextStart);
+  expect(createCalls).toBe(0);
+  expect(workers.started()).toBe(0);
 });
 
 test("a scope ending while pair Workers are starting terminates them and disposes the namespace", async () => {
   let live = 0;
   let spawned = 0;
-  const closedNamespace = { count: 0 };
+  const disposed = { count: 0 };
   const bothSpawned = Promise.withResolvers<void>();
   class StalledWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
@@ -93,31 +158,73 @@ test("a scope ending while pair Workers are starting terminates them and dispose
     }
   }
   swapGlobalWorker(StalledWorker);
-  const create = NetNamespace.create.bind(NetNamespace);
-  const spy = spyOn(NetNamespace, "create").mockImplementation(async (...args) =>
-    trackDispose(await create(...args), closedNamespace),
-  );
-  let teardown: (() => void) | undefined;
-  const register: typeof afterEach = (hook) => {
-    teardown = () => {
-      void hook(() => {});
-    };
-  };
-  const scopedPair = loopbackFetchPairs(register);
-  try {
-    const pending = scopedPair().catch((error: unknown) => error);
-    await bothSpawned.promise;
-    expect(live).toBe(2);
-    teardown?.();
-    const result = await pending;
-    expect(live).toBe(0);
-    expect(closedNamespace.count).toBe(1);
-    expect(result).toBeInstanceOf(Error);
-    expect(result instanceof Error ? result.message : "").toBe(
-      "The test ended before its loopback pair started",
-    );
-  } finally {
-    teardown?.();
-    spy.mockRestore();
+  spyNamespaceDispose(disposed);
+
+  const { openPairs, startTest, endTest } = createHarness();
+  startTest();
+  const pair = openPairs();
+  const pending = pair().catch((error: unknown) => error);
+  await bothSpawned.promise;
+  expect(live).toBe(2);
+
+  endTest();
+  const result = await pending;
+  expect(live).toBe(0);
+  expect(disposed.count).toBe(1);
+  expectEndedError(result);
+});
+
+test("a throwing helper disposer still rejects held listen calls, terminates the other Worker, and disposes the namespace", async () => {
+  let live = 0;
+  const disposed = { count: 0 };
+  const listenHeld = Promise.withResolvers<void>();
+  class HeldListenWorker {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onerror: ((event: ErrorEvent) => void) | null = null;
+    private terminated = false;
+    constructor() {
+      live++;
+    }
+    postMessage(message: unknown): void {
+      if (typeof message === "object" && message !== null && "ring" in message) {
+        queueMicrotask(() => {
+          this.onmessage?.(new MessageEvent("message", { data: { kind: "ready" } }));
+        });
+        return;
+      }
+      listenHeld.resolve();
+    }
+    terminate(): void {
+      if (this.terminated) return;
+      this.terminated = true;
+      live--;
+    }
   }
+  swapGlobalWorker(HeldListenWorker);
+  spyNamespaceDispose(disposed);
+
+  let disposeAttempts = 0;
+  const realDispose = NetHelper.prototype.dispose;
+  const disposeSpy = spyOn(NetHelper.prototype, "dispose").mockImplementation(function (
+    this: NetHelper,
+  ) {
+    disposeAttempts++;
+    realDispose.call(this);
+    if (disposeAttempts === 1) throw Error("helper dispose failed");
+  });
+  registerCleanup(() => disposeSpy.mockRestore());
+
+  const { openPairs, startTest, endTest } = createHarness();
+  startTest();
+  const pair = openPairs();
+  const pending = pair().catch((error: unknown) => error);
+  await listenHeld.promise;
+  expect(live).toBe(2);
+
+  expect(() => endTest()).toThrow("helper dispose failed");
+  const result = await pending;
+  expectEndedError(result);
+  expect(live).toBe(0);
+  expect(disposeAttempts).toBe(2);
+  expect(disposed.count).toBe(1);
 });
