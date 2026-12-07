@@ -317,6 +317,21 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
+// Slot 0 words 12..13 store the immutable 64-bit table boot timestamp (ns) shared with devfs.
+const W_TABLE_BOOT_LO = 12;
+const W_TABLE_BOOT_HI = 13;
+
+const dateNow = Date.now;
+const bigInt = BigInt;
+
+function ensureTableBootTime(words: Int32Array): void {
+  if (atomicsLoad(words, W_TABLE_BOOT_LO) !== 0 || atomicsLoad(words, W_TABLE_BOOT_HI) !== 0) {
+    return;
+  }
+  const ns = bigInt(dateNow()) * 1_000_000n;
+  atomicsStore(words, W_TABLE_BOOT_LO, Number(ns & 0xffff_ffffn) | 0);
+  atomicsStore(words, W_TABLE_BOOT_HI, Number((ns >> 32n) & 0xffff_ffffn) | 0);
+}
 
 const STATE_LIVE = 1;
 const STATE_OPENABLE = 2;
@@ -371,7 +386,11 @@ export interface TtySlotPublish {
 export function allocateTtyTable(
   allocateShared?: (bytes: number) => SharedArrayBuffer,
 ): SharedArrayBuffer {
-  return allocateShared ? allocateShared(TTY_TABLE_BYTES) : allocateSharedControl(TTY_TABLE_BYTES);
+  const buffer = allocateShared
+    ? allocateShared(TTY_TABLE_BYTES)
+    : allocateSharedControl(TTY_TABLE_BYTES);
+  ensureTableBootTime(new Int32ArrayConstructor(buffer));
+  return buffer;
 }
 
 function checkedTtyTable(buffer: unknown): Int32Array {
@@ -392,6 +411,7 @@ export class TtyTableWriter {
   private readonly words: Int32Array;
   constructor(buffer: SharedArrayBuffer) {
     this.words = checkedTtyTable(buffer);
+    ensureTableBootTime(this.words);
     this.buffer = buffer;
   }
   publish(slot: number, state: TtySlotPublish): void {
@@ -458,6 +478,11 @@ export class TtyTableView {
   constructor(buffer: SharedArrayBuffer) {
     this.words = checkedTtyTable(buffer);
     this.buffer = buffer;
+  }
+  get bootTimeNs(): bigint {
+    const lo = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_LO) >>> 0);
+    const hi = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_HI) >>> 0);
+    return (hi << 32n) | lo;
   }
   notificationCell(slot: number, role: TtyRole): Int32Array {
     const base = checkedSlot(slot) * SLOT_WORDS;

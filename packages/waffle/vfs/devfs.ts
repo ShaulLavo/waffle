@@ -181,7 +181,7 @@ export class DevfsDriver implements FilesystemDriver {
     directory: InodeId,
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
-    if (directory === INO_ROOT) return this.lookupRoot(name);
+    if (directory === INO_ROOT) return this.lookupRoot(context, name);
     if (directory === INO_PTS_DIR) return this.lookupPts(context, name);
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   }
@@ -190,11 +190,28 @@ export class DevfsDriver implements FilesystemDriver {
     if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
     if (def) {
-      return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
+      const timeNs =
+        def.ino === INO_PTMX || def.ino === INO_TTY ? this.ttyTimestamp(context) : this.bootTimeNs;
+      return this.makeRecord(
+        def.ino,
+        def.kind,
+        def.mode,
+        0,
+        0,
+        def.nlink,
+        1n,
+        def.deviceId,
+        timeNs,
+      );
     }
     const pts = decodePtsIno(inode);
     if (pts) return this.getattrPts(context, inode, pts);
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
+  }
+
+  private ttyTimestamp(context: CallerContext): bigint {
+    const tableTime = this.resolveTtyTable(context)?.bootTimeNs ?? 0n;
+    return tableTime > 0n ? tableTime : this.bootTimeNs;
   }
 
   private lookupPts(context: CallerContext, name: Uint8Array): LookupResult | undefined {
@@ -206,6 +223,7 @@ export class DevfsDriver implements FilesystemDriver {
     if (!info.openable || info.generation === 0) return undefined;
     const gen = BigInt(info.generation);
     const ino = encodePtsIno(slot, gen);
+    const timeNs = view.bootTimeNs > 0n ? view.bootTimeNs : this.bootTimeNs;
     return {
       inode: this.makeRecord(
         ino,
@@ -216,6 +234,7 @@ export class DevfsDriver implements FilesystemDriver {
         1n,
         gen,
         `pts:${slot}:${info.generation}`,
+        timeNs,
       ),
       entryVersion: `dev:pts:${slot}:${info.generation}`,
     };
@@ -228,6 +247,7 @@ export class DevfsDriver implements FilesystemDriver {
     if (!info.openable || BigInt(info.generation) !== pts.generation) {
       throw new VfsErrnoError(Errno.ENOENT, "PTY slave generation is no longer openable");
     }
+    const timeNs = view.bootTimeNs > 0n ? view.bootTimeNs : this.bootTimeNs;
     return this.makeRecord(
       inode,
       "device",
@@ -237,6 +257,7 @@ export class DevfsDriver implements FilesystemDriver {
       1n,
       pts.generation,
       `pts:${pts.ptsId}:${info.generation}`,
+      timeNs,
     );
   }
 
@@ -328,11 +349,23 @@ export class DevfsDriver implements FilesystemDriver {
     this.dirCursors.clear();
   }
 
-  private lookupRoot(name: Uint8Array): LookupResult | undefined {
+  private lookupRoot(context: CallerContext, name: Uint8Array): LookupResult | undefined {
     for (const def of STATIC_ROOT_ENTRIES) {
       if (!bytesEqual(name, def.nameBytes)) continue;
+      const timeNs =
+        def.ino === INO_PTMX || def.ino === INO_TTY ? this.ttyTimestamp(context) : this.bootTimeNs;
       return {
-        inode: this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId),
+        inode: this.makeRecord(
+          def.ino,
+          def.kind,
+          def.mode,
+          0,
+          0,
+          def.nlink,
+          1n,
+          def.deviceId,
+          timeNs,
+        ),
         entryVersion: def.versionTag,
       };
     }
@@ -348,6 +381,7 @@ export class DevfsDriver implements FilesystemDriver {
     nlink: bigint,
     generation: bigint,
     deviceId?: string,
+    timeNs: bigint = this.bootTimeNs,
   ): InodeRecord {
     return {
       ino,
@@ -359,9 +393,9 @@ export class DevfsDriver implements FilesystemDriver {
       nlink,
       size: 0n,
       blocks: 0n,
-      atimeNs: this.bootTimeNs,
-      mtimeNs: this.bootTimeNs,
-      ctimeNs: this.bootTimeNs,
+      atimeNs: timeNs,
+      mtimeNs: timeNs,
+      ctimeNs: timeNs,
       fileIdentity: `${this.volumeId}:${ino.toString(16)}:${generation.toString(16)}`,
       contentVersion: `dev:c:${generation.toString(16)}`,
       metadataVersion: `dev:m:${generation.toString(16)}`,

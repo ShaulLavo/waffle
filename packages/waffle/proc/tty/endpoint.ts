@@ -283,6 +283,7 @@ export class TtyEndpoint implements Stream {
   }
 
   stat(): FileStat {
+    const timeNs = this.transport.table.bootTimeNs;
     if (this.role === "master") {
       return {
         kind: "file",
@@ -290,9 +291,9 @@ export class TtyEndpoint implements Stream {
         ino64: BigInt(DEVFS_PTMX_INO),
         nlink: 1,
         size: 0,
-        atime: 0n,
-        mtime: 0n,
-        ctime: 0n,
+        atime: timeNs,
+        mtime: timeNs,
+        ctime: timeNs,
         mode: 0o666,
         uid: 0,
         gid: 0,
@@ -306,9 +307,9 @@ export class TtyEndpoint implements Stream {
         ino64: BigInt(DEVFS_TTY_INO),
         nlink: 1,
         size: 0,
-        atime: 0n,
-        mtime: 0n,
-        ctime: 0n,
+        atime: timeNs,
+        mtime: timeNs,
+        ctime: timeNs,
         mode: 0o666,
         uid: 0,
         gid: 0,
@@ -324,9 +325,9 @@ export class TtyEndpoint implements Stream {
       ino64,
       nlink: 1,
       size: 0,
-      atime: 0n,
-      mtime: 0n,
-      ctime: 0n,
+      atime: timeNs,
+      mtime: timeNs,
+      ctime: timeNs,
       mode: matched ? snap.mode : 0o620,
       uid: matched ? snap.uid : 0,
       gid: matched ? snap.gid : 0,

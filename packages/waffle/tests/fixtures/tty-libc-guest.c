@@ -258,6 +258,22 @@ int main(int argc, char **argv) {
   CHECK(stat("/dev/tty", &tty_path_st) == 0 && fstat(tty_fd, &tty_fd_st) == 0);
   CHECK(S_ISCHR(tty_path_st.st_mode) && S_ISCHR(tty_fd_st.st_mode));
   CHECK(tty_path_st.st_ino == tty_fd_st.st_ino);
+  CHECK(tty_fd_st.st_mtim.tv_sec > 0);
+  CHECK(tty_path_st.st_atim.tv_sec == tty_fd_st.st_atim.tv_sec &&
+        tty_path_st.st_atim.tv_nsec == tty_fd_st.st_atim.tv_nsec);
+  CHECK(tty_path_st.st_mtim.tv_sec == tty_fd_st.st_mtim.tv_sec &&
+        tty_path_st.st_mtim.tv_nsec == tty_fd_st.st_mtim.tv_nsec);
+  CHECK(tty_path_st.st_ctim.tv_sec == tty_fd_st.st_ctim.tv_sec &&
+        tty_path_st.st_ctim.tv_nsec == tty_fd_st.st_ctim.tv_nsec);
+  struct stat ptmx_path_st, ptmx_fd_st, pts_path_st, pts_fd_st;
+  CHECK(stat("/dev/ptmx", &ptmx_path_st) == 0 && fstat(m3, &ptmx_fd_st) == 0);
+  CHECK(ptmx_path_st.st_ino == ptmx_fd_st.st_ino &&
+        ptmx_path_st.st_mtim.tv_sec == ptmx_fd_st.st_mtim.tv_sec &&
+        ptmx_path_st.st_mtim.tv_nsec == ptmx_fd_st.st_mtim.tv_nsec);
+  CHECK(stat(p3, &pts_path_st) == 0 && fstat(s3_peer, &pts_fd_st) == 0);
+  CHECK(pts_path_st.st_ino == pts_fd_st.st_ino &&
+        pts_path_st.st_mtim.tv_sec == pts_fd_st.st_mtim.tv_sec &&
+        pts_path_st.st_mtim.tv_nsec == pts_fd_st.st_mtim.tv_nsec);
   CHECK(ttyname_r(tty_fd, ok_buf, sizeof ok_buf) == 0 && strcmp(ok_buf, "/dev/tty") == 0);
   CHECK(tcgetsid(tty_fd) == sid);
   CHECK(tcgetpgrp(tty_fd) == sid);

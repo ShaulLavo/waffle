@@ -263,11 +263,25 @@ function createHarness(caller = makeCaller()) {
   const pathStat = (path: string) => {
     const len = putStr(path);
     const err = p1Call("path_filestat_get", ROOT, 1, PATH_AT, len, STAT_AT);
-    return { err, ino: view.getBigUint64(STAT_AT + 8, true), filetype: bytes[STAT_AT + 16]! };
+    return {
+      err,
+      ino: view.getBigUint64(STAT_AT + 8, true),
+      filetype: bytes[STAT_AT + 16]!,
+      atime: view.getBigUint64(STAT_AT + 40, true),
+      mtime: view.getBigUint64(STAT_AT + 48, true),
+      ctime: view.getBigUint64(STAT_AT + 56, true),
+    };
   };
   const fdStat = (fd: number) => {
     const err = p1Call("fd_filestat_get", fd, STAT_AT);
-    return { err, ino: view.getBigUint64(STAT_AT + 8, true), filetype: bytes[STAT_AT + 16]! };
+    return {
+      err,
+      ino: view.getBigUint64(STAT_AT + 8, true),
+      filetype: bytes[STAT_AT + 16]!,
+      atime: view.getBigUint64(STAT_AT + 40, true),
+      mtime: view.getBigUint64(STAT_AT + 48, true),
+      ctime: view.getBigUint64(STAT_AT + 56, true),
+    };
   };
   const fdFdstat = (fd: number) => {
     const err = p1Call("fd_fdstat_get", fd, STAT_AT);
@@ -340,6 +354,10 @@ describe("devfs TTY device-open boundary", () => {
       expect(ptmxPath.filetype).toBe(FT_CHAR);
       expect(ptmxFd.filetype).toBe(FT_CHAR);
       expect(ptmxFd.ino).toBe(ptmxPath.ino);
+      expect(ptmxFd.atime).toBeGreaterThan(0n);
+      expect(ptmxFd.atime).toBe(ptmxPath.atime);
+      expect(ptmxFd.mtime).toBe(ptmxPath.mtime);
+      expect(ptmxFd.ctime).toBe(ptmxPath.ctime);
 
       const m1Fdstat = h.fdFdstat(m1.fd);
       expect(m1Fdstat.filetype).toBe(FT_CHAR);
@@ -371,6 +389,10 @@ describe("devfs TTY device-open boundary", () => {
       expect(ptsPath.filetype).toBe(FT_CHAR);
       expect(ptsFd.filetype).toBe(FT_CHAR);
       expect(ptsFd.ino).toBe(ptsPath.ino);
+      expect(ptsFd.atime).toBeGreaterThan(0n);
+      expect(ptsFd.atime).toBe(ptsPath.atime);
+      expect(ptsFd.mtime).toBe(ptsPath.mtime);
+      expect(ptsFd.ctime).toBe(ptsPath.ctime);
 
       // Full-duplex I/O over opened descriptors.
       expect(h.writeFd(m1.fd, "hello\n").err).toBe(SUCCESS);
@@ -453,6 +475,10 @@ describe("devfs TTY device-open boundary", () => {
       expect(ttyFdStat.filetype).toBe(FT_CHAR);
       expect(ttyFdStat.ino).toBe(ttyPathStat.ino);
       expect(ttyFdStat.ino).toBe(7n);
+      expect(ttyFdStat.atime).toBeGreaterThan(0n);
+      expect(ttyFdStat.atime).toBe(ttyPathStat.atime);
+      expect(ttyFdStat.mtime).toBe(ttyPathStat.mtime);
+      expect(ttyFdStat.ctime).toBe(ttyPathStat.ctime);
       expect(h.writeFd(ttyCoop.fd, "via-tty").err).toBe(SUCCESS);
       expect(h.readFd(m.fd).text).toContain("via-tty");
 
