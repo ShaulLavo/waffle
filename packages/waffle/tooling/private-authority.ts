@@ -214,6 +214,7 @@ export const enforcedModules = [
   "proc/owner/lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
+  "proc/owner/directory-siblings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];
