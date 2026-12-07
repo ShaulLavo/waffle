@@ -204,8 +204,9 @@ export class ExecutableRegistry {
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
+    searchPath?: string,
   ): Promise<ResolvedExecutable> {
-    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms);
+    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms, searchPath);
     if (
       resolved.kind === "module" &&
       resolved.execution?.threads === "refuse" &&
@@ -223,8 +224,16 @@ export class ExecutableRegistry {
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
+    searchPath?: string,
   ): Promise<ResolvedExecutable> {
-    const admitted = await this.admit(name, cwd, assertActive, argv, commandPrograms ?? "execute");
+    const admitted = await this.admit(
+      name,
+      cwd,
+      assertActive,
+      argv,
+      commandPrograms ?? "execute",
+      searchPath,
+    );
     const entry = admitted.entry;
     assertActive();
     if ("command" in entry) return this.resolveCommand(entry, admitted.argv, assertActive);
@@ -315,9 +324,60 @@ export class ExecutableRegistry {
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
+    searchPath?: string,
   ): Promise<AdmittedExecutable> {
+    if (searchPath !== undefined && name && !name.includes("/")) {
+      return this.admitFromSearchPath(name, cwd, searchPath, assertActive, argv, mode);
+    }
     const seen = new Set<string>();
     return this.admitScript(name, cwd, assertActive, argv, mode, 0, seen, 0);
+  }
+
+  private async admitFromSearchPath(
+    name: string,
+    cwd: string,
+    searchPath: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+  ): Promise<AdmittedExecutable> {
+    const dirs = searchPath.split(":");
+    let denied: ExecutableNotRunnable | undefined;
+    for (let index = 0; index < dirs.length; index++) {
+      const candidate = joinSearchCandidate(dirs[index]!, name);
+      const outcome = await this.trySearchCandidate(candidate, cwd, assertActive, argv, mode);
+      if (outcome.kind === "admitted") return outcome.value;
+      if (outcome.kind === "denied") denied ??= outcome.error;
+    }
+    if (denied) throw denied;
+    throw new ExecutableNotFound(name);
+  }
+
+  private async trySearchCandidate(
+    candidate: string,
+    cwd: string,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+  ): Promise<
+    | { readonly kind: "admitted"; readonly value: AdmittedExecutable }
+    | { readonly kind: "denied"; readonly error: ExecutableNotRunnable }
+    | { readonly kind: "missing" }
+  > {
+    try {
+      const value = await this.admitScript(candidate, cwd, assertActive, argv, mode, 0, new Set(), 0);
+      return { kind: "admitted", value };
+    } catch (error) {
+      assertActive();
+      if (error instanceof ExecutableNotFound) return { kind: "missing" };
+      if (error instanceof ExecutableNotRunnable && error.code === "ENOTDIR") {
+        return { kind: "missing" };
+      }
+      if (error instanceof ExecutableNotRunnable && error.code === "EACCES") {
+        return { kind: "denied", error };
+      }
+      throw error;
+    }
   }
 
   private async admitScript(
@@ -549,6 +609,11 @@ export class ExecutableRegistry {
       ? new ExecutableFormatError(`invalid executable: ${path}`)
       : new ExecutableNotRunnable(path, false);
   }
+}
+
+function joinSearchCandidate(dir: string, name: string): string {
+  if (dir.length === 0) return name;
+  return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 }
 
 /** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */

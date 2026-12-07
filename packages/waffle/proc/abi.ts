@@ -13,6 +13,7 @@ import {
   dataViewSetBigUint64,
   dataViewSetInt32,
   dataViewSetUint32,
+  objectFreeze,
   objectValues,
   typedArrayBuffer,
   typedArrayByteLength,
@@ -67,6 +68,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
   checkedCgroup,
   ownCgroup,
   snapshotLogicalProcessIdentity,
@@ -238,7 +240,7 @@ function isValidFd(value: unknown): value is number {
 }
 
 function isValidActionPath(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && !value.includes("\0");
+  return typeof value === "string" && !value.includes("\0");
 }
 
 function parsePosixAccess(oflags: number): OpenOptions["access"] {
@@ -439,7 +441,7 @@ export class ProcessABI {
     }
     this.now = options.now ?? clock;
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
-    this.imports = Object.freeze({
+    this.imports = objectFreeze({
       getpid: () => options.pid,
       process_id: () => processIdentity.pid,
       parent_process_id: () => processIdentity.parentPid,
@@ -652,6 +654,7 @@ export class ProcessABI {
       "fileActions",
       "signalMask",
       "signalDefault",
+      "searchPath",
     ];
     for (let index = 0; index < disallowed.length; index++) {
       if (objectHasOwn(request, disallowed[index]!)) {
@@ -730,6 +733,8 @@ export class ProcessABI {
     const fileActions = parseOptionalFileActions(object!, exactDescriptors);
     const signalMask = parseSignalSetField(object!, "signalMask");
     const signalDefault = parseSignalSetField(object!, "signalDefault");
+    const rawSearchPath = objectHasOwn(object!, "searchPath") ? object!.searchPath : undefined;
+    const searchPath = checkedSearchPath(rawSearchPath, object!.executable!);
     checkedJobLifetime(object!.job!, object!.jobLifetime);
     checkedProcessCwd(object!.cwd!);
     checkedProcessKind(object!.processKind);
@@ -741,6 +746,7 @@ export class ProcessABI {
       ...(fileActions === undefined ? {} : { fileActions }),
       ...(signalMask === undefined ? {} : { signalMask }),
       ...(signalDefault === undefined ? {} : { signalDefault }),
+      ...(searchPath === undefined ? {} : { searchPath }),
     };
   }
   /** The transition drops every binding whose parent descriptor is close-on-exec. */

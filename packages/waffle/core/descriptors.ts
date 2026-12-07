@@ -1,5 +1,6 @@
 import {
   arrayAppend,
+  arraySort,
   createAggregateError,
   descriptor,
   ErrorConstructor,
@@ -435,7 +436,7 @@ export class DescriptorTable {
       const live = this.#validate(fd);
       if (live && live.preopen === undefined) arrayAppend(fds, fd);
     }
-    fds.sort((left, right) => left - right);
+    arraySort(fds, (left, right) => left - right);
     return fds;
   }
   /** Live descriptor bindings in ascending fd order, including preopens and close-on-exec entries. */
@@ -448,7 +449,7 @@ export class DescriptorTable {
     mapForEach(this.entries, (_entry, fd) => {
       arrayAppend(candidates, fd);
     });
-    candidates.sort((left, right) => left - right);
+    arraySort(candidates, (left, right) => left - right);
     const snapshot: {
       readonly fd: number;
       readonly descriptor: Descriptor;

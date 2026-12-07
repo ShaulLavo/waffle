@@ -719,6 +719,15 @@ export class VfsEngine {
     await this.releaseMountRef(ref.mountId);
   }
 
+  /** True iff `(mountId, inode)` is the active root mount's root directory inode (`/`). */
+  isRootDirectory(mountId: MountId, inode: InodeId): boolean {
+    return (
+      this.rootMount !== undefined &&
+      this.rootMount.id === mountId &&
+      this.rootMount.rootInode === inode
+    );
+  }
+
   /** Reconstruct the current canonical absolute path of a retained `cwd` directory (throws ENOENT if unlinked). */
   async reconstructRetainedDirPath(
     ref: RetainedDirRef,

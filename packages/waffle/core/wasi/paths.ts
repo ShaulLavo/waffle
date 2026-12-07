@@ -100,11 +100,11 @@ export function resolveVirtualMachineId(
 }
 
 function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string {
-  const rootHandle = state.opts.fs.preopen("/");
-  if (
-    handle === rootHandle ||
-    state.opts.fs.stat(handle).ino === state.opts.fs.stat(rootHandle).ino
-  )
+  if (handle === state.literalRoot) return "etc/machine-id";
+  const fs = state.opts.fs;
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle) ? "etc/machine-id" : "machine-id";
+  const rootHandle = fs.preopen("/");
+  if (handle === rootHandle || fs.stat(handle).ino === fs.stat(rootHandle).ino)
     return "etc/machine-id";
   return "machine-id";
 }

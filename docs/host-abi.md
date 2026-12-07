@@ -405,14 +405,17 @@ executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds?, exact
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
 list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `cgroup`,
-`fileActions`, `signalMask`, or `signalDefault` returns `-EINVAL`.
+`fileActions`, `signalMask`, `signalDefault`, or `searchPath` returns `-EINVAL`.
 
 Both `runtime_proc.spawn` and `runtime_proc.exec` accept `exactDescriptors: true` with `fds`
 omitted or `[]` (combining `exactDescriptors: true` with non-empty `fds` returns `-EINVAL`).
 Under `exactDescriptors: true`, the runtime snapshots every live descriptor, preserves exact
 numbers for non-`FD_CLOEXEC` descriptors, drops `FD_CLOEXEC` descriptors, suppresses default
-stdio and root preopen synthesis, and compacts surviving implicit preopens into the lowest free
-slot `>= 3` in ascending fd order while keeping their names and attenuated rights.
+stdio and root preopen synthesis, preserves the caller's live kernel working directory by
+reference (whether or not `fileActions` change it), and compacts surviving implicit preopens into
+the lowest free slot `>= 3` in ascending fd order while keeping their names and attenuated rights.
+Explicit-fd `exec` (`exactDescriptors` omitted or `false`) clears exact-table mode and applies its
+explicit `cwd` and descriptor bindings.
 
 `runtime_proc.spawn` also accepts:
 
@@ -420,8 +423,20 @@ slot `>= 3` in ascending fd order while keeping their names and attenuated right
   wasi-libc POSIX `O_*` flags and optional `mode`, rejecting `O_DSYNC`/`O_RSYNC` as `-ENOTSUP`,
   `close`, `dup2` clearing `FD_CLOEXEC` even when `oldFd === newFd`, `chdir`, `fchdir`, and
   `closefrom`). Actions run on a reversible staged successor context; any failure leaves the
-  parent's working directory, descriptors, and advisory locks untouched. Leaving a named preopen
-  behind an empty slot `>= 3` returns `-EINVAL`.
+  parent's working directory, descriptors, and advisory locks untouched. At each `open`, `chdir`,
+  and `fchdir` action in action order, the staged table must still hold a live root (`/`) preopen
+  pointing at the filesystem root (closing it in an earlier action revokes subsequent path actions
+  with `-ENOTCAPABLE`), and its attenuated WASI rights (`PATH_OPEN`, `PATH_CREATE_FILE`,
+  `PATH_FILESTAT_SET_SIZE`/`FD_FILESTAT_SET_SIZE`, `PATH_FILESTAT_GET`, and inheriting read/write
+  access) are enforced; descriptors opened by an `open` action have both `rightsBase` and
+  `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Empty pathnames in `open`
+  or `chdir` fail with `-ENOENT` at action execution time. Relative executable lookups resolve
+  against the child's canonical post-action staged working directory (`stagedCwd`). Leaving a named
+  preopen behind an empty slot `>= 3` returns `-EINVAL`.
+- `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with
+  `-EINVAL` when `executable` contains `/`) instructing executable admission to resolve a bare
+  `executable` name against `searchPath` at the child's final staged working directory, preserving
+  `EACCES` over `ENOENT`/`ENOTDIR`.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
   (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
   named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the

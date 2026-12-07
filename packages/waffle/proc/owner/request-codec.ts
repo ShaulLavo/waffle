@@ -79,6 +79,8 @@ export interface OwnerRequestBody {
   readonly stageActions?: readonly StageFileAction[];
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
   readonly stagePreopens?: readonly StagePreopenSpec[];
+  /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
+  readonly searchPath?: string;
 }
 
 /** Wire frame version and request discriminator for an image's `OwnerRequestLane`. */
@@ -116,6 +118,7 @@ const FLAG_STAGE_PREOPENS = 64;
 const FLAG_EXACT_DESCRIPTORS = 128;
 const FLAG_SIGNAL_MASK = 256;
 const FLAG_SIGNAL_DEFAULT = 512;
+const FLAG_SEARCH_PATH = 1024;
 const FLAGS =
   FLAG_PROCESS_KIND |
   FLAG_JOB_LIFETIME |
@@ -126,7 +129,8 @@ const FLAGS =
   FLAG_STAGE_PREOPENS |
   FLAG_EXACT_DESCRIPTORS |
   FLAG_SIGNAL_MASK |
-  FLAG_SIGNAL_DEFAULT;
+  FLAG_SIGNAL_DEFAULT |
+  FLAG_SEARCH_PATH;
 const FLAG_PREOPEN = 1;
 const FLAG_CLOEXEC = 2;
 const BINDING_FLAGS = FLAG_PREOPEN | FLAG_CLOEXEC;
@@ -174,6 +178,7 @@ const RESOURCE_PTY = 3;
 const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
+const RESOURCE_UNTRANSFERABLE = 7;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -413,6 +418,11 @@ function writeResource(writer: Writer, resource: WireResource): void {
     return writeValue(writer, resource.token, 0);
   }
   if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
+  if (resource.kind === "untransferable") {
+    if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+    writer.u8(RESOURCE_UNTRANSFERABLE);
+    return writer.u8(resource.reason === "socket" ? 1 : 0);
+  }
   if (resource.kind === "pipe") {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
@@ -435,6 +445,8 @@ function readResource(reader: Reader): WireResource {
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
+  if (kind === RESOURCE_UNTRANSFERABLE)
+    return { kind: "untransferable", reason: readEnum(reader, "dropped", "socket") };
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_PTY) throw malformed();
   const role = reader.u8();
@@ -655,6 +667,7 @@ interface OptionalOwnerFields {
   readonly exactDescriptors: boolean | undefined;
   readonly signalMask: unknown;
   readonly signalDefault: unknown;
+  readonly searchPath: string | undefined;
   readonly flags: number;
 }
 
@@ -668,9 +681,11 @@ function extractOptionalFields(request: OwnerRequestBody): OptionalOwnerFields {
   const exactDescriptors = own(request, "exactDescriptors");
   const signalMask = own(request, "signalMask");
   const signalDefault = own(request, "signalDefault");
+  const searchPath = own(request, "searchPath") as string | undefined;
   if (stageActions !== undefined && !arrayIsArray(stageActions)) throw malformed();
   if (stagePreopens !== undefined && !arrayIsArray(stagePreopens)) throw malformed();
   if (exactDescriptors !== undefined && typeof exactDescriptors !== "boolean") throw malformed();
+  if (searchPath !== undefined && typeof searchPath !== "string") throw malformed();
   let flags = own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0;
   if (processKind !== undefined) flags |= FLAG_PROCESS_KIND;
   if (jobLifetime !== undefined) flags |= FLAG_JOB_LIFETIME;
@@ -681,6 +696,7 @@ function extractOptionalFields(request: OwnerRequestBody): OptionalOwnerFields {
   if (exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
   if (signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
   if (signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
+  if (searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
   return {
     processKind,
     jobLifetime,
@@ -691,6 +707,7 @@ function extractOptionalFields(request: OwnerRequestBody): OptionalOwnerFields {
     exactDescriptors,
     signalMask,
     signalDefault,
+    searchPath,
     flags,
   };
 }
@@ -753,6 +770,7 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   }
   if (optional.signalMask !== undefined) writeStageRights(writer, optional.signalMask);
   if (optional.signalDefault !== undefined) writeStageRights(writer, optional.signalDefault);
+  if (optional.searchPath !== undefined) writer.string(optional.searchPath);
   return writer.finish();
 }
 
@@ -855,6 +873,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
   }
   const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
   const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
+  const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
   reader.end();
   return {
     executable,
@@ -875,6 +894,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
     ...(signalDefault === undefined ? {} : { signalDefault }),
     ...(stageActions === undefined ? {} : { stageActions }),
     ...(stagePreopens === undefined ? {} : { stagePreopens }),
+    ...(searchPath === undefined ? {} : { searchPath }),
   };
 }
 

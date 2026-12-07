@@ -517,6 +517,55 @@ function memberDeclaration(
   return property?.valueDeclaration ?? property?.declarations?.[0];
 }
 
+function interfaceTypeNames(
+  context: InferenceContext,
+  declared: ast.InterfaceDeclaration,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  for (const heritage of declared.heritageClauses ?? []) {
+    for (const expr of heritage.types) {
+      mergeNames(result, typeNames(context, expr.expression, seen));
+    }
+  }
+  for (const memberNode of declared.members) {
+    if (!ast.isPropertySignature(memberNode)) continue;
+    if (typeNames(context, memberNode.type, new Set(seen)).has("#private")) {
+      result.add("#private");
+    }
+  }
+}
+
+function resolveDeclaredTypeNames(
+  context: InferenceContext,
+  node: ast.Identifier,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  const symbol = context.checker.getSymbolAtLocation(node);
+  const resolved =
+    symbol && symbol.flags & ast.SymbolFlags.Alias
+      ? context.checker.getAliasedSymbol(symbol)
+      : symbol;
+  const declared = resolved?.declarations?.find(
+    (declaration) =>
+      ast.isTypeAliasDeclaration(declaration) || ast.isInterfaceDeclaration(declaration),
+  );
+  if (
+    !declared ||
+    context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) ||
+    seen.has(declared)
+  ) {
+    return;
+  }
+  seen.add(declared);
+  if (ast.isTypeAliasDeclaration(declared)) {
+    mergeNames(result, typeNames(context, declared.type, seen));
+    return;
+  }
+  interfaceTypeNames(context, declared, result, seen);
+}
+
 function typeNames(
   context: InferenceContext,
   node: ast.Node | undefined,
@@ -535,20 +584,7 @@ function typeNames(
   if (ast.isIdentifier(node)) {
     result.add(node.text);
     if (authority.has(node.text) || views.has(node.text)) result.add("#private");
-    const symbol = context.checker.getSymbolAtLocation(node);
-    const resolved =
-      symbol && symbol.flags & ast.SymbolFlags.Alias
-        ? context.checker.getAliasedSymbol(symbol)
-        : symbol;
-    const declared = resolved?.declarations?.find(ast.isTypeAliasDeclaration);
-    if (
-      declared &&
-      !context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) &&
-      !seen.has(declared)
-    ) {
-      seen.add(declared);
-      mergeNames(result, typeNames(context, declared.type, seen));
-    }
+    resolveDeclaredTypeNames(context, node, result, seen);
     return result;
   }
   if (ast.isArrayTypeNode(node) || ast.isTupleTypeNode(node)) {

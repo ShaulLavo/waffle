@@ -515,6 +515,11 @@ function rootHandle(table: DescriptorTable, fs: FileSystem, directory: Descripto
   return root?.kind === "directory" ? root.handle : fs.preopen("/");
 }
 
+function isRootHandle(fs: FileSystem, handle: number): boolean {
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle);
+  return sameInode(fs, handle, fs.preopen("/"));
+}
+
 /** Ordinary paths return their one resolved result; virtual aliases use the component walker.
  * Without `rooted` only the root directory sees aliases. A `rooted` lookup is in the guest's
  * root namespace (see FileSystem.resolve) from any directory: an absolute target restarts at
@@ -532,7 +537,7 @@ export function resolveDescriptorPath(
 ): DescriptorPath | number | undefined {
   if (directory.resource.kind !== "directory") return undefined;
   const handle = startHandle ?? directory.resource.handle;
-  if (!rooted && directory.preopen !== "/" && !sameInode(fs, handle, fs.preopen("/"))) {
+  if (!rooted && directory.preopen !== "/" && !isRootHandle(fs, handle)) {
     if (!hasMachineId || !path.includes("machine-id")) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;

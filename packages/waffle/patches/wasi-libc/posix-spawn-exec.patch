@@ -61,7 +61,7 @@ index a69ae41..75d7f62 100644
  
  // WaitResult kinds.
  #define RP_WAIT_EXITED 0u
-@@ -234,3 +256,558 @@ pid_t waitpid(pid_t pid, int *status, int options) {
+@@ -234,3 +256,616 @@ pid_t waitpid(pid_t pid, int *status, int options) {
      }
    }
  }
@@ -141,43 +141,45 @@ index a69ae41..75d7f62 100644
 +  json_append_u64(buf, (uint64_t)value);
 +}
 +
-+static void json_append_strn(struct json_buf *buf, const char *s, size_t n) {
++static void json_append_escaped_char(struct json_buf *buf, unsigned char ch) {
 +  static const char hex[16] = "0123456789abcdef";
-+  json_append_char(buf, '"');
-+  for (size_t i = 0; i < n; i++) {
-+    unsigned char ch = (unsigned char)s[i];
-+    switch (ch) {
-+    case '"':
-+      json_append_bytes(buf, "\\\"", 2u);
-+      break;
-+    case '\\':
-+      json_append_bytes(buf, "\\\\", 2u);
-+      break;
-+    case '\b':
-+      json_append_bytes(buf, "\\b", 2u);
-+      break;
-+    case '\f':
-+      json_append_bytes(buf, "\\f", 2u);
-+      break;
-+    case '\n':
-+      json_append_bytes(buf, "\\n", 2u);
-+      break;
-+    case '\r':
-+      json_append_bytes(buf, "\\r", 2u);
-+      break;
-+    case '\t':
-+      json_append_bytes(buf, "\\t", 2u);
-+      break;
-+    default:
-+      if (ch < 0x20u) {
-+        char esc[6] = {'\\', 'u', '0', '0', hex[(ch >> 4) & 0xfu], hex[ch & 0xfu]};
-+        json_append_bytes(buf, esc, 6u);
-+      } else {
-+        json_append_char(buf, (char)ch);
-+      }
-+      break;
-+    }
++  switch (ch) {
++  case '"':
++    json_append_bytes(buf, "\\\"", 2u);
++    return;
++  case '\\':
++    json_append_bytes(buf, "\\\\", 2u);
++    return;
++  case '\b':
++    json_append_bytes(buf, "\\b", 2u);
++    return;
++  case '\f':
++    json_append_bytes(buf, "\\f", 2u);
++    return;
++  case '\n':
++    json_append_bytes(buf, "\\n", 2u);
++    return;
++  case '\r':
++    json_append_bytes(buf, "\\r", 2u);
++    return;
++  case '\t':
++    json_append_bytes(buf, "\\t", 2u);
++    return;
++  default:
++    break;
 +  }
++  if (ch < 0x20u) {
++    char esc[6] = {'\\', 'u', '0', '0', hex[(ch >> 4) & 0xfu], hex[ch & 0xfu]};
++    json_append_bytes(buf, esc, 6u);
++    return;
++  }
++  json_append_char(buf, (char)ch);
++}
++
++static void json_append_strn(struct json_buf *buf, const char *s, size_t n) {
++  json_append_char(buf, '"');
++  for (size_t i = 0; i < n; i++)
++    json_append_escaped_char(buf, (unsigned char)s[i]);
 +  json_append_char(buf, '"');
 +}
 +
@@ -327,16 +329,22 @@ index a69ae41..75d7f62 100644
 +  for (;;) {
 +    struct wait_result wr;
 +    int32_t waited = __waffle_rp_wait(child, &wr);
-+    if (waited == 0 || waited != -EAGAIN)
++    if (waited == 0)
++      return;
++    if (waited == -EINTR) {
++      dispatch_pending_signals();
++      continue;
++    }
++    if (waited != -EAGAIN)
 +      return;
 +    struct poll_subscription sub = {RP_POLL_CHILD, (uint32_t)child, 0};
 +    struct poll_event ev;
 +    int32_t ready = __waffle_rp_poll(&sub, 1u, -1, &ev);
-+    if (ready == 0) {
++    if (ready == 0 || ready == -EINTR) {
 +      dispatch_pending_signals();
 +      continue;
 +    }
-+    if (ready < 0 && ready != -EINTR)
++    if (ready < 0)
 +      return;
 +  }
 +}
@@ -359,13 +367,11 @@ index a69ae41..75d7f62 100644
 +    struct poll_subscription sub = {RP_POLL_ACCESS, (uint32_t)req, 0};
 +    struct poll_event ev;
 +    int32_t ready = __waffle_rp_poll(&sub, 1u, -1, &ev);
-+    if (ready == 0) {
++    if (ready == 0 || ready == -EINTR) {
 +      dispatch_pending_signals();
 +      continue;
 +    }
 +    if (ready < 0) {
-+      if (ready == -EINTR)
-+        continue;
 +      __waffle_rp_access_cancel(req);
 +      return (int)(-ready);
 +    }
@@ -433,11 +439,36 @@ index a69ae41..75d7f62 100644
 +  return 0;
 +}
 +
++static int file_actions_has_chdir(const posix_spawn_file_actions_t *fa) {
++  if (!fa || !fa->__actions)
++    return 0;
++  const struct fdop *op = (const struct fdop *)fa->__actions;
++  for (; op != NULL; op = op->next) {
++    if (op->cmd == FDOP_CHDIR || op->cmd == FDOP_FCHDIR)
++      return 1;
++  }
++  return 0;
++}
++
++static int path_has_relative_entry(const char *path_env) {
++  const char *p = path_env;
++  for (;;) {
++    const char *sep = strchr(p, ':');
++    size_t dir_len = sep ? (size_t)(sep - p) : strlen(p);
++    if (dir_len == 0u || p[0] != '/')
++      return 1;
++    if (!sep)
++      return 0;
++    p = sep + 1;
++  }
++}
++
 +static int spawn_with_cwd(pid_t *restrict pid, const char *restrict path,
 +                          const posix_spawn_file_actions_t *file_actions,
 +                          const posix_spawnattr_t *restrict attrp,
 +                          char *const argv[restrict],
-+                          char *const envp[restrict], const char *cwd) {
++                          char *const envp[restrict], const char *cwd,
++                          const char *search_path) {
 +  if (!path || path[0] == '\0')
 +    return ENOENT;
 +  int attr_err = validate_spawn_attr(attrp);
@@ -458,6 +489,10 @@ index a69ae41..75d7f62 100644
 +  json_append_lit(&buf, ",\"job\":");
 +  json_append_i32(&buf, job);
 +  json_append_lit(&buf, ",\"exactDescriptors\":true");
++  if (search_path != NULL) {
++    json_append_lit(&buf, ",\"searchPath\":");
++    json_append_str(&buf, search_path);
++  }
 +  int fa_err = json_append_file_actions(&buf, file_actions);
 +  if (fa_err != 0) {
 +    free(buf.data);
@@ -498,11 +533,11 @@ index a69ae41..75d7f62 100644
 +    struct poll_subscription sub = {RP_POLL_CHILD_START, (uint32_t)child, 0};
 +    struct poll_event ev;
 +    int32_t ready = __waffle_rp_poll(&sub, 1u, -1, &ev);
-+    if (ready == 0) {
++    if (ready == 0 || ready == -EINTR) {
 +      dispatch_pending_signals();
 +      continue;
 +    }
-+    if (ready < 0 && ready != -EINTR) {
++    if (ready < 0) {
 +      int32_t recheck = __waffle_rp_start_status(child);
 +      if (recheck == 0 || recheck == -ECANCELED) {
 +        if (pid)
@@ -528,7 +563,8 @@ index a69ae41..75d7f62 100644
 +    errno = saved_errno;
 +    return ENOMEM;
 +  }
-+  int err = spawn_with_cwd(pid, path, file_actions, attrp, argv, envp, cwd);
++  int err =
++      spawn_with_cwd(pid, path, file_actions, attrp, argv, envp, cwd, NULL);
 +  free(cwd);
 +  errno = saved_errno;
 +  return err;
@@ -539,6 +575,10 @@ index a69ae41..75d7f62 100644
 +                 const posix_spawnattr_t *restrict attrp,
 +                 char *const argv[restrict], char *const envp[restrict]) {
 +  int saved_errno = errno;
++  if (!file || file[0] == '\0') {
++    errno = saved_errno;
++    return ENOENT;
++  }
 +  int attr_err = validate_spawn_attr(attrp);
 +  if (attr_err != 0) {
 +    errno = saved_errno;
@@ -549,11 +589,29 @@ index a69ae41..75d7f62 100644
 +    errno = saved_errno;
 +    return ENOMEM;
 +  }
++  if (strchr(file, '/') != NULL) {
++    int err =
++        spawn_with_cwd(pid, file, file_actions, attrp, argv, envp, cwd, NULL);
++    free(cwd);
++    errno = saved_errno;
++    return err;
++  }
++  const char *path_env = getenv("PATH");
++  if (!path_env)
++    path_env = "/bin:/usr/bin";
++  if (file_actions_has_chdir(file_actions) &&
++      path_has_relative_entry(path_env)) {
++    int err = spawn_with_cwd(pid, file, file_actions, attrp, argv, envp, cwd,
++                             path_env);
++    free(cwd);
++    errno = saved_errno;
++    return err;
++  }
 +  char *resolved = NULL;
 +  int err = resolve_path_executable(file, cwd, &resolved);
 +  if (err == 0) {
 +    err = spawn_with_cwd(pid, resolved ? resolved : file, file_actions, attrp,
-+                         argv, envp, cwd);
++                         argv, envp, cwd, NULL);
 +  }
 +  free(resolved);
 +  free(cwd);

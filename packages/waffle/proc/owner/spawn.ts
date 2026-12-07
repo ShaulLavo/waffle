@@ -33,6 +33,7 @@ import {
   checkedJobLifetime,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
   inheritedCgroup,
   ProcessErrno,
   ProcessError,
@@ -133,6 +134,8 @@ export interface OwnerSpawnRequest {
   readonly stageActions?: readonly StageFileAction[];
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
   readonly stagePreopens?: readonly StagePreopenSpec[];
+  /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
+  readonly searchPath?: string;
 }
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
@@ -302,9 +305,11 @@ export async function serveSpawn(
     return failure(error);
   }
   const { cloned, staged, exactPlan } = stage;
+  const effectiveCwd =
+    staged?.stagedCwd !== undefined ? checkedProcessCwd(staged.stagedCwd) : prepared.cwd;
   let transport: WorkerProcessTransport;
   try {
-    transport = commit(image, prepared, cloned, staged, exactPlan, host);
+    transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan, host);
   } catch (error) {
     await rollback(
       prepared,
@@ -317,7 +322,12 @@ export async function serveSpawn(
   }
   const cwdStaged =
     forkChild !== undefined ||
-    (exactPlan ? exactPlan.cwdStaged : hasStageActionCwd(prepared.stageActions));
+    prepared.exactDescriptors === true ||
+    hasStageActionCwd(prepared.stageActions);
+  const publishedRequest =
+    effectiveCwd === prepared.request.cwd
+      ? prepared.request
+      : { ...prepared.request, cwd: effectiveCwd };
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,
@@ -325,7 +335,7 @@ export async function serveSpawn(
     id: source.id,
     attachment: prepared.needsAttachment,
     transport,
-    request: prepared.request,
+    request: publishedRequest,
     vfsPid: prepared.vfsPid,
     cloned: cloned !== undefined || staged !== undefined,
     parentVfsPid: image.vfsPid,
@@ -477,8 +487,13 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   };
   try {
     retainResources(image, pid, request, retained);
+    const usesStageContext =
+      request.exactDescriptors === true ||
+      image.activeForkChild !== undefined ||
+      (request.stageActions !== undefined && request.stageActions.length > 0) ||
+      (request.stagePreopens !== undefined && request.stagePreopens.length > 0);
     // One SPAWN_FDS carries at most this many: refused before anything reaches the kernel.
-    if (retained.kernelFds.length > MAX_SPAWN_FDS)
+    if (!usesStageContext && retained.kernelFds.length > MAX_SPAWN_FDS)
       throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit");
     if (request.stagePreopens && request.stagePreopens.length > MAX_SPAWN_FDS)
       throw fail(ProcessErrno.TOOBIG, "too many staged preopens");
@@ -807,6 +822,7 @@ function spawnSignalInit(prepared: Prepared): SpawnSignalInit | undefined {
 function commit(
   image: OwnerImage,
   prepared: Prepared,
+  effectiveCwd: string,
   cloned: number[] | undefined,
   staged: StageContextResult | undefined,
   exactPlan: ExactStagePlan | undefined,
@@ -867,7 +883,7 @@ function commit(
     identity: image.root.identity,
     bindings,
     resources,
-    cwd: prepared.cwd,
+    cwd: effectiveCwd,
     ...(prepared.exactDescriptors ? { exactDescriptors: true } : {}),
     ...(prepared.cgroup === undefined ? {} : { cgroup: prepared.cgroup }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
@@ -895,6 +911,7 @@ function snapshotRequest(
     ...(request.exactDescriptors ? { exactDescriptors: true } : {}),
     ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
+    ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
   };
@@ -975,6 +992,9 @@ function checkedResource(value: unknown): WireResource {
       return { kind: "plain", token: resource.token };
     case "plain-attached":
       return { kind: "plain-attached" };
+    case "untransferable":
+      if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+      return { kind: "untransferable", reason: resource.reason };
     default:
       throw malformed();
   }
@@ -1132,6 +1152,7 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     throw fail(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
   const signalMask = checkedOptionalStageRights(request.signalMask);
   const signalDefault = checkedOptionalStageRights(request.signalDefault);
+  const searchPath = checkedSearchPath(request.searchPath, request.executable);
   const resources = copiedArray(request.resources, checkedResource);
   const stageActions =
     request.stageActions === undefined
@@ -1160,5 +1181,6 @@ function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(signalDefault === undefined ? {} : { signalDefault }),
     ...(stageActions === undefined ? {} : { stageActions }),
     ...(stagePreopens === undefined ? {} : { stagePreopens }),
+    ...(searchPath === undefined ? {} : { searchPath }),
   };
 }

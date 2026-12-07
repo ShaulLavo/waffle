@@ -558,7 +558,7 @@ export class WorkerProcessClient {
       ...this.options.transport,
       generation: this.options.transport.generation + 1,
       cwd: snapshot.cwd,
-      ...(snapshot.exactDescriptors ? { exactDescriptors: true } : {}),
+      exactDescriptors: snapshot.exactDescriptors === true,
       bindings: [],
       resources: [],
     };

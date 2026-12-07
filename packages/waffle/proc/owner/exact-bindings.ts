@@ -10,6 +10,7 @@ import {
   MapConstructor,
   SetConstructor,
   arrayAppend,
+  arraySort,
   mapDelete,
   mapForEach,
   mapGet,
@@ -31,6 +32,7 @@ import type {
   WorkerDescriptorCodec,
   WorkerProcessTransport,
 } from "../worker-client.js";
+import { createUntransferableToken } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 
 export function snapshotSpawnRequest(
@@ -53,6 +55,7 @@ export function snapshotSpawnRequest(
     ...(request.fileActions ? { fileActions: request.fileActions.slice() } : {}),
     ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
+    ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
   };
@@ -68,15 +71,83 @@ export interface ExactExecPlan {
   readonly keptFds: number[];
 }
 
-function collectActionFds(actions: readonly StageFileAction[] | undefined): Set<number> {
-  const referenced = new SetConstructor<number>();
-  if (!actions) return referenced;
-  for (let index = 0; index < actions.length; index++) {
-    const action = actions[index]!;
-    if (action.kind === "dup2") setAdd(referenced, action.oldFd);
-    else if (action.kind === "fchdir") setAdd(referenced, action.fd);
+interface SimulatedSlot {
+  readonly sourceIndex: number | undefined;
+  readonly isVfs: boolean;
+  cloexec: boolean;
+}
+
+function applySimulatedAction(
+  table: Map<number, SimulatedSlot>,
+  action: StageFileAction,
+): boolean {
+  if (action.kind === "open") {
+    mapSet(table, action.targetFd, {
+      sourceIndex: undefined,
+      isVfs: true,
+      cloexec: action.cloexec,
+    });
+    return true;
   }
-  return referenced;
+  if (action.kind === "close") {
+    if (!mapHas(table, action.fd)) return false;
+    mapDelete(table, action.fd);
+    return true;
+  }
+  if (action.kind === "closefrom") {
+    const victims: number[] = [];
+    mapForEach(table, (_slot, fd) => {
+      if (fd >= action.lowFd) arrayAppend(victims, fd);
+    });
+    for (let index = 0; index < victims.length; index++) mapDelete(table, victims[index]!);
+    return true;
+  }
+  if (action.kind === "dup2") {
+    const src = mapGet(table, action.oldFd);
+    if (!src) return false;
+    if (action.oldFd === action.newFd) {
+      src.cloexec = false;
+      return true;
+    }
+    mapSet(table, action.newFd, {
+      sourceIndex: src.sourceIndex,
+      isVfs: src.isVfs,
+      cloexec: false,
+    });
+    return true;
+  }
+  if (action.kind === "fchdir") {
+    const src = mapGet(table, action.fd);
+    return src !== undefined && src.isVfs;
+  }
+  return true;
+}
+
+function survivingNonVfsSources(
+  snapshot: ReturnType<DescriptorTable["snapshotAll"]>,
+  actions: readonly StageFileAction[] | undefined,
+): Set<number> {
+  const table = new MapConstructor<number, SimulatedSlot>();
+  for (let index = 0; index < snapshot.length; index++) {
+    const entry = snapshot[index]!;
+    const kind = entry.descriptor.resource.kind;
+    mapSet(table, entry.fd, {
+      sourceIndex: index,
+      isVfs: kind === "file" || kind === "directory",
+      cloexec: entry.cloexec,
+    });
+  }
+  const list = actions ?? [];
+  for (let index = 0; index < list.length; index++) {
+    if (!applySimulatedAction(table, list[index]!)) return new SetConstructor<number>();
+  }
+  const surviving = new SetConstructor<number>();
+  mapForEach(table, (slot) => {
+    if (!slot.cloexec && slot.sourceIndex !== undefined && !slot.isVfs) {
+      setAdd(surviving, slot.sourceIndex);
+    }
+  });
+  return surviving;
 }
 
 function exportDescriptorRef(
@@ -140,7 +211,9 @@ export function exportLegacyBindings(
 
 /**
  * Snapshot and export all live descriptors for an exact-table `posix_spawn`.
- * Keys VFS resources by exact kernel fd and preserves both `preopen` and `cloexec`.
+ * Keys VFS resources by exact kernel fd, preserves `preopen` and `cloexec`, keeps socket slot
+ * identity through ordered actions (deferring transfer refusal until after actions), and skips
+ * exporting non-VFS descriptors that never survive staging.
  */
 export function exportExactSpawnBindings(
   descriptors: DescriptorTable,
@@ -149,19 +222,31 @@ export function exportExactSpawnBindings(
   pid: number,
 ): { readonly bindings: OwnerWireBinding[]; readonly resources: unknown[] } {
   const snapshot = descriptors.snapshotAll();
-  const referenced = collectActionFds(actions);
+  const survivingNonVfs = survivingNonVfsSources(snapshot, actions);
   const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>();
   const bindings: OwnerWireBinding[] = [];
   const resources: unknown[] = [];
+  let socketRef: number | undefined;
+  let droppedRef: number | undefined;
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
-    if (entry.descriptor.resource.kind === "socket") {
-      if (!entry.cloexec || setHas(referenced, entry.fd)) {
-        throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
+    const kind = entry.descriptor.resource.kind;
+    let reference: number;
+    if (kind === "socket") {
+      if (socketRef === undefined) {
+        socketRef = resources.length;
+        arrayAppend(resources, createUntransferableToken("socket"));
       }
-      continue;
+      reference = socketRef;
+    } else if (kind !== "file" && kind !== "directory" && !setHas(survivingNonVfs, index)) {
+      if (droppedRef === undefined) {
+        droppedRef = resources.length;
+        arrayAppend(resources, createUntransferableToken("dropped"));
+      }
+      reference = droppedRef;
+    } else {
+      reference = exportDescriptorRef(entry.descriptor, pid, references, resources, codec);
     }
-    const reference = exportDescriptorRef(entry.descriptor, pid, references, resources, codec);
     arrayAppend(bindings, {
       fd: entry.fd,
       reference,
@@ -202,11 +287,16 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
     mapDelete(table, current);
     mapSet(table, target, descriptor);
   }
-  const entries: ExactExecEntry[] = [];
-  mapForEach(table, (descriptor, fd) => {
-    arrayAppend(entries, { fd, descriptor });
+  const fds: number[] = [];
+  mapForEach(table, (_descriptor, fd) => {
+    arrayAppend(fds, fd);
   });
-  entries.sort((a, b) => a.fd - b.fd);
+  arraySort(fds, (a, b) => a - b);
+  const entries: ExactExecEntry[] = [];
+  for (let index = 0; index < fds.length; index++) {
+    const fd = fds[index]!;
+    arrayAppend(entries, { fd, descriptor: mapGet(table, fd)! });
+  }
   return { entries, keptFds };
 }
 

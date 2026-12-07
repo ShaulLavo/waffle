@@ -1,3 +1,4 @@
+import { EIO, EMFILE, ENOTCAPABLE, ENOTDIR } from "../../core/control/errno.js";
 import {
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
@@ -37,6 +38,7 @@ import type {
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
 import {
+  FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
@@ -46,14 +48,13 @@ import {
   FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
 } from "../../vfs/kernel/slot-table.js";
+import type { OpenOptions } from "../../vfs/types.js";
 import type { PipeReservation, SharedPipe } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import type { WorkerDescriptorBinding } from "../worker-client.js";
-import type { CommittedResource } from "./attachment.js";
+import type { CommittedResource, UntransferableReason } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 
-const ERRNO_MFILE = 33;
-const ERRNO_NOTDIR = 54;
 const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
 const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
 
@@ -107,11 +108,14 @@ export function kernelRightsToWasiMask(rights: bigint): bigint {
 
 interface ExactVfsSlot {
   readonly kind: "vfs";
+  readonly resource?: "file" | "directory";
   readonly kernelFd: number;
   readonly originalIndex?: number;
   readonly originalKernelFd?: number;
   readonly rightsBase?: bigint;
   readonly rightsInheriting?: bigint;
+  /** Inheriting rights ceiling from the root preopen that authorized an `open` file action. */
+  readonly actionRootCap?: bigint;
   readonly preopen?: string;
   implicitPreopen: boolean;
   namedPreopen: boolean;
@@ -129,7 +133,16 @@ interface ExactNonVfsSlot {
   cloexec: boolean;
 }
 
-type ExactSlot = ExactVfsSlot | ExactNonVfsSlot;
+interface ExactUntransferableSlot {
+  readonly kind: "untransferable";
+  readonly reason: UntransferableReason;
+  readonly preopen?: string;
+  implicitPreopen: boolean;
+  namedPreopen: boolean;
+  cloexec: boolean;
+}
+
+type ExactSlot = ExactVfsSlot | ExactNonVfsSlot | ExactUntransferableSlot;
 
 export interface ExactStagePlan {
   readonly kernelActions: readonly StageFileAction[];
@@ -172,6 +185,7 @@ function seedExactState(
     if (resource?.kind === "vfs") {
       table.set(binding.fd, {
         kind: "vfs",
+        resource: resource.resource,
         kernelFd: resource.kernelFd,
         originalIndex: binding.reference,
         originalKernelFd: resource.kernelFd,
@@ -185,6 +199,17 @@ function seedExactState(
       kernelFdRefs.set(resource.kernelFd, (kernelFdRefs.get(resource.kernelFd) ?? 0) + 1);
       usedKernelFds.add(resource.kernelFd);
       if (resource.kernelFd > maxKernelFd) maxKernelFd = resource.kernelFd;
+      continue;
+    }
+    if (resource?.kind === "untransferable") {
+      table.set(binding.fd, {
+        kind: "untransferable",
+        reason: resource.reason,
+        ...(hasPreopen ? { preopen: binding.preopen } : {}),
+        implicitPreopen: hasPreopen,
+        namedPreopen: false,
+        cloexec: binding.cloexec === true,
+      });
       continue;
     }
     table.set(binding.fd, {
@@ -222,7 +247,87 @@ function allocateKernelFd(state: ExactPlanState): number | ProcessError {
     state.usedKernelFds.add(candidate);
     return candidate;
   }
-  return new ProcessError(ERRNO_MFILE, "too many open kernel descriptors");
+  return new ProcessError(EMFILE, "too many open kernel descriptors");
+}
+
+function findLiveRootPreopen(state: ExactPlanState): ExactVfsSlot | undefined {
+  let root: ExactVfsSlot | undefined;
+  for (const slot of state.table.values()) {
+    if (slot.kind === "vfs" && slot.preopen === "/" && slot.resource === "directory") {
+      root = slot;
+    }
+  }
+  return root;
+}
+
+function checkRootOpenAuthority(
+  root: ExactVfsSlot | undefined,
+  action: Extract<StageFileAction, { readonly kind: "open" }>,
+): ProcessError | undefined {
+  if (!root) return new ProcessError(ENOTCAPABLE, "open file action requires a root preopen");
+  const base = root.rightsBase ?? 0n;
+  const inherit = root.rightsInheriting ?? 0n;
+  if ((base & RIGHT_PATH_OPEN) === 0n) {
+    return new ProcessError(ENOTCAPABLE, "root preopen lacks path_open right");
+  }
+  if (action.options.create && (base & RIGHT_PATH_CREATE_FILE) === 0n) {
+    return new ProcessError(ENOTCAPABLE, "root preopen lacks path_create_file right");
+  }
+  if (
+    action.options.truncate &&
+    ((base & RIGHT_PATH_FILESTAT_SET_SIZE) === 0n || (inherit & RIGHT_FD_FILESTAT_SET_SIZE) === 0n)
+  ) {
+    return new ProcessError(ENOTCAPABLE, "root preopen lacks truncate right");
+  }
+  return checkRootOpenAccess(inherit, action.options);
+}
+
+function checkRootOpenAccess(inherit: bigint, options: OpenOptions): ProcessError | undefined {
+  if (options.access === "read") {
+    const needed = options.directory ? RIGHT_FD_READDIR : RIGHT_FD_READ;
+    if ((inherit & needed) === 0n) {
+      return new ProcessError(ENOTCAPABLE, "root preopen lacks read inheriting right");
+    }
+    return undefined;
+  }
+  if (options.access === "write" && (inherit & RIGHT_FD_WRITE) === 0n) {
+    return new ProcessError(ENOTCAPABLE, "root preopen lacks write inheriting right");
+  }
+  if (
+    options.access === "readwrite" &&
+    (inherit & (RIGHT_FD_READ | RIGHT_FD_WRITE)) !== (RIGHT_FD_READ | RIGHT_FD_WRITE)
+  ) {
+    return new ProcessError(ENOTCAPABLE, "root preopen lacks read/write inheriting rights");
+  }
+  return undefined;
+}
+
+function checkRootCwdAuthority(root: ExactVfsSlot | undefined): ProcessError | undefined {
+  if (!root || ((root.rightsBase ?? 0n) & RIGHT_PATH_FILESTAT_GET) === 0n) {
+    return new ProcessError(ENOTCAPABLE, "cwd file action requires root path_filestat_get right");
+  }
+  return undefined;
+}
+
+function openKernelRightsFor(access: OpenOptions["access"], rootInheriting: bigint): bigint {
+  let rights = FD_RIGHT_STAT | FD_RIGHT_LOCK;
+  if ((rootInheriting & (RIGHT_FD_SEEK | RIGHT_FD_TELL)) !== 0n) rights |= FD_RIGHT_SEEK;
+  if ((rootInheriting & (RIGHT_FD_SYNC | RIGHT_FD_DATASYNC)) !== 0n) rights |= FD_RIGHT_SYNC;
+  if ((rootInheriting & RIGHT_POLL_FD_READWRITE) !== 0n) rights |= FD_RIGHT_POLL;
+  if (
+    (access === "read" || access === "readwrite") &&
+    (rootInheriting & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n
+  ) {
+    rights |= FD_RIGHT_READ;
+  }
+  if ((access === "write" || access === "readwrite") && (rootInheriting & RIGHT_FD_WRITE) !== 0n) {
+    rights |= FD_RIGHT_WRITE;
+  }
+  return rights;
+}
+
+function canReuseTargetKernelFd(state: ExactPlanState, slot: ExactSlot | undefined): boolean {
+  return slot?.kind === "vfs" && state.kernelFdRefs.get(slot.kernelFd) === 1;
 }
 
 function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
@@ -241,18 +346,32 @@ function applyExactOpen(
   action: Extract<StageFileAction, { readonly kind: "open" }>,
   state: ExactPlanState,
 ): ProcessError | undefined {
-  const allocated = allocateKernelFd(state);
-  if (allocated instanceof ProcessError) return allocated;
+  const root = findLiveRootPreopen(state);
+  const denied = checkRootOpenAuthority(root, action);
+  if (denied) return denied;
+  const rootInheriting = root!.rightsInheriting ?? 0n;
+  const existing = state.table.get(action.targetFd);
+  const reuseInPlace = canReuseTargetKernelFd(state, existing);
+  const targetKernelFd = reuseInPlace
+    ? (existing as ExactVfsSlot).kernelFd
+    : allocateKernelFd(state);
+  if (targetKernelFd instanceof ProcessError) return targetKernelFd;
   state.needsKernelStage = true;
   state.hasFallibleKernelPrefix = true;
-  state.kernelActions.push({ ...action, targetFd: allocated });
-  const existing = state.table.get(action.targetFd);
-  if (existing?.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
-  state.kernelFdRefs.set(allocated, 1);
-  if (!action.cloexec) state.kernelCloexecCleared.add(allocated);
+  state.kernelActions.push({
+    ...action,
+    targetFd: targetKernelFd,
+    rootFd: root!.kernelFd,
+    rights: openKernelRightsFor(action.options.access, rootInheriting),
+  });
+  if (!reuseInPlace && existing?.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
+  state.kernelFdRefs.set(targetKernelFd, 1);
+  if (action.cloexec) state.kernelCloexecCleared.delete(targetKernelFd);
+  else state.kernelCloexecCleared.add(targetKernelFd);
   state.table.set(action.targetFd, {
     kind: "vfs",
-    kernelFd: allocated,
+    kernelFd: targetKernelFd,
+    actionRootCap: rootInheriting,
     implicitPreopen: false,
     namedPreopen: false,
     cloexec: action.cloexec,
@@ -296,7 +415,7 @@ function applyExactDup2(
     return undefined;
   }
   const replaced = state.table.get(newFd);
-  if (source.kind === "non-vfs") {
+  if (source.kind !== "vfs") {
     if (replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
     state.table.set(newFd, {
       ...source,
@@ -306,23 +425,55 @@ function applyExactDup2(
     });
     return undefined;
   }
-  const allocated = allocateKernelFd(state);
-  if (allocated instanceof ProcessError) return allocated;
+  const reuseInPlace = canReuseTargetKernelFd(state, replaced);
+  const targetKernelFd = reuseInPlace
+    ? (replaced as ExactVfsSlot).kernelFd
+    : allocateKernelFd(state);
+  if (targetKernelFd instanceof ProcessError) return targetKernelFd;
   state.needsKernelStage = true;
-  state.kernelActions.push({ kind: "dup2", oldFd: source.kernelFd, newFd: allocated });
-  if (replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
-  state.kernelFdRefs.set(allocated, 1);
-  state.kernelCloexecCleared.add(allocated);
+  state.kernelActions.push({ kind: "dup2", oldFd: source.kernelFd, newFd: targetKernelFd });
+  if (!reuseInPlace && replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
+  state.kernelFdRefs.set(targetKernelFd, 1);
+  state.kernelCloexecCleared.add(targetKernelFd);
   state.table.set(newFd, {
     kind: "vfs",
-    kernelFd: allocated,
+    ...(source.resource === undefined ? {} : { resource: source.resource }),
+    kernelFd: targetKernelFd,
     ...(source.rightsBase === undefined ? {} : { rightsBase: source.rightsBase }),
     ...(source.rightsInheriting === undefined ? {} : { rightsInheriting: source.rightsInheriting }),
+    ...(source.actionRootCap === undefined ? {} : { actionRootCap: source.actionRootCap }),
     ...(source.preopen === undefined ? {} : { preopen: source.preopen }),
     implicitPreopen: false,
     namedPreopen: source.preopen !== undefined,
     cloexec: false,
   });
+  return undefined;
+}
+
+function applyExactChdir(path: string, state: ExactPlanState): ProcessError | undefined {
+  const root = findLiveRootPreopen(state);
+  const denied = checkRootCwdAuthority(root);
+  if (denied) return denied;
+  state.needsKernelStage = true;
+  state.hasFallibleKernelPrefix = true;
+  state.cwdStaged = true;
+  state.kernelActions.push({ kind: "chdir", path, rootFd: root!.kernelFd });
+  return undefined;
+}
+
+function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | undefined {
+  const slot = state.table.get(fd);
+  if (!slot) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
+  if (slot.kind !== "vfs" || slot.resource === "file") {
+    return new ProcessError(ENOTDIR, "not a directory");
+  }
+  const root = findLiveRootPreopen(state);
+  const denied = checkRootCwdAuthority(root);
+  if (denied) return denied;
+  state.needsKernelStage = true;
+  state.hasFallibleKernelPrefix = true;
+  state.cwdStaged = true;
+  state.kernelActions.push({ kind: "fchdir", fd: slot.kernelFd, rootFd: root!.kernelFd });
   return undefined;
 }
 
@@ -341,22 +492,21 @@ function applyExactAction(
     case "dup2":
       return applyExactDup2(action.oldFd, action.newFd, state);
     case "chdir":
-      state.needsKernelStage = true;
-      state.hasFallibleKernelPrefix = true;
-      state.cwdStaged = true;
-      state.kernelActions.push(action);
-      return undefined;
-    case "fchdir": {
-      const slot = state.table.get(action.fd);
-      if (!slot) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${action.fd}`);
-      if (slot.kind !== "vfs") return new ProcessError(ERRNO_NOTDIR, "not a directory");
-      state.needsKernelStage = true;
-      state.hasFallibleKernelPrefix = true;
-      state.cwdStaged = true;
-      state.kernelActions.push({ kind: "fchdir", fd: slot.kernelFd });
-      return undefined;
-    }
+      return applyExactChdir(action.path, state);
+    case "fchdir":
+      return applyExactFchdir(action.fd, state);
   }
+}
+
+function survivingUntransferableError(table: ReadonlyMap<number, ExactSlot>): ProcessError | undefined {
+  for (const slot of table.values()) {
+    if (slot.kind !== "untransferable") continue;
+    if (slot.reason === "socket") {
+      return new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
+    }
+    return new ProcessError(ProcessErrno.INVAL, "untransferable descriptor survived staging");
+  }
+  return undefined;
 }
 
 /**
@@ -386,6 +536,17 @@ export function planExactStage(
     if (!slot.cloexec) continue;
     state.table.delete(fd);
     if (slot.kind === "vfs") releaseKernelFdRef(state, slot.kernelFd);
+  }
+  const transferError = survivingUntransferableError(state.table);
+  if (transferError) {
+    if (!state.hasFallibleKernelPrefix) throw transferError;
+    return {
+      kernelActions: state.kernelActions,
+      slots: state.table,
+      needsKernelStage: true,
+      cwdStaged: state.cwdStaged,
+      deferredError: transferError,
+    };
   }
   for (const slot of state.table.values()) {
     if (slot.kind !== "vfs") continue;
@@ -418,17 +579,21 @@ function compactImplicitPreopens(table: Map<number, ExactSlot>): void {
   }
 }
 
+function assertNoHoleBefore(table: ReadonlyMap<number, ExactSlot>, fd: number): void {
+  for (let hole = 3; hole < fd; hole++) {
+    if (!table.has(hole)) {
+      throw new ProcessError(
+        ProcessErrno.INVAL,
+        `named preopen at descriptor ${fd} sits behind empty slot ${hole}`,
+      );
+    }
+  }
+}
+
 function checkNamedPreopens(table: ReadonlyMap<number, ExactSlot>): void {
   for (const [fd, slot] of table.entries()) {
     if (!slot.namedPreopen || slot.preopen === undefined || fd < 3) continue;
-    for (let hole = 3; hole < fd; hole++) {
-      if (!table.has(hole)) {
-        throw new ProcessError(
-          ProcessErrno.INVAL,
-          `named preopen at descriptor ${fd} sits behind empty slot ${hole}`,
-        );
-      }
-    }
+    assertNoHoleBefore(table, fd);
   }
 }
 
@@ -486,10 +651,12 @@ function exactSlotRights(
       rightsInheriting: live.resource === "directory" ? (slot.rightsInheriting ?? 0n) : 0n,
     };
   }
-  const base =
+  const kernelMask =
     live.resource === "directory" && (live.rights & FD_RIGHT_STAT) !== 0n
-      ? RIGHTS_ALL
+      ? RIGHTS_ALL | RIGHTS_SET_MODE
       : kernelRightsToWasiMask(live.rights);
+  const cap = slot.actionRootCap ?? 0n;
+  const base = kernelMask & cap;
   return {
     rightsBase: base,
     rightsInheriting: live.resource === "directory" ? base : 0n,
@@ -503,7 +670,15 @@ function buildExactBinding(
   usedOriginalIndices: ReadonlySet<number>,
   stagedRefByKfd: Map<number, number>,
   resources: unknown[],
-): WorkerDescriptorBinding | undefined {
+): WorkerDescriptorBinding {
+  if (slot.kind === "untransferable") {
+    throw new ProcessError(
+      slot.reason === "socket" ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
+      slot.reason === "socket"
+        ? "socket inheritance is unsupported"
+        : "untransferable descriptor survived staging",
+    );
+  }
   if (slot.kind === "non-vfs") {
     return {
       fd,
@@ -514,7 +689,12 @@ function buildExactBinding(
     };
   }
   const live = vfsByFd.get(slot.kernelFd);
-  if (!live) return undefined;
+  if (!live) {
+    throw new ProcessError(
+      EIO,
+      `staged kernel descriptor ${slot.kernelFd} missing for guest fd ${fd}`,
+    );
+  }
   const reference = resolveVfsReference(slot, live, usedOriginalIndices, stagedRefByKfd, resources);
   const { rightsBase, rightsInheriting } = exactSlotRights(slot, live);
   return {
@@ -528,7 +708,8 @@ function buildExactBinding(
 
 /**
  * Compact implicit preopens into holes >= 3, reject named preopens behind a hole, drop unused
- * original resources/reservations, and emit the child's exact guest bindings.
+ * original resources/reservations, reconcile against the checked kernel stage result, and emit
+ * the child's exact guest bindings.
  */
 export function finalizeExactStage(
   plan: ExactStagePlan,
@@ -551,11 +732,14 @@ export function finalizeExactStage(
       usedOriginalIndices.add(slot.originalIndex);
       continue;
     }
-    if (
-      slot.originalIndex !== undefined &&
-      slot.kernelFd === slot.originalKernelFd &&
-      vfsByFd.has(slot.kernelFd)
-    ) {
+    if (slot.kind !== "vfs") continue;
+    if (!vfsByFd.has(slot.kernelFd)) {
+      throw new ProcessError(
+        EIO,
+        `staged kernel descriptor ${slot.kernelFd} missing from kernel result`,
+      );
+    }
+    if (slot.originalIndex !== undefined && slot.kernelFd === slot.originalKernelFd) {
       usedOriginalIndices.add(slot.originalIndex);
     }
   }
@@ -569,15 +753,9 @@ export function finalizeExactStage(
   const stagedRefByKfd = new Map<number, number>();
   const bindings: WorkerDescriptorBinding[] = [];
   for (const [fd, slot] of table.entries()) {
-    const binding = buildExactBinding(
-      fd,
-      slot,
-      vfsByFd,
-      usedOriginalIndices,
-      stagedRefByKfd,
-      resources,
+    bindings.push(
+      buildExactBinding(fd, slot, vfsByFd, usedOriginalIndices, stagedRefByKfd, resources),
     );
-    if (binding) bindings.push(binding);
   }
   bindings.sort((a, b) => a.fd - b.fd);
   return { bindings, resources, unusedReservations };

@@ -199,6 +199,7 @@ export class LaneKernel {
         childContextKey: reply.res,
         preopenFds: decoded.preopenFds,
         vfsEntries: decoded.vfsEntries,
+        ...(decoded.stagedCwd === undefined ? {} : { stagedCwd: decoded.stagedCwd }),
       };
     });
   }

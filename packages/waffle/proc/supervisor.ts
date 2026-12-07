@@ -826,6 +826,7 @@ export class ProcessSupervisor {
         },
         image.request!.argv,
         this.options.commandPrograms?.(record.rootPid),
+        image.request!.searchPath,
       );
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);

@@ -174,6 +174,8 @@ export function retainCooperativePath(
  */
 export interface FileSystem {
   preopen(path: string): FileHandle;
+  /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
+  isRootDirectory?(handle: FileHandle): boolean;
   /** One retain/release pair per open description; duplicates share that lifetime. */
   retain(handle: FileHandle, intent?: RetainIntent): void;
   /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */

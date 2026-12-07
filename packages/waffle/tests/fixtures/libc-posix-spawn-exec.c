@@ -31,6 +31,20 @@ static int run_child(int argc, char **argv) {
     return 42;
   }
 
+  if (strcmp(mode, "escape") == 0) {
+    const char *expected = "q\"b\\t\tn\nc\x01\x1fu:caf\xc3\xa9";
+    const char *v = getenv("ESC_VAL");
+    check(argc > 2 && strcmp(argv[2], expected) == 0, "escape argv match");
+    check(v != NULL && strcmp(v, expected) == 0, "escape env match");
+    say("escape: ok\n");
+    return 0;
+  }
+
+  if (strncmp(mode, "script-", 7) == 0) {
+    say("script: %s\n", mode + 7);
+    return 0;
+  }
+
   if (strcmp(mode, "actions") == 0) {
     char cwd[256];
     check(getcwd(cwd, sizeof cwd) != NULL, "child getcwd");
@@ -189,6 +203,17 @@ static int run_child(int argc, char **argv) {
   return 1;
 }
 
+static void write_script(const char *path, const char *self, const char *tag) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  check(fd >= 0, "open script");
+  char content[512];
+  int len = snprintf(content, sizeof content, "#!%s script-%s\n", self, tag);
+  check(len > 0 && (size_t)len < sizeof content, "format script");
+  check(write(fd, content, (size_t)len) == len, "write script");
+  check(close(fd) == 0, "close script");
+  check(chmod(path, 0755) == 0, "chmod script");
+}
+
 static void split_self(const char *self, char *dir_out, size_t dir_cap,
                        char *base_out, size_t base_cap) {
   const char *slash = strrchr(self, '/');
@@ -240,6 +265,20 @@ int main(int argc, char **argv) {
     check(waitpid(child, &status, 0) == child, "wait basic");
     check(WIFEXITED(status) && WEXITSTATUS(status) == 42, "basic exit 42");
     say("basic-wait: 42\n");
+  }
+
+  // 1b. Round-trip quotes, backslashes, control bytes, and UTF-8 in argv and env.
+  {
+    pid_t child = -1;
+    char *cargv[] = {(char *)self, "escape",
+                     "q\"b\\t\tn\nc\x01\x1fu:caf\xc3\xa9", NULL};
+    char *cenv[] = {"ESC_VAL=q\"b\\t\tn\nc\x01\x1fu:caf\xc3\xa9", NULL};
+    int rc = posix_spawn(&child, self, NULL, NULL, cargv, cenv);
+    check(rc == 0 && child > 0, "escape posix_spawn");
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait escape");
   }
 
   // 2. Ordered file_actions: addchdir_np, addopen, adddup2, addclose, addclosefrom_np.
@@ -476,6 +515,155 @@ int main(int argc, char **argv) {
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
           "wait spawnp");
+
+    // Trailing slash in PATH entry.
+    snprintf(path_val, sizeof path_val, "%s/:%s/missing", self_dir, work);
+    check(setenv("PATH", path_val, 1) == 0, "setenv PATH trailing slash");
+    char *ts_argv[] = {self_base, "spawnp", "trailing-slash", NULL};
+    int rc_ts = posix_spawnp(&child, self_base, NULL, NULL, ts_argv, cenv);
+    check(rc_ts == 0 && child > 0, "posix_spawnp trailing slash");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait spawnp trailing slash");
+  }
+
+  // 9b. Relative executable lookup & PATH search after addchdir_np / addfchdir_np,
+  //     with distinct programs sharing the same relative name in parent vs child cwd.
+  char p_prog[192], s1_prog[192], s2_prog[192];
+  char p_relbin[192], p_tool[224], s1_relbin[192], s1_tool[224];
+  char s1_noexec[192], s1_blocked[224];
+  snprintf(p_prog, sizeof p_prog, "%s/same_prog", work);
+  snprintf(s1_prog, sizeof s1_prog, "%s/same_prog", sub1);
+  snprintf(s2_prog, sizeof s2_prog, "%s/same_prog", sub2);
+  snprintf(p_relbin, sizeof p_relbin, "%s/relbin", work);
+  snprintf(p_tool, sizeof p_tool, "%s/tool", p_relbin);
+  snprintf(s1_relbin, sizeof s1_relbin, "%s/relbin", sub1);
+  snprintf(s1_tool, sizeof s1_tool, "%s/tool", s1_relbin);
+  snprintf(s1_noexec, sizeof s1_noexec, "%s/relnoexec", sub1);
+  snprintf(s1_blocked, sizeof s1_blocked, "%s/blocked_rel", s1_noexec);
+  check(mkdir(p_relbin, 0755) == 0, "mkdir p_relbin");
+  check(mkdir(s1_relbin, 0755) == 0, "mkdir s1_relbin");
+  check(mkdir(s1_noexec, 0755) == 0, "mkdir s1_noexec");
+  write_script(p_prog, self, "parent");
+  write_script(s1_prog, self, "sub1");
+  write_script(s2_prog, self, "sub2");
+  write_script(p_tool, self, "relbin-parent");
+  write_script(s1_tool, self, "relbin-sub1");
+  {
+    int bf = open(s1_blocked, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(bf >= 0, "create blocked_rel");
+    close(bf);
+  }
+  {
+    char *cenv[] = {NULL};
+    char *rargv[] = {"./same_prog", NULL};
+    int status = 0;
+
+    // Relative posix_spawn after addchdir_np selects sub1/same_prog (not work/same_prog).
+    posix_spawn_file_actions_t fa1;
+    check(posix_spawn_file_actions_init(&fa1) == 0, "fa rel chdir");
+    check(posix_spawn_file_actions_addchdir_np(&fa1, sub1) == 0, "addchdir rel");
+    pid_t child = -1;
+    check(posix_spawn(&child, "./same_prog", &fa1, NULL, rargv, cenv) == 0,
+          "rel posix_spawn chdir");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel chdir");
+
+    // Relative slash-containing posix_spawnp after addchdir_np selects sub1/same_prog.
+    child = -1;
+    check(posix_spawnp(&child, "./same_prog", &fa1, NULL, rargv, cenv) == 0,
+          "rel posix_spawnp slash chdir");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel spawnp slash");
+
+    // Bare posix_spawnp with empty PATH ("") after addchdir_np selects sub1/same_prog.
+    check(setenv("PATH", "", 1) == 0, "setenv empty PATH");
+    char *bare_argv[] = {"same_prog", NULL};
+    child = -1;
+    check(posix_spawnp(&child, "same_prog", &fa1, NULL, bare_argv, cenv) == 0,
+          "rel posix_spawnp empty PATH");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel spawnp empty PATH");
+
+    // Bare posix_spawnp with relative PATH ("relbin") after addchdir_np selects sub1/relbin/tool.
+    check(setenv("PATH", "relbin", 1) == 0, "setenv relbin PATH");
+    char *tool_argv[] = {"tool", NULL};
+    child = -1;
+    check(posix_spawnp(&child, "tool", &fa1, NULL, tool_argv, cenv) == 0,
+          "rel posix_spawnp relbin");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel spawnp relbin");
+
+    // Bare posix_spawnp with relative PATH preserves EACCES over trailing ENOENT.
+    check(setenv("PATH", "relnoexec:missing", 1) == 0, "setenv relnoexec PATH");
+    char *blk_argv[] = {"blocked_rel", NULL};
+    child = 66666;
+    int rc_blk = posix_spawnp(&child, "blocked_rel", &fa1, NULL, blk_argv, cenv);
+    check(rc_blk == EACCES && child == 66666, "rel posix_spawnp EACCES");
+    say("rel-spawnp-eacces: EACCES\n");
+    check(posix_spawn_file_actions_destroy(&fa1) == 0, "destroy fa1");
+
+    // Relative posix_spawn & empty-entry PATH posix_spawnp after addfchdir_np select sub2/same_prog.
+    int sub2_fd = open(sub2, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    check(sub2_fd >= 0, "open sub2 for rel fchdir");
+    posix_spawn_file_actions_t fa2;
+    check(posix_spawn_file_actions_init(&fa2) == 0, "fa rel fchdir");
+    check(posix_spawn_file_actions_addfchdir_np(&fa2, sub2_fd) == 0,
+          "addfchdir rel");
+    child = -1;
+    check(posix_spawn(&child, "./same_prog", &fa2, NULL, rargv, cenv) == 0,
+          "rel posix_spawn fchdir");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel fchdir");
+
+    check(setenv("PATH", ":/nonexistent", 1) == 0, "setenv leading-empty PATH");
+    child = -1;
+    check(posix_spawnp(&child, "same_prog", &fa2, NULL, bare_argv, cenv) == 0,
+          "rel posix_spawnp leading-empty fchdir");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait rel spawnp leading-empty fchdir");
+    check(posix_spawn_file_actions_destroy(&fa2) == 0, "destroy fa2");
+    close(sub2_fd);
+  }
+
+  // 9c. Empty pathname in open/chdir file actions fails with ENOENT at action execution time.
+  {
+    char *cargv[] = {(char *)self, "basic", NULL};
+    char *cenv[] = {NULL};
+    pid_t child = 44444;
+
+    posix_spawn_file_actions_t fa_open;
+    check(posix_spawn_file_actions_init(&fa_open) == 0, "fa empty open");
+    check(posix_spawn_file_actions_addopen(&fa_open, 7, "", O_RDONLY, 0) == 0,
+          "addopen empty");
+    int rc_open = posix_spawn(&child, self, &fa_open, NULL, cargv, cenv);
+    check(posix_spawn_file_actions_destroy(&fa_open) == 0, "destroy fa_open");
+    check(rc_open == ENOENT && child == 44444, "empty open path -> ENOENT");
+
+    posix_spawn_file_actions_t fa_chdir;
+    check(posix_spawn_file_actions_init(&fa_chdir) == 0, "fa empty chdir");
+    check(posix_spawn_file_actions_addchdir_np(&fa_chdir, "") == 0,
+          "addchdir empty");
+    int rc_chdir = posix_spawn(&child, self, &fa_chdir, NULL, cargv, cenv);
+    check(posix_spawn_file_actions_destroy(&fa_chdir) == 0, "destroy fa_chdir");
+    check(rc_chdir == ENOENT && child == 44444, "empty chdir path -> ENOENT");
+
+    posix_spawn_file_actions_t fa_order;
+    check(posix_spawn_file_actions_init(&fa_order) == 0, "fa empty order");
+    check(posix_spawn_file_actions_adddup2(&fa_order, 99, 7) == 0,
+          "adddup2 99->7");
+    check(posix_spawn_file_actions_addopen(&fa_order, 7, "", O_RDONLY, 0) == 0,
+          "addopen empty after bad dup2");
+    int rc_order = posix_spawn(&child, self, &fa_order, NULL, cargv, cenv);
+    check(posix_spawn_file_actions_destroy(&fa_order) == 0, "destroy fa_order");
+    check(rc_order == EBADF && child == 44444, "bad dup2 beats late empty open");
+    say("empty-path: ENOENT,ENOENT,EBADF\n");
   }
 
   // 10. execve / execle / execl / execv / execvp / execlp chain preserving PID, cwd, and CLOEXEC.
@@ -502,7 +690,16 @@ int main(int argc, char **argv) {
   unlink("exec-drop.txt");
   unlink(out_file);
   unlink(noexec_cmd);
+  unlink(p_prog);
+  unlink(s1_prog);
+  unlink(s2_prog);
+  unlink(p_tool);
+  unlink(s1_tool);
+  unlink(s1_blocked);
   check(chdir("/") == 0, "chdir /");
+  rmdir(p_relbin);
+  rmdir(s1_relbin);
+  rmdir(s1_noexec);
   rmdir(sub1);
   rmdir(sub2);
   rmdir(noexec_dir);

@@ -1,5 +1,6 @@
 basic: argc=3 arg2=hello"world env=val1 quote=a"b\c
 basic-wait: 42
+escape: ok
 actions-out: cwd=sub1 closed=1,1,1
 fchdir: cwd=sub2
 selfdup: AB
@@ -9,6 +10,15 @@ signals: hup=1 usr2=0 int_ign=1 usr1_dfl=1 term_dfl=1
 setpgroup: ok
 spawnp-eacces: EACCES
 spawnp: ok found
+spawnp: ok trailing-slash
+script: sub1
+script: sub1
+script: sub1
+script: relbin-sub1
+rel-spawnp-eacces: EACCES
+script: sub2
+script: sub2
+empty-path: ENOENT,ENOENT,EBADF
 exec-fail: ENOENT
 execle: ok
 execl: ok

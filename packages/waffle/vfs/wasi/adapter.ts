@@ -239,6 +239,27 @@ export class VfsWasiFileSystem implements FileSystem {
     return handle;
   }
 
+  /**
+   * True iff `handle` names the filesystem root (`/`), checked via cached preopen or stateless
+   * `STAT("/")` so worker bootstrap never opens a second root kernel descriptor.
+   */
+  isRootDirectory(handle: FileHandle): boolean {
+    const st = this.stat(handle);
+    if (st.kind !== "directory") return false;
+    const cachedRoot = this.preopens.get("/");
+    if (cachedRoot !== undefined && this.handles.has(cachedRoot)) {
+      if (handle === cachedRoot) return true;
+      const rootSt = this.stat(cachedRoot);
+      return st.ino === rootSt.ino && st.dev === rootSt.dev;
+    }
+    try {
+      const rootSt = pathStatToFileStat(this.client.statSync(encodePathBytes("/")));
+      return st.ino === rootSt.ino && st.dev === rootSt.dev;
+    } catch {
+      return false;
+    }
+  }
+
   writeFile(path: string, bytes: Uint8Array): void {
     if (!canonical(path)) throw new FilesystemError(28, "Noncanonical pathname");
     const fd = this.client.openSync(encodePathBytes(path), {

@@ -238,6 +238,20 @@ export function encodeStageContextPayload(
   return cursor.offset;
 }
 
+function writeOptionalRootFd(cursor: BinaryCursor, rootFd: number | undefined): void {
+  const hasRootFd = rootFd !== undefined;
+  cursor.writeU8(hasRootFd ? 1 : 0);
+  if (hasRootFd) cursor.writeI32(rootFd);
+}
+
+function readOptionalRootFd(cursor: BinaryCursor): number | undefined {
+  const hasRootFd = cursor.readU8();
+  if (hasRootFd > 1) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT rootFd flag ${hasRootFd}`);
+  }
+  return hasRootFd === 1 ? cursor.readI32() : undefined;
+}
+
 function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
   switch (action.kind) {
     case "open": {
@@ -248,6 +262,7 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       const hasRights = action.rights !== undefined;
       cursor.writeU8(hasRights ? 1 : 0);
       if (hasRights) cursor.writeU64(action.rights);
+      writeOptionalRootFd(cursor, action.rootFd);
       cursor.writeString(action.path);
       return;
     }
@@ -262,11 +277,13 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       return;
     case "chdir":
       cursor.writeU8(StageActionTag.CHDIR);
+      writeOptionalRootFd(cursor, action.rootFd);
       cursor.writeString(action.path);
       return;
     case "fchdir":
       cursor.writeU8(StageActionTag.FCHDIR);
       cursor.writeI32(action.fd);
+      writeOptionalRootFd(cursor, action.rootFd);
       return;
     case "closefrom":
       cursor.writeU8(StageActionTag.CLOSEFROM);
@@ -290,6 +307,7 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         );
       }
       const rights = hasRights === 1 ? cursor.readU64() : undefined;
+      const rootFd = readOptionalRootFd(cursor);
       const path = cursor.readString();
       const decoded = decodeOpenFlags(flags, mode);
       return {
@@ -300,16 +318,23 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         cloexec: decoded.cloexec,
         nonBlock: decoded.nonBlock,
         ...(rights !== undefined ? { rights } : {}),
+        ...(rootFd !== undefined ? { rootFd } : {}),
       };
     }
     case StageActionTag.CLOSE:
       return { kind: "close", fd: cursor.readI32() };
     case StageActionTag.DUP2:
       return { kind: "dup2", oldFd: cursor.readI32(), newFd: cursor.readI32() };
-    case StageActionTag.CHDIR:
-      return { kind: "chdir", path: cursor.readString() };
-    case StageActionTag.FCHDIR:
-      return { kind: "fchdir", fd: cursor.readI32() };
+    case StageActionTag.CHDIR: {
+      const rootFd = readOptionalRootFd(cursor);
+      const path = cursor.readString();
+      return { kind: "chdir", path, ...(rootFd !== undefined ? { rootFd } : {}) };
+    }
+    case StageActionTag.FCHDIR: {
+      const fd = cursor.readI32();
+      const rootFd = readOptionalRootFd(cursor);
+      return { kind: "fchdir", fd, ...(rootFd !== undefined ? { rootFd } : {}) };
+    }
     case StageActionTag.CLOSEFROM:
       return { kind: "closefrom", lowFd: cursor.readI32() };
     default:
@@ -359,10 +384,11 @@ function decodeStageContextPayload(payload: Uint8Array): {
   return { actions, preopens };
 }
 
-/** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries`) into `out`; returns byte length. */
+/** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries` + optional `stagedCwd`) into `out`. */
 function encodeStageContextReply(
   preopenFds: readonly number[],
   vfsEntries: readonly StageVfsEntry[],
+  stagedCwd: string | undefined,
   out: Uint8Array,
 ): number {
   if (preopenFds.length > MAX_SPAWN_FDS || vfsEntries.length > 0xffff) {
@@ -380,13 +406,17 @@ function encodeStageContextReply(
     cursor.writeU8(entry.resource === "directory" ? 1 : 0);
     cursor.writeU64(entry.rights);
   }
+  const hasCwd = stagedCwd !== undefined;
+  cursor.writeU8(hasCwd ? 1 : 0);
+  if (hasCwd) cursor.writeString(stagedCwd);
   return cursor.offset;
 }
 
-/** Decode `STAGE_CONTEXT` reply payload (`preopenFds` + final `vfsEntries`). */
+/** Decode `STAGE_CONTEXT` reply payload (`preopenFds` + final `vfsEntries` + optional `stagedCwd`). */
 export function decodeStageContextReply(payload: Uint8Array): {
   readonly preopenFds: number[];
   readonly vfsEntries: StageVfsEntry[];
+  readonly stagedCwd?: string;
 } {
   if (payload.byteLength === 0) return { preopenFds: [], vfsEntries: [] };
   const cursor = new BinaryCursor(payload);
@@ -413,10 +443,15 @@ export function decodeStageContextReply(payload: Uint8Array): {
       rights,
     });
   }
+  const hasCwd = cursor.readU8();
+  if (hasCwd > 1) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply cwd flag ${hasCwd}`);
+  }
+  const stagedCwd = hasCwd === 1 ? cursor.readString() : undefined;
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT reply");
   }
-  return { preopenFds, vfsEntries };
+  return { preopenFds, vfsEntries, ...(stagedCwd === undefined ? {} : { stagedCwd }) };
 }
 
 /**
@@ -466,6 +501,7 @@ export async function serveAuthorityFrame(
       const replyBytes = encodeStageContextReply(
         staged.preopenFds,
         staged.vfsEntries,
+        staged.stagedCwd,
         replyPayload,
       );
       return { res: staged.childContextKey, replyBytes };

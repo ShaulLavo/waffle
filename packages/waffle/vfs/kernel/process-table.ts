@@ -21,6 +21,7 @@ import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ROOT_BYTES = new Uint8Array([0x2f]);
 const DOT_BYTES = new Uint8Array([0x2e]);
 
@@ -81,11 +82,13 @@ export type StageFileAction =
       readonly cloexec: boolean;
       readonly nonBlock: boolean;
       readonly rights?: bigint;
+      /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
+      readonly rootFd?: number;
     }
   | { readonly kind: "close"; readonly fd: number }
   | { readonly kind: "dup2"; readonly oldFd: number; readonly newFd: number }
-  | { readonly kind: "chdir"; readonly path: string }
-  | { readonly kind: "fchdir"; readonly fd: number }
+  | { readonly kind: "chdir"; readonly path: string; readonly rootFd?: number }
+  | { readonly kind: "fchdir"; readonly fd: number; readonly rootFd?: number }
   | { readonly kind: "closefrom"; readonly lowFd: number };
 
 /** Implicit runtime-managed preopen installed after `FD_CLOEXEC` descriptors drop. */
@@ -119,6 +122,8 @@ export interface StageContextResult {
   readonly childContextKey: bigint;
   readonly preopenFds: readonly number[];
   readonly vfsEntries: readonly StageVfsEntry[];
+  /** Canonical post-action child working directory, omitted when unlinked/unreconstructible. */
+  readonly stagedCwd?: string;
 }
 
 export interface EnterForkChildResult {
@@ -455,11 +460,17 @@ export class KernelProcessTable {
       }
       const preopenFds = await this.installStagePreopens(staged, req.preopens ?? []);
       const vfsEntries = await collectStagedVfsEntries(staged);
+      const stagedCwd = await this.reconstructStagedCwd(staged);
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during staging`);
       }
       if (!req.sameTask) staged.fds.setStaged(false);
-      return { childContextKey: staged.contextKey, preopenFds, vfsEntries };
+      return {
+        childContextKey: staged.contextKey,
+        preopenFds,
+        vfsEntries,
+        ...(stagedCwd === undefined ? {} : { stagedCwd }),
+      };
     } catch (err) {
       await this.retireContext(staged.pid).catch(() => {});
       throw err;
@@ -496,14 +507,59 @@ export class KernelProcessTable {
         await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
         return;
       case "chdir":
+        this.requireStageRootAuthority(staged, action.rootFd);
         await this.chdir(staged.pid, action.path);
         return;
       case "fchdir":
-        await this.fchdir(staged.pid, action.fd);
+        await this.applyStageFchdir(staged, action);
         return;
       case "closefrom":
         await staged.fds.closeFrom(action.lowFd);
         return;
+    }
+  }
+
+  private requireStageRootAuthority(staged: KernelProcessState, rootFd: number | undefined): void {
+    if (rootFd === undefined) return;
+    const entry = staged.fds.get(rootFd);
+    if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.EACCES, `Root preopen descriptor ${rootFd} is not open`);
+    }
+    if ((entry.rights & FD_RIGHT_STAT) === 0n) {
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen lacks stat authority");
+    }
+    const file = entry.ofd.resource.file;
+    if (!this.engine.isRootDirectory(file.mountId, file.inode)) {
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen does not name the filesystem root");
+    }
+  }
+
+  private async applyStageFchdir(
+    staged: KernelProcessState,
+    action: Extract<StageFileAction, { readonly kind: "fchdir" }>,
+  ): Promise<void> {
+    const entry = staged.fds.get(action.fd);
+    if (!entry || entry.ofd.isClosed) {
+      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${action.fd}`);
+    }
+    if (entry.ofd.resource.kind !== "vfs") {
+      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${action.fd} is not a directory`);
+    }
+    this.requireStageRootAuthority(staged, action.rootFd);
+    await this.fchdir(staged.pid, action.fd);
+  }
+
+  private async reconstructStagedCwd(staged: KernelProcessState): Promise<string | undefined> {
+    if (!staged.cwdRef) return "/";
+    try {
+      const bytes = await this.withCwdRef(staged.pid, async (cwd) => {
+        if (!cwd) return new Uint8Array(ROOT_BYTES);
+        return this.engine.reconstructRetainedDirPath(cwd, staged.caller);
+      });
+      return utf8Decoder.decode(bytes);
+    } catch (err) {
+      if (err instanceof VfsErrnoError) return undefined;
+      throw err;
     }
   }
 
@@ -518,6 +574,7 @@ export class KernelProcessTable {
     ) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`);
     }
+    this.requireStageRootAuthority(staged, action.rootFd);
     const file = await this.withCwdRef(staged.pid, (cwd) =>
       this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
     );

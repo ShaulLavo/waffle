@@ -128,6 +128,18 @@ export function checkedProcessCwd(value: unknown): string {
     throw new ProcessError(ProcessErrno.INVAL, "invalid process cwd");
   return value;
 }
+/** Optional colon-delimited PATH string for bare-name executable lookup at the child's final cwd. */
+export function checkedSearchPath(value: unknown, executable: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.includes("\0") ||
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value) ||
+    executable.includes("/")
+  )
+    throw new ProcessError(ProcessErrno.INVAL, "invalid searchPath");
+  return value;
+}
 export interface SpawnRequest {
   processKind?: ProcessKind;
   executable: string;
@@ -147,6 +159,8 @@ export interface SpawnRequest {
   signalMask?: bigint;
   /** Optional `POSIX_SPAWN_SETSIGDEF` reset mask (64-bit unsigned signal set). */
   signalDefault?: bigint;
+  /** Optional colon-delimited PATH string for bare-name lookup at the child's final cwd. */
+  searchPath?: string;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
@@ -162,6 +176,7 @@ export type ExecRequest = Omit<
   | "fileActions"
   | "signalMask"
   | "signalDefault"
+  | "searchPath"
 >;
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {

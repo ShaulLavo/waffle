@@ -232,8 +232,10 @@ export function wasiRootNamespace(state: WasiState): boolean {
   if (root?.resource.kind !== "directory") return false;
   const handle = root.resource.handle;
   if (handle === state.literalRoot) return true;
-  // Any other spelling may pass through links, so compare what it actually opened.
+  // Query kernel identity without opening a second root descriptor when supported.
   const fs = state.opts.fs;
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle);
+  // Any other spelling may pass through links, so compare what it actually opened.
   return fs.stat(handle).ino === fs.stat(fs.preopen("/")).ino;
 }
 

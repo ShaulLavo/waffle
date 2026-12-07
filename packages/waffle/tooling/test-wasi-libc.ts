@@ -18,6 +18,9 @@ import {
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
 import { rewriteInterrupts } from "../interrupt/rewriter.ts";
+import { Wasi } from "../core/wasi.ts";
+import { installLibcProfile } from "../core/wasi/libc-profile.ts";
+import { ExecutableFormatError } from "../proc/start-failure.ts";
 import { createRuntime } from "../runtime.ts";
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
@@ -507,6 +510,52 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   );
   await run(
     wasm.concat([
+      join(repo, "tests/fixtures/libc-spawn-startup-obs.c"),
+      commandCwdObject,
+      processObject,
+      "-o",
+      join(root, "libc-spawn-startup-obs.wasm"),
+    ]),
+  );
+  const buildersStock = join(root, "spawn-builders-stock.c");
+  writeFileSync(
+    buildersStock,
+    [
+      "#define _GNU_SOURCE",
+      "#include <fcntl.h>",
+      "#include <signal.h>",
+      "#include <spawn.h>",
+      "#include <stdio.h>",
+      "int main(void) {",
+      "  posix_spawnattr_t attr;",
+      "  posix_spawn_file_actions_t fa;",
+      "  sigset_t mask;",
+      "  short flags = 0;",
+      "  if (posix_spawnattr_init(&attr) != 0) return 1;",
+      "  sigemptyset(&mask);",
+      "  sigaddset(&mask, SIGUSR1);",
+      "  if (posix_spawnattr_setsigmask(&attr, &mask) != 0) return 2;",
+      "  if (posix_spawnattr_setsigdefault(&attr, &mask) != 0) return 3;",
+      "  if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) != 0) return 4;",
+      "  if (posix_spawnattr_getflags(&attr, &flags) != 0 || flags != (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) return 5;",
+      "  if (posix_spawnattr_destroy(&attr) != 0) return 6;",
+      "  if (posix_spawn_file_actions_init(&fa) != 0) return 7;",
+      '  if (posix_spawn_file_actions_addopen(&fa, 5, "/tmp/x", O_RDONLY, 0) != 0) return 8;',
+      "  if (posix_spawn_file_actions_adddup2(&fa, 5, 1) != 0) return 9;",
+      "  if (posix_spawn_file_actions_addclose(&fa, 5) != 0) return 10;",
+      '  if (posix_spawn_file_actions_addchdir_np(&fa, "/tmp") != 0) return 11;',
+      "  if (posix_spawn_file_actions_addfchdir_np(&fa, 3) != 0) return 12;",
+      "  if (posix_spawn_file_actions_addclosefrom_np(&fa, 8) != 0) return 13;",
+      "  if (posix_spawn_file_actions_destroy(&fa) != 0) return 14;",
+      '  printf("builders: ok\\n");',
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await run(wasm.concat([buildersStock, "-o", join(root, "spawn-builders-stock.wasm")]));
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-cloexec-stock.c"),
       "-o",
       join(root, "libc-cloexec-stock.wasm"),
@@ -618,6 +667,344 @@ async function verifySysWaitHeaderAndKillLinks(
   );
 }
 
+interface ScriptedProcHooks {
+  spawn(json: string): number;
+  startStatus?(pid: number): number;
+  wait?(pid: number, writeResult: (kind: number, code: number) => void): number;
+  poll?(subKind: number, subId: number): number;
+  accessStart?(path: string, cwd: string): number;
+  accessTake?(req: number): number;
+  accessCancel?(req: number): number;
+  pendingSignals?: number[];
+}
+
+function runScriptedStartupObs(
+  module: WebAssembly.Module,
+  mode: string,
+  hooks: ScriptedProcHooks,
+): { readonly stdout: string; readonly stderr: string; readonly code: number } {
+  const fs = new MemFS();
+  const stdoutChunks: Uint8Array[] = [];
+  const stderrChunks: Uint8Array[] = [];
+  const wasi = new Wasi({
+    fs,
+    args: ["obs", mode],
+    env: {},
+    preopens: { "/": "/" },
+    stdout: (chunk) => stdoutChunks.push(Uint8Array.from(chunk)),
+    stderr: (chunk) => stderrChunks.push(Uint8Array.from(chunk)),
+  });
+  installLibcProfile(wasi);
+  let memory!: WebAssembly.Memory;
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const dispositions = new Map<number, number>();
+  const pending = hooks.pendingSignals ?? [];
+  const readStr = (ptr: number, len: number) =>
+    dec.decode(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0));
+
+  const runtimeProc: Record<string, (...args: number[]) => number> = {
+    getpid: () => 10,
+    process_id: () => 10,
+    parent_process_id: () => 1,
+    job_of: () => 1,
+    cwd: (ptr, cap) => {
+      const bytes = enc.encode("/");
+      if ((cap >>> 0) >= bytes.length) new Uint8Array(memory.buffer, ptr >>> 0, bytes.length).set(bytes);
+      return bytes.length;
+    },
+    spawn: (ptr, len) => hooks.spawn(readStr(ptr!, len!)),
+    exec: () => -38,
+    start_status: (pid) => hooks.startStatus?.(pid!) ?? 0,
+    wait: (pid, ptr) => {
+      const writeResult = (kind: number, code: number) => {
+        const view = new DataView(memory.buffer, ptr! >>> 0, 8);
+        view.setUint32(0, kind, true);
+        view.setInt32(4, code, true);
+      };
+      return hooks.wait?.(pid!, writeResult) ?? -12;
+    },
+    poll: (subPtr, _count, _timeout, evPtr) => {
+      const subView = new DataView(memory.buffer, subPtr! >>> 0, 16);
+      const subKind = subView.getUint32(0, true);
+      const subId = subView.getUint32(4, true);
+      const userdata = subView.getBigUint64(8, true);
+      const res = hooks.poll?.(subKind, subId) ?? 1;
+      if (res > 0) {
+        const evView = new DataView(memory.buffer, evPtr! >>> 0, 16);
+        evView.setBigUint64(0, userdata, true);
+        evView.setUint32(8, subKind, true);
+        evView.setUint32(12, 1, true);
+      }
+      return res;
+    },
+    access_start: (pPtr, pLen, cPtr, cLen) =>
+      hooks.accessStart?.(readStr(pPtr!, pLen!), readStr(cPtr!, cLen!)) ?? -38,
+    access_take: (req) => hooks.accessTake?.(req!) ?? -38,
+    access_cancel: (req) => hooks.accessCancel?.(req!) ?? 0,
+    signal: (sig, modeArg) => {
+      if (sig === 0 && modeArg === 0) return pending.shift() ?? 0;
+      if (sig === 0 && modeArg === 4) return 0;
+      if (modeArg === 5) return dispositions.get(sig!) ?? 0;
+      dispositions.set(sig!, modeArg!);
+      return 0;
+    },
+    signal_mask: () => 0,
+    signal_pending: () => 0,
+    kill: () => 0,
+    kill_job: () => 0,
+    probe_process: () => 0,
+    pipe: () => -38,
+    pipe2: () => -38,
+    dup: () => -38,
+    fd_dup: () => -38,
+    fd_cloexec: () => -38,
+    fd_kind: () => -8,
+    fd_reopen: () => 38,
+    default_signal: () => 0,
+    interrupted: () => 0,
+    read: () => -38,
+    write: () => -38,
+    wait_job: () => -38,
+    pty_open: () => -38,
+    pty_resize: () => -38,
+    pty_size: () => -38,
+    spawn_error: () => 0,
+  };
+  const instance = new WebAssembly.Instance(module, {
+    wasi_snapshot_preview1: wasi.imports,
+    runtime_fs: wasi.filesystem,
+    runtime_proc: runtimeProc,
+  });
+  memory = instance.exports.memory as WebAssembly.Memory;
+  const code = wasi.start(instance);
+  const concat = (parts: Uint8Array[]) => dec.decode(Buffer.concat(parts));
+  return { stdout: concat(stdoutChunks), stderr: concat(stderrChunks), code };
+}
+
+async function verifyScriptedStartupObservation(module: WebAssembly.Module): Promise<void> {
+  // 1. -EAGAIN + handled signal + -EINTR in BOTH CHILD_START and reap_failed_spawn POLL_CHILD loops.
+  const pending1: number[] = [];
+  let startStep = 0;
+  let waitStep = 0;
+  let reaped = false;
+  let childStartPolls = 0;
+  let childExitPolls = 0;
+  const run1 = runScriptedStartupObs(module, "start-fail-eintr", {
+    pendingSignals: pending1,
+    spawn: () => 50,
+    startStatus: (pid) => {
+      assert.equal(pid, 50);
+      startStep++;
+      if (startStep <= 2) return -6; // -EAGAIN
+      return 45; // positive ENOEXEC START_FAILED
+    },
+    wait: (pid, writeResult) => {
+      assert.equal(pid, 50);
+      if (reaped) return -12; // ECHILD
+      waitStep++;
+      if (waitStep === 1) return -6; // -EAGAIN -> enters RP_POLL_CHILD
+      if (waitStep === 2) return -27; // direct -EINTR -> must loop, not abandon reap!
+      if (waitStep === 3) return -6; // -EAGAIN -> RP_POLL_CHILD returns -EINTR
+      reaped = true;
+      writeResult(2, 45);
+      return 0;
+    },
+    poll: (kind, id) => {
+      assert.equal(id, 50);
+      if (kind === 6) {
+        childStartPolls++;
+        if (childStartPolls === 1) {
+          pending1.push(10); // SIGUSR1 delivered during CHILD_START poll
+          return 0;
+        }
+        return -27; // -EINTR
+      }
+      assert.equal(kind, 2); // RP_POLL_CHILD in reap_failed_spawn
+      childExitPolls++;
+      if (childExitPolls === 1) {
+        pending1.push(10); // SIGUSR1 delivered during reap_failed_spawn poll
+        return 0;
+      }
+      return -27; // -EINTR -> must retry wait, not bail out!
+    },
+  });
+  assert.equal(run1.code, 0, run1.stderr);
+  assert.equal(run1.stdout, "start-fail-eintr: rc=45 handled=2\n");
+  assert.equal(reaped, true);
+  assert.equal(childStartPolls, 2);
+  assert.equal(childExitPolls, 2);
+
+  // 2. -ECANCELED (signal/exit before _start) returns 0 with *pid set and real wait status reapable.
+  let cancelStartStep = 0;
+  const run2 = runScriptedStartupObs(module, "canceled-before-start", {
+    spawn: () => 51,
+    startStatus: (pid) => {
+      assert.equal(pid, 51);
+      cancelStartStep++;
+      return cancelStartStep === 1 ? -6 : -11; // -EAGAIN then -ECANCELED
+    },
+    poll: (kind, id) => {
+      assert.equal(kind, 6);
+      assert.equal(id, 51);
+      return 1;
+    },
+    wait: (pid, writeResult) => {
+      assert.equal(pid, 51);
+      writeResult(1, 9); // signaled SIGKILL
+      return 0;
+    },
+  });
+  assert.equal(run2.code, 0, run2.stderr);
+  assert.equal(run2.stdout, "canceled-before-start: pid=51 sig=9\n");
+
+  // 3. PATH search: handled signal / -EINTR retries without access_cancel; aborting poll calls access_cancel.
+  const pending3: number[] = [];
+  let nextReq = 1;
+  let okTakeStep = 0;
+  let okPollStep = 0;
+  const canceledReqs: number[] = [];
+  const reqPaths = new Map<number, string>();
+  const run3 = runScriptedStartupObs(module, "path-access", {
+    pendingSignals: pending3,
+    spawn: () => 52,
+    startStatus: () => 0,
+    accessStart: (path) => {
+      const id = nextReq++;
+      reqPaths.set(id, path);
+      return id;
+    },
+    accessTake: (req) => {
+      if (reqPaths.get(req) === "/p1/eintr_ok") {
+        okTakeStep++;
+        return okTakeStep <= 2 ? -6 : 0; // -EAGAIN twice then 0
+      }
+      return -6; // /p1/poll_abort stays -EAGAIN until poll aborts
+    },
+    poll: (kind, id) => {
+      assert.equal(kind, 5); // RP_POLL_ACCESS
+      if (reqPaths.get(id) === "/p1/eintr_ok") {
+        okPollStep++;
+        if (okPollStep === 1) {
+          pending3.push(10); // SIGUSR1 handled during PATH poll
+          return 0;
+        }
+        return -27; // -EINTR must NOT call access_cancel
+      }
+      return -29; // -EIO aborting poll -> MUST call access_cancel!
+    },
+    accessCancel: (req) => {
+      canceledReqs.push(req);
+      return 0;
+    },
+  });
+  assert.equal(run3.code, 0, run3.stderr);
+  assert.equal(run3.stdout, "path-access: ok=0 abort=29 handled=1\n");
+  assert.deepEqual(canceledReqs, [2]);
+}
+
+async function verifyBarrierPinnedRuntimeStartup(source: Uint8Array): Promise<void> {
+  let watchKilledChild: ((pid: number, parentPid: number) => void) | undefined;
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    onProcessAdmission: (event) => {
+      if (event.stage === "starting") {
+        watchKilledChild?.(event.pid, event.parentPid);
+      }
+    },
+  });
+  try {
+    const preview1 = new URL("../browser/preview1-worker.ts", import.meta.url).href;
+    runtime.registerAdapter("startup-obs", (context, service) =>
+      service.launchWorker(context, {
+        worker: preview1,
+        request: {
+          module: context.module,
+          args: context.request.argv,
+          env: context.request.env,
+          interruptible: context.interruptible,
+        },
+      }),
+    );
+    await runtime.filesystem.writeFile("/bin/obs", source, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/barrier-fail", source, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/barrier-killed", source, { mode: 0o755 });
+    runtime.registerProgram("/bin/obs", { adapter: "startup-obs", source });
+    const supervisor = await (await runtime.processes()).ready();
+
+    // Barrier 1: pin startup of /bin/barrier-fail, deliver SIGUSR1 to parent, wait for handler ack,
+    // then fail startup with ENOEXEC and verify full reap + untouched pid.
+    const failLoaderEntered = Promise.withResolvers<void>();
+    const releaseFailLoader = Promise.withResolvers<Uint8Array>();
+    const signalHandled = Promise.withResolvers<void>();
+    runtime.registerProgram("/bin/barrier-fail", {
+      adapter: "startup-obs",
+      source: () => {
+        failLoaderEntered.resolve();
+        return releaseFailLoader.promise;
+      },
+    });
+    const failHandle = runtime.spawn("/bin/obs", ["barrier-start-fail"], {
+      deadlineMs: 30_000,
+      stdout: {
+        onChunk: (bytes) => {
+          if (new TextDecoder().decode(bytes).includes("H")) signalHandled.resolve();
+          return undefined;
+        },
+      },
+    });
+    await failLoaderEntered.promise;
+    await failHandle.signal(10);
+    await signalHandled.promise;
+    releaseFailLoader.reject(new ExecutableFormatError("barrier-pinned bad executable"));
+    const failResult = await failHandle.result;
+    assert.deepEqual(failResult.exit, { kind: "exited", code: 0, status: 0 });
+    assert.equal(new TextDecoder().decode(failResult.stderr.bytes), "");
+    assert.equal(
+      new TextDecoder().decode(failResult.stdout.bytes),
+      "Hbarrier-start-fail: rc=45 handled=1\n",
+    );
+
+    // Barrier 2: pin startup of /bin/barrier-killed, SIGKILL child before _start -> -ECANCELED ->
+    // posix_spawn returns 0 with *pid set and parent reaps WIFSIGNALED/SIGKILL.
+    const killLoaderEntered = Promise.withResolvers<void>();
+    const releaseKillLoader = Promise.withResolvers<Uint8Array>();
+    const childStarted = Promise.withResolvers<number>();
+    let parentPid = 0;
+    watchKilledChild = (pid, eventParentPid) => {
+      if (parentPid === 0) {
+        parentPid = pid;
+        return;
+      }
+      if (eventParentPid === parentPid) childStarted.resolve(pid);
+    };
+    runtime.registerProgram("/bin/barrier-killed", {
+      adapter: "startup-obs",
+      source: () => {
+        killLoaderEntered.resolve();
+        return releaseKillLoader.promise;
+      },
+    });
+    const killHandle = runtime.spawn("/bin/obs", ["barrier-killed"], { deadlineMs: 30_000 });
+    const [childPid] = await Promise.all([childStarted.promise, killLoaderEntered.promise]);
+    watchKilledChild = undefined;
+    supervisor.kill(childPid, 9);
+    releaseKillLoader.resolve(source);
+    const killResult = await killHandle.result;
+    assert.deepEqual(killResult.exit, { kind: "exited", code: 0, status: 0 });
+    assert.equal(new TextDecoder().decode(killResult.stderr.bytes), "");
+    assert.equal(new TextDecoder().decode(killResult.stdout.bytes), "barrier-killed: sig=9\n");
+  } finally {
+    await runtime.dispose();
+  }
+}
+
+async function verifySpawnStartupObservation(source: Uint8Array): Promise<void> {
+  await verifyScriptedStartupObservation(new WebAssembly.Module(source));
+  await verifyBarrierPinnedRuntimeStartup(source);
+}
+
 /** Native Linux is the oracle: the Waffle runs must print exactly what it prints. */
 async function runProcessFixtures(): Promise<void> {
   const expected = readFileSync(join(repo, "tests/fixtures/libc-process.expected"), "utf8");
@@ -639,6 +1026,25 @@ async function runProcessFixtures(): Promise<void> {
       (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
     ),
     [],
+  );
+  const buildersStock = new WebAssembly.Module(
+    readFileSync(join(fixtures, "spawn-builders-stock.wasm")),
+  );
+  assert.deepEqual(
+    WebAssembly.Module.imports(buildersStock).filter(
+      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+    ),
+    [],
+  );
+  const buildersRun = await capture([
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    "run",
+    join(fixtures, "spawn-builders-stock.wasm"),
+  ]);
+  assertCompleted(buildersRun);
+  assert.equal(buildersRun.stdout, "builders: ok\n");
+  await verifySpawnStartupObservation(
+    new Uint8Array(readFileSync(join(fixtures, "libc-spawn-startup-obs.wasm"))),
   );
   const control = await capture([
     process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
@@ -1154,6 +1560,8 @@ async function runMain(): Promise<void> {
     "libc-process-native",
     "libc-posix-spawn-exec.wasm",
     "libc-posix-spawn-exec-native",
+    "libc-spawn-startup-obs.wasm",
+    "spawn-builders-stock.wasm",
     "libc-cloexec-stock.wasm",
     "kill-only.wasm",
     "kill-only-reordered.wasm",
