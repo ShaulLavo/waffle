@@ -1112,7 +1112,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
   );
-  expect(record(manifest.scripts).test).toBe("bun test ./tests");
+  expect(record(manifest.scripts).test).toBe("bun scripts/test-unit.ts");
   expect(record(manifest.scripts)["test:ci"]).toBe("bun test ./tooling/ci-paths.test.ts");
   const allocSource = readFileSync(
     new URL("./prepare-allocation-reference.ts", import.meta.url),
