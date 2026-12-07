@@ -3,6 +3,7 @@ import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createRuntime, type HostCommand, type Runtime } from "../index.js";
 import { defineProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { CommandStdio } from "../proc/command-stdio.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 
 let runtime: Runtime | undefined;
@@ -680,3 +681,45 @@ async function stdoutCommand(owner: Runtime) {
   shell.descriptors.close(1);
   return { shell, reader, child };
 }
+
+test("CommandStdio reports CANCELED instead of EBADF when shared-memory revocation outraces AbortController", async () => {
+  const descriptors = new DescriptorTable();
+  tables.push(descriptors);
+  const notification = new Int32Array(new SharedArrayBuffer(4));
+  let attempts = 0;
+  let fatalSignalPublished = false;
+  descriptors.openAt(
+    1,
+    {
+      kind: "pipe",
+      notification,
+      read: () => 0,
+      write: () => 0,
+      tryWrite: () => {
+        attempts++;
+        if (attempts === 1) return -6;
+        return -8;
+      },
+      readiness: () => ({ readable: false, writable: false, hangup: false }),
+    },
+    64n,
+    0n,
+  );
+  const abort = new AbortController();
+  const stdio = new CommandStdio(descriptors, abort.signal, undefined, () => fatalSignalPublished);
+
+  // Park in wait(), then simulate process-owner pipe revocation + fatal signal before abort fires.
+  const writing = stdio.stdout.write(new Uint8Array(16));
+  while (attempts < 1) await Bun.sleep(1);
+  fatalSignalPublished = true;
+  Atomics.add(notification, 0, 1);
+  Atomics.notify(notification, 0);
+  expect(await failure(writing)).toMatchObject({ code: "CANCELED" });
+
+  // Also verify immediate -EBADF from tryWrite after revocation when abort has not fired yet.
+  expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "CANCELED" });
+
+  // Genuine EBADF with no fatal signal or abort stays EBADF.
+  fatalSignalPublished = false;
+  expect(await failure(stdio.stdout.write(new Uint8Array(16)))).toMatchObject({ code: "EBADF" });
+});
