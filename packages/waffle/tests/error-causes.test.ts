@@ -124,6 +124,8 @@ for (const [url, shown] of [
   ["../stop?token=s6#f6", "../stop?[redacted]#[redacted]"],
   ["https://host.example/plain", "https://host.example/plain"],
   ["issue #3", "issue #3"],
+  ["issue #3, then retry", "issue #3, then retry"],
+  ["(#3)", "(#3)"],
   ["failed?", "failed?"],
 ] as const)
   test(`a cause naming ${url} shows ${shown}`, () => {
@@ -173,15 +175,18 @@ test("an unreadable aggregate member is shown as such and the rest are still lis
 test("a leaf error without causes is redacted only when it carries a URL secret", () => {
   const spy = spyOn(console, "error").mockImplementation(() => {});
   try {
-    const plain = new Error("plain failure on issue #3");
+    const plain = new Error("see issue #3, then retry");
     const secret = new Error("stop failed at https://agent:hunter2@stop.example/v1?token=s1#f1");
+    const fragment = new Error("stop failed at #access_token=fixture-fragment");
     reportWithCauses("runtime: process controller failed", plain);
     reportWithCauses("runtime: process controller failed", secret);
+    reportWithCauses("runtime: process controller failed", fragment);
     expect(spy.mock.calls).toEqual([
       ["runtime: process controller failed", plain],
       [
         "runtime: process controller failed Error: stop failed at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
       ],
+      ["runtime: process controller failed Error: stop failed at #[redacted]"],
     ]);
   } finally {
     spy.mockRestore();

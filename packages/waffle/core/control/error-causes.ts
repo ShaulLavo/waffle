@@ -17,11 +17,13 @@ export function describeErrorCauses(error: unknown): string {
 }
 
 /**
- * `console.error(heading, error)` in one call. Without causes, or if they cannot be listed, it is
- * that plain call. With causes it is one string: `${heading} ${name}: ${message}`, then a line per
- * cause. A console's text form of the plain call differs by engine: Chromium and WebKit give that
- * same first line (Chromium follows it with the stack), and Firefox gives only `${heading} Error`.
- * So the first line is unchanged in Chromium and WebKit, and in Firefox it names the error.
+ * `console.error(heading, error)` in one call. Without causes, when the error's own text carries
+ * no URL secrets (or if causes cannot be listed), it is that plain call. When a leaf error carries
+ * URL secrets it is one redacted line; with causes it is one string: `${heading} ${name}: ${message}`,
+ * then a line per cause. A console's text form of the plain call differs by engine: Chromium and
+ * WebKit give that same first line (Chromium follows it with the stack), and Firefox gives only
+ * `${heading} Error`. So the first line is unchanged in Chromium and WebKit, and in Firefox it
+ * names the error.
  */
 export function reportWithCauses(heading: string, error: unknown): void {
   let report: string | undefined;
@@ -144,13 +146,13 @@ function bounded(text: string): string {
 /** `//` and userinfo up to its last `@`, in absolute and protocol-relative URLs. */
 const USERINFO = /(\/\/)[^\s/?#]*@/g;
 
-/** A plain numeric reference such as `#3` is kept; any other `#...` fragment is redacted. */
-const NUMERIC_TAG = /^#\d+$/;
+/** A plain numeric reference such as `#3` or `#3,` is kept; any other `#...` fragment is redacted. */
+const NUMERIC_TAG = /^[(["']*#\d+[.,;:!?)\]"']*$/;
 
 /**
  * Keeps a URL's scheme, host and path; credentials, query and fragment become placeholders. Works
  * one whitespace-separated token at a time, in linear time, on absolute, protocol-relative and
- * relative URLs. A standalone numeric tag (like `#3`) stays untouched.
+ * relative URLs. A standalone numeric tag (like `#3` or `#3,`) stays untouched.
  */
 function redactUrls(text: string): string {
   return text.replace(/\S+/g, redactToken);
@@ -158,11 +160,11 @@ function redactUrls(text: string): string {
 
 function redactToken(token: string): string {
   const named = token.replace(USERINFO, "$1[redacted]@");
+  if (NUMERIC_TAG.test(named)) return named;
   const hash = named.indexOf("#");
   const path = hash < 0 ? named : named.slice(0, hash);
   const query = path.indexOf("?");
   const kept = query >= 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path;
   if (hash < 0 || hash === named.length - 1) return kept + named.slice(path.length);
-  if (hash === 0 && NUMERIC_TAG.test(named)) return named;
   return `${kept}#[redacted]`;
 }
