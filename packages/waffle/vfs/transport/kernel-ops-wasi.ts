@@ -109,11 +109,27 @@ type ParentAt = Awaited<
   ReturnType<ReturnType<Phase2DispatchHost["engine"]["wasiOpsHost"]>["openParentRoot"]>
 >;
 
+async function withOpenParentRoot<T>(
+  host: Phase2DispatchHost,
+  req: Phase2OpRequest,
+  path: Uint8Array,
+  cwd: RetainedDirRef | undefined,
+  rooted: boolean,
+  fn: (parent: ParentAt) => Promise<T>,
+): Promise<T> {
+  const parent = await host.engine.wasiOpsHost().openParentRoot(path, req.caller, cwd, rooted);
+  try {
+    return await fn(parent);
+  } finally {
+    await parent.parentRoot.close();
+  }
+}
+
 /**
  * Open the parent of `path` beneath directory FD `dirFd` (default `req.arg0`; ROOTED from the
  * single-path flag), run `fn` against it, and always close the parent root.
  */
-async function withParentAt<T>(
+function withParentAt<T>(
   host: Phase2DispatchHost,
   pid: number,
   req: Phase2OpRequest,
@@ -122,14 +138,7 @@ async function withParentAt<T>(
   dirFd = Number(req.arg0),
   rooted = (req.flags & StatFlagBit.ROOTED) !== 0,
 ): Promise<T> {
-  const parent = await withDirFd(host, pid, dirFd, (cwd) =>
-    host.engine.wasiOpsHost().openParentRoot(path, req.caller, cwd, rooted),
-  );
-  try {
-    return await fn(parent);
-  } finally {
-    await parent.parentRoot.close();
-  }
+  return withDirFd(host, pid, dirFd, (cwd) => withOpenParentRoot(host, req, path, cwd, rooted, fn));
 }
 
 /**
@@ -153,27 +162,28 @@ function withParentPair<T>(
 ): Promise<T> {
   const [fromPath, toPath] = decodeTwoPaths(req.payload);
   const rooted = (req.flags & RenameFlagBit.ROOTED) !== 0;
+  const fromDirFd = Number(req.arg0);
+  const toDirFd = Number(req.arg1);
+  const runPair = (from: ParentAt, to: ParentAt): Promise<T> => {
+    if (from.mountId !== to.mountId) {
+      throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+    }
+    return fn(from, to);
+  };
+  if (fromDirFd < 0 && toDirFd < 0) {
+    return host.processTable.withCwdRef(pid, (cwd) =>
+      withOpenParentRoot(host, req, fromPath, cwd, rooted, (from) =>
+        withOpenParentRoot(host, req, toPath, cwd, rooted, (to) => runPair(from, to)),
+      ),
+    );
+  }
   return withParentAt(
     host,
     pid,
     req,
     fromPath,
-    (from) =>
-      withParentAt(
-        host,
-        pid,
-        req,
-        toPath,
-        (to) => {
-          if (from.mountId !== to.mountId) {
-            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-          }
-          return fn(from, to);
-        },
-        Number(req.arg1),
-        rooted,
-      ),
-    Number(req.arg0),
+    (from) => withParentAt(host, pid, req, toPath, (to) => runPair(from, to), toDirFd, rooted),
+    fromDirFd,
     rooted,
   );
 }
@@ -288,14 +298,17 @@ async function handleFutimens(
   }
   const hasAtime = (req.flags & 1) !== 0;
   const hasMtime = (req.flags & 2) !== 0;
+  const unsigned = (req.flags & 4) !== 0;
+  const decodeTime = (value: bigint) =>
+    unsigned ? BigInt.asUintN(64, value) : BigInt.asIntN(64, value);
   entry.ofd.pinIo();
   try {
     await fsetTimesOpenFile(
       host.engine,
       entry.ofd.resource.file,
       {
-        ...(hasAtime ? { atimeNs: req.arg1 } : {}),
-        ...(hasMtime ? { mtimeNs: req.arg2 } : {}),
+        ...(hasAtime ? { atimeNs: decodeTime(req.arg1) } : {}),
+        ...(hasMtime ? { mtimeNs: decodeTime(req.arg2) } : {}),
       },
       req.caller,
     );
@@ -452,9 +465,12 @@ async function handleSetTimesAt(
   const follow = (req.flags & StatFlagBit.FOLLOW) !== 0;
   const hasAtime = (req.flags & (1 << 2)) !== 0;
   const hasMtime = (req.flags & (1 << 3)) !== 0;
+  const unsigned = (req.flags & (1 << 4)) !== 0;
+  const decodeTime = (value: bigint) =>
+    unsigned ? BigInt.asUintN(64, value) : BigInt.asIntN(64, value);
   const times = {
-    ...(hasAtime ? { atimeNs: req.arg1 } : {}),
-    ...(hasMtime ? { mtimeNs: req.arg2 } : {}),
+    ...(hasAtime ? { atimeNs: decodeTime(req.arg1) } : {}),
+    ...(hasMtime ? { mtimeNs: decodeTime(req.arg2) } : {}),
   };
   await withParentAt(host, pid, req, req.payload, async (parent) => {
     // A trailing slash names the directory the final link reaches, as path resolution does.

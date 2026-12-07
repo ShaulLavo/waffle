@@ -109,6 +109,7 @@ const FILESYSTEM_METHODS = [
   "releaseLanes",
   "exposeProcess",
   "stageSuccessor",
+  "initProcessCwd",
   "attachSpawned",
   "exitSpawned",
   "openSpawnLane",

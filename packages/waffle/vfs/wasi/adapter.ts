@@ -871,7 +871,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (rec.kind === "open") {
-      const flags = (atime !== null ? 1 : 0) | (mtime !== null ? 2 : 0);
+      const flags = (atime !== null ? 1 : 0) | (mtime !== null ? 2 : 0) | 4;
       const reply = this.client.invokeSync(
         VfsOpcode.FUTIMENS,
         flags,
@@ -886,7 +886,8 @@ export class VfsWasiFileSystem implements FileSystem {
       (rec.kind === "transient" && rec.follow ? StatFlagBit.FOLLOW : 0) |
       (rec.rooted ? StatFlagBit.ROOTED : 0) |
       (atime !== null ? 1 << 2 : 0) |
-      (mtime !== null ? 1 << 3 : 0);
+      (mtime !== null ? 1 << 3 : 0) |
+      (1 << 4);
     const reply = this.client.invokeSync(
       VfsOpcode.SET_TIMES_AT,
       flags,

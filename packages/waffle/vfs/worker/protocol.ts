@@ -132,6 +132,13 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly type: "initProcessCwd";
+      readonly pid: number;
+      readonly caller?: CallerContext;
+      readonly cwd: string;
+    }
+  | {
+      readonly id: number;
       readonly type: "detachLane";
       readonly laneId: number;
       readonly releasePin?: boolean;

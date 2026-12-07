@@ -923,6 +923,24 @@ export class SharedFilesystem {
   }
 
   /**
+   * Initialize an adopted root process's kernel working directory before its guest runs.
+   * Subsequent lane connects and sibling attaches preserve the live kernel cwd.
+   */
+  async initProcessCwd(identity: VfsIdentity, cwd: string): Promise<void> {
+    if (this.disposed || isVfsIdentityRevoked(identity)) {
+      throw new FilesystemError(11, "Filesystem is revoked or disposed");
+    }
+    try {
+      await this.host.initProcessCwd(identity.pid, cwd, identity.caller);
+    } catch (error) {
+      if (isVfsErrnoError(error)) {
+        throw new FilesystemError(fsErrno(error), error.message);
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Exec admission: mint the successor's identity with a lane from this page's reservation,
    * clone the kept kernel fds into its staged record, and attach its lane. The lane belongs to
    * the page, not the source image. A failure undoes every step before it rejects.

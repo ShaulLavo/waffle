@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createRuntime } from "../index.js";
+import { DescriptorTable } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { WASI_AT_FDCWD } from "../core/wasi/constants.js";
@@ -13,6 +15,15 @@ import {
   RIGHT_PATH_OPEN,
   RIGHTS_ALL,
 } from "../core/rights.js";
+import { readExecCompletion } from "../proc/exec.js";
+import {
+  createWorkerProcessTransport,
+  WorkerProcessClient,
+  type WorkerProcessMessage,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.js";
+import type { RuntimeWorkerRequest } from "../browser/worker.js";
+import type { VfsConnection } from "../vfs/runtime-bridge.js";
 import { Errno } from "../vfs/errno.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { KernelProcessTable } from "../vfs/kernel/process-table.js";
@@ -29,7 +40,11 @@ import {
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { swapGlobalWorker } from "./helpers/test-worker.js";
+import { inProcessOwner } from "./owner-page-helpers.js";
+import { guestRequest, ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -489,5 +504,405 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     cleanups.push(() => wasi.descriptors.dispose());
     expect(wasi.descriptors.rootPreopen()?.preopen).toBe("/");
     expect(wasi.descriptors.get(3)?.preopen).toBe("/");
+  });
+
+  test("R1-F1: createRuntime() exec forwards requested cwd to stageSuccessor", async () => {
+    const KernelWorker = kernelWorkerClass();
+    const guestWorkers: {
+      request?: RuntimeWorkerRequest;
+      onmessage: ((event: MessageEvent) => void) | null;
+      emit(data: unknown): void;
+    }[] = [];
+    const restoreWorker = swapGlobalWorker(
+      class {
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        onerror: ((event: ErrorEvent) => void) | null = null;
+        private readonly closeListeners: ((event: { readonly isTrusted: boolean }) => void)[] = [];
+        private readonly guest?: (typeof guestWorkers)[number];
+
+        constructor(url: string | URL) {
+          if (String(url).includes("filesystem")) {
+            return new KernelWorker() as unknown as this;
+          }
+          const entry = {
+            request: undefined as RuntimeWorkerRequest | undefined,
+            onmessage: null as ((event: MessageEvent) => void) | null,
+            emit: (data: unknown) => {
+              this.onmessage?.({ data } as MessageEvent);
+            },
+          };
+          this.guest = entry;
+          guestWorkers.push(entry);
+        }
+
+        addEventListener(
+          type: string,
+          listener: (event: { readonly isTrusted: boolean }) => void,
+        ): void {
+          if (type === "close") this.closeListeners.push(listener);
+        }
+        removeEventListener(): void {}
+        postMessage(message: RuntimeWorkerRequest): void {
+          if (this.guest) this.guest.request = message;
+        }
+        terminate(): void {
+          for (const listener of this.closeListeners.splice(0)) listener({ isTrusted: true });
+        }
+      } as unknown as typeof Worker,
+    );
+    cleanups.push(restoreWorker);
+
+    const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: "https://example.test/filesystem.js",
+        processOwner: inProcessOwner().source,
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+    await runtime.filesystem.mkdirp("/old");
+    await runtime.filesystem.mkdirp("/next");
+    await runtime.filesystem.writeFile("/next/note.txt", "from-next");
+    await runtime.filesystem.writeFile("/bin/source", "source", { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/next", "next", { mode: 0o755 });
+
+    runtime.registerAdapter("capture", (context, service) =>
+      service.launchWorker(context, {
+        worker: "https://example.test/guest.js",
+        request: { module: context.module, args: context.request.argv, env: context.request.env },
+      }),
+    );
+    runtime.registerProgram("/bin/source", {
+      adapter: "capture",
+      module: emptyModule,
+      cooperative: true,
+    });
+    runtime.registerProgram("/bin/next", {
+      adapter: "capture",
+      module: emptyModule,
+      cooperative: true,
+    });
+
+    const service = await runtime.processes();
+    const transport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/old",
+    });
+    transport.data = { filesystem: runtime.filesystem.createIdentity() };
+    await service.adoptRuntimeRoot(transport, { memory: [] });
+
+    const rootDescriptors = new DescriptorTable();
+    cleanups.push(() => rootDescriptors.dispose());
+    const notices: WorkerProcessMessage[] = [];
+    const unusedCodec = {
+      export() {
+        throw new Error("unused");
+      },
+      import() {
+        throw new Error("unused");
+      },
+      discard() {},
+    };
+    const rootClient = new WorkerProcessClient({
+      transport,
+      descriptors: rootDescriptors,
+      codec: unusedCodec,
+      postMessage: (message) => notices.push(message),
+      processOwner: service.processOwner(transport.pid),
+    });
+
+    const childPid = await rootClient.spawnAsync(transport.pid, {
+      executable: "/bin/source",
+      argv: ["/bin/source"],
+      env: {},
+      cwd: "/old",
+      job: -1,
+      fds: [],
+    });
+    for (const notice of notices.splice(0)) await service.runtimeMessage(notice, transport.pid);
+    for (let i = 0; i < 100 && !guestWorkers[0]?.request; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const sourceWorker = guestWorkers[0]!;
+    expect(sourceWorker.request?.runtimeProcess).toBeDefined();
+
+    const childDescriptors = new DescriptorTable();
+    cleanups.push(() => childDescriptors.dispose());
+    const childNotices: WorkerProcessMessage[] = [];
+    const childClient = new WorkerProcessClient({
+      transport: sourceWorker.request!.runtimeProcess as WorkerProcessTransport,
+      descriptors: childDescriptors,
+      codec: unusedCodec,
+      postMessage: (message) => childNotices.push(message),
+      registerRevocation: () => () => {},
+      prepareExec: () => ({ data: {} }),
+    });
+
+    const completion = childClient.exec(childPid, {
+      executable: "/bin/next",
+      argv: ["/bin/next"],
+      env: {},
+      cwd: "/next",
+      fds: [],
+    });
+    for (const notice of childNotices.splice(0)) await service.runtimeMessage(notice, childPid);
+    for (let i = 0; i < 100 && readExecCompletion(completion) === null; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(readExecCompletion(completion)?.result).toBe(0);
+    sourceWorker.emit({ type: "replaced" });
+    for (let i = 0; i < 100 && !guestWorkers[1]?.request; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const successorConn = guestWorkers[1]!.request!.filesystem as VfsConnection;
+    expect(successorConn).toBeDefined();
+
+    const guest = new VfsGuestClient({
+      laneId: successorConn.laneId,
+      sab: successorConn.sab,
+      doorbellPort: successorConn.port,
+      ownerEpoch: successorConn.ownerEpoch,
+      caller: successorConn.caller,
+    });
+    cleanups.push(() => guest.close());
+    expect(decoder.decode(await guest.getcwd())).toBe("/next");
+    const fd = await guest.open("note.txt", { access: "read" });
+    const buf = new Uint8Array(32);
+    const n = await guest.read(fd, buf);
+    expect(decoder.decode(buf.subarray(0, n))).toBe("from-next");
+    await guest.closeFd(fd);
+    guestWorkers[1]!.emit({ type: "exit", code: 0, signal: 0, sleep: "atomics" });
+  });
+
+  test("R1-F2: adoptRuntimeRoot initializes kernel cwd once and preserves later chdir across reconnect", async () => {
+    const restoreWorker = swapGlobalWorker(kernelWorkerClass());
+    cleanups.push(restoreWorker);
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: "https://example.test/filesystem.js",
+        processOwner: inProcessOwner().source,
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+    await runtime.filesystem.mkdirp("/work");
+    await runtime.filesystem.mkdirp("/after");
+    await runtime.filesystem.writeFile("/work/seen.txt", "in-work");
+
+    const service = await runtime.processes();
+    // Invalid cwd rejects cleanly without registering the root.
+    const missingTransport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/missing-root-cwd",
+    });
+    missingTransport.data = { filesystem: runtime.filesystem.createIdentity() };
+    await expect(service.adoptRuntimeRoot(missingTransport, { memory: [] })).rejects.toThrow();
+
+    const rootIdentity = runtime.filesystem.createIdentity();
+    const transport = createWorkerProcessTransport({
+      pid: runtime.identities.pid(),
+      job: runtime.identities.job(),
+      identity: runtime.identities.buffer,
+      cwd: "/work",
+    });
+    transport.data = { filesystem: rootIdentity };
+    await service.adoptRuntimeRoot(transport, { memory: [] });
+
+    const conn1 = runtime.filesystem.connect(rootIdentity);
+    const guest1 = new VfsGuestClient({
+      laneId: conn1.laneId,
+      sab: conn1.sab,
+      doorbellPort: conn1.port,
+      ownerEpoch: conn1.ownerEpoch,
+      caller: conn1.caller,
+    });
+    cleanups.push(() => guest1.close());
+    expect(decoder.decode(await guest1.getcwd())).toBe("/work");
+    const fd = await guest1.open("seen.txt", { access: "read" });
+    const seenBuf = new Uint8Array(16);
+    const seenLen = await guest1.read(fd, seenBuf);
+    expect(decoder.decode(seenBuf.subarray(0, seenLen))).toBe("in-work");
+    await guest1.closeFd(fd);
+
+    // Chdir in guest, then re-attach lane: kernel cwd must stay "/after", never reset to "/work".
+    await guest1.chdir("/after");
+    expect(decoder.decode(await guest1.getcwd())).toBe("/after");
+    guest1.close();
+
+    const conn2 = runtime.filesystem.connect(rootIdentity);
+    const guest2 = new VfsGuestClient({
+      laneId: conn2.laneId,
+      sab: conn2.sab,
+      doorbellPort: conn2.port,
+      ownerEpoch: conn2.ownerEpoch,
+      caller: conn2.caller,
+    });
+    cleanups.push(() => guest2.close());
+    expect(decoder.decode(await guest2.getcwd())).toBe("/after");
+  });
+
+  test("R1-F3: SpawnHost.attach rejects invalid explicit cwd and rolls back the lane", async () => {
+    const { spawnHost, supervisor, attachGuest } = await createKernelHarness();
+    const parent = attachGuest(1, 400);
+    await parent.mkdir("/parent-dir", 0o755);
+    await parent.chdir("/parent-dir");
+
+    const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
+    const ch = new MessageChannel();
+    await expect(
+      spawnHost.handle(
+        {
+          id: 99,
+          type: "attachSpawnedLane",
+          laneId: 9,
+          pid: 401,
+          sab,
+          doorbellPort: ch.port1,
+          mode: "create",
+          parentPid: 400,
+          parentCaller: { ...ROOT_CALLER, pid: 400 },
+          cwd: "/does-not-exist",
+        },
+        0,
+      ),
+    ).rejects.toThrow();
+    ch.port2.close();
+    expect(supervisor.hasLane(9)).toBe(false);
+  });
+
+  test("R1-F4: fork-child chdir + rename + replacement preserves staged inode-pinned cwd", async () => {
+    const f = await ownerVfsFixture();
+    cleanups.push(() => f.dispose());
+
+    const parent = await f.source();
+    await parent.lane.mkdir("/orig", 0o755);
+    const noteFd = await parent.lane.open("/orig/leaf.txt", {
+      access: "write",
+      create: true,
+      mode: 0o644,
+    });
+    await parent.lane.write(noteFd, encoder.encode("fork-leaf"));
+    await parent.lane.closeFd(noteFd);
+
+    // Enter fork child on the owner service, chdir into /orig, then rename /orig -> /moved.
+    const ownerWorker = f.owner.workers.at(-1)!;
+    const ownerService = ownerWorker.service;
+    const imagesMap = Reflect.get(ownerService, "images") as Map<
+      number,
+      { readonly vfsPid: number }
+    >;
+    let parentImageKey: number | undefined;
+    for (let attempt = 0; attempt < 50 && parentImageKey === undefined; attempt++) {
+      parentImageKey = Array.from(imagesMap.entries()).find(
+        ([, img]) => img.vfsPid === parent.identity.pid,
+      )?.[0];
+      if (parentImageKey === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(parentImageKey).toBeDefined();
+    await ownerService.enterForkChild(parentImageKey!, parent.identity.laneId, 950, 950);
+
+    await parent.lane.chdir("/orig");
+    await parent.lane.rename("/orig", "/moved");
+    expect(decoder.decode(await parent.lane.getcwd())).toBe("/moved");
+
+    // Replacement spawn sends transport cwd "/" and no stageActions chdir; fork child's
+    // staged inode-pinned cwdRef must survive SpawnReceipts -> SpawnHost.attach.
+    const childPid = await parent.client.spawnAsync(parent.pid, guestRequest({ cwd: "/" }));
+    await f.flush();
+    const child = await f.image(childPid);
+
+    expect(decoder.decode(await child.lane.getcwd())).toBe("/moved");
+    const leafFd = await child.lane.open("leaf.txt", { access: "read" });
+    const leafBuf = new Uint8Array(32);
+    const leafLen = await child.lane.read(leafFd, leafBuf);
+    expect(decoder.decode(leafBuf.subarray(0, leafLen))).toBe("fork-leaf");
+    await child.lane.closeFd(leafFd);
+  });
+
+  test("R1-F7: RENAME_AT with two AT_FDCWD operands takes one cwd snapshot across concurrent sibling chdir", async () => {
+    const { engine, attachGuest } = await createKernelHarness();
+    const lane1 = attachGuest(1, 500);
+    const lane2 = attachGuest(2, 500);
+    await lane1.mkdir("/before", 0o755);
+    await lane1.mkdir("/after", 0o755);
+    const fd = await lane1.open("/before/note.txt", {
+      access: "write",
+      create: true,
+      mode: 0o644,
+    });
+    await lane1.write(fd, encoder.encode("one-snapshot"));
+    await lane1.closeFd(fd);
+    await lane1.chdir("/before");
+
+    // Pause after the first openParentRoot call while lane2 changes the process's cwd to /after.
+    const origWasiOpsHost = engine.wasiOpsHost.bind(engine);
+    const firstLookupDone = Promise.withResolvers<void>();
+    const releaseSecondLookup = Promise.withResolvers<void>();
+    let openCalls = 0;
+    let intercepted = true;
+    engine.wasiOpsHost = () => {
+      const host = origWasiOpsHost();
+      const origOpenParentRoot = host.openParentRoot.bind(host);
+      return {
+        ...host,
+        openParentRoot: async (...args) => {
+          const result = await origOpenParentRoot(...args);
+          if (intercepted && ++openCalls === 1) {
+            firstLookupDone.resolve();
+            await releaseSecondLookup.promise;
+          }
+          return result;
+        },
+      };
+    };
+
+    try {
+      const renamePending = lane1.rename("note.txt", "renamed.txt");
+      await firstLookupDone.promise;
+      await lane2.chdir("/after");
+      releaseSecondLookup.resolve();
+      await renamePending;
+    } finally {
+      intercepted = false;
+      engine.wasiOpsHost = origWasiOpsHost;
+    }
+
+    // Both source and destination resolved under /before, not split across /before and /after.
+    const moved = await engine.statPath(encoder.encode("/before/renamed.txt"));
+    expect(moved.size).toBe(12n);
+    await expect(engine.statPath(encoder.encode("/after/renamed.txt"))).rejects.toThrow();
+  });
+
+  test("R1-F8: setTimes preserves signed pre-epoch i64 timestamps and WASI unsigned u64 timestamps", async () => {
+    const { engine, attachGuest } = await createKernelHarness();
+    const client = attachGuest(1, 600);
+    const fd = await client.open("/ts.txt", { access: "write", create: true, mode: 0o644 });
+    await client.closeFd(fd);
+
+    await client.setTimes("/ts.txt", -2n, -1n);
+    const negStat = await engine.statPath(encoder.encode("/ts.txt"));
+    expect(negStat.atimeNs).toBe(-2n);
+    expect(negStat.mtimeNs).toBe(-1n);
+
+    // High unsigned WASI u64 timestamps (>= 2^63) also round-trip intact via WASI adapter.
+    const fs = new TestVfs();
+    cleanups.push(() => fs.close());
+    fs.writeFile("/wasi-ts.txt", "ok");
+    const highAtime = 0x8000_0000_0000_0001n;
+    const highMtime = 0xffff_ffff_ffff_fffen;
+    const resolved = fs.resolve(fs.preopen("/"), "wasi-ts.txt");
+    if (typeof resolved === "number" || resolved.node === undefined) {
+      throw new Error("expected resolved file handle");
+    }
+    expect(fs.setTimes(resolved.node, highAtime, highMtime)).toBe(0);
+    const wasiStat = fs.stat(resolved.node);
+    expect(wasiStat.atime).toBe(highAtime);
+    expect(wasiStat.mtime).toBe(highMtime);
   });
 });

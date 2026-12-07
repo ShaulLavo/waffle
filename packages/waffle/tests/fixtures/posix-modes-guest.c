@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
+#include <wasi/libc-find-relpath.h>
+#endif
 
 static char path_buffer[4][512];
 
@@ -434,6 +437,70 @@ __attribute__((import_module("runtime_proc"), import_name("wait_job")))
 extern int32_t waffle_wait_job(int32_t job, int32_t flags, uint64_t *out);
 __attribute__((import_module("runtime_proc"), import_name("exec")))
 extern int32_t waffle_exec(const char *json, uint32_t length);
+__attribute__((import_module("runtime_fs"), import_name("path_filestat_set_mode")))
+extern uint32_t waffle_path_filestat_set_mode(uint32_t fd, const char *path, uint32_t path_len,
+                                              uint32_t flags, uint32_t mode);
+
+// Verify scoped preopens (no '/' preopen) preserve relative open/chdir/getcwd without escaping.
+static void scoped_cwd_case(const char *scope_dir) {
+  char abs_note[256];
+  char buf[256];
+  char content[16] = {0};
+  snprintf(abs_note, sizeof abs_note, "%s/note.txt", scope_dir);
+  int fd = open(abs_note, O_RDONLY);
+  if (fd < 0) fail("open abs note");
+  ssize_t n = read(fd, content, 6);
+  close(fd);
+  printf("abs-note %zd %s\n", n, content);
+
+  memset(content, 0, sizeof content);
+  fd = open("note.txt", O_RDONLY);
+  if (fd < 0) fail("open rel note");
+  n = read(fd, content, 6);
+  close(fd);
+  printf("rel-note %zd %s\n", n, content);
+
+  int esc = open("../outside.txt", O_RDONLY);
+  printf("escape-open %d\n", esc < 0);
+
+  if (chdir("sub") != 0) fail("chdir sub");
+  if (!getcwd(buf, sizeof buf)) fail("getcwd sub");
+  char expected[256];
+  snprintf(expected, sizeof expected, "%s/sub", scope_dir);
+  printf("scoped-chdir %d\n", strcmp(buf, expected) == 0);
+
+  memset(content, 0, sizeof content);
+  fd = open("leaf.txt", O_RDONLY);
+  if (fd < 0) fail("open leaf");
+  n = read(fd, content, 4);
+  close(fd);
+  printf("scoped-leaf %zd %s\n", n, content);
+
+  int esc_chdir = chdir("../..");
+  printf("escape-chdir %d\n", esc_chdir < 0);
+}
+
+// Verify exported __wasilibc_find_relpath returns a real preopen fd (>= 0), never AT_FDCWD (-2),
+// and tracks live kernel chdir and directory renames for direct callers like coreutils mkdir -m.
+static void find_relpath_case(const char *dir) {
+  if (chdir(dir) != 0) fail("chdir dir");
+  if (mkdir("rel", 0755) != 0) fail("mkdir rel");
+  if (chdir("rel") != 0) fail("chdir rel");
+  if (mkdir("child", 0755) != 0) fail("mkdir child");
+  if (rename(at(0, dir, "rel"), at(1, dir, "moved")) != 0) fail("rename rel");
+  char rel_buf[256];
+  char *rel_ptr = rel_buf;
+  const char *abs_prefix = NULL;
+  int fd = __wasilibc_find_relpath("child", &abs_prefix, &rel_ptr, sizeof rel_buf);
+  printf("find-relpath-fd-nonneg %d\n", fd >= 0);
+  if (fd < 0) fail("find_relpath child");
+  uint32_t err = waffle_path_filestat_set_mode((uint32_t)fd, rel_ptr, (uint32_t)strlen(rel_ptr),
+                                               0, 0700);
+  printf("find-relpath-chmod %u\n", err);
+  struct stat st;
+  if (stat("child", &st) != 0) fail("stat child");
+  printf("find-relpath-mode %04o\n", (unsigned)(st.st_mode & 0777));
+}
 
 // A request running this program as `report-umask DIR LABEL [MASK THEN NEXT]`, sharing
 // stdout. Requests carry no umask: a child starts with its parent's live mask. Exec requests
@@ -578,6 +645,8 @@ int main(int argc, char **argv) {
     report_umask(dir, argv[3]);
     report_then(argv[0], dir, argv[4], argv[5], argv[6]);
   } else if (strcmp(mode, "spawn-umask") == 0) spawn_umask_case(argv[0], dir);
+  else if (strcmp(mode, "scoped-cwd") == 0) scoped_cwd_case(dir);
+  else if (strcmp(mode, "find-relpath") == 0) find_relpath_case(dir);
 #endif
   else {
     fprintf(stderr, "unknown case %s\n", mode);

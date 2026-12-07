@@ -392,6 +392,19 @@ export class VfsKernelWorkerHost {
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
         return { response: { id: req.id, ok: true } };
+      case "initProcessCwd": {
+        const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
+        const created = !this.processTable.getProcess(req.pid);
+        if (created) this.processTable.createProcess({ pid: req.pid, caller });
+        try {
+          if (req.cwd === "/") await this.processTable.resetCwdToRoot(req.pid);
+          else await this.processTable.chdir(req.pid, req.cwd);
+        } catch (err) {
+          if (created) await this.processTable.exitProcess(req.pid);
+          throw err;
+        }
+        return { response: { id: req.id, ok: true } };
+      }
       case "spawnFds":
         return ok(req.id, await this.spawns.handle(req, 0), () =>
           this.processTable.exitProcess(req.childPid),

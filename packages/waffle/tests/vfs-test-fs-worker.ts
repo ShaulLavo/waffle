@@ -128,7 +128,7 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
     const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
     if (msg.cwd !== undefined) {
       if (msg.cwd === "/") await processTable.resetCwdToRoot(msg.pid);
-      else await processTable.chdir(msg.pid, msg.cwd).catch(() => {});
+      else await processTable.chdir(msg.pid, msg.cwd);
     }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
@@ -165,7 +165,7 @@ async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Pro
       existing.processTable.createProcess({ pid: msg.pid, caller });
     }
     if (msg.cwd === "/") await existing.processTable.resetCwdToRoot(msg.pid);
-    else await existing.processTable.chdir(msg.pid, msg.cwd).catch(() => {});
+    else await existing.processTable.chdir(msg.pid, msg.cwd);
   }
   const admitted = existing.supervisor.registerExternalLane(msg.laneId, msg.sab);
   existing.dispatcher.attachLane(admitted.view, msg.port, {

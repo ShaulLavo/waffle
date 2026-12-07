@@ -315,7 +315,15 @@ export class RootDirectories {
     return pid;
   }
 
-  adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
+  validateAdopt(transport: WorkerProcessTransport): {
+    readonly cwd: string;
+    readonly identity: FilesystemIdentity;
+    readonly state: ReturnType<typeof workerProcessState>;
+    readonly data: {
+      filesystem: FilesystemIdentity;
+      pipeRegistry?: PipePublicationRegistryHandle;
+    };
+  } {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
     this.options.assertProgramsCoherent?.();
     const cwd = checkedProcessCwd(transport.cwd);
@@ -337,7 +345,7 @@ export class RootDirectories {
       throw new TypeError("process identity is already registered");
     if (transport.identity !== this.options.identities.buffer)
       throw new TypeError("root must borrow the runtime identity allocator");
-    filesystemIdentity(transport);
+    const identity = filesystemIdentity(transport);
     const data = transport.data as {
       filesystem: FilesystemIdentity;
       pipeRegistry?: PipePublicationRegistryHandle;
@@ -347,6 +355,11 @@ export class RootDirectories {
       !this.options.reservations.ownsBuffer("pipe-registry", data.pipeRegistry.buffer)
     )
       throw new TypeError("Root bootstrap requires a ledger-charged registry");
+    return { cwd, identity, state, data };
+  }
+
+  adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
+    const { cwd, state, data } = this.validateAdopt(transport);
     const guestControls = this.owners.commands.rootFor(state.pid) !== transport;
     const ticket = this.options.reservations.admit({
       pid: workerProcessState(transport).pid,

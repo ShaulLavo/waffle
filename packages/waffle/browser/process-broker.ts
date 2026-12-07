@@ -654,6 +654,10 @@ export class BrowserProcessBroker {
     transport: WorkerProcessTransport,
     options: RuntimeRootOptions,
   ): Promise<void> {
+    const validated = this.rootDirectories.validateAdopt(transport);
+    if (validated.cwd !== "/" && this.options.filesystem.initProcessCwd) {
+      await this.options.filesystem.initProcessCwd(validated.identity, validated.cwd);
+    }
     this.owners.reserveArea(transport.pid, () => this.rootDirectories.adopt(transport, options));
     this.owners.registerRoot(transport);
     if (this.activation) {

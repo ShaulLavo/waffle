@@ -292,8 +292,9 @@ export async function serveSpawn(
     return failure(error);
   }
   const cwdStaged =
-    prepared.stageActions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ??
-    false;
+    forkChild !== undefined ||
+    (prepared.stageActions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ??
+      false);
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,

@@ -35,10 +35,10 @@ index d260e3a..41a16ca 100644
 +  return (__wasi_errno_t)__waffle_runtime_fs_getcwd(buf, capacity, used);
 +}
 diff --git i/libc-bottom-half/headers/private/wasi/waffle_posix.h w/libc-bottom-half/headers/private/wasi/waffle_posix.h
-index 2a120a7..08c386c 100644
+index 2a120a7..94faba0 100644
 --- i/libc-bottom-half/headers/private/wasi/waffle_posix.h
 +++ w/libc-bottom-half/headers/private/wasi/waffle_posix.h
-@@ -59,7 +59,12 @@ __waffle_path_filestat_set_mode_hook(__wasi_fd_t fd, __wasi_lookupflags_t flags,
+@@ -59,7 +59,18 @@ __waffle_path_filestat_set_mode_hook(__wasi_fd_t fd, __wasi_lookupflags_t flags,
  __WAFFLE_HOOK extern __wasi_errno_t
  __waffle_path_access_hook(__wasi_fd_t fd, const char *path, uint32_t amode,
                            __wasi_lookupflags_t flags);
@@ -47,15 +47,21 @@ index 2a120a7..08c386c 100644
 +__WAFFLE_HOOK extern __wasi_errno_t
 +__waffle_getcwd_hook(char *buf, uint32_t capacity, uint32_t *used);
  
++extern int __waffle_userspace_cwd;
 +int __waffle_kernel_cwd_active(void);
++char *__waffle_getcwd_dup(void);
++__attribute__((__weak__)) extern int
++__waffle_find_relpath_alloc(const char *path, const char **abs_prefix,
++                            char **relative_buf, size_t *relative_buf_len,
++                            int can_realloc);
  int __waffle_chmod(const char *path, mode_t mode, int flag);
  int __waffle_nocwd_fchmodat(int dirfd, const char *path, mode_t mode, int flag);
  int __waffle_nocwd_openat_mode(int dirfd, const char *path, int oflag,
 diff --git i/libc-bottom-half/sources/chdir.c w/libc-bottom-half/sources/chdir.c
-index 0325dab..e3f5a7b 100644
+index 0325dab..c4e793e 100644
 --- i/libc-bottom-half/sources/chdir.c
 +++ w/libc-bottom-half/sources/chdir.c
-@@ -9,12 +9,27 @@
+@@ -9,12 +9,38 @@
  #include <unistd.h>
  #include <wasi/libc-find-relpath.h>
  #include <wasi/libc.h>
@@ -67,9 +73,20 @@ index 0325dab..e3f5a7b 100644
  extern char *__wasilibc_cwd;
  static int __wasilibc_cwd_mallocd = 0;
  
++#ifdef __wasip1__
++static int has_root_preopen(void) {
++  int saved = errno;
++  const char *abs_prefix = NULL;
++  const char *rel = NULL;
++  int fd = __wasilibc_find_abspath("/", &abs_prefix, &rel);
++  errno = saved;
++  return fd >= 0;
++}
++#endif
++
  int chdir(const char *path) {
 +#ifdef __wasip1__
-+  if (__waffle_chdir_hook) {
++  if (__waffle_chdir_hook && has_root_preopen()) {
 +    __wasi_errno_t err = __waffle_chdir_hook(path);
 +    if (err != __WASI_ERRNO_NOSYS) {
 +      if (err != 0) {
@@ -83,7 +100,17 @@ index 0325dab..e3f5a7b 100644
    static char *relative_buf = NULL;
    static size_t relative_buf_len = 0;
  
-@@ -70,6 +85,25 @@ int chdir(const char *path) {
+@@ -63,6 +89,9 @@ int chdir(const char *path) {
+   WEAK_LOCK(__wasilibc_cwd_lock);
+   char *prev_cwd = __wasilibc_cwd;
+   __wasilibc_cwd = new_cwd;
++#ifdef __wasip1__
++  __waffle_userspace_cwd = 1;
++#endif
+   WEAK_UNLOCK(__wasilibc_cwd_lock);
+   if (__wasilibc_cwd_mallocd)
+     free(prev_cwd);
+@@ -70,6 +99,25 @@ int chdir(const char *path) {
    return 0;
  }
  
@@ -109,15 +136,101 @@ index 0325dab..e3f5a7b 100644
  // Installs an already-validated heap-allocated initial cwd string without
  // probing preopens or accessing the filesystem. Keeping this in chdir.o also
  // ensures __wasilibc_find_relpath_alloc is linked for opted-in commands.
-@@ -145,6 +179,35 @@ static const char *make_absolute(const char *path) {
+@@ -89,7 +137,7 @@ __attribute__((noinline)) void __wasilibc_set_initial_cwd(char *new_cwd) {
+ // The caller must already hold `__wasilibc_cwd_lock`: this function reads the
+ // global cwd and writes the static `make_absolute_buf` (a pointer into which is
+ // returned), so both must stay stable until the caller is done with the result.
+-static const char *make_absolute(const char *path) {
++static const char *make_absolute_from(const char *cwd, const char *path) {
+   static char *make_absolute_buf = NULL;
+   static size_t make_absolute_len = 0;
+ 
+@@ -100,8 +148,9 @@ static const char *make_absolute(const char *path) {
+ 
+ #ifndef _REENTRANT
+   // If the path is empty, or points to the current directory, then return
+-  // the current directory.
+-  if (path[0] == 0 || !strcmp(path, ".") || !strcmp(path, "./")) {
++  // the current directory when it is the persistent __wasilibc_cwd buffer.
++  if (cwd == __wasilibc_cwd &&
++      (path[0] == 0 || !strcmp(path, ".") || !strcmp(path, "./"))) {
+     return __wasilibc_cwd;
+   }
+ #endif
+@@ -113,9 +162,9 @@ static const char *make_absolute(const char *path) {
+   // Otherwise we'll take the current directory, add a `/`, and then add the
+   // input `path`. Note that this doesn't do any normalization (like removing
+   // `/./`).
+-  size_t cwd_len = strlen(__wasilibc_cwd);
++  size_t cwd_len = strlen(cwd);
+   size_t path_len = path ? strlen(path) : 0;
+-  int need_slash = __wasilibc_cwd[cwd_len - 1] == '/' ? 0 : 1;
++  int need_slash = cwd_len > 0 && cwd[cwd_len - 1] == '/' ? 0 : 1;
+   size_t alloc_len = cwd_len + path_len + 1 + need_slash;
+   if (alloc_len > make_absolute_len) {
+     char *tmp = realloc(make_absolute_buf, alloc_len);
+@@ -125,13 +174,11 @@ static const char *make_absolute(const char *path) {
+     make_absolute_buf = tmp;
+     make_absolute_len = alloc_len;
+   }
+-  strcpy(make_absolute_buf, __wasilibc_cwd);
++  strcpy(make_absolute_buf, cwd);
+ 
+-#ifdef _REENTRANT
+   if (path[0] == 0 || !strcmp(path, ".") || !strcmp(path, "./")) {
+     return make_absolute_buf;
+   }
+-#endif
+ 
+   if (need_slash)
+     strcpy(make_absolute_buf + cwd_len, "/");
+@@ -145,10 +192,30 @@ static const char *make_absolute(const char *path) {
  int __wasilibc_find_relpath_alloc(const char *path, const char **abs_prefix,
                                    char **relative_buf, size_t *relative_buf_len,
                                    int can_realloc) {
++  char *live_cwd = NULL;
 +#ifdef __wasip1__
-+  // When the host maintains an inode-pinned kernel working directory, pass
-+  // relative paths straight to the kernel via AT_FDCWD instead of prefixing
-+  // the userspace __wasilibc_cwd string.
-+  if (path[0] != '/' && __waffle_kernel_cwd_active()) {
++  // Public __wasilibc_find_relpath(_alloc) always returns a real preopen fd
++  // (>= 0) or -1, never AT_FDCWD. When the kernel owns cwd, query live kernel
++  // cwd so callers such as coreutils follow chdir/fchdir and directory renames.
++  if (path[0] != '/') {
++    int rooted = has_root_preopen();
++    WEAK_LOCK(__wasilibc_cwd_lock);
++    int use_userspace =
++        __waffle_userspace_cwd || (__wasilibc_cwd_mallocd && !rooted);
++    WEAK_UNLOCK(__wasilibc_cwd_lock);
++    if (!use_userspace && __waffle_kernel_cwd_active()) {
++      live_cwd = __waffle_getcwd_dup();
++      if (live_cwd == NULL)
++        return -1;
++    }
++  }
++#endif
+   WEAK_LOCK(__wasilibc_cwd_lock);
+ 
+   // First, make our path absolute taking the cwd into account.
+-  const char *abspath = make_absolute(path);
++  const char *abspath =
++      make_absolute_from(live_cwd != NULL ? live_cwd : __wasilibc_cwd, path);
++  free(live_cwd);
+   if (abspath == NULL) {
+     WEAK_UNLOCK(__wasilibc_cwd_lock);
+     errno = ENOMEM;
+@@ -185,3 +252,41 @@ int __wasilibc_find_relpath_alloc(const char *path, const char **abs_prefix,
+   WEAK_UNLOCK(__wasilibc_cwd_lock);
+   return fd;
+ }
++
++#ifdef __wasip1__
++// Internal helper used only by libc-bottom-half/sources/posix.c. Passes
++// relative paths directly to the kernel via AT_FDCWD when the host maintains an
++// inode-pinned kernel working directory and the process holds a '/' preopen.
++// Processes with scoped preopens (no '/') delegate to __wasilibc_find_relpath_alloc
++// so relative paths resolve through their scoped preopen without widening authority.
++int __waffle_find_relpath_alloc(const char *path, const char **abs_prefix,
++                                char **relative_buf, size_t *relative_buf_len,
++                                int can_realloc) {
++  if (path[0] != '/' && __waffle_kernel_cwd_active() && has_root_preopen()) {
 +    if (path[0] == '\0') {
 +      errno = ENOENT;
 +      return -1;
@@ -141,15 +254,15 @@ index 0325dab..e3f5a7b 100644
 +      *abs_prefix = "";
 +    return AT_FDCWD;
 +  }
++  return __wasilibc_find_relpath_alloc(path, abs_prefix, relative_buf,
++                                       relative_buf_len, can_realloc);
++}
 +#endif
-   WEAK_LOCK(__wasilibc_cwd_lock);
- 
-   // First, make our path absolute taking the cwd into account.
 diff --git i/libc-bottom-half/sources/getcwd.c w/libc-bottom-half/sources/getcwd.c
-index 7786bfb..8695cfa 100644
+index 7786bfb..3f732f5 100644
 --- i/libc-bottom-half/sources/getcwd.c
 +++ w/libc-bottom-half/sources/getcwd.c
-@@ -1,13 +1,112 @@
+@@ -1,13 +1,132 @@
  #include <errno.h>
 +#include <stdint.h>
 +#include <stdlib.h>
@@ -165,6 +278,7 @@ index 7786bfb..8695cfa 100644
  DECLARE_WEAK_LOCK(__wasilibc_cwd_lock);
  
 +#ifdef __wasip1__
++int __waffle_userspace_cwd = 0;
 +static int __waffle_kernel_cwd_state = 0;
 +
 +int __waffle_kernel_cwd_active(void) {
@@ -234,11 +348,30 @@ index 7786bfb..8695cfa 100644
 +    needed = used;
 +  }
 +}
++
++char *__waffle_getcwd_dup(void) {
++  char *allocated = NULL;
++  __wasi_errno_t err = waffle_getcwd_alloc(0, &allocated);
++  if (err != 0) {
++    errno = err;
++    return NULL;
++  }
++  return allocated;
++}
++
++static int waffle_use_kernel_getcwd(void) {
++  WEAK_LOCK(__wasilibc_cwd_lock);
++  int userspace = __waffle_userspace_cwd;
++  WEAK_UNLOCK(__wasilibc_cwd_lock);
++  if (userspace)
++    return 0;
++  return __waffle_kernel_cwd_active();
++}
 +#endif
 +
  char *getcwd(char *buf, size_t size) {
 +#ifdef __wasip1__
-+  if (__waffle_kernel_cwd_active()) {
++  if (waffle_use_kernel_getcwd()) {
 +    if (buf != NULL) {
 +      __wasi_errno_t err = waffle_getcwd_into(buf, size);
 +      if (err == 0)
@@ -262,6 +395,21 @@ index 7786bfb..8695cfa 100644
    // Critical section contains no yield points, so we can use weak locks.
    WEAK_LOCK(__wasilibc_cwd_lock);
    if (!buf) {
+diff --git i/libc-bottom-half/sources/posix.c w/libc-bottom-half/sources/posix.c
+index 29dda7b..a234036 100644
+--- i/libc-bottom-half/sources/posix.c
++++ w/libc-bottom-half/sources/posix.c
+@@ -19,6 +19,10 @@ static int find_relpath2(const char *path, char **relative,
+                          size_t *relative_len) {
+   // See comments in `preopens.c` for what this trick is doing.
+   const char *abs;
++#ifdef __wasip1__
++  if (__waffle_find_relpath_alloc)
++    return __waffle_find_relpath_alloc(path, &abs, relative, relative_len, 1);
++#endif
+   if (__wasilibc_find_relpath_alloc)
+     return __wasilibc_find_relpath_alloc(path, &abs, relative, relative_len, 1);
+   return __wasilibc_find_relpath(path, &abs, relative, *relative_len);
 diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
 index 3dee06b..ba1e5cf 100644
 --- i/libc-top-half/musl/include/unistd.h

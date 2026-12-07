@@ -499,6 +499,15 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
+  initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<void> {
+    return this.call({
+      type: "initProcessCwd",
+      pid,
+      cwd,
+      ...(caller ? { caller } : {}),
+    }) as Promise<void>;
+  }
+
   exitProcess(pid: number, retiresChildContextKey?: bigint): Promise<void> {
     return this.call({
       type: "exitProcess",

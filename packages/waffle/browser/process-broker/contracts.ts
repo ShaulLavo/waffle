@@ -76,6 +76,11 @@ export interface ProcessFilesystem {
     cwd?: string,
   ): Promise<StagedSuccessor>;
   /**
+   * Initialize an adopted root process's kernel working directory before its guest runs.
+   * Does not overwrite working directories on subsequent lane attaches.
+   */
+  initProcessCwd?(identity: FilesystemIdentity, cwd: string): Promise<void>;
+  /**
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.
    */
