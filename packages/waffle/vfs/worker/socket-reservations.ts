@@ -75,6 +75,7 @@ export class SocketReservationTracker {
   private readonly byId = new Map<number, PendingSocketReservation>();
   private readonly byContextKey = new Map<bigint, Set<number>>();
   private readonly byOwnerToken = new Map<number, Set<number>>();
+  private readonly fencedOwners = new Set<number>();
   private readonly unsubscribeContextRelease: () => void;
   private nextReservationId = 1;
 
@@ -96,8 +97,12 @@ export class SocketReservationTracker {
   installSocketFds(
     contextKey: bigint,
     contextIncarnation: bigint,
+    ownerToken: number,
     endpoints: readonly SocketInstallSpec[],
   ): readonly InstalledSocketFd[] {
+    if (this.fencedOwners.has(ownerToken)) {
+      throw new VfsErrnoError(Errno.ECANCELED, `Worker owner ${ownerToken} was cancelled`);
+    }
     if (endpoints.length === 0) {
       throw new VfsErrnoError(Errno.EINVAL, "installSocketFds requires at least one endpoint");
     }
@@ -125,6 +130,9 @@ export class SocketReservationTracker {
     contextIncarnation: bigint,
     ownerToken: number,
   ): ReservedSocketSlot {
+    if (this.fencedOwners.has(ownerToken)) {
+      throw new VfsErrnoError(Errno.ECANCELED, `Worker owner ${ownerToken} was cancelled`);
+    }
     const proc = this.requireContext(contextKey, contextIncarnation);
     const reservation = proc.fds.reserveSlot(0);
     const id = this.nextReservationId++;
@@ -142,7 +150,8 @@ export class SocketReservationTracker {
 
   commitSocketSlot(reservationId: number, spec: SocketInstallSpec): InstalledSocketFd {
     const record = this.takeRecord(reservationId);
-    if (!record) {
+    if (!record || this.fencedOwners.has(record.ownerToken)) {
+      record?.reservation.release();
       throw new VfsErrnoError(
         Errno.ECANCELED,
         `Socket slot reservation ${reservationId} was cancelled or already committed`,
@@ -171,6 +180,7 @@ export class SocketReservationTracker {
   }
 
   cancelWorkerSocketReservations(ownerToken: number): void {
+    this.fencedOwners.add(ownerToken);
     const ids = this.byOwnerToken.get(ownerToken);
     if (!ids) return;
     for (const id of Array.from(ids)) {
@@ -209,7 +219,12 @@ export class SocketReservationTracker {
           response: {
             id: req.id,
             ok: true,
-            result: this.installSocketFds(req.contextKey, req.contextIncarnation, req.endpoints),
+            result: this.installSocketFds(
+              req.contextKey,
+              req.contextIncarnation,
+              req.ownerToken,
+              req.endpoints,
+            ),
           },
         };
       case "reserveSocketSlot": {

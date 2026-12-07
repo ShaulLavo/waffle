@@ -215,9 +215,23 @@ export class DescriptorTable {
     });
   }
   /**
+   * Validate every cached kernel-backed binding against the live parent slot table right before
+   * the fs kernel rewrites the borrowed slot table for Phase 1 fork child mode (I7). Any binding
+   * whose slot was closed or replaced (including same-OFD `dup2`) is evicted before the rewrite
+   * so it can never be resurrected under the child's fresh incarnations.
+   */
+  prepareForkChild(): void {
+    const fds: number[] = [];
+    mapForEach(this.entries, (_entry, fd) => arrayAppend(fds, fd));
+    for (let i = 0; i < fds.length; i++) {
+      this.#validate(fds[i]!);
+    }
+  }
+  /**
    * Enter Phase 1 fork child mode after the fs kernel has rewritten the borrowed slot table in
    * place: save the parent table untouched and clone a child table bound to the fresh child
-   * slot incarnations via dedicated child `FileHandle`s (I7).
+   * slot incarnations via dedicated child `FileHandle`s (I7). Verifies each child slot still
+   * matches the parent grant's OFD identity and never escalates cached access bits.
    */
   enterForkChild(): void {
     const parentSnapshot: ForkTableSnapshot = {
@@ -247,12 +261,43 @@ export class DescriptorTable {
           parentEntry.kernelFd,
           resourceNodeKind(parentEntry.resource),
         );
+        if (!this.#matchesForkParentGrant(parentEntry, adopted.snapshot)) {
+          control.discardHandle?.(adopted.handle);
+          return;
+        }
         this.#applyKernelBinding(childBinding, adopted, true);
       }
       childBinding.description.retain();
       this.#publish(fd, childBinding);
     });
     this.next = parentSnapshot.next;
+  }
+  #matchesForkParentGrant(parentEntry: Binding, childSnap: SlotCacheSnapshot | undefined): boolean {
+    if (!childSnap) return false;
+    if (parentEntry.slotDescId !== undefined && childSnap.descId !== parentEntry.slotDescId) {
+      return false;
+    }
+    if (
+      parentEntry.slotKind !== undefined &&
+      childSnap.slotKind !== undefined &&
+      childSnap.slotKind !== parentEntry.slotKind
+    ) {
+      return false;
+    }
+    if (
+      parentEntry.endpointId !== undefined &&
+      childSnap.endpointId !== undefined &&
+      childSnap.endpointId !== parentEntry.endpointId
+    ) {
+      return false;
+    }
+    if (
+      parentEntry.slotAccess !== undefined &&
+      (childSnap.access & parentEntry.slotAccess) !== childSnap.access
+    ) {
+      return false;
+    }
+    return true;
   }
   /**
    * Exit Phase 1 fork child mode after the fs kernel has re-hydrated the parent's slot table:
@@ -956,8 +1001,18 @@ export class DescriptorTable {
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });
-    const bound = this.#bindKernelSlot(binding, false, false, this.#ownHandleOf(source));
+    binding.resource = source.resource;
+    const sourceTableId = ownValue(source, "tableId");
+    const isForeignTable = typeof sourceTableId === "number" && sourceTableId !== this.#tableId;
+    const srcHandle = this.#ownHandleOf(source) ?? resourceHandle(source.resource);
+    const duplicate =
+      isForeignTable &&
+      (ownValue(source, "ownsHandle") === true || source.resource.kind === "socket");
+    const bound = this.#bindKernelSlot(binding, duplicate, false, srcHandle);
     if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
+    if (duplicate && binding.ownsHandle) {
+      binding.description = new OpenDescription(binding.resource);
+    }
     this.#replace(fd, binding);
   }
   /** Restore a complete descriptor binding, including preopen metadata, after a failed transaction. */
@@ -966,6 +1021,7 @@ export class DescriptorTable {
       throw new RangeError("invalid descriptor number");
     // A source this table handed out carries its own flag; any other source restores unflagged.
     const binding = this.#binding(source.description, source);
+    binding.resource = source.resource;
     const srcHandle = this.#ownHandleOf(source);
     const retainExisting = srcHandle !== undefined && ownValue(source, "handleReleased") === true;
     const bound = this.#bindKernelSlot(binding, false, retainExisting, srcHandle);

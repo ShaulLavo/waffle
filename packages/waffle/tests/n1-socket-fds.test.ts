@@ -32,7 +32,7 @@ import {
 } from "../proc/owner/attachment.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
-import { checkInheritedDescriptor } from "../proc/supervisor-helpers.js";
+import { checkInheritedDescriptor, inheritSpawnDescriptors } from "../proc/supervisor-helpers.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
   WorkerProcessClient,
@@ -454,6 +454,31 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
           cloexec: false,
           nonBlock: false,
           rights: ALL_SOCKET_KERNEL_RIGHTS,
+        }),
+        Errno.ECANCELED,
+      );
+      // Cancelled ownerToken is permanently fenced against late reserveSocketSlot and installSocketFds.
+      await expectErrno(
+        sharedFs.host.reserveSocketSlot({
+          contextKey: ctx.contextKey,
+          contextIncarnation: ctx.contextIncarnation,
+          ownerToken: 77,
+        }),
+        Errno.ECANCELED,
+      );
+      await expectErrno(
+        sharedFs.host.installSocketFds({
+          contextKey: ctx.contextKey,
+          contextIncarnation: ctx.contextIncarnation,
+          ownerToken: 77,
+          endpoints: [
+            {
+              endpointId: 6031,
+              cloexec: false,
+              nonBlock: false,
+              rights: ALL_SOCKET_KERNEL_RIGHTS,
+            },
+          ],
         }),
         Errno.ECANCELED,
       );
@@ -881,6 +906,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       const parentDupKfd = descriptorKernelFd(parentWasi.descriptors.get(parentDupFd)!)!;
 
       const forkChildPid = sharedFs.createIdentity().pid;
+      parentWasi.descriptors.prepareForkChild();
       const forkKey = await kernelLane.forkEnterChild(
         parentIdentity.laneId,
         forkChildPid,
@@ -919,6 +945,231 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       parentWasi.descriptors.dispose();
       parentFs.close();
       await sharedFs.reapProcess(parentIdentity);
+    }
+  });
+});
+
+test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 replacements (broader and identical rights)", async () => {
+  await withSharedFs(async (sharedFs) => {
+    const parentIdentity = sharedFs.createIdentity();
+    const parentConn = sharedFs.connect(parentIdentity);
+    const parentFs = new VfsRuntimeClient(parentConn);
+    const { wasi: parentWasi } = createWasiOverClient(parentFs);
+    const spawnLane = sharedFs.openSpawnLane(() => {});
+    const kernelLane = new LaneKernel(spawnLane.sab, spawnLane.ownerEpoch);
+
+    try {
+      const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
+      const [sA, sB, sC, sKeep] = await sharedFs.host.installSocketFds({
+        contextKey: ctx.contextKey,
+        contextIncarnation: ctx.contextIncarnation,
+        ownerToken: 1,
+        endpoints: [
+          { endpointId: 901, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          { endpointId: 902, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          { endpointId: 903, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          { endpointId: 904, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+        ],
+      });
+
+      const openSock = (kfd: number) => {
+        const h = parentFs.adoptKernelFd(kfd, "socket");
+        return parentWasi.descriptors.open(
+          makeTestKernelSocketStream(h),
+          ALL_SOCKET_WASI_RIGHTS,
+          0n,
+          () => parentFs.release(h),
+        );
+      };
+      const fdA = openSock(sA!.fd);
+      const fdB = openSock(sB!.fd);
+      const fdC = openSock(sC!.fd);
+      const fdKeep = openSock(sKeep!.fd);
+
+      // Narrowed alias of B (READ only), while sB!.fd still holds full rights.
+      const fdBRo = reopenDescriptor(
+        parentWasi.descriptors,
+        parentFs,
+        fdB,
+        0,
+        0,
+        RIGHT_FD_READ,
+        0n,
+        false,
+      );
+      expect(fdBRo).toBeGreaterThan(0);
+      const kfdBRo = descriptorKernelFd(parentWasi.descriptors.get(fdBRo)!)!;
+
+      // Replace fdA's kernel slot with a DIFFERENT OFD (sKeep), and replace fdBRo's kernel slot
+      // with a SAME-OFD dup2 carrying BROADER rights (sB).
+      parentFs.client.dup2Sync(sKeep!.fd, sA!.fd);
+      parentFs.client.dup2Sync(sB!.fd, kfdBRo);
+
+      // Even without prepareForkChild(), enterForkChild() must reject both replacements!
+      const childPid1 = sharedFs.createIdentity().pid;
+      const forkKey1 = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid1, childPid1);
+      parentWasi.descriptors.enterForkChild();
+      expect(parentWasi.descriptors.get(fdA)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdBRo)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdKeep)).toBeDefined();
+      await kernelLane.forkExitChild(parentIdentity.laneId, forkKey1, "exit");
+      parentWasi.descriptors.exitForkChild();
+
+      // Same-OFD dup2 with IDENTICAL rights on fdC: prepareForkChild() catches the slotIncarnation
+      // change against the live parent slot table before the fs kernel rewrites it!
+      const peerC = parentFs.client.dupSync(sC!.fd);
+      parentFs.client.dup2Sync(peerC, sC!.fd);
+      parentWasi.descriptors.prepareForkChild();
+      const childPid2 = sharedFs.createIdentity().pid;
+      const forkKey2 = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid2, childPid2);
+      parentWasi.descriptors.enterForkChild();
+      expect(parentWasi.descriptors.get(fdC)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdKeep)).toBeDefined();
+      await kernelLane.forkExitChild(parentIdentity.laneId, forkKey2, "exit");
+      parentWasi.descriptors.exitForkChild();
+
+      parentFs.client.closeFdSync(peerC);
+      parentFs.client.closeFdSync(sA!.fd);
+      parentFs.client.closeFdSync(kfdBRo);
+      parentFs.client.closeFdSync(sC!.fd);
+    } finally {
+      await sharedFs.fenceSpawnLane(spawnLane.laneId);
+      sharedFs.releaseSpawnLane(spawnLane.laneId);
+      parentWasi.descriptors.dispose();
+      parentFs.close();
+      await sharedFs.reapProcess(parentIdentity);
+    }
+  });
+});
+
+test("I2: inheritSpawnDescriptors preserves per-binding socket handles and attenuated rights across aliases and original close", async () => {
+  await withSharedFs(async (sharedFs) => {
+    const identity = sharedFs.createIdentity();
+    const conn = sharedFs.connect(identity);
+    const fs = new VfsRuntimeClient(conn);
+    const { wasi: parentWasi } = createWasiOverClient(fs);
+    const slotCells = new Int32Array(identity.slotTable);
+    const child1 = new DescriptorTable();
+    const child2 = new DescriptorTable();
+    child1.attachKernelControl(fs.descriptorControl);
+    child2.attachKernelControl(fs.descriptorControl);
+
+    try {
+      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const [sock] = await sharedFs.host.installSocketFds({
+        contextKey: ctx.contextKey,
+        contextIncarnation: ctx.contextIncarnation,
+        ownerToken: 1,
+        endpoints: [
+          {
+            endpointId: 950,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+        ],
+      });
+      const origHandle = fs.adoptKernelFd(sock!.fd, "socket");
+      const fdFull = parentWasi.descriptors.open(
+        makeTestKernelSocketStream(origHandle),
+        ALL_SOCKET_WASI_RIGHTS,
+        0n,
+        () => fs.release(origHandle),
+      );
+      const fdRO = reopenDescriptor(
+        parentWasi.descriptors,
+        fs,
+        fdFull,
+        0,
+        0,
+        RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET,
+        0n,
+        false,
+      );
+      expect(fdRO).toBeGreaterThan(fdFull);
+      const fdRoKfd = descriptorKernelFd(parentWasi.descriptors.get(fdRO)!)!;
+
+      // Inherit BOTH aliases (same OpenDescription, distinct handles & attenuated kernel grants) into child1.
+      inheritSpawnDescriptors(
+        2,
+        [
+          { child: 10, parent: fdFull },
+          { child: 11, parent: fdRO },
+        ],
+        parentWasi.descriptors,
+        child1,
+        new Set(),
+      );
+      const c1Full = child1.get(10)!;
+      const c1Ro = child1.get(11)!;
+      const c1FullKfd = descriptorKernelFd(c1Full)!;
+      const c1RoKfd = descriptorKernelFd(c1Ro)!;
+      expect(c1FullKfd).not.toBe(c1RoKfd);
+      expect((readSharedSlot(slotCells, c1FullKfd)!.access & SlotAccess.WRITE) !== 0).toBe(true);
+      expect((readSharedSlot(slotCells, c1RoKfd)!.access & SlotAccess.READ) !== 0).toBe(true);
+      expect((readSharedSlot(slotCells, c1RoKfd)!.access & SlotAccess.WRITE) === 0).toBe(true);
+
+      // Close original fdFull in parent; inheriting surviving fdRO into child2 must use fdRO's handle!
+      expect(parentWasi.descriptors.close(fdFull)).toBe(true);
+      expect(readSharedSlot(slotCells, sock!.fd)).toBeUndefined();
+      inheritSpawnDescriptors(
+        3,
+        [{ child: 12, parent: fdRO }],
+        parentWasi.descriptors,
+        child2,
+        new Set(),
+      );
+      const c2Ro = child2.get(12)!;
+      const c2RoKfd = descriptorKernelFd(c2Ro)!;
+      expect((readSharedSlot(slotCells, c2RoKfd)!.access & SlotAccess.READ) !== 0).toBe(true);
+      expect((readSharedSlot(slotCells, c2RoKfd)!.access & SlotAccess.WRITE) === 0).toBe(true);
+
+      // Closing fdRO in parent immediately frees parent's slot while all child sockets stay live.
+      expect(parentWasi.descriptors.close(fdRO)).toBe(true);
+      expect(readSharedSlot(slotCells, fdRoKfd)).toBeUndefined();
+      expect(readSharedSlot(slotCells, c1FullKfd)?.endpointId).toBe(950);
+      expect(readSharedSlot(slotCells, c1RoKfd)?.endpointId).toBe(950);
+      expect(readSharedSlot(slotCells, c2RoKfd)?.endpointId).toBe(950);
+
+      // Single primary socket inherited into child1: parent close immediately frees parent slot.
+      const [sockSolo] = await sharedFs.host.installSocketFds({
+        contextKey: ctx.contextKey,
+        contextIncarnation: ctx.contextIncarnation,
+        ownerToken: 1,
+        endpoints: [
+          {
+            endpointId: 951,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+        ],
+      });
+      const soloHandle = fs.adoptKernelFd(sockSolo!.fd, "socket");
+      const soloFd = parentWasi.descriptors.open(
+        makeTestKernelSocketStream(soloHandle),
+        ALL_SOCKET_WASI_RIGHTS,
+        0n,
+        () => fs.release(soloHandle),
+      );
+      inheritSpawnDescriptors(
+        2,
+        [{ child: 13, parent: soloFd }],
+        parentWasi.descriptors,
+        child1,
+        new Set(),
+      );
+      const childSoloKfd = descriptorKernelFd(child1.get(13)!)!;
+      expect(childSoloKfd).not.toBe(sockSolo!.fd);
+      expect(parentWasi.descriptors.close(soloFd)).toBe(true);
+      expect(readSharedSlot(slotCells, sockSolo!.fd)).toBeUndefined();
+      expect(readSharedSlot(slotCells, childSoloKfd)?.endpointId).toBe(951);
+    } finally {
+      child2.dispose();
+      child1.dispose();
+      parentWasi.descriptors.dispose();
+      fs.close();
+      await sharedFs.reapProcess(identity);
     }
   });
 });

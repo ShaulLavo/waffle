@@ -129,6 +129,14 @@ export function inheritSpawnDescriptors(
   const inherited = new Map<OpenDescription, Descriptor>();
   for (const binding of bindings) {
     const source = parentDescriptors.get(binding.parent)!;
+    if (
+      source.resource.kind !== "pipe" &&
+      source.resource.kind !== "terminal" &&
+      descriptorKernelFd(source) !== undefined
+    ) {
+      descriptors.inherit(binding.child, source);
+      continue;
+    }
     let target = inherited.get(source.description);
     if (!target) {
       target = descriptorForProcess(source, pid, revocations);
