@@ -63,7 +63,7 @@ rows, such as `tests/procfs-owner-rows.test.ts`, which today pins the disagreeme
 | File locks                                     | `vfs/locks.ts`                                                                                                                                                                                                                      | `fs-kernel`                                                                                                                            | `/LockManager$/`                    |                           |
 | `/proc`, `/dev`                                | `vfs/procfs.ts`, `vfs/devfs.ts`                                                                                                                                                                                                     | `vfs/index.ts`, `vfs/worker/kernel-worker.ts`, `vfs/engine.ts`, `vfs/engine-helpers.ts`, `vfs/ofd.ts`                                  |                                     | `procfs-from-owner`       |
 | Executables, launch authority                  | `proc/registry.ts`                                                                                                                                                                                                                  | `process`, `owner`, `page`, `node`, `programs/**`                                                                                      | `/ExecutableRegistry$/`             | `exec-leases`             |
-| Path and descriptor operations                 | `vfs/transport/kernel-ops-wasi.ts`, `vfs/transport/kernel-ops-wasi-ext.ts`, `vfs/transport/kernel-ops-p2.ts`, `vfs/transport/kernel-ops-path.ts`                                                                                                                        | `vfs/transport/**`, `vfs/wasi/adapter.ts`                                                                                              |                                     | `kernel-descriptors`      |
+| Path and descriptor operations                 | `vfs/transport/kernel-ops-wasi.ts`, `vfs/transport/kernel-ops-wasi-ext.ts`, `vfs/transport/kernel-ops-p2.ts`                                                                                                                        | `vfs/transport/**`, `vfs/wasi/adapter.ts`                                                                                              |                                     | `kernel-descriptors`      |
 | Request transport                              | `vfs/transport/lane-layout.ts`, `proc/owner/lane.ts`, `proc/owner/doorbell.ts`, `proc/owner/request-codec.ts`, `proc/owner/wake.ts`, `thread/lane.ts`                                                                               | `fs-kernel`, `owner`, `process`, `page`, `shim`                                                                                        |                                     | `thread-lanes`            |
 | Preview 1 imports                              | `core/wasi.ts`                                                                                                                                                                                                                      | `shim`, `node`, `adapter/host.ts`                                                                                                      | `/^Wasi$/`                          | `thread-lanes`            |
 | Errno                                          | `core/wasi/constants.ts`, `vfs/wasi/errno-map.ts`                                                                                                                                                                                   | `shim`, `fs-kernel`, `process`                                                                                                         | `/^[A-Z][a-z]+Errno$/`              | `retire-test-engines`     |
@@ -107,9 +107,10 @@ Rows with more than one owner split the concept today:
   filesystem kernel's descriptors lives in `vfs/kernel/ofd.ts`.
 - Terminals: `proc/pty.ts` owns the endpoints; termios and line discipline live in
   `vfs/kernel/pty.ts` until `tty-owner`.
-- Current directory: `proc/worker-client.ts` passes the launch value and libc keeps the guest's
-  live value; `KernelProcessState.cwdRef` in `vfs/kernel/process-table.ts` resolves the filesystem
-  kernel's own relative lookups. `kernel-descriptors` makes the filesystem context the one owner.
+- Current directory: `KernelProcessState.cwdRef` in `vfs/kernel/process-table.ts` owns the live
+  inode-pinned working directory, `patches/wasi-libc/kernel-cwd.patch` routes libc `chdir`/`fchdir`/`getcwd`
+  and relative `AT_FDCWD` lookups to it, and `proc/worker-client.ts` passes the initial launch path
+  until `procfs-from-owner`.
 - Default mounts: `browser/shared-fs.ts` supplies `/tmp`, `/run`, `/proc` and
   `/dev` on startup, while `vfs/worker/kernel-worker.ts` keeps an empty-init fallback list until
   `single-mount-defaults` (`testing/filesystem.ts` intentionally keeps its root-only fixture).
@@ -176,7 +177,7 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 | `vfs/worker/kernel-worker.ts`        | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
 | `vfs/worker/socket-scopes.ts`        | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
 | `vfs/worker/spawn-host.ts`           | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
-| `vfs/transport/kernel-dispatcher.ts` | `vfs/kernel/index.ts`         | `KernelProcessTable`, `KernelPtyEndpoint`                                                                         |
+| `vfs/transport/kernel-dispatcher.ts` | `vfs/kernel/index.ts`         | `KernelProcessTable`                                                                                              |
 | `vfs/transport/kernel-ops-p2.ts`     | `vfs/kernel/index.ts`         | `KernelProcessTable`, `KernelPtyEndpoint`, `TermiosState`, `SCM_MAX_FD`, `UnixSocketEndpoint`, `createKernelPipe` |
 | `vfs/kernel/index.ts`                | `vfs/kernel/pty.ts`           |                                                                                                                   |
 | `vfs/kernel/process-table.ts`        | `vfs/kernel/pty.ts`           |                                                                                                                   |
@@ -210,7 +211,7 @@ An operation set may leave this table only when its declaring file is gone.
 
 | Operations             | Declared                                      | Senders                                                                                                | Handlers                                                                                                                                                                   |
 | ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient` `publishHeader`                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPathOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp` |
+| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient` `publishHeader`                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` `dispatchOp`, `dispatchPhase2Op`, `dispatchPhase3Op`, `dispatchWasiOp`, `dispatchWasiExtOp` |
 | VFS authority requests | `vfs/transport/lane-layout.ts` `AuthorityOpcode` | `proc/owner/kernel-lane.ts` `LaneKernel` `call`                                                     | `vfs/transport/authority-lane.ts` `serveAuthorityFrame`                                                                                                                            |
 | Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**` `ProcessOwnerHost.post`, `ProcessOwnerHost.postQuietly`, `ProcessOwnerHost.send` | `proc/owner/service.ts` `ProcessOwnerService.handle` |
 | Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**` `OwnerPage.postMessage`                                                                | `browser/process-broker/**` `ProcessOwnerHost.message`                                                                                                                     |
@@ -239,20 +240,10 @@ because it serves the filesystem kernel's readiness.
 
 | Violation                                            | Change                |
 | ---------------------------------------------------- | --------------------- |
-| `VfsOpcode.CHDIR has no production sender`           | `kernel-descriptors`  |
-| `VfsOpcode.CHMOD has no production sender`           | `kernel-descriptors`  |
-| `VfsOpcode.GETCWD has no production sender`          | `kernel-descriptors`  |
-| `VfsOpcode.LINK has no production sender`            | `kernel-descriptors`  |
-| `VfsOpcode.MKDIR has no production sender`           | `kernel-descriptors`  |
 | `VfsOpcode.PIPE has no production sender`            | `retire-test-engines` |
 | `VfsOpcode.POLL has no production sender`            |                       |
 | `VfsOpcode.PTY_IOCTL has no production sender`       | `tty-owner`           |
-| `VfsOpcode.READDIR has no production sender`         | `kernel-descriptors`  |
-| `VfsOpcode.READLINK has no production sender`        | `kernel-descriptors`  |
 | `VfsOpcode.READ_FILE_FUSED has no production sender` | `kernel-descriptors`  |
-| `VfsOpcode.RENAME has no production sender`          | `kernel-descriptors`  |
-| `VfsOpcode.RMDIR has no production sender`           | `kernel-descriptors`  |
-| `VfsOpcode.SET_TIMES has no production sender`       | `kernel-descriptors`  |
 | `VfsOpcode.SOCK_ACCEPT has no production sender`     | `retire-test-engines` |
 | `VfsOpcode.SOCK_BIND has no production sender`       | `retire-test-engines` |
 | `VfsOpcode.SOCK_CONNECT has no production sender`    | `retire-test-engines` |
@@ -262,10 +253,6 @@ because it serves the filesystem kernel's readiness.
 | `VfsOpcode.SOCK_RECV has no production sender`       | `retire-test-engines` |
 | `VfsOpcode.SOCK_SEND has no production sender`       | `retire-test-engines` |
 | `VfsOpcode.SOCK_SHUTDOWN has no production sender`   | `retire-test-engines` |
-| `VfsOpcode.STAT has no production sender`            | `kernel-descriptors`  |
-| `VfsOpcode.SYMLINK has no production sender`         | `kernel-descriptors`  |
-| `VfsOpcode.TRUNCATE has no production sender`        | `kernel-descriptors`  |
-| `VfsOpcode.UNLINK has no production sender`          | `kernel-descriptors`  |
 | `runtime_proc.default_signal has two handlers`       | `signal-delivery`     |
 | `runtime_proc.fd_kind has two handlers`              | `kernel-descriptors`  |
 | `runtime_proc.fd_reopen has two handlers`            | `kernel-descriptors`  |

@@ -182,6 +182,8 @@ export interface OwnerLaunchPayload {
   readonly stamp: DirectoryStampUnit;
   /** Optional Phase 1 fork child context key to retire idempotently at page receipt. */
   readonly retiresChildContextKey?: bigint;
+  /** True when `stageActions` already set the child's kernel working directory (`chdir`/`fchdir`). */
+  readonly cwdStaged?: boolean;
 }
 
 export interface OwnerSpawnHost {
@@ -289,6 +291,9 @@ export async function serveSpawn(
     );
     return failure(error);
   }
+  const cwdStaged =
+    prepared.stageActions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ??
+    false;
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,
@@ -303,6 +308,7 @@ export async function serveSpawn(
     parentCaller: image.caller,
     stamp,
     ...(forkChild ? { retiresChildContextKey: forkChild.childContextKey } : {}),
+    ...(cwdStaged ? { cwdStaged: true } : {}),
   });
   if (forkChild) {
     image.activeForkChild = undefined;

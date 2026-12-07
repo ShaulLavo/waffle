@@ -1,7 +1,16 @@
 import { Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
 import type { CallerContext, PathStat } from "../types.js";
-import { FcntlLockCmd, OpenFlagBit, SockFlagBit } from "./lane-layout.js";
+import { decodePathStat } from "./codec.js";
+import {
+  FcntlLockCmd,
+  NAMESPACE_EPOCH_DISABLED,
+  OpenFlagBit,
+  ReplyFlagBit,
+  SockFlagBit,
+  WORD_NAMESPACE_EPOCH,
+} from "./lane-layout.js";
 
 const NativeRangeError = RangeError;
 
@@ -25,11 +34,11 @@ export const SEEK_WHENCE_CODE: Readonly<Record<"set" | "current" | "end", number
   end: 2,
 };
 
-export function clonePathStat(stat: PathStat): PathStat {
+function clonePathStat(stat: PathStat): PathStat {
   return { ...stat, version: { ...stat.version } };
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
+function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.byteLength; i++) {
     out += bytes[i]!.toString(16).padStart(2, "0");
@@ -193,4 +202,119 @@ export function encodeSockFlags(options?: {
     (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
     (options?.nonBlock ? SockFlagBit.NONBLOCK : 0)
   );
+}
+
+/** Epoch- and credential-scoped guest-local LRU stat/ENOENT cache for `VfsGuestClient`. */
+export class GuestStatCache {
+  private readonly entries = new Map<string, CachedStatEntry>();
+  private epoch = NAMESPACE_EPOCH_DISABLED;
+  private hits = 0;
+  private misses = 0;
+
+  constructor(
+    private readonly ctrl: Int32Array,
+    private readonly maxEntries: number,
+    private readonly assertOwnerLive: () => void,
+  ) {}
+
+  get stats(): { readonly hits: number; readonly misses: number; readonly size: number } {
+    return { hits: this.hits, misses: this.misses, size: this.entries.size };
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.epoch = NAMESPACE_EPOCH_DISABLED;
+  }
+
+  private key(caller: CallerContext, rawPath: Uint8Array, follow: boolean): string {
+    const grp = (caller.groups ?? []).join(",");
+    return `${caller.uid}:${caller.gid}:${grp}:${follow ? 1 : 0}:${bytesToHex(rawPath)}`;
+  }
+
+  lookup(caller: CallerContext, rawPath: Uint8Array, follow: boolean): CachedStatEntry | undefined {
+    this.assertOwnerLive();
+    if (this.maxEntries <= 0 || rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return undefined;
+    const curEpoch = Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH);
+    if (curEpoch === NAMESPACE_EPOCH_DISABLED || curEpoch !== this.epoch) {
+      this.entries.clear();
+      this.epoch = curEpoch;
+      this.misses++;
+      return undefined;
+    }
+    const key = this.key(caller, rawPath, follow);
+    const hit = this.entries.get(key);
+    if (!hit) {
+      this.misses++;
+      return undefined;
+    }
+    this.assertOwnerLive();
+    if (Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH) !== curEpoch) {
+      this.entries.clear();
+      this.misses++;
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    this.hits++;
+    return hit;
+  }
+
+  unwrapHit(entry: CachedStatEntry): PathStat {
+    if (entry.kind === "enoent") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+    return clonePathStat(entry.stat);
+  }
+
+  store(
+    caller: CallerContext,
+    rawPath: Uint8Array,
+    follow: boolean,
+    replyFlags: number,
+    replyEpoch: number,
+    entry: CachedStatEntry,
+  ): void {
+    if (this.maxEntries <= 0) return;
+    if ((replyFlags & ReplyFlagBit.CACHEABLE) === 0 || replyEpoch === NAMESPACE_EPOCH_DISABLED) {
+      return;
+    }
+    if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return;
+    if (Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH) !== replyEpoch) return;
+    if (this.epoch !== replyEpoch) {
+      this.entries.clear();
+      this.epoch = replyEpoch;
+    }
+    const key = this.key(caller, rawPath, follow);
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    this.entries.set(key, entry);
+  }
+
+  handleReply(
+    caller: CallerContext,
+    rawPath: Uint8Array,
+    follow: boolean,
+    callerMatches: boolean,
+    res: TerminalReply,
+  ): PathStat {
+    if (res.errno === Errno.ENOENT) {
+      if (callerMatches) {
+        this.store(caller, rawPath, follow, res.replyFlags, res.replyEpoch, { kind: "enoent" });
+      }
+      throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+    }
+    if (res.errno !== 0) {
+      throw new VfsErrnoError(res.errno as ErrnoCode, `VFS stat failed (${res.errno})`);
+    }
+    const stat = decodePathStat(res.payload);
+    if (callerMatches) {
+      this.store(caller, rawPath, follow, res.replyFlags, res.replyEpoch, {
+        kind: "stat",
+        stat: clonePathStat(stat),
+      });
+    }
+    return stat;
+  }
 }

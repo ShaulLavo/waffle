@@ -17,9 +17,8 @@ import {
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
 import {
   FLOCK_MODE_CODE,
+  GuestStatCache,
   SEEK_WHENCE_CODE,
-  bytesToHex,
-  clonePathStat,
   createSlotTableCells,
   decodeFcntlGetLockReply,
   encodeFcntlGetLockFlags,
@@ -28,7 +27,6 @@ import {
   encodeSockFlags,
   pollActive,
   type AppendResult,
-  type CachedStatEntry,
   type FcntlGetLockOptions,
   type FcntlLockConflict,
   type FcntlLockOptions,
@@ -48,8 +46,8 @@ import {
   decodeRecvMsgPayload,
   encodePollFds,
   encodeSendMsgPayload,
+  encodeTwoPaths,
   gatherFromIovecs,
-  packTwoPaths,
   scatterIntoIovecs,
   totalIovecBytes,
   type IovecCursor,
@@ -58,14 +56,13 @@ import {
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
+  FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FUSED_READ_BYTES,
-  NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
   PtyIoctlCmd,
   RenameFlagBit,
-  ReplyFlagBit,
   SockFlagBit,
   StatFlagBit,
   VfsOpcode,
@@ -133,11 +130,7 @@ export class VfsGuestClient {
   private activeIncarnation = 0;
   private activePinDescId = 0;
   private inFlight = false;
-  private readonly maxStatCacheEntries: number;
-  private readonly statCache = new Map<string, CachedStatEntry>();
-  private statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
-  private statCacheHits = 0;
-  private statCacheMisses = 0;
+  private readonly statCache: GuestStatCache;
 
   constructor(options: GuestClientOptions) {
     this.view = createLaneView(options.laneId, options.sab);
@@ -151,15 +144,13 @@ export class VfsGuestClient {
       this.attachGeneration === 0 ||
       Atomics.load(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
     this.caller = { ...options.caller, groups: Array.from(options.caller.groups ?? []) };
-    this.maxStatCacheEntries = options.maxStatCacheEntries ?? 256;
+    this.statCache = new GuestStatCache(this.view.ctrl, options.maxStatCacheEntries ?? 256, () =>
+      this.assertOwnerLive(),
+    );
   }
 
   get cacheStats(): { readonly hits: number; readonly misses: number; readonly size: number } {
-    return {
-      hits: this.statCacheHits,
-      misses: this.statCacheMisses,
-      size: this.statCache.size,
-    };
+    return this.statCache.stats;
   }
 
   /**
@@ -171,7 +162,6 @@ export class VfsGuestClient {
     this.caller = { ...caller, groups: Array.from(caller.groups ?? []) };
     this.callerGeneration++;
     this.statCache.clear();
-    this.statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
   }
 
   /** Request signal cancellation on the currently active syscall and wake the kernel. */
@@ -267,9 +257,9 @@ export class VfsGuestClient {
     if (cached) return this.unwrapStatCacheHit(cached);
     const startGen = this.callerGeneration;
     const res = this.runSimpleSync(
-      VfsOpcode.STAT,
-      follow ? StatFlagBit.FOLLOW : 0,
-      0n,
+      VfsOpcode.STAT_AT,
+      (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED,
+      -1n,
       0n,
       0n,
       raw,
@@ -292,10 +282,10 @@ export class VfsGuestClient {
 
   openSync(path: BytePath, options: GuestOpenOptions): number {
     const res = this.runSimpleSync(
-      VfsOpcode.OPEN,
-      encodeOpenFlags(options),
+      VfsOpcode.OPENAT,
+      encodeOpenFlags(options) | OpenFlagBit.ROOTED,
+      -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
       0n,
       encodeBytePath(path),
     );
@@ -445,9 +435,9 @@ export class VfsGuestClient {
     if (cached) return this.unwrapStatCacheHit(cached);
     const startGen = this.callerGeneration;
     const res = await this.runSimpleAsync(
-      VfsOpcode.STAT,
-      follow ? StatFlagBit.FOLLOW : 0,
-      0n,
+      VfsOpcode.STAT_AT,
+      (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED,
+      -1n,
       0n,
       0n,
       raw,
@@ -464,10 +454,10 @@ export class VfsGuestClient {
 
   async open(path: BytePath, options: GuestOpenOptions): Promise<number> {
     const res = await this.runSimpleAsync(
-      VfsOpcode.OPEN,
-      encodeOpenFlags(options),
+      VfsOpcode.OPENAT,
+      encodeOpenFlags(options) | OpenFlagBit.ROOTED,
+      -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
       0n,
       encodeBytePath(path),
     );
@@ -553,7 +543,14 @@ export class VfsGuestClient {
 
   async truncate(path: BytePath, size: bigint): Promise<void> {
     this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.TRUNCATE, 0, size, 0n, 0n, encodeBytePath(path)),
+      await this.runSimpleAsync(
+        VfsOpcode.TRUNCATE_AT,
+        FtruncateFlagBit.ROOTED,
+        -1n,
+        size,
+        0n,
+        encodeBytePath(path),
+      ),
     );
   }
 
@@ -563,20 +560,22 @@ export class VfsGuestClient {
     );
   }
 
+  private async runRootedAtAsync(opcode: number, arg1: bigint, path: BytePath): Promise<void> {
+    this.unwrapSimple(
+      await this.runSimpleAsync(opcode, StatFlagBit.ROOTED, -1n, arg1, 0n, encodeBytePath(path)),
+    );
+  }
+
   async mkdir(path: BytePath, mode = 0o777): Promise<void> {
-    await this.runPathModeOp(VfsOpcode.MKDIR, path, mode);
+    await this.runRootedAtAsync(VfsOpcode.MKDIR_AT, BigInt(mode & 0o7777), path);
   }
 
   async unlink(path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.UNLINK, 0, 0n, 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.UNLINK_AT, 0n, path);
   }
 
   async rmdir(path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.RMDIR, 0, 0n, 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.RMDIR_AT, 0n, path);
   }
 
   async rename(
@@ -584,59 +583,71 @@ export class VfsGuestClient {
     to: BytePath,
     options: { readonly noReplace?: boolean; readonly exchange?: boolean } = {},
   ): Promise<void> {
-    let flags = 0;
+    let flags = RenameFlagBit.ROOTED;
     if (options.noReplace) flags |= RenameFlagBit.NOREPLACE;
     if (options.exchange) flags |= RenameFlagBit.EXCHANGE;
     this.unwrapSimple(
-      await this.runTwoPathAsync(VfsOpcode.RENAME, flags, encodeBytePath(from), encodeBytePath(to)),
+      await this.runSimpleAsync(
+        VfsOpcode.RENAME_AT,
+        flags,
+        -1n,
+        -1n,
+        0n,
+        encodeTwoPaths(encodeBytePath(from), encodeBytePath(to)),
+      ),
     );
   }
 
   async link(existing: BytePath, destination: BytePath): Promise<void> {
     this.unwrapSimple(
-      await this.runTwoPathAsync(
-        VfsOpcode.LINK,
-        0,
-        encodeBytePath(existing),
-        encodeBytePath(destination),
+      await this.runSimpleAsync(
+        VfsOpcode.LINK_AT,
+        RenameFlagBit.ROOTED,
+        -1n,
+        -1n,
+        0n,
+        encodeTwoPaths(encodeBytePath(existing), encodeBytePath(destination)),
       ),
     );
   }
 
   async symlink(target: BytePath, destination: BytePath): Promise<void> {
     this.unwrapSimple(
-      await this.runTwoPathAsync(
-        VfsOpcode.SYMLINK,
-        0,
-        encodeBytePath(target),
-        encodeBytePath(destination),
+      await this.runSimpleAsync(
+        VfsOpcode.SYMLINK_AT,
+        StatFlagBit.ROOTED,
+        -1n,
+        0n,
+        0n,
+        encodeTwoPaths(encodeBytePath(target), encodeBytePath(destination)),
       ),
     );
   }
 
   async readlink(path: BytePath): Promise<Uint8Array> {
-    const res = await this.runSimpleAsync(VfsOpcode.READLINK, 0, 0n, 0n, 0n, encodeBytePath(path));
+    const res = await this.runSimpleAsync(
+      VfsOpcode.READLINK_AT,
+      StatFlagBit.ROOTED,
+      -1n,
+      0n,
+      0n,
+      encodeBytePath(path),
+    );
     return this.unwrapSimple(res).payload;
   }
 
   async chmod(path: BytePath, mode: number): Promise<void> {
-    await this.runPathModeOp(VfsOpcode.CHMOD, path, mode);
-  }
-
-  private async runPathModeOp(opcode: number, path: BytePath, mode: number): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(opcode, 0, BigInt(mode & 0o7777), 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.CHMOD_AT, BigInt(mode & 0o7777), path);
   }
 
   async setTimes(path: BytePath, atimeNs: bigint, mtimeNs: bigint, follow = true): Promise<void> {
     this.unwrapSimple(
       await this.runSimpleAsync(
-        VfsOpcode.SET_TIMES,
-        follow ? StatFlagBit.FOLLOW : 0,
+        VfsOpcode.SET_TIMES_AT,
+        (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED | (1 << 2) | (1 << 3),
+        -1n,
         atimeNs,
         mtimeNs,
-        0n,
         encodeBytePath(path),
       ),
     );
@@ -664,10 +675,34 @@ export class VfsGuestClient {
   }
 
   async readdir(path: BytePath, limit = 128): Promise<readonly DirectoryEntry[]> {
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.READDIR, 0, BigInt(limit), 0n, 0n, encodeBytePath(path)),
-    );
-    return decodeDirectoryEntries(res.payload);
+    const maxEntries = Math.max(1, Math.min(256, limit || 128));
+    const fd = await this.open(path, { access: "read", directory: true });
+    try {
+      const all: DirectoryEntry[] = [];
+      let after: Uint8Array = EMPTY;
+      for (;;) {
+        const room = maxEntries - all.length;
+        if (room <= 0) break;
+        const res = this.unwrapSimple(
+          await this.runSimpleAsync(
+            VfsOpcode.READDIR_FD,
+            0,
+            BigInt(fd),
+            BigInt(room),
+            BigInt(after.byteLength),
+            after,
+          ),
+        );
+        const page = decodeDirectoryEntries(res.payload);
+        if (page.length === 0) break;
+        all.push(...(page.length > room ? page.slice(0, room) : page));
+        if ((res.res & (1n << 32n)) === 0n) break;
+        after = page[page.length - 1]!.name;
+      }
+      return all;
+    } finally {
+      await this.closeFd(fd).catch(() => {});
+    }
   }
 
   /** Open a path relative to a directory descriptor. */
@@ -774,6 +809,10 @@ export class VfsGuestClient {
     );
   }
 
+  async fchdir(fd: number): Promise<void> {
+    this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.FCHDIR, 0, BigInt(fd), 0n, 0n, EMPTY));
+  }
+
   async getcwd(): Promise<Uint8Array> {
     const res = this.unwrapSimple(
       await this.runSimpleAsync(VfsOpcode.GETCWD, 0, 0n, 0n, 0n, EMPTY),
@@ -870,6 +909,14 @@ export class VfsGuestClient {
       ),
     );
     return decodeFcntlGetLockReply(res);
+  }
+
+  chdirSync(path: BytePath): void {
+    this.unwrapSimple(this.runSimpleSync(VfsOpcode.CHDIR, 0, 0n, 0n, 0n, encodeBytePath(path)));
+  }
+
+  fchdirSync(fd: number): void {
+    this.unwrapSimple(this.runSimpleSync(VfsOpcode.FCHDIR, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
   getcwdSync(): Uint8Array {
@@ -1232,96 +1279,20 @@ export class VfsGuestClient {
     });
   }
 
-  private runTwoPathAsync(
-    opcode: number,
-    flags: number,
-    first: Uint8Array,
-    second: Uint8Array,
-  ): Promise<TerminalReply> {
-    return this.withLaneAsync(async (inc) => {
-      const { primaryLen, auxLen } = packTwoPaths(first, second, this.view.payload);
-      this.publishHeader(inc, opcode, flags, 0n, 0n, 0n, primaryLen, auxLen);
-      const st = await this.waitForNonActiveAsync();
-      if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
-      return this.collectTerminalReply(inc);
-    });
-  }
-
   private assertOwnerLive(): void {
     const epoch = Atomics.load(this.view.ctrl, WORD_OWNER_EPOCH);
     if (epoch !== this.ownerEpoch || epoch === 0) {
       this.statCache.clear();
-      this.statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
       throw new VfsOwnerLostError();
     }
   }
 
-  private statCacheKey(rawPath: Uint8Array, follow: boolean): string {
-    const grp = (this.caller.groups ?? []).join(",");
-    return `${this.caller.uid}:${this.caller.gid}:${grp}:${follow ? 1 : 0}:${bytesToHex(rawPath)}`;
+  private tryStatCacheLookup(rawPath: Uint8Array, follow: boolean) {
+    return this.statCache.lookup(this.caller, rawPath, follow);
   }
 
-  private tryStatCacheLookup(rawPath: Uint8Array, follow: boolean): CachedStatEntry | undefined {
-    this.assertOwnerLive();
-    if (this.maxStatCacheEntries <= 0) return undefined;
-    if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return undefined;
-    const curEpoch = Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH);
-    if (curEpoch === NAMESPACE_EPOCH_DISABLED || curEpoch !== this.statCacheEpoch) {
-      this.statCache.clear();
-      this.statCacheEpoch = curEpoch;
-      this.statCacheMisses++;
-      return undefined;
-    }
-    const key = this.statCacheKey(rawPath, follow);
-    const hit = this.statCache.get(key);
-    if (!hit) {
-      this.statCacheMisses++;
-      return undefined;
-    }
-    this.assertOwnerLive();
-    if (Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH) !== curEpoch) {
-      this.statCache.clear();
-      this.statCacheMisses++;
-      return undefined;
-    }
-    this.statCache.delete(key);
-    this.statCache.set(key, hit);
-    this.statCacheHits++;
-    return hit;
-  }
-
-  private unwrapStatCacheHit(entry: CachedStatEntry): PathStat {
-    if (entry.kind === "enoent") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-    return clonePathStat(entry.stat);
-  }
-
-  private maybeCacheStat(
-    rawPath: Uint8Array,
-    follow: boolean,
-    startGen: number,
-    replyFlags: number,
-    replyEpoch: number,
-    entry: CachedStatEntry,
-  ): void {
-    if (startGen !== this.callerGeneration) return;
-    if (this.maxStatCacheEntries <= 0) return;
-    if ((replyFlags & ReplyFlagBit.CACHEABLE) === 0 || replyEpoch === NAMESPACE_EPOCH_DISABLED) {
-      return;
-    }
-    if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return;
-    if (Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH) !== replyEpoch) return;
-    if (this.statCacheEpoch !== replyEpoch) {
-      this.statCache.clear();
-      this.statCacheEpoch = replyEpoch;
-    }
-    const key = this.statCacheKey(rawPath, follow);
-    if (this.statCache.has(key)) {
-      this.statCache.delete(key);
-    } else if (this.statCache.size >= this.maxStatCacheEntries) {
-      const oldest = this.statCache.keys().next().value;
-      if (oldest !== undefined) this.statCache.delete(oldest);
-    }
-    this.statCache.set(key, entry);
+  private unwrapStatCacheHit(entry: NonNullable<ReturnType<GuestStatCache["lookup"]>>): PathStat {
+    return this.statCache.unwrapHit(entry);
   }
 
   private handleStatReply(
@@ -1330,21 +1301,13 @@ export class VfsGuestClient {
     startGen: number,
     res: TerminalReply,
   ): PathStat {
-    if (res.errno === Errno.ENOENT) {
-      this.maybeCacheStat(rawPath, follow, startGen, res.replyFlags, res.replyEpoch, {
-        kind: "enoent",
-      });
-      throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-    }
-    if (res.errno !== 0) {
-      throw new VfsErrnoError(res.errno as ErrnoCode, `VFS stat failed (${res.errno})`);
-    }
-    const stat = decodePathStat(res.payload);
-    this.maybeCacheStat(rawPath, follow, startGen, res.replyFlags, res.replyEpoch, {
-      kind: "stat",
-      stat: clonePathStat(stat),
-    });
-    return stat;
+    return this.statCache.handleReply(
+      this.caller,
+      rawPath,
+      follow,
+      startGen === this.callerGeneration,
+      res,
+    );
   }
 
   private writeSingleRequest(

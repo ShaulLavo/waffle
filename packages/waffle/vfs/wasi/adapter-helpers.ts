@@ -15,7 +15,11 @@ import {
   type KernelBinding,
   type RetainIntent,
   type SlotCacheSnapshot,
+  type WatchBatch,
+  type WatchDrainResult,
+  type WatchFileSystem,
 } from "../../core/filesystem.js";
+import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import {
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
@@ -68,7 +72,16 @@ import {
 } from "../kernel/ofd.js";
 import { SlotAccess, type SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { FcntlFdCmd, OpenFlagBit } from "../transport/lane-layout.js";
+import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
+import {
+  FcntlFdCmd,
+  LaneState,
+  OpenFlagBit,
+  VfsOpcode,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+  WORD_WATCH_CELLS_BASE,
+} from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
 
@@ -567,6 +580,75 @@ export function createVfsDescriptorControl(
         if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
         throw err;
       }
+    },
+  };
+}
+
+function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
+  if (raw.kind === "overflow") return { kind: "overflow", events: [] };
+  if (raw.kind === "closed") return { kind: "closed", events: [] };
+  return {
+    kind: "events",
+    events: raw.events.map((event) => ({
+      type: event.type,
+      id: BigInt(event.id),
+      name: event.name,
+    })),
+  };
+}
+
+export function createVfsWatchAdapter(
+  client: VfsGuestClient,
+  requireOpenFd: (handle: FileHandle) => number | null,
+): WatchFileSystem {
+  const cells = new Int32Array(client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4);
+  const ctrl = client.view.ctrl;
+  const ownerEpoch = client.ownerEpoch;
+  const decoder = new TextDecoder();
+  const read = (id: number): WatchBatch => {
+    const reply = client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
+  };
+  const drainEntry = (entry: SerializedGuestWatchEntry): WatchDrainResult["entries"][number] => {
+    if (entry.kind !== "read") return { id: entry.id, batch: decodeWatchBatch(entry) };
+    try {
+      return { id: entry.id, batch: read(entry.id) };
+    } catch (error) {
+      if (!(error instanceof FilesystemError)) throw error;
+      return { id: entry.id, errno: error.errno };
+    }
+  };
+  return {
+    cells,
+    get revoked() {
+      return (
+        atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== ownerEpoch ||
+        atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST
+      );
+    },
+    open: (handle, recursive, group) => {
+      const fd = requireOpenFd(handle);
+      if (fd === null) throw new FilesystemError(8, "Invalid watch directory handle");
+      const reply = client.invokeSync(
+        VfsOpcode.WATCH_OPEN,
+        recursive ? 1 : 0,
+        BigInt(fd),
+        BigInt(group),
+        0n,
+      );
+      if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+      return Number(reply.res);
+    },
+    read,
+    drain: (group): WatchDrainResult => {
+      const reply = client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, BigInt(group), 0n, 0n);
+      if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+      const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
+      return { more: reply.res === 1n, entries: entries.map(drainEntry) };
+    },
+    close: (id) => {
+      client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);
     },
   };
 }

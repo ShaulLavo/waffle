@@ -523,6 +523,7 @@ export class VfsWorkerHostClient {
     generation?: number,
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
+    cwd?: string,
   ): Promise<void> {
     return this.call(
       {
@@ -537,6 +538,7 @@ export class VfsWorkerHostClient {
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
         ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;

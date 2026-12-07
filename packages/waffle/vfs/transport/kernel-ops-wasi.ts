@@ -158,7 +158,21 @@ function withParentPair<T>(
     pid,
     req,
     fromPath,
-    (from) => withParentAt(host, pid, req, toPath, (to) => fn(from, to), Number(req.arg1), rooted),
+    (from) =>
+      withParentAt(
+        host,
+        pid,
+        req,
+        toPath,
+        (to) => {
+          if (from.mountId !== to.mountId) {
+            throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
+          }
+          return fn(from, to);
+        },
+        Number(req.arg1),
+        rooted,
+      ),
     Number(req.arg0),
     rooted,
   );
@@ -342,7 +356,9 @@ async function handleUnlinkAt(
     if (parent.trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash");
     }
-    await parent.parentRoot.unlink(parent.leaf);
+    if (!(await parent.parentRoot.unlink(parent.leaf))) {
+      throw new VfsErrnoError(Errno.ENOENT, "Entry does not exist");
+    }
   });
   host.finishOk(0n, 0);
 }

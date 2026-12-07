@@ -141,6 +141,10 @@ export class SpawnHost {
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
+      if (req.cwd !== undefined) {
+        if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
+        else await processTable.chdir(req.pid, req.cwd).catch(() => {});
+      }
       await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
         caller: proc.caller,
         generation: req.generation,

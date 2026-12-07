@@ -927,7 +927,11 @@ export class SharedFilesystem {
    * clone the kept kernel fds into its staged record, and attach its lane. The lane belongs to
    * the page, not the source image. A failure undoes every step before it rejects.
    */
-  async stageSuccessor(source: VfsIdentity, keptFds: readonly number[]): Promise<StagedSuccessor> {
+  async stageSuccessor(
+    source: VfsIdentity,
+    keptFds: readonly number[],
+    cwd?: string,
+  ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
@@ -977,6 +981,8 @@ export class SharedFilesystem {
         source.caller,
         attachGeneration,
         identity.slotTable,
+        undefined,
+        cwd,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -1050,6 +1056,7 @@ export class SharedFilesystem {
         attachGeneration,
         identity.slotTable,
         child.retiresChildContextKey,
+        child.cwd,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});

@@ -53,6 +53,8 @@ export interface SpawnedFilesystem {
   readonly parentCaller: FilesystemIdentity["caller"];
   /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
   readonly retiresChildContextKey?: bigint;
+  /** Initial working directory to apply in the kernel unless already set by staged actions. */
+  readonly cwd?: string;
 }
 /** The process owner's authority lane on the filesystem kernel. */
 export interface SpawnLane {
@@ -68,7 +70,11 @@ export interface ProcessFilesystem {
    * attach its lane. A rejection has already undone every step, or rejects with
    * `RollbackError` when that undo failed.
    */
-  stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
+  stageSuccessor?(
+    source: FilesystemIdentity,
+    keptFds: readonly number[],
+    cwd?: string,
+  ): Promise<StagedSuccessor>;
   /**
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.

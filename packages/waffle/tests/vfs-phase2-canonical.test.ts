@@ -306,7 +306,8 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect((await child.fstat(fdKeep)).size).toBe(10n);
       const procExe = dec.decode(await child.readlink("/proc/201/exe"));
       expect(procExe).toBe("/bin/runner");
-      const procFds = (await child.readdir("/proc/201/fd")).map((e) => dec.decode(e.name));
+      // Inspect pid 201's fd table from outsider so opening /proc/201/fd doesn't allocate fd 1 in child.
+      const procFds = (await outsider.readdir("/proc/201/fd")).map((e) => dec.decode(e.name));
       expect(procFds).toContain(String(fdKeep));
       expect(procFds).not.toContain(String(fdCloexec));
 

@@ -1,0 +1,278 @@
+diff --git i/libc-bottom-half/crt/waffle-command-cwd.c w/libc-bottom-half/crt/waffle-command-cwd.c
+index d260e3a..41a16ca 100644
+--- i/libc-bottom-half/crt/waffle-command-cwd.c
++++ w/libc-bottom-half/crt/waffle-command-cwd.c
+@@ -138,6 +138,15 @@ __attribute__((import_module("runtime_fs"), import_name("path_filestat_set_mode"
+ __waffle_runtime_fs_path_filestat_set_mode(uint32_t fd, const char *path, uint32_t path_len,
+                                            uint32_t flags, uint32_t mode);
+ 
++__attribute__((import_module("runtime_fs"), import_name("chdir"))) extern uint32_t
++__waffle_runtime_fs_chdir(const char *path, uint32_t path_len);
++
++__attribute__((import_module("runtime_fs"), import_name("fchdir"))) extern uint32_t
++__waffle_runtime_fs_fchdir(uint32_t fd);
++
++__attribute__((import_module("runtime_fs"), import_name("getcwd"))) extern uint32_t
++__waffle_runtime_fs_getcwd(char *buf, uint32_t capacity, uint32_t *used);
++
+ _Static_assert(sizeof(__waffle_filestat_ext_t) == 88, "runtime_fs extended filestat is 88 bytes");
+ 
+ __wasi_errno_t __waffle_umask_hook(uint32_t mask, uint32_t *previous) {
+@@ -187,3 +196,15 @@ __wasi_errno_t __waffle_path_access_hook(__wasi_fd_t fd, const char *path, uint3
+   return (__wasi_errno_t)__waffle_runtime_fs_path_access(
+       fd, path, (uint32_t)strlen(path), amode, flags);
+ }
++
++__wasi_errno_t __waffle_chdir_hook(const char *path) {
++  return (__wasi_errno_t)__waffle_runtime_fs_chdir(path, (uint32_t)strlen(path));
++}
++
++__wasi_errno_t __waffle_fchdir_hook(__wasi_fd_t fd) {
++  return (__wasi_errno_t)__waffle_runtime_fs_fchdir(fd);
++}
++
++__wasi_errno_t __waffle_getcwd_hook(char *buf, uint32_t capacity, uint32_t *used) {
++  return (__wasi_errno_t)__waffle_runtime_fs_getcwd(buf, capacity, used);
++}
+diff --git i/libc-bottom-half/headers/private/wasi/waffle_posix.h w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+index 2a120a7..08c386c 100644
+--- i/libc-bottom-half/headers/private/wasi/waffle_posix.h
++++ w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+@@ -59,7 +59,12 @@ __waffle_path_filestat_set_mode_hook(__wasi_fd_t fd, __wasi_lookupflags_t flags,
+ __WAFFLE_HOOK extern __wasi_errno_t
+ __waffle_path_access_hook(__wasi_fd_t fd, const char *path, uint32_t amode,
+                           __wasi_lookupflags_t flags);
++__WAFFLE_HOOK extern __wasi_errno_t __waffle_chdir_hook(const char *path);
++__WAFFLE_HOOK extern __wasi_errno_t __waffle_fchdir_hook(__wasi_fd_t fd);
++__WAFFLE_HOOK extern __wasi_errno_t
++__waffle_getcwd_hook(char *buf, uint32_t capacity, uint32_t *used);
+ 
++int __waffle_kernel_cwd_active(void);
+ int __waffle_chmod(const char *path, mode_t mode, int flag);
+ int __waffle_nocwd_fchmodat(int dirfd, const char *path, mode_t mode, int flag);
+ int __waffle_nocwd_openat_mode(int dirfd, const char *path, int oflag,
+diff --git i/libc-bottom-half/sources/chdir.c w/libc-bottom-half/sources/chdir.c
+index 0325dab..e3f5a7b 100644
+--- i/libc-bottom-half/sources/chdir.c
++++ w/libc-bottom-half/sources/chdir.c
+@@ -9,12 +9,27 @@
+ #include <unistd.h>
+ #include <wasi/libc-find-relpath.h>
+ #include <wasi/libc.h>
++#ifdef __wasip1__
++#include <wasi/waffle_posix.h>
++#endif
+ 
+ DECLARE_WEAK_LOCK(__wasilibc_cwd_lock, extern);
+ extern char *__wasilibc_cwd;
+ static int __wasilibc_cwd_mallocd = 0;
+ 
+ int chdir(const char *path) {
++#ifdef __wasip1__
++  if (__waffle_chdir_hook) {
++    __wasi_errno_t err = __waffle_chdir_hook(path);
++    if (err != __WASI_ERRNO_NOSYS) {
++      if (err != 0) {
++        errno = err;
++        return -1;
++      }
++      return 0;
++    }
++  }
++#endif
+   static char *relative_buf = NULL;
+   static size_t relative_buf_len = 0;
+ 
+@@ -70,6 +85,25 @@ int chdir(const char *path) {
+   return 0;
+ }
+ 
++int fchdir(int fd) {
++  if (fd < 0) {
++    errno = EBADF;
++    return -1;
++  }
++#ifdef __wasip1__
++  if (__waffle_fchdir_hook) {
++    __wasi_errno_t err = __waffle_fchdir_hook((__wasi_fd_t)fd);
++    if (err != 0) {
++      errno = err;
++      return -1;
++    }
++    return 0;
++  }
++#endif
++  errno = ENOSYS;
++  return -1;
++}
++
+ // Installs an already-validated heap-allocated initial cwd string without
+ // probing preopens or accessing the filesystem. Keeping this in chdir.o also
+ // ensures __wasilibc_find_relpath_alloc is linked for opted-in commands.
+@@ -145,6 +179,35 @@ static const char *make_absolute(const char *path) {
+ int __wasilibc_find_relpath_alloc(const char *path, const char **abs_prefix,
+                                   char **relative_buf, size_t *relative_buf_len,
+                                   int can_realloc) {
++#ifdef __wasip1__
++  // When the host maintains an inode-pinned kernel working directory, pass
++  // relative paths straight to the kernel via AT_FDCWD instead of prefixing
++  // the userspace __wasilibc_cwd string.
++  if (path[0] != '/' && __waffle_kernel_cwd_active()) {
++    if (path[0] == '\0') {
++      errno = ENOENT;
++      return -1;
++    }
++    size_t rel_len = strlen(path);
++    if (*relative_buf_len < rel_len + 1) {
++      if (!can_realloc) {
++        errno = ERANGE;
++        return -1;
++      }
++      char *tmp = realloc(*relative_buf, rel_len + 1);
++      if (tmp == NULL) {
++        errno = ENOMEM;
++        return -1;
++      }
++      *relative_buf = tmp;
++      *relative_buf_len = rel_len + 1;
++    }
++    memcpy(*relative_buf, path, rel_len + 1);
++    if (abs_prefix != NULL)
++      *abs_prefix = "";
++    return AT_FDCWD;
++  }
++#endif
+   WEAK_LOCK(__wasilibc_cwd_lock);
+ 
+   // First, make our path absolute taking the cwd into account.
+diff --git i/libc-bottom-half/sources/getcwd.c w/libc-bottom-half/sources/getcwd.c
+index 7786bfb..8695cfa 100644
+--- i/libc-bottom-half/sources/getcwd.c
++++ w/libc-bottom-half/sources/getcwd.c
+@@ -1,13 +1,112 @@
+ #include <errno.h>
++#include <stdint.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __wasip1__
++#include <wasi/waffle_posix.h>
++#endif
+ 
+ #include "lock.h"
+ 
+ char *__wasilibc_cwd = "/";
+ DECLARE_WEAK_LOCK(__wasilibc_cwd_lock);
+ 
++#ifdef __wasip1__
++static int __waffle_kernel_cwd_state = 0;
++
++int __waffle_kernel_cwd_active(void) {
++  if (!__waffle_getcwd_hook)
++    return 0;
++  WEAK_LOCK(__wasilibc_cwd_lock);
++  int cached = __waffle_kernel_cwd_state;
++  WEAK_UNLOCK(__wasilibc_cwd_lock);
++  if (cached != 0)
++    return cached > 0;
++  uint32_t used = 0;
++  __wasi_errno_t err = __waffle_getcwd_hook(NULL, 0, &used);
++  int next = (err == __WASI_ERRNO_NOSYS) ? -1 : 1;
++  WEAK_LOCK(__wasilibc_cwd_lock);
++  if (__waffle_kernel_cwd_state == 0)
++    __waffle_kernel_cwd_state = next;
++  cached = __waffle_kernel_cwd_state;
++  WEAK_UNLOCK(__wasilibc_cwd_lock);
++  return cached > 0;
++}
++
++static __wasi_errno_t waffle_getcwd_into(char *buf, size_t size) {
++  if (size == 0)
++    return __WASI_ERRNO_INVAL;
++  uint32_t cap = (size - 1 > UINT32_MAX) ? UINT32_MAX : (uint32_t)(size - 1);
++  uint32_t used = 0;
++  __wasi_errno_t err = __waffle_getcwd_hook(buf, cap, &used);
++  if (err != 0)
++    return err;
++  buf[used] = '\0';
++  return 0;
++}
++
++static __wasi_errno_t waffle_getcwd_alloc(size_t size, char **out_buf) {
++  if (size > 0) {
++    char *alloc = malloc(size);
++    if (!alloc)
++      return __WASI_ERRNO_NOMEM;
++    __wasi_errno_t err = waffle_getcwd_into(alloc, size);
++    if (err != 0) {
++      free(alloc);
++      return err;
++    }
++    *out_buf = alloc;
++    return 0;
++  }
++  uint32_t needed = 0;
++  __wasi_errno_t err = __waffle_getcwd_hook(NULL, 0, &needed);
++  if (err != __WASI_ERRNO_RANGE && err != 0)
++    return err;
++  for (;;) {
++    if (needed == UINT32_MAX)
++      return __WASI_ERRNO_NOMEM;
++    char *alloc = malloc((size_t)needed + 1);
++    if (!alloc)
++      return __WASI_ERRNO_NOMEM;
++    uint32_t used = 0;
++    err = __waffle_getcwd_hook(alloc, needed, &used);
++    if (err == 0) {
++      alloc[used] = '\0';
++      *out_buf = alloc;
++      return 0;
++    }
++    free(alloc);
++    if (err != __WASI_ERRNO_RANGE)
++      return err;
++    needed = used;
++  }
++}
++#endif
++
+ char *getcwd(char *buf, size_t size) {
++#ifdef __wasip1__
++  if (__waffle_kernel_cwd_active()) {
++    if (buf != NULL) {
++      __wasi_errno_t err = waffle_getcwd_into(buf, size);
++      if (err == 0)
++        return buf;
++      if (err != __WASI_ERRNO_NOSYS) {
++        errno = err;
++        return NULL;
++      }
++    } else {
++      char *allocated = NULL;
++      __wasi_errno_t err = waffle_getcwd_alloc(size, &allocated);
++      if (err == 0)
++        return allocated;
++      if (err != __WASI_ERRNO_NOSYS) {
++        errno = err;
++        return NULL;
++      }
++    }
++  }
++#endif
+   // Critical section contains no yield points, so we can use weak locks.
+   WEAK_LOCK(__wasilibc_cwd_lock);
+   if (!buf) {
+diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
+index 3dee06b..ba1e5cf 100644
+--- i/libc-top-half/musl/include/unistd.h
++++ w/libc-top-half/musl/include/unistd.h
+@@ -118,9 +118,7 @@ int ftruncate(int, off_t);
+ int access(const char *, int);
+ int faccessat(int, const char *, int, int);
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no fchdir */
+ int fchdir(int);
+-#endif
+ int chdir(const char *);
+ char *getcwd(char *, size_t);
+ 

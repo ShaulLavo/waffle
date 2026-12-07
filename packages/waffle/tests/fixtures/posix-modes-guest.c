@@ -41,6 +41,12 @@ static const char *error_name(int error) {
     return "EROFS";
   case EIO:
     return "EIO";
+  case EBADF:
+    return "EBADF";
+  case ENOTDIR:
+    return "ENOTDIR";
+  case ERANGE:
+    return "ERANGE";
   default:
     return strerror(error);
   }
@@ -499,6 +505,54 @@ static void report_then(const char *self, const char *dir, const char *mask, con
 }
 #endif
 
+#ifndef POSIX_MODES_PLAIN
+static void cwd_case(const char *dir) {
+  char base[256];
+  if (chdir(dir) != 0) fail("chdir dir");
+  if (!getcwd(base, sizeof base)) fail("getcwd dir");
+  if (mkdir("sub", 0755) != 0) fail("mkdir sub");
+  int fd = create("sub/note.txt", O_EXCL, 0644);
+  if (write(fd, "ok", 2) != 2) fail("write note");
+  close(fd);
+  int dir_fd = open(".", O_RDONLY | O_DIRECTORY);
+  if (dir_fd < 0) fail("open dir");
+  if (chdir("sub") != 0) fail("chdir sub");
+  char expected[384];
+  char buf[384];
+  snprintf(expected, sizeof expected, "%s/sub", base);
+  if (!getcwd(buf, sizeof buf)) fail("getcwd sub");
+  printf("chdir-sub %d\n", strcmp(buf, expected) == 0);
+  // Inode-pinned cwd survives renaming the directory itself.
+  snprintf(expected, sizeof expected, "%s/renamed", base);
+  if (rename(at(0, base, "sub"), expected) != 0) fail("rename sub");
+  if (!getcwd(buf, sizeof buf)) fail("getcwd renamed");
+  printf("getcwd-after-rename %d\n", strcmp(buf, expected) == 0);
+  int note = open("note.txt", O_RDONLY);
+  if (note < 0) fail("open rel after rename");
+  char content[8] = {0};
+  ssize_t n = read(note, content, 2);
+  close(note);
+  printf("rel-after-rename %zd %s\n", n, content);
+  // fchdir restores the original directory by open descriptor.
+  if (fchdir(dir_fd) != 0) fail("fchdir dir");
+  close(dir_fd);
+  if (!getcwd(buf, sizeof buf)) fail("getcwd restored");
+  printf("fchdir-dir %d\n", strcmp(buf, base) == 0);
+  int file_fd = open("renamed/note.txt", O_RDONLY);
+  if (file_fd < 0) fail("open note");
+  int notdir = fchdir(file_fd);
+  printf("fchdir-file %d %s\n", notdir, error_name(errno));
+  close(file_fd);
+  int badfd = fchdir(9999);
+  printf("fchdir-badfd %d %s\n", badfd, error_name(errno));
+  int missing = chdir("does-not-exist");
+  printf("chdir-missing %d %s\n", missing, error_name(errno));
+  char tiny[1];
+  char *short_res = getcwd(tiny, sizeof tiny);
+  printf("getcwd-tiny %d %s\n", short_res == NULL, error_name(errno));
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: posix-modes CASE DIR [LABEL]\n");
@@ -515,6 +569,9 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "stat-blocks") == 0) stat_blocks_case(dir);
   else if (strcmp(mode, "mkstemp-once") == 0) mkstemp_once_case(dir);
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
+#ifndef POSIX_MODES_PLAIN
+  else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
+#endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
   else if (strcmp(mode, "report-umask") == 0 && argc == 7) {

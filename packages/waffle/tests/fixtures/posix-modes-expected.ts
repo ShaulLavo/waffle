@@ -75,6 +75,16 @@ export const portablePosixModeCases = {
     "faccessat-eaccess-rw-x -1 EACCES",
     "faccessat-fdcwd-exec-x 0",
   ],
+  cwd: [
+    "chdir-sub 1",
+    "getcwd-after-rename 1",
+    "rel-after-rename 2 ok",
+    "fchdir-dir 1",
+    "fchdir-file -1 ENOTDIR",
+    "fchdir-badfd -1 EBADF",
+    "chdir-missing -1 ENOENT",
+    "getcwd-tiny 1 ERANGE",
+  ],
 } as const;
 
 const waffleOnlyPosixModeCases = {

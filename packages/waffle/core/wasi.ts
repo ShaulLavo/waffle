@@ -82,6 +82,7 @@ import {
   FT_SOCKET,
   RIGHTS_TTY,
   SUCCESS,
+  WASI_AT_FDCWD,
   encoder,
   followsFinal,
   getRandomValues,
@@ -118,6 +119,7 @@ import {
   pathSetMode,
   reopenAlias,
   reopenFd,
+  resolvePathDir,
   resolveVirtualMachineId,
 } from "./wasi/paths.js";
 
@@ -554,13 +556,12 @@ export class Wasi {
     right: bigint,
     final: FinalLookup = "strict",
   ): ResolvedPath | number {
-    const dir = this.descriptors.get(dirfd);
-    if (!dir) return EBADF;
-    if (dir.resource.kind !== "directory") return ENOTDIR;
-    if ((dir.rightsBase & right) !== right) return ENOTCAPABLE;
+    const target = resolvePathDir(this.state, dirfd);
+    if (typeof target === "number") return target;
+    if ((target.entry.rightsBase & right) !== right) return ENOTCAPABLE;
     const path = wasiReadPathname(this.state, ptr, len);
     return this.opts.fs.resolve(
-      dir.resource.handle,
+      target.handle,
       path,
       followsFinal(final, path),
       wasiRooted(this.state),
@@ -611,19 +612,19 @@ export class Wasi {
     buf: number,
     record: FilestatRecord,
   ): number {
-    const entry = this.descriptors.get(fd);
-    if (!entry) return EBADF;
-    if (entry.resource.kind !== "directory") return ENOTDIR;
+    const target = resolvePathDir(this.state, fd);
+    if (typeof target === "number") return target;
+    const { entry, handle } = target;
     if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
     buf >>>= 0;
     if (buf + record.bytes > this.bytes().length) return EFAULT;
     const encode = record.encode;
     const name = wasiReadPathname(this.state, ptr, len);
     const follow = followsFinal(lookupFlags(flags), name);
-    const path = this.opts.fs.resolve(entry.resource.handle, name, follow, wasiRooted(this.state));
+    const path = this.opts.fs.resolve(handle, name, follow, wasiRooted(this.state));
     if (typeof path === "number" || path.node === undefined) {
       if (typeof path === "number" && path !== ENOENT) return path;
-      const virtual = resolveVirtualMachineId(this.state, entry, name, follow);
+      const virtual = resolveVirtualMachineId(this.state, entry, name, follow, handle);
       if (typeof virtual === "number") return virtual;
       if (virtual !== "machine-id") return ENOENT;
       encode(this.filestatWriter(), buf, this.virtualMachineIdStat(), FT_CHAR);
@@ -763,6 +764,16 @@ export class Wasi {
       fd_datasync: this.descriptorCall(RIGHT_FD_DATASYNC, sync),
       fd_sync: this.descriptorCall(RIGHT_FD_SYNC, sync),
       fd_fdstat_get: (fd: number, ptr: number) => {
+        if (fd >>> 0 === WASI_AT_FDCWD) {
+          const target = resolvePathDir(this.state, fd);
+          if (typeof target === "number") return target;
+          const view = this.view();
+          view.setUint8(ptr, FT_DIR);
+          view.setUint16(ptr + 2, 0, true);
+          view.setBigUint64(ptr + 8, target.entry.rightsBase, true);
+          view.setBigUint64(ptr + 16, target.entry.rightsInheriting, true);
+          return SUCCESS;
+        }
         const entry = this.descriptors.get(fd);
         if (!entry) return EBADF;
         const view = this.view();

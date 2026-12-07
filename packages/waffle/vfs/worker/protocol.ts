@@ -164,6 +164,7 @@ export type KernelWorkerRequest =
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
       readonly retiresChildContextKey?: bigint;
+      readonly cwd?: string;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
   /** Admit the process owner's authority lane; its id tags the records it clones. */

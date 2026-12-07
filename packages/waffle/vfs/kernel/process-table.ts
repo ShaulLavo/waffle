@@ -16,7 +16,7 @@ import {
   ProcessFdTable,
   type LastRefDrop,
 } from "./ofd.js";
-import { KernelPtyManager } from "./pty.js";
+import { KernelPtyEndpoint, KernelPtyManager } from "./pty.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 
@@ -859,6 +859,21 @@ export class KernelProcessTable {
     return this.sessionCtty.get(proc.sid) ?? proc.cttyPtyId;
   }
 
+  /** Acquire `ptyHandle` as `pid`'s controlling terminal on slave open unless `noCtty` is set. */
+  maybeAcquireControllingTerminal(pid: number, ptyHandle: unknown, noCtty: boolean): void {
+    if (noCtty) return;
+    if (!(ptyHandle instanceof KernelPtyEndpoint) || ptyHandle.role !== "slave") return;
+    const proc = this.getProcess(pid);
+    if (
+      proc &&
+      proc.cttyPtyId === undefined &&
+      proc.pid === proc.sid &&
+      ptyHandle.pair.sessionId === 0
+    ) {
+      this.setControllingTerminal(pid, ptyHandle.id);
+    }
+  }
+
   /** Run an async VFS operation with a pinned reference to `pid`'s inode-bound `cwd`. */
   async withCwdRef<T>(
     pid: number,
@@ -934,6 +949,15 @@ export class KernelProcessTable {
     if (prevRef) {
       await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
     }
+  }
+
+  /** Reset process working directory back to the namespace root (`/`), releasing any retained dir. */
+  async resetCwdToRoot(pid: number): Promise<void> {
+    const proc = this.requireProcess(pid);
+    const prevRef = proc.cwdRef;
+    if (!prevRef) return;
+    proc.cwdRef = undefined;
+    await this.engine.releaseRetainedDirectory(prevRef).catch(() => {});
   }
 
   /** Reconstruct the current canonical absolute pathname of `pid`'s retained working directory. */

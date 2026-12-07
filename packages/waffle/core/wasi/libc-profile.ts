@@ -1,6 +1,7 @@
 // The libc profile's `runtime_fs` imports (docs/host-abi.md#libc-profile-imports). Only a guest
 // linked with the profile imports them, so the bootstrap loads this module for that guest alone.
 import type { FileStat } from "../filesystem.js";
+import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -19,6 +20,7 @@ import {
   ENOTCAPABLE,
   ENOTDIR,
   ENOTSUP,
+  ERANGE,
   EROFS,
   SUCCESS,
   followsFinal,
@@ -28,7 +30,7 @@ import {
   type WasiState,
 } from "./constants.js";
 import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
-import { pathOpen, resolveVirtualMachineId } from "./paths.js";
+import { pathOpen, resolvePathDir, resolveVirtualMachineId } from "./paths.js";
 
 /** Extended filestat flag: the mode word carries the inode's permission bits. */
 const FILESTAT_EXT_MODE = 1;
@@ -91,9 +93,9 @@ function pathAccess(
   amode: number,
   flags: number,
 ): number {
-  const entry = state.descriptors.get(fd >>> 0);
-  if (!entry) return EBADF;
-  if (entry.resource.kind !== "directory") return ENOTDIR;
+  const target = resolvePathDir(state, fd);
+  if (typeof target === "number") return target;
+  const { entry, handle } = target;
   if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
   amode >>>= 0;
   flags >>>= 0;
@@ -102,18 +104,11 @@ function pathAccess(
   if (!access) return ENOSYS;
   const name = wasiReadPathname(state, ptr, len);
   const follow = followsFinal(lookupFlags(flags), name);
-  const result = access.call(
-    state.opts.fs,
-    entry.resource.handle,
-    name,
-    amode,
-    follow,
-    wasiRooted(state),
-  );
+  const result = access.call(state.opts.fs, handle, name, amode, follow, wasiRooted(state));
   let isDirectory = result.isDirectory === true;
   if (result.errno !== SUCCESS) {
     if (result.errno !== ENOENT) return result.errno;
-    const virtual = resolveVirtualMachineId(state, entry, name, follow);
+    const virtual = resolveVirtualMachineId(state, entry, name, follow, handle);
     if (typeof virtual === "number") return virtual;
     if (virtual !== "machine-id") return ENOENT;
     const virtualErr = virtualMachineIdAccessError(amode);
@@ -121,6 +116,51 @@ function pathAccess(
     isDirectory = false;
   }
   return dirfdAccessRightsError(entry.rightsInheriting, amode, isDirectory);
+}
+
+function cwdRootAuthorityError(state: WasiState): number {
+  const root = state.descriptors.rootPreopen();
+  if (!root || root.resource.kind !== "directory" || !wasiRooted(state)) return ENOTCAPABLE;
+  return (root.rightsBase & RIGHT_PATH_FILESTAT_GET) !== 0n ? SUCCESS : ENOTCAPABLE;
+}
+
+function cwdChdir(state: WasiState, ptr: number, len: number): number {
+  const chdir = state.opts.fs.chdir;
+  if (!chdir) return ENOSYS;
+  const denied = cwdRootAuthorityError(state);
+  if (denied !== SUCCESS) return denied;
+  const name = wasiReadPathname(state, ptr, len);
+  return chdir.call(state.opts.fs, name);
+}
+
+function cwdFchdir(state: WasiState, fd: number): number {
+  const fchdir = state.opts.fs.fchdir;
+  if (!fchdir) return ENOSYS;
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
+  if (entry.resource.kind !== "directory") return ENOTDIR;
+  const denied = cwdRootAuthorityError(state);
+  if (denied !== SUCCESS) return denied;
+  return fchdir.call(state.opts.fs, entry.resource.handle);
+}
+
+function cwdGetcwd(state: WasiState, buf: number, capacity: number, used: number): number {
+  const getcwd = state.opts.fs.getcwd;
+  if (!getcwd) return ENOSYS;
+  buf >>>= 0;
+  capacity >>>= 0;
+  used >>>= 0;
+  const bytes = state.memory.bytes();
+  if (buf + capacity > bytes.length || used + 4 > bytes.length) return EFAULT;
+  if (capacity > 0 && buf < used + 4 && used < buf + capacity) return EINVAL;
+  const current = getcwd.call(state.opts.fs);
+  if (typeof current === "number") return current;
+  const length = pathByteLength(current);
+  // Reacquire after the service round trip; another thread may have grown shared memory.
+  state.memory.view().setUint32(used, length, true);
+  if (length > capacity) return ERANGE;
+  writePathBytes(current, state.memory.range(buf, length));
+  return SUCCESS;
 }
 
 /** Serve the libc profile's imports from `wasi`. */
@@ -181,5 +221,8 @@ export function installLibcProfile(wasi: Wasi): void {
       state.memory.view().setUint32(previousOut, fs.umask((mask >>> 0) & 0o777), true);
       return SUCCESS;
     },
+    chdir: cwdChdir.bind(null, state),
+    fchdir: cwdFchdir.bind(null, state),
+    getcwd: cwdGetcwd.bind(null, state),
   });
 }

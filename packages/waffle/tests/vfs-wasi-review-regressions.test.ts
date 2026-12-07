@@ -823,7 +823,7 @@ describe("cooperative resolution edge cases", () => {
     runMidLookupSwap("link-to-walk/created.txt", "wx-walk", "wx-walk-moved");
   });
 
-  test("plain OPEN with O_SEARCH denies READDIR_FD on readable dirs and O_SEARCH|O_CREAT never creates files", () => {
+  test("OPENAT(AT_FDCWD) with O_SEARCH denies READDIR_FD on readable dirs and O_SEARCH|O_CREAT never creates files", () => {
     const fs = testVfs();
     fs.mkdirp("/readable-dir");
     fs.writeFile("/readable-dir/child.txt", "ok");
@@ -831,9 +831,9 @@ describe("cooperative resolution edge cases", () => {
     const rootFd = kernelFd(fs, root);
 
     const openReply = fs.client.invokeSync(
-      VfsOpcode.OPEN,
-      OpenFlagBit.SEARCH | OpenFlagBit.DIRECTORY,
-      0n,
+      VfsOpcode.OPENAT,
+      OpenFlagBit.SEARCH | OpenFlagBit.DIRECTORY | OpenFlagBit.ROOTED,
+      -1n,
       0n,
       0n,
       encodePathBytes("/readable-dir"),
@@ -859,10 +859,10 @@ describe("cooperative resolution edge cases", () => {
     }
 
     const createOpen = fs.client.invokeSync(
-      VfsOpcode.OPEN,
-      OpenFlagBit.SEARCH | OpenFlagBit.CREATE,
+      VfsOpcode.OPENAT,
+      OpenFlagBit.SEARCH | OpenFlagBit.CREATE | OpenFlagBit.ROOTED,
+      -1n,
       BigInt(0o644),
-      0n,
       0n,
       encodePathBytes("/readable-dir/ghost-open.txt"),
     );

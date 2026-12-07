@@ -359,6 +359,7 @@ export class SpawnReceipts {
       ...(payload.retiresChildContextKey !== undefined
         ? { retiresChildContextKey: payload.retiresChildContextKey }
         : {}),
+      ...(payload.cwdStaged ? {} : { cwd: payload.transport.cwd }),
     });
     if (this.host.open()) return staged;
     await staged.rollback().catch((cleanup: unknown) => {

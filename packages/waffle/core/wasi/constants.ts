@@ -37,9 +37,13 @@ export const ENOSYS = 52;
 export const ENOTDIR = 54;
 export const ENOTSOCK = 57;
 export const ENOTSUP = 58;
+export const ERANGE = 68;
 export const EROFS = 69;
 export const ESPIPE = 70;
 export const ENOTCAPABLE = 76;
+
+/** Unsigned 32-bit encoding of wasi-libc's `AT_FDCWD` (`-2`), reserved above `MAX_DESCRIPTOR`. */
+export const WASI_AT_FDCWD = 0xffff_fffe;
 
 const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
 export function isSupportedFileSize(size: bigint): boolean {

@@ -91,6 +91,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/signals.patch",
   "patches/wasi-libc/posix-wiring.patch",
   "patches/wasi-libc/posix-modes.patch",
+  "patches/wasi-libc/kernel-cwd.patch",
 ] as const;
 
 /**
@@ -689,6 +690,9 @@ export const waffleLibcProfileImports: ReadonlySet<string> = new Set([
   "path_access",
   "fd_filestat_set_mode",
   "path_filestat_set_mode",
+  "chdir",
+  "fchdir",
+  "getcwd",
 ]);
 
 const retiredRuntimeFsImports: ReadonlySet<string> = new Set([
