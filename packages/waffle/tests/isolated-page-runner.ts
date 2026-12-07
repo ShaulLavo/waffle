@@ -1,7 +1,5 @@
 import { navigateTestPage } from "../testing/browser-navigation.js";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { launchTracked } from "../testing/browser-processes.js";
 import {
   chromium,
   firefox,
@@ -10,10 +8,7 @@ import {
   type BrowserContext,
   type Page,
 } from "playwright";
-import {
-  closeBrowserResources,
-  type BrowserResourceOwner,
-} from "../testing/process-recycling-browser-runner-control.js";
+import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
 
 export const engines = { chromium, firefox, webkit };
 
@@ -35,7 +30,26 @@ export async function exitAfterBrowserCleanup(
   }
   process.exit(1);
 }
-type Engine = keyof typeof engines;
+export type Engine = keyof typeof engines;
+
+export interface IsolatedPageLifecycle {
+  scratch: string;
+  readonly remaining: { browsers: number; contexts: number; directories: number };
+  directory(root: string, prefix: string): Promise<string>;
+  launch(name: Engine, env?: Readonly<Record<string, string>>): Promise<Browser>;
+  newContext(browser: Browser): Promise<BrowserContext>;
+  closeContext(context: BrowserContext): Promise<void>;
+  closeBrowser(browser: Browser): Promise<void>;
+  stopAdmission(): void;
+  close(): Promise<void>;
+}
+
+export interface IsolatedPageContext {
+  readonly engine: Engine;
+  readonly url: string;
+  readonly signal: AbortSignal;
+  readonly inFreshBrowser: <T>(callback: (fresh: Page) => Promise<T>) => Promise<T>;
+}
 
 export interface IsolatedPageRun {
   /** Logged as the JSON `resources` label and used in failure messages. */
@@ -55,52 +69,146 @@ export interface IsolatedPageRun {
     headers: Record<string, string>,
   ) => Response | undefined | Promise<Response | undefined>;
   readonly names: readonly string[];
+  /** Opt-in parallel engine execution for audited stateless-route runners only. */
+  readonly parallelEngines?: boolean;
+  /** Optional caller abort signal (in addition to SIGINT/SIGTERM/SIGHUP). */
+  readonly signal?: AbortSignal;
+  /** Optional lifecycle override for deterministic tests; production creates one caller-owned lifecycle. */
+  readonly lifecycle?: IsolatedPageLifecycle;
   readonly dispose?: () => Promise<void>;
-  readonly evaluate: (page: Page) => Promise<unknown>;
+  readonly evaluate: (page: Page, context: IsolatedPageContext) => Promise<unknown>;
 }
 
-/** One cross-origin-isolated page per engine. The run owns its server, browsers, contexts
- * and scratch directory, and releases them on success, failure, signal or deadline. */
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => {
+    work.catch(() => {});
+    aborted.reject(signal.reason);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return Promise.race([work, aborted.promise]).finally(() => {
+    signal.removeEventListener("abort", onAbort);
+  });
+}
+
+async function runEngines(
+  run: IsolatedPageRun,
+  names: readonly Engine[],
+  url: string,
+  scratch: string,
+  lifecycle: IsolatedPageLifecycle,
+  controller: AbortController,
+  onFailure: (error: unknown) => void,
+): Promise<void> {
+  if (!run.parallelEngines || names.length <= 1) {
+    for (const name of names) {
+      controller.signal.throwIfAborted();
+      await inPage(run, name, url, scratch, lifecycle, controller.signal, onFailure);
+    }
+    controller.signal.throwIfAborted();
+    return;
+  }
+  let firstError: unknown;
+  let hasError = false;
+  const recordFailure = (error: unknown): void => {
+    if (!hasError) {
+      hasError = true;
+      firstError = error;
+    }
+    onFailure(error);
+  };
+  await Promise.allSettled(
+    names.map(async (name) => {
+      try {
+        controller.signal.throwIfAborted();
+        await inPage(run, name, url, scratch, lifecycle, controller.signal, recordFailure);
+      } catch (error) {
+        recordFailure(error);
+        throw error;
+      }
+    }),
+  );
+  if (hasError) throw firstError;
+  controller.signal.throwIfAborted();
+}
+
+/** One cross-origin-isolated page per engine. The run is the sole signal/deadline owner and owns
+ * its server, caller-owned browser lifecycle (including nested launches) and scratch directory. */
 export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
-  const browsers = new Set<BrowserResourceOwner>();
-  const contexts = new Set<BrowserResourceOwner>();
+  const validated: Engine[] = [];
+  for (const name of run.names) {
+    if (!Object.hasOwn(engines, name)) throw Error(`Unknown browser ${name}`);
+    validated.push(name as Engine);
+  }
+  const lifecycle: IsolatedPageLifecycle =
+    run.lifecycle ?? new BrowserRunnerLifecycle(600_000, 10_000, undefined, "caller");
+  const controller = new AbortController();
   let server: ReturnType<typeof Bun.serve> | undefined;
-  let scratchCreation: Promise<string> | undefined;
+  let scratchCreated = false;
   let cleaning: Promise<void> | undefined;
   const cleanup = () =>
     (cleaning ??= (async () => {
-      const errors = await closeBrowserResources(contexts, browsers);
-      await server?.stop(true);
+      lifecycle.stopAdmission();
+      controller.abort();
+      const errors: unknown[] = [];
+      try {
+        await lifecycle.close();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await server?.stop(true);
+      } catch (error) {
+        errors.push(error);
+      }
       try {
         await run.dispose?.();
       } catch (error) {
         errors.push(error);
       }
-      const scratch = await scratchCreation;
-      if (scratch && browsers.size === 0) {
-        await rm(scratch, { recursive: true, force: true });
-        await requireRemoved(scratch);
-      }
       if (errors.length) throw new AggregateError(errors, `${run.label} cleanup failed`);
+      const { browsers, contexts, directories } = lifecycle.remaining;
       console.log(
         JSON.stringify({
           cleanup: run.label,
-          browsers: browsers.size,
-          contexts: contexts.size,
-          scratchRemoved: Boolean(scratch),
+          browsers,
+          contexts,
+          scratchRemoved: scratchCreated && directories === 0,
         }),
       );
     })());
   const stop = () => {
     void exitAfterBrowserCleanup(run.label, cleanup);
   };
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  const recordPrimaryFailure = (error: unknown): void => {
+    if (!hasPrimaryError) {
+      hasPrimaryError = true;
+      primaryError = error;
+    }
+    lifecycle.stopAdmission();
+    controller.abort(primaryError);
+    void cleanup().catch(() => {});
+  };
+  const onExternalAbort = () => {
+    recordPrimaryFailure(run.signal?.reason ?? new Error(`${run.label} aborted`));
+  };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  process.once("SIGHUP", stop);
+  if (run.signal?.aborted) onExternalAbort();
+  else run.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const deadline = setTimeout(stop, 600_000);
   try {
-    await mkdir(run.scratchRoot, { recursive: true });
-    scratchCreation = mkdtemp(resolve(run.scratchRoot, run.scratchPrefix));
-    const scratch = await scratchCreation;
+    controller.signal.throwIfAborted();
+    const scratch = await lifecycle.directory(run.scratchRoot, run.scratchPrefix);
+    scratchCreated = true;
+    lifecycle.scratch = scratch;
     console.log(
       JSON.stringify({
         resources: run.label,
@@ -109,6 +217,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       }),
     );
     const scripts = await bundle(run.sources);
+    controller.signal.throwIfAborted();
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: run.port,
@@ -128,62 +237,155 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       },
     });
     console.log(JSON.stringify({ serving: run.label, port: server.port }));
-    for (const name of run.names) {
-      if (!Object.hasOwn(engines, name)) throw Error(`Unknown browser ${name}`);
-      await inPage(run, name as Engine, server.url.href, scratch, browsers, contexts);
-    }
+    await runEngines(
+      run,
+      validated,
+      server.url.href,
+      scratch,
+      lifecycle,
+      controller,
+      recordPrimaryFailure,
+    );
+    controller.signal.throwIfAborted();
+  } catch (error) {
+    recordPrimaryFailure(error);
+  }
+  let cleanupError: unknown;
+  let hasCleanupError = false;
+  try {
+    await cleanup();
+  } catch (error) {
+    hasCleanupError = true;
+    cleanupError = error;
   } finally {
     clearTimeout(deadline);
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
-    await cleanup();
+    process.removeListener("SIGHUP", stop);
+    run.signal?.removeEventListener("abort", onExternalAbort);
   }
+  if (hasPrimaryError && hasCleanupError) {
+    throw new AggregateError(
+      [primaryError, cleanupError],
+      `${run.label} failed and cleanup failed`,
+      { cause: primaryError },
+    );
+  }
+  if (hasPrimaryError) throw primaryError;
+  if (hasCleanupError) throw cleanupError;
 }
 
 async function bundle(sources: Readonly<Record<string, string>>): Promise<Map<string, Blob>> {
-  const scripts = new Map<string, Blob>();
-  for (const [path, source] of Object.entries(sources)) {
-    const build = await Bun.build({
-      entrypoints: [resolve(import.meta.dir, source)],
-      target: "browser",
-    });
-    if (!build.success) throw new AggregateError(build.logs, `Failed to build ${source}`);
-    scripts.set(path, build.outputs[0]!);
+  const entries = Object.entries(sources);
+  const built = await Promise.all(
+    entries.map(async ([path, source]) => {
+      const build = await Bun.build({
+        entrypoints: [resolve(import.meta.dir, source)],
+        target: "browser",
+      });
+      if (!build.success) throw new AggregateError(build.logs, `Failed to build ${source}`);
+      return [path, build.outputs[0]!] as const;
+    }),
+  );
+  return new Map(built);
+}
+
+async function openTrackedPage(
+  label: string,
+  name: Engine,
+  url: string,
+  scratch: string,
+  lifecycle: IsolatedPageLifecycle,
+  onFailure?: (error: unknown) => void,
+): Promise<{ browser: Browser; context: BrowserContext; page: Page }> {
+  const browser = await lifecycle.launch(name, { TMPDIR: scratch });
+  let context: BrowserContext | undefined;
+  try {
+    context = await lifecycle.newContext(browser);
+    const page = await context.newPage();
+    page.on("pageerror", (error) => console.error(`${label} page: ${error.message}`));
+    await navigateTestPage(page, url);
+    return { browser, context, page };
+  } catch (error) {
+    onFailure?.(error);
+    if (context) await lifecycle.closeContext(context).catch(() => {});
+    await lifecycle.closeBrowser(browser).catch(() => {});
+    throw error;
   }
-  return scripts;
+}
+
+async function closeTrackedPage(
+  lifecycle: IsolatedPageLifecycle,
+  context: BrowserContext,
+  browser: Browser,
+): Promise<unknown> {
+  let closeError: unknown;
+  try {
+    await lifecycle.closeContext(context);
+  } catch (error) {
+    closeError = error;
+  }
+  try {
+    await lifecycle.closeBrowser(browser);
+  } catch (error) {
+    closeError ??= error;
+  }
+  return closeError;
 }
 
 async function inPage(
   run: IsolatedPageRun,
   name: Engine,
   url: string,
-  tmp: string,
-  browsers: Set<BrowserResourceOwner>,
-  contexts: Set<BrowserResourceOwner>,
+  scratch: string,
+  lifecycle: IsolatedPageLifecycle,
+  signal: AbortSignal,
+  onFailure?: (error: unknown) => void,
 ): Promise<void> {
-  const { creation, processes } = launchTracked(
+  const { browser, context, page } = await openTrackedPage(
+    run.label,
     name,
-    { headless: true, env: { ...process.env, TMPDIR: tmp } },
-    (options): Promise<Browser> => engines[name].launch(options),
+    url,
+    scratch,
+    lifecycle,
+    onFailure,
   );
-  browsers.add({ creation, processes, stopped: false });
-  const browser = await creation;
-  const contextCreation: Promise<BrowserContext> = browser.newContext();
-  contexts.add({ creation: contextCreation, stopped: false });
-  const page = await (await contextCreation).newPage();
-  page.on("pageerror", (error) => console.error(`${run.label} page: ${error.message}`));
-  await navigateTestPage(page, url);
-  console.log(JSON.stringify({ engine: name, passed: await run.evaluate(page) }));
-  const errors = await closeBrowserResources(contexts, browsers);
-  if (errors.length) throw new AggregateError(errors, `${name} cleanup failed`);
-}
-
-async function requireRemoved(path: string): Promise<void> {
+  const pageContext: IsolatedPageContext = {
+    engine: name,
+    url,
+    signal,
+    inFreshBrowser: async <T>(callback: (fresh: Page) => Promise<T>): Promise<T> => {
+      signal.throwIfAborted();
+      const nested = await openTrackedPage(run.label, name, url, scratch, lifecycle, onFailure);
+      let result: T | undefined;
+      let nestedError: unknown;
+      let hasNestedError = false;
+      try {
+        result = await raceAbort(callback(nested.page), signal);
+      } catch (error) {
+        hasNestedError = true;
+        nestedError = error;
+        onFailure?.(error);
+      }
+      const nestedCloseError = await closeTrackedPage(lifecycle, nested.context, nested.browser);
+      if (hasNestedError) throw nestedError;
+      if (nestedCloseError !== undefined) throw nestedCloseError;
+      return result as T;
+    },
+  };
+  let passed: unknown;
+  let evalError: unknown;
+  let hasEvalError = false;
   try {
-    await stat(path);
+    passed = await raceAbort(run.evaluate(page, pageContext), signal);
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return;
-    throw error;
+    hasEvalError = true;
+    evalError = error;
+    onFailure?.(error);
   }
-  throw new Error(`Browser scratch remains after cleanup: ${path}`);
+  const closeError = await closeTrackedPage(lifecycle, context, browser);
+  if (hasEvalError) throw evalError;
+  if (closeError !== undefined) throw closeError;
+  signal.throwIfAborted();
+  console.log(JSON.stringify({ engine: name, passed }));
 }

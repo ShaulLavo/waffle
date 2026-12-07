@@ -8,7 +8,6 @@ import {
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
-  createKernelPipe,
 } from "../vfs/kernel/ofd.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
@@ -136,20 +135,19 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
   const k = await kernel();
   const fd = await k.open("/kept");
   const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
-  const pipe = createKernelPipe();
-  const pipeFd = k.table
-    .requireProcess(PARENT)
-    .fds.install(new CanonicalOfd({ kind: "pipe", end: pipe.write }));
+  const pipeEndOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 1, direction: "write" });
+  const pipeEndFd = k.table.requireProcess(PARENT).fds.install(pipeEndOfd);
   const tooMany = Array.from({ length: MAX_OPEN_FDS_PER_PROCESS + 1 }, () => fd);
   const refusals: [readonly number[], number][] = [
     [[fd, 99], Errno.EBADF],
-    [[fd, pipeFd], Errno.EBADF],
+    [[fd, pipeEndFd], Errno.EBADF],
     [tooMany, Errno.EMFILE],
   ];
   for (const [fds, expected] of refusals) {
     const response = await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds });
     expect(errno(response)).toBe(expected);
     expect(ofd.refCount).toBe(1);
+    expect(pipeEndOfd.refCount).toBe(1);
     expect(k.table.getProcess(CHILD)).toBeUndefined();
   }
   // No tombstone: a create-mode attach for the same pid still succeeds.

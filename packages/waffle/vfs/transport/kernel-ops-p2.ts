@@ -12,7 +12,6 @@ import {
   PollEvent,
   SCM_MAX_FD,
   UnixSocketEndpoint,
-  createKernelPipe,
   pollDescriptors,
   type KernelProcessTable,
   type PollTarget,
@@ -126,9 +125,6 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.UMASK:
       host.finishOk(BigInt(host.processTable.exchangeUmask(pid, Number(req.arg0 & 0o777n))), 0);
-      return true;
-    case VfsOpcode.PIPE:
-      handlePipe(host, pid, req);
       return true;
     case VfsOpcode.POLL:
       await handlePoll(host, pid, req, signal);
@@ -344,32 +340,6 @@ async function handleGetcwd(host: Phase2DispatchHost, pid: number): Promise<void
   }
   host.getPayloadView().set(cwd, 0);
   host.finishOk(BigInt(cwd.byteLength), cwd.byteLength);
-}
-
-function handlePipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
-  const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const nonBlock = (req.flags & OpenFlagBit.NONBLOCK) !== 0;
-  const { read, write } = createKernelPipe();
-  const readOfd = new CanonicalOfd({ kind: "pipe", end: read }, { label: "pipe:[read]", nonBlock });
-  const writeOfd = new CanonicalOfd(
-    { kind: "pipe", end: write },
-    { label: "pipe:[write]", nonBlock },
-  );
-  let rfd: number;
-  let wfd: number;
-  try {
-    [rfd, wfd] = proc.fds.installPair(readOfd, writeOfd, { cloexec });
-  } catch (err) {
-    void readOfd.drop();
-    void writeOfd.drop();
-    throw err;
-  }
-  const dst = host.getPayloadView();
-  const view = new DataView(dst.buffer, dst.byteOffset, 8);
-  view.setInt32(0, rfd, true);
-  view.setInt32(4, wfd, true);
-  host.finishOk(0n, 8);
 }
 
 async function handlePoll(

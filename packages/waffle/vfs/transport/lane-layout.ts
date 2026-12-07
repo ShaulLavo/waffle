@@ -97,7 +97,7 @@ export const VfsOpcode = {
   FCNTL_FD: 28,
   CHDIR: 29,
   GETCWD: 30,
-  PIPE: 31,
+  // 31 (PIPE) was retired in favor of proc/pipes.ts.
   POLL: 32,
   SOCK_CREATE: 33,
   SOCK_PAIR: 34,

@@ -33,18 +33,18 @@ import {
   type OwnersMap,
   type RetiredImport,
 } from "./map.ts";
-import { importEdges, lineAt, parseCached, type ImportEdge, type Parsed } from "./graph.ts";
+import {
+  parseCached,
+  resolveImportEdges,
+  type ImportEdge,
+  type ParsedDeclaration,
+} from "./graph.ts";
 import { operationViolations, type OperationSession } from "./operations.ts";
-
-interface Named {
-  readonly name: string;
-  readonly line: number;
-}
 
 interface SourceFile {
   readonly path: string;
   readonly edges: readonly ImportEdge[];
-  readonly declarations: readonly Named[];
+  readonly declarations: readonly ParsedDeclaration[];
 }
 
 /** Creates a content-verified parse cache scoped to one probe session. */
@@ -73,37 +73,14 @@ export interface CheckOwnersResult {
   readonly summary: string;
 }
 
-const declarationTypes = new Set([
-  "ClassDeclaration",
-  "TSInterfaceDeclaration",
-  "TSTypeAliasDeclaration",
-  "TSEnumDeclaration",
-]);
-
-type Statement = Parsed["program"]["body"][number];
-
-/** Top-level classes, interfaces, type aliases, enums and exported constants. */
-function declaredNames(statement: Statement): { name: string; start: number }[] {
-  const exported = statement.type === "ExportNamedDeclaration";
-  const declaration = exported ? statement.declaration : statement;
-  if (!declaration) return [];
-  if (exported && declaration.type === "VariableDeclaration")
-    return declaration.declarations.flatMap((item) =>
-      item.id.type === "Identifier" ? [{ name: item.id.name, start: item.start }] : [],
-    );
-  if (!declarationTypes.has(declaration.type) || !("id" in declaration)) return [];
-  const id = declaration.id as { name?: string } | null;
-  return id?.name ? [{ name: id.name, start: declaration.start }] : [];
-}
-
 function readSource(path: string, session?: OperationSession): SourceFile {
   const loaded = parseCached(path, packageRoot, session);
   if (!loaded) throw new Error(`owners: source file disappeared: ${path}`);
-  const { text, parsed } = loaded;
-  const declarations = parsed.program.body.flatMap((statement) =>
-    declaredNames(statement).map(({ name, start }) => ({ name, line: lineAt(text, start) })),
-  );
-  return { path, edges: importEdges(path, text, parsed), declarations };
+  return {
+    path,
+    edges: resolveImportEdges(path, loaded.rawImports),
+    declarations: loaded.declarations,
+  };
 }
 
 function owns(owner: string, path: string): boolean {

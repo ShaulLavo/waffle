@@ -117,9 +117,35 @@ export async function retireCommandGroup(pid: number): Promise<void> {
 }
 
 type Read = { text: string } | { error: unknown };
+async function drainToCallback(
+  stream: ReadableStream<Uint8Array>,
+  onChunk: (chunk: Uint8Array) => void,
+  onError?: () => void,
+): Promise<Read> {
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { text: "" };
+      if (value.byteLength > 0) onChunk(value);
+    }
+  } catch (error) {
+    onError?.();
+    await reader.cancel().catch(() => undefined);
+    return { error };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** Observed from creation, so a failed read never surfaces as an unhandled rejection. */
-function read(stream: ReadableStream<Uint8Array> | undefined): Promise<Read> {
+function read(
+  stream: ReadableStream<Uint8Array> | undefined,
+  onChunk?: (chunk: Uint8Array) => void,
+  onError?: () => void,
+): Promise<Read> {
   if (!stream) return Promise.resolve({ text: "" });
+  if (onChunk) return drainToCallback(stream, onChunk, onError);
   return new Response(stream).text().then(
     (text) => ({ text }),
     (error: unknown) => ({ error }),
@@ -136,6 +162,9 @@ export interface OwnedOptions {
   stdin?: string | Uint8Array<ArrayBuffer>;
   /** "pipe" captures text after the whole command has retired, so no descendant holds it open. */
   output?: "pipe" | "inherit";
+  /** Optional incremental stream callbacks when `output` is `"pipe"`; avoids unbounded buffering. */
+  onStdout?: (chunk: Uint8Array) => void;
+  onStderr?: (chunk: Uint8Array) => void;
   signal?: AbortSignal;
   timeoutMs: number;
   /** Called when the deadline fires, before any cleanup can succeed or fail. */
@@ -190,12 +219,10 @@ export function startOwned(command: readonly string[], options: OwnedOptions): O
     stdout: pipe ? "pipe" : "inherit",
     stderr: pipe ? "pipe" : "inherit",
   });
-  const stdout = read(pipe ? (child.stdout as ReadableStream<Uint8Array>) : undefined);
-  const stderr = read(pipe ? (child.stderr as ReadableStream<Uint8Array>) : undefined);
   return {
     pid: child.pid,
     exited: child.exited,
-    result: settle(child, { pid: child.pid, token, variable, group }, options, stdout, stderr),
+    result: settle(child, { pid: child.pid, token, variable, group }, options, pipe),
   };
 }
 
@@ -203,8 +230,7 @@ async function settle(
   child: Bun.Subprocess,
   owned: Owned,
   options: OwnedOptions,
-  stdout: Promise<Read>,
-  stderr: Promise<Read>,
+  pipe: boolean,
 ): Promise<OwnedResult> {
   let stopped = false;
   let timedOut = false;
@@ -227,6 +253,16 @@ async function settle(
       escalation = setTimeout(lost.resolve, RETIRE_MS, undefined);
     }, TERM_GRACE_MS);
   };
+  const stdout = read(
+    pipe ? (child.stdout as ReadableStream<Uint8Array>) : undefined,
+    options.onStdout,
+    stop,
+  );
+  const stderr = read(
+    pipe ? (child.stderr as ReadableStream<Uint8Array>) : undefined,
+    options.onStderr,
+    stop,
+  );
   const expire = () => {
     if (stopped || finished) return;
     timedOut = true;
