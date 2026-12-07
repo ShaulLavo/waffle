@@ -49,6 +49,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
       throw new Error("unused");
     },
     releasePipe() {},
+    releaseTtyTransfer() {},
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => void errors.push(error),
@@ -84,13 +85,18 @@ test("a fence never refuses a waiter whose child registered before its receipt s
   revokeVfsIdentity(template);
 });
 
-test("a PTY end whose bind throws closes the bound end and releases the raw reservation", async () => {
+test("a receipt whose second pipe bind throws closes the bound end and releases the raw reservation and TTY transfer", async () => {
   const transport = createWorkerProcessTransport({ capacity: 4 });
   const pid = transport.pid;
   const first: PipeReservation = { pipeId: "a", pid, mode: "read", slot: 0, incarnation: 1 };
   const second: PipeReservation = { pipeId: "b", pid, mode: "write", slot: 0, incarnation: 1 };
-  transport.resources = [{ kind: "pty", role: "master", read: first, write: second }];
+  transport.resources = [
+    { kind: "pipe", reservation: first },
+    { kind: "pipe", reservation: second },
+    { kind: "tty", transferId: 9, slot: 0, generation: 1, endpointId: 3, role: "slave" },
+  ];
   const released: PipeReservation[] = [];
+  const releasedTtys: number[] = [];
   const reports: unknown[] = [];
   // The first end binds to a real endpoint, which the failed bind of the second must close.
   const pipe = new PipeController({ relay: "manual" });
@@ -115,12 +121,9 @@ test("a PTY end whose bind throws closes the bound end and releases the raw rese
     registered: () => false,
     join: async () => ({
       entries: [
-        {
-          kind: "pty",
-          geometry: new SharedArrayBuffer(16),
-          read: new SharedArrayBuffer(4),
-          write: new SharedArrayBuffer(4),
-        },
+        { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
+        { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
+        { kind: "tty", fdflags: new SharedArrayBuffer(4) },
       ],
     }),
     bindPipe: (reservation) => {
@@ -129,6 +132,7 @@ test("a PTY end whose bind throws closes the bound end and releases the raw rese
       return bound;
     },
     releasePipe: (reservation) => void released.push(reservation),
+    releaseTtyTransfer: (_root, transferId) => void releasedTtys.push(transferId),
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => void reports.push(error),
@@ -150,9 +154,10 @@ test("a PTY end whose bind throws closes the bound end and releases the raw rese
   const deadline = performance.now() + 2000;
   while (receipts.size > 0 && performance.now() < deadline) await Bun.sleep(1);
   expect(receipts.size).toBe(0);
-  // Both halves of the cleanup: the bound end closed, the raw reservation released.
+  // Both halves of the cleanup: the bound end closed, the raw reservation and TTY transfer released.
   expect(new Int32Array(bound.lifetime)[0]).toBe(1);
   expect(released).toEqual([second]);
+  expect(releasedTtys).toEqual([9]);
   expect(reports).toEqual([]);
   pipe.dispose();
 });
@@ -207,6 +212,7 @@ test("an early refusal while attaching keeps raw reservations off the transport 
       throw new Error("bind must not run after refusal");
     },
     releasePipe: (item) => void released.push(item),
+    releaseTtyTransfer: () => {},
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => void reports.push(error),
@@ -276,6 +282,7 @@ test("duplicate plain-attached receipts with held attachment settle through earl
       throw new Error("bind must not run");
     },
     releasePipe: () => {},
+    releaseTtyTransfer: () => {},
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => void reports.push(error),

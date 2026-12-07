@@ -153,6 +153,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         : joins.payload(payload.sourceImage!, payload.id, payload.attachment),
     bindPipe: (reservation, fdflags) => pipes.bind(reservation, fdflags),
     releasePipe: (reservation) => pipes.release(reservation),
+    releaseTtyTransfer: (root, transferId) =>
+      send({ type: "tty-release-transfer", root, transferId }),
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => errors.push(error),

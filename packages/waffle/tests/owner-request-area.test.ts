@@ -79,7 +79,7 @@ function deferred() {
 }
 
 describe("owner request codec", () => {
-  test("round-trips every field, including optional ones and a pty binding", () => {
+  test("round-trips every field, including optional ones and a tty binding", () => {
     const request = body({
       processKind: "thread",
       jobLifetime: "caller-fatal",
@@ -91,12 +91,7 @@ describe("owner request codec", () => {
       ],
       resources: [
         { kind: "pipe", pipeId: "id-1", mode: "write", slot: 3, incarnation: 7 },
-        {
-          kind: "pty",
-          role: "slave",
-          read: { pipeId: "a", mode: "read", slot: 0, incarnation: 1 },
-          write: { pipeId: "b", mode: "write", slot: 1, incarnation: 2 },
-        },
+        { kind: "tty", slot: 2, generation: 5, endpointId: 42, role: "slave" },
         { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
         { kind: "machine-id-file", machineId: "abc", fdflags: 4 },
         { kind: "plain", token: { kind: "terminal", fd: 1, name: null } },
@@ -275,6 +270,12 @@ describe("owner request codec", () => {
       "SETPGID",
       "SETSID",
       "KILL_GROUP",
+      "TTY_OPENPT",
+      "TTY_OPEN_PEER",
+      "TTY_READ",
+      "TTY_WRITE",
+      "TTY_IOCTL",
+      "TTY_CLOSE",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

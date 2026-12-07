@@ -1294,7 +1294,7 @@ test("every identity, handle and token a successor's bootstrap carries holds its
     const opaque = (path: string) =>
       path.startsWith("outcome.") ||
       (/^runtimeProcess\.data\.[^.]+/.test(path) &&
-        !/^runtimeProcess\.data\.(filesystem|pipeRegistry)(\.|$)/.test(path));
+        !/^runtimeProcess\.data\.(filesystem|pipeRegistry|ttyTable)(\.|$)/.test(path));
     const visit = (value: unknown, path: string): void => {
       if (opaque(path)) return;
       if (Array.isArray(value)) {
@@ -1315,9 +1315,11 @@ test("every identity, handle and token a successor's bootstrap carries holds its
     const data = bootstrap.runtimeProcess!.data as {
       filesystem: VfsIdentity;
       pipeRegistry: { bootstrapClaim?: SharedArrayBuffer };
+      ttyTable: { bootstrapClaim?: SharedArrayBuffer };
     };
     expect(data.filesystem.bootstrapClaim).toBe(claim);
     expect(data.pipeRegistry.bootstrapClaim).toBe(claim);
+    expect(data.ttyTable.bootstrapClaim).toBe(claim);
     const token = bootstrap.runtimeProcess!.resources.find(
       (resource) => (resource as { kind?: string }).kind === "pipe",
     ) as { endpoint: { bootstrapClaim?: SharedArrayBuffer } };

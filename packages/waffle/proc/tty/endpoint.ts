@@ -1,0 +1,417 @@
+import type { Readiness, Stream } from "../../core/descriptors.js";
+import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
+import { EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
+import { ProcessError } from "../../core/control/errors.ts";
+import { allocateSharedControl } from "../../memory/control.ts";
+import {
+  atomicsLoad,
+  atomicsStore,
+  DataViewConstructor,
+  dataViewGetUint32,
+  dataViewSetUint32,
+  Int32ArrayConstructor,
+  isInstance,
+  isSharedArrayBuffer,
+  objectFreeze,
+  sharedArrayBufferByteLength,
+  typedArrayBuffer,
+  typedArrayByteLength,
+  typedArrayByteOffset,
+  typedArraySet,
+  typedArraySubarray,
+  Uint8ArrayConstructor,
+} from "../intrinsics.ts";
+import { TtyOpenFlag, TtyTableView, type TtyRole } from "./table.js";
+
+const TTY_FRAME_VERSION = 1;
+const TTY_FRAME_MAX_BYTES = 65_536;
+
+export const TtyOwnerRequestKind = objectFreeze({
+  TTY_OPENPT: 7,
+  TTY_OPEN_PEER: 8,
+  TTY_READ: 9,
+  TTY_WRITE: 10,
+  TTY_IOCTL: 11,
+  TTY_CLOSE: 12,
+} as const);
+
+function isInt(value: unknown): value is number {
+  return typeof value === "number" && value % 1 === 0;
+}
+
+function badTtyFrame(): ProcessError {
+  return new ProcessError(EINVAL, "malformed TTY request");
+}
+
+function checkedPositiveU32(value: number): number {
+  if (!isInt(value) || value <= 0 || value > 0xffffffff) throw badTtyFrame();
+  return value;
+}
+
+function checkedNonNegativeU32(value: number): number {
+  if (!isInt(value) || value < 0 || value > 0xffffffff) throw badTtyFrame();
+  return value;
+}
+
+function allocTtyFrame(kind: number, bodyLen: number): { bytes: Uint8Array; view: DataView } {
+  const total = 2 + bodyLen;
+  if (total > TTY_FRAME_MAX_BYTES) throw new ProcessError(7, "TTY request is too large");
+  const bytes = new Uint8ArrayConstructor(total);
+  bytes[0] = TTY_FRAME_VERSION;
+  bytes[1] = kind;
+  return { bytes, view: new DataViewConstructor(typedArrayBuffer(bytes)) };
+}
+
+/** Encode a TTY openpt request frame. */
+export function encodeOwnerTtyOpenpt(flags: number): Uint8Array {
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_OPENPT, 4);
+  dataViewSetUint32(view, 2, checkedNonNegativeU32(flags), true);
+  return bytes;
+}
+
+/** Encode a TTY open-peer request frame. */
+export function encodeOwnerTtyOpenPeer(masterEndpointId: number, flags: number): Uint8Array {
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_OPEN_PEER, 8);
+  dataViewSetUint32(view, 2, checkedPositiveU32(masterEndpointId), true);
+  dataViewSetUint32(view, 6, checkedNonNegativeU32(flags), true);
+  return bytes;
+}
+
+/** Encode a TTY read request frame. */
+export function encodeOwnerTtyRead(
+  endpointId: number,
+  maxBytes: number,
+  nonBlock: boolean,
+): Uint8Array {
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_READ, 9);
+  dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
+  dataViewSetUint32(view, 6, checkedNonNegativeU32(maxBytes), true);
+  bytes[10] = nonBlock ? 1 : 0;
+  return bytes;
+}
+
+/** Encode a TTY write request frame. */
+export function encodeOwnerTtyWrite(
+  endpointId: number,
+  payload: Uint8Array,
+  nonBlock: boolean,
+): Uint8Array {
+  const count = typedArrayByteLength(payload);
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_WRITE, 9 + count);
+  dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
+  bytes[6] = nonBlock ? 1 : 0;
+  dataViewSetUint32(view, 7, count, true);
+  typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 11, count), payload);
+  return bytes;
+}
+
+/** Encode a TTY ioctl request frame. */
+export function encodeOwnerTtyIoctl(
+  endpointId: number,
+  request: number,
+  argInt: number,
+  payload: Uint8Array,
+): Uint8Array {
+  if (!isInt(request) || !isInt(argInt)) throw badTtyFrame();
+  const count = typedArrayByteLength(payload);
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_IOCTL, 16 + count);
+  dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
+  dataViewSetUint32(view, 6, request >>> 0, true);
+  dataViewSetUint32(view, 10, (argInt | 0) >>> 0, true);
+  dataViewSetUint32(view, 14, count, true);
+  typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 18, count), payload);
+  return bytes;
+}
+
+/** Encode a TTY close request frame. */
+export function encodeOwnerTtyClose(endpointId: number): Uint8Array {
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_CLOSE, 4);
+  dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
+  return bytes;
+}
+
+/** Transport operations backing a guest `TtyEndpoint` proxy (either owner lane or direct local). */
+export interface TtyEndpointTransport {
+  readonly table: TtyTableView;
+  read(endpointId: number, maxBytes: number, nonBlock: boolean): OwnerTtyRequestReply;
+  write(endpointId: number, bytes: Uint8Array, nonBlock: boolean): number;
+  ioctl(
+    endpointId: number,
+    request: number,
+    argInt: number,
+    payload: Uint8Array,
+  ): OwnerTtyRequestReply;
+  close(endpointId: number): void;
+  wrapEndpoint(
+    info: DecodedTtyEndpoint,
+    flags: number,
+    fdflagsBuffer?: SharedArrayBuffer,
+  ): TtyEndpoint;
+}
+
+const EMPTY_UINT8 = new Uint8ArrayConstructor(0);
+
+function checkedFdflagsBuffer(buffer: SharedArrayBuffer): Int32Array {
+  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== 4)
+    throw new TypeError("invalid tty fdflags buffer");
+  return new Int32ArrayConstructor(buffer, 0, 1);
+}
+
+export function allocateTtyFdflags(
+  initial = 0,
+  allocateShared?: (bytes: number) => SharedArrayBuffer,
+): SharedArrayBuffer {
+  const buffer = allocateShared ? allocateShared(4) : allocateSharedControl(4);
+  atomicsStore(new Int32ArrayConstructor(buffer, 0, 1), 0, initial | 0);
+  return buffer;
+}
+
+function totalChunkBytes(chunks: readonly Uint8Array[]): number {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += typedArrayByteLength(chunks[i]!);
+  return total;
+}
+
+function flattenChunks(chunks: readonly Uint8Array[], maxBytes: number): Uint8Array {
+  if (chunks.length === 1 && typedArrayByteLength(chunks[0]!) <= maxBytes) return chunks[0]!;
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    total += typedArrayByteLength(chunks[i]!);
+    if (total >= maxBytes) {
+      total = maxBytes;
+      break;
+    }
+  }
+  const out = new Uint8ArrayConstructor(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length && offset < total; i++) {
+    const chunk = chunks[i]!;
+    const len = typedArrayByteLength(chunk);
+    const take = len < total - offset ? len : total - offset;
+    typedArraySet(out, take === len ? chunk : typedArraySubarray(chunk, 0, take), offset);
+    offset += take;
+  }
+  return out;
+}
+
+function scatterIntoChunks(src: Uint8Array, chunks: readonly Uint8Array[]): number {
+  const total = typedArrayByteLength(src);
+  let offset = 0;
+  for (let i = 0; i < chunks.length && offset < total; i++) {
+    const dst = chunks[i]!;
+    const len = typedArrayByteLength(dst);
+    const take = len < total - offset ? len : total - offset;
+    typedArraySet(dst, typedArraySubarray(src, offset, offset + take), 0);
+    offset += take;
+  }
+  return offset;
+}
+
+/**
+ * Guest-side TTY descriptor proxy implementing `Stream`.
+ * Holds only `(slot, generation, endpointId, role)`, a shared 4-byte open-description `fdflags`
+ * cell (coherent across dup/spawn/exec aliases), and a read-only `TtyTableView`.
+ */
+export class TtyEndpoint implements Stream {
+  readonly kind = "terminal" as const;
+  readonly notification: Int32Array;
+  readonly fdflagsBuffer: SharedArrayBuffer;
+  private readonly fdflagsCell: Int32Array;
+  private closed = false;
+
+  constructor(
+    readonly slot: number,
+    readonly generation: number,
+    readonly endpointId: number,
+    readonly role: TtyRole,
+    private readonly transport: TtyEndpointTransport,
+    fdflagsBuffer?: SharedArrayBuffer,
+    initialFdflags = 0,
+  ) {
+    this.notification = transport.table.notificationCell(slot, role);
+    this.fdflagsBuffer = fdflagsBuffer ?? allocateTtyFdflags(initialFdflags);
+    this.fdflagsCell = checkedFdflagsBuffer(this.fdflagsBuffer);
+  }
+
+  get fdflags(): number {
+    return atomicsLoad(this.fdflagsCell, 0);
+  }
+
+  set fdflags(value: number) {
+    atomicsStore(this.fdflagsCell, 0, value | 0);
+  }
+
+  get live(): boolean {
+    if (this.closed) return false;
+    const snap = this.transport.table.readSlot(this.slot);
+    return snap.live && snap.generation === this.generation;
+  }
+
+  readiness(): Readiness {
+    if (this.closed) return { readable: true, writable: false, hangup: true, nbytes: 0 };
+    return this.transport.table.readiness(this.slot, this.generation, this.role);
+  }
+
+  read(chunks: readonly Uint8Array[]): number {
+    return this.performRead(chunks, (this.fdflags & FDFLAG_NONBLOCK) !== 0);
+  }
+
+  tryRead(chunks: readonly Uint8Array[]): number {
+    return this.performRead(chunks, true);
+  }
+
+  write(chunks: readonly Uint8Array[]): number {
+    return this.performWrite(chunks, (this.fdflags & FDFLAG_NONBLOCK) !== 0);
+  }
+
+  tryWrite(chunks: readonly Uint8Array[]): number {
+    return this.performWrite(chunks, true);
+  }
+
+  ioctl(request: number, argInt = 0, payload: Uint8Array = EMPTY_UINT8): OwnerTtyRequestReply {
+    if (this.closed) return { result: -EBADF, payload: EMPTY_UINT8 };
+    try {
+      return this.transport.ioctl(this.endpointId, request, argInt, payload);
+    } catch (error) {
+      if (isInstance(error, ProcessError)) return { result: -error.errno, payload: EMPTY_UINT8 };
+      throw error;
+    }
+  }
+
+  wrapPeer(info: DecodedTtyEndpoint, flags: number): TtyEndpoint {
+    return this.transport.wrapEndpoint(info, flags);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.transport.close(this.endpointId);
+  }
+
+  private performRead(chunks: readonly Uint8Array[], nonBlock: boolean): number {
+    if (this.closed) return -EBADF;
+    const want = totalChunkBytes(chunks);
+    const maxBytes = want > 65_536 ? 65_536 : want;
+    let reply: OwnerTtyRequestReply;
+    try {
+      reply = this.transport.read(this.endpointId, maxBytes, nonBlock);
+    } catch (error) {
+      if (isInstance(error, ProcessError)) return -error.errno;
+      throw error;
+    }
+    if (reply.result <= 0) return reply.result;
+    return scatterIntoChunks(reply.payload, chunks);
+  }
+
+  private performWrite(chunks: readonly Uint8Array[], nonBlock: boolean): number {
+    if (this.closed) return -EBADF;
+    const want = totalChunkBytes(chunks);
+    if (want === 0) return 0;
+    const flat = flattenChunks(chunks, 65_536);
+    try {
+      return this.transport.write(this.endpointId, flat, nonBlock);
+    } catch (error) {
+      if (isInstance(error, ProcessError)) return -error.errno;
+      throw error;
+    }
+  }
+}
+
+export interface DecodedTtyEndpoint {
+  readonly slot: number;
+  readonly generation: number;
+  readonly endpointId: number;
+  readonly role: TtyRole;
+}
+
+export function decodeTtyEndpointReply(payload: Uint8Array): DecodedTtyEndpoint {
+  if (typedArrayByteLength(payload) < 16)
+    throw new ProcessError(EIO, "malformed TTY endpoint reply");
+  const view = new DataViewConstructor(
+    typedArrayBuffer(payload),
+    typedArrayByteOffset(payload),
+    16,
+  );
+  const slot = dataViewGetUint32(view, 0, true);
+  const generation = dataViewGetUint32(view, 4, true);
+  const endpointId = dataViewGetUint32(view, 8, true);
+  const roleWord = dataViewGetUint32(view, 12, true);
+  if (roleWord !== 0 && roleWord !== 1) throw new ProcessError(EINVAL, "invalid TTY role reply");
+  return { slot, generation, endpointId, role: roleWord === 0 ? "master" : "slave" };
+}
+
+export interface OwnerTtyRequestReply {
+  readonly result: number;
+  readonly payload: Uint8Array;
+}
+
+export type OwnerTtyRunner = (body: Uint8Array, interruptible: boolean) => OwnerTtyRequestReply;
+
+/** Guest-side `TtyEndpointTransport` forwarding every TTY operation over `OwnerRequestLane`. */
+export function createOwnerTtyTransport(
+  table: TtyTableView,
+  run: OwnerTtyRunner,
+  allocateShared?: (bytes: number) => SharedArrayBuffer,
+): TtyEndpointTransport & {
+  openpt(flags: number): TtyEndpoint;
+  openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
+  wrapEndpoint(
+    info: DecodedTtyEndpoint,
+    flags: number,
+    fdflagsBuffer?: SharedArrayBuffer,
+  ): TtyEndpoint;
+} {
+  const checked = (reply: OwnerTtyRequestReply): OwnerTtyRequestReply => {
+    if (reply.result < 0) throw new ProcessError(-reply.result, "TTY operation failed");
+    return reply;
+  };
+  const transport: TtyEndpointTransport & {
+    openpt(flags: number): TtyEndpoint;
+    openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
+    wrapEndpoint(
+      info: DecodedTtyEndpoint,
+      flags: number,
+      fdflagsBuffer?: SharedArrayBuffer,
+    ): TtyEndpoint;
+  } = {
+    table,
+    wrapEndpoint(info, flags, fdflagsBuffer) {
+      const initial = (flags & TtyOpenFlag.NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0;
+      const cell = fdflagsBuffer ?? allocateTtyFdflags(initial, allocateShared);
+      return new TtyEndpoint(
+        info.slot,
+        info.generation,
+        info.endpointId,
+        info.role,
+        transport,
+        cell,
+        initial,
+      );
+    },
+    openpt(flags) {
+      const reply = checked(run(encodeOwnerTtyOpenpt(flags), false));
+      return transport.wrapEndpoint(decodeTtyEndpointReply(reply.payload), flags);
+    },
+    openPeer(masterEndpointId, flags) {
+      const reply = checked(run(encodeOwnerTtyOpenPeer(masterEndpointId, flags), false));
+      return transport.wrapEndpoint(decodeTtyEndpointReply(reply.payload), flags);
+    },
+    read(endpointId, maxBytes, nonBlock) {
+      return run(encodeOwnerTtyRead(endpointId, maxBytes, nonBlock), !nonBlock);
+    },
+    write(endpointId, bytes, nonBlock) {
+      return run(encodeOwnerTtyWrite(endpointId, bytes, nonBlock), !nonBlock).result;
+    },
+    ioctl(endpointId, request, argInt, payload) {
+      return run(encodeOwnerTtyIoctl(endpointId, request, argInt, payload), true);
+    },
+    close(endpointId) {
+      try {
+        run(encodeOwnerTtyClose(endpointId), false);
+      } catch {
+        /* Close during exit/fault is best-effort; image retirement releases all holds. */
+      }
+    },
+  };
+  return transport;
+}

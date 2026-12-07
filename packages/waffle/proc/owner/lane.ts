@@ -45,7 +45,7 @@ export const OWNER_BODY_INITIAL_BYTES = 8_192;
 /** The owner's doorbell: one 32-bit sequence every image bumps after it publishes. */
 export const OWNER_DOORBELL_BYTES = 4;
 
-const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
+const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4, PARKED: 5 });
 
 function packed(id: number, phase: number): bigint {
   return (BigInt(id) << 8n) | BigInt(phase);
@@ -152,7 +152,11 @@ export class OwnerRequestLane {
   /** Throws unless the next `publish` can succeed: the lane is idle and ids remain. */
   checkIdle(): void {
     const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
-    if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
+    if (
+      phase === OwnerLanePhase.PENDING ||
+      phase === OwnerLanePhase.CLAIMED ||
+      phase === OwnerLanePhase.PARKED
+    )
       throw new RangeError("owner request lane is busy");
     if (this.nextId > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
   }
@@ -177,13 +181,25 @@ export class OwnerRequestLane {
     if (atomicsLoad(this.state, 0) !== packed(id, OwnerLanePhase.DONE)) return undefined;
     return atomicsLoad(this.words, RESULT);
   }
-  /** True when cancellation won. False means the owner claimed first and will finish. */
+  /** Copy reply bytes written by the owner into `area.body` after `result(id) !== undefined`. */
+  reply(id: number): Uint8Array {
+    if (atomicsLoad(this.state, 0) !== packed(id, OwnerLanePhase.DONE))
+      return new Uint8ArrayConstructor(0);
+    const length = atomicsLoad(this.words, LENGTH);
+    if (length <= 0 || length > OWNER_BODY_MAX_BYTES) return new Uint8ArrayConstructor(0);
+    const region = this.area.body;
+    if (length > sharedArrayBufferByteLength(region)) return new Uint8ArrayConstructor(0);
+    const out = new Uint8ArrayConstructor(length);
+    typedArraySet(out, new Uint8ArrayConstructor(region, 0, length));
+    return out;
+  }
+  /** True when cancellation won (from PENDING or PARKED). False means owner is committing/done. */
   cancel(id: number): boolean {
+    const cancelled = packed(id, OwnerLanePhase.CANCELLED);
     const pending = packed(id, OwnerLanePhase.PENDING);
-    return (
-      atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CANCELLED)) ===
-      pending
-    );
+    if (atomicsCompareExchange(this.state, 0, pending, cancelled) === pending) return true;
+    const parked = packed(id, OwnerLanePhase.PARKED);
+    return atomicsCompareExchange(this.state, 0, parked, cancelled) === parked;
   }
 }
 
@@ -239,14 +255,39 @@ export class OwnerLaneView {
   announced(): number {
     return atomicsLoad(this.words, ANNOUNCED);
   }
+  /** Park a claimed blocking request so a guest signal can cancel it cleanly (`CLAIMED -> PARKED`). */
+  park(id: number): boolean {
+    const claimed = packed(id, OwnerLanePhase.CLAIMED);
+    return (
+      atomicsCompareExchange(this.state, 0, claimed, packed(id, OwnerLanePhase.PARKED)) === claimed
+    );
+  }
+  /** Re-claim a parked waiter atomically (`PARKED -> CLAIMED`) before mutating any owner queue. */
+  claimParked(id: number): boolean {
+    const parked = packed(id, OwnerLanePhase.PARKED);
+    return (
+      atomicsCompareExchange(this.state, 0, parked, packed(id, OwnerLanePhase.CLAIMED)) === parked
+    );
+  }
   /**
-   * Publish the result of a claimed request. The caller then wakes the sender. Only the exact
-   * claimed word becomes DONE, so a request cancelled after its claim (the test harness's hang
-   * watchdog does that) never also reads as finished.
+   * Publish the result (and optional reply payload) of a claimed request. The caller then wakes
+   * the sender. Only the exact claimed word becomes DONE, so a request cancelled before claim
+   * never also reads as finished.
    */
-  complete(id: number, result: number): void {
+  complete(id: number, result: number, reply?: Uint8Array): void {
     const claimed = packed(id, OwnerLanePhase.CLAIMED);
     if (atomicsLoad(this.state, 0) !== claimed) return;
+    if (reply !== undefined) {
+      const length = typedArrayByteLength(reply);
+      if (length > OWNER_BODY_MAX_BYTES)
+        throw new ProcessError(ProcessErrno.TOOBIG, "owner reply exceeds body limit");
+      if (length > 0) {
+        const region = this.area.body;
+        if (sharedArrayBufferByteLength(region) < length) sharedArrayBufferGrow(region, length);
+        typedArraySet(new Uint8ArrayConstructor(region, 0, length), reply);
+      }
+      atomicsStore(this.words, LENGTH, length);
+    }
     atomicsStore(this.words, RESULT, result);
     atomicsCompareExchange(this.state, 0, claimed, packed(id, OwnerLanePhase.DONE));
   }

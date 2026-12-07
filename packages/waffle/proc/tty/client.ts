@@ -1,0 +1,114 @@
+import {
+  requireBootstrapClaim,
+  type BootstrapClaimed,
+} from "../../core/control/bootstrap-claim.ts";
+import { EINTR } from "../../core/control/errno.ts";
+import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
+import { type ControlCells, controlLoad } from "../control.js";
+import {
+  atomicsLoad,
+  atomicsWait,
+  Int32ArrayConstructor,
+  isSharedArrayBuffer,
+  sharedArrayBufferByteLength,
+} from "../intrinsics.ts";
+import { signalPending, type SignalTransport } from "../signals.js";
+import type { WorkerProcessOwner, WorkerProcessTransport } from "../worker-client.js";
+import { createOwnerTtyTransport, type OwnerTtyRequestReply } from "./endpoint.js";
+import { TTY_TABLE_BYTES, TtyTableView } from "./table.js";
+
+/** Minimal structural surface of `OwnerRequestLane` used by guest TTY requests. */
+interface TtyRequestLane {
+  checkIdle(): void;
+  publish(body: Uint8Array): number;
+  result(id: number): number | undefined;
+  reply(id: number): Uint8Array;
+  cancel(id: number): boolean;
+}
+
+/** Read the admitted root's shared `TtyTable` buffer from a claimed bootstrap transport. */
+export function workerProcessTtyTable(transport: WorkerProcessTransport): SharedArrayBuffer {
+  requireBootstrapClaim(transport);
+  const data = transport.data;
+  if (!data || typeof data !== "object" || !("ttyTable" in data))
+    throw new TypeError("Worker bootstrap requires the admitted root TTY table");
+  const handle = data.ttyTable;
+  if (!handle || typeof handle !== "object" || !("buffer" in handle))
+    throw new TypeError("Invalid admitted TTY table");
+  requireBootstrapClaim(handle as BootstrapClaimed);
+  const buffer = handle.buffer;
+  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) < TTY_TABLE_BYTES)
+    throw new TypeError("Invalid admitted TTY table");
+  return buffer;
+}
+
+export interface OwnerTtyLaneContext {
+  readonly owner: WorkerProcessOwner;
+  readonly lane: TtyRequestLane;
+  readonly admission: ControlCells;
+  readonly generation: number;
+  readonly wake: Int32Array;
+  readonly signals: SignalTransport;
+  checkAlive(): void;
+}
+
+function ownerFaulted(fault: SharedArrayBuffer): boolean {
+  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
+}
+
+/**
+ * Execute one synchronous TTY request over the image's `OwnerRequestLane`.
+ * When `interruptible` is true and a signal arrives while `PENDING` or `PARKED`:
+ * - If `lane.cancel(id)` wins the CAS, throws `EINTR` without any owner queue mutation.
+ * - If `lane.cancel(id)` loses to `CLAIMED`, waits for the already-committing reply `DONE`.
+ */
+export function runOwnerTtyLaneBlocking(
+  ctx: OwnerTtyLaneContext,
+  body: Uint8Array,
+  interruptible: boolean,
+): OwnerTtyRequestReply {
+  if (ownerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
+  if (controlLoad(ctx.admission) !== ctx.generation)
+    throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
+  ctx.lane.checkIdle();
+  const id = ctx.lane.publish(body);
+  let cancelLost = false;
+  try {
+    for (;;) {
+      const sequence = atomicsLoad(ctx.wake, 0);
+      const result = ctx.lane.result(id);
+      if (result !== undefined) return { result, payload: ctx.lane.reply(id) };
+      if (ownerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
+      if (controlLoad(ctx.admission) !== ctx.generation)
+        throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
+      ctx.checkAlive();
+      const shouldCancel = interruptible && !cancelLost && signalPending(ctx.signals);
+      if (shouldCancel && ctx.lane.cancel(id)) {
+        throw new ProcessError(EINTR, "TTY operation interrupted");
+      }
+      if (shouldCancel) {
+        cancelLost = true;
+        continue;
+      }
+      atomicsWait(ctx.wake, 0, sequence);
+    }
+  } catch (error) {
+    if (!cancelLost) ctx.lane.cancel(id);
+    throw error;
+  }
+}
+
+export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
+
+export function createWorkerTtyClientTransport(
+  tableBuffer: SharedArrayBuffer,
+  context: () => OwnerTtyLaneContext,
+  allocateShared?: (bytes: number) => SharedArrayBuffer,
+): OwnerTtyClientTransport {
+  const table = new TtyTableView(tableBuffer);
+  return createOwnerTtyTransport(
+    table,
+    (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
+    allocateShared,
+  );
+}

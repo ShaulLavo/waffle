@@ -22,6 +22,8 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { TtyController } from "../proc/tty/controller.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import { allocateOwnerRequestArea, OwnerLaneView } from "../proc/owner/lane.js";
 import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
 import { serveSpawn, type OwnerImage } from "../proc/owner/spawn.js";
@@ -120,6 +122,13 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
   const identities = new ProcessIdentityAllocator(caller.identity);
   identities.observePid(1000);
   const pipes = new PipePublicationRegistry();
+  const ttyTable = allocateTtyTable();
+  const ttys = new TtyController(ttyTable, {
+    signalGroup() {},
+    signalSessionLeader() {},
+    hasLiveGroupInSession: () => false,
+    isSigttouIgnoredOrBlocked: () => false,
+  });
   return {
     key: 1,
     root: {
@@ -130,6 +139,8 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       pipes,
       pipeRegistry: pipes.handle(),
       pipeDirectory: new OwnerPipeDirectory(),
+      ttyTable,
+      ttys,
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },

@@ -376,6 +376,9 @@ export class ProcessImages {
   has(pid: number): boolean {
     return this.children.has(pid);
   }
+  ownerImageKey(pid: number): number | undefined {
+    return this.children.get(pid)?.ownerImage;
+  }
 
   /** A spawn's executable as the parent image's launch names it. */
   executableName(parentPid: number, executable: string): string {
@@ -1555,6 +1558,9 @@ function* commandRootBuffers(
 ): Iterable<{ readonly label: "control" | "pipe-registry"; readonly buffer: SharedArrayBuffer }> {
   yield { label: "control", buffer: root.directory };
   if (root.commandTransfer) yield { label: "control", buffer: root.commandTransfer };
-  const data = root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined;
+  const data = root.data as
+    | { pipeRegistry?: { buffer: SharedArrayBuffer }; ttyTable?: { buffer: SharedArrayBuffer } }
+    | undefined;
   if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer };
+  if (data?.ttyTable) yield { label: "control", buffer: data.ttyTable.buffer };
 }

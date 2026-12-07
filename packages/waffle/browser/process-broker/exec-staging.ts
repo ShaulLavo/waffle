@@ -1,7 +1,8 @@
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import { isFilesystemKernelFdToken } from "../../proc/filesystem-codec.js";
+import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
+import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
@@ -12,8 +13,14 @@ import { filesystemIdentity, type DescriptorTransport } from "./descriptor-trans
  * the kept pipe and PTY ends, so the source image can dispose its table safely. Until the
  * commit these are the only holds an exec takes, and a failed exec releases exactly these.
  */
+export interface ExecTtyStaging {
+  retainTransfer(source: WorkerProcessTransport, endpointId: number): Promise<TtyTransferRecord>;
+  releaseTransfer(transferId: number): void;
+}
+
 export class ExecStaging {
   private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>();
+  private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, number[]>();
   /** Rollbacks that failed during staging, rethrown to the exec's cleanup joins by `discard`. */
   private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>();
 
@@ -21,6 +28,7 @@ export class ExecStaging {
     private readonly filesystem: ProcessFilesystem,
     private readonly pipes: WorkerPipeBroker,
     private readonly descriptors: Pick<DescriptorTransport, "discard">,
+    private readonly tty?: ExecTtyStaging,
   ) {}
 
   /** Returns the successor's descriptor tokens, in the order of the guest's descriptions. */
@@ -46,10 +54,17 @@ export class ExecStaging {
         throw error.refusal;
       });
     const tokens: unknown[] = [];
+    const retainedTransfers: number[] = [];
     try {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
       const clones = staged.kernelFds.values();
-      for (const token of described) tokens.push(this.successorToken(token, clones, transport.pid));
+      for (const token of described) {
+        const next = await this.successorToken(token, source, clones, transport.pid);
+        tokens.push(next);
+        if (isWorkerTtyDescriptorToken(next) && next.transferId !== undefined)
+          retainedTransfers.push(next.transferId);
+      }
+      if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
     } catch (error) {
       this.release(tokens);
       await staged.rollback().catch((cleanup: unknown) => {
@@ -59,12 +74,24 @@ export class ExecStaging {
     }
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
     this.successors.set(transport, staged);
+    if (retainedTransfers.length) this.ttyTransfers.set(transport, retainedTransfers);
     return tokens;
   }
 
-  /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */
-  private successorToken(token: unknown, clones: ArrayIterator<number>, pid: number): unknown {
+  /** A kept kernel fd takes the next clone; a pipe or TTY end gets the successor's own hold. */
+  private async successorToken(
+    token: unknown,
+    source: WorkerProcessTransport,
+    clones: ArrayIterator<number>,
+    pid: number,
+  ): Promise<unknown> {
     if (isFilesystemKernelFdToken(token)) return { ...token, kernelFd: clones.next().value };
+    if (isWorkerTtyDescriptorToken(token)) {
+      if (!this.tty)
+        throw new ProcessError(ProcessErrno.NOTSUP, "exec cannot stage TTY descriptors");
+      const transfer = await this.tty.retainTransfer(source, token.endpointId);
+      return { ...token, transferId: transfer.transferId };
+    }
     return this.pipes.retainSuccessor(token, pid) ?? token;
   }
 
@@ -78,9 +105,14 @@ export class ExecStaging {
    */
   async discard(transport: WorkerProcessTransport): Promise<void> {
     const staged = this.successors.get(transport);
+    const transfers = this.ttyTransfers.get(transport);
     const failed = this.failedRollbacks.get(transport);
     this.successors.delete(transport);
+    this.ttyTransfers.delete(transport);
     this.failedRollbacks.delete(transport);
+    if (transfers) {
+      for (const id of transfers) this.tty?.releaseTransfer(id);
+    }
     if (failed !== undefined) throw failed;
     await staged?.rollback();
   }

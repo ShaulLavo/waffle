@@ -21,7 +21,9 @@ import {
   createWorkerProcessTransport,
   ownerAttachmentPort,
   workerProcessPipeRegistry,
+  workerProcessTtyTable,
 } from "../proc/worker-client.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
@@ -526,7 +528,11 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
       maxCells: 4,
     });
     registry.registerProcess(pid);
-    transport.data = { filesystem: lane.client, pipeRegistry: registry.handle() };
+    transport.data = {
+      filesystem: lane.client,
+      pipeRegistry: registry.handle(),
+      ttyTable: { buffer: allocateTtyTable() },
+    };
     const wasi = { descriptors: new DescriptorTable() };
     cleanup.push(() => wasi.descriptors.dispose());
     const options = processBindingOptions(
@@ -551,6 +557,7 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
         createFilesystemDescriptorCodec,
         createRuntimeTerminalCodec,
         workerProcessPipeRegistry,
+        workerProcessTtyTable,
         ownerAttachmentPort,
       },
     );

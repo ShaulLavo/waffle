@@ -2,6 +2,7 @@ import { releaseDirectoryStampUnit } from "../../proc/directory.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import {
   committedReservations,
+  committedTtyTransfers,
   joinSpawnResources,
   type CommittedResource,
   type SpawnAttachment,
@@ -44,6 +45,10 @@ export interface SpawnReceiptsHost {
   bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
   /** Drop a reservation that no endpoint owns. */
   releasePipe(reservation: PipeReservation): void;
+  /** Record owner-minted TTY transfer holds under `root` so discard can release unadopted ones. */
+  trackTtyTransfers?(root: number, transferIds: readonly number[]): void;
+  /** Drop an unbound TTY transfer hold if the receipt is refused before binding. */
+  releaseTtyTransfer(root: number, transferId: number): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
   /** True once `transportFor` handed `transport` out of the page. */
@@ -65,6 +70,8 @@ interface Received {
    * receiving task records them before any await; bind and release each consume one.
    */
   readonly reservations: Set<PipeReservation>;
+  /** Unbound TTY transfer holds owned by this receipt until `bind` moves them to resources. */
+  readonly ttyTransfers: Set<number>;
   settled?: Promise<void>;
   released: boolean;
 }
@@ -113,10 +120,13 @@ export class SpawnReceipts {
     // Raw reservations and wire entries are not descriptor tokens; only plain tokens are ready
     // for broker discard before `bind` runs.
     payload.transport.resources = plainTokens(committed);
+    const ttyTransferIds = committedTtyTransfers(committed);
+    if (ttyTransferIds.length) this.host.trackTtyTransfers?.(payload.root, ttyTransferIds);
     const entry: Received = {
       payload,
       committed,
       reservations: new Set(committedReservations(committed)),
+      ttyTransfers: new Set(ttyTransferIds),
       released: false,
     };
     const pid = payload.transport.pid;
@@ -318,6 +328,7 @@ export class SpawnReceipts {
       throw error;
     }
     transport.data = { ...attachment?.data, ...(transport.data as object | undefined) };
+    entry.ttyTransfers.clear();
   }
 
   private closeBound(handle: PipeEndpointHandle): void {
@@ -333,6 +344,14 @@ export class SpawnReceipts {
       entry.reservations.delete(reservation);
       try {
         this.host.releasePipe(reservation);
+      } catch (error) {
+        this.host.report(error);
+      }
+    }
+    for (const transferId of entry.ttyTransfers) {
+      entry.ttyTransfers.delete(transferId);
+      try {
+        this.host.releaseTtyTransfer(entry.payload.root, transferId);
       } catch (error) {
         this.host.report(error);
       }

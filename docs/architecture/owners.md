@@ -53,7 +53,7 @@ rows, such as `tests/procfs-owner-rows.test.ts`, which today pins the disagreeme
 | Descriptor table, close-on-exec                | `core/descriptors.ts`, `vfs/kernel/ofd.ts`                                                                                                                                                                                          | `process`, `shim`, `page`, `node`, `fs-kernel`                                                                                         | `/(Fd\|Descriptor)Table$/`          | `kernel-descriptors`      |
 | Open descriptions, references, cursor          | `core/descriptors.ts`, `core/open-file.ts`                                                                                                                                                                                          | `process`, `shim`, `page`, `node`                                                                                                      |                                     | `kernel-descriptors`      |
 | Pipe data plane and holders                    | `proc/pipes.ts`, `proc/pipe/`, `proc/worker-pipes.ts`                                                                                                                                                                               | `process`, `owner`, `page`, `shim`, `node`                                                                                             | `/PipeEnd$/`                        |                           |
-| Terminals: pairs, termios, line discipline     | `proc/pty.ts`, `vfs/kernel/pty.ts`                                                                                                                                                                                                  | `process`, `page`, `fs-kernel`                                                                                                         | `/Pty(Endpoint\|Manager\|Pair)$/`   | `tty-owner`               |
+| Terminals: pairs, termios, line discipline     | `proc/tty/`                                                                                                                                                                                                                         | `process`, `owner`, `page`, `shim`                                                                                                     | `/Tty(Endpoint\|Controller\|Discipline)$/` | `tty-owner`               |
 | `poll` and readiness                           | `core/wasi/poll-locks.ts`                                                                                                                                                                                                           | `shim`                                                                                                                                 |                                     | `signal-delivery`         |
 | Sockets                                        | `network/src/`, `browser/net/namespace.ts`, `vfs/worker/socket-scopes.ts`                                                                                                                                                           | `network`, `fs-kernel`                                                                                                                 | `/UnixSocket(Registry\|Endpoint)$/` | `retire-test-engines`     |
 | Connector and name resolution                  | `browser/net/host.ts`                                                                                                                                                                                                               | `network`, `browser/notification-wait.ts`                                                                                              |                                     |                           |
@@ -105,8 +105,6 @@ Rows with more than one owner split the concept today:
 
 - Descriptor table: `core/descriptors.ts` owns the guest's slots; the close-on-exec bit of the
   filesystem kernel's descriptors lives in `vfs/kernel/ofd.ts`.
-- Terminals: `proc/pty.ts` owns the endpoints; termios and line discipline live in
-  `vfs/kernel/pty.ts` until `tty-owner`.
 - Current directory: `KernelProcessState.cwdRef` in `vfs/kernel/process-table.ts` owns the live
   inode-pinned working directory, `patches/wasi-libc/kernel-cwd.patch` routes libc `chdir`/`fchdir`/`getcwd`
   and relative `AT_FDCWD` lookups to it, and `proc/worker-client.ts` passes the initial launch path
@@ -154,8 +152,6 @@ loads every name it retires.
 | ----------------------------- | ------------------------------------------------------- | --------------------- |
 | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                    | `procfs-from-owner`   |
 | `vfs/kernel/index.ts`         | `KernelProcessTable`                                    | `procfs-from-owner`   |
-| `vfs/kernel/pty.ts`           |                                                         | `tty-owner`           |
-| `vfs/kernel/index.ts`         | `KernelPtyEndpoint`, `TermiosLFlag`, `TermiosState`     | `tty-owner`           |
 | `vfs/kernel/unix-socket.ts`   |                                                         | `retire-test-engines` |
 | `vfs/kernel/index.ts`         | `SCM_MAX_FD`, `SocketShutdownHow`, `UnixSocketEndpoint` | `retire-test-engines` |
 | `proc/node-wasi.ts`           |                                                         | `node-host-owner`     |
@@ -172,9 +168,7 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 | `vfs/worker/socket-scopes.ts`        | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
 | `vfs/worker/spawn-host.ts`           | `vfs/kernel/process-table.ts` | `KernelProcessTable`                                                                                              |
 | `vfs/transport/kernel-dispatcher.ts` | `vfs/kernel/index.ts`         | `KernelProcessTable`                                                                                              |
-| `vfs/transport/kernel-ops-p2.ts`     | `vfs/kernel/index.ts`         | `KernelProcessTable`, `KernelPtyEndpoint`, `TermiosState`, `SCM_MAX_FD`, `UnixSocketEndpoint` |
-| `vfs/kernel/index.ts`                | `vfs/kernel/pty.ts`           |                                                                                                                   |
-| `vfs/kernel/process-table.ts`        | `vfs/kernel/pty.ts`           |                                                                                                                   |
+| `vfs/transport/kernel-ops-p2.ts`     | `vfs/kernel/index.ts`         | `KernelProcessTable`, `SCM_MAX_FD`, `UnixSocketEndpoint`                                                          |
 | `vfs/kernel/index.ts`                | `vfs/kernel/unix-socket.ts`   |                                                                                                                   |
 | `vfs/kernel/process-table.ts`        | `vfs/kernel/unix-socket.ts`   |                                                                                                                   |
 | `adapter/node.ts`                    | `proc/node-wasi.ts`           |                                                                                                                   |
@@ -223,7 +217,6 @@ longer occurs fails the check until it is removed.
 | Violation                                           | Change              |
 | --------------------------------------------------- | ------------------- |
 | `vfs/kernel/process-table.ts imports vfs/procfs.ts` | `procfs-from-owner` |
-| `vfs/kernel/pty.ts imports vfs/devfs.ts`            | `tty-owner`         |
 
 ## Operation violations
 
@@ -234,7 +227,6 @@ because it serves the filesystem kernel's readiness.
 | Violation                                            | Change                |
 | ---------------------------------------------------- | --------------------- |
 | `VfsOpcode.POLL has no production sender`            |                       |
-| `VfsOpcode.PTY_IOCTL has no production sender`       | `tty-owner`           |
 | `VfsOpcode.READ_FILE_FUSED has no production sender` | `kernel-descriptors`  |
 | `VfsOpcode.SOCK_ACCEPT has no production sender`     | `retire-test-engines` |
 | `VfsOpcode.SOCK_BIND has no production sender`       | `retire-test-engines` |

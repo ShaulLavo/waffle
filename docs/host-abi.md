@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
@@ -186,35 +186,35 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
-## Guest pseudoterminals (PTY)
+## Guest pseudoterminals (TTY)
 
-Guests can allocate bidirectional pseudoterminal pairs via `runtime_proc` without host-page
-terminal intervention, enabling runtimes such as `bun-wasm` (`Bun.Terminal`) to attach real
-interactive PTYs to spawned child processes.
+Guests open and configure POSIX pseudoterminal pairs through the process owner's single
+terminal subsystem (`proc/tty/`):
 
-- `runtime_proc.pty_open(cols: i32, rows: i32, out_ptr: i32) -> i32`:
-  Allocates a paired `[master_fd, slave_fd]` backed by two shared pipe rings (`master -> slave`
-  and `slave -> master`) and one 16-byte shared geometry control block, writing `master_fd` at
-  `out_ptr + 0` (`u32 LE`) and `slave_fd` at `out_ptr + 4` (`u32 LE`).
-  `cols` and `rows` must be integers in `1..65535` (otherwise `-EINVAL`, `-28`). An out-of-bounds
-  `out_ptr` returns `-EFAULT` (`-21`) without leaking descriptors.
-  - `slave_fd` reports `fd_kind === 2` (`terminal`), WASI `fd_fdstat_get` filetype `FT_CHAR` (2),
-    and omits `RIGHT_FD_SEEK`/`RIGHT_FD_TELL`, so `wasi-libc` `isatty(slave_fd)` returns `1`.
-  - `master_fd` reports `fd_kind === 1` (`pipe`), non-character filetype, so `isatty(master_fd)`
-    returns `0`.
-  - Both endpoints support full-duplex blocking WASI `fd_read`/`fd_write`, nonblocking
-    `runtime_proc.read`/`write` and `FDFLAG_NONBLOCK`, `runtime_proc.poll` / `poll_oneoff`,
-    and inheritance across `spawn` and `exec`. EOF on `master_fd` occurs only when the last open
-    `slave_fd` across child and descendants closes (and vice versa).
-- `runtime_proc.pty_resize(fd: i32, cols: i32, rows: i32) -> i32`:
-  Updates the shared geometry on either `master_fd` or `slave_fd`, atomically increments the
-  resize sequence counter, and notifies the PTY's shared wake word. Returns `0`, `-EINVAL` (`-28`)
-  for out-of-range dimensions, `-EBADF` (`-8`) for a closed descriptor, or `-ENOTTY` (`-59`) for a
-  non-PTY descriptor.
-- `runtime_proc.pty_size(fd: i32, out_ptr: i32) -> i32`:
-  Writes a consistent 12-byte snapshot `[cols: u32 LE, rows: u32 LE, seq: u32 LE]` at `out_ptr`
-  from either `master_fd` or `slave_fd`. Returns `0`, `-EFAULT` (`-21`), `-EBADF` (`-8`), or
-  `-ENOTTY` (`-59`).
+- `runtime_proc.tty_openpt(flags: i32, out_fd: i32) -> i32`:
+  Allocates a new locked pseudoterminal master, writes its descriptor number at `out_fd` (`u32 LE`),
+  and returns `0` or `-errno`. Supported `flags` bits are `1` (`O_CLOEXEC`), `2` (`O_NONBLOCK`),
+  and `4` (`O_NOCTTY`); unknown bits return `-EINVAL` (`-28`). Out-of-bounds `out_fd` returns
+  `-EFAULT` (`-21`) without allocating a slot. Returns `-ENOSPC` when all 64 PTY slots are live.
+- `runtime_proc.tty_open_peer(master_fd: i32, flags: i32, out_fd: i32) -> i32`:
+  Opens the slave peer of `master_fd`, writing the new descriptor number at `out_fd` (`u32 LE`)
+  and returning `0` or `-errno`. Fails with `-EACCES` while the pair is locked (`TIOCSPTLCK`),
+  `-ENOTTY` when `master_fd` is not a TTY master, `-EBADF` for a closed descriptor, or `-EINVAL`
+  for unknown `flags`. Unless `O_NOCTTY` (bit `4`) is set, a session leader without a controlling
+  terminal acquires the pair as its controlling terminal.
+- `runtime_proc.tty_ioctl(fd: i32, request: i32, arg_ptr: i32) -> i32`:
+  Executes Linux-generic terminal ioctls on a TTY master or slave descriptor:
+  `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (60-byte musl `struct termios`),
+  `TIOCGWINSZ`, `TIOCSWINSZ` (8-byte `struct winsize`),
+  `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGSID`, `TIOCGPTN`, `TIOCSPTLCK`, `FIONREAD` (4-byte integer pointer),
+  `TIOCSCTTY`, `TIOCNOTTY`, `TCFLSH`, `TCSBRK`, `TCXONC` (direct integer argument), and
+  `TIOCGPTPEER` (direct `flags` integer; installs and returns the new slave fd `>= 0`).
+  Returns `0` (or the new fd for `TIOCGPTPEER`) on success, or `-errno`.
+
+Both master and slave endpoints report `fd_kind === 2` (`terminal`), WASI `fd_fdstat_get`
+filetype `FT_CHAR` (`2`), share open-description `FDFLAG_NONBLOCK` across `dup`/`spawn`/`exec`
+aliases, support blocking and nonblocking WASI `fd_read`/`fd_write` and `runtime_proc.read`/`write`,
+and publish readiness and wake notifications in the root's shared `TtyTable`.
 
 ## Descriptor flags and duplication
 

@@ -23,13 +23,8 @@ export function namedPipeIds(request: unknown): string[] {
     const resource = resources[index] as {
       kind?: unknown;
       pipeId?: unknown;
-      read?: { pipeId?: unknown };
-      write?: { pipeId?: unknown };
     } | null;
     if (resource?.kind === "pipe") pushId(ids, resource.pipeId);
-    if (resource?.kind !== "pty") continue;
-    pushId(ids, resource.read?.pipeId);
-    pushId(ids, resource.write?.pipeId);
   }
   return ids;
 }

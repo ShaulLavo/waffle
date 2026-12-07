@@ -55,6 +55,7 @@ export {
   createWorkerProcessTransport,
   workerProcessState,
   workerProcessPipeRegistry,
+  workerProcessTtyTable,
   ownerAttachmentPort,
   workerProcessDirectoryId,
   wakeWorkerProcess,
@@ -95,24 +96,68 @@ export {
   WorkerPipeBroker,
   createWorkerPipeCodec,
   isWorkerPipeDescriptorToken,
-  isWorkerPtyDescriptorToken,
+  isWorkerTtyDescriptorToken,
 } from "./worker-pipes.js";
 export type {
   WorkerPipeDescriptorToken,
-  WorkerPtyDescriptorToken,
+  WorkerTtyDescriptorToken,
   WorkerPipeCodecOptions,
   WorkerPipeHostOptions,
   WorkerPipeBrokerOptions,
 } from "./worker-pipes.js";
 export {
-  PtyEndpoint,
-  PTY_GEOMETRY_BYTES,
-  MAX_PTY_DIMENSION,
-  isValidPtyDimension,
-  allocatePtyGeometry,
-  attachPtyEndpoint,
-} from "./pty.js";
-export type { PtyRole, PtySize, PtyEndpointHandle } from "./pty.js";
+  TtyEndpoint,
+  allocateTtyFdflags,
+  createOwnerTtyTransport,
+  decodeTtyEndpointReply,
+} from "./tty/endpoint.js";
+export type {
+  TtyEndpointTransport,
+  DecodedTtyEndpoint,
+  OwnerTtyRequestReply,
+  OwnerTtyRunner,
+} from "./tty/endpoint.js";
+export { TtyController } from "./tty/controller.js";
+export type {
+  TtyCaller,
+  TtyControllerHost,
+  TtyEndpointDescriptor,
+  TtyOpResult,
+  TtyParkContext,
+  TtyTransferRecord,
+} from "./tty/controller.js";
+export { TtyDiscipline } from "./tty/discipline.js";
+export {
+  MAX_PTYS,
+  TERMIOS_BYTES,
+  WINSIZE_BYTES,
+  TTY_TABLE_BYTES,
+  TTY_OPEN_FLAGS_MASK,
+  TTY_MASTER_INGRESS_CAP,
+  TTY_READABLE_CAP,
+  TTY_OUTPUT_CAP,
+  TTY_MAX_CANON_LINE,
+  TTY_MAX_CANON_RECORDS,
+  POSIX_VDISABLE,
+  TermiosIFlag,
+  TermiosOFlag,
+  TermiosCFlag,
+  TermiosLFlag,
+  TermiosCC,
+  TtyIoctl,
+  TtyOpenFlag,
+  TtyFlushSelector,
+  TtyFlowAction,
+  createDefaultTermios,
+  encodeTermios,
+  decodeTermios,
+  encodeWinsize,
+  decodeWinsize,
+  allocateTtyTable,
+  TtyTableWriter,
+  TtyTableView,
+} from "./tty/table.js";
+export type { Termios, TtyWinsize, TtyRole, TtySlotSnapshot } from "./tty/table.js";
 export { ProcessABI, ProcessSignalExit } from "./abi.js";
 export type {
   PollSubscription,

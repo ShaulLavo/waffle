@@ -17,6 +17,7 @@ import {
   type PipePublicationRegistryHandle,
 } from "../../proc/pipes.js";
 import { createSignalState, type SignalTransport } from "../../proc/signals.js";
+import { TTY_TABLE_BYTES } from "../../proc/tty/table.js";
 import type { ProcessSupervisor, RootProcessOptions } from "../../proc/supervisor.js";
 import {
   checkedProcessCwd,
@@ -85,6 +86,7 @@ export class RootDirectories {
   readonly #completedRoots = new Set<number>();
   readonly #rootLeases = new Map<number, number>();
   readonly #registries = new Map<number, PipePublicationRegistry>();
+  readonly #ttyTables = new Map<number, SharedArrayBuffer>();
   readonly #rootAdmissions = new Map<number, Ticket>();
   readonly #rootTickets = new Map<number, LaunchedTicket>();
   readonly #rootGrants = new Map<number, SharedControlGrant>();
@@ -161,6 +163,7 @@ export class RootDirectories {
 
   forgetRegistry(pid: number): void {
     this.#registries.delete(pid);
+    this.#ttyTables.delete(pid);
   }
 
   allocationFailed(pid: number, error: unknown): void {
@@ -173,6 +176,7 @@ export class RootDirectories {
     this.#rootLeases.clear();
     this.#roots.clear();
     this.#registries.clear();
+    this.#ttyTables.clear();
   }
 
   snapshot(): { reserved: number; transports: number; registries: number } {
@@ -322,6 +326,7 @@ export class RootDirectories {
     readonly data: {
       filesystem: FilesystemIdentity;
       pipeRegistry?: PipePublicationRegistryHandle;
+      ttyTable?: { readonly buffer: SharedArrayBuffer };
     };
   } {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
@@ -349,12 +354,15 @@ export class RootDirectories {
     const data = transport.data as {
       filesystem: FilesystemIdentity;
       pipeRegistry?: PipePublicationRegistryHandle;
+      ttyTable?: { readonly buffer: SharedArrayBuffer };
     };
     if (
       data.pipeRegistry &&
       !this.options.reservations.ownsBuffer("pipe-registry", data.pipeRegistry.buffer)
     )
       throw new TypeError("Root bootstrap requires a ledger-charged registry");
+    if (data.ttyTable && !this.options.reservations.ownsBuffer("control", data.ttyTable.buffer))
+      throw new TypeError("Root bootstrap requires a ledger-charged TTY table");
     return { cwd, identity, state, data };
   }
 
@@ -417,13 +425,26 @@ export class RootDirectories {
                 maximum: bytes(maximum),
               }),
           });
+      const ttyTable =
+        data.ttyTable?.buffer ??
+        this.options.reservations.buffer("control", {
+          kind: "fixed-buffer",
+          length: bytes(TTY_TABLE_BYTES),
+        });
       if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
         cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd);
       }
       if (this.host.suspended()) throw new Error("Process broker is disposed");
-      const bootstrap = { ...data, pipeRegistry: registry.handle() };
-      // An embedder's root reads its registry through `workerProcessPipeRegistry`.
-      if (guestControls) this.options.reservations.expose(bootstrap.pipeRegistry.buffer);
+      const bootstrap = {
+        ...data,
+        pipeRegistry: registry.handle(),
+        ttyTable: { buffer: ttyTable },
+      };
+      // An embedder's root reads its registry and TTY table through bootstrap helpers.
+      if (guestControls) {
+        this.options.reservations.expose(bootstrap.pipeRegistry.buffer);
+        this.options.reservations.expose(ttyTable);
+      }
       const registered = !registry.isRevoked(state.pid);
       registry.registerProcess(state.pid);
       if (!registered) registeredRegistry = registry;
@@ -439,6 +460,7 @@ export class RootDirectories {
       this.host.acquireController(state.pid);
       this.owners.terminalOutputs.register(state.pid, output);
       this.#registries.set(state.pid, registry);
+      this.#ttyTables.set(state.pid, ttyTable);
       if (descendant) this.owners.preparations.registerRoot(state.pid, descendant);
       this.#rootAdmissions.set(state.pid, ticket);
       this.#rootTickets.set(state.pid, ticket.launched());
@@ -461,7 +483,12 @@ export class RootDirectories {
     registry.registerProcess(state.pid);
     const data = transport.data;
     if (!data || typeof data !== "object") throw new TypeError("Process has no bootstrap data");
-    transport.data = { ...data, pipeRegistry: registry.handle() };
+    const ttyTable = this.#ttyTables.get(state.rootPid);
+    transport.data = {
+      ...data,
+      pipeRegistry: registry.handle(),
+      ...(ttyTable ? { ttyTable: { buffer: ttyTable } } : {}),
+    };
   }
   activateRuntime(supervisor: ProcessSupervisor, transport: WorkerProcessTransport): void {
     const state = workerProcessState(transport);

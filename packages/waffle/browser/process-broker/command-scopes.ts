@@ -19,6 +19,7 @@ import {
 import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { PipePublicationRegistry, type PipeEndpointHandle } from "../../proc/pipes.js";
+import { TTY_TABLE_BYTES } from "../../proc/tty/table.js";
 import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import type { CommandPrograms } from "../../proc/registry.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
@@ -62,8 +63,16 @@ export class CommandScopes {
           maximum: bytes(maximum),
         }),
     });
+    const ttyTable = owner.reservations.buffer("control", {
+      kind: "fixed-buffer",
+      length: bytes(TTY_TABLE_BYTES),
+    });
     initializeCommandExec(transport);
-    transport.data = { filesystem: options.filesystem, pipeRegistry: registry.handle() };
+    transport.data = {
+      filesystem: options.filesystem,
+      pipeRegistry: registry.handle(),
+      ttyTable: { buffer: ttyTable },
+    };
     (this.#roots ??= new Map()).set(transport.pid, {
       root: transport,
       programs,

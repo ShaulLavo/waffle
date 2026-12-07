@@ -17,14 +17,12 @@ import {
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_SYNC,
   SocketShutdownHow,
-  TermiosLFlag,
   pollDescriptors,
 } from "../vfs/kernel/index.js";
 import { ProcfsDriver } from "../vfs/procfs.js";
 import {
   FcntlFdCmd,
   LaneSupervisor,
-  PtyIoctlCmd,
   VfsGuestClient,
   VfsKernelDispatcher,
 } from "../vfs/transport/index.js";
@@ -46,7 +44,7 @@ async function expectErrno(promise: Promise<unknown>, errno: ErrnoCode): Promise
 async function createPhase2Harness() {
   const engine = new VfsEngine();
   const processTable = new KernelProcessTable(engine);
-  const devfs = new DevfsDriver({ hooks: processTable.createDevfsHooks() });
+  const devfs = new DevfsDriver();
   const procfs = new ProcfsDriver(processTable.createProcfsHooks());
   await mountDefaultEphemeral(engine, { devfs, procfs });
 
@@ -317,77 +315,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("K8: /dev/ptmx -> /dev/pts/<n> -> /dev/tty, termios ICANON/ECHO/ISIG, winsize, and master-close POLLHUP", async () => {
-    const h = await createPhase2Harness();
-    try {
-      const signals: { pid: number; sig: number }[] = [];
-      h.processTable.onSignalDelivered((pid, sig) => signals.push({ pid, sig }));
-
-      const shell = h.spawnLane({ pid: 300, uid: 0, gid: 0, umask: 0o022 });
-      const noTtyProc = h.spawnLane({ pid: 301, uid: 0, gid: 0, umask: 0o022 });
-
-      // Process without controlling terminal MUST fail opening /dev/tty with ENXIO!
-      await expectErrno(noTtyProc.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
-
-      // Allocate PTY via /dev/ptmx and query slave number via TIOCGPTN
-      const master = await shell.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await shell.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
-      const ptsEntries = (await shell.readdir("/dev/pts")).map((e) => dec.decode(e.name));
-      expect(ptsEntries).toContain(String(ptn));
-
-      // Opening /dev/pts/<n> on session leader acquires controlling terminal -> /dev/tty now opens it!
-      const slave = await shell.open(`/dev/pts/${ptn}`, { access: "readwrite" });
-      const ttyFd = await shell.open("/dev/tty", { access: "readwrite" });
-
-      // Test winsize ioctl (sets 40x120 and delivers SIGWINCH = 28 to foreground pgid 300)
-      await shell.ptyIoctl(master, PtyIoctlCmd.TIOCSWINSZ, 40n, 120n);
-      const ws = await shell.ptyIoctl(ttyFd, PtyIoctlCmd.TIOCGWINSZ);
-      const wv = new DataView(ws.payload.buffer, ws.payload.byteOffset, 8);
-      expect(wv.getUint32(0, true)).toBe(40);
-      expect(wv.getUint32(4, true)).toBe(120);
-      expect(signals.some((s) => s.pid === 300 && s.sig === 28)).toBe(true);
-
-      // Test canonical line editing (DEL erases 'x', CR->NL) + ECHO + ONLCR
-      await shell.write(master, enc.encode("helx\x7flo\r"));
-      const slaveIn = new Uint8Array(64);
-      const sn = await shell.read(slave, slaveIn);
-      expect(dec.decode(slaveIn.subarray(0, sn))).toBe("hello\n");
-      const echoOut = new Uint8Array(64);
-      const en = await shell.read(master, echoOut);
-      expect(dec.decode(echoOut.subarray(0, en))).toBe("helx\b \blo\r\n");
-
-      // Test ISIG: ^C from master delivers SIGINT (2) and interrupts parked slave read with EINTR!
-      const slaveLane2 = h.spawnLane({ pid: 300, uid: 0, gid: 0, umask: 0o022 });
-      const parkedRead = slaveLane2.read(slave, new Uint8Array(16));
-      await new Promise((r) => setTimeout(r, 15));
-      await shell.write(master, new Uint8Array([0x03]));
-      await expectErrno(parkedRead, Errno.EINTR);
-      expect(signals.some((s) => s.pid === 300 && s.sig === 2)).toBe(true);
-
-      // Verify TCGETS/TCSETS raw mode toggle (clearing ICANON delivers single bytes immediately)
-      const tGet = await shell.ptyIoctl(slave, PtyIoctlCmd.TCGETS);
-      const tv = new DataView(tGet.payload.buffer, tGet.payload.byteOffset, 21);
-      const curLflag = tv.getUint32(12, true);
-      tv.setUint32(12, curLflag & ~TermiosLFlag.ICANON, true);
-      await shell.ptyIoctl(slave, PtyIoctlCmd.TCSETS, 0n, 0n, tGet.payload);
-      await shell.write(master, enc.encode("Z"));
-      const rawBuf = new Uint8Array(4);
-      expect(await shell.read(ttyFd, rawBuf)).toBe(1);
-      expect(dec.decode(rawBuf.subarray(0, 1))).toBe("Z");
-
-      // Closing master triggers POLLHUP on slave & EOF (0 bytes) on read
-      await shell.closeFd(master);
-      const hupPoll = await shell.poll([{ fd: slave, events: PollEvent.POLLIN }], 100);
-      expect((hupPoll[0]!.revents & PollEvent.POLLHUP) !== 0).toBe(true);
-      expect(await shell.read(slave, new Uint8Array(8))).toBe(0);
-
-      await shell.closeFd(ttyFd);
-      await shell.closeFd(slave);
-    } finally {
-      await h.cleanup();
-    }
-  });
-
   test("K9: AF_UNIX /run/wayland-0 bind/unlink lifetime, SCM_RIGHTS ownership & unread teardown, and lost-wake-safe poll", async () => {
     const h = await createPhase2Harness();
     try {
@@ -493,20 +420,15 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("Responsiveness: runnable dispatch stays responsive while 3 threads are parked on PTY, accept, and F_SETLKW", async () => {
+  test("Responsiveness: runnable dispatch stays responsive while threads are parked on accept and F_SETLKW", async () => {
     const h = await createPhase2Harness();
     try {
       const holder = h.spawnLane({ pid: 500, uid: 0, gid: 0, umask: 0o022 });
-      const tPty = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
       const tAccept = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
       const tLock = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
       const tRunner = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
 
-      // Setup PTY, listening socket, and held POSIX lock
-      const master = await holder.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await holder.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
-      const slave = await tPty.open(`/dev/pts/${ptn}`, { access: "readwrite" });
-
+      // Setup listening socket and held POSIX lock
       const sock = await tAccept.socket();
       await tAccept.bind(sock, "/run/parked.sock");
       await tAccept.listen(sock, 4);
@@ -524,9 +446,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       });
       const lockFileWaiter = await tLock.open("/contended.lock", { access: "readwrite" });
 
-      // Park all 3 threads concurrently!
-      const ptyReadBuf = new Uint8Array(8);
-      const parkedPty = tPty.read(slave, ptyReadBuf);
+      // Park both threads concurrently!
       const parkedAccept = tAccept.accept(sock);
       const parkedLock = tLock.fcntlLock(lockFileWaiter, {
         style: "posix",
@@ -537,7 +457,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       });
       await new Promise((r) => setTimeout(r, 10));
 
-      // While all 3 threads are parked, Thread 4 (same pid 501!) runs 50 syscalls with zero blocking!
+      // While threads are parked, Thread 3 (same pid 501!) runs 50 syscalls with zero blocking!
       for (let i = 0; i < 50; i++) {
         const p = `/run/fast-${i}.txt`;
         const fd = await tRunner.open(p, {
@@ -551,11 +471,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
         await tRunner.unlink(p);
       }
 
-      // Now unblock all 3 parked threads cleanly and verify each completes truthfully!
-      await holder.write(master, enc.encode("wake\n"));
-      expect(await parkedPty).toBe(5);
-      expect(dec.decode(ptyReadBuf.subarray(0, 5))).toBe("wake\n");
-
+      // Now unblock parked threads cleanly and verify each completes truthfully!
       const connector = await holder.socket();
       await holder.connect(connector, "/run/parked.sock");
       const accepted = await parkedAccept;
@@ -567,8 +483,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
 
       await tLock.closeFd(lockFileWaiter);
       await tAccept.closeFd(sock);
-      await tPty.closeFd(slave);
-      await holder.closeFd(master);
     } finally {
       await h.cleanup();
     }
@@ -631,8 +545,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       const mid = await parkingReady;
       expect(mid.workerCwd).toBe("/worker-dir");
       expect(mid.appendShared).toBe(true);
-      expect(mid.ptyPollReady).toBe(true);
-      expect(mid.ptyText).toBe("pty-sync");
       expect(mid.sockPollReady).toBe(true);
       expect(mid.scmPayload).toBe("sync-scm");
       expect(mid.sharedText).toBe("main-wrote-this");
@@ -714,20 +626,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await new Promise((r) => setTimeout(r, 10));
       await proc.closeFd(srv);
       await expectErrno(acceptP, Errno.EBADF);
-
-      // 5. Closing all PTY slaves reports POLLHUP on master and master read() returns 0 (EOF) after drain
-      const master = await proc.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await proc.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
-      const slave = await proc.open(`/dev/pts/${ptn}`, { access: "readwrite" });
-      await proc.write(slave, enc.encode("bye"));
-      await proc.closeFd(slave);
-      const polled = await proc.poll([{ fd: master, events: PollEvent.POLLIN }], 50);
-      expect(polled[0]!.revents & PollEvent.POLLHUP).toBe(PollEvent.POLLHUP);
-      const mbuf = new Uint8Array(16);
-      expect(await proc.read(master, mbuf)).toBe(3);
-      expect(dec.decode(mbuf.subarray(0, 3))).toBe("bye");
-      expect(await proc.read(master, mbuf)).toBe(0);
-      await proc.closeFd(master);
     } finally {
       await h.cleanup();
     }
@@ -793,19 +691,8 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       expect((childFl & STATUS_FLAG_NONBLOCK) !== 0).toBe(true);
       expect((childFl & STATUS_FLAG_APPEND) !== 0).toBe(true);
 
-      // Shared PTY over fork: closing parent's copy MUST NOT close child's live PTY endpoint!
-      const master = await p1.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await p1.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
-      const slave = await p1.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
       await h.processTable.forkProcess(810, 812);
-      const ptyChild = h.spawnLane({ pid: 812, uid: 0, gid: 0, umask: 0o022 });
-      await p1.closeFd(slave);
-      await ptyChild.write(slave, enc.encode("still-open"));
-      const mb = new Uint8Array(16);
-      expect(await p1.read(master, mb)).toBe(10);
-      expect(dec.decode(mb.subarray(0, 10))).toBe("still-open");
-      await ptyChild.closeFd(slave);
-      await p1.closeFd(master);
+      const exitChild = h.spawnLane({ pid: 812, uid: 0, gid: 0, umask: 0o022 });
 
       // Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
       // child's shared copy MUST NOT release a fresh POSIX lock acquired by parent after closing!
@@ -842,7 +729,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
 
       // Direct exitProcess() retires attached lanes cleanly (caller wakes with OWNER_LOST, never hangs!)
       await h.processTable.exitProcess(812);
-      await expect(ptyChild.getcwd()).rejects.toThrow();
+      await expect(exitChild.getcwd()).rejects.toThrow();
     } finally {
       await h.cleanup();
     }
@@ -961,51 +848,9 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
     }
   });
 
-  test("canonical PTY line/EOF ordering & backpressure, session-owned ctty/HUP, and poll error cleanup", async () => {
+  test("poll error cleanup", async () => {
     const h = await createPhase2Harness();
     try {
-      const leader = h.spawnLane({ pid: 840, uid: 0, gid: 0, umask: 0o022 });
-      const foreign = h.spawnLane({ pid: 841, uid: 0, gid: 0, umask: 0o022 });
-      const master = await leader.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await leader.ptyIoctl(master, PtyIoctlCmd.TIOCGPTN)).res);
-
-      // TIOCSCTTY rejects master FD (EINVAL), succeeds on slave for session leader, rejects foreign session (EPERM)
-      await expectErrno(leader.ptyIoctl(master, PtyIoctlCmd.TIOCSCTTY), Errno.EINVAL);
-      const slave = await leader.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
-      await leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSCTTY);
-      const foreignSlave = await foreign.open(`/dev/pts/${ptn}`, {
-        access: "readwrite",
-        noctty: true,
-      });
-      await expectErrno(foreign.ptyIoctl(foreignSlave, PtyIoctlCmd.TIOCSCTTY), Errno.EPERM);
-      // TIOCSPGRP rejects a pgid not belonging to the terminal's session!
-      await expectErrno(leader.ptyIoctl(slave, PtyIoctlCmd.TIOCSPGRP, 841n), Errno.EPERM);
-
-      // Canonical PTY preserves per-line boundaries AND ordered VEOF between lines!
-      await leader.write(master, enc.encode("line1\n\x04line2\n"));
-      const buf = new Uint8Array(64);
-      const n1 = await leader.read(slave, buf);
-      expect(dec.decode(buf.subarray(0, n1))).toBe("line1\n");
-      expect(await leader.read(slave, buf)).toBe(0); // Ordered VEOF between line1 and line2!
-      const n2 = await leader.read(slave, buf);
-      expect(dec.decode(buf.subarray(0, n2))).toBe("line2\n");
-
-      // Reaching MAX_CANON does NOT prematurely flush before '\n' and preserves terminating '\n'!
-      await leader.write(master, new Uint8Array(4100).fill(0x61)); // 'a' * 4100 (no newline yet)
-      await leader.fcntlFd(slave, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
-      await expectErrno(leader.read(slave, buf), Errno.EAGAIN);
-      await leader.write(master, enc.encode("\n"));
-      const bigBuf = new Uint8Array(4096);
-      const nBig = await leader.read(slave, bigBuf);
-      expect(nBig).toBe(4096);
-      expect(bigBuf[4095]).toBe(0x0a);
-
-      // Closing master clears cttyPtyId -> /dev/tty returns ENXIO!
-      await leader.closeFd(master);
-      await expectErrno(leader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
-      await leader.closeFd(slave);
-      await foreign.closeFd(foreignSlave);
-
       // pollDescriptors cleans up subscriptions if readiness() throws!
       let unsubscribed = false;
       await expect(
@@ -1102,65 +947,6 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K9)", () => {
       await pOther.closeFd(srvFd);
       expect(srvOfd.isClosed).toBe(true);
       expect(victimOfd.isClosed).toBe(true);
-
-      // Switching off ICANON at full item cap (4096) never strands bytes or grows queue past cap!
-      const mFd = await pOther.open("/dev/ptmx", { access: "readwrite" });
-      const ptn = Number((await pOther.ptyIoctl(mFd, PtyIoctlCmd.TIOCGPTN)).res);
-      const sFd = await pOther.open(`/dev/pts/${ptn}`, { access: "readwrite", noctty: true });
-      const pair = h.processTable.ptyManager.getPair(ptn)!;
-      for (let i = 0; i < 4095; i++) {
-        pair.writeFromMaster(new Uint8Array([0x0a]));
-      }
-      expect(pair.writeFromMaster(enc.encode("tail"))).toBe(4);
-      // Queue at 4095 items + pending "tail" in canonLine; adding 1 more newline hits 4096 items cleanly
-      // First toggle ICANON off -> flushes "tail" into queue without exceeding cap
-      const curTerm = pair.getTermios();
-      pair.setTermios({ lflag: curTerm.lflag & ~TermiosLFlag.ICANON });
-      // Re-enabling ICANON at full 4096 items refuses additional canonical writes (no cap bypass!)
-      pair.setTermios({ lflag: curTerm.lflag | TermiosLFlag.ICANON });
-      expect(pair.writeFromMaster(enc.encode("x"))).toBe(0);
-      pair.setTermios({ lflag: curTerm.lflag & ~TermiosLFlag.ICANON });
-      const drainBuf = new Uint8Array(8192);
-      let drained = "";
-      for (;;) {
-        const n = pair.readFromSlave(drainBuf);
-        if (n === undefined || n === 0) break;
-        drained += dec.decode(drainBuf.subarray(0, n));
-      }
-      expect(drained.endsWith("tail")).toBe(true);
-      await pOther.closeFd(sFd);
-      await pOther.closeFd(mFd);
-
-      // Existing child resolves session ctty, AND exiting whole session clears ctty before PID/SID reuse!
-      const leader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
-      h.processTable.createProcess({ pid: 911, ppid: 910, pgid: 910, sid: 910 });
-      const child = h.spawnLane({ pid: 911, uid: 0, gid: 0, umask: 0o022 });
-      const holder = h.spawnLane({ pid: 912, uid: 0, gid: 0, umask: 0o022 });
-      const lm = await holder.open("/dev/ptmx", { access: "readwrite" });
-      const lPtn = Number((await holder.ptyIoctl(lm, PtyIoctlCmd.TIOCGPTN)).res);
-      const ls = await leader.open(`/dev/pts/${lPtn}`, { access: "readwrite", noctty: true });
-      await leader.ptyIoctl(ls, PtyIoctlCmd.TIOCSCTTY);
-      const childTty = await child.open("/dev/tty", { access: "readwrite" });
-      expect(Number((await child.ptyIoctl(childTty, PtyIoctlCmd.TIOCGPGRP)).res)).toBe(910);
-      await child.closeFd(childTty);
-      await leader.closeFd(ls);
-      // Leader exits while child 911 is still alive -> leader's PID 910 stays reserved (EEXIST)!
-      await h.processTable.exitProcess(910);
-      expect(() =>
-        h.processTable.createProcess({
-          pid: 910,
-          caller: { pid: 910, uid: 0, gid: 0, umask: 0o022 },
-        }),
-      ).toThrow(VfsErrnoError);
-      // Child exits too -> session ctty clears AND PID 910 can be reused cleanly with ENXIO on /dev/tty!
-      await h.processTable.exitProcess(911);
-      h.processTable.createProcess({
-        pid: 910,
-        caller: { pid: 910, uid: 0, gid: 0, umask: 0o022 },
-      });
-      const reusedLeader = h.spawnLane({ pid: 910, uid: 0, gid: 0, umask: 0o022 });
-      await expectErrno(reusedLeader.open("/dev/tty", { access: "readwrite" }), Errno.ENXIO);
-      await holder.closeFd(lm);
 
       // Throwing subscribe() AND sync-notifying subscribe() clean up every subscription!
       let firstCleaned = false;
