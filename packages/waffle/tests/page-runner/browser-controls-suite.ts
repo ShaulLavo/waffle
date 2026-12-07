@@ -137,10 +137,15 @@ async function storageControl(
   const page = await fixtureBundle("storage-control-page.ts", {
     PAGE_RUNNER_STORAGE_FAILURE: String(failed),
   });
-  const fixture = serveCollector(collector, {
-    "/page.js": page,
-    "/control-worker.js": await browserBundle(join(import.meta.dir, "storage-control-worker.ts")),
-  });
+  const fixture = serveCollector(
+    collector,
+    {
+      "/page.js": page,
+      "/control-worker.js": await browserBundle(join(import.meta.dir, "storage-control-worker.ts")),
+    },
+    undefined,
+    0,
+  );
   const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"));
   const driver = new PlaywrightDriver(engine, scratch);
   await withStorageCleanup(
@@ -200,12 +205,17 @@ async function malformedAllocationControl(
   const run = crypto.randomUUID(),
     id = "opfs: ownership";
   const collector = new Collector(run, [id], [id], storagePolicy);
-  const fixture = serveCollector(collector, {
-    "/page.js": "",
-    "/cleanup.js": await browserBundle(
-      join(import.meta.dir, "../../testing/page-runner/storage-cleanup.ts"),
-    ),
-  });
+  const fixture = serveCollector(
+    collector,
+    {
+      "/page.js": "",
+      "/cleanup.js": await browserBundle(
+        join(import.meta.dir, "../../testing/page-runner/storage-cleanup.ts"),
+      ),
+    },
+    undefined,
+    0,
+  );
   const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"));
   const driver = new PlaywrightDriver(engine, scratch);
   const logical = `bun-wasm-opfs-test-${run}-foreign`;
