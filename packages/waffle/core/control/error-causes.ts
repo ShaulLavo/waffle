@@ -65,6 +65,10 @@ function appendCauses(error: unknown, depth: number, listing: Listing): void {
 function appendMembers(members: unknown, prefix: string, depth: number, listing: Listing): void {
   const length = read(() => (Array.isArray(members) ? members.length : 0));
   if (typeof length !== "number") return;
+  if (depth > MAX_DEPTH) {
+    listing.omitted += length;
+    return;
+  }
   for (let index = 0; index < length; index++) {
     if (listing.lines.length >= MAX_ENTRIES) {
       listing.omitted += length - index;
@@ -140,7 +144,7 @@ const USERINFO = /(\/\/)[^\s/?#]*@/g;
 /**
  * Keeps a URL's scheme, host and path; credentials, query and fragment become placeholders. Works
  * one whitespace-separated token at a time, in linear time, on absolute, protocol-relative and
- * relative URLs. A fragment is redacted only in a token with a `/` or a query, so `#3` stays.
+ * relative URLs. A standalone `#...` token (like `#3`) stays untouched.
  */
 function redactUrls(text: string): string {
   return text.replace(/\S+/g, redactToken);
@@ -150,9 +154,8 @@ function redactToken(token: string): string {
   const named = token.replace(USERINFO, "$1[redacted]@");
   const hash = named.indexOf("#");
   const path = hash < 0 ? named : named.slice(0, hash);
-  const query = path.indexOf("?", 1);
-  const kept = query > 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path;
-  if (hash < 0 || hash === named.length - 1) return kept + named.slice(path.length);
-  if (!kept.includes("/") && kept === path) return kept + named.slice(path.length);
+  const query = path.indexOf("?");
+  const kept = query >= 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path;
+  if (hash <= 0 || hash === named.length - 1) return kept + named.slice(path.length);
   return `${kept}#[redacted]`;
 }

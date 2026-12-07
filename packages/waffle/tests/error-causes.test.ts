@@ -117,6 +117,9 @@ for (const [url, shown] of [
   ["/v1/stop?token=s3", "/v1/stop?[redacted]"],
   ["/v1/stop#s4", "/v1/stop#[redacted]"],
   ["stop?token=s5", "stop?[redacted]"],
+  ["?token=fixture-query", "?[redacted]"],
+  ["?token=fixture-query#frag", "?[redacted]#[redacted]"],
+  ["stop#fixture-fragment", "stop#[redacted]"],
   ["../stop?token=s6#f6", "../stop?[redacted]#[redacted]"],
   ["https://host.example/plain", "https://host.example/plain"],
   ["issue #3", "issue #3"],
@@ -164,4 +167,25 @@ test("an unreadable aggregate member is shown as such and the rest are still lis
       "  - Error: last",
     ].join("\n"),
   );
+});
+
+test("an aggregate past the depth limit counts its members without reading them", () => {
+  let reads = 0;
+  const hidden: unknown[] = Array.from({ length: 64 });
+  for (let index = 0; index < hidden.length; index++) {
+    Object.defineProperty(hidden, index, {
+      get() {
+        reads++;
+        return `member ${index}`;
+      },
+    });
+  }
+  const deepest = new AggregateError([], "depth 8");
+  Object.defineProperty(deepest, "errors", { value: hidden });
+  let chain: Error = deepest;
+  for (let level = 7; level >= 0; level--) chain = new Error(`depth ${level}`, { cause: chain });
+  const text = describeErrorCauses(chain);
+  expect(reads).toBe(0);
+  expect(text).toContain("depth 8");
+  expect(text).toContain("... at least 64 more causes or members not shown");
 });

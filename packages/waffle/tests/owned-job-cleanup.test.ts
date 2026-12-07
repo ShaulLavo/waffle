@@ -1325,3 +1325,58 @@ test("a page pump mirrors a shared ordinary disarm into the host job record", as
   expect(f.s.job(job)?.lifetimeState).toBe("disarmed");
   expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull();
 });
+test("the default browser broker console report lists a failed physical stop cause and redacts URL secrets", async () => {
+  const identities = new ProcessIdentityAllocator();
+  const registry = new ExecutableRegistry();
+  registry.register("fixture", { module, adapter: "fixture" });
+  const stopError = new Error(
+    "worker refused stop at https://agent:hunter2@stop.example/v1?token=s1#f1",
+  );
+  let child = 0;
+  const broker = new BrowserProcessBroker({
+    reservations: testReservations(),
+    identities,
+    table: new ProcessTable(identities),
+    registry,
+    filesystem: {
+      connect(): never {
+        throw new Error("unused");
+      },
+      revoke() {},
+      reap() {},
+      async quiesce() {},
+    },
+    launch: (context) => ({
+      terminate() {
+        if (context.pid === child) return Promise.reject(stopError);
+      },
+    }),
+  });
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const root = await broker.adoptRoot({ memory: [] });
+    const s = await broker.ready();
+    const owner = s.reserveSpawn(root, spec());
+    await s.start(owner);
+    child = s.reserveSpawn(owner, spec(true));
+    await s.start(child);
+    s.kill(owner, 9);
+    await turn();
+    await turn();
+    const report = spy.mock.calls.find(
+      (args) =>
+        args.length === 1 &&
+        typeof args[0] === "string" &&
+        args[0].includes("process physical retirement failed"),
+    )?.[0] as string | undefined;
+    expect(report).toBeDefined();
+    expect(report).toContain(
+      "caused by Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
+    );
+    for (const secret of ["hunter2", "token=s1", "#f1"]) expect(report).not.toContain(secret);
+  } finally {
+    await broker.dispose().catch(() => {});
+    await turn();
+    spy.mockRestore();
+  }
+});
