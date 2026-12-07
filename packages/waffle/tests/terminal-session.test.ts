@@ -15,7 +15,8 @@ import {
 } from "../proc/worker-client.js";
 import { signalPending, takeSignal } from "../proc/signals.js";
 import { PipeController } from "../proc/pipes.js";
-import { reserveOwnerChild } from "./owner-harness.js";
+import { registerTerminalSignalDelivery } from "../browser/terminal/state.js";
+import { createOwnerCommits, reserveOwnerChild } from "./owner-harness.js";
 import { poisonProcessIntrinsics, type IntrinsicsReport } from "./fixtures/process-intrinsics.js";
 import {
   createRuntimeTerminalCodec,
@@ -73,9 +74,15 @@ function readChunk(cells: Int32Array, chunk: Uint8Array, previous: number) {
 }
 function fixture(
   policyOverride?: (buffer: SharedArrayBuffer) => TerminalPolicy,
-  checks: { authority?: () => void; endpoint?: () => void } = {},
+  checks: { authority?: () => void; endpoint?: () => void; owner?: boolean } = {},
 ) {
   const root = createWorkerProcessTransport({ capacity: 64 });
+  const owner = checks.owner === false ? undefined : createOwnerCommits(root);
+  const unregisterSignals = owner
+    ? registerTerminalSignalDelivery(root, (targets, signal) => {
+        owner.signalTargets(targets, signal);
+      })
+    : undefined;
   const buffer = new SharedArrayBuffer(132 * 4),
     cells = new Int32Array(buffer);
   const policy = policyOverride ? policyOverride(buffer) : tinyPolicy(buffer);
@@ -125,6 +132,8 @@ function fixture(
     return attachTerminal({ context: structuredClone(context), process, checkActive() {}, policy });
   }
   function cleanup() {
+    unregisterSignals?.();
+    owner?.dispose();
     attachment.dispose();
     display.close("disposed");
     descriptors.dispose();
@@ -1118,7 +1127,7 @@ test("process-only output revocation does not close session, policy exception do
 });
 
 test("terminal private state never passes through guest-replaced host operations", () => {
-  const f = fixture(),
+  const f = fixture(undefined, { owner: false }),
     child = f.spawn();
   const raw = f.display.identity as unknown as { buffer: SharedArrayBuffer };
   let report: IntrinsicsReport | undefined;

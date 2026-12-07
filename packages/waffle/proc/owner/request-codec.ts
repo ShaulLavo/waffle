@@ -11,6 +11,7 @@ import {
   decodeUtf8Strict,
   encodeUtf8Prefix,
   objectDefineProperty,
+  objectFreeze,
   objectHasOwn,
   objectKeys,
   reflectGet,
@@ -72,6 +73,28 @@ export interface OwnerRequestBody {
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
   readonly stagePreopens?: readonly StagePreopenSpec[];
 }
+
+/** Wire frame version and request discriminator for an image's `OwnerRequestLane`. */
+export const REQUEST_VERSION = 1;
+export const OwnerRequestKind = objectFreeze({
+  SPAWN: 1,
+  KILL_PID: 2,
+  KILL_JOB: 3,
+} as const);
+
+/** Decoded request frame from an image's `OwnerRequestLane`. */
+export type DecodedOwnerRequest =
+  | { readonly kind: typeof OwnerRequestKind.SPAWN; readonly body: OwnerRequestBody }
+  | {
+      readonly kind: typeof OwnerRequestKind.KILL_PID;
+      readonly pid: number;
+      readonly signal: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.KILL_JOB;
+      readonly job: number;
+      readonly signal: number;
+    };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn;
@@ -609,6 +632,8 @@ function readStagePreopen(reader: Reader): StagePreopenSpec {
 
 export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SPAWN);
   const processKind = own(request, "processKind") as ProcessKind | undefined;
   const jobLifetime = own(request, "jobLifetime") as JobLifetime | undefined;
   const worker = own(request, "worker");
@@ -673,10 +698,58 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   return writer.finish();
 }
 
-/** Decode the owner's private copy. Any inconsistency is EINVAL; nothing is retained. */
-export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
+export function encodeOwnerKillPid(pid: number, signal: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.KILL_PID);
+  writer.i32(pid);
+  writer.i32(signal);
+  return writer.finish();
+}
+
+export function encodeOwnerKillJob(job: number, signal: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.KILL_JOB);
+  writer.i32(job);
+  writer.i32(signal);
+  return writer.finish();
+}
+
+/** Decode any versioned request frame from the owner's private copy. */
+export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest {
   if (typedArrayByteLength(bytes) > OWNER_BODY_MAX_BYTES) throw tooBig();
   const reader = new Reader(bytes);
+  if (reader.u8() !== REQUEST_VERSION) throw malformed();
+  const kind = reader.u8();
+  switch (kind) {
+    case OwnerRequestKind.SPAWN:
+      return { kind: OwnerRequestKind.SPAWN, body: readSpawnBody(reader) };
+    case OwnerRequestKind.KILL_PID: {
+      const pid = reader.i32();
+      const signal = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.KILL_PID, pid, signal };
+    }
+    case OwnerRequestKind.KILL_JOB: {
+      const job = reader.i32();
+      const signal = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.KILL_JOB, job, signal };
+    }
+    default:
+      throw malformed();
+  }
+}
+
+/** Decode a spawn request frame from the owner's private copy. Any inconsistency is EINVAL. */
+export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
+  const frame = decodeOwnerRequestFrame(bytes);
+  if (frame.kind !== OwnerRequestKind.SPAWN) throw malformed();
+  return frame.body;
+}
+
+function readSpawnBody(reader: Reader): OwnerRequestBody {
   const flags = reader.u32();
   if (flags & ~FLAGS) throw malformed();
   const executable = reader.string();

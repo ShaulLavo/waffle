@@ -16,6 +16,7 @@ import type {
   OwnerPageMessage,
   PipeNoticeDisposition,
 } from "../../proc/owner/service.js";
+import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
@@ -37,6 +38,20 @@ export interface ProcessOwnerChannel {
   readonly fault: SharedArrayBuffer;
   /** The image's end of its attachment port: launch attachments and pipe notices. */
   readonly attachments: MessagePort;
+}
+
+export interface OwnerSignalResult {
+  readonly found: boolean;
+  readonly delivered: boolean;
+  readonly pids: readonly number[];
+  readonly fatalPids: readonly number[];
+}
+
+export interface OwnerSignalNotice {
+  readonly root: number;
+  readonly pids: readonly number[];
+  readonly fatalPids: readonly number[];
+  readonly signal: number;
 }
 
 export interface ProcessOwnerHostOptions {
@@ -63,6 +78,8 @@ export interface ProcessOwnerHostOptions {
   retainAlias?(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean;
   reportStopFailure?(error: unknown): void;
   launch(payload: OwnerLaunchPayload): void;
+  /** Synchronous host revocation and observation for a guest lane signal request. */
+  signalNotice?(notice: OwnerSignalNotice): void;
   /** The canonical attach of a guest's pipe notice under the root it was admitted with. */
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
   /** False once the page released the root `rootPid`. */
@@ -82,6 +99,7 @@ const defaultOwnerWorker = (): Worker =>
 
 const nativeWorkerPost = globalThis.Worker?.prototype.postMessage;
 const nativePortPost = globalThis.MessagePort?.prototype.postMessage;
+const WASI_EIO = 29;
 
 interface LaunchedBacking {
   readonly aliases: readonly SharedArrayBuffer[];
@@ -188,6 +206,16 @@ export class ProcessOwnerHost {
   private readonly liveCommands = new Set<number>();
   /** Pending page host spawns by image key; rejected synchronously when they can never finish. */
   private readonly hostWaiters = new Map<number, Set<(error: unknown) => void>>();
+  /** Pending internal control requests; rejected synchronously on fault or disposal before teardown joins. */
+  private nextControlId = 1;
+  private readonly pendingExecCommits = new Map<
+    number,
+    { resolve(fatal: number): void; reject(error: unknown): void }
+  >();
+  private readonly pendingSignalRequests = new Map<
+    number,
+    { resolve(result: OwnerSignalResult): void; reject(error: unknown): void }
+  >();
   /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
   private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
@@ -314,8 +342,79 @@ export class ProcessOwnerHost {
       identity: transport.identity,
       pipeRegistry: registry,
       vfsAllocator: filesystem.allocator,
+      acknowledgeSignals: true,
     });
     return key;
+  }
+
+  /** Irrevocable exec-commit for a fenced generation on `root`. Resolves to the fatal signal, or 0. */
+  commitExec(root: number, slot: number, pid: number, generation: number): Promise<number> {
+    return this.requestControl(this.pendingExecCommits, root, (id) => ({
+      type: "exec-commit",
+      id,
+      root,
+      slot,
+      pid,
+      generation,
+    }));
+  }
+
+  /** Page PID signal delivery serialized on the owner. */
+  signalPid(root: number, pid: number, signal: number): Promise<OwnerSignalResult> {
+    return this.requestControl(this.pendingSignalRequests, root, (id) => ({
+      type: "signal-pid",
+      id,
+      root,
+      pid,
+      signal,
+    }));
+  }
+
+  /** Page job-wide signal delivery (including SIGKILL) serialized on the owner. */
+  signalJob(root: number, job: number, signal: number): Promise<OwnerSignalResult> {
+    return this.requestControl(this.pendingSignalRequests, root, (id) => ({
+      type: "signal-job",
+      id,
+      root,
+      job,
+      signal,
+    }));
+  }
+
+  /** Page captured-target signal fanout (e.g. terminal SIGWINCH) serialized on the owner. */
+  signalTargets(
+    root: number,
+    targets: readonly OwnerSignalTarget[],
+    signal: number,
+  ): Promise<OwnerSignalResult> {
+    return this.requestControl(this.pendingSignalRequests, root, (id) => ({
+      type: "signal-targets",
+      id,
+      root,
+      targets,
+      signal,
+    }));
+  }
+
+  private requestControl<T>(
+    pending: Map<number, { resolve(value: T): void; reject(error: unknown): void }>,
+    root: number,
+    build: (id: number) => OwnerControlMessage,
+  ): Promise<T> {
+    if (this.faulted) return Promise.reject(this.faulted);
+    if (this.disposed) return Promise.reject(new ProcessError(29, "process owner is disposed"));
+    if (!this.ownerBackings.has(root))
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
+    const id = this.nextControlId++;
+    const deferred = Promise.withResolvers<T>();
+    pending.set(id, { resolve: deferred.resolve, reject: deferred.reject });
+    try {
+      this.post(build(id));
+      this.start();
+    } catch (error) {
+      if (pending.delete(id)) deferred.reject(error);
+    }
+    return deferred.promise;
   }
 
   /** Resolves true when no owner image or turn still holds this root's backing. */
@@ -549,6 +648,15 @@ export class ProcessOwnerHost {
     }
   }
 
+  private rejectInternalRequests(error: unknown): void {
+    const execs = Array.from(this.pendingExecCommits.values());
+    this.pendingExecCommits.clear();
+    for (const pending of execs) pending.reject(error);
+    const signals = Array.from(this.pendingSignalRequests.values());
+    this.pendingSignalRequests.clear();
+    for (const pending of signals) pending.reject(error);
+  }
+
   /** The page's own termination of the owner is a fault like any other. */
   terminate(reason: unknown = new ProcessOwnerFault("process owner was terminated")): void {
     this.enterFault(reason);
@@ -563,6 +671,7 @@ export class ProcessOwnerHost {
     const error = new ProcessError(29, "process owner is disposed");
     this.releaseJoins(error);
     this.rejectHostWaiters(error);
+    this.rejectInternalRequests(error);
     this.closePageAttachmentPorts();
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
     // lane to the kernel Worker's stop.
@@ -805,6 +914,20 @@ export class ProcessOwnerHost {
     }
     if (message.type === "image") this.dropImageBacking(message.key);
     if (message.type === "pipe-register") this.dropOwnerPipe(message.root, message.pipe.id);
+    if (message.type === "exec-commit") {
+      const pending = this.pendingExecCommits.get(message.id);
+      this.pendingExecCommits.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "exec-commit was not sent"));
+    }
+    if (
+      message.type === "signal-pid" ||
+      message.type === "signal-job" ||
+      message.type === "signal-targets"
+    ) {
+      const pending = this.pendingSignalRequests.get(message.id);
+      this.pendingSignalRequests.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "signal request was not sent"));
+    }
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
     for (const item of transfer) if (item instanceof MessagePort) item.close();
@@ -969,7 +1092,64 @@ export class ProcessOwnerHost {
         if (this.faulted || this.disposed) return;
         this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
         return;
+      case "exec-committed":
+        this.settleExecCommit(message);
+        return;
+      case "signal-result":
+        this.settleSignalResult(message);
+        return;
+      case "signal-notice":
+        this.handleSignalNotice(message);
+        return;
     }
+  }
+
+  private settleExecCommit(message: Extract<OwnerPageMessage, { type: "exec-committed" }>): void {
+    const pending = this.pendingExecCommits.get(message.id);
+    if (!pending) return;
+    this.pendingExecCommits.delete(message.id);
+    if (message.ok) pending.resolve(message.fatal);
+    else pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, "exec-commit failed"));
+  }
+
+  private settleSignalResult(message: Extract<OwnerPageMessage, { type: "signal-result" }>): void {
+    const pending = this.pendingSignalRequests.get(message.id);
+    if (!pending) return;
+    this.pendingSignalRequests.delete(message.id);
+    if (message.ok) {
+      pending.resolve({
+        found: message.found,
+        delivered: message.delivered,
+        pids: message.pids,
+        fatalPids: message.fatalPids,
+      });
+      return;
+    }
+    pending.reject(new ProcessError(message.errno ?? ProcessErrno.INVAL, "signal delivery failed"));
+  }
+
+  private handleSignalNotice(message: Extract<OwnerPageMessage, { type: "signal-notice" }>): void {
+    if (this.faulted || this.disposed) return;
+    let ok = true;
+    let errno: number | undefined;
+    try {
+      this.options.signalNotice?.({
+        root: message.root,
+        pids: message.pids,
+        fatalPids: message.fatalPids,
+        signal: message.signal,
+      });
+    } catch (error) {
+      ok = false;
+      errno = error instanceof ProcessError ? error.errno : WASI_EIO;
+      this.options.report(error);
+    }
+    if (message.ack === undefined || this.faulted || this.disposed) return;
+    this.postQuietly(
+      ok
+        ? { type: "signal-ack", id: message.ack, ok: true }
+        : { type: "signal-ack", id: message.ack, ok: false, errno: errno ?? WASI_EIO },
+    );
   }
 
   private retainInheritedBacking(payload: OwnerLaunchPayload): void {
@@ -1007,8 +1187,9 @@ export class ProcessOwnerHost {
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);
-    // Fail every host spawn at once, before any teardown can join one of them.
+    // Fail every internal owner request at once, before any teardown can join a command or handle.
     this.rejectHostWaiters(error);
+    this.rejectInternalRequests(error);
     this.closePageAttachmentPorts();
     const fence = this.fenceAuthorityLane();
     void fence.catch(() => {});
@@ -1022,7 +1203,11 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
   if (
     message.type === "image" ||
     message.type === "pipe-register" ||
-    message.type === "pipe-retire"
+    message.type === "pipe-retire" ||
+    message.type === "exec-commit" ||
+    message.type === "signal-pid" ||
+    message.type === "signal-job" ||
+    message.type === "signal-targets"
   )
     return message.root === root;
   return false;

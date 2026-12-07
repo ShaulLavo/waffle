@@ -93,22 +93,21 @@ function definition(name: string) {
 
 // Test-only scheduling hooks keep the real context and genuine runtime grant. No send callback
 // is supplied to the production adapter, and no host or raw supervisor signal is used.
-function intercept(name: string, before: (context: HostCommandContext) => void) {
+function intercept(name: string, before: (context: HostCommandContext) => void | Promise<void>) {
   const def = definition(name);
   const load = def.load;
   const spy = spyOn(def, "load").mockImplementation(async () => {
     const command = await load();
-    return (context) =>
-      command({
+    return async (context) => {
+      const rows = context.processes.snapshot();
+      await before(context);
+      return command({
         ...context,
         processes: {
-          snapshot: () => {
-            const rows = context.processes.snapshot();
-            before(context);
-            return rows;
-          },
+          snapshot: () => rows,
         },
       });
+    };
   });
   cleanup.push(() => {
     spy.mockRestore();
@@ -218,9 +217,9 @@ test("no match and unsupported signal zero do not signal an owned target", async
 
 test("a stale selected target is missing, not a successful planned send", async () => {
   let sends = 0;
-  intercept("pkill", (context) => {
+  intercept("pkill", async (context) => {
     const row = context.processes.snapshot().find((row) => row.executable === "/fixture");
-    expect(context.signals!.send(row!.pid, 15)).toBe("sent");
+    expect(await context.signals!.send(row!.pid, 15)).toBe("sent");
     sends++;
   });
   const { owner, shell } = await setup(true);
@@ -234,9 +233,9 @@ test("a stale selected target is missing, not a successful planned send", async 
 });
 
 test("partial delivery succeeds only after a real send and preserves stale-target diagnostics", async () => {
-  intercept("pkill", (context) => {
+  intercept("pkill", async (context) => {
     const row = context.processes.snapshot().find((row) => row.executable === "/fixture-old");
-    expect(context.signals!.send(row!.pid, 15)).toBe("sent");
+    expect(await context.signals!.send(row!.pid, 15)).toBe("sent");
   });
   const { owner, shell } = await setup(true);
   const stale = await target(owner, shell, "/fixture-old");
@@ -394,10 +393,10 @@ test("a real grant denies foreign roots and the controller root, then is revoked
   let foreignPid = 0;
   let rootPid = 0;
   let captured: HostCommandContext | undefined;
-  intercept("pkill", (context) => {
+  intercept("pkill", async (context) => {
     captured = context;
-    expect(context.signals!.send(foreignPid, 15)).toBe("denied");
-    expect(context.signals!.send(rootPid, 15)).toBe("denied");
+    expect(await context.signals!.send(foreignPid, 15)).toBe("denied");
+    expect(await context.signals!.send(rootPid, 15)).toBe("denied");
   });
   const { owner, shell } = await setup(true);
   rootPid = shell.root;
@@ -408,7 +407,7 @@ test("a real grant denies foreign roots and the controller root, then is revoked
   expect((await run(shell, "pkill", ["-x", "own-fixture"])).result).toMatchObject({ code: 0 });
   expect(shell.supervisor.get(foreignPid)?.result).toBeNull();
   expect(shell.supervisor.get(shell.root)?.result).toBeNull();
-  expect(captured!.signals!.send(foreignPid, 15)).toBe("revoked");
+  expect(await captured!.signals!.send(foreignPid, 15)).toBe("revoked");
   own.physical.resolve();
   await own.collect();
 });
@@ -420,29 +419,25 @@ test("abort during a failed-send diagnostic never signals the next selected targ
   const load = def.load;
   const spy = spyOn(def, "load").mockImplementation(async () => {
     const command = await load();
-    return (context) =>
-      command(
-        context.request.argv[1] !== "^fixture-"
-          ? context
-          : {
-              ...context,
-              processes: {
-                snapshot: () => {
-                  const rows = context.processes.snapshot();
-                  const stale = rows.find((row) => row.executable === "/fixture-old");
-                  expect(context.signals!.send(stale!.pid, 15)).toBe("sent");
-                  return rows;
-                },
-              },
-              stderr: {
-                write: async (bytes) => {
-                  blocked.resolve();
-                  await physical.promise;
-                  await context.stderr.write(bytes);
-                },
-              },
-            },
-      );
+    return async (context) => {
+      if (context.request.argv[1] !== "^fixture-") return command(context);
+      const rows = context.processes.snapshot();
+      const stale = rows.find((row) => row.executable === "/fixture-old");
+      expect(await context.signals!.send(stale!.pid, 15)).toBe("sent");
+      return command({
+        ...context,
+        processes: {
+          snapshot: () => rows,
+        },
+        stderr: {
+          write: async (bytes) => {
+            blocked.resolve();
+            await physical.promise;
+            await context.stderr.write(bytes);
+          },
+        },
+      });
+    };
   });
   cleanup.push(() => {
     spy.mockRestore();

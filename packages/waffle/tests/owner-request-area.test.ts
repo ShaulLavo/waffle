@@ -25,8 +25,13 @@ import {
 } from "../proc/owner/lane.ts";
 import {
   decodeOwnerRequest,
+  decodeOwnerRequestFrame,
+  encodeOwnerKillJob,
+  encodeOwnerKillPid,
   encodeOwnerRequest,
   KNOWN_RIGHTS,
+  OwnerRequestKind,
+  REQUEST_VERSION,
   type OwnerRequestBody,
 } from "../proc/owner/request-codec.ts";
 import { ProcessErrno } from "../proc/types.ts";
@@ -241,8 +246,8 @@ describe("owner request codec", () => {
   test("a lone surrogate is refused at encode, ill-formed UTF-8 at decode", () => {
     expect(errno(() => encodeOwnerRequest(body({ argv: ["\ud800"] })))).toBe(ProcessErrno.INVAL);
     const bytes = encodeOwnerRequest(body({ executable: "ab" }));
-    // The executable's bytes follow the flags word and its length.
-    bytes[8] = 0xff;
+    // The executable's bytes follow the 2-byte frame header, the flags word and its length.
+    bytes[10] = 0xff;
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
 
@@ -260,6 +265,56 @@ describe("owner request codec", () => {
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
 
+  test("frame header carries REQUEST_VERSION and OwnerRequestKind for SPAWN, KILL_PID, and KILL_JOB", () => {
+    expect(REQUEST_VERSION).toBe(1);
+    expect(Object.isFrozen(OwnerRequestKind)).toBe(true);
+    expect(Object.keys(OwnerRequestKind)).toEqual(["SPAWN", "KILL_PID", "KILL_JOB"]);
+
+    const spawnBytes = encodeOwnerRequest(body());
+    expect(spawnBytes[0]).toBe(REQUEST_VERSION);
+    expect(spawnBytes[1]).toBe(OwnerRequestKind.SPAWN);
+    expect(decodeOwnerRequestFrame(spawnBytes)).toEqual({
+      kind: OwnerRequestKind.SPAWN,
+      body: body(),
+    });
+
+    const killPidBytes = encodeOwnerKillPid(42, 15);
+    expect(killPidBytes[0]).toBe(REQUEST_VERSION);
+    expect(killPidBytes[1]).toBe(OwnerRequestKind.KILL_PID);
+    expect(decodeOwnerRequestFrame(killPidBytes)).toEqual({
+      kind: OwnerRequestKind.KILL_PID,
+      pid: 42,
+      signal: 15,
+    });
+    expect(errno(() => decodeOwnerRequest(killPidBytes))).toBe(ProcessErrno.INVAL);
+
+    const killJobBytes = encodeOwnerKillJob(7, 9);
+    expect(killJobBytes[0]).toBe(REQUEST_VERSION);
+    expect(killJobBytes[1]).toBe(OwnerRequestKind.KILL_JOB);
+    expect(decodeOwnerRequestFrame(killJobBytes)).toEqual({
+      kind: OwnerRequestKind.KILL_JOB,
+      job: 7,
+      signal: 9,
+    });
+
+    // Unknown version or unknown kind is refused.
+    const badVersion = killPidBytes.slice();
+    badVersion[0] = REQUEST_VERSION + 1;
+    expect(errno(() => decodeOwnerRequestFrame(badVersion))).toBe(ProcessErrno.INVAL);
+
+    const badKind = killPidBytes.slice();
+    badKind[1] = 99;
+    expect(errno(() => decodeOwnerRequestFrame(badKind))).toBe(ProcessErrno.INVAL);
+
+    // Truncated or trailing bytes on kill frames are refused.
+    expect(errno(() => decodeOwnerRequestFrame(killPidBytes.slice(0, -1)))).toBe(
+      ProcessErrno.INVAL,
+    );
+    const trailing = new Uint8Array(killJobBytes.byteLength + 1);
+    trailing.set(killJobBytes);
+    expect(errno(() => decodeOwnerRequestFrame(trailing))).toBe(ProcessErrno.INVAL);
+  });
+
   test("malformed counts, truncation and trailing bytes are EINVAL", () => {
     const bytes = encodeOwnerRequest(body());
     for (let length = 0; length < bytes.byteLength; length++)
@@ -268,8 +323,8 @@ describe("owner request codec", () => {
     trailing.set(bytes);
     expect(errno(() => decodeOwnerRequest(trailing))).toBe(ProcessErrno.INVAL);
     const huge = bytes.slice();
-    // argv's count follows the flags word and the executable string.
-    new DataView(huge.buffer).setUint32(4 + 4 + 7, 0xffff_ffff, true);
+    // argv's count follows the 2-byte frame header, the flags word and the executable string.
+    new DataView(huge.buffer).setUint32(2 + 4 + 4 + 7, 0xffff_ffff, true);
     expect(errno(() => decodeOwnerRequest(huge))).toBe(ProcessErrno.INVAL);
   });
 

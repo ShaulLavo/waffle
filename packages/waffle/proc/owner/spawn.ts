@@ -107,6 +107,8 @@ export interface OwnerRoot {
   readonly pipeDirectory: OwnerPipeDirectory;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
+  /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
+  readonly acknowledgeSignals?: boolean;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */

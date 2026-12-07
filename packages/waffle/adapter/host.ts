@@ -67,10 +67,8 @@ export {
   type DescriptorBinding,
 } from "../proc/types.js";
 export {
-  requestSignal,
   SIGNAL_PENDING,
   createSignalState,
-  publishSignal,
   setSignalDisposition,
   signalDisposition,
   signalPending,

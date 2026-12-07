@@ -32,9 +32,10 @@ export function captureSignalPolicy(controller: ProcessController): SignalPolicy
 
 interface CommandLaunchHost {
   suspended(): boolean;
+  faulted(): boolean;
   transportFor(pid: number): WorkerProcessTransport | undefined;
   controllerFor(pid: number): ProcessController | undefined;
-  signal(pid: number, signal: number, target: ProcessRecord): void;
+  signal(pid: number, signal: number, target: ProcessRecord): Promise<boolean>;
 }
 
 export class CommandLaunch {
@@ -138,6 +139,7 @@ export class CommandLaunch {
       return null;
     const live = () =>
       !this.host.suspended() &&
+      !this.host.faulted() &&
       !holder.revoked &&
       !anchor.revoked &&
       !definition.admission?.aborted &&
@@ -148,13 +150,21 @@ export class CommandLaunch {
       !readOutcome(holder.outcome) &&
       !readOutcome(anchor.outcome);
     return Object.freeze({
-      send: (pid: number, signal: number) => {
+      send: async (pid: number, signal: number) => {
         const sig = checkedSignal(signal);
         if (!live()) return "revoked";
         const target = this.options.table.get(pid);
         if (!target || target.revoked || readOutcome(target.outcome)) return "missing";
         if (target.rootPid !== anchor.pid || target === anchor) return "denied";
-        this.host.signal(pid, sig, target);
+        let delivered: boolean;
+        try {
+          delivered = await this.host.signal(pid, sig, target);
+        } catch (error) {
+          if (!live()) return "revoked";
+          if (error instanceof ProcessError && error.errno === ProcessErrno.SRCH) return "missing";
+          throw error;
+        }
+        if (!delivered) return live() ? "missing" : "revoked";
         return "sent";
       },
     });
