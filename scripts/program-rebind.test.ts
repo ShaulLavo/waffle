@@ -12,6 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -471,10 +472,12 @@ function assertPayloadsPreserved(
   }
 }
 
-afterEach(() => {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
+afterEach(async () => {
+  const dir = scratch;
   scratch = "";
-});
+  if (!dir) return;
+  await rm(dir, { recursive: true, force: true });
+}, 60_000);
 
 describe("program peer rebind", () => {
   test("rebinds with distinct historical checker and matching acceptance roots", async () => {
