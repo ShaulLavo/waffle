@@ -74,14 +74,39 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
   let backend: RuntimeTerminalBackend | undefined;
   let preOpenBytes = 0;
   const preOpenChunks: Uint8Array[] = [];
-  const closedSignal = Promise.withResolvers<undefined>();
-  const cancelSignal = Promise.withResolvers<undefined>();
+  const closeWaiters = new Set<() => void>();
+  const cancelWaiters = new Set<() => void>();
+
+  const drainWaiters = (waiters: Set<() => void>): void => {
+    if (waiters.size === 0) return;
+    const list = Array.from(waiters);
+    waiters.clear();
+    for (const wake of list) wake();
+  };
 
   const onDispose = (): void => {
-    closedSignal.resolve(undefined);
+    drainWaiters(closeWaiters);
   };
-  if (init.disposeSignal?.aborted) closedSignal.resolve(undefined);
-  else init.disposeSignal?.addEventListener("abort", onDispose, { once: true });
+  if (!init.disposeSignal?.aborted) {
+    init.disposeSignal?.addEventListener("abort", onDispose, { once: true });
+  }
+
+  const waitBackend = async (alsoCancel: boolean): Promise<RuntimeTerminalBackend | undefined> => {
+    if (backend) return backend;
+    if (closed || init.runtime.disposed || (alsoCancel && outputCancelled)) return undefined;
+    let wake!: () => void;
+    const interrupt = new Promise<undefined>((resolve) => {
+      wake = () => resolve(undefined);
+    });
+    closeWaiters.add(wake);
+    if (alsoCancel) cancelWaiters.add(wake);
+    try {
+      return await Promise.race([backendPromise, interrupt]);
+    } finally {
+      closeWaiters.delete(wake);
+      if (alsoCancel) cancelWaiters.delete(wake);
+    }
+  };
 
   const drainPreOpen = (): readonly Uint8Array[] => {
     const drained = preOpenChunks.splice(0, preOpenChunks.length);
@@ -124,27 +149,29 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
           controller.close();
           return;
         }
-        let loaded: RuntimeTerminalBackend | undefined;
-        try {
-          loaded = await Promise.race([backendPromise, closedSignal.promise, cancelSignal.promise]);
-        } catch (error) {
+        let loaded = backend;
+        if (!loaded) {
+          try {
+            loaded = await waitBackend(true);
+          } catch (error) {
+            if (outputCancelled) return;
+            if (closed || init.runtime.disposed) {
+              controller.close();
+              return;
+            }
+            throw error;
+          }
           if (outputCancelled) return;
-          if (closed || init.runtime.disposed) {
+          if (!loaded || closed || init.runtime.disposed) {
             controller.close();
             return;
           }
-          throw error;
-        }
-        if (outputCancelled) return;
-        if (!loaded || closed || init.runtime.disposed) {
-          controller.close();
-          return;
         }
         await loaded.pullOutput(controller);
       },
       cancel() {
         outputCancelled = true;
-        cancelSignal.resolve(undefined);
+        drainWaiters(cancelWaiters);
         backend?.cancelOutput();
       },
     },
@@ -169,7 +196,7 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
       assertOpen();
       if (backend) return backend.writable();
       if (preOpenBytes < PRE_OPEN_INGRESS_CAP) return;
-      const loaded = await Promise.race([backendPromise, closedSignal.promise]);
+      const loaded = await waitBackend(false);
       assertOpen();
       return loaded!.writable();
     },
@@ -188,7 +215,8 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
       preOpenChunks.length = 0;
       preOpenBytes = 0;
       init.disposeSignal?.removeEventListener("abort", onDispose);
-      closedSignal.resolve(undefined);
+      drainWaiters(closeWaiters);
+      drainWaiters(cancelWaiters);
       backend?.close();
     },
   };
@@ -198,7 +226,7 @@ export function createRuntimeTerminalShell(init: RuntimeTerminalShellInit): Runt
     isClosed: () => closed || init.runtime.disposed,
     async acquireLease() {
       assertOpen();
-      const loaded = await Promise.race([backendPromise, closedSignal.promise]);
+      const loaded = await waitBackend(false);
       assertOpen();
       return loaded!.acquireLease();
     },

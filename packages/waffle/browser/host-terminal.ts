@@ -48,8 +48,8 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
   private inFlightWriteBytes = 0;
   private outputCancelled = false;
   private activeReadCancel?: () => void;
-  private readonly closedSignal = Promise.withResolvers<undefined>();
-  private readonly outputCancelSignal = Promise.withResolvers<undefined>();
+  private readonly closeWaiters = new Set<() => void>();
+  private readonly cancelWaiters = new Set<() => void>();
   private readonly writableWaiters = new Set<() => void>();
   private readonly preOpenChunks: Uint8Array[] = [];
   private preOpenBytes = 0;
@@ -68,7 +68,6 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     this.disposeSignal = commandDisposalSignal(runtime);
     if (this.disposeSignal.aborted) {
       this.closed = true;
-      this.closedSignal.resolve(undefined);
     } else {
       this.disposeSignal.addEventListener("abort", this.onRuntimeDispose, { once: true });
     }
@@ -81,9 +80,41 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     void this.openPromise.catch(() => {});
   }
 
+  private drainWaiters(waiters: Set<() => void>): void {
+    if (waiters.size === 0) return;
+    const list = Array.from(waiters);
+    waiters.clear();
+    for (const wake of list) wake();
+  }
+
+  private async racePending<T>(
+    promise: Promise<T>,
+    includeCancel: boolean,
+  ): Promise<T | undefined> {
+    if (this.isClosedOrDisposed() || (includeCancel && this.outputCancelled)) return undefined;
+    let wake!: () => void;
+    const interrupt = new Promise<undefined>((resolve) => {
+      wake = () => resolve(undefined);
+    });
+    this.closeWaiters.add(wake);
+    if (includeCancel) this.cancelWaiters.add(wake);
+    try {
+      return await Promise.race([promise, interrupt]);
+    } finally {
+      this.closeWaiters.delete(wake);
+      if (includeCancel) this.cancelWaiters.delete(wake);
+    }
+  }
+
+  private async waitOpen(includeCancel: boolean): Promise<OpenedHostTty | undefined> {
+    if (this.opened) return this.opened;
+    return this.racePending(this.openPromise, includeCancel);
+  }
+
   private readonly onRuntimeDispose = (): void => {
     this.closed = true;
-    this.closedSignal.resolve(undefined);
+    this.drainWaiters(this.closeWaiters);
+    this.drainWaiters(this.cancelWaiters);
     this.activeReadCancel?.();
     this.activeReadCancel = undefined;
     this.wakeWritableWaiters();
@@ -240,7 +271,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     if (!this.opened && !this.openError && this.preOpenBytes < TTY_MASTER_INGRESS_CAP) return;
-    const opened = await Promise.race([this.openPromise, this.closedSignal.promise]);
+    const opened = await this.waitOpen(false);
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (!opened || this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     for (;;) {
@@ -269,35 +300,29 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
       controller.close();
       return;
     }
-    let opened: OpenedHostTty | undefined;
-    try {
-      opened = await Promise.race([
-        this.openPromise,
-        this.closedSignal.promise,
-        this.outputCancelSignal.promise,
-      ]);
-    } catch {
+    let opened = this.opened;
+    if (!opened) {
+      try {
+        opened = await this.waitOpen(true);
+      } catch {
+        if (this.outputCancelled) return;
+        if (this.isClosedOrDisposed()) {
+          controller.close();
+          return;
+        }
+        throw this.openError ?? new Error("Terminal failed to open");
+      }
       if (this.outputCancelled) return;
-      if (this.isClosedOrDisposed()) {
+      if (!opened || this.isClosedOrDisposed()) {
         controller.close();
         return;
       }
-      throw this.openError ?? new Error("Terminal failed to open");
-    }
-    if (this.outputCancelled) return;
-    if (!opened || this.isClosedOrDisposed()) {
-      controller.close();
-      return;
     }
     const read = opened.broker.hostTtyRead(opened.root.pid, opened.endpointId, HOST_TTY_READ_CHUNK);
     const cancel = () => opened.broker.hostTtyReadCancel(opened.root.pid, read.id);
     this.activeReadCancel = cancel;
     try {
-      const reply = await Promise.race([
-        read.promise,
-        this.closedSignal.promise,
-        this.outputCancelSignal.promise,
-      ]);
+      const reply = await this.racePending(read.promise, true);
       if (this.outputCancelled) return;
       if (!reply || reply.eof || this.isClosedOrDisposed()) {
         controller.close();
@@ -319,7 +344,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
 
   cancelOutput(): void {
     this.outputCancelled = true;
-    this.outputCancelSignal.resolve(undefined);
+    this.drainWaiters(this.cancelWaiters);
     this.activeReadCancel?.();
     this.activeReadCancel = undefined;
   }
@@ -341,7 +366,8 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     this.preOpenChunks.length = 0;
     this.preOpenBytes = 0;
     this.disposeSignal.removeEventListener("abort", this.onRuntimeDispose);
-    this.closedSignal.resolve(undefined);
+    this.drainWaiters(this.closeWaiters);
+    this.drainWaiters(this.cancelWaiters);
     this.wakeWritableWaiters();
     if (!this.opened) return;
     if (!this.runtime.disposed) {
@@ -353,7 +379,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
   async acquireLease(): Promise<HostTerminalSpawnLease> {
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (this.isClosedOrDisposed()) throw new Error("Terminal is closed");
-    const opened = await Promise.race([this.openPromise, this.closedSignal.promise]);
+    const opened = await this.waitOpen(false);
     if (this.runtime.disposed) throw new Error("Runtime is disposed");
     if (!opened || this.isClosedOrDisposed()) throw new Error("Terminal is closed");
     this.activeLeases++;

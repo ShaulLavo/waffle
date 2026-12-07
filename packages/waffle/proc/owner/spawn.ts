@@ -1157,12 +1157,16 @@ function commit(
       prepared.pid,
       Boolean(prepared.request.setsid),
     );
-    if (prepared.request.setsid && prepared.hostTerminalCtty) {
-      image.root.ttys.attachSessionControllingTty(
+    if (
+      prepared.request.setsid &&
+      prepared.hostTerminalCtty &&
+      !image.root.ttys.attachSessionControllingTty(
         prepared.hostTerminalCtty.slot,
         prepared.hostTerminalCtty.generation,
         prepared.pid,
-      );
+      )
+    ) {
+      throw fail(EIO, "host terminal attachment failed");
     }
   }
   const transport: OwnerLaunchTransport = {

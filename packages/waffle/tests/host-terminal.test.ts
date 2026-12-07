@@ -6,9 +6,14 @@ import * as hostExports from "../adapter/host.js";
 import * as workerExports from "../adapter/worker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createRuntimeTerminalShell } from "../core/terminal-handle.js";
-import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
+import {
+  allocateTtyFdflags,
+  decodeTtyEndpointReply,
+  encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenSlave,
+} from "../proc/tty/endpoint.js";
 import { allocateTtyTable, TTY_MASTER_INGRESS_CAP, TtyIoctl } from "../proc/tty/table.js";
-import { EBUSY } from "../core/control/errno.ts";
+import { EBUSY, EIO } from "../core/control/errno.ts";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import {
   allocateOwnerRequestArea,
@@ -667,6 +672,242 @@ test("pre-open output cancel, immediate close, and early cmd.kill settle cleanly
     ttyEarlyKill.close();
   } finally {
     await runtime.dispose();
+  }
+});
+
+test("repeated output reads do not retain promise reactions on shell or backend", async () => {
+  // 1. Shell layer: 20,000 immediately-ready 1-byte reads stay flat in memory
+  const fakeRuntime = { disposed: false };
+  const shell = createRuntimeTerminalShell({
+    runtime: fakeRuntime,
+    cols: 80,
+    rows: 24,
+    loadBackend: async () => ({
+      write: () => 0,
+      writable: async () => {},
+      async pullOutput(controller) {
+        const chunk = new Uint8Array(1);
+        chunk[0] = 0x61;
+        controller.enqueue(chunk);
+      },
+      cancelOutput() {},
+      resize() {},
+      close() {},
+      acquireLease: async () => ({}),
+    }),
+  });
+  const reader = shell.output.getReader();
+  expect((await reader.read()).value?.byteLength).toBe(1);
+  Bun.gc(true);
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < 20_000; i++) {
+    const res = await reader.read();
+    if (res.done || res.value.byteLength !== 1) throw new Error("unexpected EOF");
+  }
+  Bun.gc(true);
+  const afterReads = process.memoryUsage().heapUsed;
+  expect(afterReads - before).toBeLessThan(1_500_000);
+  await reader.cancel();
+  shell.close();
+
+  // 2. Live backend layer: 500 sequential small chunks through real workers stay clean on close
+  const runtime = makeRuntime();
+  try {
+    await runtime.filesystem.ready();
+    const burst = await compileWat(`(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 128) "x")
+      (func (export "_start")
+        (local $i i32)
+        (loop $next
+          (i32.store (i32.const 0) (i32.const 128))
+          (i32.store (i32.const 4) (i32.const 1))
+          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $next (i32.lt_u (local.get $i) (i32.const 500)))
+        )
+      )
+    )`);
+    await installProgram(runtime, "/bin/burst", burst);
+    const tty = runtime.openTerminal({ cols: 80, rows: 24 });
+    const liveReader = tty.output.getReader();
+    const cmd = runtime.spawn("/bin/burst", [], { terminal: tty });
+    let total = 0;
+    while (total < 500) {
+      const chunk = await liveReader.read();
+      if (chunk.done) throw new Error("unexpected EOF");
+      total += chunk.value.byteLength;
+    }
+    expect((await cmd.result).exit).toEqual({ kind: "exited", code: 0, status: 0 });
+    liveReader.releaseLock();
+    tty.close();
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test("host attachment reservation excludes guest open/TIOCSCTTY, releases on rollback, and fails closed on mid-spawn close", async () => {
+  const root = createWorkerProcessTransport({ foreground: false });
+  const ttyTable = allocateTtyTable();
+  const pipes = new PipePublicationRegistry();
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  const messages: OwnerPageMessage[] = [];
+  let preparedEntered = Promise.withResolvers<void>();
+  let preparedGate: Promise<void> | undefined;
+  const service = new ProcessOwnerService(
+    {
+      postMessage(message) {
+        messages.push(message);
+      },
+    },
+    async (step) => {
+      if (step === "prepared" && preparedGate) {
+        preparedEntered.resolve();
+        await preparedGate;
+      }
+    },
+  );
+  const hostArea = allocateOwnerRequestArea();
+  const guestArea = allocateOwnerRequestArea();
+  try {
+    service.handle({ type: "doorbell", doorbell });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: root.directory,
+      identity: root.identity,
+      pipeRegistry: pipes.handle(),
+      ttyTable,
+      vfsAllocator: new SharedArrayBuffer(16),
+    });
+    service.handle({
+      type: "image",
+      key: 2,
+      root: 1,
+      directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      generation: 1,
+      vfsPid: 1,
+      caller: ROOT_CALLER,
+      hostCommand: true,
+      lane: hostArea.lane,
+      body: hostArea.body,
+    });
+    service.handle({
+      type: "image",
+      key: 3,
+      root: 1,
+      directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      generation: 1,
+      vfsPid: 1,
+      caller: ROOT_CALLER,
+      lane: guestArea.lane,
+      body: guestArea.body,
+    });
+
+    const openHostMaster = (id: number) => {
+      service.handle({ type: "host-tty-open", id, root: 1, cols: 80, rows: 24 });
+      const reply = messages.find(
+        (m): m is Extract<OwnerPageMessage, { type: "host-tty-opened" }> =>
+          m.type === "host-tty-opened" && m.id === id,
+      );
+      if (!reply || !reply.ok) throw new Error(`host-tty-open ${id} failed`);
+      return reply;
+    };
+
+    const hostLane = new OwnerRequestLane(hostArea, doorbell);
+    const guestLane = new OwnerRequestLane(guestArea, doorbell);
+    const waitResult = async (lane: OwnerRequestLane, reqId: number): Promise<number> => {
+      const deadline = performance.now() + 2000;
+      while (lane.result(reqId) === undefined && performance.now() < deadline) await Bun.sleep(1);
+      const res = lane.result(reqId);
+      if (res === undefined) throw new Error("owner request timed out");
+      return res;
+    };
+    const hostSpawnFrame = (masterEndpointId: number) =>
+      encodeOwnerRequest({
+        executable: "/bin/sh",
+        argv: ["/bin/sh"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        jobLifetime: "caller-fatal",
+        setsid: true,
+        hostTerminalMaster: masterEndpointId,
+        hostPrograms: "byte-backed",
+        fds: [],
+        bindings: [],
+        resources: [],
+        launchData: false,
+      });
+
+    // Subtest A: While host spawn is paused at "prepared", competing guest open (no O_NOCTTY) and
+    // TIOCSCTTY must NOT steal the controlling terminal; once resumed, host spawn commits cleanly.
+    const m1 = openHostMaster(101);
+    preparedEntered = Promise.withResolvers<void>();
+    const releaseA = Promise.withResolvers<void>();
+    preparedGate = releaseA.promise;
+    const spawnReqA = hostLane.publish(hostSpawnFrame(m1.endpointId!), () => {});
+    await preparedEntered.promise;
+
+    const openSlaveReq = guestLane.publish(
+      encodeOwnerTtyOpenSlave(m1.slot!, m1.generation!, 0),
+      () => {},
+    );
+    expect(await waitResult(guestLane, openSlaveReq)).toBe(0);
+    const slaveEp = decodeTtyEndpointReply(guestLane.reply(openSlaveReq)).endpointId;
+    expect(slaveEp).toBeGreaterThan(0);
+    const gsidReq = guestLane.publish(
+      encodeOwnerTtyIoctl(slaveEp, TtyIoctl.TIOCGSID, 0, new Uint8Array(0)),
+      () => {},
+    );
+    expect(await waitResult(guestLane, gsidReq)).toBe(-ProcessErrno.NOTTY);
+    const scttyReq = guestLane.publish(
+      encodeOwnerTtyIoctl(slaveEp, TtyIoctl.TIOCSCTTY, 0, new Uint8Array(0)),
+      () => {},
+    );
+    expect(await waitResult(guestLane, scttyReq)).toBe(-ProcessErrno.PERM);
+
+    releaseA.resolve();
+    preparedGate = undefined;
+    const childPidA = await waitResult(hostLane, spawnReqA);
+    expect(childPidA).toBeGreaterThan(0);
+
+    // Subtest B: Spawn rollback while reserved releases pendingHostAttach so next spawn succeeds.
+    const m2 = openHostMaster(102);
+    preparedEntered = Promise.withResolvers<void>();
+    const failB = Promise.withResolvers<void>();
+    preparedGate = failB.promise;
+    const spawnReqB1 = hostLane.publish(hostSpawnFrame(m2.endpointId!), () => {});
+    await preparedEntered.promise;
+    failB.reject(new ProcessError(ProcessErrno.AGAIN, "simulated rollback"));
+    preparedGate = undefined;
+    expect(await waitResult(hostLane, spawnReqB1)).toBe(-ProcessErrno.AGAIN);
+    const spawnReqB2 = hostLane.publish(hostSpawnFrame(m2.endpointId!), () => {});
+    expect(await waitResult(hostLane, spawnReqB2)).toBeGreaterThan(0);
+
+    // Subtest C: Host master close while spawn is paused at "prepared" fails spawn with -EIO and publishes no launch.
+    const m3 = openHostMaster(103);
+    preparedEntered = Promise.withResolvers<void>();
+    const releaseC = Promise.withResolvers<void>();
+    preparedGate = releaseC.promise;
+    const launchesBeforeC = messages.filter((m) => m.type === "launch").length;
+    const spawnReqC = hostLane.publish(hostSpawnFrame(m3.endpointId!), () => {});
+    await preparedEntered.promise;
+    service.handle({ type: "host-tty-close", root: 1, endpointId: m3.endpointId! });
+    releaseC.resolve();
+    preparedGate = undefined;
+    expect(await waitResult(hostLane, spawnReqC)).toBe(-EIO);
+    expect(messages.filter((m) => m.type === "launch").length).toBe(launchesBeforeC);
+  } finally {
+    service.handle({ type: "retire-image", key: 3 });
+    service.handle({ type: "retire-image", key: 2 });
+    service.handle({ type: "release-root", key: 1 });
+    service.stop();
   }
 });
 

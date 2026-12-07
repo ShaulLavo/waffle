@@ -411,7 +411,8 @@ export class TtyController {
       pair.generation === generation &&
       pair.openable &&
       pair.discipline.masterOpen &&
-      pair.pendingHostAttach,
+      pair.pendingHostAttach &&
+      pair.sid === 0,
     );
   }
 
@@ -973,7 +974,7 @@ export class TtyController {
       this.processCtty.set(caller.logicalPid, pair.slot);
       return { kind: "done", result: 0 };
     }
-    if (pair.sid !== 0) {
+    if (pair.sid !== 0 || pair.pendingHostAttach) {
       throw fail(EPERM, "terminal is already controlled by another session");
     }
     const existing = this.controllingPairFor(caller);
@@ -1014,6 +1015,7 @@ export class TtyController {
       (flags & TtyOpenFlag.NOCTTY) === 0 &&
       caller.logicalPid === caller.sid &&
       pair.sid === 0 &&
+      !pair.pendingHostAttach &&
       this.controllingPairFor(caller) === undefined
     ) {
       this.attachSessionToPair(pair, caller);
