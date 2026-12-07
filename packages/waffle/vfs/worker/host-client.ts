@@ -6,6 +6,7 @@ import {
 import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
+import type { LastRefDrop } from "../kernel/ofd.js";
 import type {
   MountManager,
   MountSpec,
@@ -35,6 +36,7 @@ import {
   type HostResolvedExecutable,
   type HostResolvedPath,
   type HostWatchNotification,
+  type InstalledSocketFd,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
@@ -42,8 +44,11 @@ import {
   type KernelExitLockMessage,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type ProcessContextRef,
   type RemoteObjectRef,
   type RemoteValue,
+  type ReservedSocketSlot,
+  type SocketInstallSpec,
 } from "./protocol.js";
 
 type MountMutation = DistributiveOmit<
@@ -92,6 +97,8 @@ export class VfsWorkerHostClient {
   private readonly releaseAnswers = new Set<AbortController>();
   private parkedWaitsEnded = false;
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
+  private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
+  private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
   private nextId = 1;
@@ -242,6 +249,18 @@ export class VfsWorkerHostClient {
     }
     if (data.type === "release-request") {
       this.answerRelease(data.workspace, data.expiresAt, data.reply);
+      return;
+    }
+    if (data.type === "last-fd-closed") {
+      for (const listener of Array.from(this.lastFdClosedListeners)) {
+        isolate(() => listener(data.drop));
+      }
+      return;
+    }
+    if (data.type === "last-ref-drop") {
+      for (const listener of Array.from(this.lastRefDropListeners)) {
+        isolate(() => listener(data.drop));
+      }
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
@@ -761,6 +780,87 @@ export class VfsWorkerHostClient {
 
   closeSocketScope(scopeId: number): Promise<void> {
     return this.call({ type: "closeSocketScope", scopeId }) as Promise<void>;
+  }
+
+  onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
+    this.lastFdClosedListeners.add(listener);
+    return () => {
+      this.lastFdClosedListeners.delete(listener);
+    };
+  }
+
+  onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
+    this.lastRefDropListeners.add(listener);
+    return () => {
+      this.lastRefDropListeners.delete(listener);
+    };
+  }
+
+  getProcessContext(pid: number): Promise<ProcessContextRef> {
+    return this.call({ type: "getProcessContext", pid }) as Promise<ProcessContextRef>;
+  }
+
+  installSocketFds(params: {
+    readonly contextKey: bigint;
+    readonly contextIncarnation: bigint;
+    readonly ownerToken: number;
+    readonly endpoints: readonly SocketInstallSpec[];
+  }): Promise<readonly InstalledSocketFd[]> {
+    return this.call({
+      type: "installSocketFds",
+      contextKey: params.contextKey,
+      contextIncarnation: params.contextIncarnation,
+      ownerToken: params.ownerToken,
+      endpoints: params.endpoints,
+    }) as Promise<readonly InstalledSocketFd[]>;
+  }
+
+  reserveSocketSlot(params: {
+    readonly contextKey: bigint;
+    readonly contextIncarnation: bigint;
+    readonly ownerToken: number;
+  }): Promise<ReservedSocketSlot> {
+    return this.call({
+      type: "reserveSocketSlot",
+      contextKey: params.contextKey,
+      contextIncarnation: params.contextIncarnation,
+      ownerToken: params.ownerToken,
+    }) as Promise<ReservedSocketSlot>;
+  }
+
+  commitSocketSlot(params: {
+    readonly reservationId: number;
+    readonly endpointId: number;
+    readonly cloexec: boolean;
+    readonly nonBlock: boolean;
+    readonly rights: bigint;
+    readonly label?: string;
+  }): Promise<InstalledSocketFd> {
+    return this.call({
+      type: "commitSocketSlot",
+      reservationId: params.reservationId,
+      endpointId: params.endpointId,
+      cloexec: params.cloexec,
+      nonBlock: params.nonBlock,
+      rights: params.rights,
+      ...(params.label !== undefined ? { label: params.label } : {}),
+    }) as Promise<InstalledSocketFd>;
+  }
+
+  cancelSocketSlot(reservationId: number): Promise<void> {
+    return this.call({ type: "cancelSocketSlot", reservationId }) as Promise<void>;
+  }
+
+  cancelWorkerSocketReservations(ownerToken: number): Promise<void> {
+    return this.call({ type: "cancelWorkerSocketReservations", ownerToken }) as Promise<void>;
+  }
+
+  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void> {
+    return this.call({ type: "registerPinTable", tableId, sab }) as Promise<void>;
+  }
+
+  unregisterPinTable(tableId: number): Promise<void> {
+    return this.call({ type: "unregisterPinTable", tableId }) as Promise<void>;
   }
 
   sync(): Promise<readonly SyncResult[]> {

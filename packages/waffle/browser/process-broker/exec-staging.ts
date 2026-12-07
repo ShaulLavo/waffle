@@ -1,5 +1,5 @@
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import { isFilesystemKernelFdToken } from "../../proc/filesystem-codec.js";
+import { isFilesystemKernelFdToken, isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { RollbackError } from "../rollback-error.js";
@@ -34,9 +34,11 @@ export class ExecStaging {
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
     const kept: number[] = [];
     for (const token of described) {
-      if (isFilesystemKernelFdToken(token)) kept.push(token.kernelFd);
-      else if (claimsFilesystem(token))
-        throw new ProcessError(ProcessErrno.INVAL, "exec filesystem descriptor is malformed");
+      if (isFilesystemKernelFdToken(token) || isSocketKernelFdToken(token)) {
+        kept.push(token.kernelFd);
+      } else if (claimsFilesystem(token) || claimsSocket(token)) {
+        throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed");
+      }
     }
     const staged = await this.filesystem
       .stageSuccessor(filesystemIdentity(source), kept, transport.cwd)
@@ -64,7 +66,9 @@ export class ExecStaging {
 
   /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */
   private successorToken(token: unknown, clones: ArrayIterator<number>, pid: number): unknown {
-    if (isFilesystemKernelFdToken(token)) return { ...token, kernelFd: clones.next().value };
+    if (isFilesystemKernelFdToken(token) || isSocketKernelFdToken(token)) {
+      return { ...token, kernelFd: clones.next().value };
+    }
     return this.pipes.retainSuccessor(token, pid) ?? token;
   }
 
@@ -101,4 +105,9 @@ export class ExecStaging {
 /** Any description naming the filesystem must be a well-formed kernel fd description. */
 function claimsFilesystem(token: unknown): boolean {
   return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "filesystem";
+}
+
+/** Any description naming a socket must be a well-formed socket kernel fd description. */
+function claimsSocket(token: unknown): boolean {
+  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "socket";
 }

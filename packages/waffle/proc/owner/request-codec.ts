@@ -181,6 +181,7 @@ const RESOURCE_PTY = 3;
 const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
+const RESOURCE_SOCKET = 7;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -410,6 +411,10 @@ function writeResource(writer: Writer, resource: WireResource): void {
     // Any non-negative integer: the owner, not the codec, refuses one SPAWN_FDS cannot carry.
     return writeIndex(writer, resource.kernelFd);
   }
+  if (resource.kind === "socket") {
+    writer.u8(RESOURCE_SOCKET);
+    return writeIndex(writer, resource.kernelFd);
+  }
   if (resource.kind === "machine-id-file") {
     writer.u8(RESOURCE_MACHINE_ID_FILE);
     writer.string(resource.machineId);
@@ -437,6 +442,9 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_VFS) {
     const resource = readEnum(reader, "file", "directory");
     return { kind: "vfs", resource, kernelFd: readIndex(reader) };
+  }
+  if (kind === RESOURCE_SOCKET) {
+    return { kind: "socket", kernelFd: readIndex(reader) };
   }
   if (kind === RESOURCE_MACHINE_ID_FILE)
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };

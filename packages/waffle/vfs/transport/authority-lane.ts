@@ -359,6 +359,23 @@ function decodeStageContextPayload(payload: Uint8Array): {
   return { actions, preopens };
 }
 
+const STAGE_RESOURCE_FILE = 0;
+const STAGE_RESOURCE_DIRECTORY = 1;
+const STAGE_RESOURCE_SOCKET = 2;
+
+function encodeStageResourceTag(resource: StageVfsEntry["resource"]): number {
+  if (resource === "directory") return STAGE_RESOURCE_DIRECTORY;
+  if (resource === "socket") return STAGE_RESOURCE_SOCKET;
+  return STAGE_RESOURCE_FILE;
+}
+
+function decodeStageResourceTag(tag: number): StageVfsEntry["resource"] {
+  if (tag === STAGE_RESOURCE_FILE) return "file";
+  if (tag === STAGE_RESOURCE_DIRECTORY) return "directory";
+  if (tag === STAGE_RESOURCE_SOCKET) return "socket";
+  throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource flag ${tag}`);
+}
+
 /** Encode `STAGE_CONTEXT` reply (`preopenFds` + final `vfsEntries`) into `out`; returns byte length. */
 function encodeStageContextReply(
   preopenFds: readonly number[],
@@ -377,7 +394,7 @@ function encodeStageContextReply(
   for (let i = 0; i < vfsEntries.length; i++) {
     const entry = vfsEntries[i]!;
     cursor.writeI32(entry.fd);
-    cursor.writeU8(entry.resource === "directory" ? 1 : 0);
+    cursor.writeU8(encodeStageResourceTag(entry.resource));
     cursor.writeU64(entry.rights);
   }
   return cursor.offset;
@@ -402,14 +419,11 @@ export function decodeStageContextReply(payload: Uint8Array): {
   const vfsEntries: StageVfsEntry[] = [];
   for (let i = 0; i < vfsCount; i++) {
     const fd = cursor.readI32();
-    const isDir = cursor.readU8();
-    if (isDir > 1) {
-      throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource flag ${isDir}`);
-    }
+    const resource = decodeStageResourceTag(cursor.readU8());
     const rights = cursor.readU64();
     vfsEntries.push({
       fd,
-      resource: isDir === 1 ? "directory" : "file",
+      resource,
       rights,
     });
   }

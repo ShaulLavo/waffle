@@ -5,6 +5,7 @@ import {
   descriptorKernelFd,
   type Descriptor,
   type Resource,
+  type Stream,
 } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
@@ -51,6 +52,38 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
   );
 }
 
+export interface SocketKernelFdToken {
+  readonly kind: "socket";
+  readonly kernelFd: number;
+}
+
+export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdToken {
+  return (
+    typeof token === "object" &&
+    token !== null &&
+    "kind" in token &&
+    token.kind === "socket" &&
+    "kernelFd" in token &&
+    Number.isSafeInteger(token.kernelFd) &&
+    (token.kernelFd as number) >= 0
+  );
+}
+
+export interface FilesystemDescriptorCodecOptions {
+  readonly importSocket?: (kernelFd: number, handle: number) => Stream;
+}
+
+function passiveKernelSocketStream(handle: number): Stream {
+  return {
+    kind: "socket",
+    kernelHandle: handle,
+    read: () => -58,
+    write: () => -58,
+    readiness: () => ({ readable: false, writable: false, hangup: false }),
+    withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle),
+  };
+}
+
 /**
  * Cross-process descriptor codec. A guest describes its own kernel fds; the process owner
  * (spawn) or the page (exec) clones them into the child's table before the child imports them.
@@ -59,12 +92,18 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
  */
 export function createFilesystemDescriptorCodec(
   filesystem: VfsRuntimeClient | VfsIdentity | undefined,
+  options?: FilesystemDescriptorCodecOptions,
 ): WorkerDescriptorCodec {
   const client = isInstance(filesystem, VfsRuntimeClient) ? filesystem : undefined;
   const identity = client?.connection ?? (filesystem as VfsIdentity | undefined);
   return {
-    export(descriptor: Descriptor): FilesystemKernelFdToken {
+    export(descriptor: Descriptor): FilesystemKernelFdToken | SocketKernelFdToken {
       const resource = descriptor.resource;
+      if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+        if (!client) throw new TypeError("socket export requires a client");
+        const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle);
+        return { kind: "socket", kernelFd };
+      }
       if (resource.kind !== "file" && resource.kind !== "directory") {
         throw new TypeError("not a filesystem descriptor");
       }
@@ -91,6 +130,21 @@ export function createFilesystemDescriptorCodec(
     },
     import(token: unknown): OpenDescription {
       if (!client) requireBootstrapClaim(identity);
+      if (isSocketKernelFdToken(token)) {
+        if (!identity) throw new TypeError("socket import requires a process identity");
+        if (!client) {
+          const stream =
+            options?.importSocket?.(token.kernelFd, token.kernelFd) ??
+            passiveKernelSocketStream(token.kernelFd);
+          return new OpenDescription(stream);
+        }
+        const handle = client.adoptKernelFd(token.kernelFd, "socket");
+        const stream =
+          options?.importSocket?.(token.kernelFd, handle) ?? passiveKernelSocketStream(handle);
+        return new OpenDescription(stream, () => {
+          client.release(handle);
+        });
+      }
       if (!isFilesystemKernelFdToken(token)) {
         throw new TypeError("not a filesystem descriptor token");
       }
@@ -104,7 +158,7 @@ export function createFilesystemDescriptorCodec(
     },
     // The clone is reaped with the child's kernel record.
     discard(token: unknown) {
-      if (!isFilesystemKernelFdToken(token))
+      if (!isFilesystemKernelFdToken(token) && !isSocketKernelFdToken(token))
         throw new TypeError("not a filesystem descriptor token");
     },
   };

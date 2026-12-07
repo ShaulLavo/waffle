@@ -187,10 +187,12 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
   const proc = host.processTable.requireProcess(pid);
   const fd = Number(req.arg0);
   const cmd = req.flags;
+  const expectedIncarnation = req.arg2 !== 0n ? Number(req.arg2) : undefined;
   if (cmd === FcntlFdCmd.F_DUPFD || cmd === FcntlFdCmd.F_DUPFD_CLOEXEC) {
     const res = proc.fds.dup(fd, {
       minFd: Number(req.arg1),
       cloexec: cmd === FcntlFdCmd.F_DUPFD_CLOEXEC,
+      ...(expectedIncarnation !== undefined ? { expectedSrcIncarnation: expectedIncarnation } : {}),
     });
     host.finishOk(BigInt(res), 0);
     return;
@@ -200,7 +202,7 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFD) {
-    proc.fds.setFdFlags(fd, Number(req.arg1));
+    proc.fds.setFdFlags(fd, Number(req.arg1), expectedIncarnation);
     host.finishOk(0n, 0);
     return;
   }
@@ -209,12 +211,12 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFL) {
-    proc.fds.setStatusFlags(fd, Number(req.arg1));
+    proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation);
     host.finishOk(0n, 0);
     return;
   }
   if (cmd === FcntlFdCmd.ATTENUATE_RIGHTS) {
-    const remaining = proc.fds.attenuateRights(fd, req.arg1);
+    const remaining = proc.fds.attenuateRights(fd, req.arg1, expectedIncarnation);
     host.finishOk(remaining, 0);
     return;
   }

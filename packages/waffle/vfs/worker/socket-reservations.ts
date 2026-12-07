@@ -1,0 +1,320 @@
+import { Errno, VfsErrnoError } from "../errno.js";
+import {
+  CanonicalOfd,
+  MAX_OPEN_FDS_PER_PROCESS,
+  slotIncarnationOf,
+  type FdSlotReservation,
+  type LastRefDrop,
+  type ProcessFdTable,
+} from "../kernel/ofd.js";
+import type { PinWordRegistry } from "../kernel/slot-table.js";
+import type { HandledRequest } from "./page-replies.js";
+import type {
+  InstalledSocketFd,
+  KernelWorkerRequest,
+  ProcessContextRef,
+  ReservedSocketSlot,
+  SocketInstallSpec,
+} from "./protocol.js";
+
+export interface SocketProcessContext {
+  readonly contextKey: bigint;
+  readonly incarnation: bigint;
+  readonly alive: boolean;
+  readonly fds: ProcessFdTable;
+}
+
+export interface SocketProcessLookup {
+  requireProcess(pid: number): SocketProcessContext;
+  getByContextKey(contextKey: bigint): SocketProcessContext | undefined;
+  onContextRelease(listener: (contextKey: bigint) => void): () => void;
+}
+
+interface PendingSocketReservation {
+  readonly id: number;
+  readonly contextKey: bigint;
+  readonly contextIncarnation: bigint;
+  readonly ownerToken: number;
+  readonly reservation: FdSlotReservation;
+}
+
+export interface SocketReservationTrackerOptions {
+  readonly processTable: SocketProcessLookup;
+  readonly pinRegistry: PinWordRegistry;
+  readonly onLastFdClosed: (drop: LastRefDrop) => void;
+  readonly onLastRef: (drop: LastRefDrop) => void;
+}
+
+function addToIndex<K>(index: Map<K, Set<number>>, key: K, id: number): void {
+  let set = index.get(key);
+  if (!set) {
+    set = new Set();
+    index.set(key, set);
+  }
+  set.add(id);
+}
+
+function removeFromIndex<K>(index: Map<K, Set<number>>, key: K, id: number): void {
+  const set = index.get(key);
+  if (!set) return;
+  set.delete(id);
+  if (set.size === 0) index.delete(key);
+}
+
+/**
+ * Trusted fs-kernel tracker for transactional socket fd installation and pre-publication
+ * reservations (`installSocketFds`, `reserveSocketSlot`, `commitSocketSlot`, `cancelSocketSlot`,
+ * `cancelWorkerSocketReservations`). Canonical slot publication is the single commit point; once
+ * committed, the owning process context owns the descriptor until close or process exit.
+ */
+export class SocketReservationTracker {
+  private readonly processTable: SocketProcessLookup;
+  private readonly pinRegistry: PinWordRegistry;
+  private readonly onLastFdClosed: (drop: LastRefDrop) => void;
+  private readonly onLastRef: (drop: LastRefDrop) => void;
+  private readonly byId = new Map<number, PendingSocketReservation>();
+  private readonly byContextKey = new Map<bigint, Set<number>>();
+  private readonly byOwnerToken = new Map<number, Set<number>>();
+  private readonly unsubscribeContextRelease: () => void;
+  private nextReservationId = 1;
+
+  constructor(options: SocketReservationTrackerOptions) {
+    this.processTable = options.processTable;
+    this.pinRegistry = options.pinRegistry;
+    this.onLastFdClosed = options.onLastFdClosed;
+    this.onLastRef = options.onLastRef;
+    this.unsubscribeContextRelease = this.processTable.onContextRelease((contextKey) => {
+      this.cancelContext(contextKey);
+    });
+  }
+
+  getProcessContext(pid: number): ProcessContextRef {
+    const proc = this.processTable.requireProcess(pid);
+    return { contextKey: proc.contextKey, contextIncarnation: proc.incarnation };
+  }
+
+  installSocketFds(
+    contextKey: bigint,
+    contextIncarnation: bigint,
+    endpoints: readonly SocketInstallSpec[],
+  ): readonly InstalledSocketFd[] {
+    if (endpoints.length === 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "installSocketFds requires at least one endpoint");
+    }
+    const proc = this.requireContext(contextKey, contextIncarnation);
+    const slots = this.reserveAll(proc, endpoints.length);
+    const installed: InstalledSocketFd[] = [];
+    for (let i = 0; i < endpoints.length; i++) {
+      const spec = endpoints[i]!;
+      const ofd = this.createSocketOfd(spec.endpointId, spec.nonBlock, spec.label);
+      const fd = slots[i]!.commit(ofd, {
+        cloexec: spec.cloexec,
+        rights: spec.rights,
+        retain: false,
+      });
+      installed.push({
+        fd,
+        slotIncarnation: slotIncarnationOf(proc.fds.require(fd).slotId),
+      });
+    }
+    return installed;
+  }
+
+  reserveSocketSlot(
+    contextKey: bigint,
+    contextIncarnation: bigint,
+    ownerToken: number,
+  ): ReservedSocketSlot {
+    const proc = this.requireContext(contextKey, contextIncarnation);
+    const reservation = proc.fds.reserveSlot(0);
+    const id = this.nextReservationId++;
+    this.byId.set(id, {
+      id,
+      contextKey,
+      contextIncarnation,
+      ownerToken,
+      reservation,
+    });
+    addToIndex(this.byContextKey, contextKey, id);
+    addToIndex(this.byOwnerToken, ownerToken, id);
+    return { reservationId: id, fd: reservation.fd };
+  }
+
+  commitSocketSlot(reservationId: number, spec: SocketInstallSpec): InstalledSocketFd {
+    const record = this.takeRecord(reservationId);
+    if (!record) {
+      throw new VfsErrnoError(
+        Errno.ECANCELED,
+        `Socket slot reservation ${reservationId} was cancelled or already committed`,
+      );
+    }
+    const proc = this.processTable.getByContextKey(record.contextKey);
+    if (!proc || !proc.alive || proc.incarnation !== record.contextIncarnation) {
+      record.reservation.release();
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${record.contextKey} is no longer active`);
+    }
+    const ofd = this.createSocketOfd(spec.endpointId, spec.nonBlock, spec.label);
+    const fd = record.reservation.commit(ofd, {
+      cloexec: spec.cloexec,
+      rights: spec.rights,
+      retain: false,
+    });
+    return {
+      fd,
+      slotIncarnation: slotIncarnationOf(proc.fds.require(fd).slotId),
+    };
+  }
+
+  cancelSocketSlot(reservationId: number): void {
+    const record = this.takeRecord(reservationId);
+    record?.reservation.release();
+  }
+
+  cancelWorkerSocketReservations(ownerToken: number): void {
+    const ids = this.byOwnerToken.get(ownerToken);
+    if (!ids) return;
+    for (const id of Array.from(ids)) {
+      this.cancelSocketSlot(id);
+    }
+  }
+
+  cancelContext(contextKey: bigint): void {
+    const ids = this.byContextKey.get(contextKey);
+    if (!ids) return;
+    for (const id of Array.from(ids)) {
+      this.cancelSocketSlot(id);
+    }
+  }
+
+  registerPinTable(tableId: number, sab: SharedArrayBuffer): void {
+    if (!(sab instanceof SharedArrayBuffer) || sab.byteLength === 0 || (sab.byteLength & 3) !== 0) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        "registerPinTable requires a non-empty 4-byte aligned SharedArrayBuffer",
+      );
+    }
+    this.pinRegistry.registerTable(tableId, new Int32Array(sab));
+  }
+
+  unregisterPinTable(tableId: number): void {
+    this.pinRegistry.unregisterTable(tableId);
+  }
+
+  dispatch(req: KernelWorkerRequest): HandledRequest | undefined {
+    switch (req.type) {
+      case "getProcessContext":
+        return { response: { id: req.id, ok: true, result: this.getProcessContext(req.pid) } };
+      case "installSocketFds":
+        return {
+          response: {
+            id: req.id,
+            ok: true,
+            result: this.installSocketFds(req.contextKey, req.contextIncarnation, req.endpoints),
+          },
+        };
+      case "reserveSocketSlot": {
+        const reserved = this.reserveSocketSlot(
+          req.contextKey,
+          req.contextIncarnation,
+          req.ownerToken,
+        );
+        return {
+          response: { id: req.id, ok: true, result: reserved },
+          settle: (delivered) => {
+            if (!delivered) this.cancelSocketSlot(reserved.reservationId);
+          },
+        };
+      }
+      case "commitSocketSlot":
+        return {
+          response: {
+            id: req.id,
+            ok: true,
+            result: this.commitSocketSlot(req.reservationId, {
+              endpointId: req.endpointId,
+              cloexec: req.cloexec,
+              nonBlock: req.nonBlock,
+              rights: req.rights,
+              label: req.label,
+            }),
+          },
+        };
+      case "cancelSocketSlot":
+        this.cancelSocketSlot(req.reservationId);
+        return { response: { id: req.id, ok: true } };
+      case "cancelWorkerSocketReservations":
+        this.cancelWorkerSocketReservations(req.ownerToken);
+        return { response: { id: req.id, ok: true } };
+      case "registerPinTable":
+        this.registerPinTable(req.tableId, req.sab);
+        return {
+          response: { id: req.id, ok: true },
+          settle: (delivered) => {
+            if (!delivered) this.unregisterPinTable(req.tableId);
+          },
+        };
+      case "unregisterPinTable":
+        this.unregisterPinTable(req.tableId);
+        return { response: { id: req.id, ok: true } };
+      default:
+        return undefined;
+    }
+  }
+
+  dispose(): void {
+    this.unsubscribeContextRelease();
+    for (const id of Array.from(this.byId.keys())) {
+      this.cancelSocketSlot(id);
+    }
+    this.pinRegistry.unregisterAllTables();
+  }
+
+  private requireContext(contextKey: bigint, contextIncarnation: bigint): SocketProcessContext {
+    const proc = this.processTable.getByContextKey(contextKey);
+    if (!proc || !proc.alive || proc.incarnation !== contextIncarnation) {
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${contextKey} is not active`);
+    }
+    return proc;
+  }
+
+  private reserveAll(proc: SocketProcessContext, count: number): FdSlotReservation[] {
+    const slots: FdSlotReservation[] = [];
+    let nextMin = 0;
+    try {
+      for (let i = 0; i < count; i++) {
+        if (nextMin >= MAX_OPEN_FDS_PER_PROCESS) {
+          throw new VfsErrnoError(Errno.EMFILE, "Too many open file descriptors");
+        }
+        const slot = proc.fds.reserveSlot(nextMin);
+        slots.push(slot);
+        nextMin = slot.fd + 1;
+      }
+      return slots;
+    } catch (err) {
+      for (const slot of slots) slot.release();
+      throw err;
+    }
+  }
+
+  private createSocketOfd(endpointId: number, nonBlock: boolean, label?: string): CanonicalOfd {
+    return new CanonicalOfd(
+      { kind: "socket-end", endpointId },
+      {
+        label: label ?? `socket:${endpointId}`,
+        nonBlock,
+        pinRegistry: this.pinRegistry,
+        onLastFdClosed: this.onLastFdClosed,
+        onLastRef: this.onLastRef,
+      },
+    );
+  }
+
+  private takeRecord(reservationId: number): PendingSocketReservation | undefined {
+    const record = this.byId.get(reservationId);
+    if (!record) return undefined;
+    this.byId.delete(reservationId);
+    removeFromIndex(this.byContextKey, record.contextKey, reservationId);
+    removeFromIndex(this.byOwnerToken, record.ownerToken, reservationId);
+    return record;
+  }
+}

@@ -28,6 +28,7 @@ import {
   RIGHT_PATH_SYMLINK,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_ACCEPT,
   RIGHT_SOCK_SHUTDOWN,
 } from "../../core/rights.js";
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
@@ -41,7 +42,9 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_SOCK,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
@@ -511,7 +514,7 @@ function retainResources(
 ): void {
   for (let index = 0; index < request.resources.length; index++) {
     const resource = request.resources[index]!;
-    if (resource.kind === "vfs") {
+    if (resource.kind === "vfs" || resource.kind === "socket") {
       // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
       if (resource.kernelFd > MAX_WIRE_FD)
         throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
@@ -577,7 +580,27 @@ const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
  * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
  * masks attenuate both `rightsBase` and `rightsInheriting` rather than granting full rights.
  */
-function kernelRightsToWasiMask(rights: bigint): bigint {
+const SOCKET_RIGHT_MAP: readonly (readonly [bigint, bigint])[] = [
+  [FD_RIGHT_READ, RIGHT_FD_READ],
+  [FD_RIGHT_WRITE, RIGHT_FD_WRITE],
+  [FD_RIGHT_STAT, RIGHT_FD_FILESTAT_GET],
+  [FD_RIGHT_SET_FLAGS, RIGHT_FD_FDSTAT_SET_FLAGS],
+  [FD_RIGHT_POLL, RIGHT_POLL_FD_READWRITE],
+  [FD_RIGHT_SOCK, RIGHT_SOCK_ACCEPT],
+  [FD_RIGHT_SOCK_SHUTDOWN, RIGHT_SOCK_SHUTDOWN],
+];
+
+function socketKernelRightsToWasiMask(rights: bigint): bigint {
+  let mask = 0n;
+  for (let i = 0; i < SOCKET_RIGHT_MAP.length; i++) {
+    const [kernelRight, wasiRight] = SOCKET_RIGHT_MAP[i]!;
+    if ((rights & kernelRight) !== 0n) mask |= wasiRight;
+  }
+  return mask;
+}
+
+function kernelRightsToWasiMask(rights: bigint, resource: StageVfsEntry["resource"]): bigint {
+  if (resource === "socket") return socketKernelRightsToWasiMask(rights);
   let mask = 0n;
   if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
   if ((rights & FD_RIGHT_WRITE) !== 0n) {
@@ -590,9 +613,9 @@ function kernelRightsToWasiMask(rights: bigint): bigint {
       RIGHT_PATH_FILESTAT_GET |
       RIGHT_PATH_READLINK |
       RIGHT_PATH_OPEN |
-      RIGHT_FD_FDSTAT_SET_FLAGS |
       RIGHT_FD_ADVISE;
   }
+  if ((rights & FD_RIGHT_SET_FLAGS) !== 0n) mask |= RIGHT_FD_FDSTAT_SET_FLAGS;
   if ((rights & KERNEL_MUTATE_RIGHTS) === KERNEL_MUTATE_RIGHTS) {
     mask |=
       RIGHT_PATH_CREATE_DIRECTORY |
@@ -611,7 +634,7 @@ function kernelRightsToWasiMask(rights: bigint): bigint {
   }
   if ((rights & FD_RIGHT_SYNC) !== 0n) mask |= RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
   if ((rights & KERNEL_POLL_RIGHTS) === KERNEL_POLL_RIGHTS) mask |= RIGHT_POLL_FD_READWRITE;
-  if ((rights & FD_RIGHT_SOCK) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
+  if ((rights & FD_RIGHT_SOCK_SHUTDOWN) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
   return mask;
 }
 
@@ -701,7 +724,7 @@ function seedStagedBindingTable(
   for (let index = 0; index < prepared.bindings.length; index++) {
     const binding = prepared.bindings[index]!;
     const resource = originalResources[binding.reference];
-    if (resource?.kind === "vfs") {
+    if (resource?.kind === "vfs" || resource?.kind === "socket") {
       const prev = kernelVfsRights.get(resource.kernelFd);
       const rights: InheritedWasiRights = prev
         ? {
@@ -736,7 +759,7 @@ function finalizeBindingEntry(
   if (preopenKernelFds.has(state.kernelFd)) return undefined;
   const live = vfsByFd.get(state.kernelFd);
   if (!live) return undefined;
-  const mask = kernelRightsToWasiMask(live.rights);
+  const mask = kernelRightsToWasiMask(live.rights, live.resource);
   if (!state.needsStagedResource && state.existing) {
     if (replacedKernelFds.has(state.kernelFd)) return undefined;
     return {
@@ -799,7 +822,7 @@ function buildStagedBindingsAndResources(
     while (finalByFd.has(guestFd)) guestFd++;
     if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
     const reference = resources.length;
-    const mask = kernelRightsToWasiMask(live.rights);
+    const mask = kernelRightsToWasiMask(live.rights, live.resource);
     resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
     finalByFd.set(guestFd, {
       fd: guestFd,
@@ -858,7 +881,10 @@ function commit(
     if (cloned) {
       for (let index = 0; index < prepared.kernelResources.length; index++) {
         const at = prepared.kernelResources[index]!;
-        const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" }>;
+        const file = prepared.resources[at] as Extract<
+          CommittedResource,
+          { kind: "vfs" | "socket" }
+        >;
         resources[at] = { ...file, kernelFd: cloned[index]! };
       }
     }
@@ -957,6 +983,9 @@ function checkedResource(value: unknown): WireResource {
       )
         throw malformed();
       return { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd };
+    case "socket":
+      if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed();
+      return { kind: "socket", kernelFd: resource.kernelFd };
     case "pipe":
       return { kind: "pipe", ...checkedPipe(resource) };
     case "pty":

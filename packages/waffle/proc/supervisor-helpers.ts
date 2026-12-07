@@ -3,6 +3,7 @@ import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   OpenDescription,
+  descriptorKernelFd,
   type Descriptor,
 } from "../core/descriptors.js";
 import { TaggedCells, type ControlCells } from "./control.js";
@@ -93,7 +94,7 @@ export function snapshot(
 export function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
   const source = table.get(fd);
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === "socket")
+  if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
 }
 
