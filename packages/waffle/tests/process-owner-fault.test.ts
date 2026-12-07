@@ -488,7 +488,7 @@ test("a fault while a receipt waits between attach and registration rolls the at
   }
 });
 
-test("R1 #2: a receipt that attached before the fault refuses when its admission turn comes", async () => {
+test("a receipt that attached before the fault refuses when its admission turn comes", async () => {
   const attachGate = Promise.withResolvers<void>();
   const queueGate = Promise.withResolvers<void>();
   const attaching: number[] = [];
@@ -538,7 +538,7 @@ test("R1 #2: a receipt that attached before the fault refuses when its admission
   }
 });
 
-test("R1 #3: losing the VFS kernel while the owner waits on SPAWN_FDS refuses that spawn", async () => {
+test("losing the VFS kernel while the owner waits on SPAWN_FDS refuses that spawn", async () => {
   const f = await fixture();
   try {
     const spawn = f.spawn(vfsRequest).catch((error: unknown) => error);
@@ -576,7 +576,7 @@ test("an owner that fails to start is a fault: the spawn fails and the embedder 
   }
 });
 
-test("R3 #3: a fault rejects every pending host spawn before teardown can join its command", async () => {
+test("a fault rejects every pending host spawn before teardown can join its command", async () => {
   const park = parkAt("prepared");
   const worker = new InProcessOwnerWorker({ barrier: park.barrier });
   let command: Promise<unknown> = Promise.resolve();
@@ -747,7 +747,7 @@ test("a root image's page-held attachment port closes when the image retires or 
   }
 });
 
-test("R4 #3: a root refused during the fault fence leaves no host directory behind", () => {
+test("a root refused during the fault fence leaves no host directory behind", () => {
   const host = new ProcessOwnerHost({
     ...pipeFreeOwnerHost,
     worker: () => new InProcessOwnerWorker() as unknown as Worker,

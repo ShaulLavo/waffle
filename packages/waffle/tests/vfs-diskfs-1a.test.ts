@@ -547,9 +547,9 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
   });
 
   test(
-    "Round 2 regressions: fault-latch queue, pinned revisions across rollback, §6.1 CRC/envelope, B+tree variable splits, stage tail, recovery reserve, extent recording, and OPFS/IDB guards",
+    "fault-latch queue, pinned revisions across rollback, §6.1 CRC/envelope, B+tree variable splits, stage tail, recovery reserve, extent recording, and OPFS/IDB guards",
     async () => {
-      // 1. Finding #1: queued mutation & sync submitted BEFORE barrier fault settles MUST fail EIO and not reuse blocks
+      // 1. Fault-latch queue: queued mutation & sync submitted BEFORE barrier fault settles MUST fail EIO and not reuse blocks
       {
         const disk = new FaultingMemoryDisk();
         const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
@@ -587,7 +587,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await drv.release();
       }
 
-      // 2. Finding #3: pinned RevisionReader survives pre-barrier shortWriteNext rollback + subsequent multi-block writes
+      // 2. Pinned RevisionReader survives pre-barrier shortWriteNext rollback + subsequent multi-block writes
       {
         const disk = new FaultingMemoryDisk();
         const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
@@ -621,7 +621,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await drv.release();
       }
 
-      // 3. Finding #4: 4,096-byte zeroed-CRC superblock, invalid newest envelope no-fallback, corrupt nonempty disk refuses formatIfEmpty, RootRecord bounds
+      // 3. 4,096-byte zeroed-CRC superblock, invalid newest envelope no-fallback, corrupt nonempty disk refuses formatIfEmpty, RootRecord bounds
       {
         const uuid = new Uint8Array(16).fill(0x42);
         const env = {
@@ -689,7 +689,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         ).toThrow(CorruptDiskError);
       }
 
-      // 4. Finding #5: Variable-size B+tree split ([1000, 3500, 100]) + internal separator growth on delete
+      // 4. Variable-size B+tree split ([1000, 3500, 100]) + internal separator growth on delete
       {
         const pages = new Map<bigint, Uint8Array>();
         let nextPbn = 1n;
@@ -752,7 +752,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(tree2.pbn).toBe(NULL_PBN);
       }
 
-      // 5. Finding #6 (tail preservation on ENOSPC) & Finding #7 (abandoned stage at growth cap + failed append across extent boundary)
+      // 5. Tail preservation on ENOSPC, abandoned stage at growth cap, and failed append across extent boundary
       {
         // Abandoned stage at exact growth cap MUST still reopen cleanly using recovery reserve!
         const capDisk = new FaultingMemoryDisk();
@@ -848,7 +848,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await extDrv.release();
       }
 
-      // 6. Finding #2 & #8: OPFS eviction flush failure keeps handle tracked + faults volume; maxHandles < 2 & readOnly+create rejected; IDB rejects missing Web Locks
+      // 6. OPFS eviction flush failure keeps handle tracked + faults volume; maxHandles < 2 & readOnly+create rejected; IDB rejects missing Web Locks
       {
         await expectErrno(IndexedDbExtentDisk.open({ workspaceId: "ws-nolock" }), Errno.ENOTSUP);
         await expectErrno(
@@ -1095,7 +1095,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         }
       }
 
-      // 7. Round 3 regressions: rolled-back stage invalidation, chunk-independent digest, metadata binding, replay version isolation, expectedUuid
+      // 7. Rolled-back stage invalidation, chunk-independent digest, metadata binding, replay version isolation, expectedUuid
       {
         const disk = new FaultingMemoryDisk();
         const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
@@ -1186,7 +1186,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await tightDrv.sync(0n);
         await tightDrv.release();
 
-        // Round 5 regression: at maxBlocks: 67n, stage append MUST reserve commit metadata so sync(0n) never starves!
+        // At maxBlocks: 67n, stage append MUST reserve commit metadata so sync(0n) never starves!
         const disk67 = new FaultingMemoryDisk();
         const drv67 = await DiskfsDriver.open(disk67, {
           formatIfEmpty: true,
@@ -1210,7 +1210,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await drv67.sync(0n);
         await drv67.release();
 
-        // Round 5 regression: at maxBlocks: 4170n (> 4096 depth threshold), reserve is constant for volume lifetime so sync() NEVER starves!
+        // At maxBlocks: 4170n (> 4096 depth threshold), reserve is constant for volume lifetime so sync() NEVER starves!
         const disk4170 = new FaultingMemoryDisk();
         const drv4170 = await DiskfsDriver.open(disk4170, {
           formatIfEmpty: true,
@@ -1234,7 +1234,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         await drv4170.sync(0n);
         await drv4170.release();
 
-        // Round 5 regression: FIPS 180-4 SHA-256 known-answer suite (empty, 1-block, exact 56-byte two-block pad, multi-block chunked streaming + clone) vs Web Crypto!
+        // FIPS 180-4 SHA-256 known-answer suite (empty, 1-block, exact 56-byte two-block pad, multi-block chunked streaming + clone) vs Web Crypto!
         const toHex = (buf: Uint8Array) =>
           Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
         expect(toHex(new Sha256Hasher().digest())).toBe(
@@ -1315,7 +1315,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         });
         expect(bPipe1).not.toEqual(bPipe2);
 
-        // Round 5 regression: B+tree deletePrefix directly merges newly adjacent (900B + 2000B) boundary leaves across dropped child!
+        // B+tree deletePrefix directly merges newly adjacent (900B + 2000B) boundary leaves across dropped child!
         const blocks = new Map<bigint, Uint8Array>();
         let nextPbn = 1n;
         let nextInc = 1n;
@@ -1332,7 +1332,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           { maxCachedPages: 64 },
         );
         let bRoot = NULL_PHYSICAL_REF;
-        // Construct Sol's exact boundary case: Leaf 0 full (~3708B), Leaf 1 ~824B, middle "2:" leaves dropped, Leaf right ~2060B!
+        // Construct the exact boundary case: Leaf 0 full (~3708B), Leaf 1 ~824B, middle "2:" leaves dropped, Leaf right ~2060B!
         const val400 = new Uint8Array(400).fill(0xab);
         for (let i = 0; i < 8; i++) {
           bRoot = await tree.put(bRoot, enc.encode(`0:${String(i).padStart(2, "0")}`), val400);

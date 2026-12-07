@@ -3,7 +3,7 @@ import * as production from "../proc/pipes.js";
 import { PipeRealm } from "./fixtures/pipe-interleave.ts";
 import { isolatedPipes } from "./fixtures/pipes-intrinsics.ts";
 
-// Registry edges found in review: growth racing a revoke scan, a Worker stopping while it
+// Registry concurrency and boundary cases: growth racing a revoke scan, a Worker stopping while it
 // retires a pipe, the tag check on an unheld load, and a cell at its hold limit.
 type Pipes = typeof production;
 type Registry = InstanceType<Pipes["PipePublicationRegistry"]>;

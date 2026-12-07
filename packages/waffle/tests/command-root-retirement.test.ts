@@ -183,7 +183,7 @@ async function expectRetired(f: Awaited<ReturnType<typeof fixture>>): Promise<vo
 }
 
 test(
-  "R1 #6: a host spawn the owner refuses still retires its adopted command root",
+  "a host spawn the owner refuses still retires its adopted command root",
   async () => {
     const f = await fixture();
     await expectRetired(f);
@@ -200,7 +200,7 @@ test(
 );
 
 test(
-  "R1 #1: an owner fault settles a running command and leaves the page filesystem usable",
+  "an owner fault settles a running command and leaves the page filesystem usable",
   async () => {
     const f = await fixture();
     const command = f.runtime.run(SPIN, []).then(
@@ -221,7 +221,7 @@ test(
 );
 
 test(
-  "R2 #1: a healthy runtime keeps no fault subscription per command",
+  "a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
     const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
@@ -233,7 +233,7 @@ test(
 );
 
 test(
-  "R2 #2: a leader that exits normally while fault teardown is pending still rejects",
+  "a leader that exits normally while fault teardown is pending still rejects",
   async () => {
     const f = await fixture();
     const fence = Promise.withResolvers<void>();

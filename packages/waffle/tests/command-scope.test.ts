@@ -452,7 +452,7 @@ async function refusedWhileAttaching(spawned: SpawnableHooks = {}, refusal?: Err
   return { f, child, exited, release: () => held.resolve() };
 }
 
-test("R1 #4: a refused child stays unwaitable until its filesystem rollback finishes", async () => {
+test("a refused child stays unwaitable until its filesystem rollback finishes", async () => {
   const { f, child, exited, release } = await refusedWhileAttaching();
   try {
     const state = workerProcessState(child.transport);
@@ -475,7 +475,7 @@ test("R1 #4: a refused child stays unwaitable until its filesystem rollback fini
   }
 });
 
-test("R1 #4: a refused child's failed filesystem rollback stays a command cleanup failure", async () => {
+test("a refused child's failed filesystem rollback stays a command cleanup failure", async () => {
   const fail = new Error("spawned attach rollback failed");
   const { f, child, release } = await refusedWhileAttaching({
     rollback: () => {
@@ -494,7 +494,7 @@ test("R1 #4: a refused child's failed filesystem rollback stays a command cleanu
   }
 });
 
-test("R2 #3: a refused attach whose exit fails stays a cleanup failure and never confirms", async () => {
+test("a refused attach whose exit fails stays a cleanup failure and never confirms", async () => {
   const refusal = new Error("spawned attach refused");
   const fail = new Error("spawned attach exit failed");
   const { f, child, release } = await refusedWhileAttaching(

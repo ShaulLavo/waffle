@@ -3292,7 +3292,7 @@ test("disposal waits for a refused receipt's filesystem quiescence", async () =>
   expect(fixture.released()).toBe(1);
 });
 
-test("admission review r1: a refused receipt waits for an acquired controller and its separate filesystem fence", async () => {
+test("a refused receipt waits for an acquired controller and its separate filesystem fence", async () => {
   let releaseAdapter = () => {},
     releaseFilesystem = () => {},
     releasePayload = () => {};
@@ -3351,7 +3351,7 @@ test("admission review r1: a refused receipt waits for an acquired controller an
 });
 
 for (const fence of ["adapter", "filesystem"] as const)
-  test(`admission review r1: a refused receipt fails closed when acquired ${fence} quiescence rejects`, async () => {
+  test(`a refused receipt fails closed when acquired ${fence} quiescence rejects`, async () => {
     const failure = new Error(`acquired ${fence} fence failed`);
     const separateIdentity = createFilesystemIdentity();
     const fixture = await admissionFixture({
@@ -3378,7 +3378,7 @@ for (const fence of ["adapter", "filesystem"] as const)
     expect(Atomics.load(new Int32Array(separateIdentity.revocations.at(-1)!), 0)).toBe(1);
   });
 
-test("admission review r1: a controller registered before page receipt owns its refused child", async () => {
+test("a controller registered before page receipt owns its refused child", async () => {
   let release = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;

@@ -214,7 +214,7 @@ try {
   throw error;
 } finally {
   writeFileSync("failures.json", JSON.stringify(failures));
-  // A run that hangs after its report is written, as Sol's round-3 repro stalls it.
+  // Simulate a run that hangs after writing its report.
   if (process.env.MATRIX_STALL_AFTER_REPORT === "1") {
     setInterval(() => {}, 1000);
     await new Promise(() => {});

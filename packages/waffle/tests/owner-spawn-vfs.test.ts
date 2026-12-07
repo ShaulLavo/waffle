@@ -160,7 +160,7 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #5: a sibling listing /proc during the SPAWN_FDS window does not see the staged child", async () => {
+test("a sibling listing /proc during the SPAWN_FDS window does not see the staged child", async () => {
   const { arm, barrier } = armedBarrier();
   const f = await fixture({ barrier });
   await f.fs.writeFile("/data", "abc");
@@ -199,7 +199,7 @@ test("R2 #5: a sibling listing /proc during the SPAWN_FDS window does not see th
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #6: a child whose parent stops before page receipt takes its lane from the page reservation", async () => {
+test("a child whose parent stops before page receipt takes its lane from the page reservation", async () => {
   const f = await fixture();
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
@@ -295,7 +295,7 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #7: a spawned host command writes its redirected stdout through its own connection after its parent retired", async () => {
+test("a spawned host command writes its redirected stdout through its own connection after its parent retired", async () => {
   const gate = Promise.withResolvers<void>();
   releases.push(() => gate.resolve());
   const command: HostCommand = async (context) => {
@@ -328,7 +328,7 @@ test("R2 #7: a spawned host command writes its redirected stdout through its own
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R1 #5: a live descendant still spawns after the directory's template root exited", async () => {
+test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture();
   // Independent, so the root's exit leaves it running and the directory stays adopted.
   const parentPid = await f.rootClient.spawnAsync(
@@ -348,7 +348,7 @@ test("R1 #5: a live descendant still spawns after the directory's template root 
   expect(f.diagnostics).toEqual([]);
 });
 
-test("R2 #3: a refused attach whose kernel exit fails keeps the clone a cleanup failure", async () => {
+test("a refused attach whose kernel exit fails keeps the clone a cleanup failure", async () => {
   const f = await fixture();
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
