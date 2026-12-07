@@ -67,6 +67,10 @@ export const SLOT_FLAG_CLOEXEC = 1 << 4;
 export const SLOT_FLAG_NONBLOCK = 1 << 5;
 export const SLOT_FLAG_APPEND = 1 << 6;
 
+export const STATUS_FLAG_APPEND = 0x400;
+export const STATUS_FLAG_NONBLOCK = 0x800;
+export const STATUS_FLAG_SYNC = 0x101000;
+
 /** Normalized direct-plane access bits encoded in `SLOT_FLAGS` bits `8..23`. */
 export const SlotAccess = {
   READ: 1 << 8,

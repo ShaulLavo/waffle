@@ -31,7 +31,7 @@ import {
 } from "./rights.js";
 import { descriptorFlagError, FDFLAG_APPEND, FDFLAG_NONBLOCK } from "./fd-flags.js";
 import { ExecutionUnwind } from "./unwind.js";
-import { releaseOriginOfd, withFileOffset } from "./open-file.js";
+import { releaseOriginOfd } from "./open-file.js";
 // WASI preview1 adapter over filesystem handles and shared open descriptions.
 // Runs synchronously in a guest worker; services supply blocking I/O and readiness.
 
@@ -122,6 +122,8 @@ import {
 } from "./wasi/paths.js";
 
 export type { WasiOptions } from "./wasi/constants.js";
+
+const SEEK_WHENCE = ["set", "current", "end"] as const;
 
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number;
 
@@ -663,18 +665,13 @@ export class Wasi {
     }
     if (empty) return 0;
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at);
-    return withFileOffset(file, () => {
-      if (file.append) {
-        const result = this.opts.fs.append(file.handle, chunks);
-        if (typeof result === "number") return result;
-        file.offset = result.offset;
-        return result.written;
-      }
-      const pos = file.offset;
-      const written = this.opts.fs.write(file.handle, chunks, pos);
-      if (written >= 0) file.offset = pos + written;
-      return written;
-    });
+    const liveFlags = this.opts.fs.getFileFlags?.(file.handle);
+    const isAppend = liveFlags !== undefined ? (liveFlags & FDFLAG_APPEND) !== 0 : file.append;
+    if (isAppend) {
+      const result = this.opts.fs.append(file.handle, chunks);
+      return typeof result === "number" ? result : result.written;
+    }
+    return this.opts.fs.write(file.handle, chunks);
   }
 
   private readIn(
@@ -683,12 +680,7 @@ export class Wasi {
     at: number | null,
   ): number {
     if (at !== null) return this.opts.fs.read(file.handle, chunks, at);
-    return withFileOffset(file, () => {
-      const pos = file.offset;
-      const count = this.opts.fs.read(file.handle, chunks, pos);
-      if (count >= 0) file.offset = pos + count;
-      return count;
-    });
+    return this.opts.fs.read(file.handle, chunks);
   }
 
   descriptorCall<Args extends unknown[]>(
@@ -782,8 +774,12 @@ export class Wasi {
         else if (resource.kind === "pipe") filetype = 0;
         let fdflags = 0;
         if (resource.kind === "file") {
+          const live = this.opts.fs.getFileFlags?.(resource.handle);
+          const base = resource.fdflags ?? 0;
           fdflags =
-            ((resource.fdflags ?? 0) & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+            live !== undefined
+              ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
+              : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
         } else if (resource.kind !== "directory") {
           fdflags = resource.fdflags ?? 0;
         }
@@ -799,6 +795,8 @@ export class Wasi {
           const invalidFlags = descriptorFlagError(flags);
           if (invalidFlags) return invalidFlags;
           if (resource.kind === "file") {
+            const err = this.opts.fs.setFileFlags?.(resource.handle, flags);
+            if (err) return err;
             resource.fdflags = flags;
             resource.append = (flags & FDFLAG_APPEND) !== 0;
             return SUCCESS;
@@ -957,19 +955,11 @@ export class Wasi {
           return SUCCESS;
         }
         if (entry.resource.kind !== "file") return ESPIPE;
-        const file = entry.resource;
-        const result = withFileOffset(file, () => {
-          let base = Number.NaN;
-          if (whence === 0) base = 0;
-          else if (whence === 1) base = file.offset;
-          else if (whence === 2) base = this.opts.fs.stat(file.handle).size;
-          const pos = base + Number(offset);
-          if (!(pos >= 0)) return -EINVAL;
-          file.offset = pos;
-          this.view().setBigUint64(newOffsetPtr, BigInt(pos), true);
-          return SUCCESS;
-        });
-        return result < 0 ? -result : result;
+        const mode = SEEK_WHENCE[whence];
+        if (!mode) return EINVAL;
+        const pos = this.opts.fs.seek(entry.resource.handle, offset, mode);
+        this.view().setBigUint64(newOffsetPtr, pos, true);
+        return SUCCESS;
       },
       fd_tell: this.descriptorCall(RIGHT_FD_TELL, (resource, ptr: number) => {
         if (resource.kind === "device" && resource.virtualFile) {
@@ -977,7 +967,8 @@ export class Wasi {
           return SUCCESS;
         }
         if (resource.kind !== "file") return ESPIPE;
-        this.view().setBigUint64(ptr, BigInt(resource.offset), true);
+        const pos = this.opts.fs.seek(resource.handle, 0n, "current");
+        this.view().setBigUint64(ptr, pos, true);
         return SUCCESS;
       }),
       fd_write: this.descriptorCall(

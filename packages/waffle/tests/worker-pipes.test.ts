@@ -884,11 +884,8 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   filesystem.retain(node);
   const parent = new DescriptorTable();
   cleanups.push(() => parent.dispose());
-  const fileFd = parent.open(
-    { kind: "file", handle: node, offset: 0, append: false },
-    127n,
-    63n,
-    () => filesystem.release(node),
+  const fileFd = parent.open({ kind: "file", handle: node, append: false }, 127n, 63n, () =>
+    filesystem.release(node),
   );
   const [reader, writer] = f.host.createPipe();
   const pipeFd = parent.open(writer, 127n, 63n);
@@ -927,7 +924,7 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const resource = target.get(0)!.resource;
   if (resource.kind !== "file") throw new Error("not a file");
   const bytes = new Uint8Array(32);
-  expect(childFilesystem.read(resource.handle, [bytes], resource.offset)).toBe(13);
+  expect(childFilesystem.read(resource.handle, [bytes])).toBe(13);
   expect(decoder.decode(bytes.subarray(0, 13))).toBe("file contents");
   expect((target.get(1)!.resource as PipeEndpoint).tryWrite([encoder.encode("pipe")])).toBe(4);
   expect(output(reader)).toBe("pipe");

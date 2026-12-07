@@ -243,7 +243,6 @@ export async function sharedCallerExec(mode: SharedExecMode) {
         assert.equal(first.rightsBase, 3n);
         assert.equal(second.rightsBase, 1n);
         assert(first.resource.kind === "file");
-        assert.equal(first.resource.offset, 3);
         assert.equal(first.resource.fdflags, 5);
         assert.equal(first.resource.append, true);
         const pipe = context.descriptors.get(17)!;

@@ -253,7 +253,6 @@ try {
     kind: "file" as const,
     handle: 1,
     nodeWasiFd: 1,
-    offset: 0,
     append: false,
     fdflags: 0,
   };

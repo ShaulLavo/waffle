@@ -7,7 +7,7 @@ export type CallKey = Readonly<{ thread: ThreadKey; sequence: number }>;
 export type GuestSpan = Readonly<{ address: number; length: number }>;
 export type ThreadOperation =
   | { kind: "read" | "write"; fd: number; spans: readonly GuestSpan[]; position?: number }
-  | { kind: "seek"; fd: number; offset: number; whence: "set" | "current" | "end" }
+  | { kind: "seek"; fd: number; offset: number | bigint; whence: "set" | "current" | "end" }
   | { kind: "tell" | "stat" | "fdstat" | "close"; fd: number };
 export interface ThreadDescriptorStat {
   readonly filetype: number;
@@ -21,5 +21,5 @@ interface ThreadStreamStat {
   readonly stream: number;
 }
 export type ThreadResult =
-  | { kind: "ok"; value: number | FileStat | ThreadDescriptorStat | ThreadStreamStat }
+  | { kind: "ok"; value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat }
   | { kind: "error"; errno: number };

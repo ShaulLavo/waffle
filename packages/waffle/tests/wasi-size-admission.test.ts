@@ -59,12 +59,12 @@ function fixture() {
   const fd = new DataView(memory.buffer).getUint32(128, true);
   const file = wasi.descriptors.get(fd)?.resource;
   if (file?.kind !== "file") throw new Error("missing fixture file");
-  file.offset = 3;
+  fs.seek(file.handle, 3n, "set");
   fs.setTimes(file.handle, null, 1_234_000_000n);
   const snapshot = () => ({
     text: new TextDecoder().decode(fs.readFile("/data")),
     stat: fs.stat(file.handle),
-    offset: file.offset,
+    offset: Number(fs.seek(file.handle, 0n, "current")),
     fds: wasi.descriptors.inheritable(),
     diagnostics: diagnostics.slice(),
   });

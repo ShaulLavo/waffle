@@ -9,6 +9,7 @@ import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
+  readSharedSlot,
   unpinSharedSlot,
   type SharedSlotSnapshot,
   type SlotKindValue,
@@ -20,13 +21,23 @@ import {
   bytesToHex,
   clonePathStat,
   createSlotTableCells,
+  decodeFcntlGetLockReply,
+  encodeFcntlGetLockFlags,
   encodeFcntlLockFlags,
   encodeOpenFlags,
   encodeSockFlags,
   pollActive,
+  type AppendResult,
+  type CachedStatEntry,
+  type FcntlGetLockOptions,
+  type FcntlLockConflict,
+  type FcntlLockOptions,
+  type GuestClientOptions,
+  type GuestOpenOptions,
   type SyncWaitControl,
+  type TerminalReply,
 } from "./guest-client-encoding.js";
-export type { SyncWaitControl };
+export type { AppendResult, FcntlLockConflict, GuestClientOptions, SyncWaitControl };
 import {
   decodeAppendReply,
   decodeDirectoryEntries,
@@ -47,7 +58,6 @@ import {
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
-  FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FUSED_READ_BYTES,
@@ -95,42 +105,10 @@ import {
   type LaneView,
 } from "./lane-layout.js";
 
-export interface GuestClientOptions {
-  readonly laneId: number;
-  readonly sab: SharedArrayBuffer;
-  readonly doorbellPort: MessagePort;
-  readonly ownerEpoch: number;
-  readonly caller: CallerContext;
-  /** Maximum entries in the bounded guest-local stat/ENOENT cache (0 disables cache). */
-  readonly maxStatCacheEntries?: number;
-  /** Monotonic attachment generation this client waits for before publishing on the lane. */
-  readonly attachGeneration?: number | undefined;
-  /** Per-context shared descriptor slot table for lock-free direct-plane validation and pinning. */
-  readonly slotTable?: SharedArrayBuffer | undefined;
-}
-
-export interface AppendResult {
-  readonly written: number;
-  /** Offset just past the appended bytes. */
-  readonly offset: number;
-}
-
 /** Bounded park between signal checks while a cancellable call blocks in the kernel. */
 const SIGNAL_POLL_MS = 10;
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
-
-type CachedStatEntry =
-  | { readonly kind: "stat"; readonly stat: PathStat }
-  | { readonly kind: "enoent" };
-
-interface TerminalReply {
-  readonly errno: number;
-  readonly res: bigint;
-  readonly payload: Uint8Array;
-  readonly replyFlags: number;
-  readonly replyEpoch: number;
-}
 
 /**
  * Guest-side VFS transport client (Spec Section 10 + frozen Phase 0 transport decision).
@@ -206,6 +184,12 @@ export class VfsGuestClient {
     if (!this.attachReady) return;
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
+  }
+
+  /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
+  readSlot(fd: number): SharedSlotSnapshot | undefined {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    return readSharedSlot(this.slotTableCells, fd, () => this.isLaneAdmitted());
   }
 
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
@@ -298,23 +282,7 @@ export class VfsGuestClient {
     });
   }
 
-  openSync(
-    path: BytePath,
-    options: {
-      readonly access: "read" | "write" | "readwrite";
-      readonly create?: boolean;
-      readonly exclusive?: boolean;
-      readonly truncate?: boolean;
-      readonly append?: boolean;
-      readonly noFollow?: boolean;
-      readonly sync?: boolean;
-      readonly directory?: boolean;
-      readonly cloexec?: boolean;
-      readonly nonBlock?: boolean;
-      readonly noctty?: boolean;
-      readonly mode?: number;
-    },
-  ): number {
+  openSync(path: BytePath, options: GuestOpenOptions): number {
     const res = this.runSimpleSync(
       VfsOpcode.OPEN,
       encodeOpenFlags(options),
@@ -414,6 +382,18 @@ export class VfsGuestClient {
     );
   }
 
+  seekSync(fd: number, offset: bigint, whence: "set" | "current" | "end"): bigint {
+    const res = this.runSimpleSync(
+      VfsOpcode.SEEK,
+      SEEK_WHENCE_CODE[whence],
+      BigInt(fd),
+      offset,
+      0n,
+      EMPTY,
+    );
+    return this.unwrapSimple(res).res;
+  }
+
   // ---- Async Entrypoints (Atomics.waitAsync / main-thread & test safe) ----
 
   async stat(path: BytePath, follow = true): Promise<PathStat> {
@@ -439,23 +419,7 @@ export class VfsGuestClient {
     return decodePathStat(res.payload);
   }
 
-  async open(
-    path: BytePath,
-    options: {
-      readonly access: "read" | "write" | "readwrite";
-      readonly create?: boolean;
-      readonly exclusive?: boolean;
-      readonly truncate?: boolean;
-      readonly append?: boolean;
-      readonly noFollow?: boolean;
-      readonly sync?: boolean;
-      readonly directory?: boolean;
-      readonly cloexec?: boolean;
-      readonly nonBlock?: boolean;
-      readonly noctty?: boolean;
-      readonly mode?: number;
-    },
-  ): Promise<number> {
+  async open(path: BytePath, options: GuestOpenOptions): Promise<number> {
     const res = await this.runSimpleAsync(
       VfsOpcode.OPEN,
       encodeOpenFlags(options),
@@ -724,17 +688,13 @@ export class VfsGuestClient {
     return res.res;
   }
 
-  async fcntlLock(
-    fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "unlock" | "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-      readonly wait?: boolean;
-    },
-  ): Promise<void> {
-    const flags = encodeFcntlLockFlags(options.style, options.type, Boolean(options.wait));
+  async fcntlLock(fd: number, options: FcntlLockOptions): Promise<void> {
+    const flags = encodeFcntlLockFlags(
+      options.style,
+      options.type,
+      Boolean(options.wait),
+      options.whence,
+    );
     this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.FCNTL_LOCK,
@@ -749,23 +709,9 @@ export class VfsGuestClient {
 
   async fcntlGetLock(
     fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-    },
-  ): Promise<
-    | {
-        readonly type: "shared" | "exclusive";
-        readonly pid: number;
-        readonly start: bigint;
-        readonly length: bigint;
-      }
-    | undefined
-  > {
-    const cmd = options.style === "ofd" ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
-    const flags = cmd | (FLOCK_MODE_CODE[options.type] << 8);
+    options: FcntlGetLockOptions,
+  ): Promise<FcntlLockConflict | undefined> {
+    const flags = encodeFcntlGetLockFlags(options.style, options.type, options.whence);
     const res = this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.FCNTL_LOCK,
@@ -776,14 +722,7 @@ export class VfsGuestClient {
         EMPTY,
       ),
     );
-    if (res.res === 0n || res.payload.byteLength < 24) return undefined;
-    const v = new DataView(res.payload.buffer, res.payload.byteOffset, 24);
-    return {
-      type: v.getInt32(0, true) === 2 ? "exclusive" : "shared",
-      pid: v.getInt32(4, true),
-      start: v.getBigInt64(8, true),
-      length: v.getBigInt64(16, true),
-    };
+    return decodeFcntlGetLockReply(res);
   }
 
   async chdir(path: BytePath): Promise<void> {
@@ -854,16 +793,14 @@ export class VfsGuestClient {
 
   fcntlLockSync(
     fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "unlock" | "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-      readonly wait?: boolean;
-      readonly control?: SyncWaitControl;
-    },
+    options: FcntlLockOptions & { readonly control?: SyncWaitControl },
   ): void {
-    const flags = encodeFcntlLockFlags(options.style, options.type, Boolean(options.wait));
+    const flags = encodeFcntlLockFlags(
+      options.style,
+      options.type,
+      Boolean(options.wait),
+      options.whence,
+    );
     this.unwrapSimple(
       this.runSimpleSync(
         VfsOpcode.FCNTL_LOCK,
@@ -875,6 +812,21 @@ export class VfsGuestClient {
         options.control,
       ),
     );
+  }
+
+  fcntlGetLockSync(fd: number, options: FcntlGetLockOptions): FcntlLockConflict | undefined {
+    const flags = encodeFcntlGetLockFlags(options.style, options.type, options.whence);
+    const res = this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.FCNTL_LOCK,
+        flags,
+        BigInt(fd),
+        options.start ?? 0n,
+        options.length ?? 0n,
+        EMPTY,
+      ),
+    );
+    return decodeFcntlGetLockReply(res);
   }
 
   getcwdSync(): Uint8Array {

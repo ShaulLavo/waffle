@@ -6,7 +6,6 @@ import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { declareModuleMemory } from "../memory/declarations.js";
-import { shareFileResource } from "../core/open-file.js";
 import {
   SharedMemoryLedger,
   bytes,
@@ -316,9 +315,9 @@ async function fixture(
       export(descriptor) {
         const resource = descriptor.resource;
         if (resource.kind !== "file") throw new TypeError("fixture keeps files only");
-        // As the guest codec does: share the offset cell, describe the kernel fd.
-        const offset = shareFileResource(resource, image.identity);
-        return { kind: "filesystem", resource: resourceName, kernelFd: resource.handle, offset };
+        // As the guest codec does: describe the kernel fd and carry its status flags.
+        const fdflags = resource.fdflags ?? (resource.append ? 1 : 0);
+        return { kind: "filesystem", resource: resourceName, kernelFd: resource.handle, fdflags };
       },
       import() {
         throw new TypeError("guest imports nothing here");
@@ -398,7 +397,7 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
   if (exposed) f.fs.exposeProcess(image.identity.pid);
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   let successor: Extract<KernelWorkerRequest, { type: "attachSpawnedLane" }> | undefined;
   f.hooks.onRequest = (req) => {
     if (req.type === "attachSpawnedLane") successor = req;
@@ -556,7 +555,7 @@ for (const refusal of ["clone", "attach"] as const)
     const descriptors = new DescriptorTable();
     // A clone of a description the kernel does not hold is refused before any lane is attached.
     const handle = refusal === "clone" ? fd + 1000 : fd;
-    descriptors.openAt(5, { kind: "file", handle, offset: 0, append: true }, ALL_RIGHTS, 0n);
+    descriptors.openAt(5, { kind: "file", handle, append: true }, ALL_RIGHTS, 0n);
     let posted = 0;
     f.hooks.onRequest = (req) => {
       if (req.type === "attachSpawnedLane") posted++;
@@ -654,7 +653,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   // Exactly one more successor lane + slot table fits the budget.
   const available = reservations.snapshot().availableBytes!;
   const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
@@ -696,7 +695,7 @@ async function keptSource(f: Fixture) {
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   return { image, descriptors };
 }
 
@@ -859,7 +858,7 @@ test("a host-command successor appends to an inherited file through its own lane
   const image = await f.source();
   const fd = await f.openKernelFile(image.identity.pid, "/out");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   const watch = stdioWatch(f);
   const kept = request("cmd", [
     { parent: 5, child: 1 },
@@ -897,8 +896,8 @@ test("stopping a host-command successor during a pending stdin read releases its
   const input = await f.openKernelFile(image.identity.pid, "/in", "read");
   const output = await f.openKernelFile(image.identity.pid, "/out");
   const descriptors = new DescriptorTable();
-  descriptors.openAt(5, { kind: "file", handle: input, offset: 0, append: false }, ALL_RIGHTS, 0n);
-  descriptors.openAt(6, { kind: "file", handle: output, offset: 0, append: true }, ALL_RIGHTS, 0n);
+  descriptors.openAt(5, { kind: "file", handle: input, append: false }, ALL_RIGHTS, 0n);
+  descriptors.openAt(6, { kind: "file", handle: output, append: true }, ALL_RIGHTS, 0n);
   const watch = stdioWatch(f);
   // The real read lands in the kernel; its completion on the page is held.
   const held = Promise.withResolvers<void>();

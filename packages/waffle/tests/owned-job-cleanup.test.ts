@@ -713,7 +713,7 @@ test("shared owned cleanup stops a child holding a real inherited file only afte
     { kernel },
   );
   const fd = f.root.options.descriptors.open(
-    { kind: "file", handle: fs.handle, offset: 0, append: false },
+    { kind: "file", handle: fs.handle, append: false },
     127n,
     0n,
     () => fs.client.release(fs.handle),

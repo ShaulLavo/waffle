@@ -133,7 +133,7 @@ test("WASI duplicates really share the seek cursor, append flags, and lifetime",
   h.view.setUint32(0, 512, true);
   h.view.setUint32(4, 1, true);
   expect(h.calls.fd_write(dup, 0, 1, 1024)).toBe(0);
-  expect(fileResource(h.wasi, fd).offset).toBe(6);
+  expect(fs.seek(fileResource(h.wasi, fd).handle, 0n, "current")).toBe(6n);
   expect(new TextDecoder().decode(fs.readFile("/file"))).toBe("hello!");
   expect(h.calls.fd_close(fd)).toBe(0);
   expect(h.calls.fd_tell(dup, 1024)).toBe(0);
@@ -155,6 +155,7 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
   const fs: FileSystem = {
     write: unexpected,
     append: unexpected,
+    seek: unexpected,
     resize: unexpected,
     setTimes: unexpected,
     readdir: unexpected,
@@ -275,7 +276,7 @@ for (const operation of ["read", "write"] as const)
       fs.writeFile("/file", "abc");
       const h = host(fs);
       const fd = h.open("file");
-      fileResource(h.wasi, fd).offset = 2;
+      fs.seek(fileResource(h.wasi, fd).handle, 2n, "set");
       fs[operation] = () => -51;
       h.view.setUint32(0, 512, true);
       h.view.setUint32(4, 3, true);
@@ -285,7 +286,7 @@ for (const operation of ["read", "write"] as const)
           ? h.calls[operation === "read" ? "fd_pread" : "fd_pwrite"](fd, 0, 1, 0n, 1024)
           : h.calls[operation === "read" ? "fd_read" : "fd_write"](fd, 0, 1, 1024),
       ).toBe(51);
-      expect(fileResource(h.wasi, fd).offset).toBe(2);
+      expect(fs.seek(fileResource(h.wasi, fd).handle, 0n, "current")).toBe(2n);
       expect(h.view.getUint32(1024, true)).toBe(1234);
       h.wasi.descriptors.dispose();
     });
@@ -316,7 +317,7 @@ test("filesystem timestamp errors propagate for descriptor and path operations",
   h.wasi.descriptors.dispose();
 });
 
-test("append writes reacquire guest iovecs after filesystem stat reentry", () => {
+test("append writes reacquire guest view after memory growth during append", () => {
   const fs = new MemFS();
   fs.writeFile("/file", "abc");
   const h = host(fs, {}, true);
@@ -325,16 +326,16 @@ test("append writes reacquire guest iovecs after filesystem stat reentry", () =>
   h.bytes[512] = 33;
   h.view.setUint32(0, 512, true);
   h.view.setUint32(4, 1, true);
-  const stat = fs.stat.bind(fs);
-  fs.stat = (handle) => {
-    const result = stat(handle);
+  const append = fs.append.bind(fs);
+  fs.append = (handle, chunks) => {
+    const result = append(handle, chunks);
     h.memory.grow(1);
     return result;
   };
   expect(h.calls.fd_write(fd, 0, 1, 1024)).toBe(0);
   expect(new DataView(h.memory.buffer).getUint32(1024, true)).toBe(1);
   expect(new TextDecoder().decode(fs.readFile("/file"))).toBe("abc!");
-  expect(fileResource(h.wasi, fd).offset).toBe(4);
+  expect(fs.seek(fileResource(h.wasi, fd).handle, 0n, "current")).toBe(4n);
   h.wasi.descriptors.dispose();
 });
 test("fd_sync and fd_datasync invoke the filesystem durability barrier and report failure", () => {

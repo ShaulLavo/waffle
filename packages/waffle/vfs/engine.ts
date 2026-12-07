@@ -1573,6 +1573,21 @@ export class VfsEngine {
       getMount: (mountId) => this.mounts.get(mountId) ?? this.detachedMounts.get(mountId),
       retainMountRef: (mountId) => this.retainMountRef(mountId),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
+      createOfd: (mount, inode, options, caller, ptyHandle) =>
+        createOpenFileHandle(
+          this.ofdHost(),
+          buildSharedOfdState({
+            id: this.nextOfdId++,
+            mountId: mount.id,
+            fsId: mount.driverRef.fsId,
+            driver: mount.driver,
+            flags: mount.flags,
+            inode,
+            options,
+            ptyHandle,
+          }),
+          caller,
+        ),
       emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
       runMutation: (fn) => this.runSerializedMutation(fn),
       openParentRoot: async (rawPath, caller, cwd, rooted = true) => {

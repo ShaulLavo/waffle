@@ -606,7 +606,12 @@ function createFile(
   mode: number | undefined,
 ): FileHandle | { error: number } {
   const truncate = (oflags & O_TRUNC) !== 0;
-  const access = retainIntent(rightsBase, fdflags, truncate) ?? { access: "readwrite" as const };
-  const intent = { ...access, truncate, follow };
+  const retained = retainIntent(rightsBase, fdflags, truncate);
+  const intent = {
+    ...retained,
+    access: retained?.access ?? ("readwrite" as const),
+    truncate,
+    follow,
+  };
   return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }

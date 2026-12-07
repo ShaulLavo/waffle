@@ -243,7 +243,6 @@ because it serves the filesystem kernel's readiness.
 | `VfsOpcode.CHMOD has no production sender`           | `kernel-descriptors`  |
 | `VfsOpcode.DUP has no production sender`             | `kernel-descriptors`  |
 | `VfsOpcode.DUP2 has no production sender`            | `kernel-descriptors`  |
-| `VfsOpcode.FCNTL_FD has no production sender`        | `kernel-descriptors`  |
 | `VfsOpcode.GETCWD has no production sender`          | `kernel-descriptors`  |
 | `VfsOpcode.LINK has no production sender`            | `kernel-descriptors`  |
 | `VfsOpcode.MKDIR has no production sender`           | `kernel-descriptors`  |
@@ -255,7 +254,6 @@ because it serves the filesystem kernel's readiness.
 | `VfsOpcode.READ_FILE_FUSED has no production sender` | `kernel-descriptors`  |
 | `VfsOpcode.RENAME has no production sender`          | `kernel-descriptors`  |
 | `VfsOpcode.RMDIR has no production sender`           | `kernel-descriptors`  |
-| `VfsOpcode.SEEK has no production sender`            | `kernel-descriptors`  |
 | `VfsOpcode.SET_TIMES has no production sender`       | `kernel-descriptors`  |
 | `VfsOpcode.SOCK_ACCEPT has no production sender`     | `retire-test-engines` |
 | `VfsOpcode.SOCK_BIND has no production sender`       | `retire-test-engines` |

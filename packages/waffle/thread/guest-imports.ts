@@ -147,6 +147,10 @@ function numeric(
   const result = options.lane.call(request);
   options.lane.check();
   if (result.kind === "error") return result.errno;
+  if (width === 8 && typeof result.value === "bigint") {
+    memory.u64(out, result.value);
+    return 0;
+  }
   if (typeof result.value !== "number") return EIO;
   if (width === 4) memory.u32(out, result.value);
   else memory.u64(out, bigint(result.value));
@@ -191,13 +195,14 @@ function seek(
   whence: number,
   out: number,
 ): number {
-  if (offset < -9007199254740991n || offset > 9007199254740991n) return EINVAL;
   const selected = seekWhence(whence);
   if (!selected) return EINVAL;
+  const wireOffset =
+    offset >= -9007199254740991n && offset <= 9007199254740991n ? number(offset) : offset;
   return numeric(
     options,
     memory,
-    { kind: "seek", fd: fd >>> 0, offset: number(offset), whence: selected },
+    { kind: "seek", fd: fd >>> 0, offset: wireOffset, whence: selected },
     out,
     8,
   );
@@ -208,7 +213,7 @@ function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out:
   options.lane.check();
   if (result.kind === "error") return result.errno;
   const value = result.value;
-  if (typeof value === "number" || "filetype" in value) return EIO;
+  if (typeof value !== "object" || value === null || "filetype" in value) return EIO;
   memory.span(out, FILESTAT_BYTES);
   if ("stream" in value) encodeFilestat(memory, out >>> 0, null, value.stream);
   else encodeFilestat(memory, out >>> 0, value, 0);
@@ -219,7 +224,8 @@ function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, ou
   const result = options.lane.call({ kind: "fdstat", fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
-  if (typeof result.value === "number" || !("filetype" in result.value)) return EIO;
+  if (typeof result.value !== "object" || result.value === null || !("filetype" in result.value))
+    return EIO;
   const target = memory.span(out, 24);
   typedArrayFill(target, 0);
   target[0] = result.value.filetype;

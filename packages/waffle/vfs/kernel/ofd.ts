@@ -4,6 +4,9 @@ import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import {
   MAX_OPEN_FDS_PER_PROCESS,
+  STATUS_FLAG_APPEND,
+  STATUS_FLAG_NONBLOCK,
+  STATUS_FLAG_SYNC,
   SlotAccess,
   SlotKind,
   rightsToSlotAccess,
@@ -12,7 +15,7 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-export { MAX_OPEN_FDS_PER_PROCESS };
+export { MAX_OPEN_FDS_PER_PROCESS, STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK, STATUS_FLAG_SYNC };
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -39,9 +42,6 @@ export const FD_FLAG_CLOEXEC = 1;
 const STATUS_FLAG_RDONLY = 0x0;
 const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
-export const STATUS_FLAG_APPEND = 0x400;
-export const STATUS_FLAG_NONBLOCK = 0x800;
-export const STATUS_FLAG_SYNC = 0x101000;
 
 export const PIPE_BUF = 4096;
 

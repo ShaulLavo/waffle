@@ -2,6 +2,8 @@ import { clampDirPageLimit, joinPathComponents } from "./bytes.js";
 import type { VfsEngine } from "./engine.js";
 import {
   reconstructCanonicalDirPath,
+  retainReopenResources,
+  validateOpenTarget,
   type MountNode,
   type RetainedDirRef,
   type WasiEngineHost,
@@ -28,6 +30,37 @@ import {
 } from "./types.js";
 
 const DOT_BYTES = new Uint8Array([0x2e]);
+
+/** Reopen `source`'s live inode as a fresh independent OFD (offset 0, independent flags). */
+export async function reopenOpenFile(
+  engine: VfsEngine,
+  source: VfsOpenFile,
+  options: OpenOptions,
+  caller: CallerContext = ROOT_CALLER,
+): Promise<VfsOpenFile> {
+  if (options.create || options.exclusive) {
+    throw new VfsErrnoError(Errno.EINVAL, "Cannot create or exclusive-open an existing fd");
+  }
+  const host = engine.wasiOpsHost();
+  const mount = host.getMount(source.mountId);
+  if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Mount is no longer active");
+  const inode = await mount.driver.getattr(caller, source.inode);
+  validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
+  host.retainMountRef(mount.id);
+  const ptyHandle = await retainReopenResources(mount, inode, caller, () =>
+    host.releaseMountRef(mount.id),
+  );
+  const file = host.createOfd(mount, inode.ino, options, caller, ptyHandle);
+  const wantsWrite = options.access === "write" || options.access === "readwrite";
+  if (!options.truncate || !wantsWrite || inode.kind !== "file") return file;
+  try {
+    await file.truncate(0n);
+    return file;
+  } catch (err) {
+    await file.close().catch(() => {});
+    throw err;
+  }
+}
 
 export type StatAtResult =
   | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }

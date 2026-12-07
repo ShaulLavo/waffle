@@ -19,6 +19,7 @@ type Handler = (
 const released = Promise.withResolvers<void>();
 let selected: DescriptorCase | undefined;
 let reads = 0;
+let writes = 0;
 let held = false;
 
 async function hold(operation: DescriptorCase, args: number[]): Promise<void> {
@@ -28,14 +29,13 @@ async function hold(operation: DescriptorCase, args: number[]): Promise<void> {
   self.postMessage({ kind: "fd-released" });
 }
 
-/** The second two-byte positioned read at offset 0, or the positioned write at offset 0. */
+/** The fourth two-byte sequential read (after seeking back to 0), or the second sequential write. */
 function holdFor(req: HeldRequest): Promise<void> | undefined {
   if (held || selected === undefined) return;
-  const offset = Number(req.arg1);
-  if (selected === "read" && req.opcode === VfsOpcode.PREAD && req.arg2 === 2n && offset === 0)
-    return ++reads === 2 ? hold("read", [2, offset]) : undefined;
-  if (selected === "write" && req.opcode === VfsOpcode.PWRITE && offset === 0)
-    return hold("write", [offset]);
+  if (selected === "read" && req.opcode === VfsOpcode.READ && req.arg2 === 2n)
+    return ++reads === 4 ? hold("read", [2]) : undefined;
+  if (selected === "write" && req.opcode === VfsOpcode.WRITE)
+    return ++writes === 2 ? hold("write", []) : undefined;
 }
 
 for (const name of ["handleRead", "handleWrite"]) {

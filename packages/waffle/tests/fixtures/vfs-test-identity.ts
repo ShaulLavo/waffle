@@ -58,7 +58,10 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
     const channel = new MessageChannel();
     ports.push(channel.port1, channel.port2);
     const admitted = kernel.supervisor.registerExternalLane(identity.laneId, identity.sab);
-    kernel.dispatcher.attachLane(admitted.view, channel.port1, { caller });
+    kernel.dispatcher.attachLane(admitted.view, channel.port1, {
+      caller,
+      slotTable: identity.slotTable,
+    });
     return channel.port2;
   };
   return {

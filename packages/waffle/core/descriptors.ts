@@ -56,7 +56,7 @@ export interface Stream {
   revoke?(): void;
 }
 export type Resource =
-  | { kind: "file"; handle: FileHandle; offset: number; append: boolean; fdflags?: number }
+  | { kind: "file"; handle: FileHandle; append: boolean; fdflags?: number }
   | { kind: "directory"; handle: FileHandle }
   | Stream;
 

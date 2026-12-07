@@ -1,6 +1,6 @@
 import { atomicsWaitAsync } from "./intrinsics/host.js";
 import type { DescriptorTable, Resource } from "../core/descriptors.js";
-import { claimFileOffset, shareFileResource } from "../core/open-file.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
@@ -16,6 +16,7 @@ export class CommandStdio {
   readonly stderr: CommandOutput;
   private readonly connection: VfsConnection | undefined;
   private readonly guest: VfsGuestClient | undefined;
+  private section: FilesystemSection | undefined;
   private readonly pending = new Set<Promise<unknown>>();
   private readonly queues = new WeakMap<object, Promise<unknown>>();
 
@@ -130,26 +131,23 @@ export class CommandStdio {
     if (!guest || !connection) {
       throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection");
     }
-    shareFileResource(resource, connection);
-    for (;;) {
-      this.check();
-      // Every step holds the filesystem section, reads too: quiescence must not release the
-      // connection or the fd record under a pending read. Revocation wakes a parked one.
-      const claim = claimFileOffset(resource, true);
-      if (claim.kind === "failed") throw stdioError(-claim.errno);
-      if (claim.kind === "busy") {
-        await this.wait([claim.word], [claim.observed]);
-        continue;
-      }
-      const lease = claim.lease;
-      try {
-        return await this.runFileIoStep(guest, resource, bytes, writing, lease);
-      } catch (error) {
-        if (error instanceof CommandStdioError) throw error;
-        throw stdioError(-fsErrno(error));
-      } finally {
-        lease.release();
-      }
+    this.check();
+    // Every step holds the filesystem section, reads too: quiescence must not release the
+    // connection or the fd record under a pending read. Revocation wakes a parked one.
+    let section: FilesystemSection;
+    try {
+      section = this.section ??= new FilesystemSection(connection);
+      section.enter();
+    } catch (error) {
+      throw stdioError(-fsErrno(error));
+    }
+    try {
+      return await this.runFileIoStep(guest, resource, bytes, writing);
+    } catch (error) {
+      if (error instanceof CommandStdioError) throw error;
+      throw stdioError(-fsErrno(error));
+    } finally {
+      section.exit();
     }
   }
 
@@ -158,21 +156,12 @@ export class CommandStdio {
     resource: Extract<Resource, { kind: "file" }>,
     bytes: Uint8Array,
     writing: boolean,
-    lease: { readonly append: boolean; readonly position: number; commit(next: number): void },
   ): Promise<number> {
     // The command's fd already sits in its own kernel table: SPAWN_FDS or exec staging cloned
-    // it there, and the process teardown closes it with the record.
+    // it there, and the process teardown closes it with the record. Sequential writes honor live
+    // kernel OFD `O_APPEND` atomically without relying on a stale guest-local copy.
     const kfd = resource.handle;
-    if (writing && lease.append) {
-      const appended = await guest.appendFd(kfd, bytes);
-      lease.commit(appended.offset);
-      this.check();
-      return appended.written;
-    }
-    const count = writing
-      ? await guest.writev(kfd, [bytes], BigInt(lease.position))
-      : await guest.readv(kfd, [bytes], BigInt(lease.position));
-    if (count > 0) lease.commit(lease.position + count);
+    const count = writing ? await guest.writev(kfd, [bytes]) : await guest.readv(kfd, [bytes]);
     this.check();
     return count;
   }

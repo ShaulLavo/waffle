@@ -76,7 +76,7 @@ test("regular-file read traverses the real delayed FS service while a sibling wr
     await blocked.idle;
     expect(Array.from(new Uint8Array(fixture.memory.buffer, 256, 4))).toEqual([65, 65, 65, 65]);
     expect(new Uint32Array(fixture.memory.buffer)[160 / 4]).toBe(4);
-    expect(fixture.resource.offset).toBe(4);
+    expect(fixture.client.seek(fixture.resource.handle, 0n, "current")).toBe(4n);
     expect(fixture.failures).toEqual([]);
   } finally {
     await fixture.dispose();

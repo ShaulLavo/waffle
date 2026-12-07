@@ -1,5 +1,5 @@
 import { assertDescriptorKinds } from "./fixtures/fd-kind-cases.js";
-import { controlWait, controlLoad, controlStore, controlExchange } from "../proc/control.js";
+import { controlWait, controlLoad, controlExchange } from "../proc/control.js";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Worker } from "node:worker_threads";
@@ -7,8 +7,7 @@ import type { PipeEndpointHandle } from "../proc/pipes.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
 import { createNullDevice } from "../core/devices.js";
-import { claimFileOffset, shareFileResource } from "../core/open-file.js";
-import { TestVfs, createTestVfsConnection, createTestVfsIdentity } from "./vfs-test-fs.js";
+import { TestVfs, createTestVfsConnection } from "./vfs-test-fs.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -341,24 +340,25 @@ test("runtime_proc handles files in the existing fd namespace and shares offsets
   const handle = f.fs.create(resolved, "file");
   if (typeof handle !== "number") throw new Error("create failed");
   f.fs.retain(handle);
-  const fd = f.descriptors.open({ kind: "file", handle, offset: 0, append: false }, ALL, ALL, () =>
+  const fd = f.descriptors.open({ kind: "file", handle, append: false }, ALL, ALL, () =>
     f.fs.release(handle),
   );
   f.put("abcdef");
   expect(f.abi.imports.write!(fd, 2048, 6)).toBe(6);
   const file = f.descriptors.get(fd)!.resource;
   if (file.kind !== "file") throw new Error("not file");
-  file.offset = 0;
+  f.fs.seek(file.handle, 0n, "set");
   const duplicate = f.abi.imports.dup!(fd);
   expect(f.abi.imports.read!(fd, 4096, 2)).toBe(2);
   expect(f.abi.imports.read!(duplicate, 4098, 4)).toBe(4);
   expect(decoder.decode(f.bytes().subarray(4096, 4102))).toBe("abcdef");
-  expect(file.offset).toBe(6);
+  expect(f.fs.seek(file.handle, 0n, "current")).toBe(6n);
   expect(f.abi.imports.read!(duplicate, 4096, 2)).toBe(0);
+  expect(f.fs.setFileFlags(file.handle, 1)).toBe(0);
   file.append = true;
-  file.offset = 0;
+  f.fs.seek(file.handle, 0n, "set");
   expect(f.abi.imports.write!(duplicate, 2048, 2)).toBe(2);
-  expect(file.offset).toBe(8);
+  expect(f.fs.seek(file.handle, 0n, "current")).toBe(8n);
   f.sub(0, 0, fd);
   f.sub(1, 1, duplicate);
   expect(f.abi.imports.poll!(256, 2, 0, 512)).toBe(2);
@@ -458,7 +458,8 @@ test("zero-time read observation preserves files, null and both pipe directions"
   if (typeof handle !== "number") throw new Error("create failed");
   f.fs.retain(handle);
   expect(f.fs.write(handle, [encoder.encode("abc")], 0)).toBe(3);
-  const file = { kind: "file" as const, handle, offset: 1, append: false };
+  f.fs.seek(handle, 1n, "set");
+  const file = { kind: "file" as const, handle, append: false };
   const owner = f.descriptors.open(file, ALL, ALL, () => f.fs.release(handle));
   const writeOnly = f.descriptors.dup(owner);
   f.descriptors.get(writeOnly)!.rightsBase &= ~(1n << 1n);
@@ -473,13 +474,13 @@ test("zero-time read observation preserves files, null and both pipe directions"
   observe(owner, 1);
   observe(writeOnly, 1);
   observe(nullFd, 1);
-  expect(file.offset).toBe(1);
+  expect(f.fs.seek(handle, 0n, "current")).toBe(1n);
   expect(f.abi.imports.read!(writeOnly, 4096, 1)).toBe(-76);
   expect(f.abi.imports.read!(nullFd, 4096, 1)).toBe(-76);
   expect(f.abi.imports.read!(owner, 4096, 2)).toBe(2);
   expect(decoder.decode(f.bytes().subarray(4096, 4098))).toBe("bc");
   observe(owner, 1);
-  expect(file.offset).toBe(3);
+  expect(f.fs.seek(handle, 0n, "current")).toBe(3n);
 
   const [reader, writer] = f.pipe();
   observe(reader, 0);
@@ -732,15 +733,13 @@ test("cold file I/O uses nonblocking hooks and commits only the successful retry
       ready = true;
     },
   });
-  const resource = { kind: "file" as const, handle: 42, offset: 3, append: false };
+  const resource = { kind: "file" as const, handle: 42, append: false };
   const fd = f.descriptors.open(resource, ALL, ALL);
   f.put("first");
   expect(f.abi.imports.write!(fd, 2048, 5)).toBe(-6);
-  expect(resource.offset).toBe(3);
   expect(commits).toBe(0);
   f.sub(0, 0, fd);
   expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(1);
-  expect(resource.offset).toBe(3);
   expect(commits).toBe(0);
   f.sub(0, 1, fd);
   f.sub(1, 3, 8);
@@ -749,36 +748,11 @@ test("cold file I/O uses nonblocking hooks and commits only the successful retry
   expect(f.abi.imports.write!(fd, 2048, 5)).toBe(5);
   expect(text).toBe("later");
   expect(commits).toBe(1);
-  expect(resource.offset).toBe(8);
   expect(f.abi.imports.read!(fd, 4096, 1)).toBe(1);
   expect(f.bytes()[4096]).toBe(120);
-  expect(resource.offset).toBe(9);
   resource.append = true;
   expect(f.abi.imports.write!(fd, 2048, 5)).toBe(5);
-  expect(resource.offset).toBe(25);
-});
-
-test("shared file-offset contention returns EAGAIN until poll can observe the lock release", () => {
-  const identity = createTestVfsIdentity();
-  const f = fixture({
-    wait() {
-      controlStore(cells, 0, 0);
-    },
-  });
-  const resource = { kind: "file" as const, handle: 0, offset: 0, append: false };
-  const buffer = shareFileResource(resource, identity);
-  const cells = new Int32Array(buffer);
-  const otherOwner = identity.owner + 1;
-  controlStore(cells, 0, otherOwner);
-  const fd = f.descriptors.open(resource, ALL, ALL);
-  expect(f.abi.imports.read!(fd, 4096, 1)).toBe(-6);
-  expect(resource.offset).toBe(0);
-  f.sub(0, 0, fd);
-  expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(1);
-  expect(controlLoad(cells, 0)).toBe(otherOwner);
-  expect(resource.offset).toBe(0);
-  expect(f.abi.imports.poll!(256, 1, 100, 512)).toBe(1);
-  expect(controlLoad(cells, 0)).toBe(0);
+  expect(commits).toBe(2);
 });
 
 test("poll observes remaining handled signals after a wake hint is consumed and returns on fatal interrupts", () => {
@@ -1645,11 +1619,7 @@ test("poll parks on fs.signal only for pure fs waits and keeps mixed or service-
     ioReadiness: () => ({ readable: fileReady, writable: false, hangup: false }),
     ioPending: () => !fileReady,
   });
-  const fileFd = f.descriptors.open(
-    { kind: "file", handle: 1, offset: 0, append: false },
-    ALL,
-    ALL,
-  );
+  const fileFd = f.descriptors.open({ kind: "file", handle: 1, append: false }, ALL, ALL);
   expect(f.abi.imports.pipe!(32)).toBe(0);
   const pipeReader = f.view().getUint32(32, true);
 
@@ -1700,7 +1670,7 @@ test("poll parks on fs.signal only for pure fs waits and keeps mixed or service-
   expect(waitWords).toEqual(["process.wake"]);
 });
 
-test("VFS file I/O preserves shared offsets across contention and pending signals", () => {
+test("VFS file I/O advances the kernel cursor on sequential write and read", () => {
   const connection = createTestVfsConnection();
   const client = new VfsRuntimeClient(connection.client);
   cleanups.push(() => {
@@ -1712,28 +1682,16 @@ test("VFS file I/O preserves shared offsets across contention and pending signal
   if (typeof resolved === "number" || resolved.node === undefined)
     throw new Error("resolve failed");
   client.retain(resolved.node);
-  const resource = { kind: "file" as const, handle: resolved.node, offset: 0, append: false };
-  shareFileResource(resource, client.connection);
+  const resource = { kind: "file" as const, handle: resolved.node, append: false };
   const f = fixture({ fs: client });
   const fd = f.descriptors.open(resource, ALL, ALL);
-  f.abi.imports.signal!(2, 2);
-  const claim = claimFileOffset(resource);
-  if (claim.kind !== "acquired") throw new Error("offset claim failed");
-  try {
-    f.supervisor.kill(f.pid, 2);
-    f.bytes().set(encoder.encode("LIVE"), 1024);
-    expect(f.abi.imports.write!(fd, 1024, 4)).toBe(-6);
-    expect(resource.offset).toBe(0);
-    expect(f.abi.imports.interrupted!()).toBe(2);
-  } finally {
-    claim.lease.release();
-  }
+  f.bytes().set(encoder.encode("LIVE"), 1024);
   expect(f.abi.imports.write!(fd, 1024, 4)).toBe(4);
-  expect(resource.offset).toBe(4);
-  resource.offset = 0;
+  expect(client.seek(resolved.node, 0n, "current")).toBe(4n);
+  client.seek(resolved.node, 0n, "set");
   expect(f.abi.imports.read!(fd, 1024, 4)).toBe(4);
   expect(decoder.decode(f.bytes().subarray(1024, 1028))).toBe("LIVE");
-  expect(resource.offset).toBe(4);
+  expect(client.seek(resolved.node, 0n, "current")).toBe(4n);
 });
 
 test("pipe2 and fd_dup set close-on-exec atomically; dup and dup2 clear it", () => {

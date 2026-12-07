@@ -38,7 +38,7 @@ function stream(kind: Stream["kind"], fdflags = 4): Stream {
 }
 
 function testResource(kind: Resource["kind"], handle: number): Resource {
-  if (kind === "file") return { kind, handle, offset: 91, append: true, fdflags: 30 };
+  if (kind === "file") return { kind, handle, append: true, fdflags: 30 };
   if (kind === "directory") return { kind, handle };
   return stream(kind);
 }
@@ -60,12 +60,20 @@ for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"]
           rightsInheriting: 0n,
         },
       };
+      let cursorAfterDispatch: bigint | undefined;
+      if (resource.kind === "file") {
+        expect(fixture.client.setFileFlags(resource.handle, 5)).toBe(0);
+        fixture.client.seek(resource.handle, 91n, "set");
+        fixture.setAfterDispatch(() => {
+          cursorAfterDispatch = fixture.client.seek(resource.handle, 0n, "current");
+        });
+      }
       await run(fixture, store(32, query(fd, 256)).concat(store(36, query(fd, 280))));
       expect(record(fixture.memory, 256)).toEqual(expected.value);
       expect(record(fixture.memory, 280)).toEqual(expected.value);
       expect(Array.from(new Int32Array(fixture.memory.buffer, 32, 2))).toEqual([0, 0]);
       expect(entry.description.references).toBe(references);
-      if (resource.kind === "file") expect(resource.offset).toBe(91);
+      if (resource.kind === "file") expect(cursorAfterDispatch).toBe(91n);
       expect(fixture.events.some((event) => event.kind === "held")).toBe(false);
     } finally {
       await fixture.dispose();
@@ -79,12 +87,18 @@ test("real guest/lane/service fdstat preserves unsigned 64-bit rights and curren
     const entry = fixture.descriptors.get(fixture.fd)!;
     entry.rightsBase = rightsBase;
     entry.rightsInheriting = rightsInheriting;
-    fixture.resource.offset = 19;
+    fixture.client.seek(fixture.resource.handle, 19n, "set");
+    expect(fixture.client.setFileFlags(fixture.resource.handle, 5)).toBe(0);
     Object.assign(fixture.resource, { append: true, fdflags: 30 });
     const references = entry.description.references;
     let calls = 0;
+    let cursorAfterDispatch: bigint | undefined;
     fixture.setAfterDispatch(() => {
-      if (++calls === 1) Object.assign(fixture.resource, { append: false, fdflags: 31 });
+      if (++calls === 1) {
+        expect(fixture.client.setFileFlags(fixture.resource.handle, 4)).toBe(0);
+        Object.assign(fixture.resource, { append: false, fdflags: 31 });
+      }
+      cursorAfterDispatch = fixture.client.seek(fixture.resource.handle, 0n, "current");
     });
     new Uint8Array(fixture.memory.buffer, 255, 50).fill(77);
     await run(fixture, store(32, query(fixture.fd, 256)).concat(store(36, query(fixture.fd, 280))));
@@ -103,7 +117,7 @@ test("real guest/lane/service fdstat preserves unsigned 64-bit rights and curren
     });
     expect(new Uint8Array(fixture.memory.buffer)[255]).toBe(77);
     expect(new Uint8Array(fixture.memory.buffer)[304]).toBe(77);
-    expect(fixture.resource.offset).toBe(19);
+    expect(cursorAfterDispatch).toBe(19n);
     expect(entry.description.references).toBe(references);
     expect(fixture.requests.map(({ request }) => request)).toEqual([
       { kind: "fdstat", fd: fixture.fd },
@@ -272,12 +286,11 @@ test("fdstat observes canonical metadata while another lane holds the same file'
     expect(view.getUint32(36, true)).toBe(0);
     expect(record(fixture.memory, 256).rightsBase).toBe(0n);
     expect(entry.description.references).toBe(references);
-    expect(fixture.resource.offset).toBe(0);
     expect(reader.events.some((event) => event.kind === "host-idle")).toBe(false);
     fixture.send({ kind: "release" });
     await reader.idle;
     expect(view.getUint32(160, true)).toBe(4);
-    expect(fixture.resource.offset).toBe(4);
+    expect(fixture.client.seek(fixture.resource.handle, 0n, "current")).toBe(4n);
   } finally {
     fixture.send({ kind: "release" });
     await fixture.dispose();

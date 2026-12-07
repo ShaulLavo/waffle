@@ -42,7 +42,7 @@ function repeatedExports(
     for (let index = 0; index < 2; index++) {
       const token = codec.export(descriptor, index);
       assert.ok(isFilesystemKernelFdToken(token));
-      assert.equal(token.offset, expected, "repeated export preserves offset buffer identity");
+      assert.equal(token.ofd, expected, "repeated export preserves ofd buffer identity");
       assert.equal(calls, 0, "repeated export avoids mutable buffer getter");
     }
   } finally {
@@ -59,37 +59,29 @@ async function repeatedFilesystemExports(imported: boolean): Promise<void> {
   let childLane: { dispose(): void } | undefined;
   let child: VfsRuntimeClient | undefined;
   try {
-    client.writeFile("/file", new TextEncoder().encode("abcdef"));
     const root = client.preopen("/");
-    const resolved = client.resolve(root, "file", true);
-    assert.ok(typeof resolved !== "number" && resolved.node !== undefined);
-    const handle = resolved.node;
-    client.retain(handle);
-    const fd = parent.open({ kind: "file", handle, offset: 3, append: true }, 7n, 0n, () =>
-      client.release(handle),
-    );
+    client.retain(root);
+    const fd = parent.open({ kind: "directory", handle: root }, 7n, 0n, () => client.release(root));
     const exporter = createFilesystemDescriptorCodec(client);
     const descriptor = parent.get(fd);
     assert.ok(descriptor);
     const token = exporter.export(descriptor, fd);
     assert.ok(isFilesystemKernelFdToken(token));
-    assert.ok(token.offset);
-    if (!imported) return repeatedExports(exporter, descriptor, token.offset);
+    assert.ok(token.ofd);
+    if (!imported) return repeatedExports(exporter, descriptor, token.ofd);
     // The child's table holds a clone of the parent's kernel fd, as SPAWN_FDS leaves it.
     const { staged, connection } = await stageTestVfsSuccessor(client.connection, [token.kernelFd]);
     childLane = connection;
     staged.publish();
     const received = structuredClone({ ...token, kernelFd: staged.kernelFds[0]! });
-    assert.ok(received.offset);
+    assert.ok(received.ofd);
     child = new VfsRuntimeClient(connection.client);
     const description = createFilesystemDescriptorCodec(child).import(received, fd);
     const childFd = childTable.add(description, { rightsBase: 7n, rightsInheriting: 0n });
     const childDescriptor = childTable.get(childFd);
     assert.ok(childDescriptor);
-    assert.equal(description.resource.kind, "file");
-    repeatedExports(createFilesystemDescriptorCodec(child), childDescriptor, received.offset);
-    assert.equal(descriptor.resource.kind === "file" && descriptor.resource.offset, 3);
-    assert.equal(descriptor.resource.kind === "file" && descriptor.resource.append, true);
+    assert.equal(description.resource.kind, "directory");
+    repeatedExports(createFilesystemDescriptorCodec(child), childDescriptor, received.ofd);
   } finally {
     childTable.dispose();
     parent.dispose();

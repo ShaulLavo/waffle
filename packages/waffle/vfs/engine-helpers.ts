@@ -1,5 +1,5 @@
 import { joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
-import type { DevfsPtyHandle } from "./devfs.js";
+import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
@@ -124,6 +124,13 @@ export interface WasiEngineHost {
   getMount(mountId: MountId): MountNode | undefined;
   retainMountRef(mountId: MountId): void;
   releaseMountRef(mountId: MountId): Promise<void>;
+  createOfd(
+    mount: MountNode,
+    inode: InodeId,
+    options: OpenOptions,
+    caller: CallerContext,
+    ptyHandle?: DevfsPtyHandle,
+  ): VfsOpenFile;
   emitMutation(event: MutationWatchEvent): void;
   runMutation<T>(fn: () => Promise<T>): Promise<T>;
   openParentRoot(
@@ -621,6 +628,28 @@ function accessMaskFor(access: OpenOptions["access"]): number {
 }
 
 /** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
+/** Retain the inode and optional devfs PTY resource when reopening an existing open file. */
+export async function retainReopenResources(
+  mount: MountNode,
+  inode: InodeRecord,
+  caller: CallerContext,
+  releaseMount: () => Promise<void>,
+): Promise<DevfsPtyHandle | undefined> {
+  let inodeRetained = false;
+  try {
+    mount.driver.retainOpen(inode.ino);
+    inodeRetained = true;
+    if (inode.kind === "device" && mount.driver instanceof DevfsDriver) {
+      return await mount.driver.openDeviceResource(caller, inode.ino);
+    }
+    return undefined;
+  } catch (err) {
+    if (inodeRetained) mount.driver.releaseOpen(inode.ino);
+    await releaseMount();
+    throw err;
+  }
+}
+
 export function validateOpenTarget(params: {
   readonly inode: InodeRecord;
   readonly mountFlags: MountFlags;

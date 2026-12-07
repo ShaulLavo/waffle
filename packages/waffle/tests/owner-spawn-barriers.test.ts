@@ -219,7 +219,7 @@ function fixture(
       const body = plan.request;
       body.resources.push({ kind: "vfs", resource: "file", kernelFd: 5 });
       const entries = (plan.attachment?.entries ?? []).concat([
-        { kind: "vfs", offset: new SharedArrayBuffer(8) } satisfies AttachmentEntry,
+        { kind: "vfs", fdflags: 0 } satisfies AttachmentEntry,
       ]);
       body.bindings.push({
         fd: 3,

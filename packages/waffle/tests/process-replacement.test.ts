@@ -1648,11 +1648,7 @@ test("an export failure before post leaves the source's descriptors untouched", 
   try {
     const [reader, writer] = f.caller.host.createPipe();
     const fd = f.caller.fds.open(writer, 0n, 0n);
-    const unsupported = f.caller.fds.open(
-      { kind: "file", handle: 123, offset: 0, append: false },
-      0n,
-      0n,
-    );
+    const unsupported = f.caller.fds.open({ kind: "file", handle: 123, append: false }, 0n, 0n);
     await f.flush(f.pid);
     let posted = 0;
     f.caller.service.options.postMessage = () => {

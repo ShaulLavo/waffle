@@ -115,21 +115,22 @@ test("positioned transfers require seek rights and reject streams before negativ
 
 test("positioned reads and writes leave the offset and append selection independent", () => {
   using((f) => {
-    f.file.offset = 3;
+    f.fs.seek(f.file.handle, 3n, "set");
+    expect(f.fs.setFileFlags(f.file.handle, 1)).toBe(0);
     f.file.append = true;
     expect(f.transfer("fd_pread", f.fd, 1n)).toBe(0);
     expect(f.view().getUint32(128, true)).toBe(2);
     expect(new TextDecoder().decode(f.bytes().slice(4096, 4098))).toBe("bc");
-    expect(f.file.offset).toBe(3);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(3n);
     f.bytes().set(encoder.encode("XY"), 4096);
     expect(f.transfer("fd_pwrite", f.fd, 1n)).toBe(0);
-    expect(f.file.offset).toBe(3);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(3n);
     expect(f.transfer("fd_write")).toBe(0);
-    expect(f.file.offset).toBe(8);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(8n);
     expect(new TextDecoder().decode(f.fs.readFile("/data"))).toBe("aXYdefXY");
-    f.file.offset = 3;
+    f.fs.seek(f.file.handle, 3n, "set");
     expect(f.transfer("fd_read")).toBe(0);
-    expect(f.file.offset).toBe(5);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(5n);
     expect(new TextDecoder().decode(f.bytes().slice(4096, 4098))).toBe("de");
   });
 });
@@ -142,7 +143,7 @@ test("zero-count file writes skip invalid iovecs but still write the result coun
       expect(f.view().getUint32(128, true)).toBe(0);
       expect(f.transfer(name, f.fd, 0n, 128, -1, 1)).toBe(29);
     }
-    expect(f.file.offset).toBe(0);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(0n);
     expect(new TextDecoder().decode(f.fs.readFile("/data"))).toBe("abcdef");
   });
 });
@@ -209,7 +210,7 @@ test("ordinary output faults still occur after I/O, unlike reopen validation", (
   using((f) => {
     f.bytes().set(encoder.encode("XY"), 4096);
     expect(f.transfer("fd_write", f.fd, 0n, f.bytes().length - 1)).toBe(29);
-    expect(f.file.offset).toBe(2);
+    expect(f.fs.seek(f.file.handle, 0n, "current")).toBe(2n);
     expect(new TextDecoder().decode(f.fs.readFile("/data"))).toBe("XYcdef");
     expect(f.traces).toEqual([]);
     expect(f.diagnostics).toHaveLength(1);

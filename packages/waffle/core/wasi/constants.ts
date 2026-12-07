@@ -37,12 +37,11 @@ export const ENOSYS = 52;
 export const ENOTDIR = 54;
 export const ENOTSOCK = 57;
 export const ENOTSUP = 58;
-export const EOVERFLOW = 61;
 export const EROFS = 69;
 export const ESPIPE = 70;
 export const ENOTCAPABLE = 76;
 
-export const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
+const MAX_FILE_SIZE = BigInt(Number.MAX_SAFE_INTEGER);
 export function isSupportedFileSize(size: bigint): boolean {
   return size >= 0n && size <= MAX_FILE_SIZE;
 }

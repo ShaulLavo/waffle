@@ -1,6 +1,7 @@
 import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
-import { shareDirectoryOfd, shareFileResource } from "../core/open-file.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { shareDirectoryOfd } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { isInstance, isSharedArrayBuffer } from "./intrinsics.ts";
 import type { WorkerDescriptorCodec } from "./worker-client.js";
@@ -13,7 +14,7 @@ export interface FilesystemKernelFdToken {
   readonly kind: "filesystem";
   readonly resource: "file" | "directory";
   readonly kernelFd: number;
-  readonly offset?: SharedArrayBuffer;
+  readonly fdflags?: number;
   readonly ofd?: SharedArrayBuffer;
 }
 
@@ -49,8 +50,15 @@ export function createFilesystemDescriptorCodec(
         throw new TypeError("not a filesystem descriptor");
       }
       if (!client) throw new TypeError("filesystem export requires a client");
-      const offset =
-        resource.kind === "file" ? shareFileResource(resource, client.connection) : undefined;
+      let fdflags: number | undefined;
+      if (resource.kind === "file") {
+        const live = client.getFileFlags(resource.handle);
+        const base = resource.fdflags ?? 0;
+        fdflags =
+          live !== undefined
+            ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
+            : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+      }
       const dirOfd =
         resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
       const kernelFd = client.kernelFd(resource.handle);
@@ -58,7 +66,7 @@ export function createFilesystemDescriptorCodec(
         kind: "filesystem",
         resource: resource.kind,
         kernelFd,
-        ...(offset ? { offset } : {}),
+        ...(fdflags !== undefined ? { fdflags } : {}),
         ...(dirOfd ? { ofd: dirOfd } : {}),
       };
     },
@@ -83,17 +91,15 @@ export function createFilesystemDescriptorCodec(
   };
 }
 
-/** Rebuild an imported descriptor's resource around `handle`, sharing its offset or OFD state. */
+/** Rebuild an imported descriptor's resource around `handle`, sharing its kernel OFD state. */
 function importedResource(
   token: FilesystemKernelFdToken,
   identity: VfsIdentity,
   handle: number,
 ): Resource {
   if (token.resource === "file") {
-    if (!isSharedArrayBuffer(token.offset)) throw new TypeError("file offset is missing");
-    const resource: Resource = { kind: "file", handle, offset: 0, append: false };
-    shareFileResource(resource, identity, token.offset);
-    return resource;
+    const fdflags = token.fdflags ?? 0;
+    return { kind: "file", handle, append: (fdflags & 1) !== 0, fdflags };
   }
   if (token.resource !== "directory") throw new TypeError("filesystem resource kind is unknown");
   const resource: Resource = { kind: "directory", handle };

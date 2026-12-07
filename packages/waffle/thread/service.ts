@@ -1,11 +1,6 @@
 import { DescriptorTable, type Descriptor, type Resource } from "../core/descriptors.ts";
 import { FilesystemError } from "../core/filesystem.ts";
 import {
-  claimFileOffset,
-  shareFileResource,
-  type AsyncFileOffsetLease,
-} from "../core/open-file.ts";
-import {
   RIGHT_FD_READ,
   RIGHT_FD_WRITE,
   RIGHT_FD_SEEK,
@@ -39,18 +34,30 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   socket: 6,
 };
 const FDFLAG_APPEND = 1;
-function descriptorFlags(resource: Resource): number {
+const FDFLAG_NONBLOCK = 4;
+const MAX_SAFE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+function cursorValue(pos: bigint): number | bigint {
+  return pos <= MAX_SAFE_OFFSET ? Number(pos) : pos;
+}
+function descriptorFlags(resource: Resource, filesystem: FilesystemClient): number {
   if (resource.kind === "directory") return 0;
   const flags = resource.fdflags ?? 0;
   if (resource.kind !== "file") return flags;
+  let live: number | undefined;
+  try {
+    live = filesystem.getFileFlags(resource.handle);
+  } catch {
+    live = undefined;
+  }
+  if (live !== undefined) return (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live;
   return (flags & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
 }
 
-function descriptorStat(entry: Descriptor): ThreadDescriptorStat {
+function descriptorStat(entry: Descriptor, filesystem: FilesystemClient): ThreadDescriptorStat {
   const resource = entry.resource;
   return {
     filetype: filetypes[resource.kind],
-    flags: descriptorFlags(resource),
+    flags: descriptorFlags(resource, filesystem),
     rightsBase: entry.rightsBase,
     rightsInheriting: entry.rightsInheriting,
   };
@@ -117,7 +124,7 @@ export class ThreadService {
     const pin = this.options.descriptors.get(request.fd);
     if (!pin) return Promise.resolve({ kind: "error", errno: 8 });
     if (request.kind === "fdstat")
-      return Promise.resolve({ kind: "ok", value: descriptorStat(pin) });
+      return Promise.resolve({ kind: "ok", value: descriptorStat(pin, this.options.filesystem) });
     if (request.kind === "close") {
       try {
         this.options.descriptors.close(request.fd);
@@ -283,7 +290,6 @@ export class ThreadService {
         operation.request.spans.every((span) => span.length === 0)
       )
         return { kind: "ok", value: 0 };
-      shareFileResource(resource, this.options.filesystem.connection);
       if ("position" in operation.request && operation.request.position !== undefined)
         return await this.file(operation, resource, operation.request.position);
       const previous = this.tails.get(resource);
@@ -291,7 +297,7 @@ export class ThreadService {
       this.tails.set(resource, result);
       return await result;
     } catch (error) {
-      // A failed remote retirement retains pins and offsets for the aggregate cleanup owner.
+      // A failed remote retirement retains pins for the aggregate cleanup owner.
       if (this.phase !== "open") await this.retire(operation);
       return this.ioError(error);
     }
@@ -304,63 +310,29 @@ export class ThreadService {
   ) {
     await Promise.race([previous?.catch(() => {}), this.cancelled.promise]);
     this.live();
-    const lease = await this.offset(resource);
-    const leaseState: { current: "held" | "settled" | "deferred" } = { current: "held" };
-    try {
-      return await this.file(operation, resource, lease.position, lease, (next) => {
-        leaseState.current = next;
-      });
-    } finally {
-      // Revocation can reject value() while remote preparation still owns this operation.
-      if (this.phase !== "open") await this.retireSequential(operation, lease, leaseState.current);
-      if (leaseState.current !== "deferred") lease.release();
-    }
-  }
-
-  private async retireSequential(
-    operation: Operation,
-    lease: AsyncFileOffsetLease,
-    leaseState: "held" | "settled" | "deferred",
-  ): Promise<void> {
-    try {
-      await this.retire(operation);
-    } catch (error) {
-      if (leaseState === "settled") lease.release();
-      throw error;
-    }
-  }
-
-  private async offset(resource: FileResource): Promise<AsyncFileOffsetLease> {
-    for (;;) {
-      this.live();
-      const claim = claimFileOffset(resource);
-      if (claim.kind === "acquired") return claim.lease;
-      if (claim.kind === "failed") throw new FilesystemError(claim.errno);
-      await this.wait(claim.word, claim.observed);
-    }
+    return await this.file(operation, resource, undefined);
   }
 
   private async file(
     operation: Operation,
     resource: FileResource,
-    position: number,
-    lease?: AsyncFileOffsetLease,
-    onLeaseState?: (state: "settled" | "deferred") => void,
+    position: number | undefined,
   ): Promise<ThreadResult> {
     this.live();
     const request = operation.request;
-    if (request.kind === "tell") return { kind: "ok", value: position };
-    if (request.kind === "seek") {
-      let base = 0;
-      if (request.whence === "end")
-        base = (await this.request(operation, "stat", [resource.handle])).size;
-      else if (request.whence === "current") base = position;
-      const next = base + request.offset;
-      this.position(next);
+    if (request.kind === "tell") {
+      const pos: bigint = await this.request(operation, "seek", [resource.handle, 0n, "current"]);
       this.live();
-      lease!.commit(next);
-      onLeaseState?.("settled");
-      return { kind: "ok", value: next };
+      return { kind: "ok", value: cursorValue(pos) };
+    }
+    if (request.kind === "seek") {
+      const next: bigint = await this.request(operation, "seek", [
+        resource.handle,
+        BigInt(request.offset),
+        request.whence,
+      ]);
+      this.live();
+      return { kind: "ok", value: cursorValue(next) };
     }
     if (request.kind !== "read" && request.kind !== "write") throw new FilesystemError(58);
     const count = Math.min(
@@ -373,46 +345,22 @@ export class ThreadService {
         count,
         position,
       ]);
-      lease?.commit(position + bytes.length);
-      if (lease) onLeaseState?.("settled");
       this.live();
       this.scatter(request.spans, bytes);
       return { kind: "ok", value: bytes.length };
     }
     const data = this.gather(request.spans, count);
-    const append = lease?.append === true;
-    const result = await this.request(
+    const written: number = await this.request(
       operation,
-      append ? "append" : "write",
+      "write",
       [resource.handle, position],
       data,
-      lease
-        ? {
-            lease,
-            commit: (committed) => {
-              const committedWritten: number = append ? committed.written : committed;
-              lease.commit(append ? committed.offset : position + committedWritten);
-            },
-            onState: onLeaseState,
-          }
-        : undefined,
     );
-    const written: number = append ? result.written : result;
     this.live();
     return { kind: "ok", value: written };
   }
 
-  private async request(
-    operation: Operation,
-    name: string,
-    args: unknown[],
-    data?: Uint8Array,
-    writeLease?: {
-      lease: AsyncFileOffsetLease;
-      commit: (value: any) => void;
-      onState?: (state: "settled" | "deferred") => void;
-    },
-  ) {
+  private async request(operation: Operation, name: string, args: unknown[], data?: Uint8Array) {
     this.live();
     try {
       const pending = this.remoteCall(operation, name, args, data);
@@ -422,10 +370,6 @@ export class ThreadService {
         value = await pending;
       } finally {
         this.remote.delete(pending);
-      }
-      if (writeLease) {
-        writeLease.commit(value);
-        writeLease.onState?.("settled");
       }
       return value;
     } catch (error) {
@@ -447,9 +391,22 @@ export class ThreadService {
     const client = this.threadClients.get(operation.tid)?.client;
     const bytes = data ?? new Uint8Array(0);
     if (name === "stat") return fs.statAsync(args[0] as number, client);
+    if (name === "seek")
+      return fs.seekAsync(
+        args[0] as number,
+        args[1] as bigint,
+        args[2] as "set" | "current" | "end",
+        client,
+      );
     if (name === "read")
-      return fs.readAsync(args[0] as number, args[1] as number, args[2] as number, client);
-    if (name === "write") return fs.writeAsync(args[0] as number, bytes, args[1] as number, client);
+      return fs.readAsync(
+        args[0] as number,
+        args[1] as number,
+        args[2] as number | undefined,
+        client,
+      );
+    if (name === "write")
+      return fs.writeAsync(args[0] as number, bytes, args[1] as number | undefined, client);
     if (name === "append") return fs.appendAsync(args[0] as number, bytes, client);
     return Promise.reject(new FilesystemError(58, `Unsupported thread op: ${name}`));
   }
@@ -459,7 +416,6 @@ export class ThreadService {
     const resource = operation.pin.resource;
     if (resource.kind !== "file" && resource.kind !== "directory")
       return { kind: "ok", value: { stream: filetypes[resource.kind] } };
-    if (resource.kind === "file") shareFileResource(resource, this.options.filesystem.connection);
     const value = await this.request(operation, "stat", [resource.handle]);
     this.live();
     return { kind: "ok", value };

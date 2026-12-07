@@ -58,6 +58,7 @@ import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js"
 import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
+  fsErrno,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
   type VfsConnection as FilesystemConnection,
@@ -73,7 +74,6 @@ import {
   type PosixTeardownMode,
 } from "./worker/stdio.js";
 import { drainDiagnostic } from "./diagnostic.js";
-import { withFileOffset } from "../core/open-file.js";
 import type { ProcessABI } from "../proc/abi.js";
 
 import { ExecutableFormatError, startFailure, type StartFailure } from "../proc/start-failure.js";
@@ -1109,35 +1109,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       if (!data.length) return 0;
       if (resource.kind !== "file")
         return immediate ? (resource.tryWrite?.([data]) ?? -58) : resource.write([data]);
-      if (immediate) {
-        return withFileOffset(
-          resource,
-          () => {
-            if (resource.append) {
-              const result = fs.tryAppend(resource.handle, [data]);
-              if (typeof result === "number") return result;
-              resource.offset = result.offset;
-              return result.written;
-            }
-            const written = fs.tryWrite(resource.handle, [data], resource.offset);
-            if (written >= 0) resource.offset += written;
-            return written;
-          },
-          true,
-        );
-      }
-      const written = withFileOffset(resource, () => {
-        if (resource.append) {
-          const result = fs.append(resource.handle, [data]);
-          if (typeof result === "number") return result;
-          resource.offset = result.offset;
-          return result.written;
-        }
-        const written = fs.write(resource.handle, [data], resource.offset);
-        if (written >= 0) resource.offset += written;
-        return written;
-      });
-      return written;
+      return writeWorkerFile(fs, resource, data, immediate);
     };
     writeDiagnostic = (data) => {
       diagnosticWrite = true;
@@ -1585,6 +1557,27 @@ async function attachGroupMember(
     checkActive,
     wake: transport && runtime ? () => runtime.wakeWorkerProcess(transport) : undefined,
   });
+}
+
+function writeWorkerFile(
+  fs: FilesystemClient,
+  resource: { readonly handle: number; readonly append: boolean },
+  data: Uint8Array,
+  immediate: boolean,
+): number {
+  let isAppend = resource.append;
+  try {
+    const liveFlags = fs.getFileFlags(resource.handle);
+    if (liveFlags !== undefined) isAppend = (liveFlags & 1) !== 0;
+  } catch (error) {
+    return -fsErrno(error);
+  }
+  if (!isAppend)
+    return immediate ? fs.tryWrite(resource.handle, [data]) : fs.write(resource.handle, [data]);
+  const result = immediate
+    ? fs.tryAppend(resource.handle, [data])
+    : fs.append(resource.handle, [data]);
+  return typeof result === "number" ? result : result.written;
 }
 
 /** A group member's PIE image imports its memory instead of exporting one. */

@@ -37,7 +37,6 @@ import {
   type Stream,
 } from "../core/descriptors.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
-import { withFileOffset } from "../core/open-file.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
 import { readOutcome, waitStatus } from "./outcome.js";
@@ -130,8 +129,8 @@ export interface ProcessService {
 interface NonblockingFileSystem extends FileSystem {
   readonly signal?: Int32Array;
   readonly directDisabled?: boolean;
-  tryRead?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
-  tryWrite?(handle: number, chunks: readonly Uint8Array[], offset: number): number;
+  tryRead?(handle: number, chunks: readonly Uint8Array[], offset?: number): number;
+  tryWrite?(handle: number, chunks: readonly Uint8Array[], offset?: number): number;
   tryAppend?(
     handle: number,
     chunks: readonly Uint8Array[],
@@ -820,32 +819,18 @@ export class ProcessABI {
   }
   private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
     const fs: NonblockingFileSystem = this.options.fs;
-    return withFileOffset(
-      resource,
-      () => {
-        if (write && resource.append) {
-          const result = fs.tryAppend
-            ? fs.tryAppend(resource.handle, [bytes])
-            : fs.append(resource.handle, [bytes]);
-          if (typeof result === "number") return result;
-          resource.offset = result.offset;
-          return result.written;
-        }
-        const position = resource.offset;
-        let count: number;
-        if (write)
-          count = fs.tryWrite
-            ? fs.tryWrite(resource.handle, [bytes], position)
-            : fs.write(resource.handle, [bytes], position);
-        else
-          count = fs.tryRead
-            ? fs.tryRead(resource.handle, [bytes], position)
-            : fs.read(resource.handle, [bytes], position);
-        if (count >= 0) resource.offset = position + count;
-        return count;
-      },
-      true,
-    );
+    if (!write) {
+      return fs.tryRead ? fs.tryRead(resource.handle, [bytes]) : fs.read(resource.handle, [bytes]);
+    }
+    const liveFlags = fs.getFileFlags?.(resource.handle);
+    const isAppend = liveFlags !== undefined ? (liveFlags & 1) !== 0 : resource.append;
+    if (isAppend) {
+      const result = fs.tryAppend
+        ? fs.tryAppend(resource.handle, [bytes])
+        : fs.append(resource.handle, [bytes]);
+      return typeof result === "number" ? result : result.written;
+    }
+    return fs.tryWrite ? fs.tryWrite(resource.handle, [bytes]) : fs.write(resource.handle, [bytes]);
   }
   private wait(pid: number, ptr: number): number {
     this.span(ptr, 8);
@@ -1128,24 +1113,17 @@ export class ProcessABI {
     const resource = this.descriptor(sub.id, POLL).resource;
     if (resource.kind === "file") {
       // Zero-time read observation reports regular-file readiness, not whether
-      // a previous asynchronous I/O or offset-lock acquisition has completed.
+      // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
       if (sub.kind === 0 && timeout === 0)
         return { readable: true, writable: false, hangup: false };
-      let state: Readiness = { readable: false, writable: false, hangup: false };
-      const result = withFileOffset(
-        resource,
-        () => {
-          state = fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
-            readable: true,
-            writable: true,
-            hangup: false,
-          };
-          return 0;
-        },
-        true,
+      return (
+        fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
+          readable: true,
+          writable: true,
+          hangup: false,
+        }
       );
-      return result < 0 && result !== -ProcessErrno.AGAIN ? { ...state, hangup: true } : state;
     }
     if (resource.kind === "directory") return { readable: true, writable: true, hangup: false };
     // Preview1 terminal callbacks may block. Availability there is not immediate ABI I/O:

@@ -34,6 +34,7 @@ export const Errno = {
   ENOLCK: 37,
   ENOTEMPTY: 39,
   ELOOP: 40,
+  EOVERFLOW: 75,
   ENOTSOCK: 88,
   EPROTOTYPE: 91,
   ENOTSUP: 95,

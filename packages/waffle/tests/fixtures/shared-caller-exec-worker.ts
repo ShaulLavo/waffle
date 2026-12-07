@@ -24,18 +24,18 @@ function execDescriptors(context: WorkerExecutionContext) {
   const path = context.fs.resolve(root.resource.handle, "still-usable");
   assert(typeof path !== "number" && path.node !== undefined);
   const node = path.node;
-  context.fs.retain(node);
+  context.fs.retain(node, { access: "readwrite", append: true, nonblock: true });
   const resource = {
     kind: "file",
     handle: node,
-    offset: 0,
     append: true,
     fdflags: 5,
   } satisfies import("../../core/descriptors.js").Resource;
   table.openAt(7, resource, 3n, 0n, () => context.fs.release(node));
   table.inherit(11, { ...table.get(7)!, rightsBase: 1n });
   const bytes = new Uint8Array(3);
-  resource.offset += context.fs.read(node, [bytes], resource.offset);
+  assert.equal(context.fs.read(node, [bytes]), 3);
+  assert.equal(context.fs.seek(node, 0n, "current"), 3n);
   assert.equal(new TextDecoder().decode(bytes), "ori");
   assert.equal(context.fs.removePath(path, false), 0);
   return [

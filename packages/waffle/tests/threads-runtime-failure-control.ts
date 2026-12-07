@@ -247,12 +247,8 @@ try {
       throw new Error("late-read payload is missing");
     const handle = resolved.node;
     fileClient.retain(handle);
-    descriptors.openAt(
-      0,
-      { kind: "file", handle, offset: 0, append: false },
-      RIGHTS_ALL,
-      RIGHTS_ALL,
-      () => fileClient?.release(handle),
+    descriptors.openAt(0, { kind: "file", handle, append: false }, RIGHTS_ALL, RIGHTS_ALL, () =>
+      fileClient?.release(handle),
     );
   }
   const notices: WorkerProcessMessage[] = [];

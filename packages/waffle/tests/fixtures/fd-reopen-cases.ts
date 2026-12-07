@@ -166,7 +166,7 @@ test("write-only source can reopen for reading against inode policy", (f) => {
   f.write(source, "written");
   const reopened = f.reopen(source);
   equal(f.read(reopened), "written");
-  equal(resource(f, source).offset, 7);
+  equal(Number(f.fs.seek(resource(f, source).handle, 0n, "current")), 7);
 });
 test("TRUNC resets the inode and new offset but not the source offset", (f) => {
   const source = seed(f);
@@ -174,7 +174,7 @@ test("TRUNC resets the inode and new offset but not the source offset", (f) => {
   const reopened = f.reopen(source, 8, WRITE);
   f.write(reopened, "x");
   equal(f.read(f.reopen(source)), "x");
-  equal(resource(f, source).offset, 3);
+  equal(Number(f.fs.seek(resource(f, source).handle, 0n, "current")), 3);
 });
 test("APPEND and NONBLOCK flags belong to the new description", (f) => {
   const source = seed(f, "abc");
@@ -478,7 +478,7 @@ for (let bits = 0; bits < 8; bits++) {
     const reopened = f.open(`/dev/${name}`, redirectAppend ? 0 : 8, WRITE, redirectAppend ? 1 : 0);
     f.write(reopened, "x\n");
     equal(f.read(f.reopen(source)), redirectAppend ? "old\nx\n" : "x\n");
-    equal(resource(f, source).offset, 0);
+    equal(Number(f.fs.seek(resource(f, source).handle, 0n, "current")), 0);
     equal(resource(f, source).append, originalAppend);
   });
 }

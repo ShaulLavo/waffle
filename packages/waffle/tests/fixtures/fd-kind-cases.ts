@@ -21,7 +21,7 @@ export function assertDescriptorKinds(table: DescriptorTable, kind: (fd: number)
     { kind: "unclassified" } as unknown as Resource,
     { ...terminal, kind: "pipe" },
     terminal,
-    { kind: "file", handle: 123, offset: 29, append: false },
+    { kind: "file", handle: 123, append: false },
     { kind: "directory", handle: 456 },
   ];
   const owned: number[] = [];
@@ -41,7 +41,6 @@ export function assertDescriptorKinds(table: DescriptorTable, kind: (fd: number)
       equal(kind(fd), -8, "closed fd");
       equal(kind(duplicate), expected, "duplicate survives original close");
     }
-    equal((resources[3] as { offset: number }).offset, 29, "file cursor unchanged");
     equal(kind(0x7fffffff), -8, "never-opened fd");
     equal(kind(-1), -8, "unsigned invalid fd");
     equal(kind(0x80000000), -8, "out-of-range fd");
@@ -53,7 +52,7 @@ export function assertDescriptorKinds(table: DescriptorTable, kind: (fd: number)
 /** Stdio uses actual bindings, not the fd number or preview1's generic stream type. */
 export function assertStdioKinds(table: DescriptorTable, kind: (fd: number) => number): void {
   for (const fd of [0, 1, 2]) equal(kind(fd), 2, `default terminal stdio ${fd}`);
-  const source = table.open({ kind: "file", handle: 123, offset: 0, append: false }, 0n, 0n);
+  const source = table.open({ kind: "file", handle: 123, append: false }, 0n, 0n);
   try {
     for (const fd of [0, 1, 2]) {
       table.inherit(fd, table.get(source)!);

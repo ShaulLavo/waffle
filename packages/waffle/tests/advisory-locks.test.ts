@@ -184,7 +184,7 @@ function openFile(
     throw new Error(`failed to resolve ${path}: ${String(resolved)}`);
   const handle = resolved.node;
   client.retain(handle);
-  const resource = { kind: "file" as const, handle, offset: 0, append: false, fdflags: 0 };
+  const resource = { kind: "file" as const, handle, append: false, fdflags: 0 };
   return wasi.descriptors.open(resource, rights, 0n, () => releaseOriginOfd(client, resource));
 }
 
