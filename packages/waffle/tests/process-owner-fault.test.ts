@@ -8,16 +8,17 @@ import type { ProcessFilesystem, SpawnedFilesystem } from "../browser/process-br
 import { DescriptorTable } from "../core/descriptors.js";
 import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
-import { controlLoad } from "../proc/control.js";
+import { controlLoad, packedControl } from "../proc/control.js";
 import {
   directoryAdmissionVersion,
   findDirectoryProcess,
   idleDirectoryAdmission,
 } from "../proc/directory.js";
+import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
-import type { OwnerControlMessage } from "../proc/owner/service.js";
+import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import {
   PipeController,
@@ -115,6 +116,7 @@ function parkAt(step: OwnerSpawnStep) {
 
 interface FixtureOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly beforePost?: (message: OwnerPageMessage) => void;
   readonly worker?: () => Worker;
   readonly quiesce?: () => void;
   readonly stop?: () => void;
@@ -168,6 +170,7 @@ async function fixture(options: FixtureOptions = {}) {
   });
   const owner = inProcessOwner({
     ...(options.barrier ? { barrier: options.barrier } : {}),
+    ...(options.beforePost ? { beforePost: options.beforePost } : {}),
     kernelBarrier: (step) => {
       if (step === "held") kernel.held++;
     },
@@ -463,6 +466,102 @@ test("a launch payload that races the fault notice never launches its child", as
     await f.close();
   }
 });
+
+const PROCESS_WORDS = 87 + START_DIAGNOSTIC_WORDS;
+const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
+
+function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {
+  return new BigInt64Array(directory, 32 + slot * PROCESS_WORDS * 8, PROCESS_WORDS);
+}
+
+test("a launch post that throws before delivery settles the published child's witness after fault fencing", async () => {
+  let published: { readonly pid: number; readonly slot: number } | undefined;
+  let armedAtThrow = false;
+  let unresolvedAtThrow = false;
+  const f = await fixture({
+    beforePost: (message) => {
+      if (message.type !== "launch" || message.payload.kind !== "spawn") return;
+      const { pid, slot, directory } = message.payload.transport;
+      published = { pid, slot };
+      armedAtThrow =
+        Atomics.load(processRow(directory, slot), STAMP_WITNESS) === packedControl(pid, 1);
+      unresolvedAtThrow = idleDirectoryAdmission(directory) === undefined;
+      throw new Error("launch post threw before delivery");
+    },
+  });
+  try {
+    const spawn = f.spawn();
+    await expectTornDown(f, spawn);
+    await f.broker.processFaultSettled();
+    expect(published).toBeDefined();
+    expect(armedAtThrow).toBe(true);
+    expect(unresolvedAtThrow).toBe(true);
+    expect(f.kernel.fenced).toEqual([7]);
+    // Post-publication failure: the published row stays in the directory and stays unconfirmed.
+    const child = findDirectoryProcess(f.root, published!.pid);
+    expect(child).toBeDefined();
+    expect(controlLoad(child!.confirmed)).toBe(0);
+    expect(controlLoad(child!.jobConfirmed)).toBe(0);
+    // Witness settled and active unit returned separately from memory-group sealing (0 groups).
+    expect(f.broker.unendedMemoryGroups()).toBe(0);
+    expect(Atomics.load(processRow(f.root.directory, published!.slot), STAMP_WITNESS)).toBe(
+      packedControl(published!.pid, 0),
+    );
+    expect(idleDirectoryAdmission(f.root.directory)).toBeDefined();
+    expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
+  } finally {
+    await f.close();
+  }
+});
+
+test("a launch post throw holds the published child's witness until a failed owner stop succeeds on retry", async () => {
+  let published: { readonly pid: number; readonly slot: number } | undefined;
+  const stopFailure = new Error("process owner terminate failed");
+  let stop!: ReturnType<typeof spyOn>;
+  let terminate!: () => void;
+  let worker!: InProcessOwnerWorker;
+  const f = await fixture({
+    barrier: (step) => {
+      if (step !== "prepared" || stop) return;
+      worker = f.worker();
+      terminate = worker.terminate.bind(worker);
+      stop = spyOn(worker, "terminate").mockImplementation(() => {
+        throw stopFailure;
+      });
+    },
+    beforePost: (message) => {
+      if (message.type !== "launch" || message.payload.kind !== "spawn") return;
+      published = { pid: message.payload.transport.pid, slot: message.payload.transport.slot };
+      throw new Error("launch post threw before delivery");
+    },
+  });
+  try {
+    const spawn = f.spawn();
+    try {
+      await expectTornDown(f, spawn);
+      await f.broker.processFaultSettled();
+      expect(published).toBeDefined();
+      expect(f.kernel.fenced).toEqual([7]);
+      // Owner stop has not succeeded yet: witness must stay armed while the owner could still run.
+      expect(Atomics.load(processRow(f.root.directory, published!.slot), STAMP_WITNESS)).toBe(
+        packedControl(published!.pid, 1),
+      );
+      expect(idleDirectoryAdmission(f.root.directory)).toBeUndefined();
+      stop.mockImplementation(terminate);
+      await settles(f.broker.dispose(), "retried disposal");
+      expect(Atomics.load(processRow(f.root.directory, published!.slot), STAMP_WITNESS)).toBe(
+        packedControl(published!.pid, 0),
+      );
+      expect(idleDirectoryAdmission(f.root.directory)).toBeDefined();
+      expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
+    } finally {
+      stop?.mockRestore();
+      worker?.terminate();
+    }
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 test("a fault while a receipt waits between attach and registration rolls the attach back", async () => {
   let attached!: () => void;

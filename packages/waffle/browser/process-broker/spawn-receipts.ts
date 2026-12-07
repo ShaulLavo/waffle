@@ -167,10 +167,14 @@ function safeParentPid(handle: DirectoryHandle): number {
  * from receipt until its finalizer or preset bridge completes or abandons. Every path ends in at
  * most one `STAMP_WITNESS` settlement.
  */
+const EMPTY_RECEIVED_PIDS: ReadonlySet<number> = new Set();
+
 export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
   /** Receipts in progress by process pid, for `admitted` and `fence`. */
   private readonly byPid = new Map<number, Received>();
+  /** Every pid whose launch or preset payload reached this page, by root key until `forgetRoot`. */
+  private readonly receivedByRoot = new Map<number, Set<number>>();
   /** Settled receipts of page-hosted parents that no `admitted` call has consumed yet. */
   private readonly settledPids = new Map<number, number>();
   private readonly waiters = new Map<number, Waiter[]>();
@@ -198,12 +202,28 @@ export class SpawnReceipts {
     return this.byPid.has(pid) || this.received.has(pid);
   }
 
+  /** Pids that acquired a page receipt under `root` before `forgetRoot(root)`. */
+  receivedPids(root: number): ReadonlySet<number> {
+    return this.receivedByRoot.get(root) ?? EMPTY_RECEIVED_PIDS;
+  }
+
+  private recordReceived(root: number, pid: number): void {
+    let pids = this.receivedByRoot.get(root);
+    if (!pids) {
+      pids = new Set();
+      this.receivedByRoot.set(root, pids);
+    }
+    pids.add(pid);
+  }
+
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
     if (payload.kind === "preset-outcome") {
+      this.recordReceived(payload.root, payload.handle.pid);
       this.receivePreset(payload);
       return;
     }
+    this.recordReceived(payload.root, payload.transport.pid);
     this.receiveSpawn(payload);
   }
 
@@ -306,6 +326,7 @@ export class SpawnReceipts {
 
   /** The root is released: its embedder can no longer ask about its children. */
   forgetRoot(root: number): void {
+    this.receivedByRoot.delete(root);
     for (const [pid, owner] of this.settledPids) if (owner === root) this.settledPids.delete(pid);
   }
 
