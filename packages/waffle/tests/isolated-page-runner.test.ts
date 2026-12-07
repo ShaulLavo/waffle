@@ -772,7 +772,7 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
       : 'return "done";';
   const disposeBody =
     phase === "dispose"
-      ? `console.log(${JSON.stringify(readyToken)}); await Bun.sleep(100); writeFileSync(disposeMarkerPath, "disposed");`
+      ? `console.log(${JSON.stringify(readyToken)}); await new Response(Bun.stdin.stream()).text(); writeFileSync(disposeMarkerPath, "disposed");`
       : 'writeFileSync(disposeMarkerPath, "disposed");';
   const script = [
     'import { writeFileSync } from "node:fs";',
@@ -823,12 +823,17 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
   ].join("\n");
 
   const child = Bun.spawn([process.execPath, "-e", script], {
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
   try {
     await waitForOutputLine(child.stdout, readyToken);
     process.kill(child.pid, "SIGHUP");
+    if (phase === "dispose") {
+      await Bun.sleep(50);
+      await child.stdin.end();
+    }
     const exitCode = await child.exited;
     expect(exitCode).not.toBe(0);
     expect(existsSync(markerPath)).toBe(true);
