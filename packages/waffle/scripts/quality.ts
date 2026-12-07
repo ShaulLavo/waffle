@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startOwned } from "./owned-command.ts";
 
 export interface QualityStep {
   readonly gate: string;
@@ -15,6 +16,7 @@ export interface RunQualityOptions {
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly standardsBin?: string;
+  readonly recordTimeoutMs?: number;
   readonly stdout?: Pick<NodeJS.WriteStream, "write">;
   readonly stderr?: Pick<NodeJS.WriteStream, "write">;
 }
@@ -23,6 +25,7 @@ interface ResolvedOptions {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly standardsBin: string;
+  readonly recordTimeoutMs: number;
   readonly stdout: Pick<NodeJS.WriteStream, "write">;
   readonly stderr: Pick<NodeJS.WriteStream, "write">;
 }
@@ -33,6 +36,7 @@ const defaultStandardsBin = join(packageRoot, "..", "..", "node_modules", ".bin"
 const MAX_TAIL_LINES = 30;
 const MAX_TAIL_CHARS = 2000;
 const MAX_SUMMARY_LINE_CHARS = 512;
+const DEFAULT_RECORD_TIMEOUT_MS = 15_000;
 
 export const defaultSteps: readonly QualityStep[] = [
   { gate: "check:gpu-stream", command: ["bun", "run", "check:gpu-stream"], standardsNative: false },
@@ -295,6 +299,22 @@ function spawnStreaming(
   });
 }
 
+function cleanupExcerptDir(
+  dir: string | undefined,
+  gate: string,
+  stderr: Pick<NodeJS.WriteStream, "write">,
+): void {
+  if (dir === undefined) return;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    stderr.write(
+      `quality: warning: failed to clean up excerpt directory for ${gate} (${detail})\n`,
+    );
+  }
+}
+
 async function recordCustomStep(
   step: QualityStep,
   exitCode: number,
@@ -322,13 +342,24 @@ async function recordCustomStep(
   try {
     const excerpt = exitCode !== 0 ? capture.excerpt() : "";
     if (excerpt.length > 0) {
-      excerptDir = mkdtempSync(join(tmpdir(), "waffle-quality-excerpt-"));
+      const tempRoot = options.env.TMPDIR?.trim() || tmpdir();
+      excerptDir = mkdtempSync(join(tempRoot, "waffle-quality-excerpt-"));
       const excerptPath = join(excerptDir, "excerpt.txt");
       writeFileSync(excerptPath, excerpt, "utf8");
       args.push("--excerpt-file", excerptPath);
     }
-    const recordExit = await spawnExitCode(options.standardsBin, args, options.cwd, options.env);
-    if (recordExit !== 0) {
+    const result = await startOwned([options.standardsBin].concat(args), {
+      cwd: options.cwd,
+      env: options.env,
+      timeoutMs: options.recordTimeoutMs,
+    }).result;
+    if (result.timedOut) {
+      options.stderr.write(
+        `quality: warning: timed out recording ${step.gate} in standards report after ${options.recordTimeoutMs}ms\n`,
+      );
+      return;
+    }
+    if (result.exitCode !== 0 || result.stopped) {
       options.stderr.write(`quality: warning: failed to record ${step.gate} in standards report\n`);
     }
   } catch (error) {
@@ -337,9 +368,7 @@ async function recordCustomStep(
       `quality: warning: failed to record ${step.gate} in standards report (${detail})\n`,
     );
   } finally {
-    if (excerptDir !== undefined) {
-      rmSync(excerptDir, { recursive: true, force: true });
-    }
+    cleanupExcerptDir(excerptDir, step.gate, options.stderr);
   }
 }
 
@@ -363,6 +392,7 @@ export async function runQualitySteps(options: RunQualityOptions = {}): Promise<
     cwd: options.cwd ?? packageRoot,
     env: options.env ?? process.env,
     standardsBin: options.standardsBin ?? defaultStandardsBin,
+    recordTimeoutMs: options.recordTimeoutMs ?? DEFAULT_RECORD_TIMEOUT_MS,
     stdout: options.stdout ?? process.stdout,
     stderr: options.stderr ?? process.stderr,
   };

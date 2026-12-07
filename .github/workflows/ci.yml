@@ -850,6 +850,8 @@ jobs:
     permissions:
       contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    outputs:
+      report_artifact: ${{ steps.standards-report-upload.outcome == 'success' && steps.standards-report-upload.outputs.artifact-id != '' && format('standards-report-{0}', github.run_attempt) || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1139,12 +1141,13 @@ jobs:
             exit 1
           fi
       - name: Upload standards report records
+        id: standards-report-upload
         if: always()
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
-          name: standards-report
+          name: standards-report-${{ github.run_attempt }}
           path: ${{ runner.temp }}/standards-report/
           if-no-files-found: ignore
           retention-days: 1
@@ -2756,33 +2759,57 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/release-downloads
-      - uses: ./.github/actions/setup-tools
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - name: Restore Bun package downloads
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Download standards report records
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/download-artifact@v4
-        with:
-          name: standards-report
-          path: ${{ runner.temp }}/standards-report
-      - name: Record top-level job outcomes
+      - name: Install verified standards publisher
+        id: install-standards
         continue-on-error: true
         timeout-minutes: 2
         env:
+          GITHUB_TOKEN: ""
+          STANDARDS_VERSION: "0.2.4"
+          STANDARDS_INTEGRITY: "sha512-9W6+ePuh17qWnT7QeQynInFicm/eycE0M0ZPmEcUwg7YG5gi05QwGW3yVRVYzCdBpLp1knx0oIaOJsZjF2+Lxg=="
+        run: |
+          set -euo pipefail
+          cli_dir="$RUNNER_TEMP/standards-cli"
+          tgz="$RUNNER_TEMP/standards-${STANDARDS_VERSION}.tgz"
+          rm -rf "$cli_dir" "$tgz"
+          mkdir -p "$cli_dir"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+            "https://registry.npmjs.org/@shaulavo/standards/-/standards-${STANDARDS_VERSION}.tgz" \
+            -o "$tgz"
+          actual=$(node -e '
+            const { createHash } = require("node:crypto");
+            const { readFileSync } = require("node:fs");
+            process.stdout.write("sha512-" + createHash("sha512").update(readFileSync(process.argv[1])).digest("base64"));
+          ' "$tgz")
+          if [[ "$actual" != "$STANDARDS_INTEGRITY" ]]; then
+            rm -f "$tgz"
+            echo "::warning::standards publisher integrity mismatch (got $actual)"
+            exit 1
+          fi
+          tar -xzf "$tgz" -C "$cli_dir" --no-same-owner --no-same-permissions \
+            package/package.json package/dist/cli.js
+          rm -f "$tgz"
+          test -f "$cli_dir/package/package.json"
+          test -f "$cli_dir/package/dist/cli.js"
+      - name: Download standards report records
+        if: steps.install-standards.outcome == 'success' && needs.core.outputs.report_artifact != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ""
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.core.outputs.report_artifact }}
+          path: ${{ runner.temp }}/standards-report
+      - name: Record top-level job outcomes
+        if: steps.install-standards.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ""
+          STANDARDS_CLI: ${{ runner.temp }}/standards-cli/package/dist/cli.js
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           CORE_RESULT: ${{ needs.core.result }}
@@ -2799,7 +2826,7 @@ jobs:
               skipped) return 0 ;;
               *) status="failed"; exit_code=1 ;;
             esac
-            ./node_modules/.bin/standards report record \
+            timeout 15 node "$STANDARDS_CLI" report record \
               --gate "$gate" \
               --status "$status" \
               --summary "$result" \
@@ -2813,9 +2840,11 @@ jobs:
           record_job "browser-webkit" "$BROWSER_WEBKIT_RESULT"
           record_job "relay-server" "$RELAY_SERVER_RESULT"
       - name: Publish CI report
+        if: steps.install-standards.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 5
         env:
+          STANDARDS_CLI: ${{ runner.temp }}/standards-cli/package/dist/cli.js
           GATE_RESULT: ${{ needs.gate.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           CORE_RESULT: ${{ needs.core.result }}
@@ -2849,8 +2878,6 @@ jobs:
           if [[ "$REPORT_STATUS" != cancelled && "$PR_DRAFT" != true && "$IS_FORK" != true ]]; then
             args+=(--comment)
           fi
-          if ! timeout 240 ./node_modules/.bin/standards "${args[@]}"; then
+          if ! timeout 240 node "$STANDARDS_CLI" "${args[@]}"; then
             echo "::warning::standards report exited non-zero; skipping CI summary report."
           fi
-      - uses: ./.github/actions/save-release-downloads
-        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

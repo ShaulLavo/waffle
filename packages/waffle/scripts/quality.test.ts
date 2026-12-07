@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import manifest from "../package.json" with { type: "json" };
 import { runQualitySteps } from "./quality.ts";
 
@@ -213,6 +214,176 @@ test("failing standards report record never alters the child exit code", async (
       expect(failErr.text(), bin).toContain("quality: warning: failed to record");
     }
   } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("hanging standards report record is terminated, warns, preserves exit codes, and runs later steps", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-record-hang-"));
+  const reportDir = join(scratch, "report");
+  const tempRoot = join(scratch, "tmp");
+  const pidFile = join(scratch, "recorder.pids");
+  const excerptLog = join(scratch, "excerpt-path.txt");
+  const nextStepMarker = join(scratch, "next-step.txt");
+  const hangingBin = join(scratch, "standards-hang.sh");
+  const termIgnoringBin = join(scratch, "standards-ignore-term.sh");
+  try {
+    mkdirSync(tempRoot, { recursive: true });
+    writeFileSync(
+      hangingBin,
+      [
+        "#!/usr/bin/env bash",
+        "sleep 300 &",
+        `printf '%s %s\\n' "$$" "$!" > "${pidFile}"`,
+        "wait",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(hangingBin, 0o755);
+
+    const passErr = sink();
+    const passExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(reportDir), TMPDIR: tempRoot },
+      standardsBin: hangingBin,
+      recordTimeoutMs: 200,
+      stdout: sink().stream,
+      stderr: passErr.stream,
+      steps: [
+        {
+          gate: "pass-with-hung-recorder",
+          command: [process.execPath, "-e", 'console.log("ok")'],
+          standardsNative: false,
+        },
+        {
+          gate: "step-after-hung-recorder",
+          command: [
+            process.execPath,
+            "-e",
+            `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(nextStepMarker)}, "ran");`,
+          ],
+          standardsNative: true,
+        },
+      ],
+    });
+    expect(passExit).toBe(0);
+    expect(passErr.text()).toContain("quality: warning: timed out recording");
+    expect(existsSync(nextStepMarker)).toBe(true);
+    const [recorderPid, childPid] = readFileSync(pidFile, "utf8").trim().split(" ").map(Number);
+    expect(recorderPid).toBeGreaterThan(0);
+    expect(childPid).toBeGreaterThan(0);
+    expect(() => process.kill(recorderPid!, 0)).toThrow();
+    expect(() => process.kill(childPid!, 0)).toThrow();
+
+    writeFileSync(
+      termIgnoringBin,
+      [
+        "#!/usr/bin/env bash",
+        "trap '' TERM",
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--excerpt-file" ]; then',
+        `    printf '%s' "$2" > "${excerptLog}"`,
+        "    break",
+        "  fi",
+        "  shift",
+        "done",
+        "sleep 300 &",
+        `printf '%s %s\\n' "$$" "$!" > "${pidFile}"`,
+        "wait",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(termIgnoringBin, 0o755);
+
+    const failErr = sink();
+    const failExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(reportDir), TMPDIR: tempRoot },
+      standardsBin: termIgnoringBin,
+      recordTimeoutMs: 200,
+      stdout: sink().stream,
+      stderr: failErr.stream,
+      steps: [
+        {
+          gate: "fail-with-term-ignoring-recorder",
+          command: [process.execPath, "-e", 'console.error("boom"); process.exit(37)'],
+          standardsNative: false,
+        },
+      ],
+    });
+    expect(failExit).toBe(37);
+    expect(failErr.text()).toContain("quality: warning: timed out recording");
+    const excerptPath = readFileSync(excerptLog, "utf8");
+    expect(excerptPath).toContain("waffle-quality-excerpt-");
+    expect(existsSync(excerptPath)).toBe(false);
+    expect(existsSync(dirname(excerptPath))).toBe(false);
+    const [ignoredPid, ignoredChildPid] = readFileSync(pidFile, "utf8")
+      .trim()
+      .split(" ")
+      .map(Number);
+    expect(() => process.kill(ignoredPid!, 0)).toThrow();
+    expect(() => process.kill(ignoredChildPid!, 0)).toThrow();
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("excerpt cleanup failures are fail-open and preserve the child exit code", async () => {
+  if (process.getuid?.() === 0) return;
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-cleanup-fail-"));
+  const reportDir = join(scratch, "report");
+  const tempRoot = join(scratch, "tmp");
+  const lockedDirLog = join(scratch, "locked-dir.txt");
+  const lockingBin = join(scratch, "standards-lock-excerpt.sh");
+  let lockedDir: string | undefined;
+  try {
+    mkdirSync(tempRoot, { recursive: true });
+    writeFileSync(
+      lockingBin,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--excerpt-file" ]; then',
+        '    dir=$(dirname "$2")',
+        `    printf '%s' "$dir" > "${lockedDirLog}"`,
+        '    chmod 0555 "$dir"',
+        "    break",
+        "  fi",
+        "  shift",
+        "done",
+        "exit 0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(lockingBin, 0o755);
+
+    const failErr = sink();
+    const failExit = await runQualitySteps({
+      cwd: packageRoot,
+      env: { ...baseEnv(reportDir), TMPDIR: tempRoot },
+      standardsBin: lockingBin,
+      stdout: sink().stream,
+      stderr: failErr.stream,
+      steps: [
+        {
+          gate: "fail-with-locked-excerpt-dir",
+          command: [process.execPath, "-e", 'console.error("boom"); process.exit(37)'],
+          standardsNative: false,
+        },
+      ],
+    });
+    expect(failExit).toBe(37);
+    expect(failErr.text()).toContain("quality: warning: failed to clean up excerpt directory");
+    lockedDir = readFileSync(lockedDirLog, "utf8");
+    expect(existsSync(lockedDir)).toBe(true);
+  } finally {
+    if (lockedDir !== undefined && existsSync(lockedDir)) {
+      chmodSync(lockedDir, 0o755);
+    }
     rmSync(scratch, { recursive: true, force: true });
   }
 });

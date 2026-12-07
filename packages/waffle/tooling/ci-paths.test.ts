@@ -1,6 +1,15 @@
 import { Glob, YAML } from "bun";
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -272,7 +281,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
   expect(browserWebkitSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(serverSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
-  expect(publishReportSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(publishReportSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
   expect(paths?.["continue-on-error"]).toBe(true);
   expect(artifactSteps.indexOf(record(paths))).toBeLessThan(artifactSteps.indexOf(record(select)));
   expect(Array.isArray(filters.git_browser)).toBe(true);
@@ -2099,7 +2108,7 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
   expect(docsSelection.relay_server).toBe("false");
 });
 
-test("CI keeps reporting advisory, confines PR-write tokens to publish-report, and derives verdict from Complete CI gate", () => {
+test("CI keeps reporting advisory, scopes report artifacts per attempt, and keeps PR code out of publish-report", () => {
   expect(record(core.permissions)).toEqual({ contents: "read" });
   expect(record(core.permissions)["pull-requests"]).toBeUndefined();
 
@@ -2124,15 +2133,20 @@ test("CI keeps reporting advisory, confines PR-write tokens to publish-report, a
   expect(codequalityUpload?.["timeout-minutes"]).toBe(5);
 
   const reportUpload = coreSteps.find((step) => step.name === "Upload standards report records");
+  expect(reportUpload?.id).toBe("standards-report-upload");
   expect(reportUpload?.uses).toBe("actions/upload-artifact@v4");
   expect(reportUpload?.if).toBe("always()");
   expect(reportUpload?.["continue-on-error"]).toBe(true);
   expect(reportUpload?.["timeout-minutes"]).toBe(2);
   expect(record(reportUpload?.with)).toMatchObject({
-    name: "standards-report",
+    name: "standards-report-${{ github.run_attempt }}",
     path: "${{ runner.temp }}/standards-report/",
+    "if-no-files-found": "ignore",
     "retention-days": 1,
   });
+  expect(record(core.outputs).report_artifact).toBe(
+    "${{ steps.standards-report-upload.outcome == 'success' && steps.standards-report-upload.outputs.artifact-id != '' && format('standards-report-{0}', github.run_attempt) || '' }}",
+  );
   expect(coreSteps.find((step) => step.name === "Publish CI report")).toBeUndefined();
 
   expect(Array.isArray(gate.needs) ? gate.needs : []).not.toContain("publish-report");
@@ -2149,29 +2163,64 @@ test("CI keeps reporting advisory, confines PR-write tokens to publish-report, a
   expect(publishReport["continue-on-error"]).toBe(true);
   expect(publishReport["timeout-minutes"]).toBe(5);
   expect(record(publishReport.permissions)).toEqual({
-    contents: "read",
     "pull-requests": "write",
   });
 
-  const publishCheckout = publishReportSteps.find((step) => step.uses === "actions/checkout@v4");
-  expect(record(publishCheckout?.with)["persist-credentials"]).toBe(false);
-  const publishInstall = publishReportSteps.find(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  expect(publishInstall).toBeDefined();
+  // publish-report never checks out PR code, runs local actions, reads PR caches, or runs bun install.
+  for (const step of publishReportSteps) {
+    const uses = typeof step.uses === "string" ? step.uses : "";
+    const run = typeof step.run === "string" ? step.run : "";
+    expect(uses).not.toStartWith("actions/checkout@");
+    expect(uses).not.toStartWith("./.github/actions/");
+    expect(uses).not.toStartWith("actions/cache");
+    expect(run).not.toContain("bun install");
+  }
+});
 
-  const reportDownload = publishReportSteps.find(
-    (step) => step.name === "Download standards report records",
+test("publish-report pins publisher integrity and wires standalone CLI steps", () => {
+  const installStandards = record(
+    publishReportSteps.find((step) => step.name === "Install verified standards publisher"),
   );
-  expect(reportDownload?.uses).toBe("actions/download-artifact@v4");
-  expect(reportDownload?.["continue-on-error"]).toBe(true);
-  expect(record(reportDownload?.with).name).toBe("standards-report");
+  expect(installStandards.id).toBe("install-standards");
+  expect(installStandards["continue-on-error"]).toBe(true);
+  expect(installStandards["timeout-minutes"]).toBe(2);
+  const installEnv = record(installStandards.env);
+  expect(installEnv.GITHUB_TOKEN).toBe("");
+  const rootManifest = JSON.parse(
+    readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+  ) as { readonly devDependencies: Readonly<Record<string, string>> };
+  const rootLock = Bun.JSONC.parse(
+    readFileSync(new URL("../../../bun.lock", import.meta.url), "utf8"),
+  ) as { readonly packages: Readonly<Record<string, readonly unknown[]>> };
+  const expectedVersion = rootManifest.devDependencies["@shaulavo/standards"];
+  expect(expectedVersion).toBeDefined();
+  expect(installEnv.STANDARDS_VERSION).toBe(expectedVersion);
+  const standardsLockEntry = rootLock.packages["@shaulavo/standards"];
+  expect(standardsLockEntry?.[0]).toBe(`@shaulavo/standards@${expectedVersion}`);
+  expect(installEnv.STANDARDS_INTEGRITY).toBe(standardsLockEntry?.[3]);
 
-  const recordJobs = publishReportSteps.find(
-    (step) => step.name === "Record top-level job outcomes",
+  const reportDownload = record(
+    publishReportSteps.find((step) => step.name === "Download standards report records"),
   );
-  expect(recordJobs?.["continue-on-error"]).toBe(true);
-  expect(String(recordJobs?.run)).toContain('|| echo "::warning::');
+  expect(reportDownload.if).toBe(
+    "steps.install-standards.outcome == 'success' && needs.core.outputs.report_artifact != ''",
+  );
+  expect(reportDownload.uses).toBe("actions/download-artifact@v4");
+  expect(reportDownload["continue-on-error"]).toBe(true);
+  expect(record(reportDownload.env).GITHUB_TOKEN).toBe("");
+  expect(record(reportDownload.with).name).toBe("${{ needs.core.outputs.report_artifact }}");
+
+  const recordJobs = record(
+    publishReportSteps.find((step) => step.name === "Record top-level job outcomes"),
+  );
+  expect(recordJobs.if).toBe("steps.install-standards.outcome == 'success'");
+  expect(recordJobs["continue-on-error"]).toBe(true);
+  expect(record(recordJobs.env).GITHUB_TOKEN).toBe("");
+  expect(record(recordJobs.env).STANDARDS_CLI).toBe(
+    "${{ runner.temp }}/standards-cli/package/dist/cli.js",
+  );
+  expect(String(recordJobs.run)).toContain('timeout 15 node "$STANDARDS_CLI" report record');
+  expect(String(recordJobs.run)).toContain('|| echo "::warning::');
   for (const jobName of [
     "artifacts",
     "core",
@@ -2180,29 +2229,177 @@ test("CI keeps reporting advisory, confines PR-write tokens to publish-report, a
     "browser-webkit",
     "relay-server",
   ]) {
-    expect(String(recordJobs?.run), jobName).toContain(`record_job "${jobName}"`);
+    expect(String(recordJobs.run), jobName).toContain(`record_job "${jobName}"`);
   }
 
-  const publishStep = publishReportSteps.find((step) => step.name === "Publish CI report");
-  expect(publishStep?.["continue-on-error"]).toBe(true);
-  expect(publishStep?.["timeout-minutes"]).toBe(5);
-  expect(record(publishStep?.env).GATE_RESULT).toBe("${{ needs.gate.result }}");
-  expect(String(publishStep?.run)).toContain("timeout 240 ./node_modules/.bin/standards");
+  const publishStep = record(publishReportSteps.find((step) => step.name === "Publish CI report"));
+  expect(publishStep.if).toBe("steps.install-standards.outcome == 'success'");
+  expect(publishStep["continue-on-error"]).toBe(true);
+  expect(publishStep["timeout-minutes"]).toBe(5);
+  expect(record(publishStep.env).STANDARDS_CLI).toBe(
+    "${{ runner.temp }}/standards-cli/package/dist/cli.js",
+  );
+  expect(record(publishStep.env).GATE_RESULT).toBe("${{ needs.gate.result }}");
+  expect(String(publishStep.run)).toContain('timeout 240 node "$STANDARDS_CLI"');
+});
+
+test("publish-report install step rejects tampered tarballs and runs the verified standalone CLI", () => {
+  const installStandards = record(
+    publishReportSteps.find((step) => step.name === "Install verified standards publisher"),
+  );
+  const installEnv = record(installStandards.env);
+  const recordJobs = record(
+    publishReportSteps.find((step) => step.name === "Record top-level job outcomes"),
+  );
+  const publishStep = record(publishReportSteps.find((step) => step.name === "Publish CI report"));
 
   const scratch = mkdtempSync(join(tmpdir(), "waffle-publish-report-"));
   try {
-    const binDir = join(scratch, "node_modules", ".bin");
-    const stubBin = join(binDir, "standards");
+    // Verify install-standards rejects tampered tarballs and extracts verified packages cleanly.
+    const fixtureRoot = join(scratch, "fixture");
+    const fixturePkg = join(fixtureRoot, "package");
+    const realStandardsDir = new URL("../../../node_modules/@shaulavo/standards/", import.meta.url);
+    mkdirSync(join(fixturePkg, "dist"), { recursive: true });
+    writeFileSync(
+      join(fixturePkg, "package.json"),
+      readFileSync(new URL("package.json", realStandardsDir)),
+    );
+    writeFileSync(
+      join(fixturePkg, "dist", "cli.js"),
+      readFileSync(new URL("dist/cli.js", realStandardsDir)),
+    );
+    const validTgz = join(scratch, "valid-standards.tgz");
+    const tarCreate = Bun.spawnSync(["tar", "-czf", validTgz, "-C", fixtureRoot, "package"]);
+    expect(tarCreate.exitCode, tarCreate.stderr.toString()).toBe(0);
+    const validIntegrity = `sha512-${createHash("sha512").update(readFileSync(validTgz)).digest("base64")}`;
+    const tamperedTgz = join(scratch, "tampered-standards.tgz");
+    writeFileSync(tamperedTgz, "not-a-valid-tarball");
+
+    const stubBinDir = join(scratch, "stub-bin");
+    mkdirSync(stubBinDir, { recursive: true });
+    const fakeCurl = join(stubBinDir, "curl");
+    writeFileSync(
+      fakeCurl,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'out=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi',
+        "  shift",
+        "done",
+        'cp "$STUB_CURL_SOURCE" "$out"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeCurl, 0o755);
+
+    const installTempBad = join(scratch, "runner-temp-bad");
+    mkdirSync(installTempBad, { recursive: true });
+    const badInstall = Bun.spawnSync(
+      ["bash", "-eo", "pipefail", "-c", String(installStandards.run)],
+      {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          PATH: `${stubBinDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: installTempBad,
+          STUB_CURL_SOURCE: tamperedTgz,
+          STANDARDS_VERSION: String(installEnv.STANDARDS_VERSION),
+          STANDARDS_INTEGRITY: validIntegrity,
+        },
+      },
+    );
+    expect(badInstall.exitCode).not.toBe(0);
+    expect(badInstall.stdout.toString()).toContain("standards publisher integrity mismatch");
+    expect(existsSync(join(installTempBad, "standards-cli", "package", "dist", "cli.js"))).toBe(
+      false,
+    );
+
+    const installTempGood = join(scratch, "runner-temp-good");
+    mkdirSync(installTempGood, { recursive: true });
+    const goodInstall = Bun.spawnSync(
+      ["bash", "-eo", "pipefail", "-c", String(installStandards.run)],
+      {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          PATH: `${stubBinDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: installTempGood,
+          STUB_CURL_SOURCE: validTgz,
+          STANDARDS_VERSION: String(installEnv.STANDARDS_VERSION),
+          STANDARDS_INTEGRITY: validIntegrity,
+        },
+      },
+    );
+    expect(goodInstall.exitCode, goodInstall.stderr.toString()).toBe(0);
+    const extractedCli = join(installTempGood, "standards-cli", "package", "dist", "cli.js");
+    expect(existsSync(extractedCli)).toBe(true);
+
+    // Run Record top-level job outcomes and Publish CI report against the extracted real CLI.
+    const realReportDir = join(scratch, "real-report");
+    const realSummaryFile = join(scratch, "real-summary.md");
+    const recordRun = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(recordJobs.run)], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        STANDARDS_CLI: extractedCli,
+        STANDARDS_REPORT_DIR: realReportDir,
+        ARTIFACTS_RESULT: "success",
+        CORE_RESULT: "failure",
+        PROGRAMS_RESULT: "skipped",
+        BROWSER_PARALLEL_RESULT: "skipped",
+        BROWSER_WEBKIT_RESULT: "skipped",
+        RELAY_SERVER_RESULT: "skipped",
+      },
+    });
+    expect(recordRun.exitCode, recordRun.stderr.toString()).toBe(0);
+    const realPublish = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep.run)], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        STANDARDS_CLI: extractedCli,
+        STANDARDS_REPORT_DIR: realReportDir,
+        GITHUB_STEP_SUMMARY: realSummaryFile,
+        GATE_RESULT: "failure",
+        ARTIFACTS_RESULT: "success",
+        CORE_RESULT: "failure",
+        PROGRAMS_RESULT: "skipped",
+        BROWSER_PARALLEL_RESULT: "skipped",
+        BROWSER_WEBKIT_RESULT: "skipped",
+        RELAY_SERVER_RESULT: "skipped",
+        PR_DRAFT: "true",
+        IS_FORK: "false",
+      },
+    });
+    expect(realPublish.exitCode, realPublish.stderr.toString()).toBe(0);
+    const renderedSummary = readFileSync(realSummaryFile, "utf8");
+    expect(renderedSummary).toContain("CI Failed");
+    expect(renderedSummary).toContain("**core**");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("publish-report derives verdict from Complete CI gate and guards PR commenting", () => {
+  const publishStep = publishReportSteps.find((step) => step.name === "Publish CI report");
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-publish-verdict-"));
+  try {
+    const stubCli = join(scratch, "stub-standards.mjs");
     const outFile = join(scratch, "args.txt");
-    mkdirSync(binDir, { recursive: true });
-    writeFileSync(stubBin, `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${outFile}"\n`, "utf8");
-    chmodSync(stubBin, 0o755);
+    writeFileSync(
+      stubCli,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(outFile)}, process.argv.slice(2).join("\\n") + "\\n");\n`,
+      "utf8",
+    );
 
     const runPublish = (overrides: Record<string, string>) => {
       const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep?.run)], {
         cwd: scratch,
         env: {
           ...process.env,
+          STANDARDS_CLI: stubCli,
           GATE_RESULT: "success",
           ARTIFACTS_RESULT: "success",
           CORE_RESULT: "success",
