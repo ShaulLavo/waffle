@@ -38,17 +38,27 @@ import {
   beginDirectoryAdmission,
   collectDirectoryProcess,
   confirmDirectoryProcess,
+  createDirectoryLifetime,
   directoryLogicalMembers,
   directoryState,
-  releaseDirectoryStampUnit,
+  releaseUnarmedDirectoryActive,
   reserveDirectorySpawn,
   returnDirectoryProcess,
-  takeDirectoryStampUnit,
+  stampDirectoryAdmission,
 } from "../proc/directory.js";
 import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
-import { captureProcessObserver } from "../proc/observation.js";
+import {
+  captureProcessObserver,
+  type ProcessObservationSource,
+  type ProcessObservationTransfer,
+} from "../proc/observation.js";
+
+function observeRecord(observation: ProcessObservationSource) {
+  if (observation.kind === "directory-preset") throw new Error("unexpected preset observation");
+  return captureProcessObserver(observation as ProcessObservationTransfer);
+}
 import {
   claimOutcome,
   readOutcome,
@@ -98,7 +108,7 @@ import { createSharedControlAllocator } from "../memory/control.js";
 import { testReservations, testSharedMemory } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
-import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
+import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../proc/owner/spawn.js";
 import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/abi.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 
@@ -413,11 +423,12 @@ async function fixture(
     launches.holding = true;
   }
   /** Hand `pid`'s held launch payload to the page, after `edit` changed it. */
-  async function deliverLaunch(pid: number, edit?: (payload: OwnerLaunchPayload) => void) {
+  async function deliverLaunch(pid: number, edit?: (payload: OwnerSpawnLaunchPayload) => void) {
     await until(() => launches.held.some((event) => launchPid(event) === pid));
     const index = launches.held.findIndex((event) => launchPid(event) === pid);
     const [event] = launches.held.splice(index, 1);
-    edit?.((event!.data as { payload: OwnerLaunchPayload }).payload);
+    const payload = (event!.data as { payload: OwnerLaunchPayload }).payload;
+    if (payload.kind === "spawn") edit?.(payload);
     launches.page?.(event!);
     await broker.admitted(pid);
   }
@@ -560,7 +571,8 @@ interface HeldLaunches {
 }
 
 function launchPid(event: MessageEvent): number {
-  return (event.data as { payload: OwnerLaunchPayload }).payload.transport.pid;
+  const payload = (event.data as { payload: OwnerLaunchPayload }).payload;
+  return payload.kind === "spawn" ? payload.transport.pid : payload.handle.pid;
 }
 
 /** The real owner Worker, whose launch payloads the test can keep in flight. */
@@ -808,7 +820,7 @@ test("two execs keep PID, parent, cgroup, waiters, observation and terminal life
   const f = await fixture({ cgroup: "tree" });
   try {
     const original = f.table.require(f.pid);
-    const observer = captureProcessObserver(original.observation);
+    const observer = observeRecord(original.observation);
     let waited = false;
     const waiting = f.supervisor.waitForExit(f.root.pid, f.pid).then((result) => {
       waited = true;
@@ -866,7 +878,7 @@ for (const completion of ["revocation", "controller-stop", "physical-stop"] as c
       oldContext.exit(33);
     }
     const record = f.table.require(f.pid);
-    const observer = captureProcessObserver(record.observation);
+    const observer = observeRecord(record.observation);
     let waited = false;
     const waiting = f.supervisor.waitForExit(f.root.pid, f.pid).then((result) => {
       waited = true;
@@ -1092,7 +1104,7 @@ for (const cancellation of ["kill", "dispose"] as const)
       expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
       expect(f.workers.length).toBe(1);
       expect(f.workers[0]!.stops).toBe(1);
-      expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+      expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
     } finally {
       stopping.resolve();
       await disposal;
@@ -1412,7 +1424,7 @@ for (const failure of ["worker-error", "cleanup-error"] as const)
       expect(record.result).toMatchObject({ kind: "exited", code: 126 });
       expect(f.workers.length).toBe(1);
       expect(f.workers[0]!.stops).toBe(1);
-      expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+      expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
     } finally {
       await f.close();
     }
@@ -1524,7 +1536,7 @@ for (const cancellation of ["kill", "dispose"] as const)
       expect((await f.stage()).result).toBe(0);
       f.workers[0]!.emit({ type: "replaced" });
       await until(() => f.workers[0]!.stops === 1 && controlLoad(state.terminalAdmission) === -2);
-      expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "pending" });
+      expect(observeRecord(record.observation).read()).toEqual({ kind: "pending" });
       expect(Reflect.get(owner, "consumers")).toBe(1);
       if (cancellation === "kill") f.supervisor.kill(f.pid, 9);
       else disposal = f.broker.dispose();
@@ -1538,7 +1550,7 @@ for (const cancellation of ["kill", "dispose"] as const)
       expect(f.workers.length).toBe(1);
       expect(f.workers[0]!.stops).toBe(1);
       expect(Reflect.get(owner, "consumers")).toBe(0);
-      expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+      expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
       let admitted = false;
       try {
         admitted = enterTerminalSection(state);
@@ -1578,7 +1590,7 @@ for (const failure of ["admission", "construction"] as const)
       expect(f.workers.length).toBe(1);
       expect(f.workers[0]!.stops).toBe(1);
       expect(Reflect.get(owner, "consumers")).toBe(0);
-      expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+      expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
       expect(
         f.diagnostics.some((error) => String(error).includes(`successor ${failure} refused`)),
       ).toBe(true);
@@ -1711,7 +1723,7 @@ test("fatal cancellation at successor launch prevents admission and construction
     expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
     expect(f.workers).toHaveLength(1);
     expect(f.workers[0]!.stops).toBe(1);
-    expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+    expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
   } finally {
     await f.close();
   }
@@ -1770,7 +1782,7 @@ test("a pre-existing physical receipt cannot certify an unproved successor launc
     await expect(record.stopping!.complete).rejects.toBe(failure);
     expect(record.result).toMatchObject({ kind: "exited", code: 126 });
     expect(Reflect.get(owner, "consumers")).toBe(1);
-    expect(captureProcessObserver(record.observation).read().kind).toBe("selected");
+    expect(observeRecord(record.observation).read().kind).toBe("selected");
     await expect(f.broker.dispose()).rejects.toBeInstanceOf(AggregateError);
   } finally {
     await f.close().catch(() => {});
@@ -1859,7 +1871,7 @@ test("a fatal shared outcome during image stop settles without a signal notifica
     expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
     expect(f.workers).toHaveLength(1);
     expect(f.workers[0]!.stops).toBe(1);
-    expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+    expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
   } finally {
     stopping.resolve();
     await f.close();
@@ -2043,7 +2055,7 @@ for (const phase of ["lookup", "source-stop", "target-acquisition"] as const)
           phase === "source-stop" ? f.workers[0]!.stops === 1 : f.contexts.length === 2,
         );
         f.supervisor.kill(f.pid, 9);
-        expect(captureProcessObserver(record.observation).read().kind).not.toBe("terminated");
+        expect(observeRecord(record.observation).read().kind).not.toBe("terminated");
         acquired.resolve({
           terminate() {
             lateStops++;
@@ -2183,13 +2195,13 @@ test("a direct broker joins its exact accepted wrapper once through fatal pre-ac
     expect(f.workers[0]!.stops).toBe(1);
     expect(f.broker.memoryGroups()[0]?.members).toBe(1);
     disposing = f.broker.dispose();
-    expect(captureProcessObserver(record.observation).read().kind).not.toBe("terminated");
+    expect(observeRecord(record.observation).read().kind).not.toBe("terminated");
     released.resolve();
     await disposing;
     await record.stopping?.complete;
     expect(stops).toBe(1);
     expect(f.broker.memoryGroups()).toEqual([]);
-    expect(captureProcessObserver(record.observation).read()).toEqual({ kind: "terminated" });
+    expect(observeRecord(record.observation).read()).toEqual({ kind: "terminated" });
   } finally {
     released.resolve();
     await disposing;
@@ -2486,13 +2498,13 @@ test("typed thread published after leader fatal scan is signaled at admission ev
     setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
     expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
 
-    // Hold an owner admission stamp (matching Turn P) across leader death, collection, and slot reuse.
-    const stamp = takeDirectoryStampUnit(f.root.directory);
+    // Hold an owner admission unit (matching Turn P) across leader death, collection, and slot reuse.
+    stampDirectoryAdmission(f.root.directory);
     let stampReleased = false;
     const releaseStamp = () => {
       if (stampReleased) return;
       stampReleased = true;
-      releaseDirectoryStampUnit(stamp);
+      releaseUnarmedDirectoryActive(f.root.directory);
     };
     try {
       // Leader claims SIGTERM, records fatalLogicalSignals, completes its sibling scan, and retires.
@@ -2513,6 +2525,7 @@ test("typed thread published after leader fatal scan is signaled at admission ev
         reserved: ReturnType<typeof reserveDirectorySpawn>,
       ): WorkerProcessTransport => ({
         ...reserved,
+        lifetime: createDirectoryLifetime(reserved.directory, reserved.pid),
         generation: 1,
         identity: f.root.identity,
         bindings: [],
@@ -2790,7 +2803,7 @@ test("atomic outcome-word signal scope survives pause immediately after claim be
     );
     expect(delivery.action).toBe("default");
     expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(true);
-    expect(captureProcessObserver(thread1Record.observation).read()).toEqual({
+    expect(observeRecord(thread1Record.observation).read()).toEqual({
       kind: "selected",
       result: { kind: "signaled", code: Signal.SIGKILL, status: 137 },
     });

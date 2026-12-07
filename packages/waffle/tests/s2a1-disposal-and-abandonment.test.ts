@@ -1,0 +1,821 @@
+import { expect, test } from "bun:test";
+import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
+import type { NativeObservationOwner } from "../browser/process-broker/native-consumers.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
+import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import { issuePlatform } from "../memory/platform.js";
+import { SharedMemoryLedger } from "../memory/reservations.js";
+import { controlLoad, packedControl } from "../proc/control.js";
+import {
+  armDirectoryStampUnit,
+  directoryState,
+  reserveDirectoryProcess,
+  stampDirectoryAdmission,
+} from "../proc/directory.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
+import { ProcessTable } from "../proc/table.js";
+import {
+  createWorkerProcessTransport,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.js";
+import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
+import { groupLinkProgram } from "./fixtures/group-link-program.js";
+import {
+  InProcessOwnerWorker,
+  guestRequest,
+  inProcessOwner,
+  spawnableFilesystem,
+} from "./owner-page-helpers.js";
+import { createTestVfsIdentity } from "./vfs-test-fs.js";
+
+const PROCESS_WORDS = 87 + START_DIAGNOSTIC_WORDS;
+const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
+
+const minimalWasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+
+async function flushMicrotasks(turns = 12): Promise<void> {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
+}
+
+function rowWords(directory: SharedArrayBuffer, slot: number): BigInt64Array {
+  return new BigInt64Array(directory, 32 + slot * PROCESS_WORDS * 8, PROCESS_WORDS);
+}
+
+function admissionActive(directory: SharedArrayBuffer): bigint {
+  return Atomics.load(new BigInt64Array(directory, 16, 1), 0) & 0xffffn;
+}
+
+function testReservations() {
+  const platform = issuePlatform({ kind: "unbounded", source: "default" });
+  return new SharedMemoryLedger(platform).openRuntime(platform);
+}
+
+function defaultTestFilesystem(): ProcessFilesystem {
+  return spawnableFilesystem({
+    connect() {
+      throw new Error("unused");
+    },
+    revoke: revokeVfsIdentity,
+    reap: revokeVfsIdentity,
+    async quiesce() {},
+  }) as ProcessFilesystem;
+}
+
+function createBrokerFixture(options: {
+  ownerSource?: () => Worker;
+  filesystem?: ProcessFilesystem;
+  registry?: ExecutableRegistry;
+  onError?: (error: unknown) => void;
+}) {
+  const identities = new ProcessIdentityAllocator();
+  const table = new ProcessTable(identities);
+  const registry = options.registry ?? new ExecutableRegistry();
+  const reservations = testReservations();
+  const owner = inProcessOwner();
+  const filesystem = options.filesystem ?? defaultTestFilesystem();
+  const errors: unknown[] = [];
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: options.ownerSource ?? owner.source,
+    reservations,
+    identities,
+    table,
+    registry,
+    filesystem,
+    launch() {
+      return { terminate() {} };
+    },
+    onError: options.onError ?? ((error) => void errors.push(error)),
+  });
+  return { identities, table, registry, reservations, owner, filesystem, broker, errors };
+}
+
+async function adoptGroupRoot(f: ReturnType<typeof createBrokerFixture>) {
+  const root = createWorkerProcessTransport({
+    pid: f.identities.pid(),
+    job: f.identities.job(),
+    identity: f.identities.buffer,
+    capacity: 8,
+  });
+  const vfs = createTestVfsIdentity();
+  root.data = { filesystem: vfs };
+  await f.broker.ready();
+  await f.broker.adoptRuntimeRoot(root, { memory: [] });
+  const member = f.broker.admitRootMemoryGroup(root.pid, await groupLinkProgram());
+  member.request.port.close();
+  return { root, vfs, member };
+}
+
+function createHeldRegistry(executable: string) {
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const registry = new ExecutableRegistry();
+  registry.register(executable, {
+    adapter: "fixture",
+    async module() {
+      entered.resolve();
+      await gate.promise;
+      return minimalWasm;
+    },
+  });
+  return { registry, entered, gate };
+}
+
+function createHeldRollbackFilesystem(options: { readonly failRollback?: Error } = {}) {
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const fs = defaultTestFilesystem();
+  const baseAttach = fs.attachSpawned!.bind(fs);
+  const filesystem: ProcessFilesystem = {
+    ...fs,
+    async attachSpawned(template, attachOptions) {
+      const staged = await baseAttach(template, attachOptions);
+      return {
+        ...staged,
+        async rollback(refund) {
+          entered.resolve();
+          await gate.promise;
+          if (options.failRollback) throw options.failRollback;
+          await staged.rollback(refund);
+        },
+      };
+    },
+  };
+  return { filesystem, entered, gate };
+}
+
+function createControlledOwnerWorker(options: {
+  readonly armed: boolean;
+  readonly shouldFailTerminate?: () => Error | undefined;
+}) {
+  let closeCb: ((event: Pick<Event, "isTrusted">) => void) | undefined;
+  let innerWorker: InProcessOwnerWorker | undefined;
+  let workerRef: Worker | undefined;
+  let terminated = Promise.withResolvers<void>();
+
+  const source = () => {
+    const inner = new InProcessOwnerWorker();
+    innerWorker = inner;
+    const base: Record<string, unknown> = {
+      get onmessage() {
+        return inner.onmessage;
+      },
+      set onmessage(fn: ((event: MessageEvent) => void) | null) {
+        inner.onmessage = fn;
+      },
+      get onerror() {
+        return inner.onerror;
+      },
+      set onerror(fn: ((event: ErrorEvent) => void) | null) {
+        inner.onerror = fn;
+      },
+      postMessage(message: unknown) {
+        inner.postMessage(message as never);
+      },
+      terminate() {
+        const failure = options.shouldFailTerminate?.();
+        if (failure) throw failure;
+        inner.terminated = true;
+        inner.service.stop();
+        terminated.resolve();
+      },
+    };
+    if (options.armed) {
+      base.addEventListener = (type: string, cb: (event: Pick<Event, "isTrusted">) => void) => {
+        if (type === "close") closeCb = cb;
+      };
+      base.removeEventListener = () => {};
+    }
+    workerRef = base as unknown as Worker;
+    return workerRef;
+  };
+
+  return {
+    source,
+    triggerClose: () => closeCb?.({ isTrusted: true }),
+    resetTerminated: () => {
+      terminated = Promise.withResolvers<void>();
+    },
+    terminated: () => terminated.promise,
+    inner: () => innerWorker,
+    worker: () => workerRef,
+  };
+}
+
+function stageDroppedRow(f: ReturnType<typeof createBrokerFixture>, root: WorkerProcessTransport) {
+  const dropped = reserveDirectoryProcess(
+    root,
+    f.identities.pid(),
+    root.pid,
+    f.identities.job(),
+    root.pid,
+  );
+  stampDirectoryAdmission(root.directory);
+  armDirectoryStampUnit(root.directory, dropped.slot, dropped.pid);
+  return { dropped, raw: rowWords(root.directory, dropped.slot) };
+}
+
+function receiveSyntheticSpawn(
+  f: ReturnType<typeof createBrokerFixture>,
+  root: WorkerProcessTransport,
+  options: {
+    readonly executable?: string;
+    readonly vfsPid: number;
+    readonly bindings?: readonly {
+      fd: number;
+      reference: number;
+      rightsBase: bigint;
+      rightsInheriting: bigint;
+    }[];
+    readonly resources?: readonly unknown[];
+  },
+) {
+  const childPid = f.identities.pid();
+  const childJob = f.identities.job();
+  const child = reserveDirectoryProcess(root, childPid, root.pid, childJob, root.pid);
+  stampDirectoryAdmission(root.directory);
+  const stamp = armDirectoryStampUnit(root.directory, child.slot, childPid);
+  const raw = rowWords(root.directory, child.slot);
+  const owners: OwnerRoots = Reflect.get(f.broker, "owners");
+  const rootKey = owners.rootKey(root.pid)!;
+  owners.receipts.receive({
+    kind: "spawn",
+    root: rootKey,
+    sourceImage: 1,
+    id: 1,
+    attachment: false,
+    transport: {
+      kind: "directory",
+      directory: root.directory,
+      slot: child.slot,
+      pid: childPid,
+      generation: 1,
+      identity: root.identity,
+      bindings: options.bindings ? Array.from(options.bindings) : [],
+      resources: options.resources ? Array.from(options.resources) : [],
+      cwd: "/",
+    },
+    request: {
+      ...guestRequest,
+      executable: options.executable ?? guestRequest.executable,
+      job: childJob,
+    },
+    vfsPid: options.vfsPid,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp,
+  } as OwnerLaunchPayload);
+  return { childPid, childJob, child, raw, owners };
+}
+
+test("Gate 4: real BrowserProcessBroker disposal holds word 78 & STAMP_WITNESS through stopDisposalController/stopAll, then completes 3-step turn and seals stopping memory group before dispose resolves", async () => {
+  const { registry, entered, gate } = createHeldRegistry("held-child");
+  const f = createBrokerFixture({ registry });
+  const { root, member } = await adoptGroupRoot(f);
+
+  const { childPid, raw } = receiveSyntheticSpawn(f, root, {
+    executable: "held-child",
+    vfsPid: 200,
+  });
+
+  await entered.promise;
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+  expect(admissionActive(root.directory)).toBe(1n);
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+
+  member.stopped();
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+
+  gate.resolve();
+  await f.broker.dispose();
+
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 1));
+  expect(admissionActive(root.directory)).toBe(0n);
+  expect(f.broker.unendedMemoryGroups()).toBe(0);
+  expect(f.errors).toEqual([]);
+  f.reservations.dispose();
+});
+
+test("Gate 4: proven-closed directory seals stopping group on dropped launch notice (active > 0) and delayed ownerExited without confirming abandoned row", async () => {
+  const controlled = createControlledOwnerWorker({ armed: true });
+  const f = createBrokerFixture({ ownerSource: controlled.source });
+  const { root, member } = await adoptGroupRoot(f);
+  f.broker.processOwner(root.pid);
+  expect(controlled.inner()).toBeDefined();
+
+  const { dropped, raw } = stageDroppedRow(f, root);
+  member.stopped();
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+
+  let settled = false;
+  const disposing = f.broker.dispose().then(() => {
+    settled = true;
+  });
+  await controlled.terminated();
+  await flushMicrotasks();
+  expect(settled).toBe(false);
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+
+  controlled.triggerClose();
+  await disposing;
+
+  expect(settled).toBe(true);
+  expect(f.broker.unendedMemoryGroups()).toBe(0);
+  expect(Atomics.load(raw, 71)).toBe(packedControl(dropped.pid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(dropped.pid, 0));
+  expect(Atomics.load(raw, 78)).toBe(packedControl(dropped.pid, 0));
+  f.reservations.dispose();
+});
+
+test("Gate 4 + Sol R12 check #1: unarmed watch and onLost while disposed === true reject outer disposal promise cleanly with actual proof error, retaining group and leaving abandoned row unconfirmed", async () => {
+  const unarmed = createControlledOwnerWorker({ armed: false });
+  const fUnarmed = createBrokerFixture({ ownerSource: unarmed.source });
+  const { root: rootA, member: memberA } = await adoptGroupRoot(fUnarmed);
+  fUnarmed.broker.processOwner(rootA.pid);
+  const { dropped: droppedA } = stageDroppedRow(fUnarmed, rootA);
+  memberA.stopped();
+
+  await expect(fUnarmed.broker.dispose()).rejects.toThrow("process owner exit is unproven");
+  expect(fUnarmed.broker.unendedMemoryGroups()).toBe(1);
+  expect(controlLoad(directoryState(droppedA).confirmed)).toBe(0);
+  fUnarmed.reservations.dispose();
+
+  const lost = createControlledOwnerWorker({ armed: true });
+  const fLost = createBrokerFixture({ ownerSource: lost.source });
+  const { root: rootB, member: memberB } = await adoptGroupRoot(fLost);
+  fLost.broker.processOwner(rootB.pid);
+  const { dropped: droppedB } = stageDroppedRow(fLost, rootB);
+  memberB.stopped();
+
+  const disposal = fLost.broker.dispose();
+  await lost.terminated();
+  await flushMicrotasks();
+  const ownersB: OwnerRoots = Reflect.get(fLost.broker, "owners");
+  const hostB: ProcessOwnerHost = ownersB.host;
+  expect(Reflect.get(hostB, "disposed")).toBe(true);
+  (Reflect.get(hostB, "ownerExitProofLost") as (w: Worker) => void).call(hostB, lost.worker()!);
+
+  await expect(disposal).rejects.toThrow("process owner exit is unproven");
+  expect(fLost.broker.unendedMemoryGroups()).toBe(1);
+  expect(controlLoad(directoryState(droppedB).confirmed)).toBe(0);
+  fLost.reservations.dispose();
+});
+
+test("Gate 4: thrown Worker.terminate() rejects first dispose() and retains group, then retry succeeds on same watch and seals group without replaying finalizers", async () => {
+  let failTerminate = true;
+  const terminateError = new Error("transient terminate failure");
+  const controlled = createControlledOwnerWorker({
+    armed: true,
+    shouldFailTerminate: () => (failTerminate ? terminateError : undefined),
+  });
+  const f = createBrokerFixture({ ownerSource: controlled.source });
+  const { root, member } = await adoptGroupRoot(f);
+  f.broker.processOwner(root.pid);
+  const { dropped } = stageDroppedRow(f, root);
+  member.stopped();
+
+  await expect(f.broker.dispose()).rejects.toThrow("Process broker cleanup failed");
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+  expect(f.broker.ownerStopFailure?.error).toBe(terminateError);
+
+  failTerminate = false;
+  controlled.resetTerminated();
+  const retry = f.broker.dispose();
+  await controlled.terminated();
+  await flushMicrotasks();
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+  controlled.triggerClose();
+  await retry;
+
+  expect(f.broker.unendedMemoryGroups()).toBe(0);
+  expect(controlLoad(directoryState(dropped).confirmed)).toBe(0);
+  f.reservations.dispose();
+});
+
+test("Gate 4: with BOTH ownerExited held AND kernelFenced === false, OwnerRoots joins ownerExitProof first and then kernelStopped synchronously seals group", async () => {
+  let triggerKernelStopped: (() => void) | undefined;
+  const controlled = createControlledOwnerWorker({ armed: true });
+  const fs = defaultTestFilesystem();
+  const fsWithLane: ProcessFilesystem = {
+    ...fs,
+    openSpawnLane(stopped) {
+      triggerKernelStopped = stopped;
+      return { laneId: 1, sab: new SharedArrayBuffer(64), ownerEpoch: 1 };
+    },
+    async fenceSpawnLane() {
+      return false;
+    },
+    releaseSpawnLane() {},
+  };
+
+  const f = createBrokerFixture({ filesystem: fsWithLane, ownerSource: controlled.source });
+  const { root, member } = await adoptGroupRoot(f);
+  f.broker.processOwner(root.pid);
+  const { dropped } = stageDroppedRow(f, root);
+  member.stopped();
+
+  let brokerDisposed = false;
+  const disposing = f.broker.dispose().then(() => {
+    brokerDisposed = true;
+  });
+  await controlled.terminated();
+  await flushMicrotasks();
+  const owners: OwnerRoots = Reflect.get(f.broker, "owners");
+  expect(owners.host.kernelFenced).toBe(false);
+  expect(owners.host.ownerStopped).toBe(false);
+  expect(brokerDisposed).toBe(false);
+
+  controlled.triggerClose();
+  await disposing;
+  expect(brokerDisposed).toBe(true);
+  expect(f.broker.unendedMemoryGroups()).toBe(1);
+
+  triggerKernelStopped!();
+  expect(f.broker.unendedMemoryGroups()).toBe(0);
+  expect(controlLoad(directoryState(dropped).confirmed)).toBe(0);
+  f.reservations.dispose();
+});
+
+test("Gate 4: failed broker disposal discard after takeover rejects disposeProcesses() without hanging and leaves words 78, 71, 72 untouched", async () => {
+  const { registry, entered, gate } = createHeldRegistry("held-discard");
+  const f = createBrokerFixture({ registry });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  const discardError = new Error("disposal token discard exploded");
+  const descriptors = Reflect.get(f.broker, "descriptors") as {
+    discard: () => { discard(token: unknown): void };
+  };
+  const origDiscard = descriptors.discard.bind(descriptors);
+  descriptors.discard = () => ({
+    discard(token: unknown) {
+      if (token && (token as { fail?: boolean }).fail) throw discardError;
+      origDiscard().discard(token);
+    },
+  });
+
+  const { childPid, raw } = receiveSyntheticSpawn(f, root, {
+    executable: "held-discard",
+    vfsPid: 210,
+    resources: [{ kind: "plain", token: { fail: true } }],
+  });
+
+  await entered.promise;
+  gate.resolve();
+  await expect(f.broker.dispose()).rejects.toThrow("Process broker cleanup failed");
+
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  f.reservations.dispose();
+});
+
+async function verifyClosedRootAbandonment(options: {
+  readonly f: ReturnType<typeof createBrokerFixture>;
+  readonly root: WorkerProcessTransport;
+  readonly entered: PromiseWithResolvers<void>;
+  readonly gate: PromiseWithResolvers<void>;
+  readonly childPid: number;
+  readonly raw: BigInt64Array;
+  readonly owners: OwnerRoots;
+  readonly discarded: readonly unknown[];
+  readonly retainedToken: unknown;
+}) {
+  await options.entered.promise;
+  expect(admissionActive(options.root.directory)).toBe(1n);
+
+  const fencing = options.owners.receipts.fence(true);
+  expect(admissionActive(options.root.directory)).toBe(0n);
+  expect(Atomics.load(options.raw, STAMP_WITNESS)).toBe(packedControl(options.childPid, 0));
+  expect(Atomics.load(options.raw, 78)).toBe(packedControl(options.childPid, 0));
+
+  options.gate.resolve();
+  await fencing;
+  await options.f.broker.dispose();
+
+  expect(options.discarded).toContain(options.retainedToken);
+  expect(Atomics.load(options.raw, 71)).toBe(packedControl(options.childPid, 0));
+  expect(Atomics.load(options.raw, 72)).toBe(packedControl(options.childPid, 0));
+  expect(Atomics.load(options.raw, 78)).toBe(packedControl(options.childPid, 0));
+  expect(admissionActive(options.root.directory)).toBe(0n);
+}
+
+test("Gate 4: held-await closed-root abandonment (SpawnReceipts.fence(true)) claims abandoned synchronously before await, discards tokens, abandons NativeObservationOwner without writing word 78, and never confirms", async () => {
+  const { filesystem, entered, gate } = createHeldRollbackFilesystem();
+  const discarded: unknown[] = [];
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  const descriptors = Reflect.get(f.broker, "descriptors") as {
+    discard: () => { discard(token: unknown): void };
+    forProcess: (t: unknown) => { import(t: unknown): never; discard(t: unknown): void };
+  };
+  const origForProcess = descriptors.forProcess.bind(descriptors);
+  descriptors.forProcess = (transport: unknown) => {
+    const base = origForProcess(transport);
+    return {
+      ...base,
+      import() {
+        throw new Error("force failAdmitted rollback");
+      },
+      discard(token: unknown) {
+        discarded.push(token);
+      },
+    };
+  };
+  const origDiscard = descriptors.discard.bind(descriptors);
+  descriptors.discard = () => ({
+    discard(token: unknown) {
+      discarded.push(token);
+      if (typeof token === "object" && token && "kind" in token) return;
+      origDiscard().discard(token);
+    },
+  });
+
+  const retainedToken = { kind: "retained-token" };
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: 220,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "plain", token: retainedToken }],
+  });
+
+  await verifyClosedRootAbandonment({
+    f,
+    root,
+    entered,
+    gate,
+    childPid,
+    raw,
+    owners,
+    discarded,
+    retainedToken,
+  });
+  const observationOwners = Reflect.get(f.broker, "observationOwners") as Map<
+    number,
+    NativeObservationOwner
+  >;
+  expect(observationOwners.has(childPid)).toBe(false);
+  f.reservations.dispose();
+});
+
+test("Gate 4: failed non-command rollback after disposal takeover rejects broker.dispose() without hanging and leaves words 78, 71, 72 untouched", async () => {
+  const { filesystem, entered, gate } = createHeldRollbackFilesystem({
+    failRollback: new Error("rollback exploded during disposal"),
+  });
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  const descriptors = Reflect.get(f.broker, "descriptors") as {
+    forProcess: (t: unknown) => { import(t: unknown): never; discard(t: unknown): void };
+  };
+  const origForProcess = descriptors.forProcess.bind(descriptors);
+  descriptors.forProcess = (transport: unknown) => {
+    const base = origForProcess(transport);
+    return {
+      ...base,
+      import() {
+        throw new Error("force failAdmitted before registered");
+      },
+    };
+  };
+
+  const { childPid, raw } = receiveSyntheticSpawn(f, root, {
+    vfsPid: 230,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "plain", token: { id: "fail-rollback-token" } }],
+  });
+
+  await entered.promise;
+  const disposing = f.broker.dispose();
+  await flushMicrotasks();
+  gate.resolve();
+  await expect(disposing).rejects.toThrow("Process broker cleanup failed");
+
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  f.reservations.dispose();
+});
+
+test("Gate 4: unadmitted rejectSpawn held-await closed-root abandonment claims abandoned synchronously before await and never confirms", async () => {
+  const { filesystem, entered, gate } = createHeldRollbackFilesystem();
+  const discarded: unknown[] = [];
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  const descriptors = Reflect.get(f.broker, "descriptors") as {
+    discard: () => { discard(token: unknown): void };
+    forProcess: (t: unknown) => never;
+  };
+  descriptors.forProcess = () => {
+    throw new Error("force unadmitted rejectSpawn");
+  };
+  const origDiscard = descriptors.discard.bind(descriptors);
+  descriptors.discard = () => ({
+    discard(token: unknown) {
+      discarded.push(token);
+      if (typeof token === "object" && token && "kind" in token) return;
+      origDiscard().discard(token);
+    },
+  });
+
+  const retainedToken = { kind: "unadmitted-token" };
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: 240,
+    resources: [{ kind: "plain", token: retainedToken }],
+  });
+
+  await verifyClosedRootAbandonment({
+    f,
+    root,
+    entered,
+    gate,
+    childPid,
+    raw,
+    owners,
+    discarded,
+    retainedToken,
+  });
+  f.reservations.dispose();
+});
+
+test("Sol R12 check #2: runtime.dispose() distinguishes non-ended groups (keeps page guard held) from already-ended draining groups (disposes cleanly) and releases page guard on retry after thrown terminate()", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+
+  const runRuntimeCase = (ownerSetup: string, verify: string) => {
+    const script = `
+      import assert from "node:assert/strict";
+      import { createRuntime } from ${url("../runtime.ts")};
+      import { BrowserProcessBroker } from ${url("../browser/process-broker.ts")};
+      import { createWorkerProcessTransport } from ${url("../proc/worker-client.ts")};
+      import { armDirectoryStampUnit, reserveDirectoryProcess, stampDirectoryAdmission } from ${url("../proc/directory.ts")};
+      import { InProcessOwnerWorker } from ${url("./owner-page-helpers.ts")};
+      import { createTestVfsIdentity } from ${url("./vfs-test-fs.ts")};
+      import { groupLinkProgram } from ${url("./fixtures/group-link-program.ts")};
+      let broker;
+      let identities;
+      ${ownerSetup}
+      await runtime.filesystem.ready();
+      await runtime.processes();
+      const root = createWorkerProcessTransport({
+        pid: identities.pid(),
+        job: identities.job(),
+        identity: identities.buffer,
+        capacity: 8,
+      });
+      root.data = { filesystem: createTestVfsIdentity() };
+      await broker.adoptRuntimeRoot(root, { memory: [] });
+      const member = broker.admitRootMemoryGroup(root.pid, await groupLinkProgram());
+      member.request.port.close();
+      ${verify}
+    `;
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, "-e", script],
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `subprocess failed (${result.exitCode}):\nSTDOUT: ${result.stdout.toString()}\nSTDERR: ${result.stderr.toString()}`,
+      );
+    }
+  };
+
+  runRuntimeCase(
+    `
+      const runtime = createRuntime({
+        workers: {
+          processOwner: () => {
+            const inner = new InProcessOwnerWorker();
+            return {
+              get onmessage() { return inner.onmessage; },
+              set onmessage(fn) { inner.onmessage = fn; },
+              get onerror() { return inner.onerror; },
+              set onerror(fn) { inner.onerror = fn; },
+              postMessage(m) { inner.postMessage(m); },
+              terminate() { inner.terminated = true; inner.service.stop(); },
+            };
+          },
+        },
+        processHost: (options) => {
+          identities = options.identities;
+          return (broker = new BrowserProcessBroker(options));
+        },
+      });
+    `,
+    `
+      broker.processOwner(root.pid);
+      const dropped = reserveDirectoryProcess(root, identities.pid(), root.pid, identities.job(), root.pid);
+      stampDirectoryAdmission(root.directory);
+      armDirectoryStampUnit(root.directory, dropped.slot, dropped.pid);
+      member.stopped();
+
+      let failed = false;
+      try {
+        await runtime.dispose();
+      } catch {
+        failed = true;
+      }
+      assert.equal(failed, true);
+      assert.equal(broker.unendedMemoryGroups(), 1);
+      assert.throws(() => createRuntime(), /live page runtime/);
+      process.exit(0);
+    `,
+  );
+
+  runRuntimeCase(
+    `
+      let failTerminate = true;
+      let triggerClose;
+      const runtime = createRuntime({
+        workers: {
+          processOwner: () => {
+            const inner = new InProcessOwnerWorker();
+            let closeCb;
+            triggerClose = () => closeCb?.({ isTrusted: true });
+            return {
+              get onmessage() { return inner.onmessage; },
+              set onmessage(fn) { inner.onmessage = fn; },
+              get onerror() { return inner.onerror; },
+              set onerror(fn) { inner.onerror = fn; },
+              postMessage(m) { inner.postMessage(m); },
+              addEventListener(type, cb) { if (type === "close") closeCb = cb; },
+              removeEventListener() {},
+              terminate() {
+                if (failTerminate) throw new Error("transient terminate failure");
+                inner.terminated = true;
+                inner.service.stop();
+                queueMicrotask(() => triggerClose?.());
+              },
+            };
+          },
+        },
+        processHost: (options) => {
+          identities = options.identities;
+          return (broker = new BrowserProcessBroker(options));
+        },
+      });
+    `,
+    `
+      broker.processOwner(root.pid);
+      const dropped = reserveDirectoryProcess(root, identities.pid(), root.pid, identities.job(), root.pid);
+      stampDirectoryAdmission(root.directory);
+      armDirectoryStampUnit(root.directory, dropped.slot, dropped.pid);
+      member.stopped();
+
+      let firstFailed = false;
+      try {
+        await runtime.dispose();
+      } catch {
+        firstFailed = true;
+      }
+      assert.equal(firstFailed, true);
+      assert.equal(broker.unendedMemoryGroups(), 1);
+      assert.throws(() => createRuntime(), /live page runtime/);
+
+      failTerminate = false;
+      await runtime.dispose();
+      assert.equal(broker.unendedMemoryGroups(), 0);
+      await createRuntime().dispose();
+    `,
+  );
+
+  runRuntimeCase(
+    `
+      const runtime = createRuntime({
+        processHost: (options) => {
+          identities = options.identities;
+          return (broker = new BrowserProcessBroker(options));
+        },
+      });
+    `,
+    `
+      const membership = Reflect.get(broker, "membership");
+      const memoryGroups = Reflect.get(membership, "groups");
+      const ownersMap = Reflect.get(memoryGroups, "groups");
+      const groupOwner = Array.from(ownersMap.values())[0];
+      const exits = Reflect.get(groupOwner, "exits");
+      exits.add({ synthetic: "held-exit-proof" });
+
+      member.stopped();
+      const draining = Reflect.get(memoryGroups, "draining");
+      assert.equal(draining.size, 1);
+      assert.equal(broker.memoryGroups().length, 1);
+      assert.equal(broker.unendedMemoryGroups(), 0);
+
+      await runtime.dispose();
+      await createRuntime().dispose();
+    `,
+  );
+}, 30_000);

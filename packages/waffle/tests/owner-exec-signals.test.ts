@@ -521,7 +521,7 @@ async function verifyMixedFrameOrder(order: "attachment-first" | "launch-first")
   const launchReceipts = new Map<number, Promise<SpawnAttachment | undefined>>();
   const handlePageMessage = (message: OwnerPageMessage) => {
     pageMessages.push(message);
-    if (message.type === "launch") {
+    if (message.type === "launch" && message.payload.kind === "spawn") {
       const { sourceImage, id, attachment } = message.payload;
       launchReceipts.set(id, joins.payload(sourceImage, id, attachment));
       return;

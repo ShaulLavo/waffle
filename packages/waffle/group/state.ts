@@ -1149,6 +1149,10 @@ export class MemoryGroups {
     for (const group of this.groups.values()) count += group.unsettled();
     return count;
   }
+  /** Number of groups that have not yet ended (excludes already-ended draining groups). */
+  unended(): number {
+    return this.groups.size;
+  }
   /** Retry deferred terminal decisions after exact admission/preparation settlement. */
   settleStopping(): void {
     for (const group of this.groups.values()) group.settleStopping();

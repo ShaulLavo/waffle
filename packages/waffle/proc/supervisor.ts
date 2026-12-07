@@ -6,7 +6,9 @@ import {
   probeDirectoryJob,
   probeDirectoryLogicalPid,
   probeDirectoryProcess,
+  type DirectoryHandle,
 } from "./directory.js";
+import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
 import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
   ExecutableFormatError,
@@ -15,7 +17,7 @@ import {
   startFailureErrno,
 } from "./start-failure.js";
 import { ProcessRetirement } from "./process-retirement.js";
-import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
+import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
@@ -32,6 +34,8 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import type { ResolvedExecutable } from "./registry.js";
 import {
+  admitPresetRecordInto,
+  adoptSharedJob,
   checkInheritedDescriptor,
   inheritSpawnDescriptors,
   isMissingRecordError,
@@ -40,7 +44,7 @@ import {
   validFd,
   type RootProcessOptions,
   type SupervisorOptions,
-} from "./supervisor-helpers.js";
+} from "./supervisor/helpers.js";
 import {
   ProcessTable,
   type ProcessJob,
@@ -550,6 +554,7 @@ export class ProcessSupervisor {
     reservation: AdmittedSpawnReservation,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
+    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
   ): number {
     this.options.assertProgramsCoherent?.();
     return this.reserveProcess(
@@ -559,7 +564,19 @@ export class ProcessSupervisor {
       true,
       retainedDescriptors,
       jobIdentity,
+      finalization,
     );
+  }
+  /** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
+  admitPresetRecord(handle: DirectoryHandle, result: ProcessExit) {
+    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
+    return admitPresetRecordInto(this.table, handle, result);
+  }
+  finalizePresetRecord(record: ProcessRecord): void {
+    this.retirement.publishPresetExit(record);
+  }
+  completeDisposedNoWorkerRetirement(pid: number): void {
+    this.retirement.completeDisposedNoWorkerRetirement(pid);
   }
   private reserveProcess(
     parentPid: number,
@@ -568,6 +585,7 @@ export class ProcessSupervisor {
     admitted: boolean,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
+    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
   ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     const selector = spec.job;
@@ -621,7 +639,6 @@ export class ProcessSupervisor {
       reservation,
       jobIdentity,
     );
-    if (jobIdentity) this.table.adoptJobIdentity(job, jobIdentity);
     this.checkJobAdmission(job, admitted);
     const descriptors = new DescriptorTable();
     const revocations = new Set<() => void>();
@@ -649,6 +666,9 @@ export class ProcessSupervisor {
           signal: 0,
           observation,
           nativeReturn: reservation.nativeReturn ?? captureNativeReturn(observation),
+          ...(finalization
+            ? { finalizer: finalization.finalizer, confirmDirect: finalization.confirmDirect }
+            : {}),
           revoked: false,
           revocations: new Set(),
           waiters: new Set(),
@@ -691,17 +711,22 @@ export class ProcessSupervisor {
       group.controlParent = reservation.controlParent ?? parentPid;
       return { job: group.id, createdJob: true };
     }
+    if (jobIdentity) {
+      return adoptSharedJob(
+        this.table,
+        parentPid,
+        job,
+        rootPid,
+        reservation.controlParent,
+        selector === 0,
+        jobLifetime,
+        jobIdentity,
+      );
+    }
     if (this.table.job(job)) return { job, createdJob: false };
     if (reservation.job === undefined)
       throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`);
-    this.table.createJob(
-      jobIdentity?.ownerPid ?? parentPid,
-      jobIdentity?.foreground ?? selector === 0,
-      job,
-      jobIdentity,
-      jobLifetime,
-      rootPid,
-    );
+    this.table.createJob(parentPid, selector === 0, job, undefined, jobLifetime, rootPid);
     return { job, createdJob: true };
   }
   private checkSpawnParent(
@@ -883,6 +908,8 @@ export class ProcessSupervisor {
     image: ProcessImage,
     executable: ResolvedExecutable,
   ): ProcessLifecycle {
+    if (record.observation.kind === "directory-preset")
+      throw new TypeError("preset-outcome record cannot launch an image");
     return {
       generation: image.generation,
       pid: record.pid,
@@ -1179,11 +1206,15 @@ export class ProcessSupervisor {
     if (executable.kind === "command") {
       if (!this.options.launchCommand)
         throw new ExecutableFormatError("Host commands are unavailable in this supervisor");
-      this.table.require(context.pid).image.nativeAcquisition = { kind: "invoked" };
+      const record = this.table.require(context.pid);
+      record.image.nativeAcquisition = { kind: "invoked" };
+      record.finalizer?.markLive();
       return this.options.launchCommand({ ...context, command: executable });
     }
-    this.table.require(context.pid).image.nativeAcquisition = { kind: "invoked" };
-    this.table.require(context.pid).image.execution = executable.execution;
+    const record = this.table.require(context.pid);
+    record.image.nativeAcquisition = { kind: "invoked" };
+    record.image.execution = executable.execution;
+    record.finalizer?.markLive();
     return this.options.launch({
       ...context,
       module: executable.module,

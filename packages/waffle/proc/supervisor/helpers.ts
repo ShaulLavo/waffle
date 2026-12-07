@@ -1,15 +1,17 @@
-import { allocateSharedControl } from "../memory/control.ts";
+import { allocateSharedControl } from "../../memory/control.ts";
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   OpenDescription,
   type Descriptor,
-} from "../core/descriptors.js";
-import { TaggedCells, type ControlCells } from "./control.js";
-import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
-import type { ProcessRetirementOptions } from "./process-retirement.js";
-import type { ExecutableRegistry, ResolvedExecutable } from "./registry.js";
-import type { ProcessTable } from "./table.js";
+} from "../../core/descriptors.js";
+import { controlLoad, TaggedCells, type ControlCells } from "../control.js";
+import { directoryState, type DirectoryHandle } from "../directory.js";
+import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
+import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
+import type { ProcessRetirementOptions } from "../process-retirement.js";
+import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
@@ -18,11 +20,14 @@ import {
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
+  type JobLifetime,
   type ProcessContext,
+  type ProcessExit,
   type ProcessHandle,
+  type SharedJobIdentity,
   type SpawnRequest,
   type SpawnReservation,
-} from "./types.js";
+} from "../types.js";
 
 export interface SupervisorOptions extends ProcessRetirementOptions {
   registry: ExecutableRegistry;
@@ -146,4 +151,95 @@ export function isMissingRecordError(error: unknown): boolean {
     error instanceof ProcessError &&
     (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
   );
+}
+
+export function adoptSharedJob(
+  table: ProcessTable,
+  parentPid: number,
+  job: number,
+  rootPid: number | undefined,
+  controlParent: number | undefined,
+  foreground: boolean,
+  jobLifetime: JobLifetime,
+  jobIdentity: SharedJobIdentity,
+): { job: number; createdJob: boolean } {
+  if (table.job(job)) {
+    table.adoptJobIdentity(job, jobIdentity);
+    return { job, createdJob: false };
+  }
+  table.createJob(
+    jobIdentity.ownerPid ?? parentPid,
+    jobIdentity.foreground ?? foreground,
+    job,
+    jobIdentity,
+    jobLifetime,
+    rootPid,
+  );
+  const created = table.job(job);
+  if (created && controlParent !== undefined && jobIdentity.controlParent === undefined)
+    created.controlParent = controlParent;
+  table.adoptJobIdentity(job, jobIdentity);
+  return { job, createdJob: true };
+}
+
+/** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
+export function admitPresetRecordInto(
+  table: ProcessTable,
+  handle: DirectoryHandle,
+  result: ProcessExit,
+): { readonly record: ProcessRecord; readonly state: ReturnType<typeof directoryState> } {
+  const state = directoryState(handle);
+  const observation = createPresetDirectoryObservation(handle);
+  const jobIdentity: SharedJobIdentity = {
+    ownerPid: state.jobOwner,
+    controlParent: controlLoad(state.jobControlParent),
+    leaderPid: state.jobLeaderPid,
+    outcome: state.jobOutcome,
+    foreground: state.jobForeground,
+    jobLifetime: state.jobLifetime,
+  };
+  const parent = table.get(state.parentPid);
+  const controlParent = controlLoad(state.controlParent);
+  const { job, createdJob } = adoptSharedJob(
+    table,
+    state.parentPid,
+    state.job,
+    state.rootPid,
+    controlParent,
+    state.jobForeground,
+    state.jobLifetime,
+    jobIdentity,
+  );
+  const record: ProcessRecord = {
+    pid: state.pid,
+    parentPid: state.parentPid,
+    processKind: state.processKind,
+    processIdentity: state.processIdentity,
+    job,
+    ...(parent?.cgroup === undefined ? {} : { cgroup: parent.cgroup }),
+    image: createProcessImage(1, "/", new DescriptorTable(), null),
+    controlParent,
+    rootPid: state.rootPid,
+    interrupt: state.signals.interrupt,
+    requestedSignal: state.signals.requestedSignal,
+    signalState: state.signals.signalState,
+    outcome: state.signals.outcome,
+    observation,
+    nativeReturn: captureNativeReturn(observation),
+    state: "exited",
+    result,
+    jobSafe: false,
+    signal: result.kind === "signaled" ? result.code : 0,
+    revoked: true,
+    retirement: { kind: "complete" },
+    revocations: new Set(),
+    waiters: new Set(),
+  };
+  try {
+    table.insert(record, true);
+  } catch (error) {
+    if (createdJob) table.removeEmptyJob(job);
+    throw error;
+  }
+  return { record, state };
 }

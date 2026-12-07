@@ -60,7 +60,9 @@ try {
       controllerStops++;
     },
   });
-  const observer = captureProcessObserver(supervisor.get(pid)!.observation);
+  const observation = supervisor.get(pid)!.observation;
+  if (observation.kind === "directory-preset") throw new Error("unexpected preset observation");
+  const observer = captureProcessObserver(observation);
   await supervisor.start(pid);
   const exit = await supervisor.waitForExit(root, pid);
   let disposalRejected = false;

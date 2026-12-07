@@ -14,6 +14,7 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -154,7 +155,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   expect(notice.transport.cwd).toBe("/worker/child");
   await f.supervisor.start(pid);
   const child = new WorkerProcessClient({
-    transport: notice.transport,
+    transport: notice.transport as WorkerProcessTransport,
     descriptors,
     codec,
     postMessage() {},
@@ -191,7 +192,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   await f.supervisor.start(next);
   expect(replacementNotice.transport.slot).toBe(notice.transport.slot);
   const replacement = new WorkerProcessClient({
-    transport: replacementNotice.transport,
+    transport: replacementNotice.transport as WorkerProcessTransport,
     descriptors,
     codec,
     postMessage() {},

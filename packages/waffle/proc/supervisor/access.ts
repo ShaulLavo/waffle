@@ -1,5 +1,5 @@
-import { fsErrno as errno } from "../vfs/runtime-bridge.js";
-import { ProcessError } from "./types.js";
+import { fsErrno as errno } from "../../vfs/runtime-bridge.js";
+import { ProcessError } from "../types.js";
 
 /** Live pending or completed-but-untaken executable queries per process. */
 export const MAX_ACCESS_REQUESTS = 64;

@@ -1656,7 +1656,7 @@ async function failingDisposal(options: { pump?: boolean; supervisor?: boolean }
   expect(admitted(f, image.pid)).toBeDefined();
   const transports = Reflect.get(f.broker, "transport") as {
     pump(): void;
-    dropTransport(pid: number): void;
+    dropBinding(pid: number): void;
   };
   const listener = Reflect.get(transports, "options") as { onTransportChanged(pid: number): void };
   const onTransportChanged = listener.onTransportChanged;
@@ -1670,7 +1670,7 @@ async function failingDisposal(options: { pump?: boolean; supervisor?: boolean }
     onTransportChanged(pid);
   };
   // As a collected child's transport is dropped by the pump disposal runs first.
-  if (options.pump) transports.pump = () => transports.dropTransport(image.pid);
+  if (options.pump) transports.pump = () => transports.dropBinding(image.pid);
   const supervisorFailure = new Error("supervisor listener failed");
   const supervisor = Reflect.get(f.broker, "supervisor") as { dispose(): void };
   const disposeSupervisor = supervisor.dispose.bind(supervisor);

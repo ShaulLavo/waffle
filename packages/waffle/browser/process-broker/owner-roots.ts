@@ -1,5 +1,9 @@
 import { bytes } from "../../memory/reservations.js";
-import { findDirectoryProcess } from "../../proc/directory.js";
+import {
+  findDirectoryProcess,
+  type DirectoryHandle,
+  type DirectoryStampUnit,
+} from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
 import type {
   PipeEndpointHandle,
@@ -7,7 +11,12 @@ import type {
   PipeReservation,
   PipeSharedHandle,
 } from "../../proc/pipes.js";
-import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
+import {
+  ProcessErrno,
+  ProcessError,
+  type ProcessExit,
+  type SpawnRequest,
+} from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import {
   ownerAttachmentPort,
@@ -27,7 +36,7 @@ import {
 } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
 import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
-import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
+import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
 import { registerTerminalSignalDelivery } from "../terminal/state.js";
 
@@ -56,6 +65,19 @@ export interface OwnerRootsHost {
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
   /** See `SpawnReceiptsHost.handedOut`. */
   handedOut(transport: WorkerProcessTransport): boolean;
+  /** Page-side 16-byte lifetime SAB allocation & charge tracking. */
+  allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer;
+  releaseLifetime(lifetime: SharedArrayBuffer): void;
+  discard(token: unknown): void;
+  admitPresetOutcome(
+    handle: DirectoryHandle,
+    outcome: ProcessExit,
+    stamp: DirectoryStampUnit,
+    untrack: () => void,
+    open: () => boolean,
+  ): Promise<void>;
+  retryGroupSeals(): void;
+  unendedGroups(): number;
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
@@ -115,6 +137,7 @@ export class OwnerRoots {
   >();
   private failure?: unknown;
   private disposal?: Promise<void>;
+  private disposalFenced = false;
   /** Settles with the fault once the process layer it tore down has stopped. */
   private readonly faultTeardown = Promise.withResolvers<unknown>();
 
@@ -124,6 +147,13 @@ export class OwnerRoots {
       filesystem: options.filesystem,
       template: (root) => this.templates.get(root),
       open: () => !broker.suspended() && this.failure === undefined,
+      allocateLifetime: (directory, pid) => broker.allocateLifetime(directory, pid),
+      releaseLifetime: (lifetime) => broker.releaseLifetime(lifetime),
+      discard: (token) => broker.discard(token),
+      advanceDisposed: (sourceImage, id) => this.host.joins.advanceDisposed(sourceImage, id),
+      admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
+        broker.admitPresetOutcome(handle, outcome, stamp, untrack, open),
+      kernelLost: (error) => this.host.terminate(error),
       admit: (transport, request, receipt) => broker.admit(transport, request, receipt),
       executableName: (parentPid, executable) => broker.executableName(parentPid, executable),
       remembers: (parentPid) => this.roots.has(parentPid),
@@ -161,8 +191,14 @@ export class OwnerRoots {
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
-      kernelStopped: () => this.sweepPending(),
-      ownerStopped: () => this.sweepPending(),
+      kernelStopped: () => {
+        this.sweepPending();
+        broker.retryGroupSeals();
+      },
+      ownerStopped: () => {
+        this.sweepPending();
+        broker.retryGroupSeals();
+      },
       launch: (payload) => this.receipts.receive(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
@@ -255,7 +291,7 @@ export class OwnerRoots {
    * A launch payload's attachment, from its image's join. Rejects when the page refuses the
    * payload as a start failure.
    */
-  private async join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
+  private async join(payload: OwnerSpawnLaunchPayload): Promise<SpawnAttachment | undefined> {
     const attachment = await this.host.joins.payload(
       payload.sourceImage,
       payload.id,
@@ -300,14 +336,44 @@ export class OwnerRoots {
     const pending = teardown();
     // Suspension may already have retried an owner that faulted before disposal.
     if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop();
-    void pending.then(async () => {
-      await this.fenceAndSweep();
-      this.releaseAll();
-      const failure = this.host.stopFailure;
-      if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
-      else resolve();
-    }, fail);
+    void pending.then(() => this.finishDisposal(resolve, fail), fail);
     return promise;
+  }
+
+  /**
+   * True once teardown or fault handling has fenced the authority lane AND both the process
+   * owner Worker exit and the kernel fence are proven.
+   */
+  get provenClosed(): boolean {
+    return this.disposalFenced && this.host.ownerStopped && this.host.kernelFenced;
+  }
+
+  private async finishDisposal(resolve: () => void, fail: (error: unknown) => void): Promise<void> {
+    try {
+      await this.fenceAndSweep();
+      this.disposalFenced = true;
+      this.broker.retryGroupSeals();
+      const failure = this.host.stopFailure;
+      if (failure) {
+        this.releaseAll();
+        fail(new AggregateError([failure.error], "Process broker cleanup failed"));
+        return;
+      }
+      if (this.broker.unendedGroups() > 0 && !this.host.ownerStopped) {
+        await this.host.ownerExitProof;
+        this.sweepPending();
+        this.broker.retryGroupSeals();
+      }
+      this.releaseAll();
+      if (this.broker.unendedGroups() > 0 && this.host.kernelFenced) {
+        fail(new Error("Memory groups remain unended after process owner exit"));
+        return;
+      }
+      resolve();
+    } catch (error) {
+      this.releaseAll();
+      fail(error);
+    }
   }
 
   /**
@@ -513,7 +579,9 @@ export class OwnerRoots {
     this.failure = error;
     void (async () => {
       await this.fenceAndSweep();
-      await this.receipts.fence();
+      await this.receipts.fence(true);
+      this.disposalFenced = true;
+      this.broker.retryGroupSeals();
       const teardown = this.broker.dispose();
       this.broker.report(error);
       await teardown.catch((failure: unknown) => this.broker.report(failure));

@@ -19,7 +19,7 @@ import {
 import { LaneKernel, nextAuthorityIncarnation } from "../proc/owner/kernel-lane.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
-import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
@@ -208,10 +208,11 @@ async function createAdmittedGuestHarness() {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   await sharedFs.ready();
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
-  const launches: OwnerLaunchPayload[] = [];
+  const launches: OwnerSpawnLaunchPayload[] = [];
   const owner = new ProcessOwnerService({
     postMessage(message) {
-      if (message.type === "launch") launches.push(message.payload);
+      if (message.type === "launch" && message.payload.kind === "spawn")
+        launches.push(message.payload);
     },
   });
   const parentConn = sharedFs.fork();
@@ -289,7 +290,7 @@ async function createAdmittedGuestHarness() {
       sleep() {},
     });
     installWorkerBindings(
-      { ...launch.transport, resources: joinedResources },
+      { ...launch.transport, resources: joinedResources } as never,
       wasi.descriptors,
       createFilesystemDescriptorCodec(childClient),
     );
@@ -956,11 +957,12 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
     const env = await createKernelEnv();
     const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
     const messages: OwnerPageMessage[] = [];
-    const launches: OwnerLaunchPayload[] = [];
+    const launches: OwnerSpawnLaunchPayload[] = [];
     const owner = new ProcessOwnerService({
       postMessage(message) {
         messages.push(message);
-        if (message.type === "launch") launches.push(message.payload);
+        if (message.type === "launch" && message.payload.kind === "spawn")
+          launches.push(message.payload);
       },
     });
     try {

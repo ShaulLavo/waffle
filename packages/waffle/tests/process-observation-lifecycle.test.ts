@@ -250,9 +250,13 @@ for (const mode of [
         });
         const held = (owner.workers[0] as unknown as { held?: OwnerPageMessage[] }).held ?? [];
         const next = held.find(
-          (message) => message.type === "launch" && message.payload.transport.pid === nextPid,
+          (message) =>
+            message.type === "launch" &&
+            message.payload.kind === "spawn" &&
+            message.payload.transport.pid === nextPid,
         );
-        if (next?.type !== "launch") throw new Error("missing successor");
+        if (next?.type !== "launch" || next.payload.kind !== "spawn")
+          throw new Error("missing successor");
         successor = workerProcessState(next.payload.transport);
         if (expired) expect(successor.slot).toBe(state.slot);
         else expect(successor.slot).not.toBe(state.slot);

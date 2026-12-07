@@ -33,6 +33,7 @@ import {
 import {
   collectDirectoryJob,
   collectDirectoryProcess,
+  createDirectoryLifetime,
   confirmDirectoryProcess,
   directoryJobs,
   directorySlots,
@@ -303,6 +304,9 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     filesystem: filesystem as never,
     template: () => ({ pid: 1, caller }) as never,
     open: () => true,
+    allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
+    admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
+      broker().admitPresetOutcome(handle, outcome, stamp, untrack, open),
     admit: (transport, request, receipt) => broker().admitSpawned(transport, request, receipt),
     executableName: (_parent, executable) => executable,
     remembers: (parentPid) => parentPid === root.pid,

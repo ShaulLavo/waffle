@@ -56,15 +56,16 @@ function withPublisherFilesystemWorker(expected: string[]) {
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
-  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission and pgid/sid/execCommitted.
-  const directoryBytes = 32 + 1024 * (96 + START_DIAGNOSTIC_WORDS) * 8;
+  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted and STAMP_WITNESS.
+  const directoryBytes = 32 + 1024 * (97 + START_DIAGNOSTIC_WORDS) * 8;
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,
       `"initial":${directoryBytes},"maximum":${directoryBytes},"growable":false`,
     ),
   );
-  for (const purpose of ["connection", "group", "guest"]) {
+  // Root lifetimes (connection, group, guest) plus page-ticketed spawned child lifetimes (group, guest).
+  for (const purpose of ["connection", "group", "group", "guest", "guest"]) {
     for (const outcome of ["attempt", "success"])
       events.push(
         JSON.stringify({
