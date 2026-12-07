@@ -47,6 +47,16 @@ import {
 } from "./ofd.js";
 import { ACCESS_EXEC, ACCESS_READ, ACCESS_WRITE, checkInodeAccess } from "./permissions.js";
 import {
+  chmodPathOp,
+  DEFAULT_EXEC_CALLER,
+  matchFileContentOp,
+  resolveExecutablePathOp,
+  type EngineHostOpsBridge,
+  type MatchedFileContent,
+  type ResolvedExecutablePath,
+} from "./engine-host-ops.js";
+export type { MatchedFileContent, ResolvedExecutablePath } from "./engine-host-ops.js";
+import {
   compactLinkChainTag,
   createRootedHandle,
   followPublishFinalSymlinks,
@@ -65,6 +75,7 @@ import {
   type BytePath,
   type CallerContext,
   type CommitReceipt,
+  type FileIdentity,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -444,6 +455,51 @@ export class VfsEngine {
       this.unconfinedPolicy(root, caller, options.follow ?? true),
     );
     return toPathStat(target.inode, target.entryVersion);
+  }
+
+  private hostOpsBridge(): EngineHostOpsBridge {
+    return {
+      requireRootMount: () => this.requireRootMount(),
+      unconfinedPolicy: (root, caller, followFinal) =>
+        this.unconfinedPolicy(root, caller, followFinal),
+      resolveExisting: (rawPath, policy) => this.resolveExisting(rawPath, policy),
+      readResolvedLink: (target, caller) => this.readResolvedLink(target, caller),
+      runSerializedMutation: (fn) => this.runSerializedMutation(fn),
+      emitMutationAndInvalidate: (ev) => this.emitMutationAndInvalidate(ev),
+      retainMountRef: (id) => this.retainMountRef(id),
+      releaseMountRef: (id) => this.releaseMountRef(id),
+    };
+  }
+
+  /**
+   * Resolve an absolute path for executable admission under `caller` (default guest `1000:1000`)
+   * without following a final symlink.
+   */
+  resolveExecutablePath(
+    path: BytePath,
+    caller: CallerContext = DEFAULT_EXEC_CALLER,
+  ): Promise<ResolvedExecutablePath | undefined> {
+    return resolveExecutablePathOp(this.hostOpsBridge(), path, caller);
+  }
+
+  /**
+   * Host `chmod`: resolves across the full page namespace as `ROOT_CALLER` (following symlinks)
+   * and mutates the target inode under a single serialized mutation lock.
+   */
+  chmodPath(path: BytePath, mode: number, caller: CallerContext = ROOT_CALLER): Promise<void> {
+    return chmodPathOp(this.hostOpsBridge(), path, mode, caller);
+  }
+
+  /**
+   * Read-only, bounded, no-follow `ROOT_CALLER` check that `path` is a regular file whose live
+   * revision matches `expected` bytes (and optionally one of `ifIdentities`).
+   */
+  matchFileContent(
+    path: BytePath,
+    expected: Uint8Array,
+    ifIdentities?: readonly FileIdentity[],
+  ): Promise<MatchedFileContent> {
+    return matchFileContentOp(this.hostOpsBridge(), path, expected, ifIdentities);
   }
 
   /** Resolve and stat across mounts while reporting whether all visited mounts are cacheable. */
@@ -1229,6 +1285,7 @@ export class VfsEngine {
       ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
+      if (isLast) policy.onFinalParent?.(curMount, curInode, comp);
       curMount = crossed.mount;
       curInode = crossed.inode.ino;
       curRecord = crossed.inode;

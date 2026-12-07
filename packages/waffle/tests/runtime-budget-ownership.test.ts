@@ -467,7 +467,7 @@ function inheritedBackingScript(program: string, body: string): string {
         worker,request:{module:context.module,args:context.request.argv,env:{},markers},
       }));
       runtime.registerProgram("/bin/inherit",{source:new Uint8Array(${program}),adapter:"inheritance-probe"});
-      await runtime.filesystem.writeFile("/bin/inherit",new Uint8Array());
+      await runtime.filesystem.writeFile("/bin/inherit",new Uint8Array(),{mode:0o755});
       const service=await runtime.processes();
       const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
       root.data={filesystem:runtime.filesystem.createIdentity()};

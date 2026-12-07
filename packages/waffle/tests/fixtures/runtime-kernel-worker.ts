@@ -87,7 +87,7 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
 
     private async seed(): Promise<void> {
       for (const path of options.seed ?? [])
-        await this.request({ type: "writeFile", path, bytes: new Uint8Array() });
+        await this.request({ type: "writeFile", path, bytes: new Uint8Array(), mode: 0o755 });
     }
 
     private deliver(data: unknown): void {

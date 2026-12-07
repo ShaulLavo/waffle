@@ -37,8 +37,8 @@ function gate() {
 }
 async function fixture() {
   const fs = testFilesystem();
-  fs.writeFile("/bin/guest", new Uint8Array());
-  fs.writeFile("/bin/plain", new Uint8Array());
+  fs.writeFile("/bin/guest", new Uint8Array(), 0o755);
+  fs.writeFile("/bin/plain", new Uint8Array(), 0o755);
   fs.mkdirp("/bin/sub");
   let deferred: ReturnType<typeof gate> | undefined;
   let lookupStarted: ReturnType<typeof gate> | undefined;

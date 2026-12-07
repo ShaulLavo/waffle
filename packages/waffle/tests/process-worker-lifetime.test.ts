@@ -17,7 +17,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
   const descriptors = new DescriptorTable();
   try {
     await runtime.filesystem.mkdirp("/bin");
-    await runtime.filesystem.writeFile("/bin/fixture", "fixture");
+    await runtime.filesystem.writeFile("/bin/fixture", "fixture", { mode: 0o755 });
     runtime.registerAdapter("fixture", (context, service) =>
       service.launchWorker(context, {
         worker: workerUrl,

@@ -135,7 +135,7 @@ async function jobLifecycle() {
     task = { guest, listener };
     return { terminate: guest.retire };
   });
-  await runtime.filesystem.writeFile("/listener-test", "test program");
+  await runtime.filesystem.writeFile("/listener-test", "test program", { mode: 0o755 });
   const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
   runtime.registerProgram("/listener-test", {
     adapter: "listener-test",

@@ -102,6 +102,8 @@ export interface ResolvePolicy {
   /** Symlink policy for the walk; `"reject-eperm"` is the WASI preopen variant of `"reject"`. */
   readonly absoluteSymlinks: RootSymlinkPolicy | "reject-eperm";
   readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
+  /** Optional observer receiving the final named leaf's parent mount, inode, and name. */
+  readonly onFinalParent?: (mount: MountNode, ino: InodeId, leaf: Uint8Array) => void;
 }
 
 /** Retained mount + directory inode handle backing process `cwd` across renames and unlinks. */

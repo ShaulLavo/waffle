@@ -235,7 +235,7 @@ try {
       initial: wait32(0),
     }),
   });
-  await runtime.filesystem.writeFile("/fault", "registered");
+  await runtime.filesystem.writeFile("/fault", "registered", { mode: 0o755 });
   const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
     runtime,
     descriptors,

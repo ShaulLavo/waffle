@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath, type ParsedBytePath } from "../bytes.js";
+import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
@@ -10,7 +10,6 @@ import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
-import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
   PublicRootedHandle,
@@ -24,7 +23,7 @@ import type {
   ReconcileResult,
   RootedFilesystem,
 } from "../public/types.js";
-import type { RootedPublishContext, VfsRootedFilesystem } from "../rooted.js";
+import type { VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
@@ -34,9 +33,7 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
-  type CommitReceipt,
-  type EntryVersion,
-  type InodeId,
+  type FileIdentity,
   type MountInfo,
   type PathStat,
   type RootOptions,
@@ -46,6 +43,20 @@ import {
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
+import {
+  emitHostPublish,
+  HOST_PUBLISH,
+  isDirectoryLeaf,
+  lastComponent,
+  newFile,
+  replaceWholeFileIfMatches,
+  replacesExisting,
+  runDiskfsStagedPublish,
+  symlinkReferent,
+  validateMatchFileRequest,
+  validateWriteFileRequest,
+  type HostPublish,
+} from "./conditional-write.js";
 import {
   abortError,
   raceAbort,
@@ -91,9 +102,6 @@ interface WorkerMessageScope {
   onmessage: ((event: MessageEvent) => void) | null;
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
-
-/** Write and search rights are judged here; the publish already refused a read-only mount. */
-const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
 export interface OpenedDisk {
@@ -404,16 +412,11 @@ export class VfsKernelWorkerHost {
         const bytes = await this.readWholeFile(req.path, req.maxBytes);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
-      case "writeFile": {
-        const durable = await this.writeWholeFile(
-          req.path,
-          req.bytes,
-          req.durable ?? false,
-          req.mode ?? 0o644,
-          req.exclusive ?? false,
-        );
-        return { response: { id: req.id, ok: true, result: { durable } } };
-      }
+      case "writeFile":
+        return ok(req.id, await this.handleWriteFileRequest(req));
+      case "chmod":
+        await this.engine.chmodPath(req.path, req.mode, ROOT_CALLER);
+        return ok(req.id);
       case "mkdir": {
         await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755);
         return { response: { id: req.id, ok: true } };
@@ -448,6 +451,14 @@ export class VfsKernelWorkerHost {
         const resolved = await this.resolvePath(req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
+      case "resolveExecutable":
+        return ok(req.id, await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER));
+      case "matchFileContent":
+        validateMatchFileRequest(req);
+        return ok(
+          req.id,
+          await this.engine.matchFileContent(req.path, req.expected, req.ifIdentities),
+        );
       case "symlink": {
         await this.symlinkPath(req.target, req.path);
         return { response: { id: req.id, ok: true } };
@@ -1080,6 +1091,30 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  private async handleWriteFileRequest(
+    req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
+  ): Promise<{ readonly durable: boolean; readonly file?: FileIdentity }> {
+    validateWriteFileRequest(req);
+    if (req.ifContent !== undefined) {
+      return replaceWholeFileIfMatches(
+        this.engine,
+        req.path,
+        req.bytes,
+        req.durable ?? false,
+        req.ifContent,
+        req.ifIdentity,
+      );
+    }
+    const durable = await this.writeWholeFile(
+      req.path,
+      req.bytes,
+      req.durable ?? false,
+      req.mode ?? 0o644,
+      req.exclusive ?? false,
+    );
+    return { durable };
+  }
+
   /**
    * Replace `path` atomically: the new bytes are staged off-namespace and published in one kernel
    * mutation, so watchers see one change on the leaf and a failed, short or quota-limited write
@@ -1125,7 +1160,7 @@ export class VfsKernelWorkerHost {
   private async publishTmpfs(driver: TmpfsDriver, publish: HostPublish): Promise<void> {
     await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
       if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-      const replace = await replacesExisting(ctx, publish);
+      const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
       const published = replace
         ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
         : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
@@ -1138,33 +1173,26 @@ export class VfsKernelWorkerHost {
     publish: HostPublish,
     durable: boolean,
   ): Promise<boolean> {
-    const stage = await driver.openFileStage(newFile(publish));
-    let durableCommitted = false;
-    let watermark: CommitReceipt | undefined;
-    try {
-      if (publish.bytes.byteLength > 0) await driver.appendFileStage(stage, publish.bytes);
-      await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
-        if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-        const replace = await replacesExisting(ctx, publish);
+    const { durable: committedDurable } = await runDiskfsStagedPublish(
+      this.engine,
+      driver,
+      publish.root,
+      publish.leaf,
+      publish.bytes,
+      newFile(publish),
+      durable,
+      async (ctx, stage) => {
+        const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
         const committed = replace
           ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
           : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
               exclusive: true,
               durable,
             });
-        await emitHostPublish(ctx, replace, committed.targetIno, committed);
-        durableCommitted = "durableCommitted" in committed ? committed.durableCommitted : durable;
-        watermark =
-          ("durableWatermark" in committed ? committed.durableWatermark : undefined) ??
-          committed.receipt;
-      });
-    } catch (err) {
-      await driver.abortFileStage(stage).catch(() => {});
-      throw err;
-    }
-    if (!durable || !watermark) return false;
-    await this.engine.notifyDurableCommit(driver.volumeId, watermark);
-    return durableCommitted && watermark.kind === "durable";
+        return { replace, committed, value: undefined };
+      },
+    );
+    return committedDurable;
   }
 
   private async writeInPlace(
@@ -1593,81 +1621,6 @@ export class VfsKernelWorkerHost {
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed");
   }
-}
-
-interface HostPublish {
-  readonly root: VfsRootedFilesystem;
-  readonly leaf: Uint8Array;
-  readonly bytes: Uint8Array;
-  readonly mode: number;
-  readonly exclusive: boolean;
-}
-
-/** A host-created file belongs to the default guest user so guest programs can rewrite it. */
-function newFile(publish: HostPublish) {
-  return { mode: publish.mode, uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID, exclusive: true };
-}
-
-/** Rights are judged in `replacesExisting`, against the entry the publish finds. */
-const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
-
-/**
- * Decided under the mutation lock with the host caller's rights, as `open(O_CREAT)` judges
- * them: an existing regular file keeps its inode and needs write permission on itself; only a
- * new file needs write permission on its directory.
- */
-async function replacesExisting(ctx: RootedPublishContext, publish: HostPublish): Promise<boolean> {
-  checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_EXEC, PUBLISH_MOUNT_FLAGS);
-  const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
-  if (!found) {
-    checkInodeAccess(HOST_CREATE_CALLER, ctx.parent, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
-    return false;
-  }
-  if (publish.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File exists");
-  if (found.inode.kind === "directory") {
-    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
-  }
-  checkInodeAccess(HOST_CREATE_CALLER, found.inode, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
-  return true;
-}
-
-function emitHostPublish(
-  ctx: RootedPublishContext,
-  replace: boolean,
-  ino: InodeId,
-  published: { readonly mutationSeq: bigint; readonly entryVersion: EntryVersion },
-): Promise<void> {
-  return ctx.emitMutation(
-    replace ? "modify" : "create",
-    "file",
-    ino,
-    published.entryVersion.file,
-    published.mutationSeq,
-    ctx.parent.ino,
-    ctx.leaf,
-  );
-}
-
-function isDirectoryLeaf(leaf: Uint8Array): boolean {
-  if (leaf.byteLength === 0) return true;
-  if (leaf.byteLength > 2 || leaf[0] !== 0x2e) return false;
-  return leaf.byteLength === 1 || leaf[1] === 0x2e;
-}
-
-/** The final component of `path`, ignoring trailing slashes; empty for the root. */
-function lastComponent(path: Uint8Array): Uint8Array {
-  let end = path.byteLength;
-  while (end > 0 && path[end - 1] === 0x2f) end--;
-  return path.subarray(path.lastIndexOf(0x2f, end - 1) + 1, end);
-}
-
-/** Where a symlink at `link` points: absolute targets as-is, relative ones from its directory. */
-function symlinkReferent(link: Uint8Array, target: Uint8Array): Uint8Array {
-  if (target[0] === 0x2f) return target;
-  let end = link.byteLength;
-  while (end > 1 && link[end - 1] === 0x2f) end--;
-  const slash = link.lastIndexOf(0x2f, end - 1);
-  return concatBytes([link.subarray(0, slash + 1), target]);
 }
 
 function ok(

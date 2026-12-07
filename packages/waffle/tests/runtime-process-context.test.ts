@@ -185,7 +185,7 @@ async function runChild(
   processKind: "process" | "thread" = "process",
 ) {
   const owner = page(hostIdentity);
-  await owner.filesystem.writeFile("/app", new Uint8Array());
+  await owner.filesystem.writeFile("/app", new Uint8Array(), { mode: 0o755 });
   const adapterContexts: RuntimeProcessIdentity[] = [];
   owner.registerAdapter("identity", (context, service) => {
     adapterContexts.push(context.identity);

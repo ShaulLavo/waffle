@@ -119,7 +119,6 @@ export {
   createProcessVfsIdentity as createProcessFilesystemIdentity,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
-  type WriteFileMode,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
 export { VfsWorkerHostClient } from "../vfs/worker/host-client.js";

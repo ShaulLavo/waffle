@@ -90,7 +90,7 @@ test("built-in script dispatch launches the interpreter that admission checked",
   owner.registerAdapter("replacement", recordingRoute("replacement", used));
   const source = threaded();
   let current = owner.registerProgram("/bin/threaded", { adapter: "admitted", source });
-  await owner.filesystem.writeFile("/bin/threaded", "registered");
+  await owner.filesystem.writeFile("/bin/threaded", "registered", { mode: 0o755 });
   await owner.programs.onDemand(
     defineProgramPackage({
       name: "script",
@@ -185,7 +185,7 @@ test("a script hook's fresh context reaches the admitted interpreter, not a subs
     return preview1(context, service);
   });
   owner.registerProgram("/bin/interpreter", { adapter: "admitted", source: wasiCat() });
-  await owner.filesystem.writeFile("/bin/interpreter", "registered");
+  await owner.filesystem.writeFile("/bin/interpreter", "registered", { mode: 0o755 });
   const replacement = Object.freeze({
     adapter: "substitute",
     execution: Object.freeze({

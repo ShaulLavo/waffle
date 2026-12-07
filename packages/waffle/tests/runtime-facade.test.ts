@@ -901,7 +901,7 @@ for (const [module, name, params] of [
       ],
     });
     runtime.registerProgram("/threaded", { adapter: "test", source });
-    await runtime.filesystem.writeFile("/threaded", "");
+    await runtime.filesystem.writeFile("/threaded", "", { mode: 0o755 });
     await runtime.processes();
     const error = await registry!.resolve("/threaded").then(
       () => undefined,
@@ -1804,7 +1804,7 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
     context.exit(17);
     return { terminate() {} };
   });
-  await runtime.filesystem.writeFile("/bin/test-guest", "registered guest");
+  await runtime.filesystem.writeFile("/bin/test-guest", "registered guest", { mode: 0o755 });
   runtime.registerProgram("/bin/test-guest", {
     adapter: "test",
     module: () => {
@@ -1849,7 +1849,14 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
     error: "EACCES",
     status: null,
   });
-  await runtime.filesystem.writeFile("/bin/unregistered", "not executable");
+  await runtime.filesystem.writeFile("/bin/unregistered-0644", "not executable");
+  expect(await spawn("/bin/unregistered-0644")).toEqual({
+    kind: "start-failed",
+    code: 13,
+    error: "EACCES",
+    status: null,
+  });
+  await runtime.filesystem.writeFile("/bin/unregistered", "not executable", { mode: 0o755 });
   expect(await spawn("/bin/unregistered")).toEqual({
     kind: "start-failed",
     code: 8,
@@ -1868,8 +1875,12 @@ test("runtime launch executes a shebang file through its registered interpreter"
     context.exit(19);
     return { terminate() {} };
   });
-  await runtime.filesystem.writeFile("/bin/interpreter", "registered interpreter");
-  await runtime.filesystem.writeFile("/bin/script", "#!/bin/interpreter -x y\nscript body");
+  await runtime.filesystem.writeFile("/bin/interpreter", "registered interpreter", {
+    mode: 0o755,
+  });
+  await runtime.filesystem.writeFile("/bin/script", "#!/bin/interpreter -x y\nscript body", {
+    mode: 0o755,
+  });
   runtime.registerProgram("/bin/interpreter", {
     adapter: "interpreter",
     module: emptyModule,
@@ -1908,7 +1919,7 @@ for (const [executable, error, code] of [
       context.exit(0);
       return { terminate() {} };
     });
-    await runtime.filesystem.writeFile("/bin/test-guest", "registered guest");
+    await runtime.filesystem.writeFile("/bin/test-guest", "registered guest", { mode: 0o755 });
     runtime.registerProgram("/bin/test-guest", {
       adapter: "test",
       module: () => {
@@ -1945,7 +1956,7 @@ test("an unrelated failed mutation cannot reject a later valid executable admiss
     context.exit(23);
     return { terminate() {} };
   });
-  await runtime.filesystem.writeFile("/bin/test-guest", "registered guest");
+  await runtime.filesystem.writeFile("/bin/test-guest", "registered guest", { mode: 0o755 });
   runtime.registerProgram("/bin/test-guest", {
     adapter: "test",
     module: () => {

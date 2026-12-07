@@ -389,7 +389,7 @@ export async function runThreadsRuntime(
       }),
     );
     runtime.registerProgram("/bin/threads", { adapter: "thread-proof", source });
-    await runtime.filesystem.writeFile("/bin/threads", "registered");
+    await runtime.filesystem.writeFile("/bin/threads", "registered", { mode: 0o755 });
     const service = await runtime.processes();
     const supervisor = await service.ready();
     const root = createWorkerProcessTransport({
@@ -423,7 +423,7 @@ export async function runThreadsRuntime(
     // The test's page pipes register with the owner as a guest pipe host's would.
     announcePipe(service, root.pid, reader);
     await runtime.filesystem.writeFile("/survivor", "original");
-    await runtime.filesystem.writeFile("/bin/survivor", "registered");
+    await runtime.filesystem.writeFile("/bin/survivor", "registered", { mode: 0o755 });
     runtime.registerProgram("/bin/survivor", {
       adapter: "thread-proof",
       source: runtimeSurvivorModule(),

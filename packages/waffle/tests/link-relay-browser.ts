@@ -65,7 +65,7 @@ export async function linkedRelayBrowser() {
       module: plan.entryModule,
       cooperative: true,
     });
-    await runtime.filesystem.writeFile("/relay", new Uint8Array());
+    await runtime.filesystem.writeFile("/relay", new Uint8Array(), { mode: 0o755 });
     linkStep("relay process service");
     const service = await runtime.processes();
     await service.adoptRuntimeRoot(root, { memory: [], filesystem: identity });

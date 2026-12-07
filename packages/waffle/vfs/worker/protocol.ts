@@ -1,5 +1,5 @@
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
-import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
+import type { BytePath, CallerContext, FileIdentity, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 
@@ -176,7 +176,10 @@ export type KernelWorkerRequest =
       readonly durable?: boolean;
       readonly exclusive?: boolean;
       readonly mode?: number;
+      readonly ifContent?: Uint8Array;
+      readonly ifIdentity?: FileIdentity;
     }
+  | { readonly id: number; readonly type: "chmod"; readonly path: string; readonly mode: number }
   | {
       readonly id: number;
       readonly type: "mkdir";
@@ -198,6 +201,14 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "listFiles"; readonly path: string }
   | { readonly id: number; readonly type: "readlink"; readonly path: string }
   | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
+  | { readonly id: number; readonly type: "resolveExecutable"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "matchFileContent";
+      readonly path: string;
+      readonly expected: Uint8Array;
+      readonly ifIdentities?: readonly FileIdentity[];
+    }
   | {
       readonly id: number;
       readonly type: "symlink";
@@ -389,6 +400,17 @@ export type HostResolvedPath = { readonly path: string } & (
   | { readonly kind: "file" | "dir" | "socket" }
   | { readonly kind: "symlink"; readonly target: string }
 );
+
+/** Canonical executable lookup result evaluated for the guest principal (`1000:1000`). */
+export type HostResolvedExecutable = { readonly path: string } & (
+  | { readonly kind: "file"; readonly executable: boolean }
+  | { readonly kind: "dir" | "socket" | "other" }
+  | { readonly kind: "symlink"; readonly target: string }
+);
+
+export type FileMatchResult =
+  | { readonly matched: true; readonly file: FileIdentity }
+  | { readonly matched: false };
 
 interface EntryStat {
   ino: number;

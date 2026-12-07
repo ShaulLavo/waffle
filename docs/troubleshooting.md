@@ -39,7 +39,7 @@ A page may own only one live runtime at a time. You called `createRuntime()` aga
 
 ## `Program name must be an absolute canonical file path`
 
-`registerProgram("tool", ...)` rejects bare names and relative paths. Pass an absolute canonical path such as `/usr/bin/tool`, and write a regular file at that path with `runtime.filesystem.writeFile` before spawning. If you use `runtime.programs.onDemand(...)` or `installPrograms(...)`, Waffle creates the marker file automatically.
+`registerProgram("tool", ...)` rejects bare names and relative paths. Pass an absolute canonical path such as `/usr/bin/tool`, and write a regular executable file at that path with `runtime.filesystem.writeFile(path, marker, { mode: 0o755 })` before spawning. If you use `runtime.programs.onDemand(...)` or `installPrograms(...)`, Waffle creates the executable marker file automatically.
 
 ## A spawn ends with `start-failed`
 
@@ -48,7 +48,7 @@ Inspect `exit.error`:
 | `error`   | Meaning                                                                                                                              |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `ENOENT`  | No file exists at the executable path (shell status 127).                                                                            |
-| `EACCES`  | The path is a directory, or a file with no registered program or runnable script (shell status 126).                                 |
+| `EACCES`  | The path is a directory, a non-executable regular file (missing execute mode such as `0o755`), or a target refused by launchability or command-root policy (shell status 126). |
 | `ENOEXEC` | Downloaded bytes were not valid WebAssembly.                                                                                         |
 | `EIO`     | A URL fetch failed or the adapter launcher threw.                                                                                    |
 | `ENOMEM`  | Shared-memory admission or Wasm memory allocation was refused (common on Safari if declared maximums exceed the address-space cage). |

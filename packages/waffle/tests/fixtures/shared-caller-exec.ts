@@ -295,9 +295,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
             }
           : empty,
     });
-    await runtime.filesystem.writeFile("/source", "registered");
-    await runtime.filesystem.writeFile("/held-host", "registered");
-    await runtime.filesystem.writeFile("/script", "#!/source\n");
+    await runtime.filesystem.writeFile("/source", "registered", { mode: 0o755 });
+    await runtime.filesystem.writeFile("/held-host", "registered", { mode: 0o755 });
+    await runtime.filesystem.writeFile("/script", "#!/source\n", { mode: 0o755 });
     await runtime.filesystem.writeFile("/still-usable", "original runtime filesystem");
     const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
       runtime,

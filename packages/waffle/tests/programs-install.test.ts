@@ -181,7 +181,7 @@ test("invalid paths change nothing", async () => {
 
 test("dispose removes what it created, keeps reused markers, and is idempotent", async () => {
   const marker = "waffle program: textutils /usr/bin/cat\n";
-  await runtime.filesystem.writeFile("/bin/cat", marker);
+  await runtime.filesystem.writeFile("/bin/cat", marker, { mode: 0o755 });
   const installation = await installPrograms(runtime, [textutils], options);
   const shell = await root();
   expect(await shell.access("/bin/cat")).toBe(0);

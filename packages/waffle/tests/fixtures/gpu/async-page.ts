@@ -52,7 +52,7 @@ export async function openAsync() {
     adapter: "gpu",
     source: new Uint8Array(await response.arrayBuffer()),
   });
-  await runtime.filesystem.writeFile("/bin/async", "registered");
+  await runtime.filesystem.writeFile("/bin/async", "registered", { mode: 0o755 });
   const service = await runtime.processes();
   descriptors = new DescriptorTable();
   const root = createWorkerProcessTransport({

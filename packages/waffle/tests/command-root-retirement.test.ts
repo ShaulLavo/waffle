@@ -116,10 +116,10 @@ async function fixture() {
   });
   const source = await compile(trueWat);
   runtime.registerProgram(PROGRAM, { adapter: "true", source });
-  await runtime.filesystem.writeFile(PROGRAM, source);
+  await runtime.filesystem.writeFile(PROGRAM, source, { mode: 0o755 });
   const spin = await compile(spinWat);
   runtime.registerProgram(SPIN, { adapter: "true", source: spin });
-  await runtime.filesystem.writeFile(SPIN, spin);
+  await runtime.filesystem.writeFile(SPIN, spin, { mode: 0o755 });
   const run = async () => (await runtime.run(PROGRAM, [])).exit;
   // Warm the process layer so the broker exists before the case under test.
   expect(await run()).toMatchObject({ kind: "exited", code: 0 });

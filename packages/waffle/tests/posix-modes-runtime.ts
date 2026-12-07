@@ -36,7 +36,7 @@ export async function runPosixModeCases(
       }),
     );
     runtime.registerProgram(posixModesProgram, { adapter: "posix-modes", source });
-    await runtime.filesystem.writeFile(posixModesProgram, source);
+    await runtime.filesystem.writeFile(posixModesProgram, source, { mode: 0o755 });
     const runs: PosixModeRun[] = [];
     for (const name of Object.keys(posixModeCases) as PosixModeCase[]) {
       const directory = `/work/${name}`;

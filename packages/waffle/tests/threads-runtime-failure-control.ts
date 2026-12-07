@@ -227,7 +227,7 @@ try {
       ? { adapter: "failure", module: await WebAssembly.compile(source), cooperative: true }
       : { adapter: "failure", source },
   );
-  await runtime.filesystem.writeFile("/failure", "registered");
+  await runtime.filesystem.writeFile("/failure", "registered", { mode: 0o755 });
   const service = await runtime.processes();
   const supervisor = await service.ready();
   const root = createWorkerProcessTransport({
