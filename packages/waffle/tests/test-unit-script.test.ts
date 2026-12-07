@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { constants, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   buildUnitTestArgs,
   defaultUnitParallelism,
@@ -106,8 +106,9 @@ async function withFixtureRoot(
       options?: { env?: NodeJS.ProcessEnv; marker?: string },
     ) => Promise<OwnedResult>;
   }) => Promise<void>,
+  baseDir = tmpdir(),
 ): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = mkdtempSync(join(baseDir, prefix));
   const launches: { stop: AbortController; owned: OwnedCommand }[] = [];
 
   const launch = (
@@ -482,27 +483,31 @@ async function runNestedOwnerFailureChild(reportPath: string): Promise<void> {
   let workerPid: number | undefined;
   let caught: unknown;
   try {
-    await withFixtureRoot("waffle-test-unit-nested-", async ({ root, launch }) => {
-      capturedRoot = root;
-      const pidFile = join(root, "worker.pid");
-      mkdirSync(join(root, "tests"), { recursive: true });
-      writeFileSync(
-        join(root, "tests", "hang.test.ts"),
-        [
-          'import { test } from "bun:test";',
-          'import { writeFileSync } from "node:fs";',
-          'test("waits for abort", async () => {',
-          `  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-          "  await new Promise(() => {});",
-          "}, 60_000);",
-          "",
-        ].join("\n"),
-      );
-      launch(["./tests/hang.test.ts"]);
-      workerPid = Number(await waitForFile(pidFile, 15_000));
-      expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
-      throw new Error("simulated readiness failure");
-    });
+    await withFixtureRoot(
+      "waffle-test-unit-nested-",
+      async ({ root, launch }) => {
+        capturedRoot = root;
+        const pidFile = join(root, "worker.pid");
+        mkdirSync(join(root, "tests"), { recursive: true });
+        writeFileSync(
+          join(root, "tests", "hang.test.ts"),
+          [
+            'import { test } from "bun:test";',
+            'import { writeFileSync } from "node:fs";',
+            'test("waits for abort", async () => {',
+            `  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            "  await new Promise(() => {});",
+            "}, 60_000);",
+            "",
+          ].join("\n"),
+        );
+        launch(["./tests/hang.test.ts"]);
+        workerPid = Number(await waitForFile(pidFile, 15_000));
+        expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
+        throw new Error("simulated readiness failure");
+      },
+      dirname(reportPath),
+    );
   } catch (error) {
     caught = error;
   }
@@ -521,8 +526,8 @@ test("fixture harness retains scratch on failure when running under a nested own
   }
   const reportDir = mkdtempSync(join(tmpdir(), "waffle-test-unit-nested-parent-"));
   const reportPath = join(reportDir, "report.json");
-  let capturedRoot: string | undefined;
-  let workerPid: number | undefined;
+  let bodyFailed = false;
+  let bodyError: unknown;
   let cleanupError: CommandCleanupError | undefined;
   const stop = new AbortController();
   let owned: OwnedCommand | undefined;
@@ -553,21 +558,25 @@ test("fixture harness retains scratch on failure when running under a nested own
       capturedRoot: string;
       workerPid: number;
     };
-    capturedRoot = report.capturedRoot;
-    workerPid = report.workerPid;
-    expect(existsSync(capturedRoot)).toBe(true);
-    expect(await waitForPidExit(workerPid, 5_000)).toBe(true);
+    expect(report.capturedRoot.startsWith(`${reportDir}/`)).toBe(true);
+    expect(existsSync(report.capturedRoot)).toBe(true);
+    expect(await waitForPidExit(report.workerPid, 5_000)).toBe(true);
+  } catch (error) {
+    bodyFailed = true;
+    bodyError = error;
   } finally {
     if (owned !== undefined) {
       cleanupError = await retireFixtureLaunches([{ stop, owned }]);
     }
     const safeToRemove = cleanupError === undefined && confirmsRetirement();
-    if (safeToRemove) {
-      if (capturedRoot && (!workerPid || !pidAlive(workerPid))) {
-        rmSync(capturedRoot, { recursive: true, force: true });
-      }
-      rmSync(reportDir, { recursive: true, force: true });
+    if (safeToRemove) rmSync(reportDir, { recursive: true, force: true });
+    else {
+      console.error(
+        `Retained nested-owner parent scratch: ${reportDir}`,
+        cleanupError ?? "nested owner cannot confirm descendant retirement",
+      );
     }
   }
+  if (bodyFailed) throw bodyError;
   if (cleanupError) throw cleanupError;
 });
