@@ -141,6 +141,7 @@ test("append uses the filesystem EOF and returns an honest partial write", async
   const value = await serviceFixture("growth");
   try {
     value.send({ kind: "release" });
+    expect(value.client.setFileFlags(value.resource.handle, 1)).toBe(0);
     value.resource.append = true;
     new Uint8Array(value.memory.buffer, 64, 65537).fill(90);
     expect(

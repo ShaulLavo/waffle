@@ -158,13 +158,9 @@ export class CommandStdio {
     writing: boolean,
   ): Promise<number> {
     // The command's fd already sits in its own kernel table: SPAWN_FDS or exec staging cloned
-    // it there, and the process teardown closes it with the record.
+    // it there, and the process teardown closes it with the record. Sequential writes honor live
+    // kernel OFD `O_APPEND` atomically without relying on a stale guest-local copy.
     const kfd = resource.handle;
-    if (writing && resource.append) {
-      const appended = await guest.appendFd(kfd, bytes);
-      this.check();
-      return appended.written;
-    }
     const count = writing ? await guest.writev(kfd, [bytes]) : await guest.readv(kfd, [bytes]);
     this.check();
     return count;

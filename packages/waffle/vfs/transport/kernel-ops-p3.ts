@@ -62,6 +62,15 @@ export function openRightsFor(access: OpenOptions["access"]): bigint {
   return rights;
 }
 
+function requiredEmptyPathRights(options: OpenOptions): bigint {
+  let required = FD_RIGHT_STAT;
+  if (options.access === "read" || options.access === "readwrite") required |= FD_RIGHT_READ;
+  if (options.access === "write" || options.access === "readwrite" || options.truncate) {
+    required |= FD_RIGHT_WRITE;
+  }
+  return required;
+}
+
 async function handleOpenAt(
   host: Phase2DispatchHost,
   pid: number,
@@ -77,7 +86,7 @@ async function handleOpenAt(
       `Descriptor ${dirFd} is not a VFS handle`,
     );
   }
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, req, emptyPath);
+  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
 }
 
 async function openAtTargetFile(
@@ -106,11 +115,18 @@ async function handleOpenAtVfsDir(
   host: Phase2DispatchHost,
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
   dirOfd: CanonicalOfd,
+  dirRights: bigint,
   req: Phase2OpRequest,
   emptyPath: boolean,
 ): Promise<void> {
   if (dirOfd.resource.kind !== "vfs") return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
+  if (emptyPath) {
+    const required = requiredEmptyPathRights(options);
+    if ((dirRights & required) !== required) {
+      throw new VfsErrnoError(Errno.EACCES, "Source descriptor lacks required right for reopen");
+    }
+  }
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = proc.fds.reserveSlot(0);
   dirOfd.pinIo();
@@ -125,7 +141,9 @@ async function handleOpenAtVfsDir(
     if (!host.canAdmit() || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
     }
-    const fd = slot.commit(openedOfd, { cloexec, rights: openRightsFor(options.access) });
+    const baseRights = openRightsFor(options.access);
+    const rights = emptyPath ? baseRights & dirRights : baseRights;
+    const fd = slot.commit(openedOfd, { cloexec, rights });
     committed = true;
     host.finishOk(BigInt(fd), 0);
   } catch (err) {

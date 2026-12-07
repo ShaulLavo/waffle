@@ -75,7 +75,8 @@ export interface FileStat {
   readonly procSelf?: true;
 }
 export interface RetainIntent {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access?: "read" | "write" | "readwrite";
+  readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
 }
@@ -226,6 +227,10 @@ export interface FileSystem {
   write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
   /** Move or query the open file cursor. Throws FilesystemError on failure. */
   seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
+  /** Read live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`), or `undefined` if unmanaged. */
+  getFileFlags?(handle: FileHandle): number | undefined;
+  /** Update live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`). Zero on success, positive WASI errno on failure. */
+  setFileFlags?(handle: FileHandle, flags: number): number;
   /** Select EOF and write all chunks atomically. Success includes the resulting description offset;
    * failure is negative WASI errno. A partial write reports only its committed bytes and offset. */
   append(

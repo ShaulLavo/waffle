@@ -665,7 +665,9 @@ export class Wasi {
     }
     if (empty) return 0;
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at);
-    if (file.append) {
+    const liveFlags = this.opts.fs.getFileFlags?.(file.handle);
+    const isAppend = liveFlags !== undefined ? (liveFlags & FDFLAG_APPEND) !== 0 : file.append;
+    if (isAppend) {
       const result = this.opts.fs.append(file.handle, chunks);
       return typeof result === "number" ? result : result.written;
     }
@@ -772,8 +774,12 @@ export class Wasi {
         else if (resource.kind === "pipe") filetype = 0;
         let fdflags = 0;
         if (resource.kind === "file") {
+          const live = this.opts.fs.getFileFlags?.(resource.handle);
+          const base = resource.fdflags ?? 0;
           fdflags =
-            ((resource.fdflags ?? 0) & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+            live !== undefined
+              ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
+              : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
         } else if (resource.kind !== "directory") {
           fdflags = resource.fdflags ?? 0;
         }
@@ -789,6 +795,8 @@ export class Wasi {
           const invalidFlags = descriptorFlagError(flags);
           if (invalidFlags) return invalidFlags;
           if (resource.kind === "file") {
+            const err = this.opts.fs.setFileFlags?.(resource.handle, flags);
+            if (err) return err;
             resource.fdflags = flags;
             resource.append = (flags & FDFLAG_APPEND) !== 0;
             return SUCCESS;

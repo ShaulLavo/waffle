@@ -34,18 +34,26 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   socket: 6,
 };
 const FDFLAG_APPEND = 1;
-function descriptorFlags(resource: Resource): number {
+const FDFLAG_NONBLOCK = 4;
+function descriptorFlags(resource: Resource, filesystem: FilesystemClient): number {
   if (resource.kind === "directory") return 0;
   const flags = resource.fdflags ?? 0;
   if (resource.kind !== "file") return flags;
+  let live: number | undefined;
+  try {
+    live = filesystem.getFileFlags(resource.handle);
+  } catch {
+    live = undefined;
+  }
+  if (live !== undefined) return (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live;
   return (flags & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
 }
 
-function descriptorStat(entry: Descriptor): ThreadDescriptorStat {
+function descriptorStat(entry: Descriptor, filesystem: FilesystemClient): ThreadDescriptorStat {
   const resource = entry.resource;
   return {
     filetype: filetypes[resource.kind],
-    flags: descriptorFlags(resource),
+    flags: descriptorFlags(resource, filesystem),
     rightsBase: entry.rightsBase,
     rightsInheriting: entry.rightsInheriting,
   };
@@ -112,7 +120,7 @@ export class ThreadService {
     const pin = this.options.descriptors.get(request.fd);
     if (!pin) return Promise.resolve({ kind: "error", errno: 8 });
     if (request.kind === "fdstat")
-      return Promise.resolve({ kind: "ok", value: descriptorStat(pin) });
+      return Promise.resolve({ kind: "ok", value: descriptorStat(pin, this.options.filesystem) });
     if (request.kind === "close") {
       try {
         this.options.descriptors.close(request.fd);
@@ -338,14 +346,12 @@ export class ThreadService {
       return { kind: "ok", value: bytes.length };
     }
     const data = this.gather(request.spans, count);
-    const append = position === undefined && resource.append;
-    const result = await this.request(
+    const written: number = await this.request(
       operation,
-      append ? "append" : "write",
+      "write",
       [resource.handle, position],
       data,
     );
-    const written: number = append ? result.written : result;
     this.live();
     return { kind: "ok", value: written };
   }

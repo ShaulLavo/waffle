@@ -7,10 +7,16 @@ import {
   F_RDLCK,
   F_WRLCK,
   F_UNLCK,
+  type FileHandle,
+  type FileLockConflict,
+  type FileLockSystem,
+  type RetainIntent,
 } from "../../core/filesystem.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { VfsErrnoError } from "../errno.js";
+import type { VfsGuestClient } from "../transport/guest-client.js";
+import { OpenFlagBit } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
 
@@ -74,12 +80,12 @@ export function mapErrno(err: unknown): number {
 }
 
 /** A fatal signal unwinds through a lock wait; it is control flow, never a lock errno. */
-export function lockErrno(err: unknown): number {
+function lockErrno(err: unknown): number {
   if (err instanceof ExecutionUnwind) throw err;
   return mapErrno(err);
 }
 
-export function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {
+function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {
   const base = op & ~LOCK_NB;
   if (base === LOCK_UN) return "unlock";
   if (base === LOCK_SH) return "shared";
@@ -87,7 +93,7 @@ export function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | n
   return null;
 }
 
-export function decodeRangeLockType(type: number): "unlock" | "shared" | "exclusive" | null {
+function decodeRangeLockType(type: number): "unlock" | "shared" | "exclusive" | null {
   if (type === F_UNLCK) return "unlock";
   if (type === F_RDLCK) return "shared";
   if (type === F_WRLCK) return "exclusive";
@@ -195,4 +201,96 @@ export class ScopedCache<V> {
     this.scopes.clear();
     this.size = 0;
   }
+}
+
+export function encodeIntentOpenFlags(
+  access: "read" | "write" | "readwrite",
+  intent?: Pick<RetainIntent, "append" | "sync" | "nonblock">,
+): number {
+  let flags = 0;
+  if (access !== "write") flags |= OpenFlagBit.READ;
+  if (access !== "read") flags |= OpenFlagBit.WRITE;
+  if (intent?.append) flags |= OpenFlagBit.APPEND;
+  if (intent?.sync) flags |= OpenFlagBit.SYNC;
+  if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
+  return flags;
+}
+
+export function createVfsLockAdapter(
+  client: VfsGuestClient,
+  requireOpenFd: (handle: FileHandle) => number | null,
+  lookupOpenFd: (handle: FileHandle) => number | null,
+): FileLockSystem {
+  return {
+    flock: (handle, _ofdId, operation, control) => {
+      const fd = requireOpenFd(handle);
+      if (fd === null) return 8;
+      const mode = decodeFlockOp(operation);
+      if (!mode) return 28;
+      try {
+        client.flockSync(fd, mode, (operation & LOCK_NB) !== 0, control);
+        return 0;
+      } catch (err) {
+        return lockErrno(err);
+      }
+    },
+    setRangeLock: (handle, ofdId, _pid, range, blocking, control) => {
+      const fd = requireOpenFd(handle);
+      if (fd === null) return 8;
+      const type = decodeRangeLockType(range.type);
+      if (!type) return 28;
+      try {
+        client.fcntlLockSync(fd, {
+          style: ofdId ? "ofd" : "posix",
+          type,
+          ...(range.whence ? { whence: range.whence } : {}),
+          start: BigInt(range.start),
+          length: BigInt(range.len),
+          wait: blocking,
+          ...(control ? { control } : {}),
+        });
+        return 0;
+      } catch (err) {
+        return lockErrno(err);
+      }
+    },
+    getRangeLock: (handle, ofdId, range): FileLockConflict | number => {
+      const fd = requireOpenFd(handle);
+      if (fd === null) return 8;
+      const type = decodeRangeLockType(range.type);
+      if (!type || type === "unlock") return 28;
+      try {
+        const conflict = client.fcntlGetLockSync(fd, {
+          style: ofdId ? "ofd" : "posix",
+          type,
+          ...(range.whence ? { whence: range.whence } : {}),
+          start: BigInt(range.start),
+          length: BigInt(range.len),
+        });
+        if (!conflict) {
+          return { type: F_UNLCK, pid: 0, start: Number(range.start), len: Number(range.len) };
+        }
+        return {
+          type: conflict.type === "exclusive" ? F_WRLCK : F_RDLCK,
+          pid: conflict.pid,
+          start: Number(conflict.start),
+          len: Number(conflict.length),
+        };
+      } catch (err) {
+        return lockErrno(err);
+      }
+    },
+    releaseOfd: () => {},
+    // POSIX close semantics: closing any descriptor drops the process's record locks on the
+    // inode, even when a WASI dup keeps the shared kernel descriptor open.
+    releasePosix: (handle) => {
+      const fd = lookupOpenFd(handle);
+      if (fd === null) return;
+      try {
+        client.fcntlLockSync(fd, { style: "posix", type: "unlock" });
+      } catch {
+        // A closed lane or exited process has already released them in the kernel.
+      }
+    },
+  };
 }

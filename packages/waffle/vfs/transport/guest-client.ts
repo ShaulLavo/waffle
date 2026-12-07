@@ -9,6 +9,7 @@ import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
+  readSharedSlot,
   unpinSharedSlot,
   type SharedSlotSnapshot,
   type SlotKindValue,
@@ -183,6 +184,12 @@ export class VfsGuestClient {
     if (!this.attachReady) return;
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
+  }
+
+  /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
+  readSlot(fd: number): SharedSlotSnapshot | undefined {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    return readSharedSlot(this.slotTableCells, fd, () => this.isLaneAdmitted());
   }
 
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */

@@ -354,6 +354,7 @@ test("runtime_proc handles files in the existing fd namespace and shares offsets
   expect(decoder.decode(f.bytes().subarray(4096, 4102))).toBe("abcdef");
   expect(f.fs.seek(file.handle, 0n, "current")).toBe(6n);
   expect(f.abi.imports.read!(duplicate, 4096, 2)).toBe(0);
+  expect(f.fs.setFileFlags(file.handle, 1)).toBe(0);
   file.append = true;
   f.fs.seek(file.handle, 0n, "set");
   expect(f.abi.imports.write!(duplicate, 2048, 2)).toBe(2);

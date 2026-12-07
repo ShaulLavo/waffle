@@ -116,6 +116,7 @@ test("positioned transfers require seek rights and reject streams before negativ
 test("positioned reads and writes leave the offset and append selection independent", () => {
   using((f) => {
     f.fs.seek(f.file.handle, 3n, "set");
+    expect(f.fs.setFileFlags(f.file.handle, 1)).toBe(0);
     f.file.append = true;
     expect(f.transfer("fd_pread", f.fd, 1n)).toBe(0);
     expect(f.view().getUint32(128, true)).toBe(2);

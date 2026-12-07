@@ -819,18 +819,18 @@ export class ProcessABI {
   }
   private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
     const fs: NonblockingFileSystem = this.options.fs;
-    if (write && resource.append) {
+    if (!write) {
+      return fs.tryRead ? fs.tryRead(resource.handle, [bytes]) : fs.read(resource.handle, [bytes]);
+    }
+    const liveFlags = fs.getFileFlags?.(resource.handle);
+    const isAppend = liveFlags !== undefined ? (liveFlags & 1) !== 0 : resource.append;
+    if (isAppend) {
       const result = fs.tryAppend
         ? fs.tryAppend(resource.handle, [bytes])
         : fs.append(resource.handle, [bytes]);
       return typeof result === "number" ? result : result.written;
     }
-    if (write) {
-      return fs.tryWrite
-        ? fs.tryWrite(resource.handle, [bytes])
-        : fs.write(resource.handle, [bytes]);
-    }
-    return fs.tryRead ? fs.tryRead(resource.handle, [bytes]) : fs.read(resource.handle, [bytes]);
+    return fs.tryWrite ? fs.tryWrite(resource.handle, [bytes]) : fs.write(resource.handle, [bytes]);
   }
   private wait(pid: number, ptr: number): number {
     this.span(ptr, 8);

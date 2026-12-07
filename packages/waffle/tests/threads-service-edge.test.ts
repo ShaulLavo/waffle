@@ -31,6 +31,7 @@ for (const spans of [[], [{ address: 64, length: 0 }]]) {
     const value = await serviceFixture("growth");
     try {
       value.send({ kind: "release" });
+      expect(value.client.setFileFlags(value.resource.handle, 1)).toBe(0);
       value.resource.append = true;
       expect(
         await value.service.submit(value.call(), { kind: "write", fd: value.fd, spans }),

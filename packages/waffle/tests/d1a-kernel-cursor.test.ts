@@ -7,8 +7,9 @@ import {
   isFilesystemKernelFdToken,
 } from "../proc/filesystem-codec.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { FD_RIGHT_READ, FD_RIGHT_STAT } from "../vfs/kernel/ofd.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
-import { FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { FcntlFdCmd, FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -41,7 +42,7 @@ async function openSharedFilePair(path: string, content: string, append = false)
     throw new Error(`resolve failed: ${String(resolved)}`);
   }
   const parentHandle = resolved.node;
-  parentFs.retain(parentHandle, { access: "readwrite" });
+  parentFs.retain(parentHandle, { access: "readwrite", append });
 
   const parentTable = track(new DescriptorTable(), (t) => t.dispose());
   const parentFd = parentTable.open(
@@ -103,6 +104,8 @@ function makeLockAndPollWasi(fs: VfsRuntimeClient) {
   });
   cleanup.push(() => wasi.descriptors.dispose());
   const mod = guestModule("wasi_snapshot_preview1", [
+    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+    { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
     { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
@@ -414,4 +417,137 @@ test("kernel OPENAT EMPTY_PATH reopens live and unlinked inodes as independent O
     0n,
   );
   expect(badCreate.errno).toBe(Errno.EINVAL);
+});
+
+test("kernel OPENAT EMPTY_PATH bounds reopen access and rights to the source descriptor", async () => {
+  const pair = await openSharedFilePair("/bounded.txt", "keep-me");
+  const rootFd = pair.parentFs.kernelFd(pair.parentFs.preopen("/"));
+
+  // Open a read-only kernel fd (FD_RIGHT_READ, no FD_RIGHT_WRITE).
+  const roReply = pair.parentFs.client.invokeSync(
+    VfsOpcode.OPENAT,
+    OpenFlagBit.READ,
+    BigInt(rootFd),
+    0n,
+    0n,
+    encoder.encode("bounded.txt"),
+  );
+  expect(roReply.errno).toBe(0);
+  const roFd = Number(roReply.res);
+  cleanup.push(() => pair.parentFs.client.closeFdSync(roFd));
+
+  // Reopening read-only fd for write, readwrite, or truncate MUST fail with EACCES and leave bytes intact.
+  for (const flags of [
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.WRITE,
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.WRITE | OpenFlagBit.TRUNCATE,
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.READ | OpenFlagBit.WRITE,
+  ]) {
+    const denied = pair.parentFs.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(roFd), 0n, 0n);
+    expect(denied.errno).toBe(Errno.EACCES);
+  }
+  expect(readText(pair.parentFs, pair.parentHandle, 16, 0)).toBe("keep-me");
+
+  // Attenuate FD_RIGHT_SEEK off roFd, then reopen for reading: reopened fd keeps FD_RIGHT_SEEK stripped.
+  pair.parentFs.client.fcntlFdSync(
+    roFd,
+    FcntlFdCmd.ATTENUATE_RIGHTS,
+    FD_RIGHT_READ | FD_RIGHT_STAT,
+  );
+  const narrowedReply = pair.parentFs.client.invokeSync(
+    VfsOpcode.OPENAT,
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.READ,
+    BigInt(roFd),
+    0n,
+    0n,
+  );
+  expect(narrowedReply.errno).toBe(0);
+  const narrowedFd = Number(narrowedReply.res);
+  cleanup.push(() => pair.parentFs.client.closeFdSync(narrowedFd));
+  const buf = new Uint8Array(7);
+  expect(pair.parentFs.client.readvSync(narrowedFd, [buf])).toBe(7);
+  expect(decoder.decode(buf)).toBe("keep-me");
+  expect(() => pair.parentFs.client.seekSync(narrowedFd, 0n, "set")).toThrow(VfsErrnoError);
+
+  // Write-only kernel fd refuses EMPTY_PATH | READ, allows EMPTY_PATH | WRITE.
+  const woReply = pair.parentFs.client.invokeSync(
+    VfsOpcode.OPENAT,
+    OpenFlagBit.WRITE,
+    BigInt(rootFd),
+    0n,
+    0n,
+    encoder.encode("bounded.txt"),
+  );
+  expect(woReply.errno).toBe(0);
+  const woFd = Number(woReply.res);
+  cleanup.push(() => pair.parentFs.client.closeFdSync(woFd));
+  const readDenied = pair.parentFs.client.invokeSync(
+    VfsOpcode.OPENAT,
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.READ,
+    BigInt(woFd),
+    0n,
+    0n,
+  );
+  expect(readDenied.errno).toBe(Errno.EACCES);
+  const writeAllowed = pair.parentFs.client.invokeSync(
+    VfsOpcode.OPENAT,
+    OpenFlagBit.EMPTY_PATH | OpenFlagBit.WRITE,
+    BigInt(woFd),
+    0n,
+    0n,
+  );
+  expect(writeAllowed.errno).toBe(0);
+  const woReopened = Number(writeAllowed.res);
+  cleanup.push(() => pair.parentFs.client.closeFdSync(woReopened));
+});
+
+test("I4: inherited descriptors share live O_APPEND and O_NONBLOCK flags across processes", async () => {
+  const pair = await openSharedFilePair("/append-shared.txt", "abcd");
+  const parentWasi = makeLockAndPollWasi(pair.parentFs);
+  const childWasi = makeLockAndPollWasi(pair.childFs);
+  const pFd = parentWasi.wasi.descriptors.open(
+    { kind: "file", handle: pair.parentHandle, append: false, fdflags: 0 },
+    RIGHTS_ALL,
+    0n,
+  );
+  const cFd = childWasi.wasi.descriptors.open(
+    { kind: "file", handle: pair.childHandle, append: false, fdflags: 0 },
+    RIGHTS_ALL,
+    0n,
+  );
+  const writeWasi = (host: ReturnType<typeof makeLockAndPollWasi>, fd: number, text: string) => {
+    const bytes = encoder.encode(text);
+    new Uint8Array(host.memory.buffer, 512, bytes.byteLength).set(bytes);
+    host.view().setUint32(256, 512, true);
+    host.view().setUint32(260, bytes.byteLength, true);
+    expect(host.call("fd_write", fd, 256, 1, 264)).toBe(0);
+    return host.view().getUint32(264, true);
+  };
+  const fdstatFlags = (host: ReturnType<typeof makeLockAndPollWasi>, fd: number) => {
+    expect(host.call("fd_fdstat_get", fd, 128)).toBe(0);
+    return host.view().getUint16(130, true);
+  };
+
+  // Parent enables FDFLAG_APPEND | FDFLAG_NONBLOCK (5); child immediately observes and appends at EOF.
+  expect(parentWasi.call("fd_fdstat_set_flags", pFd, 5)).toBe(0);
+  expect(fdstatFlags(parentWasi, pFd)).toBe(5);
+  expect(fdstatFlags(childWasi, cFd)).toBe(5);
+  expect(pair.childFs.seek(pair.childHandle, 0n, "set")).toBe(0n);
+  expect(writeWasi(childWasi, cFd, "EF")).toBe(2);
+  expect(readText(pair.parentFs, pair.parentHandle, 16, 0)).toBe("abcdEF");
+  expect(pair.parentFs.seek(pair.parentHandle, 0n, "current")).toBe(6n);
+
+  // Child clears O_APPEND (0); parent immediately observes and writes at offset 0.
+  expect(childWasi.call("fd_fdstat_set_flags", cFd, 0)).toBe(0);
+  expect(fdstatFlags(parentWasi, pFd)).toBe(0);
+  expect(pair.parentFs.seek(pair.parentHandle, 0n, "set")).toBe(0n);
+  expect(writeWasi(parentWasi, pFd, "XY")).toBe(2);
+  expect(readText(pair.childFs, pair.childHandle, 16, 0)).toBe("XYcdEF");
+
+  // Opening initially with append: true propagates O_APPEND to the kernel OFD and inherited child.
+  const appendPair = await openSharedFilePair("/append-initial.txt", "seed", true);
+  expect(appendPair.parentFs.getFileFlags(appendPair.parentHandle)).toBe(1);
+  expect(appendPair.childFs.getFileFlags(appendPair.childHandle)).toBe(1);
+  expect(appendPair.childFs.seek(appendPair.childHandle, 0n, "set")).toBe(0n);
+  expect(appendPair.childFs.write(appendPair.childHandle, [encoder.encode("!")])).toBe(1);
+  expect(readText(appendPair.parentFs, appendPair.parentHandle, 16, 0)).toBe("seed!");
 });

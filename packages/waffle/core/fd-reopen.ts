@@ -26,15 +26,17 @@ export function retainIntent(
 ): RetainIntent | undefined {
   const read = (base & READ) !== 0n;
   const write = (base & WRITE) !== 0n || forceWrite;
-  if (!read && !write) return undefined;
-  let access: RetainIntent["access"] = "read";
+  const append = (fdflags & FDFLAG_APPEND) !== 0;
+  const sync = (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0;
+  const nonblock = (fdflags & FDFLAG_NONBLOCK) !== 0;
+  if (!read && !write) {
+    if (!append && !sync && !nonblock) return undefined;
+    return { append, sync, nonblock };
+  }
+  let access: NonNullable<RetainIntent["access"]> = "read";
   if (read && write) access = "readwrite";
   else if (write) access = "write";
-  return {
-    access,
-    sync: (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0,
-    nonblock: (fdflags & FDFLAG_NONBLOCK) !== 0,
-  };
+  return { access, append, sync, nonblock };
 }
 
 export type DescriptorPath =

@@ -84,6 +84,7 @@ export async function serviceFixture(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
         port: lane.port1,
       },
       [lane.port1],

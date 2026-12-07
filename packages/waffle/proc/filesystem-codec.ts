@@ -1,5 +1,6 @@
 import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { shareDirectoryOfd } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { isInstance, isSharedArrayBuffer } from "./intrinsics.ts";
@@ -49,10 +50,15 @@ export function createFilesystemDescriptorCodec(
         throw new TypeError("not a filesystem descriptor");
       }
       if (!client) throw new TypeError("filesystem export requires a client");
-      const fdflags =
-        resource.kind === "file"
-          ? ((resource.fdflags ?? 0) & ~1) | (resource.append ? 1 : 0)
-          : undefined;
+      let fdflags: number | undefined;
+      if (resource.kind === "file") {
+        const live = client.getFileFlags(resource.handle);
+        const base = resource.fdflags ?? 0;
+        fdflags =
+          live !== undefined
+            ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
+            : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+      }
       const dirOfd =
         resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
       const kernelFd = client.kernelFd(resource.handle);

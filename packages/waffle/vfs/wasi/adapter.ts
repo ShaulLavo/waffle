@@ -1,16 +1,11 @@
 import {
   FilesystemError,
-  LOCK_NB,
-  F_RDLCK,
-  F_WRLCK,
-  F_UNLCK,
   PROBE_PATH_LIMIT,
   permissionsFor,
   type CooperativePathLease,
   type CooperativeResolveOptions,
   type DirectoryEntry,
   type FileHandle,
-  type FileLockConflict,
   type FileLockSystem,
   type FilePermissions,
   type FileStat,
@@ -25,10 +20,12 @@ import {
   type WatchDrainResult,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { validateMachineId } from "../../core/devices.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import type {
@@ -36,6 +33,7 @@ import type {
   SerializedGuestWatchEntry,
 } from "../transport/kernel-ops-wasi-ext.js";
 import {
+  FcntlFdCmd,
   FtruncateFlagBit,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
@@ -54,10 +52,9 @@ import {
   canonical,
   copyChunksPrefix,
   copySliceIntoChunks,
-  decodeFlockOp,
-  decodeRangeLockType,
+  createVfsLockAdapter,
+  encodeIntentOpenFlags,
   joinRel,
-  lockErrno,
   mapErrno,
   preopenPath,
   pushDirent,
@@ -162,7 +159,14 @@ export class VfsWasiFileSystem implements FileSystem {
   ) {
     this.machineId =
       options.machineId === undefined ? undefined : validateMachineId(options.machineId);
-    this.locks = this.createLockAdapter();
+    this.locks = createVfsLockAdapter(
+      this.client,
+      (handle) => this.requireOpenFd(handle),
+      (handle) => {
+        const rec = this.handles.get(handle);
+        return rec?.kind === "open" ? rec.fd : null;
+      },
+    );
     this.watches = this.createWatchAdapter();
   }
 
@@ -306,14 +310,9 @@ export class VfsWasiFileSystem implements FileSystem {
   reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    let flags = OpenFlagBit.EMPTY_PATH;
-    const access = intent?.access ?? "read";
-    if (access === "read" || access === "readwrite") flags |= OpenFlagBit.READ;
-    if (access === "write" || access === "readwrite") flags |= OpenFlagBit.WRITE;
-    if (intent?.sync) flags |= OpenFlagBit.SYNC;
-    if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
+    const flags = OpenFlagBit.EMPTY_PATH | encodeIntentOpenFlags(intent?.access ?? "read", intent);
     let reply = this.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(fd), 0n, 0n);
-    if (reply.errno === Errno.EACCES && intent === undefined) {
+    if (reply.errno === Errno.EACCES && intent?.access === undefined) {
       const writeFlags = (flags & ~OpenFlagBit.READ) | OpenFlagBit.WRITE;
       reply = this.client.invokeSync(VfsOpcode.OPENAT, writeFlags, BigInt(fd), 0n, 0n);
     }
@@ -712,6 +711,38 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
+  getFileFlags(handle: FileHandle): number | undefined {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return undefined;
+    const slot = this.client.readSlot(fd);
+    if (slot !== undefined) {
+      return (slot.append ? FDFLAG_APPEND : 0) | (slot.nonBlock ? FDFLAG_NONBLOCK : 0);
+    }
+    try {
+      const raw = Number(this.client.fcntlFdSync(fd, FcntlFdCmd.F_GETFL, 0n));
+      return (
+        ((raw & STATUS_FLAG_APPEND) !== 0 ? FDFLAG_APPEND : 0) |
+        ((raw & STATUS_FLAG_NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0)
+      );
+    } catch (err) {
+      throw new FilesystemError(mapErrno(err));
+    }
+  }
+
+  setFileFlags(handle: FileHandle, flags: number): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return this.unopenedErrno(handle);
+    let statusFlags = 0;
+    if ((flags & FDFLAG_APPEND) !== 0) statusFlags |= STATUS_FLAG_APPEND;
+    if ((flags & FDFLAG_NONBLOCK) !== 0) statusFlags |= STATUS_FLAG_NONBLOCK;
+    try {
+      this.client.fcntlFdSync(fd, FcntlFdCmd.F_SETFL, BigInt(statusFlags));
+      return 0;
+    } catch (err) {
+      return mapErrno(err);
+    }
+  }
+
   append(
     handle: FileHandle,
     chunks: readonly Uint8Array[],
@@ -928,17 +959,13 @@ export class VfsWasiFileSystem implements FileSystem {
       });
     }
     // The later retain only counts a reference, so this open carries the caller's access and flags.
-    const access = intent?.access ?? "readwrite";
     const flags =
-      (access === "write" ? 0 : OpenFlagBit.READ) |
-      (access === "read" ? 0 : OpenFlagBit.WRITE) |
+      encodeIntentOpenFlags(intent?.access ?? "readwrite", intent) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
       (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
-      (loc.rooted ? OpenFlagBit.ROOTED : 0) |
-      (intent?.sync ? OpenFlagBit.SYNC : 0) |
-      (intent?.nonblock ? OpenFlagBit.NONBLOCK : 0);
+      (loc.rooted ? OpenFlagBit.ROOTED : 0);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       flags,
@@ -1260,6 +1287,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const options = {
       noFollow: !follow,
       rooted,
+      append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
     };
@@ -1279,6 +1307,7 @@ export class VfsWasiFileSystem implements FileSystem {
       readonly directory?: boolean;
       readonly noFollow?: boolean;
       readonly rooted?: boolean;
+      readonly append?: boolean;
       readonly sync?: boolean;
       readonly nonblock?: boolean;
     },
@@ -1290,6 +1319,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (options.directory) flags |= OpenFlagBit.DIRECTORY;
     if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
     if (options.rooted) flags |= OpenFlagBit.ROOTED;
+    if (options.append) flags |= OpenFlagBit.APPEND;
     if (options.sync) flags |= OpenFlagBit.SYNC;
     if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
     const reply = this.client.invokeSync(
@@ -1473,81 +1503,6 @@ export class VfsWasiFileSystem implements FileSystem {
     return { entries: decodeDirectoryEntries(reply.payload), hasMore };
   }
 
-  private createLockAdapter(): FileLockSystem {
-    return {
-      flock: (handle, _ofdId, operation, control) => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const mode = decodeFlockOp(operation);
-        if (!mode) return 28;
-        try {
-          this.client.flockSync(fd, mode, (operation & LOCK_NB) !== 0, control);
-          return 0;
-        } catch (err) {
-          return lockErrno(err);
-        }
-      },
-      setRangeLock: (handle, ofdId, _pid, range, blocking, control) => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const type = decodeRangeLockType(range.type);
-        if (!type) return 28;
-        try {
-          this.client.fcntlLockSync(fd, {
-            style: ofdId ? "ofd" : "posix",
-            type,
-            ...(range.whence ? { whence: range.whence } : {}),
-            start: BigInt(range.start),
-            length: BigInt(range.len),
-            wait: blocking,
-            ...(control ? { control } : {}),
-          });
-          return 0;
-        } catch (err) {
-          return lockErrno(err);
-        }
-      },
-      getRangeLock: (handle, ofdId, range): FileLockConflict | number => {
-        const fd = this.requireOpenFd(handle);
-        if (fd === null) return 8;
-        const type = decodeRangeLockType(range.type);
-        if (!type || type === "unlock") return 28;
-        try {
-          const conflict = this.client.fcntlGetLockSync(fd, {
-            style: ofdId ? "ofd" : "posix",
-            type,
-            ...(range.whence ? { whence: range.whence } : {}),
-            start: BigInt(range.start),
-            length: BigInt(range.len),
-          });
-          if (!conflict) {
-            return { type: F_UNLCK, pid: 0, start: Number(range.start), len: Number(range.len) };
-          }
-          return {
-            type: conflict.type === "exclusive" ? F_WRLCK : F_RDLCK,
-            pid: conflict.pid,
-            start: Number(conflict.start),
-            len: Number(conflict.length),
-          };
-        } catch (err) {
-          return lockErrno(err);
-        }
-      },
-      releaseOfd: () => {},
-      // POSIX close semantics: closing any descriptor drops the process's record locks on the
-      // inode, even when a WASI dup keeps the shared kernel descriptor open.
-      releasePosix: (handle) => {
-        const rec = this.handles.get(handle);
-        if (rec?.kind !== "open") return;
-        try {
-          this.client.fcntlLockSync(rec.fd, { style: "posix", type: "unlock" });
-        } catch {
-          // A closed lane or exited process has already released them in the kernel.
-        }
-      },
-    };
-  }
-
   private createWatchAdapter(): WatchFileSystem {
     const cells = new Int32Array(this.client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4);
     const ctrl = this.client.view.ctrl;
@@ -1558,7 +1513,6 @@ export class VfsWasiFileSystem implements FileSystem {
       if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
       return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
     };
-    // An event too large for a drain page alone is fetched with that watch's own WATCH_READ.
     const drainEntry = (entry: SerializedGuestWatchEntry): WatchDrainResult["entries"][number] => {
       if (entry.kind !== "read") return { id: entry.id, batch: decodeWatchBatch(entry) };
       try {
@@ -1570,8 +1524,6 @@ export class VfsWasiFileSystem implements FileSystem {
     };
     return {
       cells,
-      // Readiness runs between guest code; captured intrinsics keep a guest that replaced
-      // `Atomics.load` from faking or breaking revocation.
       get revoked() {
         return (
           atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== ownerEpoch ||
@@ -1592,15 +1544,11 @@ export class VfsWasiFileSystem implements FileSystem {
         return Number(reply.res);
       },
       read,
-      // One kernel call returns only the group's ready watches, however many are open.
       drain: (group): WatchDrainResult => {
         const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, BigInt(group), 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
         const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
-        return {
-          more: reply.res === 1n,
-          entries: entries.map(drainEntry),
-        };
+        return { more: reply.res === 1n, entries: entries.map(drainEntry) };
       },
       close: (id) => {
         this.client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);

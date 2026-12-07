@@ -58,6 +58,7 @@ import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js"
 import { defaultSignalTerminates, signalPending } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
+  fsErrno,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
   type VfsConnection as FilesystemConnection,
@@ -1108,18 +1109,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       if (!data.length) return 0;
       if (resource.kind !== "file")
         return immediate ? (resource.tryWrite?.([data]) ?? -58) : resource.write([data]);
-      if (immediate) {
-        if (resource.append) {
-          const result = fs.tryAppend(resource.handle, [data]);
-          return typeof result === "number" ? result : result.written;
-        }
-        return fs.tryWrite(resource.handle, [data]);
-      }
-      if (resource.append) {
-        const result = fs.append(resource.handle, [data]);
-        return typeof result === "number" ? result : result.written;
-      }
-      return fs.write(resource.handle, [data]);
+      return writeWorkerFile(fs, resource, data, immediate);
     };
     writeDiagnostic = (data) => {
       diagnosticWrite = true;
@@ -1567,6 +1557,27 @@ async function attachGroupMember(
     checkActive,
     wake: transport && runtime ? () => runtime.wakeWorkerProcess(transport) : undefined,
   });
+}
+
+function writeWorkerFile(
+  fs: FilesystemClient,
+  resource: { readonly handle: number; readonly append: boolean },
+  data: Uint8Array,
+  immediate: boolean,
+): number {
+  let isAppend = resource.append;
+  try {
+    const liveFlags = fs.getFileFlags(resource.handle);
+    if (liveFlags !== undefined) isAppend = (liveFlags & 1) !== 0;
+  } catch (error) {
+    return -fsErrno(error);
+  }
+  if (!isAppend)
+    return immediate ? fs.tryWrite(resource.handle, [data]) : fs.write(resource.handle, [data]);
+  const result = immediate
+    ? fs.tryAppend(resource.handle, [data])
+    : fs.append(resource.handle, [data]);
+  return typeof result === "number" ? result : result.written;
 }
 
 /** A group member's PIE image imports its memory instead of exporting one. */

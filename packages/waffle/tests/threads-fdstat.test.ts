@@ -62,6 +62,7 @@ for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"]
       };
       let cursorAfterDispatch: bigint | undefined;
       if (resource.kind === "file") {
+        expect(fixture.client.setFileFlags(resource.handle, 5)).toBe(0);
         fixture.client.seek(resource.handle, 91n, "set");
         fixture.setAfterDispatch(() => {
           cursorAfterDispatch = fixture.client.seek(resource.handle, 0n, "current");
@@ -87,12 +88,16 @@ test("real guest/lane/service fdstat preserves unsigned 64-bit rights and curren
     entry.rightsBase = rightsBase;
     entry.rightsInheriting = rightsInheriting;
     fixture.client.seek(fixture.resource.handle, 19n, "set");
+    expect(fixture.client.setFileFlags(fixture.resource.handle, 5)).toBe(0);
     Object.assign(fixture.resource, { append: true, fdflags: 30 });
     const references = entry.description.references;
     let calls = 0;
     let cursorAfterDispatch: bigint | undefined;
     fixture.setAfterDispatch(() => {
-      if (++calls === 1) Object.assign(fixture.resource, { append: false, fdflags: 31 });
+      if (++calls === 1) {
+        expect(fixture.client.setFileFlags(fixture.resource.handle, 4)).toBe(0);
+        Object.assign(fixture.resource, { append: false, fdflags: 31 });
+      }
       cursorAfterDispatch = fixture.client.seek(fixture.resource.handle, 0n, "current");
     });
     new Uint8Array(fixture.memory.buffer, 255, 50).fill(77);
