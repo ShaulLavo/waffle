@@ -188,3 +188,14 @@ test("replayed or withdrawn attachment ids fail immediately instead of parking",
   );
   second.host.dispose();
 });
+
+test("duplicate attachment id while the first waiter is still pending rejects both without stranding", async () => {
+  const { host, image } = setup(false);
+  // Hold back the attachment on the port: the first receipt parks a pending waiter.
+  const first = host.joins.payload(image.key, 1, true);
+  const duplicate = host.joins.payload(image.key, 1, true);
+  await expect(first).rejects.toThrow(/attachment protocol/);
+  await expect(duplicate).rejects.toThrow(/attachment protocol/);
+  expect(Reflect.get(host.joins, "joins").get(image.key)?.waiting.size).toBe(0);
+  host.dispose();
+});
